@@ -255,7 +255,9 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
           !current &&
           !trunk &&
           own?.forkable &&
-          ((visibility === "public" && publishedOwn) || (visibility === "single" && !publishedOwn))
+          (visibility === "single" ||
+            (visibility === "public" && publishedOwn) ||
+            (visibility === "group" && selections.includes(own.replyName)))
             ? own
             : undefined;
         const forkFrom = trunk?.thread ?? fromAnswer?.thread;

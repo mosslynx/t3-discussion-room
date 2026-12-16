@@ -131,7 +131,9 @@ const CANCEL_WAITS = Duration.seconds(30);
 const decodeTurnWatch = Schema.decodeUnknownEffect(Schema.toCodecJson(TurnWatch));
 const decodeDiscussion = Schema.decodeUnknownOption(DiscussionInput);
 const encodeDiscussion = Schema.encodeSync(Schema.toCodecJson(DiscussionInput));
-const decodeDiscussionMessage = Schema.decodeUnknownOption(DiscussionMessage);
+const decodeDiscussionMessage = Schema.decodeUnknownOption(
+  Schema.fromJsonString(DiscussionMessage),
+);
 const encodeDiscussionMessage = Schema.encodeSync(Schema.toCodecJson(DiscussionMessage));
 const encodeTurnEnd = Schema.encodeEffect(Schema.toCodecJson(TurnEnd));
 // Times of day are the server's own, as they are for scheduled tasks.
@@ -1413,6 +1415,29 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       { concurrency: STOP_CONCURRENCY, discard: true },
     );
   });
+  const queuedDiscussion = Effect.fn("WorkflowEngine.queuedDiscussion")(function* (
+    runId: string,
+    steps: ReadonlyArray<WorkflowStore.StepRow>,
+  ) {
+    // Turn zero comes from the run input, before the first message wait.
+    let turn = 1;
+    for (const step of steps) {
+      if (step.kind !== "wait" || step.status !== "completed") continue;
+      const match = /^message-(\d+)$/.exec(step.name);
+      if (match) turn = Math.max(turn, Number(match[1]) + 1);
+    }
+    const pending = yield* store.mailNext([{ runId, wait: discussionMessageStep(turn) }]);
+    if (!pending) return;
+    const message = decodeDiscussionMessage(pending.valueJson);
+    return Option.isSome(message) ? { turn, message: message.value } : undefined;
+  });
+  const discardDiscussionMail = Effect.fn("WorkflowEngine.discardDiscussionMail")(function* (
+    runId: string,
+    signalId: string,
+  ) {
+    yield* store.mailDelete(signalId);
+    yield* PubSub.publish(store.changes, runId);
+  });
   const discussionUpdates = yield* KeyedLock.make<string>();
   const updateDiscussion: Workflows["Service"]["updateDiscussion"] = Effect.fn(
     "Workflows.updateDiscussion",
@@ -1428,10 +1453,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           problem: "This discussion is not open for messages.",
         });
       }
-      if (action._tag === "stop") {
-        const pending = yield* store.mailNext([{ runId, wait: discussionMessageStep(turn + 1) }]);
-        if (pending) yield* store.mailDelete(pending.signalId);
-        return yield* stopDiscussionTurn(runId, turn);
+      if (action._tag === "stop" || action._tag === "dequeue") {
+        const wait = discussionMessageStep(action._tag === "stop" ? turn + 1 : turn);
+        const pending = yield* store.mailNext([{ runId, wait }]);
+        if (pending) yield* discardDiscussionMail(runId, pending.signalId);
+        if (action._tag === "stop") yield* stopDiscussionTurn(runId, turn);
+        return;
       }
       const address = { runId, wait: discussionMessageStep(turn) };
       const id = WorkflowStore.jsonText(["discussion", runId, turn, action.id]);
@@ -1461,7 +1488,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           if (Number(match[1]) === 0) return first.chat?.visibility === "independent";
           const post = steps.find((step) => step.name === discussionMessageStep(Number(match[1])));
           if (!post?.result_json) return false;
-          const message = decodeDiscussionMessage(WorkflowStore.jsonValue(post.result_json));
+          const message = decodeDiscussionMessage(post.result_json);
           return Option.isSome(message) && message.value.visibility === "independent";
         },
         (key) => {
@@ -1470,10 +1497,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           if (!match || Number(match[1] ?? match[2]) >= turn) return false;
           const step = steps.find((item) => item.name === key);
           if (!step?.result_json || step.status !== "completed") return false;
+          if (match[2]) return Option.isSome(decodeDiscussionMessage(step.result_json));
           const value = WorkflowStore.jsonValue(step.result_json);
-          return match[2]
-            ? Option.isSome(decodeDiscussionMessage(value))
-            : typeof value === "string" && !!value.trim() && value.trim() !== "[[PASS]]";
+          return typeof value === "string" && !!value.trim() && value.trim() !== "[[PASS]]";
         },
       );
       if (problem) return yield* new WorkflowInputError({ problem });
@@ -1489,7 +1515,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       const message = action.message.materials?.attachments.length
         ? { ...action.message, materials: yield* retainMaterials(runId, action.message.materials) }
         : action.message;
-      if (pending) yield* store.mailDelete(pending.signalId);
+      if (pending) yield* discardDiscussionMail(runId, pending.signalId);
       if (!waiting && action.interrupt) yield* stopDiscussionTurn(runId, turn - 1);
       // A discussion wait is unique per turn. Its durable mail bridges the last reply and wait opening.
       const delivered = yield* signalWait(
@@ -1498,7 +1524,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         { id },
         waiting ? { questionToken: waiting.token } : "signal",
       );
-      if (delivered === "buffered") return;
+      if (delivered === "buffered") {
+        yield* PubSub.publish(store.changes, runId);
+        return;
+      }
       if (delivered !== "delivered" && !(yield* store.signalSeen(id))) {
         return yield* new WorkflowInputError({
           problem: "Another message arrived first. Check the latest messages.",
@@ -1752,9 +1781,14 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         row.workflow === DISCUSSION_WORKFLOW && row.input_json !== null
           ? decodeDiscussion(WorkflowStore.jsonValue(row.input_json))
           : Option.none();
+      const queued =
+        row.ended_at === null && Option.isSome(discussion) && discussion.value.mode === "chat"
+          ? yield* queuedDiscussion(runId, steps)
+          : undefined;
       return {
         run: toRun(row),
         ...(Option.isSome(discussion) ? { discussion: discussion.value } : {}),
+        ...(queued ? { queuedDiscussion: queued } : {}),
         references: yield* store.references(runId),
         questions: yield* questionsOf(yield* store.requestsOf([runId])),
         ...(children.length === 0 ? {} : { children: children.map(toRun) }),

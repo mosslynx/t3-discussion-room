@@ -1002,6 +1002,7 @@ const openChat = Effect.fn("openChat")(function* (message: DiscussionMessage) {
     { idempotencyKey: "chat" },
   );
   return {
+    runId,
     ready: (turn: number) => workflows.waitFor(runId, (row) => row.detail === `message-${turn}`),
     send: (turn: number, message: DiscussionMessage, id = String(turn), interrupt = false) =>
       workflows.updateDiscussion({
@@ -1226,12 +1227,83 @@ it.effect(
 );
 
 it.effect(
-  "discussion queues one message through follow-ups, cancels it on stop and replaces it on interrupt",
+  "discussion inherits a published answer in a DM and only explicitly shared answers in a group",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, take, end } = yield* discussionRuntime();
+      yield* Effect.gen(function* () {
+        const { ready, send, cancel } = yield* openChat({
+          ...sharedPost,
+          visibility: "independent",
+          recipients: [0, 1, 2],
+        });
+        const [a, b, c] = yield* take(3);
+        yield* end(a!, "answer-A");
+        yield* end(b!, "answer-B");
+        yield* end(c!, "answer-C");
+        yield* ready(1);
+        yield* send(1, {
+          ...sharedPost,
+          question: "publish C",
+          shares: [c!.origin.step],
+          shareOnly: true,
+        });
+        yield* ready(2);
+        yield* send(2, {
+          ...sharedPost,
+          visibility: "single",
+          recipients: [2],
+          question: "private C",
+        });
+        const direct = yield* Queue.take(starts);
+        assert.deepStrictEqual(direct.launch?.forkFrom, {
+          threadId: c!.origin.step,
+          turnId: c!.key,
+        });
+        assert.include(direct.prompt, "publish C");
+        assert.notInclude(direct.prompt, "answer-");
+        yield* end(direct, "private reply");
+        yield* ready(3);
+        yield* send(3, {
+          ...sharedPost,
+          visibility: "group",
+          audience: [0, 1],
+          question: "compare",
+          shares: [a!.origin.step],
+        });
+        const [shared, unshared] = yield* take(2);
+        assert.deepStrictEqual(shared!.launch?.forkFrom, {
+          threadId: a!.origin.step,
+          turnId: a!.key,
+        });
+        assert.notInclude(shared!.prompt, "answer-A");
+        assert.isUndefined(unshared!.thread);
+        assert.isUndefined(unshared!.launch?.forkFrom);
+        assert.include(unshared!.prompt, "answer-A");
+        for (const item of [shared!, unshared!]) {
+          assert.include(item.prompt, "answer-C");
+          assert.notInclude(item.prompt, "answer-B");
+          assert.notInclude(item.prompt, "private");
+          yield* end(item, "done");
+        }
+        yield* ready(4);
+        yield* cancel;
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "discussion notifies watchers when a queued message is withdrawn, delivered, stopped or replaced",
   () =>
     Effect.gen(function* () {
       const { runtime, starts, end, interrupted, stopImmediately } = yield* discussionRuntime();
       yield* Effect.gen(function* () {
-        const { ready, send, stop, cancel } = yield* openChat({
+        const workflows = yield* Workflows.Workflows;
+        const { runId, ready, send, stop, cancel } = yield* openChat({
           ...sharedPost,
           recipients: [0],
           automatic: true,
@@ -1255,7 +1327,28 @@ it.effect(
           },
         } as const;
         assert.isTrue(Result.isFailure(yield* Effect.result(send(2, queued))));
+        const queuedQuestions = yield* workflows.watch.pipe(
+          Stream.mapEffect(() => workflows.get(runId)),
+          Stream.map((detail) => detail.queuedDiscussion?.message.question ?? null),
+          Stream.changes,
+          Stream.toPull,
+        );
+        assert.deepStrictEqual(yield* queuedQuestions, [null]);
+        yield* send(1, sharedPost, "draft");
+        assert.deepStrictEqual(yield* queuedQuestions, [sharedPost.question]);
+        const dequeue = (turn: number) =>
+          workflows.updateDiscussion({ runId, turn, action: { _tag: "dequeue" } });
+        yield* dequeue(2);
+        assert.deepStrictEqual((yield* workflows.get(runId)).queuedDiscussion, {
+          turn: 1,
+          message: sharedPost,
+        });
+        yield* dequeue(1);
+        assert.deepStrictEqual(yield* queuedQuestions, [null]);
+        yield* dequeue(1);
+        assert.notProperty(yield* workflows.get(runId), "queuedDiscussion");
         yield* send(1, queued);
+        assert.deepStrictEqual(yield* queuedQuestions, ["queued"]);
         yield* send(1, queued);
         assert.isTrue(Result.isFailure(yield* Effect.result(send(1, queued, "other"))));
         assert.equal(interrupted.size, 0);
@@ -1264,8 +1357,13 @@ it.effect(
         const peer = yield* Queue.take(starts);
         assert.equal(peer.origin.step, "reply-0-1-1");
         assert.notInclude(peer.prompt, "queued");
+        const pending = (yield* workflows.get(runId)).queuedDiscussion;
+        assert.equal(pending?.turn, 1);
+        assert.equal(pending?.message.materials?.attachments[0]?.id, "retained-queued");
         yield* end(peer, "peer answer");
         const next = yield* Queue.take(starts);
+        assert.deepStrictEqual(yield* queuedQuestions, [null]);
+        assert.notProperty(yield* workflows.get(runId), "queuedDiscussion");
         assert.equal(next.origin.step, "reply-1-0-0");
         assert.include(next.prompt, "peer answer");
         assert.equal(next.materials?.attachments[0]?.id, "retained-queued");
@@ -1273,18 +1371,24 @@ it.effect(
         yield* send(1, queued);
         assert.isTrue(Result.isFailure(yield* Effect.result(send(1, queued, "stale"))));
         yield* send(2, queued);
+        assert.deepStrictEqual(yield* queuedQuestions, ["queued"]);
+        assert.equal((yield* workflows.get(runId)).queuedDiscussion?.turn, 2);
         stopImmediately.add(next.key);
         yield* stop(1);
+        assert.deepStrictEqual(yield* queuedQuestions, [null]);
         yield* ready(2);
+        assert.notProperty(yield* workflows.get(runId), "queuedDiscussion");
         assert.isTrue(interrupted.has(next.key));
         assert.equal(yield* Queue.size(starts), 0);
         yield* send(2, { ...queued, question: "keep" }, "new");
         const active = yield* Queue.take(starts);
-        stopImmediately.add(active.key);
         yield* send(3, { ...queued, question: "discard" });
+        assert.deepStrictEqual(yield* queuedQuestions, ["discard"]);
         const urgent = { ...queued, question: "urgent" };
         yield* send(3, urgent, "replace", true);
+        assert.deepStrictEqual(yield* queuedQuestions, ["urgent"]);
         yield* send(3, urgent, "replace", true);
+        yield* end(active, "", "stopped");
         const replacement = yield* Queue.take(starts);
         assert.isTrue(interrupted.has(active.key));
         assert.include(replacement.prompt, "urgent");

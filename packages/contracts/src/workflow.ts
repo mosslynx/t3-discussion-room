@@ -74,6 +74,7 @@ export const DiscussionAction = Schema.Struct({
       message: DiscussionMessage,
       interrupt: Schema.optionalKey(Schema.Boolean),
     }),
+    Schema.TaggedStruct("dequeue", {}),
     Schema.TaggedStruct("stop", {}),
   ]),
 });
@@ -461,6 +462,9 @@ export const WorkflowRunDetail = Schema.Struct({
   run: WorkflowRun,
   /** Only the built-in discussion exposes its question and participants, never arbitrary workflow payloads. */
   discussion: Schema.optional(DiscussionInput),
+  queuedDiscussion: Schema.optional(
+    Schema.Struct({ turn: NonNegativeInt, message: DiscussionMessage }),
+  ),
   steps: Schema.Array(WorkflowStep),
   references: Schema.Array(WorkflowRunReference),
   /** The questions it has open, for a run the list leaves out. Absent from an older server. */

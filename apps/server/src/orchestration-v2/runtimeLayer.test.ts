@@ -31,6 +31,7 @@ import {
   CheckpointId,
   CheckpointRef,
   CommandId,
+  DISCUSSION_WORKFLOW,
   EnvironmentId,
   EventId,
   MessageId,
@@ -92,6 +93,15 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
 import * as EventStore from "./EventStore.ts";
+import {
+  makeProviderSession,
+  makeProviderThread,
+  makeRun,
+  makeThread,
+  providerThreadUpdatedEvent,
+  runEvent,
+  threadCreatedEvent,
+} from "../../testkit/PersistenceFixtures.ts";
 import * as ProjectionReplay from "../../testkit/ProjectionReplay.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
@@ -4181,7 +4191,16 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
 });
 
 const layerWorkflowAgentThreadsDependencies = Layer.mergeAll(
-  layerThreadLaunchBase,
+  layerThreadLaunchBase.pipe(
+    Layer.updateService(GitWorkflow.GitWorkflowService, (git) => ({
+      ...git,
+      hasCommit: () => Effect.succeed(true),
+      createWorktree: ({ newRefName, refName }) =>
+        Effect.succeed({
+          worktree: { path: `/tmp/${newRefName}`, refName: newRefName ?? refName },
+        }),
+    })),
+  ),
   ThreadIssueService.layer,
   PeerMcpClient.layer.pipe(Layer.provideMerge(PeerLinks.layer)),
 ).pipe(
@@ -4219,6 +4238,98 @@ const layerWorkflowAgentThreads = workflowThreadsWithFiles.pipe(
 );
 
 it.layer(layerSharedApplicationDataPlaneTest)("workflow agent replies", (it) => {
+  it.effect.each([true, false])(
+    "a discussion branch uses the source session's native fork capability (canForkThread=%s)",
+    (canForkThread) =>
+      Effect.gen(function* () {
+        const key = `discussion-fork-${canForkThread}`;
+        const projectId = ProjectId.make(key);
+        yield* (yield* ProjectService.ProjectService).create({
+          commandId: CommandId.make(`${key}:project`),
+          projectId,
+          title: "Discussion",
+          workspaceRoot: `/tmp/${key}`,
+        });
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make(`${key}:source`);
+        const session = makeProviderSession(ProviderSessionId.make(key), now, {
+          capabilities: {
+            ...CodexProviderCapabilities,
+            threads: { ...CodexProviderCapabilities.threads, canForkThread },
+          },
+        });
+        const source = makeProviderThread(threadId, ProviderThreadId.make(key), now, {
+          providerSessionId: session.id,
+          nativeThreadRef: { driver, nativeId: key, strength: "strong" },
+        });
+        const run = makeRun(threadId, RunId.make(`${key}:turn`), now, {
+          providerThreadId: source.id,
+        });
+        const origin = { runId: key, workflow: DISCUSSION_WORKFLOW, step: "reply-1-0-0" };
+        const workflowRun = {
+          ...origin,
+          environmentId: EnvironmentId.make("runtime-layer-test"),
+          discussion: true,
+        } as const;
+        yield* (yield* EventSink.EventSinkV2).write({
+          events: [
+            threadCreatedEvent(
+              `${key}:created`,
+              makeThread(threadId, now, {
+                projectId,
+                activeProviderThreadId: source.id,
+                workflowRun: { ...workflowRun, step: "reply-0-0-0" },
+              }),
+            ),
+            {
+              id: EventId.make(`${key}:attached`),
+              type: "provider-session.attached",
+              threadId,
+              driver,
+              occurredAt: now,
+              payload: session,
+            },
+            providerThreadUpdatedEvent(`${key}:provider`, source),
+            runEvent(`${key}:completed`, "run.created", run),
+          ],
+        });
+        const branch = yield* (yield* WorkflowAgents).start({
+          key: `${key}/${origin.step}/0`,
+          origin,
+          title: "Private reply",
+          prompt: "Delta only",
+          model: modelSelection,
+          project: projectId,
+          outputSchema: undefined,
+          environment: undefined,
+          thread: undefined,
+          launch: {
+            discussion: true,
+            workspace: { type: "worktree", baseRef: "main" },
+            forkFrom: { threadId, turnId: run.id },
+            forkFallback: () => ({ brief: "Full transcript" }),
+          },
+        });
+        const projection = yield* (yield* Orchestrator.OrchestratorV2).getThreadProjection(
+          ThreadId.make(branch.threadId),
+        );
+        assert.deepEqual(projection.thread.workflowRun, workflowRun);
+        assert.isTrue(projection.thread.lineage.workflowStep);
+        assert.equal(projection.thread.lineage.parentThreadId, canForkThread ? threadId : null);
+        assert.deepEqual(
+          projection.thread.forkedFrom,
+          canForkThread ? { type: "run", threadId, runId: run.id } : null,
+        );
+        if (canForkThread) {
+          assert.equal(projection.providerThreads[0]?.forkedFrom?.providerThreadId, source.id);
+        }
+        assert.equal(
+          projection.messages.find((message) => message.runId === branch.turnId)?.text,
+          canForkThread ? "Delta only" : "Full transcript",
+        );
+      }).pipe(Effect.provide(layerWorkflowAgentThreads)),
+  );
+
   it.effect("a discussion launch persists its restriction and refuses a linked environment", () =>
     Effect.gen(function* () {
       const projects = yield* ProjectService.ProjectService;
