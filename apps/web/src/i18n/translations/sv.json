@@ -23630,6 +23630,7 @@
     ]
   ],
   "6b767525cb1a2892": "Back to discussion",
+  "9b8e914f5ae7368e": ["Visa tidigare (", ["count"], ")"],
   "e71cee31bd5dc76c": ["Independent answer · ", ["name"], " only"],
   "0170e63aa6514982": ["Private chat with ", ["name"]],
   "e01655e7cacfa468": ["Compact context for ", ["name"]],
@@ -23671,6 +23672,7 @@
   "06ea74ce486a8251": ["Completed ", ["_gt_1"], " / ", ["_gt_2"]],
   "f65edcbdf432c929": "Fri diskussion",
   "5602d61816870977": "Inget svar",
+  "23787bb015adfed5": "Ärvd kontext ovan · meddelanden nedan förblir privata",
   "bded7ad56055f68d": "This view inherits the context shown above. Messages here stay private to you and the selected members and will not flow back into the public discussion.",
   "68a8714bc38a2766": "No prior context inherited yet. Messages here stay private to you and the selected members and will not flow back into the public discussion.",
   "d805b7647f42a559": "Independent answers",

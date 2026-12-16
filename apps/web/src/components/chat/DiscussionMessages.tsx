@@ -1,4 +1,5 @@
 import {
+  DISCUSSION_PASS,
   type DiscussionInput,
   type DiscussionMessage,
   discussionMessageStep,
@@ -11,6 +12,7 @@ import {
 import { part, plural, T, useGT } from "gt-react";
 import {
   Columns2Icon,
+  GitBranchIcon,
   ListIcon,
   LockKeyholeIcon,
   MessagesSquareIcon,
@@ -72,6 +74,8 @@ export const discussionIcons = {
   public: MessagesSquareIcon,
   group: UsersIcon,
 };
+
+const BRANCH_CONTEXT_RECENT_LIMIT = 3;
 
 function DiscussionUserBubble({
   rowId,
@@ -239,6 +243,10 @@ export function DiscussionMessages({
   const [cardOpen, setCardOpen] = useState<ReadonlyMap<number, boolean>>(() => new Map());
   const [expandedReplies, setExpandedReplies] = useState<ReadonlySet<string>>(() => new Set());
   const [compareTurns, setCompareTurns] = useState<ReadonlySet<number>>(() => new Set());
+  const [openContextScopes, setOpenContextScopes] = useState<ReadonlySet<string>>(() => new Set());
+  const [expandedAllContextScopes, setExpandedAllContextScopes] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const [lastRevealedKey, setLastRevealedKey] = useState<string | null>(null);
   const follow = useRef(true);
   const lastTop = useRef(0);
@@ -380,6 +388,17 @@ export function DiscussionMessages({
   }, [syncScrollToBottom]);
 
   const branchContext = discussionBranchContext(allTimeline, audience);
+  const contextScopeKey = `${data.run.runId}:${activeScope}`;
+  const isBranchContextOpen = branchContext.length > 0 && openContextScopes.has(contextScopeKey);
+  const isAllBranchContextExpanded = expandedAllContextScopes.has(contextScopeKey);
+  const hiddenBranchContextCount =
+    !isAllBranchContextExpanded && branchContext.length > BRANCH_CONTEXT_RECENT_LIMIT
+      ? branchContext.length - BRANCH_CONTEXT_RECENT_LIMIT
+      : 0;
+  const visibleBranchContext =
+    hiddenBranchContextCount > 0
+      ? branchContext.slice(-BRANCH_CONTEXT_RECENT_LIMIT)
+      : branchContext;
   const publicContextCount = branchContext.filter((item) => item.kind === "public").length;
   const independentContextCount = branchContext.length - publicContextCount;
   const privateMemberName =
@@ -408,6 +427,26 @@ export function DiscussionMessages({
               other: part`Inherited context (${{ count: publicContextCount }} public rounds)`,
             },
           )}`;
+
+  const toggleBranchContext = () => {
+    if (!isBranchContextOpen) follow.current = false;
+    setOpenContextScopes((previous) => {
+      const next = new Set(previous);
+      if (next.has(contextScopeKey)) next.delete(contextScopeKey);
+      else next.add(contextScopeKey);
+      return next;
+    });
+  };
+
+  const showAllBranchContext = () => {
+    follow.current = false;
+    setExpandedAllContextScopes((previous) => {
+      if (previous.has(contextScopeKey)) return previous;
+      const next = new Set(previous);
+      next.add(contextScopeKey);
+      return next;
+    });
+  };
 
   const openDetailsPanel = () => {
     if (!detailsThreadRef) return;
@@ -554,67 +593,144 @@ export function DiscussionMessages({
           <MarkdownFindContext value={findActive}>
             <div className="flex min-h-full w-full min-w-0 flex-col gap-6 py-4">
               {audience !== null && branchContext.length > 0 ? (
-                <details className="mx-auto w-full min-w-0 max-w-(--chat-content-max-width) rounded-lg border border-border/60 bg-muted/20 px-3 py-2 text-sm">
-                  <summary className="cursor-pointer text-xs text-muted-foreground">
-                    {branchContextSummary}
-                  </summary>
-                  <div className="mt-2 grid max-h-64 gap-3 overflow-y-auto border-l pl-3 text-xs text-muted-foreground">
-                    {branchContext.map(({ kind, turn, message, replies }) => (
-                      <div
-                        key={turn}
-                        className="space-y-1.5 border-b pb-2 last:border-b-0 last:pb-0"
-                      >
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="inline-flex items-center gap-1 rounded-md border border-border/60 bg-background/70 px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
-                            {kind === "independent" ? (
-                              <Columns2Icon className="size-3 shrink-0" aria-hidden />
-                            ) : (
-                              <MessagesSquareIcon className="size-3 shrink-0" aria-hidden />
-                            )}
-                            {kind === "independent"
-                              ? gt`Independent answer · ${{ name: privateMemberName }} only`
-                              : gt`Public discussion`}
-                          </span>
-                        </div>
-                        <div>
-                          <div className="font-medium text-foreground/85">{gt`You`}</div>
-                          <div className="whitespace-pre-wrap text-foreground/85" dir="auto">
-                            {byId.get(discussionMessageStep(turn))?.text ?? message.question}
-                          </div>
-                        </div>
-                        {replies.map(({ member, step, name }) =>
-                          typeof step?.result === "string" && step.result.trim() ? (
-                            <div key={name} className="mt-1">
-                              <span className="font-medium text-foreground/85">
-                                {members[member]?.name}
-                              </span>
-                              <ChatMarkdown
-                                text={step.result}
-                                cwd={undefined}
-                                className="mt-0.5 text-xs leading-relaxed text-foreground/85"
-                              />
-                            </div>
-                          ) : null,
-                        )}
-                      </div>
-                    ))}
+                <div className="mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) flex-col gap-5">
+                  <div className="flex w-full min-w-0 items-center gap-3">
+                    <div className="h-px flex-1 bg-border/60" aria-hidden />
+                    <button
+                      type="button"
+                      aria-expanded={isBranchContextOpen}
+                      className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-full border border-border/60 bg-muted/30 px-3 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                      onClick={toggleBranchContext}
+                    >
+                      <GitBranchIcon className="size-3.5 shrink-0" aria-hidden />
+                      <span className="truncate">{branchContextSummary}</span>
+                      {isBranchContextOpen ? (
+                        <ChevronDownIcon className="size-3.5 shrink-0" aria-hidden />
+                      ) : (
+                        <ChevronRightIcon className="size-3.5 shrink-0" aria-hidden />
+                      )}
+                    </button>
+                    <div className="h-px flex-1 bg-border/60" aria-hidden />
                   </div>
-                </details>
+                  {isBranchContextOpen ? (
+                    <>
+                      {hiddenBranchContextCount > 0 ? (
+                        <div className="flex justify-center">
+                          <Button size="xs" variant="ghost-muted" onClick={showAllBranchContext}>
+                            {gt`Show earlier (${{ count: hiddenBranchContextCount }})`}
+                          </Button>
+                        </div>
+                      ) : null}
+                      <div className="mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) flex-col gap-5 opacity-80">
+                        {visibleBranchContext.map(({ kind, turn, message, replies }) => {
+                          const completedReplies = replies.filter(
+                            (reply) =>
+                              reply.step?.status === "completed" &&
+                              typeof reply.step.result === "string" &&
+                              reply.step.result.trim().length > 0 &&
+                              reply.step.result.trim() !== DISCUSSION_PASS,
+                          );
+                          return (
+                            <div key={turn} className="flex min-w-0 flex-col gap-4">
+                              <div className="ml-auto w-fit max-w-[85%] space-y-1">
+                                <div className="flex items-center justify-end gap-1 text-2xs text-muted-foreground/80">
+                                  {kind === "independent" ? (
+                                    <Columns2Icon className="size-3 shrink-0" aria-hidden />
+                                  ) : (
+                                    <MessagesSquareIcon className="size-3 shrink-0" aria-hidden />
+                                  )}
+                                  <span>
+                                    {kind === "independent"
+                                      ? gt`Independent answer · ${{ name: privateMemberName }} only`
+                                      : gt`Public discussion`}
+                                  </span>
+                                </div>
+                                <div
+                                  dir="auto"
+                                  className="rounded-2xl bg-message/70 px-4 py-2.5 text-sm leading-relaxed wrap-anywhere whitespace-pre-wrap text-message-foreground/90"
+                                >
+                                  {byId.get(discussionMessageStep(turn))?.text ?? message.question}
+                                </div>
+                              </div>
+                              {completedReplies.map(({ member, step, name }) => {
+                                const author = members[member];
+                                if (!author || typeof step?.result !== "string") return null;
+                                const provider = providers.find(
+                                  (item) => item.instanceId === author.instanceId,
+                                );
+                                const model = message.models[member]?.model ?? author.model;
+                                const modelName =
+                                  options
+                                    .get(author.instanceId)
+                                    ?.find((option) => option.slug === model)?.name ?? model;
+                                return (
+                                  <article key={name} className="flex items-start gap-2.5 text-sm">
+                                    {provider ? (
+                                      <ProviderInstanceIcon
+                                        {...provider}
+                                        className="mt-0.5 size-4 shrink-0"
+                                        iconClassName="size-4"
+                                      />
+                                    ) : (
+                                      <MessagesSquareIcon
+                                        className="mt-0.5 size-4 shrink-0 text-muted-foreground"
+                                        aria-hidden
+                                      />
+                                    )}
+                                    <div className="min-w-0 flex-1 space-y-1">
+                                      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                                        <span className="font-medium text-foreground/90">
+                                          {author.name}
+                                        </span>
+                                        <span className="text-xs wrap-anywhere text-muted-foreground">
+                                          {modelName}
+                                        </span>
+                                      </div>
+                                      <ChatMarkdown
+                                        text={step.result}
+                                        cwd={undefined}
+                                        className="text-sm leading-relaxed text-foreground/85"
+                                      />
+                                    </div>
+                                  </article>
+                                );
+                              })}
+                            </div>
+                          );
+                        })}
+                      </div>
+                      <div className="flex w-full min-w-0 items-center gap-3">
+                        <div className="h-px flex-1 bg-border/60" aria-hidden />
+                        <span className="inline-flex min-w-0 items-center gap-1.5 text-2xs text-muted-foreground/80">
+                          <LockKeyholeIcon className="size-3 shrink-0" aria-hidden />
+                          <span className="truncate">
+                            <T>Inherited context above · messages below stay private</T>
+                          </span>
+                        </span>
+                        <div className="h-px flex-1 bg-border/60" aria-hidden />
+                      </div>
+                    </>
+                  ) : null}
+                </div>
               ) : null}
-              {audience !== null && viewTimeline.length === 0 ? (
-                <p className="mx-auto w-full min-w-0 max-w-(--chat-content-max-width) rounded-lg border border-dashed px-3 py-3 text-xs text-muted-foreground">
-                  {branchContext.length > 0 ? (
-                    <T>
-                      This view inherits the context shown above. Messages here stay private to you
-                      and the selected members and will not flow back into the public discussion.
-                    </T>
-                  ) : (
-                    <T>
-                      No prior context inherited yet. Messages here stay private to you and the
-                      selected members and will not flow back into the public discussion.
-                    </T>
-                  )}
-                </p>
+              {audience !== null && viewTimeline.length === 0 && !isBranchContextOpen ? (
+                <div className="mx-auto flex w-full max-w-md flex-col items-center gap-1.5 py-8 text-center text-xs text-muted-foreground">
+                  <LockKeyholeIcon className="size-4 text-muted-foreground/60" aria-hidden />
+                  <p className="leading-relaxed">
+                    {branchContext.length > 0 ? (
+                      <T>
+                        This view inherits the context shown above. Messages here stay private to
+                        you and the selected members and will not flow back into the public
+                        discussion.
+                      </T>
+                    ) : (
+                      <T>
+                        No prior context inherited yet. Messages here stay private to you and the
+                        selected members and will not flow back into the public discussion.
+                      </T>
+                    )}
+                  </p>
+                </div>
               ) : null}
               {timeline.map(({ turn, message, replies }) => {
                 const Icon = discussionIcons[message.visibility];
