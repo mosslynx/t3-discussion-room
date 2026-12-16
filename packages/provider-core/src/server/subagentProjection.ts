@@ -336,6 +336,32 @@ export function subagentResultForRun(
   return result;
 }
 
+/** For peer discussion, never substitute a task summary, progress update or model note. */
+export function finalAssistantTextForRun(
+  projection: Pick<OrchestrationV2ThreadProjection, "messages" | "turnItems">,
+  run: OrchestrationV2Run,
+) {
+  if (run.status !== "completed" || subagentStopNotice(projection, run) !== undefined)
+    return undefined;
+  let last: Extract<OrchestrationV2TurnItem, { readonly type: "assistant_message" }> | undefined;
+  for (const item of projection.turnItems) {
+    if (
+      item.runId === run.id &&
+      item.type === "assistant_message" &&
+      item.delivery !== "async" &&
+      (item.phase === undefined || item.phase === "final_answer") &&
+      (last === undefined || item.ordinal > last.ordinal)
+    )
+      last = item;
+  }
+  if (last === undefined || last.status !== "completed" || last.streaming) return undefined;
+  const message = projection.messages.find((candidate) => candidate.id === last.messageId);
+  if (message === undefined) return last.text;
+  if (message.role !== "assistant" || message.runId !== run.id || message.streaming)
+    return undefined;
+  return message.text;
+}
+
 function resultOfRun(
   projection: Pick<OrchestrationV2ThreadProjection, "messages" | "turnItems" | "providerTurns">,
   run: OrchestrationV2Run,

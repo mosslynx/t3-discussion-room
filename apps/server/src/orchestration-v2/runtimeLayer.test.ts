@@ -4206,7 +4206,10 @@ const layerWorkflowAgentThreadsDependencies = Layer.mergeAll(
   Layer.provide(Layer.mergeAll(NodeCrypto.layer, NodeServices.layer, layerServerConfig)),
 );
 
-const layerWorkflowAgentThreads = WorkflowAgentThreads.layer.pipe(
+const workflowThreadsWithFiles = WorkflowAgentThreads.layer.pipe(
+  Layer.provide(Layer.merge(NodeServices.layer, layerServerConfig)),
+);
+const layerWorkflowAgentThreads = workflowThreadsWithFiles.pipe(
   Layer.provide(
     Layer.mergeAll(
       layerWorkflowAgentThreadsDependencies,
@@ -4216,6 +4219,48 @@ const layerWorkflowAgentThreads = WorkflowAgentThreads.layer.pipe(
 );
 
 it.layer(layerSharedApplicationDataPlaneTest)("workflow agent replies", (it) => {
+  it.effect("a discussion launch persists its restriction and refuses a linked environment", () =>
+    Effect.gen(function* () {
+      const projects = yield* ProjectService.ProjectService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projectId = ProjectId.make("workflow-discussion");
+      yield* projects.create({
+        commandId: CommandId.make("discussion:project"),
+        projectId,
+        title: "Discussion",
+        workspaceRoot: "/tmp/workflow-discussion",
+      });
+      const input = {
+        key: "run/first-0/0",
+        origin: { runId: "run", workflow: "discussion", step: "first-0" },
+        title: "Discussion",
+        prompt: "First question",
+        model: modelSelection,
+        project: projectId,
+        launch: { discussion: true, runtimeMode: "approval-required" },
+        outputSchema: undefined,
+        environment: undefined,
+        thread: undefined,
+      } as const;
+      const agents = yield* WorkflowAgents;
+      const linked = yield* agents.start({ ...input, environment: "elsewhere" }).pipe(Effect.flip);
+      assert.include(linked.reason, "local project");
+      const turn = yield* agents.start(input);
+      const shell = yield* orchestrator.getThreadShell(ThreadId.make(turn.threadId));
+      assert.isTrue(shell?.workflowRun?.discussion);
+      const refused = yield* agents
+        .start({
+          ...input,
+          key: "run/second-0/0",
+          launch: undefined,
+          thread: turn.threadId,
+          outputSchema: { type: "string" },
+        })
+        .pipe(Effect.flip);
+      assert.include(refused.reason, "structured output");
+    }).pipe(Effect.provide(layerWorkflowAgentThreads)),
+  );
+
   it.effect("collects a step's reply without reading the rest of its thread", () =>
     Effect.gen(function* () {
       const projects = yield* ProjectService.ProjectService;
@@ -4434,7 +4479,7 @@ it.layer(layerSharedApplicationDataPlaneTest)("workflow agent replies", (it) => 
         yield* Deferred.await(gaveUp);
       }).pipe(
         Effect.provide(
-          WorkflowAgentThreads.layer.pipe(
+          workflowThreadsWithFiles.pipe(
             Layer.provide(Layer.mergeAll(layerWorkflowAgentThreadsDependencies, hungTracker)),
           ),
         ),

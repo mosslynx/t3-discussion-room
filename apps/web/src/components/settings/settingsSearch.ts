@@ -1262,6 +1262,13 @@ const SETTINGS_SEARCH_ITEMS = [
     providerSettingsOnly: true,
   },
   {
+    id: "provider-proxies",
+    title: msg("Provider network proxies"),
+    to: "/settings/providers",
+    searchTerms: [msg("proxy Clash static route SOCKS5 network")],
+    providerSettingsOnly: true,
+  },
+  {
     id: "text-generators",
     title: msg("Text generators"),
     to: "/settings/providers",

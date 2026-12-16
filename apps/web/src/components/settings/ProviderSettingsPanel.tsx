@@ -27,6 +27,7 @@ import {
   type ProjectId,
   type ProviderInstanceConfig,
   type ProviderInstanceId,
+  type ProviderProxyRoute,
   type ServerProvider,
   resolveEnvironmentMachineKind,
   resolveProjectProviderInstanceEnabled,
@@ -107,6 +108,7 @@ import { ProviderInstanceCard } from "./ProviderInstanceCard";
 import { useSecretSources } from "./SecretSourceInput";
 import { TextGeneratorsSettings } from "./TextGeneratorsSettings";
 import { UsageProviderSettings } from "./UsageProviderSettings";
+import { ProviderProxySettings } from "./ProviderProxySettings";
 import { ProviderSetupSection, readAntigravityAuthMethod } from "./ProviderSetupSection";
 import { ProviderAuthenticationSection } from "./ProviderAuthenticationSection";
 import { CodexSetupSection, CodexManagedRuntimeFields } from "./CodexSetupSection";
@@ -387,6 +389,7 @@ function ProviderSettingsPanelContent(target: ProviderSettingsTarget) {
       !target.scoped &&
       (searchTargetId === searchableSetting("provider-health-check-interval").id ||
         searchTargetId === searchableSetting("provider-auto-update").id ||
+        searchTargetId === searchableSetting("provider-proxies").id ||
         searchTargetId === searchableSetting("usage-providers").id) &&
       !selectedEnvironmentCanRenderSettings &&
       searchableEnvironmentId !== undefined
@@ -835,6 +838,7 @@ export function EnvironmentProviderSettings({
     textGenerationModelSelection?: Parameters<
       typeof buildProviderInstanceUpdatePatch
     >[0]["textGenerationModelSelection"],
+    proxy?: ProviderProxyRoute,
   ) => {
     const { providerInstances: _providerInstances, ...patch } = buildProviderInstanceUpdatePatch({
       settings,
@@ -844,7 +848,9 @@ export function EnvironmentProviderSettings({
     });
     const result = await persistProviderInstance(
       { operation: "upsert", instanceId, instance: next },
-      patch,
+      proxy && next.proxyRoute
+        ? { ...patch, providerProxyRoutes: { [next.proxyRoute]: proxy } }
+        : patch,
     );
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       const error = squashAtomCommandFailure(result);
@@ -877,6 +883,7 @@ export function EnvironmentProviderSettings({
       instanceId: ProviderInstanceId,
       previous: ProviderInstanceConfig,
       next: ProviderInstanceConfig,
+      proxy?: ProviderProxyRoute,
     ) => {
       const isDisabling = next.enabled === false && resolveProviderInstanceEnabled(previous);
       const shouldClearTextGen =
@@ -887,6 +894,7 @@ export function EnvironmentProviderSettings({
         instanceId,
         next,
         shouldClearTextGen ? DEFAULT_UNIFIED_SETTINGS.textGenerationModelSelection : undefined,
+        proxy,
       );
     },
   );
@@ -1006,6 +1014,7 @@ export function EnvironmentProviderSettings({
       <ProviderInstanceRow
         key={row.instanceId}
         environmentId={environmentId}
+        proxyRoutes={settings.providerProxyRoutes}
         environmentLabel={environmentLabel}
         instanceId={row.instanceId}
         driver={row.driver}
@@ -1169,6 +1178,14 @@ export function EnvironmentProviderSettings({
         sources={settings.usageLimitSources}
         readOnly={readOnly}
       />
+      <ProviderProxySettings
+        key={`proxies:${environmentId}`}
+        environmentId={environmentId}
+        instances={settings.providerInstances}
+        routes={settings.providerProxyRoutes}
+        port={settings.providerProxyPort}
+        readOnly={readOnly || !canManageProviders}
+      />
 
       {/* The server drops text generators under a provider allow-list. */}
       {managedPolicy?.limits?.providers?.allowedDrivers === undefined ? (
@@ -1296,6 +1313,7 @@ interface ProviderInstanceRowActions {
     instanceId: ProviderInstanceId,
     previous: ProviderInstanceConfig,
     next: ProviderInstanceConfig,
+    proxy?: ProviderProxyRoute,
   ) => Promise<boolean>;
   readonly enableInstance: (
     instanceId: ProviderInstanceId,
@@ -1320,6 +1338,7 @@ const NO_MODELS: ReadonlyArray<string> = [];
 /** Stable props let this boundary return cached cards even when settings rebuild parent row elements. */
 function ProviderInstanceRow({
   environmentId,
+  proxyRoutes,
   environmentLabel,
   instanceId,
   driver,
@@ -1340,6 +1359,7 @@ function ProviderInstanceRow({
   actions,
 }: {
   readonly environmentId: EnvironmentId;
+  readonly proxyRoutes: UnifiedSettings["providerProxyRoutes"];
   readonly environmentLabel: string;
   readonly instanceId: ProviderInstanceId;
   readonly driver: ProviderDriverKind;
@@ -1404,6 +1424,7 @@ function ProviderInstanceRow({
   return (
     <ProviderInstanceCard
       environmentId={environmentId}
+      proxyRoutes={proxyRoutes}
       secretSources={secretSources}
       acpProjects={acpProjects}
       projectOverride={projectOverride}
@@ -1500,7 +1521,7 @@ function ProviderInstanceRow({
           />
         ) : null
       }
-      onUpdate={(next) => actions.updateInstance(instanceId, instance, next)}
+      onUpdate={(next, proxy) => actions.updateInstance(instanceId, instance, next, proxy)}
       onDelete={
         mode === "editor" && !isDefault
           ? () => actions.deleteInstance(instanceId, instance)

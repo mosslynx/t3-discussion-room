@@ -6,6 +6,7 @@ import {
   EasDeviceHostConfig,
   type ProviderInstanceConfig,
   type ProviderInstanceId,
+  ProviderProxyRoute,
   type ServerSettings,
   type SettingsSecretValue,
   SimlockDeviceHostConfig,
@@ -41,6 +42,7 @@ const providerSecretFields = new Map([
   ),
 ]);
 const usageLimitSecretFields = secretSettingsFields(UsageLimitSourceConfig);
+const proxySecretFields = secretSettingsFields(ProviderProxyRoute);
 const textGeneratorSecretFields = secretSettingsFields(TextGeneratorConfig);
 const voiceSecretFields = secretSettingsFields(CloudSpeechCredentials);
 const easDeviceHostSecretFields = secretSettingsFields(EasDeviceHostConfig);
@@ -250,6 +252,16 @@ function mapSecretFieldGroups(
     ) as ServerSettings["cloudSpeechCredentials"],
     providerInstances,
     sourceControlHosts,
+    providerProxyRoutes: Object.fromEntries(
+      Object.entries(settings.providerProxyRoutes).map(([id, route]) => [
+        id,
+        mapFields(
+          route,
+          proxySecretFields,
+          (field) => `provider-proxy-${encode(id)}-${encode(field)}`,
+        ),
+      ]),
+    ) as ServerSettings["providerProxyRoutes"],
     usageLimitSources,
     textGenerators,
     easDeviceHosts,
@@ -331,6 +343,21 @@ export function withoutRedirectedSecrets(
   const simlockHosts = new Map(current.simlockDeviceHosts.map((host) => [host.id, host]));
   return {
     ...next,
+    providerProxyRoutes: Object.fromEntries(
+      Object.entries(next.providerProxyRoutes).map(([id, route]) => {
+        const stored = current.providerProxyRoutes[id];
+        if (!stored || (stored.host === route.host && stored.port === route.port))
+          return [id, route];
+        return [
+          id,
+          {
+            ...route,
+            username: kept(route.username, stored.username) ? "" : route.username,
+            password: kept(route.password, stored.password) ? "" : route.password,
+          },
+        ];
+      }),
+    ),
     providerInstances: Object.fromEntries(
       Object.entries(next.providerInstances).map(([instanceId, instance]) => {
         const fields = providerSecretDestinations.get(instance.driver);

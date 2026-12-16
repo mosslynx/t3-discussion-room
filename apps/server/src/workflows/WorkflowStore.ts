@@ -93,6 +93,7 @@ export interface StepRow {
   readonly attempts: number | bigint;
   readonly detail: string | null;
   readonly thread_id: string | null;
+  readonly turn_id: string | null;
   readonly environment_id: string | null;
   readonly result_json: string | null;
   readonly said: string | null;
@@ -379,6 +380,7 @@ export class WorkflowStore extends Context.Service<
     readonly signalSeen: (signalId: string) => Effect.Effect<boolean>;
     /** Counts one more arrival at `name` in this run and returns the count. */
     readonly mark: (runId: string, name: string) => Effect.Effect<number>;
+    readonly marked: (runId: string, name: string) => Effect.Effect<boolean>;
     /** The runs this one directly invoked. */
     readonly children: (
       runId: string,
@@ -455,6 +457,8 @@ export class WorkflowStore extends Context.Service<
       value: Schema.Json,
       /** What an agent said in closing, when its result is data and not that reply. */
       said?: string,
+      /** A discussion host reviews full replies before deciding whether to share them. */
+      keepFullReply?: boolean,
     ) => Effect.Effect<void>;
     /** Say something about a step that is under way, such as when its sleep ends. */
     readonly stepDetail: (runId: string, name: string, detail: string) => Effect.Effect<void>;
@@ -1363,6 +1367,13 @@ export const make = Effect.gen(function* () {
       `.pipe(Effect.orDie);
       return rows.length > 0;
     }),
+    marked: Effect.fn("WorkflowStore.marked")(function* (runId, name) {
+      const rows =
+        yield* sql`SELECT 1 FROM workflow_marks WHERE run_id = ${runId} AND name = ${name}`.pipe(
+          Effect.orDie,
+        );
+      return rows.length !== 0;
+    }),
     mark: Effect.fn("WorkflowStore.mark")(function* (runId, name) {
       const rows = yield* sql<{ count: number | bigint }>`
         INSERT INTO workflow_marks (run_id, name, count) VALUES (${runId}, ${name}, 1)
@@ -1602,17 +1613,20 @@ export const make = Effect.gen(function* () {
         total: Number(rows[0]?.total ?? 0),
       })),
     ),
-    stepResult: Effect.fn("WorkflowStore.stepResult")(function* (runId, name, value, said) {
-      const full = jsonText(value);
-      const kept = full.length <= STEP_RESULT_KEPT ? full : jsonText(stepResultCut(full));
-      const words = said?.trim() ?? "";
-      const keptSaid =
-        words === "" ? null : words.length <= STEP_RESULT_KEPT ? words : stepResultCut(words);
-      yield* sql`
+    stepResult: Effect.fn("WorkflowStore.stepResult")(
+      function* (runId, name, value, said, keepFullReply) {
+        const full = jsonText(value);
+        const kept =
+          keepFullReply || full.length <= STEP_RESULT_KEPT ? full : jsonText(stepResultCut(full));
+        const words = said?.trim() ?? "";
+        const keptSaid =
+          words === "" ? null : words.length <= STEP_RESULT_KEPT ? words : stepResultCut(words);
+        yield* sql`
         UPDATE workflow_steps SET result_json = ${kept}, said = ${keptSaid}
         WHERE run_id = ${runId} AND name = ${name}
       `.pipe(Effect.orDie);
-    }),
+      },
+    ),
     stepDetail: Effect.fn("WorkflowStore.stepDetail")(function* (runId, name, detail) {
       yield* write(
         runId,
@@ -1890,7 +1904,7 @@ export const make = Effect.gen(function* () {
       return yield* sql<StepRow>`
         SELECT s.name, s.kind,
                CASE WHEN back.seq IS NULL THEN s.status ELSE 'running' END AS status,
-               s.attempts, s.detail, s.thread_id, s.environment_id, s.result_json, s.said,
+               s.attempts, s.detail, s.thread_id, s.turn_id, s.environment_id, s.result_json, s.said,
                s.started_at, CASE WHEN back.seq IS NULL THEN s.ended_at END AS ended_at,
                CASE WHEN s.kind = 'queue' AND (s.status = 'running' OR back.seq IS NOT NULL) THEN (
                  SELECT COUNT(*) FROM workflow_pool_places me

@@ -75,12 +75,22 @@ export type ResolvedProviderInstanceEnvironment = ReadonlyArray<
 export const ProviderUsageAccess = Schema.Literals(["allowed", "denied"]);
 export type ProviderUsageAccess = typeof ProviderUsageAccess.Type;
 
+export const ProviderProxyRouteId = Schema.String.check(
+  Schema.isPattern(/^route-[a-z0-9-]{1,64}$/),
+);
+export const ProviderProxySelection = Schema.Union([
+  Schema.Literals(["front", "system"]),
+  ProviderProxyRouteId,
+]);
+export const isProviderProxyVariable = (name: string) => /^(?:https?|all)_proxy$/i.test(name);
+
 /** Drivers decode their own config; unknown-driver envelopes round-trip verbatim across versions. */
 export const ProviderInstanceConfig = Schema.Struct({
   driver: ProviderDriverKind,
   displayName: Schema.optional(TrimmedNonEmptyString),
   accentColor: Schema.optional(TrimmedNonEmptyString),
   environment: Schema.optionalKey(ProviderInstanceEnvironment),
+  proxyRoute: Schema.optionalKey(ProviderProxySelection),
   enabled: Schema.optionalKey(Schema.Boolean),
   usageAccess: Schema.optionalKey(ProviderUsageAccess),
   config: Schema.optionalKey(Schema.Unknown),

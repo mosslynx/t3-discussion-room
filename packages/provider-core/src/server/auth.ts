@@ -37,6 +37,7 @@ export interface ProviderAuthController {
     methodId?: string,
     returnUrl?: string,
     callbackMode?: "server" | "client",
+    localDesktop?: boolean,
   ) => Effect.Effect<ProviderAuthState, ProviderSetupError>;
   readonly complete: (
     ownerSessionId: string,

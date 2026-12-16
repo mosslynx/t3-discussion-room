@@ -1761,12 +1761,13 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
     Effect.gen(function* () {
       const registryContext = yield* Layer.build(layerSessionRegistry);
       const registry = Context.get(registryContext, McpSessionRegistry.McpSessionRegistry);
-      const issueFor = (name: string) =>
+      const issueFor = (name: string, toolsDisabled = false) =>
         registry
           .issue({
             threadId: ThreadId.make(`thread-${name}`),
             providerInstanceId: ProviderInstanceId.make("copilot"),
             capabilities: new Set(["orchestration", "device"]),
+            toolsDisabled,
           })
           .pipe(Effect.map((issued) => issued.config.authorizationHeader.slice("Bearer ".length)));
       const deferringToken = yield* issueFor("deferringToken");
@@ -1945,6 +1946,13 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
       const deferring = yield* session(deferringToken, "deferred");
       const proxying = yield* session(proxyToken, "deferred-proxy");
       const other = yield* session(otherToken);
+      const discussion = yield* session(yield* issueFor("discussion", true), "deferred-proxy");
+      expect(yield* discussion.listed).toEqual([]);
+      for (const name of ["delegate_task", "schedule_task", "tool_call", "tool_search"]) {
+        expect((yield* discussion.call(name, {})).error?.message).toContain(
+          `Tool '${name}' not found`,
+        );
+      }
       expect(yield* deferring.listed).toEqual(["delegate_task", "tool_search"]);
       expect(yield* proxying.listed).toEqual(["delegate_task", "tool_call", "tool_search"]);
       expect(yield* other.listed).toEqual([

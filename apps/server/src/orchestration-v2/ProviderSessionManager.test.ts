@@ -333,6 +333,7 @@ function makeThreadCreatedEvent(input: {
   readonly now: DateTime.Utc;
   readonly projectId?: ProjectId;
   readonly delegatedBy?: ThreadId;
+  readonly workflowRun?: OrchestrationV2AppThread["workflowRun"];
   readonly toolOverrides?: ThreadToolOverrides;
 }) {
   return Effect.gen(function* () {
@@ -375,6 +376,7 @@ function makeThreadCreatedEvent(input: {
       lastVisitedAt: null,
       deletedAt: null,
       ...(input.toolOverrides === undefined ? {} : { toolOverrides: input.toolOverrides }),
+      ...(input.workflowRun === undefined ? {} : { workflowRun: input.workflowRun }),
     };
     return {
       id: yield* input.idAllocator.allocate.event({ threadId: input.threadId }),
@@ -1918,6 +1920,7 @@ it.effect(
         assert.isDefined(token);
         const resolved = yield* registry.resolve(token!);
         assert.equal(resolved?.thread.threadId, threadId);
+        assert.isNotTrue(resolved?.thread.toolsDisabled);
         assert.deepEqual(
           resolved?.capabilities,
           new Set(["preview", "orchestration", "worktree", "pull-requests", "issues"]),
@@ -1940,6 +1943,48 @@ it.effect(
         ),
       );
     }),
+);
+
+it.effect("discussion threads keep their T3 tool restriction when reopened", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    yield* Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const registry = yield* McpSessionRegistry.McpSessionRegistry;
+      const sessions = yield* McpProviderSessions.McpProviderSessions;
+      const threadId = ThreadId.make("discussion-member");
+      yield* sink.write({
+        events: [
+          yield* makeThreadCreatedEvent({
+            idAllocator,
+            threadId,
+            now: yield* DateTime.now,
+            workflowRun: {
+              environmentId: EnvironmentId.make("here"),
+              runId: "run",
+              workflow: "discussion",
+              step: "first-0",
+              discussion: true,
+            },
+          }),
+        ],
+      });
+      for (let turn = 0; turn < 2; turn++) {
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+        const config = yield* sessions.read(threadId);
+        assert.isDefined(config);
+        const scope = yield* registry.resolve(config!.authorizationHeader.slice("Bearer ".length));
+        assert.isTrue(scope?.thread.toolsDisabled);
+        yield* manager.close(providerSessionId);
+      }
+    }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1_000 })));
+  }),
 );
 
 it.effect(

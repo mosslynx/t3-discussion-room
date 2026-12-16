@@ -18,6 +18,7 @@ import * as DateTime from "effect/DateTime";
 
 import {
   delegatedTaskProgress,
+  finalAssistantTextForRun,
   subagentResultForRun,
   makeSubagentConversationArtifacts,
   subagentThreadTitle,
@@ -389,6 +390,26 @@ it("orders a task's assistant messages by turn item, not by timestamps", () => {
   };
   const progress = message("progress", "Starting step 0.", 1);
   const report = message("report", "All steps passed.", 2);
+  if (
+    progress.turnItem.type !== "assistant_message" ||
+    report.turnItem.type !== "assistant_message"
+  ) {
+    throw new Error("Expected assistant items");
+  }
+  const commentary = { ...progress.turnItem, phase: "commentary" as const, ordinal: 3 };
+  const replies = {
+    messages: [progress.message, report.message],
+    turnItems: [commentary, report.turnItem],
+  };
+  assert.equal(finalAssistantTextForRun(replies, run), report.message.text);
+  for (const item of [
+    commentary,
+    { ...report.turnItem, phase: "partial_answer" as const },
+    { ...report.turnItem, delivery: "async" as const },
+    { ...report.turnItem, streaming: true },
+  ]) {
+    assert.isUndefined(finalAssistantTextForRun({ ...replies, turnItems: [item] }, run));
+  }
   const result = subagentResultForRun(
     {
       ...projection,

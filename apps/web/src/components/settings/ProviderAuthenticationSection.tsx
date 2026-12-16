@@ -232,7 +232,16 @@ export function ProviderAuthenticationSection({
               </SelectPopup>
             </Select>
           ) : null}
-          {url ? (
+          {interaction?.type === "credentials" && interaction.canOpenBrowser ? (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={disabled}
+              onClick={() => void send({ type: "browser", action: "accept" })}
+            >
+              <T>Open browser</T>
+            </Button>
+          ) : url ? (
             <>
               <Button
                 size="sm"

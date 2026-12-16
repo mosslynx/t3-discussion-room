@@ -1,7 +1,108 @@
 import * as Schema from "effect/Schema";
 
+import { NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { ChatAttachment, PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "./chatAttachment.ts";
+import { OrchestrationMessageContext } from "./composerContext.ts";
 import { IssueRef } from "./issue.ts";
+import { ProviderOptionSelection } from "./model.ts";
+import { ProviderInstanceId } from "./providerInstance.ts";
+import { RuntimeMode } from "./providerPolicy.ts";
 import { PullRequestRef } from "./pullRequest.ts";
+
+export const DISCUSSION_WORKFLOW = "t3.discussion";
+export const discussionProjectTag = (project: string) => `project/${project}`;
+
+const question = Schema.String.check(
+  Schema.isPattern(/\S/),
+  Schema.isMaxLength(PROVIDER_SEND_TURN_MAX_INPUT_CHARS),
+);
+const discussionModel = Schema.Struct({
+  model: TrimmedNonEmptyString,
+  options: Schema.optionalKey(Schema.Array(ProviderOptionSelection)),
+});
+export const DiscussionMaterials = Schema.Struct({
+  attachments: Schema.Array(ChatAttachment).check(Schema.isMaxLength(100)),
+  context: Schema.optionalKey(OrchestrationMessageContext),
+});
+export type DiscussionMaterials = typeof DiscussionMaterials.Type;
+const discussionAudience = Schema.Struct({
+  materials: Schema.optionalKey(DiscussionMaterials),
+  visibility: Schema.Literals(["single", "independent", "public", "group"]),
+  audience: Schema.optionalKey(Schema.Array(NonNegativeInt).check(Schema.isMinLength(1))),
+  shares: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+  shareOnly: Schema.optionalKey(Schema.Boolean),
+  includeHistory: Schema.optionalKey(Schema.Boolean),
+  followUps: Schema.optionalKey(
+    NonNegativeInt.check(Schema.isBetween({ minimum: 1, maximum: 12 })),
+  ),
+  recipients: Schema.Array(NonNegativeInt).check(Schema.isMinLength(1)),
+  automatic: Schema.Boolean,
+  runtimeMode: Schema.optionalKey(RuntimeMode),
+  quotes: Schema.Array(TrimmedNonEmptyString),
+});
+export const DiscussionMessage = Schema.Struct({
+  ...discussionAudience.fields,
+  question,
+  models: Schema.Array(discussionModel),
+});
+export type DiscussionMessage = typeof DiscussionMessage.Type;
+export const discussionMessageStep = (turn: number) => `message-${turn}`;
+export const discussionReplyStep = (turn: number, round: number, member: number) =>
+  `reply-${turn}-${round}-${member}`;
+export const DISCUSSION_FOLLOW_UPS = 2;
+export const DISCUSSION_PASS = "[[PASS]]";
+
+export function discussionAudienceOf(message: DiscussionMessage, count: number) {
+  return Array.from(
+    message.audience ??
+      (message.visibility === "single"
+        ? message.recipients
+        : Array.from({ length: count }, (_, i) => i)),
+  ).sort((a, b) => a - b);
+}
+
+export function discussionScope(message: DiscussionMessage, count: number) {
+  const audience = discussionAudienceOf(message, count);
+  return audience.length === count ? "public" : audience.join(",");
+}
+export const DiscussionAction = Schema.Struct({
+  runId: TrimmedNonEmptyString,
+  turn: NonNegativeInt,
+  action: Schema.Union([
+    Schema.TaggedStruct("send", {
+      id: TrimmedNonEmptyString,
+      message: DiscussionMessage,
+      interrupt: Schema.optionalKey(Schema.Boolean),
+    }),
+    Schema.TaggedStruct("stop", {}),
+  ]),
+});
+export type DiscussionAction = typeof DiscussionAction.Type;
+
+export const DiscussionInput = Schema.Struct({
+  project: TrimmedNonEmptyString,
+  baseRef: TrimmedNonEmptyString,
+  question,
+  mode: Schema.Literals(["host", "automatic", "chat"]),
+  runtimeMode: Schema.optionalKey(RuntimeMode),
+  chat: Schema.optionalKey(discussionAudience),
+  participants: Schema.Array(
+    Schema.Struct({
+      name: TrimmedNonEmptyString,
+      instanceId: ProviderInstanceId,
+      ...discussionModel.fields,
+    }),
+  ).check(Schema.isMinLength(2)),
+});
+export type DiscussionInput = typeof DiscussionInput.Type;
+
+export const DiscussionStartInput = Schema.Struct({
+  idempotencyKey: TrimmedNonEmptyString,
+  discussion: Schema.Struct({
+    ...DiscussionInput.fields,
+    baseRef: Schema.String.check(Schema.isPattern(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i)),
+  }),
+});
 
 export const WorkflowRunStatus = Schema.Literals([
   "running",
@@ -88,6 +189,8 @@ export const WorkflowStep = Schema.Struct({
   detail: Schema.NullOr(Schema.String),
   /** The thread an agent step ran in. */
   threadId: Schema.NullOr(Schema.String),
+  /** The member's run within a reused discussion thread. Older servers omit it. */
+  turnId: Schema.optional(Schema.String),
   /** The linked environment that thread is in; null when it is this one. */
   environmentId: Schema.NullOr(Schema.String),
   /** What it produced: a step's value, an agent's data or reply, the answer to a question. */
@@ -356,6 +459,8 @@ export const WorkflowPullRequestAddress = PullRequestRef;
 /** One run with its steps, in the order they started, and what it touched. */
 export const WorkflowRunDetail = Schema.Struct({
   run: WorkflowRun,
+  /** Only the built-in discussion exposes its question and participants, never arbitrary workflow payloads. */
+  discussion: Schema.optional(DiscussionInput),
   steps: Schema.Array(WorkflowStep),
   references: Schema.Array(WorkflowRunReference),
   /** The questions it has open, for a run the list leaves out. Absent from an older server. */

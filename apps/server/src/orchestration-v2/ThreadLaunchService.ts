@@ -11,7 +11,7 @@ import {
   type OrchestrationV2Actor,
   type OrchestrationV2CreationSource,
   type OrchestrationV2DelegatedFrom,
-  type OrchestrationV2WorkflowOrigin,
+  type OrchestrationV2ThreadShell,
   type OrchestrationV2LinkOrigin,
   type OrchestrationV2ProviderThreadNativeMetadata,
   type OrchestrationV2ThreadProjection,
@@ -137,7 +137,7 @@ export interface ThreadLaunchInput {
   /** The parent there, when that environment's agent delegated this as a task. */
   readonly delegatedFrom?: OrchestrationV2DelegatedFrom;
   /** The workflow run this thread is an agent step of. */
-  readonly workflowRun?: OrchestrationV2WorkflowOrigin;
+  readonly workflowRun?: OrchestrationV2ThreadShell["workflowRun"];
 }
 
 type PreparationInput = Pick<

@@ -459,6 +459,13 @@ export interface ChatComposerHandle {
 }
 
 export interface ChatComposerProps {
+  discussion?: {
+    controls: React.ReactNode;
+    members: ReadonlyArray<{ name: string; index: number }>;
+    onMention: (index: number) => void;
+    onModel: () => void;
+    skills: ServerProvider["skills"];
+  };
   composerDraftTarget: ScopedThreadRef | DraftId;
   environmentId: EnvironmentId;
   canOperateThread: boolean;
@@ -570,19 +577,21 @@ export interface ChatComposerProps {
     submissionIntent?: ComposerSubmissionIntent,
   ) => void;
   onSteerNextQueuedMessage: () => boolean;
-  captureDetachedSend?: () => (
-    e?: { preventDefault: () => void },
-    dispatchMode?: ComposerDispatchMode,
-    submissionIntent?: ComposerSubmissionIntent,
-    directAnnotation?: {
-      annotation: PreviewAnnotationPayload;
-      image: ComposerImageAttachment | null;
-    },
-    detachedOverride?: {
-      readonly prompt: string;
-      readonly sendContext: ReturnType<ChatComposerHandle["getSendContext"]>;
-    },
-  ) => void;
+  captureDetachedSend?:
+    | undefined
+    | (() => (
+        e?: { preventDefault: () => void },
+        dispatchMode?: ComposerDispatchMode,
+        submissionIntent?: ComposerSubmissionIntent,
+        directAnnotation?: {
+          annotation: PreviewAnnotationPayload;
+          image: ComposerImageAttachment | null;
+        },
+        detachedOverride?: {
+          readonly prompt: string;
+          readonly sendContext: ReturnType<ChatComposerHandle["getSendContext"]>;
+        },
+      ) => void);
   onResume: () => void;
   onInterrupt: () => void;
   onSelectActivePendingUserInputOption: (questionId: string, optionValue: string) => boolean;
@@ -1251,9 +1260,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         (multipleModelSelections === null ? providerSendBlockReason : null)));
   const isSendDisabled = sendDisabledReason !== null;
   const selectedProviderStatus = selectedProviderEntry?.snapshot ?? null;
-  const selectedProviderSkills = selectedProviderStatus
-    ? resolveProviderSkillsForCwd(selectedProviderStatus, gitCwd)
-    : NO_PROVIDER_SKILLS;
+  const selectedProviderSkills =
+    props.discussion?.skills ??
+    (selectedProviderStatus
+      ? resolveProviderSkillsForCwd(selectedProviderStatus, gitCwd)
+      : NO_PROVIDER_SKILLS);
   const selectedProviderSlashCommands = selectedProviderStatus
     ? resolveProviderSlashCommandsForCwd(selectedProviderStatus, gitCwd)
     : NO_PROVIDER_SLASH_COMMANDS;
@@ -1446,7 +1457,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     composerReviewComments.length === 0;
   const linkedEnvironments = useLinkedEnvironments(environmentId);
   const {
-    items: composerMenuItems,
+    items: nativeMenuItems,
     isLoading: isComposerMenuLoading,
     emptyState: composerMenuEmptyState,
   } = useComposerMenuItems({
@@ -1472,6 +1483,25 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     modelMentions: { instanceEntries: providerInstanceEntries, modelOptionsByInstance },
   });
 
+  const composerMenuItems: ComposerCommandItem[] =
+    props.discussion && composerTrigger?.kind === "path"
+      ? [
+          ...props.discussion.members
+            .filter(({ name }) =>
+              name.toLowerCase().startsWith(composerTrigger.query.toLowerCase()),
+            )
+            .map(({ name, index }) => ({
+              id: `member:${index}`,
+              type: "member" as const,
+              index,
+              label: name,
+              description: gt`Ask to respond`,
+            })),
+          ...nativeMenuItems.filter(
+            (item) => item.type !== "thread" && item.type !== "environment",
+          ),
+        ]
+      : nativeMenuItems;
   const composerMenuOpen = Boolean(composerTrigger);
   const composerMenuSearchKey = composerTrigger
     ? `${composerSuggestionListId}:${composerTrigger.kind}:${composerTrigger.query.trim().toLowerCase()}`
@@ -2495,6 +2525,18 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     });
     const { snapshot, trigger } = resolveActiveComposerTrigger();
     if (!trigger) return;
+    if (item.type === "member") {
+      if (trigger.kind !== "path" || !props.discussion) return;
+      if (
+        applyPromptReplacement(trigger.rangeStart, trigger.rangeEnd, "", {
+          expectedText: snapshot.value.slice(trigger.rangeStart, trigger.rangeEnd),
+        })
+      ) {
+        props.discussion.onMention(item.index);
+        setComposerHighlightedItemId(null);
+      }
+      return;
+    }
     if (item.type === "path") {
       if (!isPathSuggestionCurrent(item.searchTarget, trigger, environmentId, gitCwd)) return;
       const replacement = `${serializeComposerFileLink(item.path)} `;
@@ -2519,7 +2561,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         });
         if (applied) {
           setComposerHighlightedItemId(null);
-          setIsComposerModelPickerOpen(true);
+          if (props.discussion) props.discussion.onModel();
+          else setIsComposerModelPickerOpen(true);
         }
         return;
       }
@@ -3191,7 +3234,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     : composerControlsCollapsed
       ? 0
       : expandedControlsIconOnlyBlockCount;
-  const composerControls = (
+  const composerControls = props.discussion?.controls ?? (
     <RuntimeModeLimitsTargetContext value={runtimeModeLimitsFor}>
       <ComposerControlsBar
         environmentId={environmentId}
@@ -4859,7 +4902,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                               ? gt`Choose a project above to start a thread`
                               : showProviderUnavailable
                                 ? gt`Enable a provider in Settings to send a message`
-                                : (offeredPromptSuggestion ?? m(DEFAULT_COMPOSER_PLACEHOLDER))
+                                : (offeredPromptSuggestion ??
+                                  (props.discussion
+                                    ? gt`Ask the discussion… @ mention member or file, $ skill, / command`
+                                    : m(DEFAULT_COMPOSER_PLACEHOLDER)))
                       }
                       placeholderSuffix={
                         offeredPromptSuggestion !== null ? (
@@ -4974,6 +5020,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     runId={activeThread?.runtime?.activeRunId ?? null}
                     followUpBehavior={followUpBehavior}
                     canSteer={canSteer}
+                    interruptOnSend={!!props.discussion}
                     alternateShortcutLabel={alternateSendShortcutLabel}
                     stopShortcutLabel={stopShortcutLabel}
                     voiceInputActive={voiceInputActive}

@@ -4,6 +4,7 @@ import {
   CodexSettings,
   defaultInstanceIdForDriver,
   disallowedProviderMessage,
+  isProviderProxyVariable,
   type ManagedProviderInstance,
   type ManagedProviderLimits,
   type ManagedPolicySummary,
@@ -244,6 +245,13 @@ interface DriverRule {
 const pinnedValue = (pin: ManagedProviderInstance | undefined, field: string): unknown =>
   pin === undefined ? undefined : (pin as Record<string, unknown>)[field];
 
+const proxyLocked = (rule: DriverRule) =>
+  rule.environment === "all" ||
+  (rule.environment === "locked" &&
+    rule.pin?.environment?.some(
+      ({ name }) => isProviderProxyVariable(name) || name.toUpperCase() === "NO_PROXY",
+    ));
+
 const overlayInstance = (
   instance: ProviderInstanceConfig,
   rule: DriverRule,
@@ -287,9 +295,10 @@ const overlayInstance = (
       if (!seen.has(variableKey(pinned.name))) environment.push(pinned);
     }
   }
-  const { config: _config, environment: _environment, ...envelope } = instance;
+  const { config: _config, environment: _environment, proxyRoute, ...envelope } = instance;
   return {
     ...envelope,
+    ...(proxyRoute && !proxyLocked(rule) ? { proxyRoute } : {}),
     ...(instance.config === undefined && Object.keys(config).length === 0 ? {} : { config }),
     ...(environment.length === 0 ? {} : { environment }),
   };
@@ -519,9 +528,17 @@ export function makeManagedProviders(
     const vettedEnvironment = vetEnvironment(instanceId, stored, next, rule);
     if (vettedEnvironment._tag === "Locked") return vettedEnvironment;
     const { environment } = vettedEnvironment;
+    if (
+      proxyLocked(rule) &&
+      next.proxyRoute !== undefined &&
+      next.proxyRoute !== stored?.proxyRoute
+    ) {
+      return { _tag: "Locked", path: `providerInstances.${instanceId}.environment` };
+    }
     const { config: _config, environment: _environment, ...envelope } = next;
     const kept: ProviderInstanceConfig = {
       ...envelope,
+      ...(proxyLocked(rule) && stored?.proxyRoute ? { proxyRoute: stored.proxyRoute } : {}),
       ...(Object.keys(config).length === 0 && stored?.config === undefined ? {} : { config }),
       ...(environment.length === 0 ? {} : { environment }),
     };

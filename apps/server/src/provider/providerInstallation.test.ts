@@ -20,6 +20,7 @@ import * as AntigravityInstallation from "./AntigravityInstallation.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as ProviderInstallation from "./providerInstallation.ts";
+import { ProviderProxyBindings } from "./ProviderProxy.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
 import * as ProviderRegistryMock from "./testUtils/providerRegistryMock.ts";
@@ -205,7 +206,12 @@ const makeHarness = Effect.fn("providerInstallation.test.makeHarness")(function*
       }),
     ),
   );
-  const context = yield* Layer.build(ProviderInstallation.layer.pipe(Layer.provide(dependencies)));
+  const context = yield* Layer.build(
+    ProviderInstallation.layer.pipe(
+      Layer.provide(dependencies),
+      Layer.provide(Layer.succeed(ProviderProxyBindings, { resolve: (_, entry) => entry })),
+    ),
+  );
   const router = yield* Effect.service(ProviderInstallation.ProviderInstallation).pipe(
     Effect.provide(context),
   );

@@ -290,7 +290,17 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
     deferSecrets,
     carriedSecrets,
   } = input;
-  const blocked = input.blockedReason(entry.driver);
+  const missingProxy =
+    entry.proxyRoute?.startsWith("route-") &&
+    !entry.environment?.some(
+      (variable) =>
+        variable.name.toUpperCase() === "HTTPS_PROXY" && variable.value !== "http://127.0.0.1:1",
+    );
+  const blocked =
+    input.blockedReason(entry.driver) ??
+    (missingProxy
+      ? "The selected proxy is unavailable. Check the provider's network settings."
+      : undefined);
   if (blocked !== undefined) {
     return {
       kind: "unavailable" as const,

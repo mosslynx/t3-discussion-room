@@ -9277,7 +9277,11 @@
           [
             "term",
             "select",
-            { "cr": "change requesty", "mr": "merge requesty", "other": "pull requesty" }
+            {
+              "cr": "change requesty",
+              "mr": "merge requesty",
+              "other": "pull requesty"
+            }
           ]
         ],
         "many": [
@@ -9286,7 +9290,11 @@
           [
             "term",
             "select",
-            { "cr": "change requestów", "mr": "merge requestów", "other": "pull requestów" }
+            {
+              "cr": "change requestów",
+              "mr": "merge requestów",
+              "other": "pull requestów"
+            }
           ]
         ],
         "one": [
@@ -9295,7 +9303,11 @@
           [
             "term",
             "select",
-            { "cr": "change request", "mr": "merge request", "other": "pull request" }
+            {
+              "cr": "change request",
+              "mr": "merge request",
+              "other": "pull request"
+            }
           ]
         ],
         "other": [
@@ -9304,7 +9316,11 @@
           [
             "term",
             "select",
-            { "cr": "change requesta", "mr": "merge requesta", "other": "pull requesta" }
+            {
+              "cr": "change requesta",
+              "mr": "merge requesta",
+              "other": "pull requesta"
+            }
           ]
         ]
       }
@@ -10407,6 +10423,7 @@
   "ed9c6eb7c5321dcf": "Załącz ponownie przerwany plik albo usuń go",
   "9c1fd8d1616cfe23": "Załącz ponownie przerwane pliki albo usuń je",
   "2221248c726b52db": "Wybierz co najmniej jeden model.",
+  "71c83f809242b48e": "Poproś o odpowiedź",
   "971b21465081ce11": "Wysyłanie, gdy gotowe",
   "80391d61ed9e0839": "Wznów wątek",
   "c15fea239e040477": "Otwórz kompozytor, aby skompaktować i wysłać",
@@ -10457,6 +10474,7 @@
   "5ab6871c01dee1db": "Wpisz własną odpowiedź albo zostaw puste, aby użyć wybranej opcji",
   "dda50387fe076103": "Wybierz projekt powyżej, aby rozpocząć wątek",
   "94722bcbd8fb621e": "Włącz dostawcę w Ustawieniach, aby wysłać wiadomość",
+  "69ca992ee4df88c1": "Ask the discussion… @ mention member or file, $ skill, / command",
   "aa043d5d3cbc027c": "Użyj sugerowanego promptu",
   "f8f53a7be3e36bb7": [
     "Przełącz na",
@@ -12075,6 +12093,7 @@
   "91aadfc843c600de": "Zweryfikuj konto Google",
   "a2aaca7ff8310186": "Otwórz czat",
   "3a02a2fef4bc8115": "Aktywność",
+  "6c951999de28e447": ["Replying to ", ["_gt_1"]],
   "2e3883e61e916493": "obraz",
   "ba2e438fdf4bed98": "Wywołania narzędzi",
   "63765670d612e2c0": [
@@ -12555,6 +12574,19 @@
   "7d90f8c7db46c3e9": "Najpierw wybierz projekt",
   "b9d6cc05ed639b3c": "Ta wersja robocza nie wskazuje już dostępnego projektu.",
   "6526628c1a28d2a6": "Wersja robocza zmieniła się podczas przygotowywania tej wiadomości. Przejrzyj ją i wyślij ponownie.",
+  "001e2d35c41b9749": "Nie udało się dołączyć zrzutu ekranu.",
+  "b2fa95657153aa6a": [["count"], " models"],
+  "c449a4be646acbd0": "No immediate reply",
+  "de1c442411f87c96": "Replies hidden from each other · Includes prior discussion",
+  "d0a917d3f25a2f80": "Replies hidden from each other",
+  "5be1a080bdd8945e": ["Only you and ", ["name"], " can see this"],
+  "69d42058e28359e5": "Only selected members can see this",
+  "08fa49239115a35e": [["names"], " reply first, others may follow up"],
+  "a1dfa56a3612c44e": ["Only ", ["names"], " will reply"],
+  "f8f4f1b0f9980ae1": ["Up to ", ["count"], " follow-ups"],
+  "28a406ff4ea03c7f": "All members reply",
+  "e7489c3d6d7ac8c4": "Szukaj w dyskusji",
+  "26006502d8e24184": "Includes prior discussion",
   "513b28420718a6d7": "Wybierz gałąź bazową przed wysłaniem w trybie nowego worktree.",
   "6a9c2e98a1163321": "Ponów albo usuń nieudane przesyłania przed wysłaniem.",
   "95954cda3130bded": "Wyślij odpowiedź na zatwierdzenie bez załączników ani dodanego kontekstu.",
@@ -14731,7 +14763,17 @@
   "ec4bf0bce12d6b9c": "Podlinkowywanie...",
   "3e42814d5a07cf27": "Podlinkuj",
   "2fa87a620c5db1e0": "Podlinkuj pull requesta",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " chce scalić do ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " chce scalić do ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "Nie udało się zapisać dostępu opiekuna",
   "0132728080519974": [
     "Nie udało się skopiować linku do ",
@@ -16577,7 +16619,14 @@
   "90084d8fffa782d8": "Powiązane przez Ciebie",
   "d7ed527e069220cf": "Utworzone z tego wątku",
   "8f6d43742110dd63": "Powiązane przez agenta",
-  "a3d03da7c8b9912e": ["powiązano", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "powiązano",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "Znalezione w stacku",
   "edd5611a96a67013": "Odrzucone",
   "3d6039f3e56f6448": "Oczekiwanie na stan hosta",
@@ -17295,6 +17344,7 @@
   "95e792b0c8b0121a": "Utwórz nowy link do udostępnienia z tego klienta.",
   "c70997735272aa6c": "Skopiuj token i sparuj z innego klienta, używając osiągalnego hosta tego backendu.",
   "13488d9b83ff07dc": "Udostępnij",
+  "8525353366daa718": "Tylko udostępnij",
   "5adbfd44f824ee4e": "Można dotrzeć do tego komputera przez",
   "a04b8b310b86dada": "Kopiuj tylko kod",
   "ee9a4237b04b3cf5": "Brak kodu QR dla tego punktu końcowego. Inne urządzenie skanujące link pętli zwrotnej wybrałoby samo siebie; zamiast tego skopiuj adres URL do użycia na tym komputerze.",
@@ -17352,7 +17402,12 @@
     [
       "count",
       "plural",
-      { "few": "sekundy", "many": "sekund", "one": "sekunda", "other": "sekundy" }
+      {
+        "few": "sekundy",
+        "many": "sekund",
+        "one": "sekunda",
+        "other": "sekundy"
+      }
     ]
   ],
   "ec045fc4902f8611": "Interwał sprawdzania stanu dostawcy",
@@ -19686,6 +19741,7 @@
   "f3208165e06efd92": "Przenieś w dół",
   "b6ad307ba765d6f4": "Edytuj nazwę i opcje",
   "082c6baa31baf1c7": "Usuń model niestandardowy",
+  "759404bc55d041d1": "Edytuj proxy",
   "6dd647ab5f06aad0": "Argumenty uruchamiania",
   "1133859d617c8eea": "Ścieżka CLAUDE_CONFIG_DIR",
   "edc61db5a86061b3": "Automatyczne kompaktowanie po",
@@ -20548,6 +20604,7 @@
   "36c7621ada1896ee": "Elementy nawigacji",
   "660d62a2c17be79f": "Motyw",
   "0acdabe0cc54abe7": "Zgodnie z systemem",
+  "9d0a5199cf0c40fd": "Dodaj proxy",
   "a0e2f0f6d62630a3": "Miks motywu",
   "7be755d463d8e89c": "Kolory diffów",
   "8093a166374c3111": "Animacje paneli",
@@ -23968,6 +24025,8 @@
   "e3b21669ee91d865": "Mieszane komórki zachowują stawkę każdego środowiska, dopóki ich nie edytujesz.",
   "c85fc464592e4a64": ["Niezapisane · ", ["error"]],
   "a88a5f313dac798f": "Zapisane",
+  "dc62b45ac0a6cdd1": "Podaj publiczny adres IPv4.",
+  "b07d74c0e64671c1": "Wpisz ponownie nazwę użytkownika i hasło dla nowego adresu lub portu.",
   "842d1da3568f931c": ["Zmiany mają zastosowanie do ", ["destination"]],
   "e9c2ea712df2dc1c": "Odrzuć oczekujące zmiany",
   "a96c8598ac960564": "Odrzuć zmiany",
@@ -25264,5 +25323,120 @@
         "stopped": "Zatrzymano przeszukiwanie narzędzi T3"
       }
     ]
-  ]
+  ],
+  "1f29c217a8202031": "Modele i poziomy rozumowania",
+  "fdc62d787efda709": "Odśwież modele i poziomy rozumowania dostępne na tym koncie Antigravity.",
+  "acf40c7f2c63bd2d": "Odświeżanie modeli",
+  "4811262c294ce7d5": "Odśwież modele",
+  "1ca9a9effdc648ce": "Ten serwer nie obsługuje dyskusji.",
+  "7dae67870e70a360": "Czat prywatny",
+  "73242cdd5b55844e": "Niezależne odpowiedzi",
+  "03f5ae05eb674790": "Dyskusja publiczna",
+  "122dbdcaf16ed722": "Dyskusja grupowa",
+  "7e26ec7df171cc52": "Wybierz rozmówców spośród odbiorców.",
+  "e088c0731ce18a42": ["Umiejętność niedostępna dla ", ["members"]],
+  "6fa50f0ff8b9be39": "Udostępnij zaznaczony tekst zamiast linku do innego wątku.",
+  "12ddd7225f98af94": "Aby uruchomić to polecenie, otwórz wątek uczestnika.",
+  "0c48ba8af6ec42ff": "Zakończ bez udostępniania",
+  "4edb542f7a9a946d": "Wszyscy",
+  "0d665f273064e88d": "Rozpocznij drugą rundę",
+  "3df31e0eae9a0b66": "Zatrzymaj dyskusję",
+  "d7b483541f54da18": "Dyskusja",
+  "15660687171dcdf1": "Tylko udostępnij",
+  "0396f74541616c6b": "Odbiorcy",
+  "e321d312eb7386a8": "Zastosuj",
+  "603b033b6a658a29": "Udostępnij wiadomości",
+  "c82d9e4ac6fd401d": "Sprawdź, co udostępniasz. Kolejne wiadomości pozostaną w pierwotnej rozmowie.",
+  "b48a8f6ee4154719": "Ta wiadomość",
+  "bf2f327733883639": "Dołącz pytanie",
+  "c3b8868d5440b2df": "Wybierz wiadomości",
+  "4035d39a0be72138": "Cała rozmowa",
+  "92635e569c6f3839": "Dodaj do wersji roboczej",
+  "2e9eaa9050a3b536": "Nowa dyskusja",
+  "77dbdb1f4b8a0e94": ["Usuń ", ["model"]],
+  "6b88c296860e05ef": "Kto ma odpowiedzieć?",
+  "66b4fe0871164f62": "Runda 1 · Niezależne odpowiedzi",
+  "b56f8e6d9e016608": "Runda 2 · Wzajemna ocena",
+  "6a29e1b969d552b8": "Oczekiwanie na odpowiedź…",
+  "11b08e14fa5e6160": "Co chcecie omówić?",
+  "460dea7b372b9e5c": "Uwzględnij wcześniejszą dyskusję",
+  "82d4362685bf1fe5": "Limit kolejnych wypowiedzi",
+  "80086ed7cbcfd30d": "Udostępnione wiadomości",
+  "707c33514f122147": [
+    "Każdy model zużywa Twój limit i korzysta z osobnego drzewa roboczego od commitu",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ". Dołącz niezatwierdzone zmiany, by je udostępnić."
+  ],
+  "76e09c01f5f0460b": "Request failed.",
+  "84e577a7795b3732": ["Question from ", ["name"]],
+  "2809aeaf6482b9b8": "Your answer",
+  "d1c751f4ebde4dc8": "Worktree",
+  "f47001bad96171a8": [
+    "Question from ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "bf5716e0148e94e3": "This question can no longer be answered.",
+  "ca18927b3e95d65c": "Submitting…",
+  "72e7894896456738": "Submit",
+  "6b767525cb1a2892": "Back to discussion",
+  "0170e63aa6514982": ["Private chat with ", ["name"]],
+  "4aedefa4f825a590": ["Group · ", ["names"]],
+  "b50383b070b7e1d7": ["Public meeting context (", ["_gt_1"], " messages)"],
+  "a27568d6bdc63be2": "Question only",
+  "36d74c277e0d004a": [["_gt_1"], " replies shared publicly"],
+  "8629d87e66a1d01f": [["_gt_1"], " replies"],
+  "06ea74ce486a8251": ["Completed ", ["_gt_1"], " / ", ["_gt_2"]],
+  "f65edcbdf432c929": "Swobodna dyskusja",
+  "5602d61816870977": "Brak odpowiedzi",
+  "1f184ed748faacda": "Meeting",
+  "027339474106a012": "Replying",
+  "326d526cbeabb284": "This view inherits the public meeting context. Messages here stay private unless you share them.",
+  "d805b7647f42a559": "Independent answers",
+  "dc6de46021f4f9ec": "List",
+  "a42c3f8ae084f3f5": "Compare",
+  "7889d74a4b0cd75e": ["Zmień model dla ", ["name"]],
+  "2b1d8aefa20c89d2": "Kto ma odpowiedzieć?",
+  "371a14acd78a83ee": "Wszyscy",
+  "a13b3ab3f13913d5": "Wybierz co najmniej dwa modele",
+  "c2168e9596749229": "Matches in other views",
+  "be43f50dcc1bd9cd": "Cytuj publicznie",
+  "28e59991de9b1a7b": "Share all publicly",
+  "f39c1b26ed9e2e56": "Choose to share",
+  "149badf01be2d183": "Automatyczne odpowiedzi",
+  "748b606d16d86702": "Collapse reply",
+  "5e527f6232534f11": "Replying…",
+  "72ee914c9f4daed0": "Dyskusja wielu agentów",
+  "45d7bdfd6ff6a8f5": "Dyskutuj",
+  "fb4ca546f6941cd0": "Ostatnie dyskusje",
+  "3d6f8dd955b41440": "Nie masz uprawnień do rozpoczęcia dyskusji.",
+  "d64d2c417f14df77": "Ten serwer nie obsługuje dyskusji.",
+  "2072aad8e0739b77": "Otwórz projekt Git z co najmniej jednym commitem.",
+  "121f3f16b1984012": "Wybierz dostępne modele.",
+  "80b945047850fa63": "Sprawdź nazwę po znaku @.",
+  "3b282a13ddd673f0": "Wybierz jedną osobę",
+  "03485526a88e2d7e": "Wybierz co najmniej dwa modele",
+  "4fadb744ea0df646": "Ponownie dołącz wygasłe zaznaczenie z terminala.",
+  "b1bb5983a12edc9e": "Udostępnione wiadomości",
+  "3c1b66a2c683daa3": "Wyślij",
+  "9166ed76cd616feb": "Zatrzymaj i wyślij",
+  "5bf1d719fd1c925c": "Serwer proxy",
+  "a7e98304310d0134": "Trasa proxy",
+  "4684d41a42f29f8e": "Zmienne środowiskowe",
+  "44adb7747d4c3876": "Użyj tylko proxy Clash",
+  "3ffab42e993b35db": "Serwery proxy dostawców",
+  "b9789f4b45434a90": "Lokalny port Clash",
+  "6a83d93ca67f228a": "Przy korzystaniu ze statycznego proxy SOCKS5 T3 najpierw łączy się przez ten lokalny port HTTP.",
+  "e81aabd26ab01cab": "Podaj port z zakresu od 1 do 65535.",
+  "4dac201f2823f59b": ["Powiązane konta ", ["count"]],
+  "20818e0b469edc0b": "Usuń proxy",
+  "0d4bb7f3b5ab7890": "Statyczny adres IPv4",
+  "3cc8b979b6f83735": "Port SOCKS5",
+  "fbaadef005812b15": "proxy Clash statyczny trasa SOCKS5 sieć"
 }

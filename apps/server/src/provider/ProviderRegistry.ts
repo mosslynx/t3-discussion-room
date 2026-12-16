@@ -3,6 +3,7 @@ import {
   isProviderWorkspaceSnapshotCurrent,
   isProviderWorkspaceSnapshotPending,
   ProviderDriverKind,
+  ProviderSetupError,
   type ProviderInstanceId,
   type ProviderRuntimeModeLimit,
   type SecretReference,
@@ -60,6 +61,43 @@ import {
 import type { ProviderSnapshotSource } from "./builtInProviderCatalog.ts";
 
 export type ProviderMaintenanceActionKind = "update";
+
+export const refreshProviderModels = Effect.fn("ProviderRegistry.refreshProviderModels")(function* (
+  instances: ReadonlyArray<Pick<ProviderInstance, "instanceId" | "refreshModels">>,
+  snapshots: ReadonlyArray<ServerProvider>,
+  refreshInstance: ProviderRegistry["Service"]["refreshInstance"],
+  selected: ProviderInstanceId | undefined,
+) {
+  let providers = snapshots;
+  let firstError: ProviderSetupError | undefined;
+  for (const { instanceId, refreshModels } of instances) {
+    if (!refreshModels || (selected !== undefined && selected !== instanceId)) continue;
+    const current = providers.find((p) => p.instanceId === instanceId);
+    if (!current?.enabled || !current.installed) continue;
+    const failure = yield* refreshModels().pipe(
+      Effect.match({
+        onFailure: (error) =>
+          new ProviderSetupError({
+            instanceId,
+            operation: "refresh-models",
+            detail: error.detail,
+          }),
+        onSuccess: () => undefined,
+      }),
+    );
+    providers = yield* refreshInstance(instanceId);
+    // A signed-out account already reports its own warning. Don't block the other accounts.
+    if (
+      failure &&
+      (selected !== undefined ||
+        !providers.some((p) => p.instanceId === instanceId && p.auth.status === "unauthenticated"))
+    ) {
+      firstError ??= failure;
+    }
+  }
+  if (firstError) return yield* firstError;
+  return providers;
+});
 
 export class ProviderRegistry extends Context.Service<
   ProviderRegistry,

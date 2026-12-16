@@ -24,6 +24,7 @@ import * as CodexInstallation from "./CodexInstallation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as AntigravityInstallation from "./AntigravityInstallation.ts";
 import { deriveProviderInstanceConfigMap } from "./ProviderInstanceRegistryHydration.ts";
+import { ProviderProxyBindings } from "./ProviderProxy.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
 import * as VendorCliInstallation from "./VendorCliInstallation.ts";
@@ -83,6 +84,7 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
   const codexInstallation = yield* CodexInstallation.CodexInstallation;
   const vendorInstallation = yield* VendorCliInstallation.VendorCliInstallation;
   const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
+  const proxies = yield* ProviderProxyBindings;
   const providers = yield* ProviderRegistry.ProviderRegistry;
   const settings = yield* ServerSettings.ServerSettingsService;
   const fileSystem = yield* FileSystem.FileSystem;
@@ -104,7 +106,17 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
           }),
       ),
     );
-    return deriveProviderInstanceConfigMap(current);
+    const entries = deriveProviderInstanceConfigMap(current);
+    const entry = entries[instanceId];
+    if (!entry?.proxyRoute) return entries;
+    const resolved = proxies.resolve(current, entry);
+    if (!resolved)
+      return yield* new ProviderSetupError({
+        instanceId,
+        operation,
+        detail: "Selected provider proxy is unavailable.",
+      });
+    return { ...entries, [instanceId]: resolved };
   });
 
   const managedRoute = <E extends InstallationError>(installation: {

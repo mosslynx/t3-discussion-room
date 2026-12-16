@@ -217,7 +217,11 @@ import {
   ProviderUploadFeedbackInput,
   ProviderUploadFeedbackResult,
 } from "./provider.ts";
-import { ProviderInstanceId, ProviderInstanceMutation } from "./providerInstance.ts";
+import {
+  ProviderInstanceId,
+  ProviderInstanceMutation,
+  ProviderProxyRouteId,
+} from "./providerInstance.ts";
 import {
   IssueCandidates,
   IssueCandidatesInput,
@@ -455,6 +459,8 @@ import {
   TextGeneratorError,
 } from "./settings.ts";
 import {
+  DiscussionAction,
+  DiscussionStartInput,
   WorkflowAnswerInput,
   WorkflowRequestError,
   WorkflowDefinitionChangeResult,
@@ -659,6 +665,7 @@ export const WS_METHODS = {
   serverUpdateSettings: "server.updateSettings",
   serverDiscoverSourceControl: "server.discoverSourceControl",
   serverCheckSecretSource: "server.checkSecretSource",
+  serverCheckProviderProxy: "server.checkProviderProxy",
   serverSearchAcpRegistry: "server.searchAcpRegistry",
   serverPrepareAcpRegistryAgent: "server.prepareAcpRegistryAgent",
   serverUninstallAcpRegistryManagedBinary: "server.uninstallAcpRegistryManagedBinary",
@@ -688,6 +695,8 @@ export const WS_METHODS = {
   workflowsCounts: "workflows.counts",
   workflowsGet: "workflows.get",
   workflowsAbout: "workflows.about",
+  workflowsStartDiscussion: "workflows.startDiscussion",
+  workflowsUpdateDiscussion: "workflows.updateDiscussion",
   workflowsAnswer: "workflows.answer",
   workflowsResume: "workflows.resume",
   workflowsCancel: "workflows.cancel",
@@ -1177,6 +1186,12 @@ const WsServerUpdateSettingsRpc = Rpc.make(WS_METHODS.serverUpdateSettings, {
 const WsServerDiscoverSourceControlRpc = Rpc.make(WS_METHODS.serverDiscoverSourceControl, {
   payload: Schema.Struct({}),
   success: SourceControlDiscoveryResult,
+  error: EnvironmentAuthorizationError,
+});
+
+const WsServerCheckProviderProxyRpc = Rpc.make(WS_METHODS.serverCheckProviderProxy, {
+  payload: Schema.Struct({ route: Schema.Union([Schema.Literal("front"), ProviderProxyRouteId]) }),
+  success: Schema.Literals(["connected", "unavailable", "frontFailed", "routeFailed"]),
   error: EnvironmentAuthorizationError,
 });
 
@@ -2579,6 +2594,16 @@ const WsWorkflowsAboutRpc = Rpc.make(WS_METHODS.workflowsAbout, {
   error: Schema.Union([WorkflowRequestError, EnvironmentAuthorizationError]),
 });
 
+const WsWorkflowsStartDiscussionRpc = Rpc.make(WS_METHODS.workflowsStartDiscussion, {
+  payload: DiscussionStartInput,
+  success: Schema.Struct({ runId: Schema.String }),
+  error: Schema.Union([WorkflowRequestError, EnvironmentAuthorizationError]),
+});
+const WsWorkflowsUpdateDiscussionRpc = Rpc.make(WS_METHODS.workflowsUpdateDiscussion, {
+  payload: DiscussionAction,
+  success: Schema.Void,
+  error: Schema.Union([WorkflowRequestError, EnvironmentAuthorizationError]),
+});
 const WsWorkflowsAnswerRpc = Rpc.make(WS_METHODS.workflowsAnswer, {
   payload: WorkflowAnswerInput,
   error: Schema.Union([WorkflowRequestError, EnvironmentAuthorizationError]),
@@ -2771,6 +2796,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsPeerLinksPairLinkRpc,
   WsServerDiscoverSourceControlRpc,
   WsServerCheckSecretSourceRpc,
+  WsServerCheckProviderProxyRpc,
   WsServerSearchAcpRegistryRpc,
   WsServerPrepareAcpRegistryAgentRpc,
   WsServerUninstallAcpRegistryManagedBinaryRpc,
@@ -2799,6 +2825,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsWorkflowsCountsRpc,
   WsWorkflowsGetRpc,
   WsWorkflowsAboutRpc,
+  WsWorkflowsStartDiscussionRpc,
+  WsWorkflowsUpdateDiscussionRpc,
   WsWorkflowsAnswerRpc,
   WsWorkflowsResumeRpc,
   WsWorkflowsCancelRpc,

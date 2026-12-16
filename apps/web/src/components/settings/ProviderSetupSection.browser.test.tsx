@@ -183,6 +183,32 @@ function resetSetup() {
 }
 
 describe("Antigravity setup", () => {
+  it("reopens the isolated browser through the same sign-in without exposing the link", async () => {
+    resetSetup();
+    setup.respondAuth.mockResolvedValue({ _tag: "Success", value: undefined });
+    setup.auth = authState({
+      authorizationUrl: null,
+      interaction: {
+        type: "credentials",
+        id: "login",
+        canOpenBrowser: true,
+        fields: [{ name: "code", label: "Code", secret: false }],
+      },
+    });
+    await using screen = await renderSetup();
+    expect(screen.button("Copy sign-in link")).toBeNull();
+    await screen.click("Open browser");
+    expect(setup.respondAuth).toHaveBeenCalledWith({
+      environmentId,
+      input: {
+        instanceId,
+        flowId: "flow-1",
+        interactionId: "login",
+        response: { type: "browser", action: "accept" },
+      },
+    });
+  });
+
   it("waits for verified auth after submitting a callback to the selected environment", async () => {
     resetSetup();
     const callbackUrl = "http://127.0.0.1:5555/?state=test-only&code=test-only";

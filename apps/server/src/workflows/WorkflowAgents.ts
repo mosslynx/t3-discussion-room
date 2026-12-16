@@ -1,4 +1,5 @@
 import type {
+  DiscussionMaterials,
   ModelSelection,
   OrchestrationV2ThreadLaunchWorkspaceStrategy,
   ProviderInteractionMode,
@@ -34,6 +35,8 @@ export interface AgentLaunch {
   readonly workspace?: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
   readonly runtimeMode?: RuntimeMode | undefined;
   readonly interactionMode?: ProviderInteractionMode | undefined;
+  /** A local discussion thread has no T3 MCP tools and returns only the assistant's own text. */
+  readonly discussion?: true | undefined;
 }
 
 export const AgentTurn = Schema.Struct({
@@ -64,7 +67,7 @@ export type AgentResult = typeof AgentResult.Type;
 /** What a continued thread says to options that only shape a new one. */
 export const launchOnContinue = new WorkflowAgentError({
   reason:
-    "`workspace`, `runtimeMode` and `interactionMode` shape a new thread. A continued `thread` keeps how it started.",
+    "`workspace`, `runtimeMode`, `interactionMode` and `discussion` shape a new thread. A continued `thread` keeps how it started.",
 });
 
 /** A project named by its folder instead of its id. */
@@ -75,6 +78,10 @@ export const isProjectPath = (project: string) =>
 export class WorkflowAgents extends Context.Service<
   WorkflowAgents,
   {
+    readonly retainMaterials?: (
+      runId: string,
+      materials: DiscussionMaterials,
+    ) => Effect.Effect<DiscussionMaterials, WorkflowAgentError>;
     /** Start a turn. The same `key` is the same turn, however often it is asked for. */
     readonly start: (input: {
       readonly key: string;
@@ -82,14 +89,17 @@ export class WorkflowAgents extends Context.Service<
       readonly origin: { readonly runId: string; readonly workflow: string; readonly step: string };
       readonly title: string;
       readonly prompt: string;
+      readonly materials?: DiscussionMaterials;
       readonly outputSchema: Readonly<Record<string, Schema.Json>> | undefined;
       readonly model: AgentModel | undefined;
+      readonly runtimeMode?: RuntimeMode | undefined;
       /** The project a new thread is made in: its id, or its folder. Not needed to continue `thread`. */
       readonly project: string | undefined;
       /** The linked environment to run in. Absent for this one. */
       readonly environment: string | undefined;
       /** Continue this thread instead of starting one. */
       readonly thread: string | undefined;
+      readonly freshContext?: boolean;
       /** An issue the thread is about, which it is linked to. */
       readonly issue?: IssueAddress | undefined;
       /** How a new thread starts. Refused with `thread`, which keeps how it started. */

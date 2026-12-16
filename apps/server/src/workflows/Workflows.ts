@@ -1,4 +1,6 @@
 import {
+  type DiscussionInput,
+  type DiscussionAction,
   type WorkflowCounts,
   type WorkflowHook,
   WorkflowQuestion,
@@ -119,6 +121,7 @@ export class Workflows extends Context.Service<
       /** Who answered, as the server knows them; kept with the answer. */
       answeredBy?: { readonly label: string; readonly sessionId?: string | undefined },
     ) => Effect.Effect<void, WorkflowInputError>;
+    readonly updateDiscussion: (input: DiscussionAction) => Effect.Effect<void, WorkflowError>;
     /** Run a paused run's failed step again. */
     readonly resume: (runId: string) => Effect.Effect<void, WorkflowError>;
     readonly cancel: (runId: string, reason?: string) => Effect.Effect<void, WorkflowError>;
@@ -134,6 +137,7 @@ export class Workflows extends Context.Service<
     readonly get: (runId: string) => Effect.Effect<
       {
         readonly run: WorkflowStore.WorkflowRun;
+        readonly discussion?: DiscussionInput;
         readonly steps: ReadonlyArray<WorkflowStore.WorkflowStep>;
         readonly references: ReadonlyArray<WorkflowRunReference>;
         /** Its open questions. */
@@ -224,6 +228,7 @@ const refuse = Effect.fn("Workflows.disabled")(function* () {
 export const disabled = Workflows.of({
   start: refuse,
   signal: refuse,
+  updateDiscussion: refuse,
   answer: refuse,
   resume: refuse,
   cancel: refuse,
@@ -283,6 +288,7 @@ export const off = Workflows.of({
   ...disabled,
   start: refuseOff,
   signal: refuseOff,
+  updateDiscussion: refuseOff,
   answer: refuseOff,
   resume: refuseOff,
   cancel: refuseOff,

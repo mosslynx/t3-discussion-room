@@ -1,0 +1,361 @@
+import { useState } from "react";
+import { T, useGT } from "gt-react";
+import { UsersIcon, LockKeyholeIcon, ChevronDownIcon, PaperclipIcon } from "lucide-react";
+import { Button } from "../ui/button";
+import { Checkbox } from "../ui/checkbox";
+import {
+  Dialog,
+  DialogPopup,
+  DialogHeader,
+  DialogTitle,
+  DialogDescription,
+  DialogPanel,
+  DialogFooter,
+} from "../ui/dialog";
+import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
+import { shareSelection, type DiscussionSource } from "./discussion.logic";
+
+export type Audience = readonly number[] | null;
+export type ResponseMode = "normal" | "independent" | "free" | "share";
+type Members = readonly { name: string }[];
+
+export function audienceTitle(audience: Audience, members: Members, everyone: string) {
+  return audience === null ? everyone : audience.map((i) => members[i]?.name).join(", ");
+}
+
+function ChooseAudience({
+  audience,
+  members,
+  onChange,
+}: {
+  audience: Audience;
+  members: Members;
+  onChange: (value: Audience) => void;
+}) {
+  return (
+    <div className="grid gap-2 text-sm">
+      <label className="flex cursor-pointer items-center gap-2">
+        <Checkbox
+          checked={audience === null}
+          onCheckedChange={(checked) => onChange(checked ? null : [])}
+        />
+        <T>Everyone</T>
+      </label>
+      {members.map(({ name }, i) => (
+        <label key={name} className="flex cursor-pointer items-center gap-2">
+          <Checkbox
+            checked={audience?.includes(i) ?? false}
+            onCheckedChange={(checked) => {
+              const next = checked
+                ? [...(audience ?? []), i].sort((a, b) => a - b)
+                : (audience ?? []).filter((n) => n !== i);
+              onChange(next.length === members.length ? null : next);
+            }}
+          />
+          <span dir="auto">{name}</span>
+        </label>
+      ))}
+    </div>
+  );
+}
+
+export function AudiencePicker({
+  audience,
+  members,
+  onChange,
+  disabled,
+}: {
+  audience: Audience;
+  members: Members;
+  onChange: (value: Audience) => void;
+  disabled: boolean;
+}) {
+  const gt = useGT();
+  const [open, setOpen] = useState(false);
+  const [pending, setPending] = useState<Audience>(audience);
+  const title = audienceTitle(audience, members, gt`Everyone`);
+  return (
+    <Popover
+      open={open}
+      onOpenChange={(value) => {
+        if (value) setPending(audience);
+        setOpen(value);
+      }}
+    >
+      <PopoverTrigger
+        render={<Button size="xs" variant="ghost-muted" disabled={disabled} title={title} />}
+      >
+        {audience ? <LockKeyholeIcon /> : <UsersIcon />}
+        <span className="max-w-32 truncate sm:max-w-44">{title}</span>
+        <ChevronDownIcon />
+      </PopoverTrigger>
+      <PopoverPopup side="top" align="start">
+        <div className="grid min-w-48 gap-3">
+          <span className="text-xs text-muted-foreground">
+            <T>Visible to</T>
+          </span>
+          <ChooseAudience members={members} audience={pending} onChange={setPending} />
+          <Button
+            size="sm"
+            disabled={pending?.length === 0}
+            onClick={() => {
+              onChange(pending);
+              setOpen(false);
+            }}
+          >
+            <T>Apply</T>
+          </Button>
+        </div>
+      </PopoverPopup>
+    </Popover>
+  );
+}
+
+export function ResponsePicker({
+  mode,
+  onChange,
+  single,
+  sharing,
+  disabled,
+  followUps,
+  onFollowUpsChange,
+}: {
+  mode: ResponseMode;
+  onChange: (value: ResponseMode) => void;
+  single: boolean;
+  sharing: boolean;
+  disabled: boolean;
+  followUps?: number;
+  onFollowUpsChange?: (value: number) => void;
+}) {
+  const gt = useGT();
+  const [open, setOpen] = useState(false);
+  const labels = {
+    normal: gt`Discussion`,
+    independent: gt`Independent answers`,
+    free: gt`Open floor`,
+    share: gt`Share only`,
+  };
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger render={<Button size="xs" variant="ghost-muted" disabled={disabled} />}>
+        {labels[mode]}
+        <ChevronDownIcon />
+      </PopoverTrigger>
+      <PopoverPopup side="top" padding="compact">
+        <div className="grid gap-1">
+          {(["normal", "independent", "free", "share"] as const).map((value) =>
+            value === "share" && !sharing ? null : (
+              <Button
+                key={value}
+                size="sm"
+                variant={value === mode ? "secondary" : "ghost"}
+                disabled={single && (value === "free" || value === "independent")}
+                onClick={() => {
+                  onChange(value);
+                  setOpen(false);
+                }}
+              >
+                {labels[value]}
+              </Button>
+            ),
+          )}
+          {followUps !== undefined && onFollowUpsChange ? (
+            <div className="mt-2 border-t pt-2">
+              <span className="px-2 text-xs text-muted-foreground">
+                <T>Follow-up limit</T>
+              </span>
+              <div className="flex gap-1">
+                {[2, 3, 6].map((count) => (
+                  <Button
+                    key={count}
+                    size="xs"
+                    variant={followUps === count ? "outline" : "ghost-muted"}
+                    onClick={() => onFollowUpsChange(count)}
+                  >
+                    {count}
+                  </Button>
+                ))}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      </PopoverPopup>
+    </Popover>
+  );
+}
+
+export function SourcePreview({ source }: { source: DiscussionSource }) {
+  const gt = useGT();
+  return (
+    <div className="min-w-0 text-sm">
+      <div className="font-medium">{source.author ?? gt`You`}</div>
+      <div className="whitespace-pre-wrap wrap-anywhere" dir="auto">
+        {source.text}
+      </div>
+      {source.files.map(({ id, name }) => (
+        <div key={id} className="mt-1 flex items-center gap-1 text-xs text-muted-foreground">
+          <PaperclipIcon className="size-3" />
+          {name}
+        </div>
+      ))}
+      {source.context.map((record) => (
+        <details key={record.contextId} className="mt-1 text-xs">
+          <summary className="cursor-pointer">{record.label}</summary>
+          <pre className="max-h-48 overflow-auto whitespace-pre-wrap wrap-anywhere">
+            {"text" in record && record.kind === "terminal"
+              ? record.text
+              : "diff" in record
+                ? record.text + "\n" + record.diff
+                : "path" in record
+                  ? record.path
+                  : "name" in record
+                    ? record.name
+                    : JSON.stringify(record, null, 2)}
+          </pre>
+        </details>
+      ))}
+    </div>
+  );
+}
+
+export function DiscussionShare({
+  anchor,
+  sources,
+  members,
+  onCancel,
+  onConfirm,
+  followUps,
+  onFollowUpsChange,
+}: {
+  anchor: DiscussionSource;
+  sources: readonly DiscussionSource[];
+  members: Members;
+  onCancel: () => void;
+  onConfirm: (ids: string[], audience: Audience, mode: ResponseMode) => void;
+  followUps: number;
+  onFollowUpsChange: (value: number) => void;
+}) {
+  const [ids, setIds] = useState([anchor.id]);
+  const [audience, setAudience] = useState<Audience>([]);
+  const [mode, setMode] = useState<ResponseMode>("normal");
+  const [multi, setMulti] = useState(false);
+  const available = sources.filter((s) => s.scope === anchor.scope);
+  const selected = available.filter((s) => ids.includes(s.id));
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) onCancel();
+      }}
+    >
+      <DialogPopup>
+        <DialogHeader>
+          <DialogTitle>
+            <T>Share messages</T>
+          </DialogTitle>
+          <DialogDescription>
+            <T>Review what to include. Future messages stay in the original conversation.</T>
+          </DialogDescription>
+        </DialogHeader>
+        <DialogPanel>
+          <div className="grid gap-4">
+            <div className="flex flex-wrap gap-1">
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() => {
+                  setIds([anchor.id]);
+                  setMulti(false);
+                }}
+              >
+                <T>This message</T>
+              </Button>
+              {anchor.author ? (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={() => {
+                    setIds(shareSelection(sources, anchor, "pair"));
+                    setMulti(false);
+                  }}
+                >
+                  <T>Include question</T>
+                </Button>
+              ) : null}
+              <Button size="xs" variant="outline" onClick={() => setMulti(!multi)}>
+                <T>Select messages</T>
+              </Button>
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() => {
+                  setIds(shareSelection(sources, anchor, "all"));
+                  setMulti(false);
+                }}
+              >
+                <T>Whole conversation</T>
+              </Button>
+            </div>
+            <div className="grid max-h-[34vh] gap-3 overflow-y-auto rounded-lg border p-3">
+              {(multi ? available : selected).map((source) => (
+                <div key={source.id} className="flex items-start gap-2">
+                  {multi ? (
+                    <Checkbox
+                      aria-label={source.text.slice(0, 60)}
+                      checked={ids.includes(source.id)}
+                      onCheckedChange={(value) =>
+                        setIds(value ? [...ids, source.id] : ids.filter((id) => id !== source.id))
+                      }
+                    />
+                  ) : null}
+                  <SourcePreview source={source} />
+                </div>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="grid gap-2">
+                <span className="text-xs text-muted-foreground">
+                  <T>Visible to</T>
+                </span>
+                <ChooseAudience
+                  members={members}
+                  audience={audience}
+                  onChange={(value) => {
+                    setAudience(value);
+                    if (value?.length === 1 && mode !== "share") setMode("normal");
+                  }}
+                />
+              </div>
+              <ResponsePicker
+                single={audience?.length === 1}
+                sharing
+                mode={mode}
+                onChange={setMode}
+                disabled={false}
+                {...(audience?.length === 1 ? {} : { followUps, onFollowUpsChange })}
+              />
+            </div>
+          </div>
+        </DialogPanel>
+        <DialogFooter>
+          <Button variant="ghost" onClick={onCancel}>
+            <T>Cancel</T>
+          </Button>
+          <Button
+            disabled={!selected.length || audience?.length === 0}
+            onClick={() =>
+              onConfirm(
+                selected.map((s) => s.id),
+                audience,
+                mode,
+              )
+            }
+          >
+            <T>Add to draft</T>
+          </Button>
+        </DialogFooter>
+      </DialogPopup>
+    </Dialog>
+  );
+}

@@ -8,6 +8,31 @@ Use a **scheduled task** for a single prompt on a timer or webhook; use a **work
 
 Turn on **Settings → Labs → Workflows** on the server that will run them (or set `"workflowsEnabled": true` in `~/.t3/userdata/settings.json` on headless servers). Existing runs pause while disabled and resume when re-enabled.
 
+## Discuss a question with multiple agents
+
+Enable **Settings → Labs → Workflows**, open a chat in a Git project with at least one commit and choose **Discuss** in the chat header. Use the model picker to choose at least two models in the same T3 environment. Hold Shift to select more models. Membership is fixed after the first send. To change a member’s model or reasoning effort later, open **@** and select the model beside their name.
+
+A plain text draft can carry over from the chat. Its history and attachments stay in the original chat. You can attach files in the discussion, use **@** to find project files or participants, and use **$** for skills. Check that the intended speakers support the skill. Commands that control an individual session belong in that member’s thread.
+
+### Who can read and who replies
+
+Start with **Everyone** for a public discussion. Choose one member for a private chat or several for a group. Each private chat or group opens its own view and picks up the public discussion so far in a collapsible context above its messages. It also keeps its own earlier exchanges. Returning to Everyone keeps private and group messages out of the public conversation. Changes apply to your next message.
+
+In **Discussion**, everyone in the chosen audience replies by default. Type `@C` and press Enter or Tab on Codex to ask only Codex to answer. With Everyone selected, the other members can still read the exchange when they next speak. T3 sends them the public messages they missed, including the original authors’ words.
+
+- **Independent answers** gives two or more speakers the same question in fresh sessions. Select **Include prior discussion** to give them the same earlier conversation. Replies stay separate in a collapsible card below the question until you choose to share them. The card collapses after you share a reply publicly or start a later turn.
+- **Open floor** lets members respond to each other after the initial answers. Set a limit of 2, 3 or 6 follow-up attempts. A participant can pass, which still uses quota. Mentioned members reply first, then others may follow up.
+
+During active turns, tool approvals and questions from agents appear in place in the discussion. Completed replies have an **Activity** toggle when you want to inspect their work.
+
+### Share selected messages
+
+Choose **Share** on a question or reply. Pick a single message, include its question, select several messages or share the whole exchange in that audience. Review the authors, text and attached materials, choose the recipients, then choose **Add to draft**. Check the audience and send. You can add a question or choose **Share only** to let recipients read the selection next time they speak in that audience. Earlier quotes and later messages stay out of the selection. After sending, the composer stays with the chosen recipients.
+
+Use **Stop** to interrupt replies or **Stop and send** to ask a new question immediately. Sent messages can’t be recalled. Select **Discuss** again to leave while work continues. Use the discussion title menu to start a new discussion, revisit a recent one or open the run to inspect member threads. Earlier two-round discussions are still available there.
+
+Each real model call uses your provider quota. Participants default to Supervised mode in separate worktrees at the displayed commit, and you can switch permissions in the composer footer. Attach uncommitted changes to share them. Audience settings control what T3 sends to agents. Anyone with access to the run may still see its messages. Provider tools and memory can operate outside the discussion. Sessions grow over time and compression depends on the provider. If the required input exceeds the limit, the discussion stops without truncating the text.
+
 ## Create a workflow
 
 Place `.ts` files in `~/.t3/workflows/` (or the path in `T3CODE_WORKFLOWS`). The server watches the folder and hot-reloads valid edits.

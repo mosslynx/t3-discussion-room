@@ -53,6 +53,7 @@ import {
   ProviderDriverKind,
   type RpcScopeAuthorization,
   type ScheduledTaskListResult,
+  DISCUSSION_WORKFLOW,
   WorkflowRequestError,
   AuthSessionId,
   ClientConnectionMethod,
@@ -229,6 +230,7 @@ import * as OrchestrationEventStore from "./persistence/OrchestrationEventStore.
 import { userFacingDispatchErrorMessage } from "./orchestration-v2/UserFacingErrors.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
 import * as SecretCheck from "./secrets/SecretCheck.ts";
+import { checkProviderProxy } from "./provider/ProviderProxy.ts";
 import * as AcpRegistrySessions from "./provider/AcpRegistrySessions.ts";
 import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.ts";
 import * as AcpRegistrySupport from "@t3tools/provider-acp-registry/server/AcpRegistrySupport";
@@ -2524,31 +2526,12 @@ export const layerServerConfigWsRpc = (options: {
                   ? providerRegistry.refreshInstance(input.instanceId)
                   : providerRegistry.refresh();
             if (input.refreshModels) {
-              const instances = yield* providerInstances.listInstances;
-              for (const instance of instances) {
-                if (
-                  !instance.refreshModels ||
-                  (input.instanceId !== undefined && input.instanceId !== instance.instanceId) ||
-                  !providers.some(
-                    (provider) =>
-                      provider.instanceId === instance.instanceId &&
-                      provider.enabled &&
-                      provider.installed,
-                  )
-                )
-                  continue;
-                yield* instance.refreshModels().pipe(
-                  Effect.mapError(
-                    (error) =>
-                      new ProviderSetupError({
-                        instanceId: instance.instanceId,
-                        operation: "refresh-models",
-                        detail: error.detail,
-                      }),
-                  ),
-                );
-                providers = yield* providerRegistry.refreshInstance(instance.instanceId);
-              }
+              providers = yield* ProviderRegistry.refreshProviderModels(
+                yield* providerInstances.listInstances,
+                providers,
+                providerRegistry.refreshInstance,
+                input.instanceId,
+              );
             }
             const { instanceId, cwd } = input;
             if (input.omitProviders === true && (instanceId === undefined || cwd === undefined)) {
@@ -3901,6 +3884,12 @@ const layerWsRpc = (
             workflows.get(input.runId).pipe(Effect.mapError(toWorkflowRequestError)),
           [WS_METHODS.workflowsAbout]: (input) =>
             workflows.about(input).pipe(Effect.mapError(toWorkflowRequestError)),
+          [WS_METHODS.workflowsStartDiscussion]: ({ discussion, idempotencyKey }) =>
+            workflows
+              .start(DISCUSSION_WORKFLOW, discussion, { idempotencyKey, version: 1 })
+              .pipe(Effect.mapError(toWorkflowRequestError)),
+          [WS_METHODS.workflowsUpdateDiscussion]: (input) =>
+            workflows.updateDiscussion(input).pipe(Effect.mapError(toWorkflowRequestError)),
           [WS_METHODS.workflowsAnswer]: (input) =>
             serverAuth.listClientSessions(currentSessionId).pipe(
               Effect.map((sessions) =>
@@ -4186,7 +4175,12 @@ const layerWsRpc = (
               );
               return { outcome };
             }),
-          [WS_METHODS.providerAuthStart]: (input) => providerAuth.start(input, currentSessionId),
+          [WS_METHODS.providerAuthStart]: (input) =>
+            providerAuth.start(
+              input,
+              currentSessionId,
+              currentSession.subject === "desktop-bootstrap",
+            ),
           [WS_METHODS.providerAuthRespond]: (input) =>
             Effect.annotateCurrentSpan({ instanceId: input.instanceId }).pipe(
               Effect.andThen(providerAuth.respond(input, currentSessionId)),
@@ -4309,6 +4303,8 @@ const layerWsRpc = (
             ),
           [WS_METHODS.serverDiscoverSourceControl]: (_input) => sourceControlDiscovery.discover,
           [WS_METHODS.serverCheckSecretSource]: (input) => secretCheck.check(input.source),
+          [WS_METHODS.serverCheckProviderProxy]: (input) =>
+            checkProviderProxy(serverSettings, input.route),
           [WS_METHODS.serverGetTraceDiagnostics]: (_input) =>
             TraceDiagnostics.readTraceDiagnostics({
               traceFilePath: config.serverTracePath,

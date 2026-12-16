@@ -94,6 +94,7 @@ import {
   AuthSourceControlWriteScope,
   AuthPreviewOperateScope,
   AuthTerminalOperateScope,
+  DISCUSSION_WORKFLOW,
   missingWorkspacePath,
   WORKSPACE_MISSING_ERROR_CODE,
   type AssistantCitation,
@@ -107,7 +108,7 @@ import {
   type ServerProvider,
   type OrchestrationV2ProjectedTurnItem,
   type ScopedThreadRef,
-  type ThreadId,
+  ThreadId,
   ProviderInteractionMode,
   resolveIdleCompaction,
   RuntimeMode,
@@ -339,7 +340,7 @@ import {
   useThreadCheckpointSummaries,
 } from "../state/entities";
 import { useEnvironmentShellHasSnapshot } from "../state/shell";
-import { ChatComposer, type ChatComposerHandle } from "./chat/ChatComposer";
+import { ChatComposer, type ChatComposerHandle, type ChatComposerProps } from "./chat/ChatComposer";
 import {
   buildComposerPromptHistoryEntries,
   type ComposerPromptHistory,
@@ -363,6 +364,13 @@ import { ProviderSubagentBar } from "./chat/ProviderSubagentBar";
 import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
 import { resolveScrollToEndClearance } from "./composerFooterLayout";
 import { ChatHeader } from "./chat/ChatHeader";
+import { DiscussionTitle } from "./chat/DiscussionChat";
+import {
+  ChatBody,
+  DiscussionButton,
+  type DiscussionHandle,
+  type DiscussionState,
+} from "./chat/DiscussionButton";
 import { useSideChat } from "./chat/useSideChat";
 import { sideThreadComposer, sideThreadKindOf } from "@t3tools/client-runtime/side-thread";
 import { useOpenSurfaceInMainView } from "../hooks/useOpenSurfaceInMainView";
@@ -604,6 +612,10 @@ export default function ChatView(props: ChatViewProps) {
   const handleNewThread = useNewThreadHandler();
   const routeThreadRef = scopeThreadRef(environmentId, threadId);
   const routeThreadKey = scopedThreadKey(routeThreadRef);
+  const [discussion, setDiscussion] = useState<DiscussionState | null>(null);
+  const discussionControls = useRef<DiscussionHandle>(null);
+  const currentDiscussion = discussion?.threadKey === routeThreadKey ? discussion : null;
+  const openDiscussion = currentDiscussion?.open ? currentDiscussion : null;
   const currentRouteThreadKeyRef = useRef<string | null>(routeThreadKey);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes the committed route thread key to a ref that async handlers check before applying results
   useLayoutEffect(() => {
@@ -3292,6 +3304,13 @@ export default function ChatView(props: ChatViewProps) {
       ...terminalShortcuts,
       ...rightPanelShortcuts,
       ...threadLifecycleShortcuts,
+      ...(openDiscussion
+        ? {
+            "modelPicker.toggle": ({ event }) => {
+              if (!event.repeat) discussionControls.current?.toggleModelPicker();
+            },
+          }
+        : {}),
       "rightPanel.close": ({ event }) => {
         if (!activeRightPanelSurface) return false;
         if (!event.repeat) closeActiveRightPanelSurfaceStable();
@@ -3300,6 +3319,10 @@ export default function ChatView(props: ChatViewProps) {
         if (!event.repeat) copyActiveThreadReference();
       },
       "chat.find": () => {
+        if (openDiscussion) {
+          discussionControls.current?.find();
+          return true;
+        }
         if (!isServerThread || serverConfig?.threadFind !== true || activeThreadKey === null)
           return false;
         openThreadFind(activeThreadKey);
@@ -3315,6 +3338,7 @@ export default function ChatView(props: ChatViewProps) {
         if (next) onEnvironmentChangeStable(next.environmentId);
       },
       "thread.steerQueuedMessage": ({ event }) => {
+        if (openDiscussion) return false;
         if (event.isComposing || event.keyCode === 229) return false;
         // Frozen dictation blurs the composer to the page; keep Ctrl+Enter free for dictation submit on non-Mac.
         if (
@@ -3335,6 +3359,7 @@ export default function ChatView(props: ChatViewProps) {
         composerRef.current?.isCaretAtStart() === true &&
         queuedRunsControlRef.current?.editLatest(event.repeat) === true,
       "thread.stop": ({ event }) => {
+        if (openDiscussion) return !event.repeat && discussionControls.current?.stop() === true;
         if (!canInterruptRunningThread) return false;
         // Leave Escape to dictation while it runs.
         if (
@@ -3602,6 +3627,7 @@ export default function ChatView(props: ChatViewProps) {
     annotation: PreviewAnnotationPayload,
     image: ComposerImageAttachment | null,
   ) => {
+    if (openDiscussion) return discussionControls.current?.addPreview(annotation, image);
     void onSend(undefined, "auto", "foreground", { annotation, image });
   };
   const sendPreviewAnnotationStable = useStableCallback(sendPreviewAnnotation);
@@ -3886,11 +3912,23 @@ export default function ChatView(props: ChatViewProps) {
 
   const addDroppedFilesToComposer = useStableCallback(
     (files: Parameters<ChatComposerHandle["addDroppedFiles"]>[0]) =>
-      composerRef.current?.addDroppedFiles(files),
+      (openDiscussion
+        ? discussionControls.current?.editor()
+        : composerRef.current
+      )?.addDroppedFiles(files),
   );
   const addDroppedFoldersToComposer = useStableCallback(
     (folders: Parameters<ChatComposerHandle["addDroppedFolders"]>[0]) =>
-      composerRef.current?.addDroppedFolders(folders),
+      (openDiscussion
+        ? discussionControls.current?.editor()
+        : composerRef.current
+      )?.addDroppedFolders(folders),
+  );
+  const addTerminalToCurrentComposer = useStableCallback(
+    (selection: Parameters<ChatComposerHandle["addTerminalContext"]>[0]) => {
+      if (openDiscussion) discussionControls.current?.editor()?.addTerminalContext(selection);
+      else addTerminalContextToDraftStable(selection);
+    },
   );
   // Above the early return, where React Compiler can cache it for the side chat pane.
   const sideChatParentPanel = {
@@ -3925,7 +3963,7 @@ export default function ChatView(props: ChatViewProps) {
       terminal={{
         launchContext: activeTerminalLaunchContext ?? null,
         keybindings,
-        onAddTerminalContext: addTerminalContextToDraftStable,
+        onAddTerminalContext: addTerminalToCurrentComposer,
         onSplitTerminal: splitPanelTerminalStable,
         onSplitTerminalVertical: splitPanelTerminalVerticalStable,
         onNewTerminal: addTerminalSurfaceStable,
@@ -4013,6 +4051,155 @@ export default function ChatView(props: ChatViewProps) {
     worktreePath: detailsWorktreePath,
   } = activeThread;
   const detailsTaskList = embedded ? null : findLatestTaskList(serverProjection);
+  const discussionProject =
+    !embedded &&
+    !poppedOut &&
+    activeProject &&
+    !activeProject.isScratch &&
+    serverConfig?.settings.workflowsEnabled
+      ? activeProject
+      : null;
+  const changeDiscussion = (runId: string | null) =>
+    setDiscussion((current) =>
+      current && current === openDiscussion ? { ...current, runId, draft: null } : current,
+    );
+
+  const renderComposer = (overrides?: Partial<ChatComposerProps>) => (
+    <ChatComposer
+      canOperateThread={canOperateThread}
+      reportedModelSelection={reportedModelSelection}
+      multipleModelSelections={multipleModelSelections}
+      supportsMultipleModels={
+        serverConfig?.environment.capabilities.requiredWorktreeBootstrap === true
+      }
+      onMultipleModelSelectionsChange={setMultipleModelSelectionsStable}
+      composerRef={composerRef}
+      composerDraftTarget={composerDraftTarget}
+      environmentId={environmentId}
+      attachmentUploadsCapabilityKnown={attachmentUploadsCapabilityKnown}
+      supportsAttachmentUploads={supportsAttachmentUploads}
+      supportsQuestionAttachments={supportsQuestionAttachments}
+      maxFileAttachmentBytes={maxFileAttachmentBytes}
+      routeKind={routeKind}
+      routeThreadRef={routeThreadRef}
+      draftId={draftId}
+      activeThreadId={activeThreadId}
+      activeThread={activeThread}
+      activeThreadRuns={serverProjection?.runs ?? EMPTY_RUNS}
+      readPromptHistory={readPromptHistoryStable}
+      forceExpandedOnMobile={forceExpandedMobileComposer && isDraftHeroState}
+      projectSelectionRequired={isLocalDraftThread && activeProject === null}
+      phase={phase}
+      canSteer={canSteer}
+      canInterrupt={canInterruptRunningThread}
+      isSendBusy={
+        (isSendBusy && !sendQueuesBehindSetup) ||
+        (setupQueueSendThreadKey !== null && setupQueueSendThreadKey === activeThreadKey) ||
+        queuedRunEdit.isSaving ||
+        isResuming
+      }
+      canResume={canResume && missingWorkspace === null}
+      isRevertingCheckpoint={isRevertingCheckpoint}
+      sendDisabledReason={
+        !canOperateThread
+          ? gt`This connection cannot change threads.`
+          : ((missingWorkspace && !queuedRunEdit.isEditing ? gt`Workspace folder missing` : null) ??
+            threadHandoffSendBlockReason(activeThreadShell, messages) ??
+            (isEnvironmentChanging
+              ? gt`Preparing machine`
+              : isRevertingCheckpoint
+                ? gt`Rewinding conversation`
+                : feedbackUploading
+                  ? gt`Sending feedback`
+                  : threadDetailLoading
+                    ? gt`Messages loading`
+                    : worktreeSetupBlocksSend
+                      ? gt`Preparing worktree`
+                      : projectCloneSendBlockReason))
+      }
+      isPreparingWorktree={isPreparingWorktree && !sendQueuesBehindSetup}
+      scrollToEndShown={showScrollToBottom && !isThreadFindActive}
+      bannerItems={
+        isDraftHeroState || composerBannerItems.length === 0
+          ? EMPTY_COMPOSER_BANNER_ITEMS
+          : composerBannerItems
+      }
+      resumeCompactionTokens={resumeCompactionTokens}
+      keepFullHistory={keepFullHistory}
+      onToggleKeepFullHistory={toggleKeepFullHistoryStable}
+      sideChatAvailable={sideChat.available}
+      sideChatDisabledReason={sideChatDisabledReason}
+      onFreshSession={freshSessionCommandAvailable ? armFreshSessionStable : undefined}
+      onUsageLimitsCommand={
+        usageLimitsOffered && usageLimitsKey !== null && !composerHasNonPromptContent
+          ? openUsageLimits
+          : undefined
+      }
+      environmentUnavailable={activeEnvironmentUnavailableState}
+      activePendingApproval={activePendingApproval}
+      pendingApprovals={pendingApprovals}
+      onHeldRequestIdsChange={onHeldRequestIdsChange}
+      pendingUserInputs={pendingUserInputs}
+      activePendingIsResponding={activePendingIsResponding}
+      respondingRequestIds={respondingRequestIds}
+      runtimeMode={runtimeMode}
+      defaultRuntimeMode={defaultRuntimeMode}
+      lockedProvider={modelPickerLockedProvider}
+      providerStatuses={providerStatuses as ServerProvider[]}
+      providerCatalogKnown={serverConfig !== null}
+      activeProjectDefaultModelSelection={activeProjectDefaultModelSelection}
+      activeThreadModelSelection={activeThread?.modelSelection}
+      activeProjectId={activeProject?.id ?? null}
+      projectName={activeProject?.title}
+      compactThreadUnavailable={compactThreadUnavailable}
+      compactDisabled={compactDisabled}
+      resolvedTheme={resolvedTheme}
+      settings={settings}
+      keybindings={keybindings}
+      getShortcutContext={getShortcutContextStable}
+      terminalOpen={Boolean(terminalUiState.terminalOpen)}
+      gitCwd={gitCwd}
+      pullRequestProjectId={supportsPullRequests ? (activeProject?.id ?? null) : null}
+      pullRequestRepository={supportsPullRequests ? activeProjectRepository : null}
+      threadPullRequests={(activeThreadShell ?? activeThread)?.pullRequests}
+      onComposerOverlayHeightChange={publishComposerOverlayHeightStable}
+      permissionsShownInStrip={showComposerContextStrip && !isServerThread}
+      promptRef={promptRef}
+      composerImagesRef={composerImagesRef}
+      composerFilesRef={composerFilesRef}
+      composerTerminalContextsRef={composerTerminalContextsRef}
+      onPageScrollKeyDown={onComposerPageScrollKeyDownStable}
+      onPageScrollKeyUp={onComposerPageScrollKeyUpStable}
+      onPageScrollRelease={onComposerPageScrollReleaseStable}
+      onCompactContext={onComposerCompactContextStable}
+      onSend={onComposerSendStable}
+      onSteerNextQueuedMessage={steerNextQueuedMessageStable}
+      captureDetachedSend={captureDetachedSend}
+      onResume={onComposerResumeStable}
+      onInterrupt={onInterruptStable}
+      onSelectActivePendingUserInputOption={onSelectActivePendingUserInputOptionStable}
+      onAdvanceActivePendingUserInput={onAdvanceActivePendingUserInputStable}
+      onDismissActivePendingUserInput={onDismissUserInputStable}
+      onPreviousActivePendingUserInputQuestion={onPreviousActivePendingUserInputQuestionStable}
+      onChangeActivePendingUserInputCustomAnswer={onChangeActivePendingUserInputCustomAnswer}
+      onProviderModelSelect={onProviderModelSelectStable}
+      onOpenProviderSetup={openProviderSetupStable}
+      getModelDisabledReason={getModelDisabledReason}
+      handleRuntimeModeChange={handleRuntimeModeChangeStable}
+      focusComposer={focusComposerStable}
+      scheduleComposerFocus={scheduleComposerFocusStable}
+      setThreadError={setThreadError}
+      onExpandImage={onExpandDraftImage}
+      onFileOpen={openFileAttachmentStable}
+      editingQueuedAttachments={queuedRunEdit.editingAttachments}
+      removedEditingQueuedAttachments={queuedRunEdit.removedEditingAttachments}
+      onRemoveEditingQueuedAttachment={queuedRunEdit.removeEditingAttachment}
+      onRestoreEditingQueuedAttachment={queuedRunEdit.restoreEditingAttachment}
+      canMoveEditingQueuedMessageToStash={queuedRunEdit.canMoveEditToStash}
+      onMoveEditingQueuedMessageToStash={queuedRunEdit.removeEditedRun}
+      {...overrides}
+    />
+  );
 
   const content = (
     <div
@@ -4066,28 +4253,95 @@ export default function ChatView(props: ChatViewProps) {
             <ChatHeader
               activeThreadEnvironmentId={activeThread.environmentId}
               activeThreadId={activeThread.id}
-              isServerThread={isServerThread}
+              isServerThread={isServerThread && !openDiscussion}
               activeThreadTitle={activeThread.title}
+              discussionTitle={
+                discussionProject && openDiscussion ? (
+                  <DiscussionTitle
+                    project={discussionProject.id}
+                    environmentId={environmentId}
+                    runId={openDiscussion.runId}
+                    onRunChange={changeDiscussion}
+                  />
+                ) : null
+              }
               activeThreadLinkOrigin={
-                activeThreadShell?.linkOrigin == null
+                openDiscussion || activeThreadShell?.linkOrigin == null
                   ? null
                   : (delegatedFromEnvironment?.label ?? activeThreadShell.linkOrigin.label)
               }
               activeProject={activeProject ?? null}
-              parentThreadLink={headerParentThreadLink}
+              parentThreadLink={openDiscussion ? null : headerParentThreadLink}
               onOpenThread={onOpenRelatedThreadStable}
               rightPanelOpen={inlineRightPanelOwnsTitleBar}
+              discussion={
+                discussionProject ? (
+                  <DiscussionButton
+                    open={openDiscussion !== null}
+                    onClick={() => {
+                      const draft = composerRef.current?.getSendContext() ?? null;
+                      if (
+                        !currentDiscussion &&
+                        !activeThread.workflowRun?.discussion &&
+                        draft?.prompt &&
+                        !draft.answeringPendingUserInput &&
+                        !collectInlineContextIds(draft.prompt).length
+                      ) {
+                        const target = scopeThreadRef(
+                          environmentId,
+                          ThreadId.make(`meeting-${routeThreadKey}-public-chat`),
+                        );
+                        if (!useComposerDraftStore.getState().getComposerDraft(target))
+                          setComposerDraftPrompt(target, draft.prompt);
+                      }
+                      setDiscussion(
+                        openDiscussion
+                          ? { ...openDiscussion, open: false }
+                          : {
+                              threadKey: routeThreadKey,
+                              open: true,
+                              runId: currentDiscussion
+                                ? currentDiscussion.runId
+                                : activeThread.workflowRun?.discussion &&
+                                    activeThread.workflowRun.workflow === DISCUSSION_WORKFLOW
+                                  ? activeThread.workflowRun.runId
+                                  : null,
+                              draft,
+                            },
+                      );
+                    }}
+                  />
+                ) : null
+              }
               // A pop-out is pinned to its thread, so its project is a label there.
               {...(poppedOut ? {} : { onNewThreadInProject: handleNewThreadInActiveProjectStable })}
               {...(activeDraftLogicalProjectKey
                 ? { onOpenProjectSettings: handleOpenDraftProjectSettingsStable }
                 : {})}
-              {...(threadFindEnabled ? { onFindInThread: openThreadFindStable } : {})}
+              {...(threadFindEnabled && !openDiscussion
+                ? { onFindInThread: openThreadFindStable }
+                : {})}
             />
           </header>
         )}
 
-        <div className="relative flex min-h-0 min-w-0 flex-1">
+        <ChatBody
+          discussion={
+            openDiscussion && discussionProject
+              ? {
+                  state: openDiscussion,
+                  renderComposer,
+                  gitCwd,
+                  controls: discussionControls,
+                  environmentId,
+                  project: discussionProject.id,
+                  baseRef: gitStatusQuery.data?.headSha ?? null,
+                  providers: providerInstanceEntries,
+                  onRunChange: changeDiscussion,
+                }
+              : null
+          }
+        >
           <ThreadFindCanvas
             findOptions={{
               skills: timelineSkills,
@@ -4346,179 +4600,7 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                               />
                             ) : null}
-                            {!composerMounted ? null : (
-                              <ChatComposer
-                                canOperateThread={canOperateThread}
-                                reportedModelSelection={reportedModelSelection}
-                                multipleModelSelections={multipleModelSelections}
-                                supportsMultipleModels={
-                                  serverConfig?.environment.capabilities
-                                    .requiredWorktreeBootstrap === true
-                                }
-                                onMultipleModelSelectionsChange={setMultipleModelSelectionsStable}
-                                composerRef={composerRef}
-                                composerDraftTarget={composerDraftTarget}
-                                environmentId={environmentId}
-                                attachmentUploadsCapabilityKnown={attachmentUploadsCapabilityKnown}
-                                supportsAttachmentUploads={supportsAttachmentUploads}
-                                supportsQuestionAttachments={supportsQuestionAttachments}
-                                maxFileAttachmentBytes={maxFileAttachmentBytes}
-                                routeKind={routeKind}
-                                routeThreadRef={routeThreadRef}
-                                draftId={draftId}
-                                activeThreadId={activeThreadId}
-                                activeThread={activeThread}
-                                activeThreadRuns={serverProjection?.runs ?? EMPTY_RUNS}
-                                readPromptHistory={readPromptHistoryStable}
-                                forceExpandedOnMobile={
-                                  forceExpandedMobileComposer && isDraftHeroState
-                                }
-                                projectSelectionRequired={
-                                  isLocalDraftThread && activeProject === null
-                                }
-                                phase={phase}
-                                canSteer={canSteer}
-                                canInterrupt={canInterruptRunningThread}
-                                isSendBusy={
-                                  (isSendBusy && !sendQueuesBehindSetup) ||
-                                  (setupQueueSendThreadKey !== null &&
-                                    setupQueueSendThreadKey === activeThreadKey) ||
-                                  queuedRunEdit.isSaving ||
-                                  isResuming
-                                }
-                                canResume={canResume && missingWorkspace === null}
-                                isRevertingCheckpoint={isRevertingCheckpoint}
-                                sendDisabledReason={
-                                  !canOperateThread
-                                    ? gt`This connection cannot change threads.`
-                                    : ((missingWorkspace && !queuedRunEdit.isEditing
-                                        ? gt`Workspace folder missing`
-                                        : null) ??
-                                      threadHandoffSendBlockReason(activeThreadShell, messages) ??
-                                      (isEnvironmentChanging
-                                        ? gt`Preparing machine`
-                                        : isRevertingCheckpoint
-                                          ? gt`Rewinding conversation`
-                                          : feedbackUploading
-                                            ? gt`Sending feedback`
-                                            : threadDetailLoading
-                                              ? gt`Messages loading`
-                                              : worktreeSetupBlocksSend
-                                                ? gt`Preparing worktree`
-                                                : projectCloneSendBlockReason))
-                                }
-                                isPreparingWorktree={isPreparingWorktree && !sendQueuesBehindSetup}
-                                scrollToEndShown={showScrollToBottom && !isThreadFindActive}
-                                bannerItems={
-                                  isDraftHeroState || composerBannerItems.length === 0
-                                    ? EMPTY_COMPOSER_BANNER_ITEMS
-                                    : composerBannerItems
-                                }
-                                resumeCompactionTokens={resumeCompactionTokens}
-                                keepFullHistory={keepFullHistory}
-                                onToggleKeepFullHistory={toggleKeepFullHistoryStable}
-                                sideChatAvailable={sideChat.available}
-                                sideChatDisabledReason={sideChatDisabledReason}
-                                onFreshSession={
-                                  freshSessionCommandAvailable ? armFreshSessionStable : undefined
-                                }
-                                onUsageLimitsCommand={
-                                  usageLimitsOffered &&
-                                  usageLimitsKey !== null &&
-                                  !composerHasNonPromptContent
-                                    ? openUsageLimits
-                                    : undefined
-                                }
-                                environmentUnavailable={activeEnvironmentUnavailableState}
-                                activePendingApproval={activePendingApproval}
-                                pendingApprovals={pendingApprovals}
-                                onHeldRequestIdsChange={onHeldRequestIdsChange}
-                                pendingUserInputs={pendingUserInputs}
-                                activePendingIsResponding={activePendingIsResponding}
-                                respondingRequestIds={respondingRequestIds}
-                                runtimeMode={runtimeMode}
-                                defaultRuntimeMode={defaultRuntimeMode}
-                                lockedProvider={modelPickerLockedProvider}
-                                providerStatuses={providerStatuses as ServerProvider[]}
-                                providerCatalogKnown={serverConfig !== null}
-                                activeProjectDefaultModelSelection={
-                                  activeProjectDefaultModelSelection
-                                }
-                                activeThreadModelSelection={activeThread?.modelSelection}
-                                activeProjectId={activeProject?.id ?? null}
-                                projectName={activeProject?.title}
-                                compactThreadUnavailable={compactThreadUnavailable}
-                                compactDisabled={compactDisabled}
-                                resolvedTheme={resolvedTheme}
-                                settings={settings}
-                                keybindings={keybindings}
-                                getShortcutContext={getShortcutContextStable}
-                                terminalOpen={Boolean(terminalUiState.terminalOpen)}
-                                gitCwd={gitCwd}
-                                pullRequestProjectId={
-                                  supportsPullRequests ? (activeProject?.id ?? null) : null
-                                }
-                                pullRequestRepository={
-                                  supportsPullRequests ? activeProjectRepository : null
-                                }
-                                threadPullRequests={
-                                  (activeThreadShell ?? activeThread)?.pullRequests
-                                }
-                                onComposerOverlayHeightChange={publishComposerOverlayHeightStable}
-                                permissionsShownInStrip={
-                                  showComposerContextStrip && !isServerThread
-                                }
-                                promptRef={promptRef}
-                                composerImagesRef={composerImagesRef}
-                                composerFilesRef={composerFilesRef}
-                                composerTerminalContextsRef={composerTerminalContextsRef}
-                                onPageScrollKeyDown={onComposerPageScrollKeyDownStable}
-                                onPageScrollKeyUp={onComposerPageScrollKeyUpStable}
-                                onPageScrollRelease={onComposerPageScrollReleaseStable}
-                                onCompactContext={onComposerCompactContextStable}
-                                onSend={onComposerSendStable}
-                                onSteerNextQueuedMessage={steerNextQueuedMessageStable}
-                                captureDetachedSend={captureDetachedSend}
-                                onResume={onComposerResumeStable}
-                                onInterrupt={onInterruptStable}
-                                onSelectActivePendingUserInputOption={
-                                  onSelectActivePendingUserInputOptionStable
-                                }
-                                onAdvanceActivePendingUserInput={
-                                  onAdvanceActivePendingUserInputStable
-                                }
-                                onDismissActivePendingUserInput={onDismissUserInputStable}
-                                onPreviousActivePendingUserInputQuestion={
-                                  onPreviousActivePendingUserInputQuestionStable
-                                }
-                                onChangeActivePendingUserInputCustomAnswer={
-                                  onChangeActivePendingUserInputCustomAnswer
-                                }
-                                onProviderModelSelect={onProviderModelSelectStable}
-                                onOpenProviderSetup={openProviderSetupStable}
-                                getModelDisabledReason={getModelDisabledReason}
-                                handleRuntimeModeChange={handleRuntimeModeChangeStable}
-                                focusComposer={focusComposerStable}
-                                scheduleComposerFocus={scheduleComposerFocusStable}
-                                setThreadError={setThreadError}
-                                onExpandImage={onExpandDraftImage}
-                                onFileOpen={openFileAttachmentStable}
-                                editingQueuedAttachments={queuedRunEdit.editingAttachments}
-                                removedEditingQueuedAttachments={
-                                  queuedRunEdit.removedEditingAttachments
-                                }
-                                onRemoveEditingQueuedAttachment={
-                                  queuedRunEdit.removeEditingAttachment
-                                }
-                                onRestoreEditingQueuedAttachment={
-                                  queuedRunEdit.restoreEditingAttachment
-                                }
-                                canMoveEditingQueuedMessageToStash={
-                                  queuedRunEdit.canMoveEditToStash
-                                }
-                                onMoveEditingQueuedMessageToStash={queuedRunEdit.removeEditedRun}
-                              />
-                            )}
+                            {!composerMounted ? null : renderComposer()}
                           </div>
                         </ComposerSurface.Host>
                         <div className="min-h-0">
@@ -4715,7 +4797,7 @@ export default function ChatView(props: ChatViewProps) {
               </>
             )}
           </ThreadFindCanvas>
-        </div>
+        </ChatBody>
 
         {embedded ? null : (
           <ChatTerminalDrawers
@@ -4728,7 +4810,7 @@ export default function ChatView(props: ChatViewProps) {
             newShortcutLabel={newTerminalShortcutLabel ?? undefined}
             closeShortcutLabel={closeTerminalShortcutLabel ?? undefined}
             keybindings={keybindings}
-            onAddTerminalContext={addTerminalContextToDraftStable}
+            onAddTerminalContext={addTerminalToCurrentComposer}
           />
         )}
         {activeThreadRef && !embedded ? (

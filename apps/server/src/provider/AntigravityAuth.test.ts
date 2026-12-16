@@ -17,6 +17,7 @@ import type * as AcpSchema from "effect-acp/compat";
 import {
   makeAntigravityAuth,
   type AntigravityAuth,
+  type AntigravityAuthOptions,
   type AntigravityAuthRuntime,
 } from "./AntigravityAuth.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
@@ -63,6 +64,7 @@ const makeHarness = Effect.fn("makeAuthTestHarness")(function* (
     readonly beforeInitialize?: Effect.Effect<void>;
     readonly forwardCallback?: Effect.Effect<void, ProviderSetupError>;
     readonly codeLogin?: boolean;
+    readonly makeLoginBrowser?: AntigravityAuthOptions["makeLoginBrowser"];
   } = {},
 ) {
   const loginCodes: string[] = [];
@@ -79,6 +81,7 @@ const makeHarness = Effect.fn("makeAuthTestHarness")(function* (
   let catalog = ["previous-account-model"];
   const auth = yield* makeAntigravityAuth({
     instanceId,
+    ...(options.makeLoginBrowser ? { makeLoginBrowser: options.makeLoginBrowser } : {}),
     makeRuntime: (input) =>
       Effect.gen(function* () {
         receiveAuthorizationUrl = input.onAuthorizationUrl;
@@ -173,6 +176,59 @@ const makeHarness = Effect.fn("makeAuthTestHarness")(function* (
 });
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AntigravityAuth", (it) => {
+  it.effect("runs a scoped proxied browser only for the originating desktop sign-in", () =>
+    Effect.gen(function* () {
+      const opened: string[] = [];
+      let closed = false;
+      const harness = yield* makeHarness({
+        codeLogin: true,
+        makeLoginBrowser: Effect.gen(function* () {
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              closed = true;
+            }),
+          );
+          return (url: string) =>
+            Effect.sync(() => {
+              opened.push(url);
+            });
+        }),
+      });
+      const controller = harness.auth.controller;
+      const remote = yield* controller.start(owner);
+      assert.equal((yield* phase(harness.auth, "waiting")).authorizationUrl, loginUrl);
+      assert.deepEqual(opened, []);
+      yield* controller.cancel(owner, remote.flowId!);
+      const start = yield* controller.start(
+        owner,
+        Effect.void,
+        undefined,
+        undefined,
+        "server",
+        true,
+      );
+      const waiting = yield* phase(harness.auth, "waiting");
+      assert.isNull(waiting.authorizationUrl);
+      assert.isTrue(
+        waiting.interaction?.type === "credentials" && waiting.interaction.canOpenBrowser,
+      );
+      assert.deepEqual(opened, [loginUrl]);
+      const reopen = (session: string) =>
+        controller.respond!(session, {
+          instanceId,
+          flowId: start.flowId!,
+          interactionId: start.flowId!,
+          response: { type: "browser", action: "accept" },
+        });
+      assert.isTrue(Exit.isFailure(yield* reopen(otherOwner).pipe(Effect.exit)));
+      yield* reopen(owner);
+      assert.deepEqual(opened, [loginUrl, loginUrl]);
+      yield* controller.cancel(owner, start.flowId!);
+      assert.isTrue(closed);
+      assert.isTrue(Exit.isFailure(yield* reopen(owner).pipe(Effect.exit)));
+    }),
+  );
+
   it.effect("signs in through the CLI's code login, then authenticates a fresh process", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({ codeLogin: true });

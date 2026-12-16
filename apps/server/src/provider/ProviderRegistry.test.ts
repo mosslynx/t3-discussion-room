@@ -1896,6 +1896,53 @@ it.layer(
         skills: [],
       } as const satisfies ServerProvider;
 
+      it.effect(
+        "refreshes the second account when the first is signed out and preserves individual errors",
+        () =>
+          Effect.gen(function* () {
+            const signedOut = {
+              ...previousProvider,
+              status: "warning",
+              auth: { status: "unauthenticated" },
+              models: [],
+            } as const satisfies ServerProvider;
+            const second = {
+              ...previousProvider,
+              instanceId: ProviderInstanceId.make("antigravity-work"),
+            };
+            const snapshots = [signedOut, second];
+            const refreshed: ProviderInstanceId[] = [];
+            const refresh = (selected?: ProviderInstanceId) =>
+              ProviderRegistry.refreshProviderModels(
+                snapshots.map(({ instanceId, driver }) => ({
+                  instanceId,
+                  refreshModels: () =>
+                    instanceId === signedOut.instanceId
+                      ? Effect.fail(
+                          new ProviderDriverError({ instanceId, driver, detail: "Sign in" }),
+                        )
+                      : Effect.void,
+                })),
+                snapshots,
+                (id) =>
+                  Effect.sync(() => {
+                    refreshed.push(id);
+                    return snapshots;
+                  }),
+                selected,
+              );
+            assert.deepEqual(yield* refresh(), snapshots);
+            assert.deepEqual(refreshed, [signedOut.instanceId, second.instanceId]);
+            const error = yield* refresh(signedOut.instanceId).pipe(Effect.flip);
+            assert.equal(error.detail, "Sign in");
+            assert.deepEqual(refreshed, [
+              signedOut.instanceId,
+              second.instanceId,
+              signedOut.instanceId,
+            ]);
+          }),
+      );
+
       it("clears models after sign-out, disable, uninstall, or an empty successful refresh", () => {
         const emptyProvider = {
           ...previousProvider,

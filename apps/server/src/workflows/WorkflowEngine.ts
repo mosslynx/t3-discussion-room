@@ -31,6 +31,11 @@ import * as Stream from "effect/Stream";
 import { DurableDeferred, WorkflowEngine } from "effect/workflow";
 import {
   DEFAULT_WORKFLOW_SKIPPED_RUNS_KEPT,
+  DISCUSSION_WORKFLOW,
+  DiscussionInput,
+  type DiscussionMaterials,
+  DiscussionMessage,
+  discussionMessageStep,
   type PullRequestListCursors,
   type WorkflowRunProgress,
   type WorkflowRunsUpdate,
@@ -38,6 +43,7 @@ import {
 } from "@t3tools/contracts";
 
 import { checkOutput, rejectionText } from "../orchestration-v2/runOutput.ts";
+import { discussionMessageProblem, discussionStopKey } from "./discussionMessage.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   currentFixedTimeSlot,
@@ -122,6 +128,10 @@ const DELIVERY_HEADERS = [
 const HOOK_RUNS_PER_MINUTE = 60;
 const CANCEL_WAITS = Duration.seconds(30);
 const decodeTurnWatch = Schema.decodeUnknownEffect(Schema.toCodecJson(TurnWatch));
+const decodeDiscussion = Schema.decodeUnknownOption(DiscussionInput);
+const encodeDiscussion = Schema.encodeSync(Schema.toCodecJson(DiscussionInput));
+const decodeDiscussionMessage = Schema.decodeUnknownOption(DiscussionMessage);
+const encodeDiscussionMessage = Schema.encodeSync(Schema.toCodecJson(DiscussionMessage));
 const encodeTurnEnd = Schema.encodeEffect(Schema.toCodecJson(TurnEnd));
 // Times of day are the server's own, as they are for scheduled tasks.
 const localNow = DateTime.withCurrentZoneLocal(DateTime.nowInCurrentZone);
@@ -343,6 +353,18 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     });
   });
 
+  // Acknowledging a send releases temporary uploads on the client. Claim them before
+  // journaling either the initial input or a subsequent signal, never in an async agent step.
+  const retainMaterials = Effect.fn("Workflows.retainMaterials")(function* (
+    key: string,
+    materials: DiscussionMaterials,
+  ) {
+    if (!agents.retainMaterials)
+      return yield* new WorkflowInputError({ problem: "Discussion uploads are not available." });
+    return yield* agents
+      .retainMaterials(key, materials)
+      .pipe(Effect.mapError((error) => new WorkflowInputError({ problem: error.reason })));
+  });
   const start: Workflows["Service"]["start"] = Effect.fn("Workflows.start")(
     function* (name, input, options) {
       // A parent written against one version of a child must not get another one's payload.
@@ -400,6 +422,23 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         ),
       );
       const payload = { idempotencyKey: options.idempotencyKey, input: encoded as Schema.Json };
+      if (name === DISCUSSION_WORKFLOW) {
+        const decoded = decodeDiscussion(encoded);
+        if (Option.isSome(decoded) && decoded.value.mode === "chat" && decoded.value.chat) {
+          if (earlier) return yield* other(earlier);
+          const { chat, question, participants } = decoded.value;
+          const problem = discussionMessageProblem(
+            { ...chat, question, models: participants },
+            participants.length,
+            () => false,
+          );
+          if (problem) return yield* new WorkflowInputError({ problem });
+          if (chat.materials?.attachments.length) {
+            const materials = yield* retainMaterials(options.idempotencyKey, chat.materials);
+            payload.input = encodeDiscussion({ ...decoded.value, chat: { ...chat, materials } });
+          }
+        }
+      }
       // The row is written first, with who waits for it: the run's own first step writes the same
       // row without that, and whichever write lands first is the one that stays.
       const runId = yield* engine.executionId(payload);
@@ -1326,6 +1365,136 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       return yield* signalWait(address, value, options);
     },
   );
+  const waitFor: Workflows["Service"]["waitFor"] = Effect.fn("Workflows.waitFor")(function* (
+    runId,
+    done,
+  ) {
+    // Subscribed before the first look, so a change in between is not missed.
+    const changes = yield* PubSub.subscribe(store.changes);
+    while (true) {
+      const row = yield* store.run(runId);
+      if (row !== undefined && done(toRun(row))) return toRun(row);
+      yield* Effect.repeat(PubSub.take(changes), { until: (changed) => changed === runId });
+    }
+  }, Effect.scoped);
+  const stopDiscussionTurn = Effect.fn("Workflows.stopDiscussionTurn")(function* (
+    runId: string,
+    turn: number,
+  ) {
+    const active = yield* store.runningThreads(runId);
+    const prefix = `reply-${turn}-`;
+    if (!active.some(({ name }) => name.startsWith(prefix))) {
+      // A stop can arrive before the first launch records its thread, or between follow-ups.
+      const steps = yield* store.steps(runId);
+      const accepted =
+        turn === 0 ||
+        steps.some(
+          (step) => step.name === discussionMessageStep(turn) && step.status === "completed",
+        );
+      if (!accepted || steps.some((step) => step.name === discussionMessageStep(turn + 1))) {
+        return yield* new WorkflowInputError({ problem: "This turn is not running." });
+      }
+    }
+    yield* store.mark(runId, discussionStopKey(turn));
+    // Re-read after marking to include a launch that finished while the stop was recorded.
+    const turns = yield* store.runningThreads(runId);
+    yield* Effect.forEach(
+      turns.filter(({ name }) => name.startsWith(prefix)),
+      ({ turn: target }) =>
+        stopTurn(target).pipe(
+          Effect.tapError((error) =>
+            Effect.logWarning("Discussion interruption failed", { runId, turn, error }),
+          ),
+          Effect.mapError(
+            () => new WorkflowInputError({ problem: "Could not interrupt a discussion turn." }),
+          ),
+        ),
+      { concurrency: STOP_CONCURRENCY, discard: true },
+    );
+  });
+  const updateDiscussion: Workflows["Service"]["updateDiscussion"] = Effect.fn(
+    "Workflows.updateDiscussion",
+  )(function* ({ runId, turn, action }) {
+    const row = yield* requireRun(runId);
+    const input =
+      row.workflow === DISCUSSION_WORKFLOW && row.input_json !== null
+        ? decodeDiscussion(WorkflowStore.jsonValue(row.input_json))
+        : Option.none();
+    if (Option.isNone(input) || input.value.mode !== "chat" || row.ended_at !== null) {
+      return yield* new WorkflowInputError({
+        problem: "This discussion is not open for messages.",
+      });
+    }
+    if (action._tag === "stop") return yield* stopDiscussionTurn(runId, turn);
+    const address = { runId, wait: discussionMessageStep(turn) };
+    const id = WorkflowStore.jsonText(["discussion", runId, turn, action.id]);
+    if (yield* store.signalSeen(id)) return;
+    const steps =
+      action.message.quotes.length || action.message.shares?.length
+        ? yield* store.steps(runId)
+        : [];
+    const first = input.value;
+    const problem = discussionMessageProblem(
+      action.message,
+      first.participants.length,
+      (key) => {
+        const match = /^reply-(\d+)-0-\d+$/.exec(key);
+        if (!match || Number(match[1]) >= turn) return false;
+        const reply = steps.find((step) => step.name === key);
+        if (!reply?.result_json || reply.status !== "completed") return false;
+        const text = WorkflowStore.jsonValue(reply.result_json);
+        if (typeof text !== "string" || !text.trim()) return false;
+        if (Number(match[1]) === 0) return first.chat?.visibility === "independent";
+        const post = steps.find((step) => step.name === discussionMessageStep(Number(match[1])));
+        if (!post?.result_json) return false;
+        const message = decodeDiscussionMessage(WorkflowStore.jsonValue(post.result_json));
+        return Option.isSome(message) && message.value.visibility === "independent";
+      },
+      (key) => {
+        if (key === discussionMessageStep(0)) return turn > 0;
+        const match = /^(?:reply-(\d+)-\d+-\d+|message-(\d+))$/.exec(key);
+        if (!match || Number(match[1] ?? match[2]) >= turn) return false;
+        const step = steps.find((item) => item.name === key);
+        if (!step?.result_json || step.status !== "completed") return false;
+        const value = WorkflowStore.jsonValue(step.result_json);
+        return match[2]
+          ? Option.isSome(decodeDiscussionMessage(value))
+          : typeof value === "string" && !!value.trim() && value.trim() !== "[[PASS]]";
+      },
+    );
+    if (problem) return yield* new WorkflowInputError({ problem });
+    let waiting = yield* store.waitAt(address);
+    if (!waiting && action.interrupt && turn > 0) {
+      yield* stopDiscussionTurn(runId, turn - 1);
+      // Bind the draft to the very next wait, even if a second client sends while agents settle.
+      yield* waitFor(
+        runId,
+        (run) =>
+          run.endedAt !== null ||
+          run.status === "paused" ||
+          (run.status === "waiting" && run.detail?.startsWith("message-") === true),
+      ).pipe(Effect.timeoutOption(STOP_TIMEOUT));
+      waiting = yield* store.waitAt(address);
+    }
+    if (!waiting)
+      return yield* new WorkflowInputError({
+        problem: "The discussion has changed. Check the latest messages.",
+      });
+    const message = action.message.materials?.attachments.length
+      ? { ...action.message, materials: yield* retainMaterials(runId, action.message.materials) }
+      : action.message;
+    const delivered = yield* signalWait(
+      address,
+      encodeDiscussionMessage(message),
+      { id },
+      { questionToken: waiting.token },
+    );
+    if (delivered !== "delivered" && !(yield* store.signalSeen(id))) {
+      return yield* new WorkflowInputError({
+        problem: "Another message arrived first. Check the latest messages.",
+      });
+    }
+  });
   const answer: Workflows["Service"]["answer"] = Effect.fn("Workflows.answer")(
     function* (runId, name, value, answeredBy) {
       const wait = yield* store.waitAt({ runId, wait: name });
@@ -1558,6 +1727,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     ),
     deliver,
     signal,
+    updateDiscussion,
     answer,
     resume,
     cancel,
@@ -1566,8 +1736,13 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       const row = yield* requireRun(runId);
       const steps = yield* store.steps(runId);
       const children = yield* store.children(runId, "all", "preview");
+      const discussion =
+        row.workflow === DISCUSSION_WORKFLOW && row.input_json !== null
+          ? decodeDiscussion(WorkflowStore.jsonValue(row.input_json))
+          : Option.none();
       return {
         run: toRun(row),
+        ...(Option.isSome(discussion) ? { discussion: discussion.value } : {}),
         references: yield* store.references(runId),
         questions: yield* questionsOf(yield* store.requestsOf([runId])),
         ...(children.length === 0 ? {} : { children: children.map(toRun) }),
@@ -1578,6 +1753,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           attempts: Number(step.attempts),
           detail: step.detail,
           threadId: step.thread_id,
+          ...(Option.isSome(discussion) && step.turn_id ? { turnId: step.turn_id } : {}),
           environmentId: step.environment_id,
           result: step.result_json === null ? null : WorkflowStore.jsonValue(step.result_json),
           said: step.said,
@@ -1656,15 +1832,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       const open = yield* questions;
       return { runs, questions: open.filter((question) => about.has(question.runId)) };
     }),
-    waitFor: Effect.fn("Workflows.waitFor")(function* (runId, done) {
-      // Subscribed before the first look, so a change in between is not missed.
-      const changes = yield* PubSub.subscribe(store.changes);
-      while (true) {
-        const row = yield* store.run(runId);
-        if (row !== undefined && done(toRun(row))) return toRun(row);
-        yield* Effect.repeat(PubSub.take(changes), { until: (changed) => changed === runId });
-      }
-    }, Effect.scoped),
+    waitFor,
     questions,
     counts,
     stored: Effect.fn("Workflows.stored")(function* (prefix) {

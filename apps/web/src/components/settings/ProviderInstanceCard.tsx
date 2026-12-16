@@ -21,8 +21,10 @@ import { Fragment, useState, type ReactElement, type ReactNode } from "react";
 import { T, useGT, useMessages, Var } from "gt-react";
 import {
   isProviderDriverKind,
+  isProviderProxyVariable,
   resolveProviderInstanceEnabled,
   type ProviderInstanceConfig,
+  type ProviderProxyRoute,
   type ProviderInstanceEnvironmentVariable,
   type ProviderInstanceId,
   type AcpRegistryUrlAuthAction,
@@ -45,6 +47,8 @@ import { useStableCallback } from "../../hooks/useStableCallback";
 import { normalizeProviderAccentColor } from "../../providerInstances";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+import { ProviderProxyDialog } from "./ProviderProxySettings";
 import { DraftInput } from "../ui/draft-input";
 import { SecretSourceInput, type SecretSource } from "./SecretSourceInput";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
@@ -773,7 +777,10 @@ interface ProviderInstanceCardProps {
   readonly onSelect?: (() => void) | undefined;
   readonly readOnly?: boolean | undefined;
   readonly canWriteSettings?: boolean;
-  readonly onUpdate: (nextInstance: ProviderInstanceConfig) => Promise<boolean>;
+  readonly onUpdate: (
+    nextInstance: ProviderInstanceConfig,
+    proxy?: ProviderProxyRoute,
+  ) => Promise<boolean>;
   readonly onDelete?: (() => void) | undefined;
   readonly headerAction?: ReactNode | undefined;
   readonly setup?: ReactNode;
@@ -795,6 +802,7 @@ interface ProviderInstanceCardProps {
   readonly environmentId?: EnvironmentId | undefined;
   readonly secretSources?: ReadonlyArray<SecretSource>;
   readonly projectOverride?: ProjectOverrideControl | undefined;
+  readonly proxyRoutes: Readonly<Record<string, ProviderProxyRoute>>;
   readonly acpProjects?:
     | ReadonlyArray<{
         readonly id: ProjectId;
@@ -867,6 +875,7 @@ export function ProviderInstanceCard({
   acpProjects = EMPTY_ACP_PROJECTS,
   secretSources = NO_SECRET_SOURCES,
   projectOverride,
+  proxyRoutes,
 }: ProviderInstanceCardProps) {
   const gt = useGT();
   const m = useMessages();
@@ -935,6 +944,15 @@ export function ProviderInstanceCard({
   const accentColor = normalizeProviderAccentColor(instance.accentColor);
   const managedPolicy = useManagedPolicy(environmentId);
   const instanceLocks = managedInstanceLocks(managedPolicy, instance.driver, m);
+  const [addingProxy, setAddingProxy] = useState(false);
+  const proxyLocked =
+    readOnly ||
+    instanceLocks?.wholeEnvironment ||
+    Array.from(instanceLocks?.environmentNames ?? []).some(
+      (name) => isProviderProxyVariable(name) || name.toUpperCase() === "NO_PROXY",
+    );
+  const hasProxyEnv = instance.environment?.some(({ name }) => isProviderProxyVariable(name));
+  const proxySelection = instance.proxyRoute ?? (hasProxyEnv ? "environment" : "system");
   const managedDriverReason = isManagedDriverAllowed(managedPolicy, instance.driver)
     ? undefined
     : disallowedProviderMessage(
@@ -1482,6 +1500,63 @@ export function ProviderInstanceCard({
                 aria-label={gt`Usage access for ${{ provider: displayName }}`}
               />
             }
+          />
+        ) : null}
+        <SettingsRow
+          title={gt`Network proxy`}
+          description={proxyLocked ? instanceLocks?.reason : undefined}
+          control={
+            <Select
+              value={proxySelection}
+              onValueChange={(value) => {
+                if (value === "add") {
+                  setAddingProxy(true);
+                } else if (value === "environment") {
+                  const { proxyRoute: _route, ...rest } = instance;
+                  void onUpdate(rest);
+                } else if (
+                  value === "system" ||
+                  value === "front" ||
+                  (value && Object.hasOwn(proxyRoutes, value))
+                ) {
+                  void onUpdate({ ...instance, proxyRoute: value });
+                }
+              }}
+              disabled={proxyLocked}
+            >
+              <SelectTrigger size="sm" aria-label={gt`Proxy route`}>
+                <SelectValue>
+                  {proxySelection === "environment"
+                    ? gt`Environment variables`
+                    : proxySelection === "front"
+                      ? gt`Use Clash front proxy`
+                      : proxySelection.startsWith("route-")
+                        ? (proxyRoutes[proxySelection]?.label ?? gt`Unavailable`)
+                        : gt`Follow system`}
+                </SelectValue>
+              </SelectTrigger>
+              <SelectPopup>
+                <SelectItem value="system">{gt`Follow system`}</SelectItem>
+                {hasProxyEnv ? (
+                  <SelectItem value="environment">{gt`Environment variables`}</SelectItem>
+                ) : null}
+                <SelectItem value="front">{gt`Use Clash front proxy`}</SelectItem>
+                {Object.entries(proxyRoutes).map(([id, route]) => (
+                  <SelectItem key={id} value={id}>
+                    {route.label}
+                  </SelectItem>
+                ))}
+                <SelectItem value="add">{gt`Add proxy`}</SelectItem>
+              </SelectPopup>
+            </Select>
+          }
+        />
+        {addingProxy && !proxyLocked ? (
+          <ProviderProxyDialog
+            onClose={() => setAddingProxy(false)}
+            onSave={(id, route, finish) => {
+              void onUpdate({ ...instance, proxyRoute: id }, route).then(finish);
+            }}
           />
         ) : null}
       </SettingsSection>

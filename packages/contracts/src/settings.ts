@@ -59,6 +59,7 @@ import {
 } from "./preview.ts";
 import {
   ProviderInstanceConfig,
+  ProviderProxyRouteId,
   ProviderInstanceId,
   ProviderDriverKind,
 } from "./providerInstance.ts";
@@ -1010,6 +1011,16 @@ export const AntigravitySettings = makeProviderSettingsSchema(
 );
 export type AntigravitySettings = typeof AntigravitySettings.Type;
 
+export const ProviderProxyPort = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 }));
+export const ProviderProxyRoute = Schema.Struct({
+  label: TrimmedNonEmptyString.check(Schema.isMaxLength(64)),
+  host: Schema.String.check(Schema.isPattern(/^(?:\d{1,3}\.){3}\d{1,3}$/)),
+  port: ProviderProxyPort,
+  username: Schema.String.pipe(secretSetting),
+  password: Schema.String.pipe(secretSetting),
+});
+export type ProviderProxyRoute = typeof ProviderProxyRoute.Type;
+
 export const UsageLimitSourceConfig = Schema.Struct({
   kind: Schema.Literals(["cliproxy", "http"]),
   label: Schema.optional(TrimmedNonEmptyString),
@@ -1711,6 +1722,10 @@ export const ServerSettings = Schema.Struct({
   providerInstances: Schema.Record(ProviderInstanceId, ProviderInstanceConfig).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
+  providerProxyPort: ProviderProxyPort.pipe(Schema.withDecodingDefault(Effect.succeed(7897))),
+  providerProxyRoutes: Schema.Record(ProviderProxyRouteId, ProviderProxyRoute).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
   observability: ObservabilitySettings.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
   sourceControlHosts: Schema.Record(Schema.String, SourceControlHostSettings).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
@@ -2145,6 +2160,7 @@ export const ServerSettingsOperation = Schema.Literals([
   "prepare-directory",
   "write-managed-setting",
   "use-disallowed-provider",
+  "configure-provider-proxy",
 ]);
 export type ServerSettingsOperation = typeof ServerSettingsOperation.Type;
 
@@ -2168,6 +2184,9 @@ export class ServerSettingsError extends Schema.TaggedError<ServerSettingsError>
   },
 ) {
   override get message(): string {
+    if (this.operation === "configure-provider-proxy") {
+      return "Check the proxy address and credentials. Unlink a route from all providers before removing it.";
+    }
     if (this.operation === "write-managed-setting") {
       return `${this.managedSetting ?? "This setting"} is managed by ${this.managedBy ?? "your organization"} and cannot be changed.`;
     }
@@ -2386,6 +2405,10 @@ export const ServerSettingsPatch = Schema.Struct({
   offeredSourceControlProviders: Schema.optionalKey(Schema.Record(Schema.String, Schema.Boolean)),
   // Replace whole maps to avoid half-merged driver configs.
   providerInstances: Schema.optionalKey(Schema.Record(ProviderInstanceId, ProviderInstanceConfig)),
+  providerProxyPort: Schema.optionalKey(ProviderProxyPort),
+  providerProxyRoutes: Schema.optionalKey(
+    Schema.Record(ProviderProxyRouteId, Schema.NullOr(ProviderProxyRoute)),
+  ),
   // Merge per source to avoid racing other edits; null removes an entry.
   usageLimitSources: Schema.optionalKey(
     Schema.Record(UsageLimitSourceId, Schema.NullOr(UsageLimitSourceConfig)),
@@ -2459,6 +2482,8 @@ export function requiredScopesForServerSettingsPatch(
     } else if (
       key === "providers" ||
       key === "providerInstances" ||
+      key === "providerProxyRoutes" ||
+      key === "providerProxyPort" ||
       key === "usageLimitSources" ||
       key === "textGenerators" ||
       key === "secretProviders" ||

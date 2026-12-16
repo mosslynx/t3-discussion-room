@@ -1,7 +1,11 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Effect's symlink has no type argument, and Windows needs a junction to link without elevation.
 import * as NodeFSP from "node:fs/promises";
 
-import type { AntigravityAuthMethod, ProviderInstanceId } from "@t3tools/contracts";
+import {
+  ProviderSetupError,
+  type AntigravityAuthMethod,
+  type ProviderInstanceId,
+} from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveNodeExecutable, nodeRuntimeUnavailableMessage } from "@t3tools/shared/nodeRuntime";
 import * as Digest from "effect/crypto/Digest";
@@ -12,6 +16,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -158,6 +163,78 @@ export interface AntigravityAuthorizationUrl {
   readonly redirectUri: string;
   readonly state: string;
 }
+
+export function antigravityLoginBrowserArgs(profile: string, proxy: string, url: string) {
+  const match = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})$/.exec(proxy);
+  if (!match || Number(match[1]) > 65535 || Number(match[1]) === 1) return undefined;
+  return [
+    "--user-data-dir=" + profile,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-default-apps",
+    "--disable-sync",
+    "--disable-extensions",
+    "--disable-background-mode",
+    "--new-window",
+    "--proxy-server=" + proxy,
+    "--proxy-bypass-list=localhost;127.0.0.1;[::1]",
+    url,
+  ];
+}
+
+export const makeAntigravityLoginBrowser = Effect.fn("Antigravity.makeLoginBrowser")(function* (
+  instanceId: ProviderInstanceId,
+  proxy: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const scope = yield* Effect.scope;
+  const env = yield* HostProcess.Environment;
+  const failed = (detail: string) =>
+    new ProviderSetupError({ instanceId, operation: "start", detail });
+  const roots = [env.ProgramFiles, env["ProgramFiles(x86)"], env.LOCALAPPDATA];
+  let browser: string | undefined;
+  for (const relative of [
+    "Google/Chrome/Application/chrome.exe",
+    "Microsoft/Edge/Application/msedge.exe",
+  ]) {
+    for (const root of roots) {
+      if (!root || !path.isAbsolute(root)) continue;
+      const candidate = path.join(root, relative);
+      if (yield* fs.exists(candidate).pipe(Effect.orElseSucceed(() => false))) {
+        browser = candidate;
+        break;
+      }
+    }
+    if (browser) break;
+  }
+  if (!browser) return yield* failed("Install Chrome or Edge to sign in with this proxy.");
+  const executable = browser;
+  const profile = yield* fs
+    .makeTempDirectoryScoped({ prefix: "t3-agy-browser-" })
+    .pipe(Effect.mapError(() => failed("Could not create a temporary sign-in browser profile.")));
+  return Effect.fn("Antigravity.openLoginBrowser")(function* (url: string) {
+    const args = antigravityLoginBrowserArgs(profile, proxy, url);
+    if (!args) return yield* failed("Check this account's local HTTP proxy before signing in.");
+    // Reopens belong to the original login scope, not the short-lived RPC that requested them.
+    yield* spawner
+      .spawn(
+        ChildProcess.make(executable, args, {
+          cwd: profile,
+          stdin: "ignore",
+          stdout: "ignore",
+          stderr: "ignore",
+          windowsHide: false,
+          shell: false,
+        }),
+      )
+      .pipe(
+        Effect.provideService(Scope.Scope, scope),
+        Effect.mapError(() => failed("Could not open the isolated sign-in browser.")),
+      );
+  });
+});
 
 function authSupportError(detail: string) {
   return new AcpErrors.AcpTransportError({ detail, cause: undefined });

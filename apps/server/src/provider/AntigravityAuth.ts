@@ -67,6 +67,7 @@ interface AuthFlow {
   initialized: boolean;
   callbackSent: boolean;
   codeLogin: boolean;
+  openBrowser?: (url: string) => Effect.Effect<void, ProviderSetupError>;
   submitCode: ((response: string) => Effect.Effect<void>) | undefined;
   fiber: Fiber.Fiber<void> | undefined;
   forwarding: Fiber.Fiber<void, ProviderSetupError> | undefined;
@@ -113,6 +114,11 @@ export interface AntigravityAuthOptions<
   readonly onSignedOut: Effect.Effect<void>;
   readonly forwardCallback?: (callback: URL) => Effect.Effect<void, ProviderSetupError>;
   readonly usesBrowser?: boolean;
+  readonly makeLoginBrowser?: Effect.Effect<
+    (url: string) => Effect.Effect<void, ProviderSetupError>,
+    ProviderSetupError,
+    Scope.Scope
+  >;
   /** Undefined when the runtime signs in through ACP `authenticate` and T3's browser helper. */
   readonly codeLogin?: (input: {
     readonly onAuthorizationUrl: (url: string) => Effect.Effect<void, AcpErrors.AcpError>;
@@ -306,12 +312,22 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
                 cause: undefined,
               });
             }
+            if (redirect === "code" && flow.openBrowser) {
+              yield* flow
+                .openBrowser(authorization.authorizationUrl)
+                .pipe(
+                  Effect.mapError(
+                    (cause) => new AcpErrors.AcpTransportError({ detail: cause.detail, cause }),
+                  ),
+                );
+            }
             flow.pending = authorization;
             flow.codeLogin = redirect === "code";
             yield* publishFlow(flow, {
               ...flow.state,
               phase: "waiting",
-              authorizationUrl: authorization.authorizationUrl,
+              authorizationUrl:
+                flow.codeLogin && flow.openBrowser ? null : authorization.authorizationUrl,
               message:
                 redirect === "loopback"
                   ? "Open the Google sign-in link. If you are remote, paste the redirect URL here."
@@ -336,10 +352,17 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
     );
 
   const runSignIn = Effect.fn("AntigravityAuth.runSignIn")(
-    function* (flow: AuthFlow, stopSessions: Effect.Effect<void, ProviderSetupError>) {
+    function* (
+      flow: AuthFlow,
+      stopSessions: Effect.Effect<void, ProviderSetupError>,
+      localDesktop: boolean,
+    ) {
       yield* stopSessions.pipe(Effect.ensuring(stopOwnedProcesses));
       const signedIn = yield* Effect.scoped(
         Effect.gen(function* () {
+          if (localDesktop && options.makeLoginBrowser) {
+            flow.openBrowser = yield* options.makeLoginBrowser;
+          }
           const login = yield* (
             options.codeLogin?.({
               onAuthorizationUrl: (url) => receiveAuthorizationUrl(flow, url, "code"),
@@ -446,7 +469,14 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
   });
 
   const controller: ProviderAuthController = {
-    start: (ownerSessionId, stopSessions = Effect.void) =>
+    start: (
+      ownerSessionId,
+      stopSessions = Effect.void,
+      _methodId,
+      _returnUrl,
+      _callbackMode,
+      localDesktop = false,
+    ) =>
       lock.withPermits(1)(
         Effect.uninterruptible(
           Effect.gen(function* () {
@@ -487,7 +517,7 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
             activeFlow = flow;
             operation = "auth";
             yield* publishFlow(flow, state);
-            flow.fiber = yield* runSignIn(flow, stopSessions).pipe(
+            flow.fiber = yield* runSignIn(flow, stopSessions, localDesktop).pipe(
               Effect.interruptible,
               Effect.forkIn(instanceScope),
             );
@@ -546,6 +576,18 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
       return yield* lock.withPermits(1)(
         Effect.gen(function* () {
           const flow = yield* requireFlow(ownerSessionId, input.flowId, "respond");
+          if (
+            flow.openBrowser &&
+            flow.pending &&
+            flow.codeLogin &&
+            !flow.callbackSent &&
+            input.interactionId === flow.id &&
+            input.response.type === "browser" &&
+            input.response.action === "accept"
+          ) {
+            yield* flow.openBrowser(flow.pending.authorizationUrl);
+            return flow.state;
+          }
           if (!flow.pending || !flow.submitCode || flow.callbackSent) {
             return yield* setupError(
               "respond",
@@ -669,11 +711,12 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
             ...state,
             credentialOwner: "provider" as const,
             interaction:
-              state.phase === "waiting" && state.authorizationUrl && state.flowId
+              state.phase === "waiting" && state.flowId
                 ? value.codeLogin
                   ? {
                       type: "credentials" as const,
                       id: state.flowId,
+                      ...(state.authorizationUrl === null ? { canOpenBrowser: true } : {}),
                       fields: [
                         {
                           name: LOGIN_CODE_FIELD,
@@ -682,13 +725,15 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
                         },
                       ],
                     }
-                  : {
-                      type: "browser" as const,
-                      id: state.flowId,
-                      url: state.authorizationUrl,
-                      requiresConsent: false,
-                      acceptsCallback: true,
-                    }
+                  : state.authorizationUrl
+                    ? {
+                        type: "browser" as const,
+                        id: state.flowId,
+                        url: state.authorizationUrl,
+                        requiresConsent: false,
+                        acceptsCallback: true,
+                      }
+                    : null
                 : null,
           };
         }),

@@ -8428,7 +8428,11 @@
           [
             "term",
             "select",
-            { "cr": "demande de modification", "mr": "merge request", "other": "pull request" }
+            {
+              "cr": "demande de modification",
+              "mr": "merge request",
+              "other": "pull request"
+            }
           ]
         ],
         "other": [
@@ -8437,7 +8441,11 @@
           [
             "term",
             "select",
-            { "cr": "demandes de modification", "mr": "merge requests", "other": "pull requests" }
+            {
+              "cr": "demandes de modification",
+              "mr": "merge requests",
+              "other": "pull requests"
+            }
           ]
         ]
       }
@@ -9491,6 +9499,7 @@
   "ed9c6eb7c5321dcf": "Joignez à nouveau le fichier interrompu ou retirez-le",
   "9c1fd8d1616cfe23": "Joignez à nouveau les fichiers interrompus ou retirez-les",
   "2221248c726b52db": "Sélectionnez au moins un modèle.",
+  "71c83f809242b48e": "Demander une réponse",
   "971b21465081ce11": "Envoi dès que prêt",
   "80391d61ed9e0839": "Reprendre le fil",
   "c15fea239e040477": "Ouvrir la zone de saisie pour compacter et envoyer",
@@ -9539,6 +9548,7 @@
   "5ab6871c01dee1db": "Saisissez votre propre réponse, ou laissez vide pour utiliser l’option sélectionnée",
   "dda50387fe076103": "Choisissez un projet ci-dessus pour démarrer un fil",
   "94722bcbd8fb621e": "Activez un fournisseur dans les Paramètres pour envoyer un message",
+  "69ca992ee4df88c1": "Ask the discussion… @ mention member or file, $ skill, / command",
   "aa043d5d3cbc027c": "Utiliser le prompt suggéré",
   "f8f53a7be3e36bb7": [
     "Passer à",
@@ -11132,6 +11142,7 @@
   "91aadfc843c600de": "Vérifier le compte Google",
   "a2aaca7ff8310186": "Ouvrir la discussion",
   "3a02a2fef4bc8115": "Activité",
+  "6c951999de28e447": ["Replying to ", ["_gt_1"]],
   "2e3883e61e916493": "image",
   "ba2e438fdf4bed98": "Appels d’outils",
   "63765670d612e2c0": [
@@ -11581,6 +11592,19 @@
   "7d90f8c7db46c3e9": "Choisissez d’abord un projet",
   "b9d6cc05ed639b3c": "Ce brouillon ne renvoie plus à un projet disponible.",
   "6526628c1a28d2a6": "Le brouillon a changé pendant la préparation de ce message. Relisez-le et renvoyez-le.",
+  "001e2d35c41b9749": "Impossible de joindre la capture d’écran.",
+  "b2fa95657153aa6a": [["count"], " models"],
+  "c449a4be646acbd0": "No immediate reply",
+  "de1c442411f87c96": "Replies hidden from each other · Includes prior discussion",
+  "d0a917d3f25a2f80": "Replies hidden from each other",
+  "5be1a080bdd8945e": ["Only you and ", ["name"], " can see this"],
+  "69d42058e28359e5": "Only selected members can see this",
+  "08fa49239115a35e": [["names"], " reply first, others may follow up"],
+  "a1dfa56a3612c44e": ["Only ", ["names"], " will reply"],
+  "f8f4f1b0f9980ae1": ["Up to ", ["count"], " follow-ups"],
+  "28a406ff4ea03c7f": "All members reply",
+  "e7489c3d6d7ac8c4": "Rechercher dans la discussion",
+  "26006502d8e24184": "Includes prior discussion",
   "513b28420718a6d7": "Sélectionnez une branche de base avant d’envoyer en mode Nouveau worktree.",
   "6a9c2e98a1163321": "Relancez ou retirez les envois en échec avant d’envoyer.",
   "95954cda3130bded": "Envoyez votre réponse à l’approbation sans pièces jointes ni contexte ajouté.",
@@ -13665,7 +13689,17 @@
   "ec4bf0bce12d6b9c": "Association...",
   "3e42814d5a07cf27": "Associer",
   "2fa87a620c5db1e0": "Associer une pull request",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " veut fusionner dans ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " veut fusionner dans ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "Impossible d’enregistrer l’accès des mainteneurs",
   "0132728080519974": [
     "Impossible de copier le lien de la ",
@@ -15317,7 +15351,14 @@
   "90084d8fffa782d8": "Associée par vous",
   "d7ed527e069220cf": "Créée depuis ce fil",
   "8f6d43742110dd63": "Associée par l’agent",
-  "a3d03da7c8b9912e": ["associée", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "associée",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "Trouvée dans la pile",
   "edd5611a96a67013": "Écartée",
   "3d6039f3e56f6448": "En attente de l’état de l’hôte",
@@ -15350,10 +15391,24 @@
   "5f029a6440de2840": "Éléments associés indisponibles",
   "f4c3f09d10b451b3": "L’environnement du fil n’est pas disponible.",
   "d2645d42c8609ac7": [
-    ["count", "plural", { "one": [["count"], " associée"], "other": [["count"], " associées"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " associée"],
+        "other": [["count"], " associées"]
+      }
+    ]
   ],
   "5b244ccb8a5d771e": [
-    ["count", "plural", { "one": [["count"], " ouverte"], "other": [["count"], " ouvertes"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " ouverte"],
+        "other": [["count"], " ouvertes"]
+      }
+    ]
   ],
   "106c1bf3308a8c33": "Surveillance : l’agent se réveille quand les checks se terminent, que quelqu’un commente ou que la branche entre en conflit",
   "15a560968264b0ed": "Ouvrir",
@@ -15988,6 +16043,7 @@
   "95e792b0c8b0121a": "Créez un nouveau lien à partager depuis ce client.",
   "c70997735272aa6c": "Copiez le jeton et appairez-vous depuis un autre client avec l’hôte joignable de ce backend.",
   "13488d9b83ff07dc": "Partager",
+  "8525353366daa718": "Partager uniquement",
   "5adbfd44f824ee4e": "Joindre cette machine via",
   "a04b8b310b86dada": "Copier uniquement le code",
   "ee9a4237b04b3cf5": "Pas de QR code pour ce point de terminaison. Un autre appareil qui scannerait un lien de loopback s’appellerait lui-même ; copiez plutôt l’URL pour l’utiliser sur cette machine.",
@@ -16045,7 +16101,16 @@
   "e05df18a60c4310e": "Politique partagée",
   "1a242d5421628927": "Détermine si le travail en arrière-plan peut s’exécuter après le déclenchement d’un intervalle abonné.",
   "77fdf9a4e5c0285d": "Actualiser l’état des branches distantes en arrière-plan.",
-  "f611fca39aa67e8f": [["count", "plural", { "one": "seconde", "other": "secondes" }]],
+  "f611fca39aa67e8f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": "seconde",
+        "other": "secondes"
+      }
+    ]
+  ],
   "ec045fc4902f8611": "Intervalle de santé des fournisseurs",
   "bae66b38e31db722": "Actualise la disponibilité, les versions et l’état d’authentification des fournisseurs. Les mises à jour du catalogue de modèles suivent les vérifications de mise à jour des fournisseurs.",
   "4105164e21ea3baf": "Moniteur d’alimentation de l’hôte",
@@ -18309,6 +18374,7 @@
   "f3208165e06efd92": "Descendre",
   "b6ad307ba765d6f4": "Modifier le nom et les options",
   "082c6baa31baf1c7": "Supprimer le modèle personnalisé",
+  "759404bc55d041d1": "Modifier le proxy",
   "6dd647ab5f06aad0": "Arguments de lancement",
   "1133859d617c8eea": "Chemin CLAUDE_CONFIG_DIR",
   "edc61db5a86061b3": "Compactage automatique après",
@@ -19161,6 +19227,7 @@
   "36c7621ada1896ee": "Éléments de navigation",
   "660d62a2c17be79f": "Thème",
   "0acdabe0cc54abe7": "Suivre le système",
+  "9d0a5199cf0c40fd": "Ajouter un proxy",
   "a0e2f0f6d62630a3": "Mélange du thème",
   "7be755d463d8e89c": "Couleurs du diff",
   "8093a166374c3111": "Animations des panneaux",
@@ -22399,6 +22466,8 @@
   "e3b21669ee91d865": "Les cellules mixtes gardent le tarif de chaque environnement jusqu’à ce que vous les modifiiez.",
   "c85fc464592e4a64": ["Non enregistré · ", ["error"]],
   "a88a5f313dac798f": "Enregistré",
+  "dc62b45ac0a6cdd1": "Saisissez une adresse IPv4 publique.",
+  "b07d74c0e64671c1": "Saisissez à nouveau le nom d’utilisateur et le mot de passe pour la nouvelle adresse ou le nouveau port.",
   "842d1da3568f931c": ["Les modifications s’appliquent à ", ["destination"]],
   "e9c2ea712df2dc1c": "Abandonner les modifications en attente",
   "a96c8598ac960564": "Abandonner les modifications",
@@ -23683,5 +23752,120 @@
         "stopped": "Arrêt de la recherche d’outils T3"
       }
     ]
-  ]
+  ],
+  "1f29c217a8202031": "Modèles et niveaux de réflexion",
+  "fdc62d787efda709": "Actualisez les modèles et niveaux de réflexion disponibles pour ce compte Antigravity.",
+  "acf40c7f2c63bd2d": "Actualisation des modèles",
+  "4811262c294ce7d5": "Actualiser les modèles",
+  "1ca9a9effdc648ce": "Ce serveur ne prend pas en charge les discussions.",
+  "7dae67870e70a360": "En privé",
+  "73242cdd5b55844e": "Réponses indépendantes",
+  "03f5ae05eb674790": "Discussion publique",
+  "122dbdcaf16ed722": "Discussion en groupe",
+  "7e26ec7df171cc52": "Choisissez des intervenants parmi les destinataires.",
+  "e088c0731ce18a42": ["Compétence indisponible pour ", ["members"]],
+  "6fa50f0ff8b9be39": "Partagez le texte sélectionné au lieu de créer un lien vers un autre fil.",
+  "12ddd7225f98af94": "Ouvrez le fil du membre pour exécuter cette commande.",
+  "0c48ba8af6ec42ff": "Terminer sans partager",
+  "4edb542f7a9a946d": "Tout le monde",
+  "0d665f273064e88d": "Lancer le deuxième tour",
+  "3df31e0eae9a0b66": "Arrêter la discussion",
+  "d7b483541f54da18": "Discussion",
+  "15660687171dcdf1": "Partager uniquement",
+  "0396f74541616c6b": "Visible par",
+  "e321d312eb7386a8": "Appliquer",
+  "603b033b6a658a29": "Partager des messages",
+  "c82d9e4ac6fd401d": "Vérifiez votre sélection. Les messages suivants resteront dans la conversation d’origine.",
+  "b48a8f6ee4154719": "Ce message",
+  "bf2f327733883639": "Inclure la question",
+  "c3b8868d5440b2df": "Choisir des messages",
+  "4035d39a0be72138": "Toute la conversation",
+  "92635e569c6f3839": "Ajouter au brouillon",
+  "2e9eaa9050a3b536": "Nouvelle discussion",
+  "77dbdb1f4b8a0e94": ["Retirer ", ["model"]],
+  "6b88c296860e05ef": "Qui doit répondre ?",
+  "66b4fe0871164f62": "Tour 1 · Réponses indépendantes",
+  "b56f8e6d9e016608": "Tour 2 · Examen par les pairs",
+  "6a29e1b969d552b8": "En attente d’une réponse…",
+  "11b08e14fa5e6160": "De quoi souhaitez-vous discuter ?",
+  "460dea7b372b9e5c": "Inclure les échanges précédents",
+  "82d4362685bf1fe5": "Limite de relances",
+  "80086ed7cbcfd30d": "Messages partagés",
+  "707c33514f122147": [
+    "Chaque modèle consomme votre quota et utilise un arbre de travail distinct à partir du commit",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ". Joignez les modifications non validées pour les partager."
+  ],
+  "76e09c01f5f0460b": "Request failed.",
+  "84e577a7795b3732": ["Question from ", ["name"]],
+  "2809aeaf6482b9b8": "Your answer",
+  "d1c751f4ebde4dc8": "Worktree",
+  "f47001bad96171a8": [
+    "Question from ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "bf5716e0148e94e3": "This question can no longer be answered.",
+  "ca18927b3e95d65c": "Submitting…",
+  "72e7894896456738": "Submit",
+  "6b767525cb1a2892": "Back to discussion",
+  "0170e63aa6514982": ["Private chat with ", ["name"]],
+  "4aedefa4f825a590": ["Group · ", ["names"]],
+  "b50383b070b7e1d7": ["Public meeting context (", ["_gt_1"], " messages)"],
+  "a27568d6bdc63be2": "Question only",
+  "36d74c277e0d004a": [["_gt_1"], " replies shared publicly"],
+  "8629d87e66a1d01f": [["_gt_1"], " replies"],
+  "06ea74ce486a8251": ["Completed ", ["_gt_1"], " / ", ["_gt_2"]],
+  "f65edcbdf432c929": "Discussion libre",
+  "5602d61816870977": "Aucune réponse",
+  "1f184ed748faacda": "Meeting",
+  "027339474106a012": "Replying",
+  "326d526cbeabb284": "This view inherits the public meeting context. Messages here stay private unless you share them.",
+  "d805b7647f42a559": "Independent answers",
+  "dc6de46021f4f9ec": "List",
+  "a42c3f8ae084f3f5": "Compare",
+  "7889d74a4b0cd75e": ["Changer le modèle de ", ["name"]],
+  "2b1d8aefa20c89d2": "Qui doit répondre ?",
+  "371a14acd78a83ee": "Tout le monde",
+  "a13b3ab3f13913d5": "Choisissez au moins deux modèles",
+  "c2168e9596749229": "Matches in other views",
+  "be43f50dcc1bd9cd": "Citer en public",
+  "28e59991de9b1a7b": "Share all publicly",
+  "f39c1b26ed9e2e56": "Choose to share",
+  "149badf01be2d183": "Relance automatique",
+  "748b606d16d86702": "Collapse reply",
+  "5e527f6232534f11": "Replying…",
+  "72ee914c9f4daed0": "Discussion entre agents",
+  "45d7bdfd6ff6a8f5": "Discuter",
+  "fb4ca546f6941cd0": "Discussions récentes",
+  "3d6f8dd955b41440": "Vous n’avez pas l’autorisation de lancer une discussion.",
+  "d64d2c417f14df77": "Ce serveur ne prend pas en charge les discussions.",
+  "2072aad8e0739b77": "Ouvrez un projet Git avec au moins un commit.",
+  "121f3f16b1984012": "Choisissez des modèles disponibles.",
+  "80b945047850fa63": "Vérifiez le nom après @.",
+  "3b282a13ddd673f0": "Choisissez une personne",
+  "03485526a88e2d7e": "Choisissez au moins deux modèles",
+  "4fadb744ea0df646": "Joignez à nouveau la sélection du terminal qui a expiré.",
+  "b1bb5983a12edc9e": "Messages partagés",
+  "3c1b66a2c683daa3": "Envoyer",
+  "9166ed76cd616feb": "Arrêter et envoyer",
+  "5bf1d719fd1c925c": "Proxy réseau",
+  "a7e98304310d0134": "Route du proxy",
+  "4684d41a42f29f8e": "Variables d’environnement",
+  "44adb7747d4c3876": "Utiliser uniquement le proxy Clash",
+  "3ffab42e993b35db": "Proxys des fournisseurs",
+  "b9789f4b45434a90": "Port local de Clash",
+  "6a83d93ca67f228a": "Pour utiliser un proxy SOCKS5 statique, T3 se connecte d’abord à ce port HTTP local.",
+  "e81aabd26ab01cab": "Saisissez un port entre 1 et 65535.",
+  "4dac201f2823f59b": ["Comptes associés ", ["count"]],
+  "20818e0b469edc0b": "Supprimer le proxy",
+  "0d4bb7f3b5ab7890": "Adresse IPv4 statique",
+  "3cc8b979b6f83735": "Port SOCKS5",
+  "fbaadef005812b15": "proxy Clash statique route SOCKS5 réseau"
 }

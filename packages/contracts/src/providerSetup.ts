@@ -56,6 +56,7 @@ export const ProviderAuthInteraction = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("credentials"),
     id: SetupOperationId,
+    canOpenBrowser: Schema.optionalKey(Schema.Boolean),
     fields: Schema.Array(
       Schema.Struct({
         name: SetupOperationId,

@@ -8242,7 +8242,11 @@
           [
             "term",
             "select",
-            { "cr": "change request", "mr": "merge request", "other": "pull request" }
+            {
+              "cr": "change request",
+              "mr": "merge request",
+              "other": "pull request"
+            }
           ]
         ],
         "other": [
@@ -8251,7 +8255,11 @@
           [
             "term",
             "select",
-            { "cr": "change requests", "mr": "merge requests", "other": "pull requests" }
+            {
+              "cr": "change requests",
+              "mr": "merge requests",
+              "other": "pull requests"
+            }
           ]
         ]
       }
@@ -9286,6 +9294,7 @@
   "ed9c6eb7c5321dcf": "Attach the interrupted file again or remove it",
   "9c1fd8d1616cfe23": "Attach the interrupted files again or remove them",
   "2221248c726b52db": "Select at least one model.",
+  "71c83f809242b48e": "Ask to respond",
   "971b21465081ce11": "Sending when ready",
   "80391d61ed9e0839": "Resume thread",
   "c15fea239e040477": "Open composer to compact and send",
@@ -9334,6 +9343,7 @@
   "5ab6871c01dee1db": "Type your own answer, or leave this blank to use the selected option",
   "dda50387fe076103": "Choose a project above to start a thread",
   "94722bcbd8fb621e": "Enable a provider in Settings to send a message",
+  "69ca992ee4df88c1": "Ask the discussion… @ mention member or file, $ skill, / command",
   "aa043d5d3cbc027c": "Use suggested prompt",
   "f8f53a7be3e36bb7": [
     "Switch to",
@@ -10894,6 +10904,7 @@
   "91aadfc843c600de": "Verify Google account",
   "a2aaca7ff8310186": "Open chat",
   "3a02a2fef4bc8115": "Activity",
+  "6c951999de28e447": ["Replying to ", ["_gt_1"]],
   "2e3883e61e916493": "image",
   "ba2e438fdf4bed98": "Tool calls",
   "63765670d612e2c0": [
@@ -11334,6 +11345,19 @@
   "7d90f8c7db46c3e9": "Choose a project first",
   "b9d6cc05ed639b3c": "This draft no longer points to an available project.",
   "6526628c1a28d2a6": "Draft changed while preparing this message. Review it and send again.",
+  "001e2d35c41b9749": "Could not attach the screenshot.",
+  "b2fa95657153aa6a": [["count"], " models"],
+  "c449a4be646acbd0": "No immediate reply",
+  "de1c442411f87c96": "Replies hidden from each other · Includes prior discussion",
+  "d0a917d3f25a2f80": "Replies hidden from each other",
+  "5be1a080bdd8945e": ["Only you and ", ["name"], " can see this"],
+  "69d42058e28359e5": "Only selected members can see this",
+  "08fa49239115a35e": [["names"], " reply first, others may follow up"],
+  "a1dfa56a3612c44e": ["Only ", ["names"], " will reply"],
+  "f8f4f1b0f9980ae1": ["Up to ", ["count"], " follow-ups"],
+  "28a406ff4ea03c7f": "All members reply",
+  "e7489c3d6d7ac8c4": "Find in discussion",
+  "26006502d8e24184": "Includes prior discussion",
   "513b28420718a6d7": "Select a base branch before sending in New worktree mode.",
   "6a9c2e98a1163321": "Retry or remove failed uploads before sending.",
   "95954cda3130bded": "Send approval feedback without attachments or added context.",
@@ -13378,7 +13402,17 @@
   "ec4bf0bce12d6b9c": "Linking...",
   "3e42814d5a07cf27": "Link",
   "2fa87a620c5db1e0": "Link pull request",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " wants to merge into ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " wants to merge into ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "Could not save maintainer access",
   "0132728080519974": [
     "Failed to copy ",
@@ -15051,7 +15085,14 @@
   "90084d8fffa782d8": "Linked by you",
   "d7ed527e069220cf": "Created from this thread",
   "8f6d43742110dd63": "Linked by the agent",
-  "a3d03da7c8b9912e": ["linked", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "linked",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "Found in the stack",
   "edd5611a96a67013": "Dismissed",
   "3d6039f3e56f6448": "Waiting for host state",
@@ -15083,10 +15124,24 @@
   "5f029a6440de2840": "Linked items unavailable",
   "f4c3f09d10b451b3": "The thread's environment is not available.",
   "d2645d42c8609ac7": [
-    ["count", "plural", { "one": [["count"], " linked"], "other": [["count"], " linked"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " linked"],
+        "other": [["count"], " linked"]
+      }
+    ]
   ],
   "5b244ccb8a5d771e": [
-    ["count", "plural", { "one": [["count"], " open"], "other": [["count"], " open"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " open"],
+        "other": [["count"], " open"]
+      }
+    ]
   ],
   "106c1bf3308a8c33": "Watching: the agent wakes when checks finish, someone comments, or the branch conflicts",
   "15a560968264b0ed": "Open",
@@ -15720,6 +15775,7 @@
   "95e792b0c8b0121a": "Create a new link to share from this client.",
   "c70997735272aa6c": "Copy the token and pair from another client using this backend's reachable host.",
   "13488d9b83ff07dc": "Share",
+  "8525353366daa718": "Share only",
   "5adbfd44f824ee4e": "Reach this machine via",
   "a04b8b310b86dada": "Copy code only",
   "ee9a4237b04b3cf5": "No QR for this endpoint. Another device scanning a loopback link would dial itself; copy the URL for use on this machine instead.",
@@ -15773,7 +15829,16 @@
   "e05df18a60c4310e": "Shared policy",
   "1a242d5421628927": "Controls whether background work may run after a subscribed interval fires.",
   "77fdf9a4e5c0285d": "Refresh remote branch status in the background.",
-  "f611fca39aa67e8f": [["count", "plural", { "one": "second", "other": "seconds" }]],
+  "f611fca39aa67e8f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": "second",
+        "other": "seconds"
+      }
+    ]
+  ],
   "ec045fc4902f8611": "Provider health interval",
   "bae66b38e31db722": "Refresh provider availability, versions, and auth state. Model catalog updates follow Provider update checks.",
   "4105164e21ea3baf": "Host power monitor",
@@ -18001,6 +18066,7 @@
   "f3208165e06efd92": "Move down",
   "b6ad307ba765d6f4": "Edit name and options",
   "082c6baa31baf1c7": "Remove custom model",
+  "759404bc55d041d1": "Edit proxy",
   "6dd647ab5f06aad0": "Launch arguments",
   "1133859d617c8eea": "CLAUDE_CONFIG_DIR path",
   "edc61db5a86061b3": "Auto-compact after",
@@ -18841,6 +18907,7 @@
   "36c7621ada1896ee": "Navigation entries",
   "660d62a2c17be79f": "Theme",
   "0acdabe0cc54abe7": "Follow system",
+  "9d0a5199cf0c40fd": "Add proxy",
   "a0e2f0f6d62630a3": "Theme mix",
   "7be755d463d8e89c": "Diff colors",
   "8093a166374c3111": "Panel animations",
@@ -22011,6 +22078,8 @@
   "e3b21669ee91d865": "Mixed cells keep each environment’s rate until you edit them.",
   "c85fc464592e4a64": ["Not saved · ", ["error"]],
   "a88a5f313dac798f": "Saved",
+  "dc62b45ac0a6cdd1": "Enter a public IPv4 address.",
+  "b07d74c0e64671c1": "Re-enter the username and password for the new address or port.",
   "842d1da3568f931c": ["Changes apply to ", ["destination"]],
   "e9c2ea712df2dc1c": "Discard pending changes",
   "a96c8598ac960564": "Discard changes",
@@ -23271,5 +23340,120 @@
         "stopped": "Stopped searching T3 tools"
       }
     ]
-  ]
+  ],
+  "1f29c217a8202031": "Models and thinking options",
+  "fdc62d787efda709": "Refresh the models and thinking levels reported by this Antigravity account.",
+  "acf40c7f2c63bd2d": "Refreshing models",
+  "4811262c294ce7d5": "Refresh models",
+  "1ca9a9effdc648ce": "This server doesn’t support discussions.",
+  "7dae67870e70a360": "Private chat",
+  "73242cdd5b55844e": "Independent answers",
+  "03f5ae05eb674790": "Public discussion",
+  "122dbdcaf16ed722": "Group discussion",
+  "7e26ec7df171cc52": "Choose speakers within the audience.",
+  "e088c0731ce18a42": ["Skill unavailable for ", ["members"]],
+  "6fa50f0ff8b9be39": "Share selected text instead of linking another thread.",
+  "12ddd7225f98af94": "Open the member thread to run this command.",
+  "0c48ba8af6ec42ff": "Finish without sharing",
+  "4edb542f7a9a946d": "Everyone",
+  "0d665f273064e88d": "Start round two",
+  "3df31e0eae9a0b66": "Stop discussion",
+  "d7b483541f54da18": "Discussion",
+  "15660687171dcdf1": "Share only",
+  "0396f74541616c6b": "Visible to",
+  "e321d312eb7386a8": "Apply",
+  "603b033b6a658a29": "Share messages",
+  "c82d9e4ac6fd401d": "Review what to include. Future messages stay in the original conversation.",
+  "b48a8f6ee4154719": "This message",
+  "bf2f327733883639": "Include question",
+  "c3b8868d5440b2df": "Select messages",
+  "4035d39a0be72138": "Whole conversation",
+  "92635e569c6f3839": "Add to draft",
+  "2e9eaa9050a3b536": "New discussion",
+  "77dbdb1f4b8a0e94": ["Remove ", ["model"]],
+  "6b88c296860e05ef": "Who should respond?",
+  "66b4fe0871164f62": "Round 1 · Independent answers",
+  "b56f8e6d9e016608": "Round 2 · Peer review",
+  "6a29e1b969d552b8": "Waiting for reply…",
+  "11b08e14fa5e6160": "What should everyone discuss?",
+  "460dea7b372b9e5c": "Include prior discussion",
+  "82d4362685bf1fe5": "Follow-up limit",
+  "80086ed7cbcfd30d": "Shared messages",
+  "707c33514f122147": [
+    "Each model uses your quota and a separate worktree at commit",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ". Attach uncommitted changes to share them."
+  ],
+  "76e09c01f5f0460b": "Request failed.",
+  "84e577a7795b3732": ["Question from ", ["name"]],
+  "2809aeaf6482b9b8": "Your answer",
+  "d1c751f4ebde4dc8": "Worktree",
+  "f47001bad96171a8": [
+    "Question from ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "bf5716e0148e94e3": "This question can no longer be answered.",
+  "ca18927b3e95d65c": "Submitting…",
+  "72e7894896456738": "Submit",
+  "6b767525cb1a2892": "Back to discussion",
+  "0170e63aa6514982": ["Private chat with ", ["name"]],
+  "4aedefa4f825a590": ["Group · ", ["names"]],
+  "b50383b070b7e1d7": ["Public meeting context (", ["_gt_1"], " messages)"],
+  "a27568d6bdc63be2": "Question only",
+  "36d74c277e0d004a": [["_gt_1"], " replies shared publicly"],
+  "8629d87e66a1d01f": [["_gt_1"], " replies"],
+  "06ea74ce486a8251": ["Completed ", ["_gt_1"], " / ", ["_gt_2"]],
+  "f65edcbdf432c929": "Open floor",
+  "5602d61816870977": "No reply",
+  "1f184ed748faacda": "Meeting",
+  "027339474106a012": "Replying",
+  "326d526cbeabb284": "This view inherits the public meeting context. Messages here stay private unless you share them.",
+  "d805b7647f42a559": "Independent answers",
+  "dc6de46021f4f9ec": "List",
+  "a42c3f8ae084f3f5": "Compare",
+  "7889d74a4b0cd75e": ["Change model for ", ["name"]],
+  "2b1d8aefa20c89d2": "Who should respond?",
+  "371a14acd78a83ee": "Everyone",
+  "a13b3ab3f13913d5": "Choose at least two models",
+  "c2168e9596749229": "Matches in other views",
+  "be43f50dcc1bd9cd": "Quote publicly",
+  "28e59991de9b1a7b": "Share all publicly",
+  "f39c1b26ed9e2e56": "Choose to share",
+  "149badf01be2d183": "Auto follow-up",
+  "748b606d16d86702": "Collapse reply",
+  "5e527f6232534f11": "Replying…",
+  "72ee914c9f4daed0": "Multi-agent discussion",
+  "45d7bdfd6ff6a8f5": "Discuss",
+  "fb4ca546f6941cd0": "Recent discussions",
+  "3d6f8dd955b41440": "You don’t have permission to start a discussion.",
+  "d64d2c417f14df77": "This server doesn’t support discussions.",
+  "2072aad8e0739b77": "Open a Git project with at least one commit.",
+  "121f3f16b1984012": "Choose available models.",
+  "80b945047850fa63": "Check the name after @.",
+  "3b282a13ddd673f0": "Choose one person",
+  "03485526a88e2d7e": "Choose at least two models",
+  "4fadb744ea0df646": "Reattach the expired terminal selection.",
+  "b1bb5983a12edc9e": "Shared messages",
+  "3c1b66a2c683daa3": "Send",
+  "9166ed76cd616feb": "Stop and send",
+  "5bf1d719fd1c925c": "Network proxy",
+  "a7e98304310d0134": "Proxy route",
+  "4684d41a42f29f8e": "Environment variables",
+  "44adb7747d4c3876": "Use Clash front proxy",
+  "3ffab42e993b35db": "Provider network proxies",
+  "b9789f4b45434a90": "Clash front proxy port",
+  "6a83d93ca67f228a": "T3 uses this local HTTP port before a static SOCKS5 route.",
+  "e81aabd26ab01cab": "Enter a port from 1 to 65535.",
+  "4dac201f2823f59b": ["Linked accounts ", ["count"]],
+  "20818e0b469edc0b": "Remove proxy",
+  "0d4bb7f3b5ab7890": "Static IPv4 address",
+  "3cc8b979b6f83735": "SOCKS5 port",
+  "fbaadef005812b15": "proxy Clash static route SOCKS5 network"
 }

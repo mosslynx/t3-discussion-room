@@ -1,6 +1,7 @@
 // Agent steps as threads: a step's turn is an ordinary thread turn that was asked for a result.
 import {
   CommandId,
+  DISCUSSION_WORKFLOW,
   MessageId,
   type ModelSelection,
   ProjectId,
@@ -10,9 +11,15 @@ import {
 } from "@t3tools/contracts";
 import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
+  finalAssistantTextForRun,
   subagentResultForRun,
 } from "@t3tools/provider-core/server/subagentProjection";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import { remapComposerContextAttachments } from "@t3tools/shared/composerContextReferences";
+import * as FileSystem from "effect/FileSystem";
+import * as ServerConfig from "../config.ts";
+import * as AttachmentClaims from "../orchestration-v2/AttachmentClaims.ts";
+import * as DocumentText from "../provider/DocumentText.ts";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 import * as Digest from "effect/crypto/Digest";
 import * as Clock from "effect/Clock";
@@ -66,6 +73,9 @@ const failed = (reason: string) => (cause: unknown) =>
 
 const make = Effect.gen(function* () {
   const threads = yield* ThreadManagement.ThreadManagementService;
+  const files = yield* Effect.context<
+    FileSystem.FileSystem | ServerConfig.ServerConfig | DocumentText.DocumentText
+  >();
   const launches = yield* ThreadLaunch.ThreadLaunchService;
   const projects = yield* ProjectService.ProjectService;
   const providers = yield* ProviderRegistry.ProviderRegistry;
@@ -172,6 +182,11 @@ const make = Effect.gen(function* () {
     start: Effect.fn("WorkflowAgentThreads.start")(function* (input) {
       const id = yield* idOf(input.key);
       const environment = elsewhere(input.environment);
+      if (environment !== undefined && input.launch?.discussion) {
+        return yield* new WorkflowAgentError({
+          reason: "Discussion threads require a local project.",
+        });
+      }
       if (environment !== undefined) return yield* linked.start(input, environment, id, here);
       const commandId = CommandId.make(id);
       const messageId = MessageId.make(id);
@@ -189,6 +204,20 @@ const make = Effect.gen(function* () {
             reason: `Thread ${input.thread} no longer exists, so it cannot be continued.`,
           });
         }
+        if (shell.workflowRun?.discussion && input.outputSchema !== undefined) {
+          return yield* new WorkflowAgentError({
+            reason: "Discussion threads cannot submit structured output.",
+          });
+        }
+        const discussion = input.origin.workflow === DISCUSSION_WORKFLOW;
+        if (
+          discussion &&
+          (!shell.workflowRun?.discussion || shell.workflowRun.runId !== input.origin.runId)
+        ) {
+          return yield* new WorkflowAgentError({
+            reason: "Cannot continue another discussion's thread.",
+          });
+        }
         const sent = yield* threads
           .sendToThread({
             projectId: shell.projectId,
@@ -196,8 +225,21 @@ const make = Effect.gen(function* () {
             threadId,
             messageId,
             text: input.prompt,
-            attachments: [],
+            ...(input.materials ?? { attachments: [] }),
             mode: "queue",
+            ...(discussion && input.model
+              ? {
+                  modelSelection: {
+                    instanceId: ProviderInstanceId.make(input.model.instanceId),
+                    model: input.model.model,
+                    ...(input.model.options ? { options: input.model.options } : {}),
+                  },
+                  freshContext: input.freshContext === true,
+                }
+              : {}),
+            ...(discussion && input.runtimeMode !== undefined
+              ? { runtimeMode: input.runtimeMode }
+              : {}),
             ...outputSchema,
             createdBy: "system",
             creationSource: "server",
@@ -234,6 +276,12 @@ const make = Effect.gen(function* () {
           reason: `Project ${input.project} has no default model. Give the agent step a \`model\`.`,
         });
       }
+      const workspace = input.launch?.workspace;
+      // A generated branch name would also send the question to the project's writing model.
+      const workspaceStrategy =
+        input.launch?.discussion && workspace?.type === "worktree" && !workspace.branch
+          ? { ...workspace, branch: `discussion-${id.slice(-16)}` }
+          : (workspace ?? ({ type: "root" } as const));
       const launched = yield* launches
         .launch({
           commandId,
@@ -244,11 +292,20 @@ const make = Effect.gen(function* () {
           modelSelection,
           runtimeMode: input.launch?.runtimeMode ?? defaults.defaultRuntimeMode,
           interactionMode: input.launch?.interactionMode ?? "default",
-          workspaceStrategy: input.launch?.workspace ?? { type: "root" },
-          initialMessage: { messageId, text: input.prompt, attachments: [], ...outputSchema },
+          workspaceStrategy,
+          initialMessage: {
+            messageId,
+            text: input.prompt,
+            ...(input.materials ?? { attachments: [] }),
+            ...outputSchema,
+          },
           createdBy: "system",
           creationSource: "server",
-          workflowRun: { environmentId: here, ...input.origin },
+          workflowRun: {
+            environmentId: here,
+            ...input.origin,
+            ...(input.launch?.discussion ? { discussion: true } : {}),
+          },
         })
         .pipe(Effect.mapError(failed("Could not start the thread")));
       const run = launched.projection.runs.find(
@@ -337,7 +394,9 @@ const make = Effect.gen(function* () {
         return {
           ending: "completed" as const,
           detail: "",
-          reply: subagentResultForRun(records, run).text,
+          reply: shell.workflowRun?.discussion
+            ? (finalAssistantTextForRun(records, run) ?? "")
+            : subagentResultForRun(records, run).text,
           ...(run.output === undefined ? {} : { output: run.output.value }),
         };
       }
@@ -370,6 +429,33 @@ const make = Effect.gen(function* () {
   });
   // Thread launches and sends are user work, not engine bookkeeping, so they are never sampled.
   return WorkflowAgents.of({
+    retainMaterials: Effect.fn("WorkflowAgentThreads.retainMaterials")(
+      function* (runId, materials) {
+        const { attachments, context } = materials;
+        if (!attachments.every(AttachmentClaims.attachmentIsPendingUpload))
+          return yield* new WorkflowAgentError({
+            reason: "Choose fresh uploads from this discussion.",
+          });
+        // The meeting owns the files, including for listeners who may first speak after uploads expire.
+        const claimed = yield* AttachmentClaims.claimPendingAttachments({
+          threadId: yield* idOf(runId),
+          attachments,
+        }).pipe(
+          Effect.provideContext(files),
+          Effect.mapError(failed("Could not save discussion files")),
+        );
+        return {
+          attachments: claimed.attachments,
+          ...(context
+            ? {
+                context:
+                  remapComposerContextAttachments(context, attachments, claimed.attachments) ??
+                  context,
+              }
+            : {}),
+        };
+      },
+    ),
     start: Effect.fnUntraced(function* (input) {
       return yield* withoutRoutineSpans(agents.start(input));
     }),
@@ -382,4 +468,4 @@ const make = Effect.gen(function* () {
   });
 });
 
-export const layer = Layer.effect(WorkflowAgents, make);
+export const layer = Layer.effect(WorkflowAgents, make).pipe(Layer.provide(DocumentText.layer));

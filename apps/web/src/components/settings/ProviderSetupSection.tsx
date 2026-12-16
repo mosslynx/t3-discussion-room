@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
 import {
@@ -142,6 +143,8 @@ function ProviderSetupActions({
     serverEnvironment.removeProviderInstallation,
     commandOptions,
   );
+  const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, commandOptions);
+  const canRefresh = useAtomValue(serverEnvironment.refreshProviders.permissionAtom(environmentId));
   const [pendingLabel, setPendingLabel] = useState<string | null>(null);
   const pendingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
@@ -352,6 +355,33 @@ function ProviderSetupActions({
         provider={provider}
         readOnly={false}
       />
+      {managedRuntime && canRefresh ? (
+        <SettingsRow
+          title={gt`Models and thinking options`}
+          description={gt`Refresh the models and thinking levels reported by this Antigravity account.`}
+          control={
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={actionsDisabled || authActive || installActive || !enabled || !installed}
+              onClick={() =>
+                void runCommand(gt`Refreshing models`, () =>
+                  refreshProviders({
+                    environmentId,
+                    input: { instanceId, refreshModels: true, fresh: true },
+                  }),
+                )
+              }
+            >
+              {pendingLabel === gt`Refreshing models` ? (
+                gt`Refreshing models`
+              ) : (
+                <T>Refresh models</T>
+              )}
+            </Button>
+          }
+        />
+      ) : null}
 
       {error || queryError ? (
         <div className="grid gap-2 px-3 py-3 sm:px-4">

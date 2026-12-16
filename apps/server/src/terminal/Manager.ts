@@ -86,6 +86,7 @@ import {
 import { resolveCodexHomeLayout } from "../provider/Drivers/CodexHomeLayout.ts";
 import { makeClaudeEnvironment } from "../provider/Drivers/ClaudeHome.ts";
 import type { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
+import { ProviderProxyBindings } from "../provider/ProviderProxy.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { increment, terminalSessionsTotal } from "../observability/Metrics.ts";
 import { expandHomeVariable } from "@t3tools/provider-core/server/pathExpansion";
@@ -2070,6 +2071,7 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
   "terminal.resolveProviderInstanceTerminalEnvironment",
 )(function* (input: {
   readonly deriveProviderInstanceConfigMap: typeof deriveProviderInstanceConfigMap;
+  readonly proxies?: ProviderProxyBindings["Service"];
   readonly serverSettings: ServerSettings.ServerSettingsService["Service"];
   readonly path: Path.Path;
   readonly rawProviderInstanceId: string;
@@ -2079,9 +2081,16 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
   const settings = yield* input.serverSettings.getSettings.pipe(
     Effect.mapError((cause) => new TerminalProviderEnvironmentError({ providerInstanceId, cause })),
   );
-  const instance = input.deriveProviderInstanceConfigMap(settings)[providerInstanceId];
-  if (instance === undefined) {
+  const entry = input.deriveProviderInstanceConfigMap(settings)[providerInstanceId];
+  if (entry === undefined) {
     return yield* new TerminalProviderInstanceNotFoundError({ providerInstanceId });
+  }
+  const instance = entry.proxyRoute ? input.proxies?.resolve(settings, entry) : entry;
+  if (!instance) {
+    return yield* new TerminalProviderEnvironmentError({
+      providerInstanceId,
+      cause: "Selected provider proxy is unavailable",
+    });
   }
 
   let resolved = yield* mergeProviderInstanceEnvironment(instance.environment, input.env ?? {});
@@ -2139,12 +2148,14 @@ export const make = Effect.fn("TerminalManager.make")(function* (
   const portDiscovery = yield* PortScanner.PortDiscovery;
   const nativeTelemetry = yield* NativeTelemetryClient.NativeTelemetryClient;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const proxies = yield* ProviderProxyBindings;
   const path = yield* Path.Path;
   const resolveProviderInstanceEnvironment = Effect.fn(
     "terminal.resolveProviderInstanceEnvironment",
   )((rawProviderInstanceId: string, env: Record<string, string> | undefined) =>
     resolveProviderInstanceTerminalEnvironment({
       deriveProviderInstanceConfigMap: deriveConfigMap,
+      proxies,
       serverSettings,
       path,
       rawProviderInstanceId,

@@ -2595,6 +2595,19 @@ export function createServerEnvironmentAtoms<R, E>(
       scheduler: configScheduler,
       concurrency: configConcurrency,
     }),
+    startDiscussion: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:workflows:start-discussion",
+      tag: WS_METHODS.workflowsStartDiscussion,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input.idempotencyKey]),
+      },
+    }),
+    updateDiscussion: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:workflows:update-discussion",
+      tag: WS_METHODS.workflowsUpdateDiscussion,
+      concurrency: workflowRunConcurrency,
+    }),
     answerWorkflowQuestion: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:workflows:answer",
       tag: WS_METHODS.workflowsAnswer,
@@ -2664,6 +2677,10 @@ export function createServerEnvironmentAtoms<R, E>(
     checkOtlpEndpoint: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:check-otlp-endpoint",
       tag: WS_METHODS.serverCheckOtlpEndpoint,
+    }),
+    checkProviderProxy: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:check-provider-proxy",
+      tag: WS_METHODS.serverCheckProviderProxy,
     }),
     checkSecretSource: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:check-secret-source",

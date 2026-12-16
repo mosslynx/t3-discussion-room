@@ -1100,6 +1100,55 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
   );
 
+  it.effect(
+    "keeps shared proxy credentials off disk and clients and rejects dangling or redirected routes",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const id = "route-test";
+        const route = {
+          label: "Office",
+          host: "8.8.8.8",
+          port: 1080,
+          username: "test-login",
+          password: "test-key",
+        };
+        const saved = yield* service.updateSettings({
+          providerProxyRoutes: { [id]: route },
+          providerInstances: {
+            [ProviderInstanceId.make("antigravity")]: {
+              driver: ProviderDriverKind.make("antigravity"),
+              proxyRoute: id,
+            },
+          },
+        });
+        const client = ServerSettingsModule.redactServerSettingsForClient(saved, {
+          secretReferences: true,
+        });
+        const disk = yield* fs.readFileString(config.settingsPath);
+        for (const value of [route.username, route.password]) {
+          assert.notInclude(JSON.stringify(client), value);
+          assert.notInclude(disk, value);
+        }
+        const hidden = client.providerProxyRoutes[id]!;
+        assert.equal(hidden.password, SECRET_REDACTED);
+        const edit = (value: typeof route | null) =>
+          service.updateSettings({ providerProxyRoutes: { [id]: value } });
+        assert.equal(
+          (yield* edit({ ...hidden, label: "Renamed" })).providerProxyRoutes[id]?.password,
+          route.password,
+        );
+        for (const invalid of [null, { ...hidden, port: 1081 }, { ...route, host: "127.0.0.1" }]) {
+          assert.equal((yield* Effect.flip(edit(invalid))).operation, "configure-provider-proxy");
+        }
+        yield* service.updateSettings({ providerInstances: {} });
+        assert.deepStrictEqual((yield* edit(null)).providerProxyRoutes, {});
+        assert.equal((yield* Effect.flip(edit(hidden))).operation, "configure-provider-proxy");
+      }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
+  );
+
   it.effect("a kept secret is dropped when the address it is sent to changes", () =>
     Effect.gen(function* () {
       const service = yield* ServerSettingsModule.ServerSettingsService;

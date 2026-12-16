@@ -61,6 +61,7 @@ import {
   antigravityAuthUsesBrowser,
   buildAntigravityAcpSpawnInput,
   isAntigravitySignInRequiredError,
+  makeAntigravityLoginBrowser,
   prepareAntigravityProfile,
   resolveAntigravityInstanceDirectories,
   type AntigravityAuthConfig,
@@ -907,7 +908,9 @@ export const AntigravityDriver: ProviderDriver<
           // Stdout closes when the process exits, or this fails first on an unusable link.
           yield* Fiber.join(output).pipe(
             Effect.mapError((cause) =>
-              failed("Antigravity returned an invalid Google sign-in link.", cause),
+              cause._tag === "AcpTransportError" && isProviderSetupError(cause.cause)
+                ? cause.cause
+                : failed("Antigravity returned an invalid Google sign-in link.", cause),
             ),
           );
           const exitCode = yield* child.exitCode.pipe(
@@ -957,8 +960,21 @@ export const AntigravityDriver: ProviderDriver<
       yield* runtime.drainEvents;
     }, Effect.scoped);
 
+    const loginProxy = processEnvironment.HTTPS_PROXY;
     const authFlow: AntigravityAuth = yield* makeAntigravityAuth({
       instanceId,
+      ...(hostPlatform === "win32" &&
+      auth.authMethod === "oauth-personal" &&
+      loginProxy &&
+      environment?.some(({ name }) => name.toUpperCase() === "HTTPS_PROXY")
+        ? {
+            makeLoginBrowser: makeAntigravityLoginBrowser(instanceId, loginProxy).pipe(
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.provideService(Path.Path, path),
+              Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            ),
+          }
+        : {}),
       makeRuntime: makeDisposableRuntime,
       // A new sign-in may be another account; drop any in-flight quota read first.
       onAuthenticated: (started, runtime) =>

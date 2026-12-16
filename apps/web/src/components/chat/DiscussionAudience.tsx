@@ -1,0 +1,110 @@
+import type { ModelSelection } from "@t3tools/contracts";
+import { T, useGT } from "gt-react";
+import { AtSignIcon, CheckIcon, ChevronDownIcon, XIcon } from "lucide-react";
+import { useState } from "react";
+import type { ProviderInstanceEntry } from "../../providerInstances";
+import { Button } from "../ui/button";
+import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
+import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
+
+export function DiscussionAudience({
+  members,
+  recipients,
+  allowed,
+  disabled,
+  mentioned,
+  onRemove,
+  onAddress,
+  onModel,
+}: {
+  members: ReadonlyArray<{
+    name: string;
+    provider: ProviderInstanceEntry | undefined;
+    selection: ModelSelection;
+    modelLabel: string;
+  }>;
+  recipients: ReadonlyArray<number>;
+  allowed: ReadonlyArray<number>;
+  disabled: boolean;
+  mentioned: boolean;
+  onRemove: ((selection: ModelSelection) => void) | undefined;
+  onAddress: (index: number) => void;
+  onModel: (index: number) => void;
+}) {
+  const gt = useGT();
+  const [open, setOpen] = useState(false);
+  const names = recipients.map((index) => members[index]?.name).join(", ");
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger
+        render={
+          <Button
+            size="xs"
+            variant="ghost-muted"
+            disabled={disabled}
+            aria-label={gt`Who should respond?`}
+            className="min-w-0 shrink"
+            title={names}
+          />
+        }
+      >
+        <AtSignIcon />
+        <span className="max-w-24 truncate sm:max-w-44">
+          {recipients.length === members.length && names.length > 28
+            ? gt`Everyone`
+            : names || gt`Who should respond?`}
+        </span>
+        <ChevronDownIcon />
+      </PopoverTrigger>
+      <PopoverPopup side="top" align="start" padding="compact">
+        <div className="flex min-w-60 flex-col gap-1">
+          <span className="px-2 py-1 text-xs text-muted-foreground">
+            <T>Who should respond?</T>
+          </span>
+          {members.map(({ name, selection, provider, modelLabel }, index) => (
+            <div key={name} className="flex items-center gap-1">
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={mentioned || !allowed.includes(index)}
+                aria-pressed={recipients.includes(index)}
+                onClick={() => onAddress(index)}
+              >
+                <span className="size-4">
+                  {recipients.includes(index) ? <CheckIcon className="size-4" /> : null}
+                </span>
+                {provider ? (
+                  <ProviderInstanceIcon {...provider} className="size-4" iconClassName="size-4" />
+                ) : null}
+                <span className="max-w-32 truncate">{name}</span>
+              </Button>
+              <div className="flex-1" />
+              <Button
+                size="xs"
+                variant="ghost-muted"
+                aria-label={gt`Change model for ${{ name }}`}
+                onClick={() => {
+                  setOpen(false);
+                  onModel(index);
+                }}
+              >
+                <span className="max-w-32 truncate">{modelLabel}</span>
+                <ChevronDownIcon />
+              </Button>
+              {onRemove ? (
+                <Button
+                  size="icon-xs"
+                  variant="ghost-muted"
+                  aria-label={gt`Remove ${{ model: selection.model }}`}
+                  onClick={() => onRemove(selection)}
+                >
+                  <XIcon />
+                </Button>
+              ) : null}
+            </div>
+          ))}
+        </div>
+      </PopoverPopup>
+    </Popover>
+  );
+}

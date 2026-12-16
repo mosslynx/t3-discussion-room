@@ -62,6 +62,7 @@ import {
   isModelSelectionProviderEnabled,
 } from "@t3tools/shared/serverSettings";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
+import { validProxyBindings } from "./provider/ProviderProxy.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import { secretProviderDefinitions } from "./secrets/secretProviderDefinitions.ts";
 import { watchDirectoryReplacements } from "./watchDirectoryReplacements.ts";
@@ -1543,6 +1544,20 @@ const make = Effect.gen(function* () {
             providerInstanceId: vettedProviders.instanceId,
             providerLabel: vettedProviders.label,
             managedBy: managedPolicy?.organization,
+          });
+        }
+        const checked = vettedProviders.settings;
+        if (
+          !validProxyBindings(checked) ||
+          Object.entries(checked.providerProxyRoutes).some(
+            ([id, route]) =>
+              (route.username === SECRET_REDACTED && !current.providerProxyRoutes[id]?.username) ||
+              (route.password === SECRET_REDACTED && !current.providerProxyRoutes[id]?.password),
+          )
+        ) {
+          return yield* new ServerSettingsError({
+            settingsPath,
+            operation: "configure-provider-proxy",
           });
         }
         // After vetting, which can keep stored variables a policy hides from clients.

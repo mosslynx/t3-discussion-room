@@ -1,4 +1,5 @@
 // The steps that involve someone else: an agent that returns data, and a person who answers.
+import { DISCUSSION_WORKFLOW, type DiscussionMaterials } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -9,6 +10,7 @@ import * as Schema from "effect/Schema";
 import { Activity, DurableDeferred } from "effect/workflow";
 
 import { checkOptions } from "./options.ts";
+import { discussionStopKey } from "./discussionMessage.ts";
 import { stepReferences } from "./runReferences.ts";
 import {
   claim,
@@ -24,6 +26,7 @@ import type { IssueAddress } from "./WorkflowForge.ts";
 import {
   type AgentLaunch,
   type AgentModel,
+  WorkflowAgentError,
   AgentResult,
   AgentTurn,
   WorkflowAgents,
@@ -41,6 +44,7 @@ const CORRECTIONS = 2;
 
 export interface AgentOptions<A, I> extends AgentLaunch {
   readonly brief: string;
+  readonly materials?: DiscussionMaterials;
   /** The new thread's title. `<workflow>: <step>` by default. */
   readonly title?: string;
   readonly returns?: Schema.Codec<A, I>;
@@ -48,6 +52,7 @@ export interface AgentOptions<A, I> extends AgentLaunch {
   readonly project?: string;
   readonly environment?: string;
   readonly thread?: AgentThread;
+  readonly freshContext?: boolean;
   /**
    * The issue this job is about. Its thread shows the issue, and the issue's page lists the
    * thread. Only for a thread on this server, not one in a linked `environment`.
@@ -70,11 +75,13 @@ type Attempt<A> =
 
 const AGENT_OPTIONS = [
   "brief",
+  "materials",
   "returns",
   "model",
   "project",
   "environment",
   "thread",
+  "freshContext",
   "issue",
   "timeout",
   "quiet",
@@ -82,6 +89,7 @@ const AGENT_OPTIONS = [
   "workspace",
   "runtimeMode",
   "interactionMode",
+  "discussion",
 ];
 
 // What only shapes a new thread: a continued one keeps its project, machine, model and modes.
@@ -93,6 +101,7 @@ const NEW_THREAD_OPTIONS = [
   "workspace",
   "runtimeMode",
   "interactionMode",
+  "discussion",
 ] as const;
 
 /** What the engine needs to see one turn of an agent step through to its end. */
@@ -199,8 +208,32 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
   onFailure: "pause" | "return",
 ): Effect.fn.Return<Attempt<A>, StepFailed, InRun> {
   checkOptions(`agent("${name}")`, options, AGENT_OPTIONS);
+  if (
+    options.discussion !== undefined &&
+    (options.discussion !== true || options.returns !== undefined)
+  ) {
+    return yield* Effect.die(
+      new Error(
+        `agent("${name}") takes \`discussion: true\` without \`returns\`. Discussion threads cannot submit structured output.`,
+      ),
+    );
+  }
+  const run = yield* claim(name);
+  if (options.materials && run.workflow !== DISCUSSION_WORKFLOW) {
+    return yield* Effect.die(new Error("Only a discussion may supply meeting materials."));
+  }
+  if (
+    options.freshContext !== undefined &&
+    (run.workflow !== DISCUSSION_WORKFLOW || !options.thread)
+  ) {
+    return yield* Effect.die(new Error("Only a continued discussion can reset context."));
+  }
   if (options.thread !== undefined) {
-    const shaping = NEW_THREAD_OPTIONS.filter((key) => options[key] !== undefined);
+    const shaping = NEW_THREAD_OPTIONS.filter(
+      (key) =>
+        options[key] !== undefined &&
+        !((key === "model" || key === "runtimeMode") && run.workflow === DISCUSSION_WORKFLOW),
+    );
     if (shaping.length > 0) {
       return yield* Effect.die(
         new Error(
@@ -209,7 +242,6 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
       );
     }
   }
-  const run = yield* claim(name);
   const agents = yield* WorkflowAgents;
   const outputSchema =
     options.returns === undefined ? undefined : jsonSchemaOf(options.returns, true);
@@ -229,18 +261,25 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
     threadId: turn.threadId,
     ...(turn.environment === undefined ? {} : { environment: turn.environment }),
   });
+  const launchRuntimeMode = options.thread === undefined ? options.runtimeMode : undefined;
   const launch: AgentLaunch | undefined =
     options.workspace === undefined &&
-    options.runtimeMode === undefined &&
-    options.interactionMode === undefined
+    launchRuntimeMode === undefined &&
+    options.interactionMode === undefined &&
+    options.discussion === undefined
       ? undefined
       : {
           workspace: options.workspace,
-          runtimeMode: options.runtimeMode,
+          runtimeMode: launchRuntimeMode,
           interactionMode: options.interactionMode,
+          ...(options.discussion ? { discussion: true } : {}),
         };
   // What the agent's thread touches, its issue and the pull requests it links, is this step's.
   const touches = stepReferences(run.store, run.runId, name);
+  const chatTurn = run.workflow === DISCUSSION_WORKFLOW ? /^reply-(\d+)-/.exec(name) : null;
+  const stopped = chatTurn
+    ? run.store.marked(run.runId, discussionStopKey(Number(chatTurn[1])))
+    : Effect.succeed(false);
   const start = (key: string, prompt: string, thread: AgentThread | undefined) =>
     agents
       .start({
@@ -250,15 +289,30 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
         // Only the step's own `thread` is refused them; a correction on the thread it made is not.
         launch: thread === undefined || thread === options.thread ? launch : undefined,
         prompt,
+        ...(options.materials ? { materials: options.materials } : {}),
         outputSchema,
         model: options.model,
+        ...(run.workflow === DISCUSSION_WORKFLOW &&
+        options.thread !== undefined &&
+        options.runtimeMode !== undefined
+          ? { runtimeMode: options.runtimeMode }
+          : {}),
         project: options.project,
         environment: thread === undefined ? options.environment : thread.environment,
         thread: thread?.threadId,
+        ...(options.freshContext ? { freshContext: true } : {}),
         issue: options.issue,
       })
       .pipe(
         Effect.provideContext(touches),
+        (launchTurn) =>
+          chatTurn
+            ? Effect.flatMap(stopped, (stop) =>
+                stop
+                  ? Effect.fail(new WorkflowAgentError({ reason: "Discussion turn stopped." }))
+                  : launchTurn,
+              )
+            : launchTurn,
         Effect.tap((turn) =>
           run.store.stepThread(
             run.runId,
@@ -267,6 +321,11 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
             turn.environment ?? null,
             turn.turnId,
           ),
+        ),
+        Effect.tap((turn) =>
+          chatTurn
+            ? Effect.flatMap(stopped, (stop) => (stop ? agents.interrupt(turn) : Effect.void))
+            : Effect.void,
         ),
         Effect.zipWith(Clock.currentTimeMillis, (turn, startedAt): AgentTurn => ({
           ...turn,
@@ -356,7 +415,13 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
       Effect.all(
         [
           run.store.stepEnded(run.runId, name, "completed", null),
-          run.store.stepResult(run.runId, name, produced, said),
+          run.store.stepResult(
+            run.runId,
+            name,
+            produced,
+            said,
+            run.workflow === DISCUSSION_WORKFLOW,
+          ),
           run.store.runResumed(run.runId),
         ],
         { discard: true },

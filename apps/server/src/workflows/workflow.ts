@@ -1,5 +1,6 @@
 // The author-facing primitives. A workflow body is replayed after a restart, so anything that
 // touches the world goes through `step`; these are all a body may use.
+import { DISCUSSION_WORKFLOW } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -662,7 +663,14 @@ const waitClaimed = Effect.fnUntraced(function* <A, I>(
       execute: Effect.gen(function* () {
         yield* run.store.waitClosed(run.runId, name);
         yield* run.store.stepEnded(run.runId, name, "completed", closedDetail(woke));
-        if (!woke.expired) yield* run.store.stepResult(run.runId, name, woke.value);
+        if (!woke.expired)
+          yield* run.store.stepResult(
+            run.runId,
+            name,
+            woke.value,
+            undefined,
+            run.workflow === DISCUSSION_WORKFLOW,
+          );
         // Kept as data, so the history can say who withdrew the question and why.
         else if (woke.withdrawn !== undefined) {
           yield* run.store.stepResult(run.runId, name, { withdrawn: woke.withdrawn });

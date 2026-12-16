@@ -17,6 +17,7 @@ import {
   type AntigravityAuthConfig,
   type AntigravityProfile,
   buildAntigravityAcpSpawnInput,
+  antigravityLoginBrowserArgs,
   isAntigravitySignInRequiredError,
   makeAntigravityStderrHandler,
   makeAntigravityStdoutTransform,
@@ -36,6 +37,26 @@ const encodeUnknownJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.
 const decodeJson = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 
 describe("Antigravity process environment", () => {
+  it("uses the isolated profile and local proxy without passing upstream credentials", () => {
+    const args = antigravityLoginBrowserArgs(
+      "C:/T3 temp/session",
+      "http://127.0.0.1:42000",
+      authorizationUrl,
+    );
+    expect(args).toContain("--user-data-dir=C:/T3 temp/session");
+    expect(args).toContain("--proxy-server=http://127.0.0.1:42000");
+    expect(args?.at(-1)).toBe(authorizationUrl);
+    for (const invalid of [
+      "",
+      "http://127.0.0.1:1",
+      "http://127.0.0.1:65536",
+      "http://user:pass@127.0.0.1:8080",
+      "http://example.org:8080",
+    ]) {
+      expect(antigravityLoginBrowserArgs("temp", invalid, authorizationUrl)).toBeUndefined();
+    }
+  });
+
   const profile: AntigravityProfile = {
     platform: "linux",
     geminiHome: "/t3/userdata/providers/antigravity/profile",
