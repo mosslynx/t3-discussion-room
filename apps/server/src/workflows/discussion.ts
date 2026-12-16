@@ -173,6 +173,8 @@ interface IndependentReply {
   readonly thread: AgentThread;
   readonly replyName: string;
   readonly publicCursor: number;
+  readonly at: number;
+  readonly question: Spoken;
   readonly entry: Spoken;
   readonly forkable: boolean;
 }
@@ -204,7 +206,7 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
   const threads = new Map<string, DiscussionBranch>();
   const history: { scope: string; entry: Spoken }[] = [];
   const independent = new Set<string>();
-  const latest = new Map<number, IndependentReply>();
+  const independentReplies = members.map(() => new Array<IndependentReply>());
   const published = new Set<string>();
   const sources = new Map<string, Spoken>();
   const resources = new Map<Spoken, DiscussionMaterials>();
@@ -223,18 +225,24 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
     const scope = discussionScope(message, members.length);
     const isolated = visibility === "independent";
     const selections = [...new Set([...quotes, ...(message.shares ?? [])])];
+    const messageName = discussionMessageStep(turn);
     if (visibility === "public") {
-      for (const id of selections) if (independent.has(id)) published.add(id);
+      published.add(messageName);
+      for (const id of selections) published.add(id);
     }
     const quoted = selections.map((id) => sources.get(id)!);
-    const post = { author: "user", text: question, quotes: quoted };
     // Share only the explicitly selected text. Quoted history never follows a second share.
-    const source = { author: post.author, text: question };
-    sources.set(discussionMessageStep(turn), source);
+    const source = { author: "user", text: question };
+    sources.set(messageName, source);
+    // A share into an independent round does not grant access to it in a later private chat.
+    const post = {
+      ...source,
+      quotes: isolated ? quoted.filter((_, i) => published.has(selections[i]!)) : quoted,
+    };
     const materials = message.materials;
     if (materials) resources.set(source, materials);
     const postMaterials = combineMaterials(
-      [source, ...quoted].flatMap((record) => resources.get(record) ?? []),
+      [source, ...post.quotes].flatMap((record) => resources.get(record) ?? []),
     );
     if (postMaterials) resources.set(post, postMaterials);
     if (!isolated) history.push({ scope, entry: post });
@@ -249,23 +257,32 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
           !current && (visibility === "single" || visibility === "group")
             ? threads.get(`public/${member}`)
             : undefined;
-        const own = latest.get(member);
-        const publishedOwn = own && published.has(own.replyName);
+        const ownReplies = independentReplies[member]!;
+        const own = ownReplies.at(-1);
         const fromAnswer =
           !current &&
           !trunk &&
           own?.forkable &&
           (visibility === "single" ||
-            (visibility === "public" && publishedOwn) ||
+            (visibility === "public" && published.has(own.replyName)) ||
             (visibility === "group" && selections.includes(own.replyName)))
             ? own
             : undefined;
         const forkFrom = trunk?.thread ?? fromAnswer?.thread;
         const inherited = new Set(current?.inherited ?? trunk?.inherited);
-        const privateReply =
-          visibility === "single" && own && !publishedOwn && !inherited.has(own.entry)
-            ? own.entry
-            : undefined;
+        const privateReplies =
+          visibility === "single"
+            ? ownReplies.filter(
+                (item) => !published.has(item.replyName) && !inherited.has(item.entry),
+              )
+            : [];
+        const shared = privateReplies.length
+          ? new Set(
+              history
+                .slice(current?.seen ?? 0)
+                .flatMap((item) => (item.scope === scope ? (item.entry.quotes ?? []) : [])),
+            )
+          : undefined;
         const name = discussionReplyStep(turn, pass, member);
         const build = (forked: boolean) => {
           const known = new Set(forked || current ? inherited : []);
@@ -278,20 +295,19 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
               ? 0
               : history.length
             : (current?.seen ?? 0);
+          let next = 0;
           for (let i = start; i < history.length; i++) {
+            while (next < privateReplies.length && privateReplies[next]!.at <= i) {
+              const reply = privateReplies[next++]!;
+              if (!known.has(reply.entry) && !shared?.has(reply.entry))
+                delta.push(reply.question, reply.entry);
+            }
             const item = history[i]!;
             if (item.scope === "public") {
               if (i < cursor || (forked && trunk && item.entry.member === member)) continue;
             } else if (isolated || item.scope !== scope) continue;
             if (!isolated && item.scope === scope && item.entry.member === member) continue;
             delta.push(item.entry);
-          }
-          if (
-            privateReply &&
-            !known.has(privateReply) &&
-            !delta.some((entry) => entry.quotes?.includes(privateReply))
-          ) {
-            delta.splice(delta.length - 1, 0, privateReply);
           }
           const prompt = isolated
             ? [
@@ -323,7 +339,7 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
                 ),
               ];
           const brief = prompt.join("\n");
-          const entries = isolated ? [...delta, post] : delta;
+          const entries = isolated ? [...delta, source, ...quoted] : delta;
           const inputMaterials = combineMaterials(
             entries.flatMap((record) => resources.get(record) ?? []),
           );
@@ -338,7 +354,7 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
           prompt,
           inherited,
           fromAnswer,
-          privateReply,
+          privateReplies,
           ...(forkFrom ? { forkFrom, forkFallback: () => build(false) } : {}),
         };
       });
@@ -382,11 +398,11 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
       nextMention = undefined;
       let complete = true;
       for (const [i, answer] of replies.entries()) {
-        const { key, name, member, current, inherited, fromAnswer, privateReply } = plans[i]!;
+        const { key, name, member, current, inherited, fromAnswer, privateReplies } = plans[i]!;
         if (answer.thread && (current || answer.outcome === "done")) {
           if (answer.outcome === "done") {
             if (fromAnswer) inherited.add(fromAnswer.entry);
-            if (privateReply) inherited.add(privateReply);
+            for (const reply of privateReplies) inherited.add(reply.entry);
           }
           threads.set(key, {
             thread: answer.thread,
@@ -406,15 +422,18 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
         sources.set(name, entry);
         if (isolated) {
           independent.add(name);
-          latest.set(member, {
+          independentReplies[member]!.push({
             thread: answer.thread,
             replyName: name,
+            at: through,
+            question: post,
             entry,
             publicCursor: message.includeHistory ? through : 0,
             // A fork also exposes earlier runs in its projection, even after a fresh context.
             forkable: !current && !quoted.length,
           });
         } else {
+          if (visibility === "public") published.add(name);
           history.push({ scope, entry });
           silent = 0;
           if (message.followUps)

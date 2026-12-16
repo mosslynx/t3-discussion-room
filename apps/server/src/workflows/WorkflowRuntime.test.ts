@@ -895,10 +895,13 @@ it.effect(
         yield* end(last, "late answer");
         yield* ready(6);
         assert.equal(yield* Queue.size(starts), 0);
-        yield* send(6, dm);
+        yield* send(6, { ...dm, shares: ["reply-4-0-0"] });
         const resumed = yield* Queue.take(starts);
         assert.equal(resumed.thread, direct.origin.step);
         assert.include(resumed.prompt, "public reply");
+        assert.equal(resumed.prompt.match(/"independent"/g)?.length, 1);
+        assert.notInclude(resumed.prompt, '"clean"');
+        assert.deepStrictEqual(resumed.materials, direct.materials);
         yield* end(resumed, "done");
         yield* ready(7);
         yield* send(7, { ...post, automatic: true });
@@ -914,6 +917,8 @@ it.effect(
         const follow = yield* Queue.take(starts);
         assert.equal(follow.origin.step, "reply-8-0-0");
         assert.equal(follow.thread, direct.origin.step);
+        assert.notInclude(follow.prompt, '"independent"');
+        assert.notInclude(follow.prompt, '"clean"');
         yield* end(follow, "done");
         yield* ready(9);
         assert.equal(yield* Queue.size(starts), 0);
@@ -994,6 +999,19 @@ const sharedPost = {
   models: panel.map(({ model }) => ({ model })),
   question: "opening",
 } as const;
+
+const discussionMaterials = (id: string) =>
+  ({
+    attachments: [
+      {
+        type: "file",
+        id: ChatAttachmentId.make(id),
+        name: id + ".txt",
+        mimeType: "text/plain",
+        sizeBytes: 6,
+      },
+    ],
+  }) as const;
 
 const openChat = Effect.fn("openChat")(function* (message: DiscussionMessage) {
   const workflows = yield* Workflows.Workflows;
@@ -1140,17 +1158,7 @@ it.effect(
       yield* Effect.gen(function* () {
         const { ready, send, cancel } = yield* openChat({
           ...sharedPost,
-          materials: {
-            attachments: [
-              {
-                type: "file",
-                id: ChatAttachmentId.make("public"),
-                name: "public.txt",
-                mimeType: "text/plain",
-                sizeBytes: 6,
-              },
-            ],
-          },
+          materials: discussionMaterials("public"),
         });
         const [a, b] = yield* take(2);
         yield* end(a!, "answer-A");
@@ -1246,14 +1254,103 @@ it.effect(
 );
 
 it.effect(
+  "discussion carries every unpublished question and own reply into a private chat exactly once",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, take, end } = yield* discussionRuntime();
+      yield* Effect.gen(function* () {
+        const blind = { ...sharedPost, visibility: "independent" } as const;
+        const { ready, send, cancel } = yield* openChat({
+          ...blind,
+          question: "Q0",
+          materials: discussionMaterials("q0"),
+        });
+        const first = yield* take(2);
+        yield* end(first[0]!, "A0");
+        yield* end(first[1]!, "B0");
+        yield* ready(1);
+        yield* send(1, { ...blind, question: "Q1", materials: discussionMaterials("q1") });
+        const second = yield* take(2);
+        yield* end(second[0]!, "A1");
+        yield* end(second[1]!, "B1");
+        yield* ready(2);
+
+        const direct = { ...sharedPost, visibility: "single", recipients: [0] } as const;
+        yield* send(2, { ...direct, question: "private" });
+        const dm = yield* Queue.take(starts);
+        assert.isUndefined(dm.launch?.forkFrom);
+        assert.deepStrictEqual(
+          dm.materials?.attachments.map((file) => file.id),
+          ["retained-q0", "retained-q1"],
+        );
+        assert.deepStrictEqual(JSON.parse(dm.prompt.split("\n").at(-1)!), [
+          { author: "user", text: "Q0", quotes: [] },
+          { member: 0, author: panel[0]!.name, text: "A0" },
+          { author: "user", text: "Q1", quotes: [] },
+          { member: 0, author: panel[0]!.name, text: "A1" },
+          { author: "user", text: "private", quotes: [] },
+        ]);
+        yield* end(dm, "secret");
+        yield* ready(3);
+        yield* send(3, { ...direct, question: "continue" });
+        const next = yield* Queue.take(starts);
+        assert.equal(next.thread, dm.origin.step);
+        assert.isUndefined(next.materials);
+        assert.deepStrictEqual(JSON.parse(next.prompt.split("\n").at(-1)!), [
+          { author: "user", text: "continue", quotes: [] },
+        ]);
+        yield* end(next, "another secret");
+        yield* ready(4);
+
+        yield* send(4, sharedPost);
+        for (const item of yield* take(2)) {
+          assert.isUndefined(item.thread);
+          assert.isUndefined(item.launch?.forkFrom);
+          assert.isUndefined(item.materials);
+          assert.deepStrictEqual(JSON.parse(item.prompt.split("\n").at(-1)!), [
+            { author: "user", text: sharedPost.question, quotes: [] },
+          ]);
+          yield* end(item, "public reply");
+        }
+        yield* ready(5);
+        yield* send(5, {
+          ...sharedPost,
+          question: "publish",
+          shares: first.map((item) => item.origin.step),
+          shareOnly: true,
+        });
+        yield* ready(6);
+        yield* send(6, { ...direct, question: "back" });
+        const back = yield* Queue.take(starts);
+        assert.equal(back.thread, dm.origin.step);
+        assert.isUndefined(back.materials);
+        assert.include(back.prompt, "B0");
+        for (const text of ["A0", "Q0", "Q1", "A1", "B1", "secret"])
+          assert.notInclude(back.prompt, text);
+        yield* end(back, "done");
+        yield* ready(7);
+        yield* cancel;
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
   "discussion inherits only one's own unpublished answer and deduplicates later publication across mixed providers",
   () =>
     Effect.gen(function* () {
       const { runtime, starts, take, end } = yield* discussionRuntime(new Set(["agy"]));
       yield* Effect.gen(function* () {
         const blind = { ...sharedPost, visibility: "independent" } as const;
-        const { ready, send, cancel } = yield* openChat(blind);
-        const first = yield* take(2);
+        const { ready, send, cancel } = yield* openChat({
+          ...blind,
+          recipients: [0, 1, 2],
+          materials: discussionMaterials("blind"),
+        });
+        const first = yield* take(3);
         for (const [i, item] of first.entries()) yield* end(item, "blind-" + i);
         yield* ready(1);
         const direct = {
@@ -1267,9 +1364,14 @@ it.effect(
           let dm = yield* Queue.take(starts);
           assert.equal(dm.launch?.forkFrom?.threadId, first[i]!.origin.step);
           assert.notInclude(dm.prompt, "blind-" + (1 - i));
-          if (i === 0) assert.notInclude(dm.prompt, "blind-0");
-          else {
+          if (i === 0) {
+            assert.notInclude(dm.prompt, blind.question);
+            assert.notInclude(dm.prompt, "blind-0");
+            assert.isUndefined(dm.materials);
+          } else {
+            assert.include(dm.prompt, blind.question);
             assert.include(dm.prompt, "blind-1");
+            assert.deepStrictEqual(dm.materials, first[i]!.materials);
             yield* end(dm, "partial", "failed");
             dm = yield* Queue.take(starts);
             assert.equal(dm.thread, "reply-2-0-1");
@@ -1279,22 +1381,11 @@ it.effect(
           yield* end(dm, "secret-" + i);
           yield* ready(i + 2);
         }
-        const materials = {
-          attachments: [
-            {
-              type: "file",
-              id: ChatAttachmentId.make("public"),
-              name: "public.txt",
-              mimeType: "text/plain",
-              sizeBytes: 6,
-            },
-          ],
-        } as const;
         yield* send(3, {
           ...sharedPost,
           question: "publish",
-          quotes: first.map((s) => s.origin.step),
-          materials,
+          quotes: first.slice(0, 2).map((s) => s.origin.step),
+          materials: discussionMaterials("public"),
         });
         for (const [i, item] of (yield* take(2)).entries()) {
           assert.equal(item.launch?.forkFrom?.threadId, first[i]!.origin.step);
@@ -1317,10 +1408,21 @@ it.effect(
           yield* end(dm, "private-again");
           yield* ready(5 + i);
         }
-        yield* send(6, { ...blind, question: "reset", includeHistory: true });
+        yield* send(6, {
+          ...blind,
+          question: "reset",
+          includeHistory: true,
+          shares: ["message-3", "message-0", first[2]!.origin.step, "reply-2-0-1"],
+        });
         for (const [i, item] of (yield* take(2)).entries()) {
           assert.isTrue(item.freshContext);
           assert.include(item.prompt, "published-");
+          assert.include(item.prompt, "blind-2");
+          assert.include(item.prompt, "secret-1");
+          assert.deepStrictEqual(
+            item.materials?.attachments.map((file) => file.id),
+            ["retained-public", "retained-blind"],
+          );
           assert.notInclude(item.prompt, "private-again");
           yield* end(item, "unpublished-" + i);
         }
@@ -1335,8 +1437,18 @@ it.effect(
         yield* send(8, direct);
         const dm = yield* Queue.take(starts);
         assert.equal(dm.thread, "reply-1-0-0");
-        assert.include(dm.prompt, "unpublished-0");
-        assert.notInclude(dm.prompt, "unpublished-1");
+        assert.deepStrictEqual(JSON.parse(dm.prompt.split("\n").at(-1)!), [
+          { author: "user", text: "reset", quotes: [{ author: "user", text: "publish" }] },
+          { member: 0, author: panel[0]!.name, text: "unpublished-0" },
+          { author: "user", text: sharedPost.question, quotes: [] },
+          { member: 0, author: panel[0]!.name, text: "back in public" },
+          { member: 1, author: panel[1]!.name, text: "back in public" },
+          { author: "user", text: "private", quotes: [] },
+        ]);
+        assert.deepStrictEqual(
+          dm.materials?.attachments.map((file) => file.id),
+          ["retained-public"],
+        );
         yield* end(dm, "done");
         yield* ready(9);
         yield* cancel;
