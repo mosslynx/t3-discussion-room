@@ -58,6 +58,11 @@ export function discussionMessageProblem(
   if (message.includeHistory && visibility !== "independent")
     return "Choose independent answers to include prior discussion.";
   if (message.followUps && !automatic) return "Enable follow-ups first.";
+  if (message.autoSummarize !== undefined) {
+    if (!automatic) return "Enable follow-ups to automatically summarize a turn.";
+    if (message.autoSummarize >= members || !audience.includes(message.autoSummarize))
+      return "Choose a member of this turn's audience to summarize it.";
+  }
   if (
     models.length !== members ||
     recipients.some((index) => index >= members) ||

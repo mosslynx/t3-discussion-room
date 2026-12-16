@@ -33,10 +33,12 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import {
   DEFAULT_WORKFLOW_SKIPPED_RUNS_KEPT,
   DISCUSSION_WORKFLOW,
+  discussionAudienceOf,
   DiscussionInput,
   type DiscussionMaterials,
   DiscussionMessage,
   discussionMessageStep,
+  discussionSummaryStep,
   type PullRequestListCursors,
   type WorkflowRunProgress,
   type WorkflowRunsUpdate,
@@ -45,6 +47,12 @@ import {
 
 import { checkOutput, rejectionText } from "../orchestration-v2/runOutput.ts";
 import { discussionMessageProblem, discussionStopKey } from "./discussionMessage.ts";
+import {
+  discussionSummaryAgent,
+  type DiscussionSummaryReply,
+  isSummaryReply,
+  parseDiscussionSummaryResult,
+} from "./discussionSummary.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   currentFixedTimeSlot,
@@ -1439,6 +1447,118 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     yield* PubSub.publish(store.changes, runId);
   });
   const discussionUpdates = yield* KeyedLock.make<string>();
+  const interruptSummary = Effect.fn("WorkflowEngine.interruptSummary")(function* (target: {
+    readonly threadId: string;
+    readonly turnId: string;
+  }) {
+    yield* stopTurn(target).pipe(
+      Effect.timeout(STOP_TIMEOUT),
+      Effect.catch((error) => Effect.logWarning("Could not stop a discussion summary", { error })),
+    );
+  });
+  // Only automatic summaries have a durable agent wait. A crashed manual attempt can be retried.
+  if (latest(DISCUSSION_WORKFLOW)) {
+    for (const row of yield* store.runningManualSummaries) {
+      yield* store.stepEnded(row.run_id, row.name, "failed", "Summary interrupted.");
+      if (row.thread_id && row.turn_id)
+        yield* Effect.forkIn(
+          interruptSummary({ threadId: row.thread_id, turnId: row.turn_id }),
+          scope,
+        );
+    }
+  }
+  const summarize = Effect.fn("Workflows.summarizeDiscussion")(function* (
+    runId: string,
+    input: DiscussionInput,
+    turn: number,
+    member: number,
+  ) {
+    const name = discussionSummaryStep(turn);
+    const steps = yield* store.steps(runId);
+    const post = steps.find((step) => step.name === discussionMessageStep(turn));
+    const message =
+      turn === 0 && input.chat
+        ? { ...input.chat, question: input.question, models: input.participants }
+        : post?.status === "completed" && post.result_json
+          ? Option.getOrUndefined(decodeDiscussionMessage(post.result_json))
+          : undefined;
+    if (!message) return yield* new WorkflowInputError({ problem: "This turn does not exist." });
+    const audience = discussionAudienceOf(message, input.participants.length);
+    if (!input.participants[member] || !message.models[member] || !audience.includes(member))
+      return yield* new WorkflowInputError({
+        problem: "Choose a member of this turn's audience to summarize it.",
+      });
+    if (steps.some((step) => step.name === name && step.status === "running"))
+      return yield* new WorkflowInputError({
+        problem: "A summary is already running for this turn.",
+      });
+    // Between follow-ups there may be no running reply yet. The next wait seals the round.
+    const prefix = `reply-${turn}-`;
+    if (
+      !steps.some((step) => step.name === discussionMessageStep(turn + 1)) ||
+      steps.some((step) => step.name.startsWith(prefix) && step.status === "running")
+    )
+      return yield* new WorkflowInputError({
+        problem: "Wait for this turn to finish before summarizing.",
+      });
+    const replies: DiscussionSummaryReply[] = [];
+    for (const step of steps) {
+      if (step.status !== "completed" || !step.result_json || !step.name.startsWith(prefix))
+        continue;
+      const match = /^(\d+)-(\d+)$/.exec(step.name.slice(prefix.length));
+      if (!match || !audience.includes(Number(match[2]))) continue;
+      const author = input.participants[Number(match[2])]?.name;
+      const text = WorkflowStore.jsonValue(step.result_json);
+      if (author && isSummaryReply(text)) replies.push({ author, pass: Number(match[1]), text });
+    }
+    if (!replies.length)
+      return yield* new WorkflowInputError({
+        problem: "This turn has no completed replies to summarize.",
+      });
+    const { project, title, brief, model, ...launch } = discussionSummaryAgent(
+      input.project,
+      input.participants,
+      message,
+      member,
+      replies,
+    );
+    // A background step must never become the run's active agent wait on resume.
+    const attempt = yield* store.stepStarted(runId, name, "step", "replace");
+    const execute = Effect.gen(function* () {
+      const target = yield* agents.start({
+        key: `${runId}/${name}/manual/${attempt}`,
+        origin: { runId, workflow: DISCUSSION_WORKFLOW, step: name },
+        project,
+        title,
+        prompt: brief,
+        launch,
+        model,
+        thread: undefined,
+        environment: undefined,
+        outputSchema: undefined,
+      });
+      const result = yield* Effect.gen(function* () {
+        yield* store.stepThread(runId, name, target.threadId, null, target.turnId);
+        if ((yield* store.run(runId))?.ended_at !== null)
+          return yield* Effect.fail("Discussion ended.");
+        return yield* agents.result(target).pipe(Effect.timeout("10 minutes"));
+      }).pipe(Effect.onError(() => interruptSummary(target)));
+      if (result.ending !== "completed")
+        return yield* store.stepEnded(runId, name, "failed", result.detail || result.ending);
+      const summary = parseDiscussionSummaryResult(result.reply, { member, model: model.model });
+      yield* store.stepResult(runId, name, summary, undefined, true);
+      yield* store.stepEnded(runId, name, "completed", null);
+    });
+    yield* execute.pipe(
+      Effect.provideService(SqlClient.SafeIntegers, false),
+      Effect.catchCause((cause) =>
+        store.stepEnded(runId, name, "failed", text(Cause.squash(cause))),
+      ),
+      Effect.onInterrupt(() => store.stepEnded(runId, name, "failed", "Summary interrupted.")),
+      Effect.interruptible,
+      Effect.forkIn(scope, { startImmediately: true }),
+    );
+  }, Effect.uninterruptible);
   const updateDiscussion: Workflows["Service"]["updateDiscussion"] = Effect.fn(
     "Workflows.updateDiscussion",
   )(
@@ -1453,6 +1573,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           problem: "This discussion is not open for messages.",
         });
       }
+      if (action._tag === "summarize")
+        return yield* summarize(runId, input.value, turn, action.member);
       if (action._tag === "stop" || action._tag === "dequeue") {
         const wait = discussionMessageStep(action._tag === "stop" ? turn + 1 : turn);
         const pending = yield* store.mailNext([{ runId, wait }]);
@@ -1499,7 +1621,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           if (!step?.result_json || step.status !== "completed") return false;
           if (match[2]) return Option.isSome(decodeDiscussionMessage(step.result_json));
           const value = WorkflowStore.jsonValue(step.result_json);
-          return typeof value === "string" && !!value.trim() && value.trim() !== "[[PASS]]";
+          return isSummaryReply(value);
         },
       );
       if (problem) return yield* new WorkflowInputError({ problem });

@@ -11,15 +11,27 @@ import {
   discussionMessageStep,
   discussionProjectTag,
   discussionReplyStep,
+  discussionSummaryStep,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   type RuntimeMode,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { discussionMessageProblem, discussionTitle } from "./discussionMessage.ts";
-import { stop, tags, title, wait, workflow } from "./workflow.ts";
-import { agent, ask, type AgentThread } from "./workflowAgent.ts";
+import { Activity } from "effect/workflow";
+import {
+  discussionMessageProblem,
+  discussionStopKey,
+  discussionTitle,
+} from "./discussionMessage.ts";
+import {
+  discussionSummaryAgent,
+  type DiscussionSummaryReply,
+  isSummaryReply,
+  parseDiscussionSummaryResult,
+} from "./discussionSummary.ts";
+import { RunContext, stop, tags, title, wait, workflow } from "./workflow.ts";
+import { agent, ask, type AgentThread, summarizeDiscussion } from "./workflowAgent.ts";
 
 const round = Schema.Array(
   Schema.Struct({
@@ -249,6 +261,8 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
     let speakers = message.recipients;
     let silent = 0;
     let nextMention: number | undefined;
+    const summaryReplies: DiscussionSummaryReply[] = [];
+    let stopped = false;
     for (let pass = 0; !message.shareOnly; pass++) {
       const plans = speakers.map((member) => {
         const key = `${isolated ? "independent" : scope}/${member}`;
@@ -411,10 +425,13 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
           });
         }
         if (answer.outcome === "failed" || !answer.value.trim()) {
+          if (answer.outcome === "failed" && answer.stopped) stopped = true;
           complete = false;
           continue;
         }
         const entry = { member, author: members[member]!.name, text: answer.value };
+        if (message.autoSummarize !== undefined && isSummaryReply(entry.text))
+          summaryReplies.push({ author: entry.author, pass, text: entry.text });
         if (pass && message.followUps && answer.value.trim() === DISCUSSION_PASS) {
           silent++;
           continue;
@@ -456,6 +473,23 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
         break;
       const previous = audience.indexOf(speakers.at(-1)!);
       speakers = [nextMention ?? audience[(previous + 1) % audience.length]!];
+    }
+    const member = message.autoSummarize;
+    if (message.automatic && member !== undefined && !stopped && summaryReplies.length) {
+      const run = yield* RunContext;
+      const name = discussionSummaryStep(turn);
+      // A stop can land between speakers, or while the last reply is being committed.
+      const skipped = yield* Activity.make({
+        name: `${name}/stopped`,
+        success: Schema.Boolean,
+        execute: run.store.marked(run.runId, discussionStopKey(turn)),
+      });
+      if (!skipped) {
+        const options = discussionSummaryAgent(project, members, message, member, summaryReplies);
+        yield* summarizeDiscussion(name, { ...options, timeout: "10 minutes" }, (reply) =>
+          parseDiscussionSummaryResult(reply, { member, model: options.model.model }),
+        );
+      }
     }
     const next = yield* wait(discussionMessageStep(turn + 1), { returns: DiscussionMessage });
     if (Option.isNone(next)) return;

@@ -37,6 +37,7 @@ const discussionAudience = Schema.Struct({
   ),
   recipients: Schema.Array(NonNegativeInt).check(Schema.isMinLength(1)),
   automatic: Schema.Boolean,
+  autoSummarize: Schema.optionalKey(NonNegativeInt),
   runtimeMode: Schema.optionalKey(RuntimeMode),
   quotes: Schema.Array(TrimmedNonEmptyString),
 });
@@ -49,8 +50,32 @@ export type DiscussionMessage = typeof DiscussionMessage.Type;
 export const discussionMessageStep = (turn: number) => `message-${turn}`;
 export const discussionReplyStep = (turn: number, round: number, member: number) =>
   `reply-${turn}-${round}-${member}`;
+export const discussionSummaryStep = (turn: number) => `summary-${turn}`;
 export const DISCUSSION_FOLLOW_UPS = 2;
 export const DISCUSSION_PASS = "[[PASS]]";
+
+export const DiscussionSummaryPoint = Schema.Struct({
+  text: TrimmedNonEmptyString,
+  members: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+});
+export type DiscussionSummaryPoint = typeof DiscussionSummaryPoint.Type;
+export const DiscussionSummaryDisagreement = Schema.Struct({
+  topic: TrimmedNonEmptyString,
+  positions: Schema.Array(
+    Schema.Struct({ member: TrimmedNonEmptyString, stance: TrimmedNonEmptyString }),
+  ),
+});
+export type DiscussionSummaryDisagreement = typeof DiscussionSummaryDisagreement.Type;
+export const DiscussionRoundSummary = Schema.Struct({
+  member: NonNegativeInt,
+  model: TrimmedNonEmptyString,
+  headline: TrimmedNonEmptyString,
+  conclusions: Schema.Array(DiscussionSummaryPoint),
+  disagreements: Schema.Array(DiscussionSummaryDisagreement),
+  decisions: Schema.Array(TrimmedNonEmptyString),
+  markdown: Schema.optionalKey(Schema.String),
+});
+export type DiscussionRoundSummary = typeof DiscussionRoundSummary.Type;
 
 export function discussionAudienceOf(message: DiscussionMessage, count: number) {
   return Array.from(
@@ -76,6 +101,7 @@ export const DiscussionAction = Schema.Struct({
     }),
     Schema.TaggedStruct("dequeue", {}),
     Schema.TaggedStruct("stop", {}),
+    Schema.TaggedStruct("summarize", { member: NonNegativeInt }),
   ]),
 });
 export type DiscussionAction = typeof DiscussionAction.Type;

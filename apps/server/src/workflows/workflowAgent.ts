@@ -73,7 +73,12 @@ export interface AgentOptions<A, I> extends AgentLaunch {
 
 type Attempt<A> =
   | { readonly outcome: "done"; readonly value: A; readonly thread: AgentThread }
-  | { readonly outcome: "failed"; readonly reason: string; readonly thread?: AgentThread };
+  | {
+      readonly outcome: "failed";
+      readonly reason: string;
+      readonly thread?: AgentThread;
+      readonly stopped?: true;
+    };
 
 const AGENT_OPTIONS = [
   "brief",
@@ -212,6 +217,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
   options: AgentOptions<A, I>,
   /** What a failure does: pause the run at this step, or come back as the step's answer. */
   onFailure: "pause" | "return",
+  summary?: (reply: string) => Schema.Json,
 ): Effect.fn.Return<Attempt<A>, StepFailed, InRun> {
   checkOptions(`agent("${name}")`, options, AGENT_OPTIONS);
   if (
@@ -439,14 +445,16 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
       Schema.Void,
       Effect.all(
         [
-          run.store.stepEnded(run.runId, name, "completed", null),
-          run.store.stepResult(
-            run.runId,
-            name,
-            produced,
-            said,
-            run.workflow === DISCUSSION_WORKFLOW,
+          Effect.suspend(() =>
+            run.store.stepResult(
+              run.runId,
+              name,
+              summary && typeof produced === "string" ? summary(produced) : produced,
+              said,
+              run.workflow === DISCUSSION_WORKFLOW,
+            ),
           ),
+          run.store.stepEnded(run.runId, name, "completed", null),
           run.store.runResumed(run.runId),
         ],
         { discard: true },
@@ -542,7 +550,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
     // or on the same thread for a step that continues one, since only that thread has its project.
     // Anything else is not tried again behind a person's back: one they stopped, one that never
     // started, or one that did its work and would not give its result, which may have acted.
-    if (round % 2 === 0 && died && !lingers) {
+    if (!summary && round % 2 === 0 && died && !lingers) {
       // A provider can accept a fork locally but reject its first turn remotely.
       if (fork && !fallback && !turn.usedForkFallback) fallback = fork.forkFallback;
       else if (chatTurn) attemptThread = threadOf(turn);
@@ -562,6 +570,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
       return {
         outcome: "failed",
         reason: problem,
+        ...(chatTurn && stopped ? { stopped: true as const } : {}),
         ...(turn.failed === undefined
           ? { thread: threadOf(turn) }
           : chatTurn && attemptThread
@@ -584,6 +593,13 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
     );
   }
 });
+
+// A discussion has no output tool. Journal the parsed card in the same action that ends the step.
+export const summarizeDiscussion = (
+  name: string,
+  options: AgentOptions<string, string>,
+  parse: (reply: string) => Schema.Json,
+) => Effect.orDie(attempt(name, options, "return", parse));
 
 const orPause = <A = string, I = string>(
   name: string,

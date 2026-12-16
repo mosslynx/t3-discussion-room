@@ -1,4 +1,5 @@
 import {
+  DISCUSSION_WORKFLOW,
   type MilestoneEvent,
   discussionMessageStep,
   MilestoneId,
@@ -103,6 +104,9 @@ export interface StepRow {
   /** For a step queued for a place, how many asked for one in its pool before it. */
   readonly ahead: number | bigint | null;
 }
+type ManualSummaryRow = Pick<StepRow, "name" | "thread_id" | "turn_id"> & {
+  readonly run_id: string;
+};
 export interface WaitRow {
   readonly run_id: string;
   readonly name: string;
@@ -308,6 +312,7 @@ export class WorkflowStore extends Context.Service<
       runId: string,
       name: string,
       kind: WorkflowStep["kind"],
+      mode?: "replace",
     ) => Effect.Effect<number>;
     readonly stepEnded: (
       runId: string,
@@ -424,6 +429,7 @@ export class WorkflowStore extends Context.Service<
     readonly runningThreads: (runId: string) => Effect.Effect<ReadonlyArray<RunningThread>>;
     readonly waitAt: (address: SignalAddress) => Effect.Effect<WaitRow | undefined>;
     readonly discussionCanQueue: (runId: string, turn: number) => Effect.Effect<boolean>;
+    readonly runningManualSummaries: Effect.Effect<ReadonlyArray<ManualSummaryRow>>;
     /** Every open wait on `key`, in one workflow or in all of them. */
     readonly waitsOn: (
       key: string,
@@ -1102,14 +1108,19 @@ export const make = Effect.gen(function* () {
       );
     }),
     // Progress is cached by watchers. Once a step write commits, its notification must go out.
-    stepStarted: Effect.fn("WorkflowStore.stepStarted")(function* (runId, name, kind) {
+    stepStarted: Effect.fn("WorkflowStore.stepStarted")(function* (runId, name, kind, mode) {
       const at = yield* now;
+      const reset =
+        mode === "replace"
+          ? sql`, kind = excluded.kind, result_json = NULL, said = NULL,
+                thread_id = NULL, environment_id = NULL, turn_id = NULL`
+          : sql``;
       const rows = yield* sql<{ attempts: number | bigint }>`
         INSERT INTO workflow_steps (run_id, name, kind, status, attempts, started_at)
         VALUES (${runId}, ${name}, ${kind}, 'running', 1, ${at})
         ON CONFLICT (run_id, name) DO UPDATE
         SET status = 'running', attempts = attempts + 1, detail = NULL, ended_at = NULL,
-            started_at = excluded.started_at
+            started_at = excluded.started_at ${reset}
         RETURNING attempts
       `.pipe(
         Effect.orDie,
@@ -1509,6 +1520,12 @@ export const make = Effect.gen(function* () {
         },
       }));
     }),
+    runningManualSummaries: sql<ManualSummaryRow>`
+      SELECT run_id, name, thread_id, turn_id FROM workflow_steps
+      WHERE run_id IN (
+        SELECT run_id FROM workflow_runs WHERE workflow = ${DISCUSSION_WORKFLOW} AND ended_at IS NULL
+      ) AND kind = 'step' AND name GLOB 'summary-[0-9]*' AND status = 'running'
+    `.pipe(Effect.orDie),
     discussionCanQueue: Effect.fn("WorkflowStore.discussionCanQueue")(function* (runId, turn) {
       if (turn < 1) return false;
       const rows = yield* sql`
