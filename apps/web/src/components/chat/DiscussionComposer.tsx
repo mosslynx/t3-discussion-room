@@ -127,6 +127,7 @@ import {
   formatDiscussionQueuedScope,
   formatDiscussionReplyToQuestion,
   type DiscussionActiveMemberSummary,
+  type DiscussionJumpTarget,
   type DiscussionMemberSummary,
   type DiscussionSource,
   type DiscussionTimeline,
@@ -189,6 +190,11 @@ export function DiscussionComposer({
     () => new Set(),
   );
   const [summarizingTurns, setSummarizingTurns] = useState<ReadonlySet<number>>(() => new Set());
+  const [activeTurn, setActiveTurn] = useState<number | null>(null);
+  const [jumpRequest, setJumpRequest] = useState<{
+    readonly id: number;
+    readonly target: DiscussionJumpTarget;
+  } | null>(null);
   const attempt = useRef<{ id: string; payload: string } | null>(null);
   const composerRef = useRef<ChatComposerHandle>(null);
   const promptRef = useRef("");
@@ -402,10 +408,27 @@ export function DiscussionComposer({
     setError(null);
     setShares([]);
     setShowScrollToBottom(false);
+    setActiveTurn(null);
     if (findOpen) {
       setFindActiveIndex(0);
       setFindNavigationId((count) => count + 1);
     }
+  };
+  const handleJumpToTarget = (jumpTarget: DiscussionJumpTarget) => {
+    const targetAudience =
+      jumpTarget.audience === null ? null : [...jumpTarget.audience].sort((a, b) => a - b);
+    const targetScope = targetAudience === null ? "public" : targetAudience.join(",");
+    if (targetScope !== scope) {
+      changeAudience(targetAudience);
+    }
+    setActiveTurn(jumpTarget.turn);
+    setJumpRequest((previous) => ({
+      id: (previous?.id ?? 0) + 1,
+      target: {
+        ...jumpTarget,
+        audience: targetAudience,
+      },
+    }));
   };
   const address = (index: number) => {
     if (!eligible.includes(index)) return;
@@ -1428,6 +1451,10 @@ export function DiscussionComposer({
           }
           showScrollToBottom={showScrollToBottom}
           onShowScrollToBottomChange={setShowScrollToBottom}
+          activeTurn={activeTurn}
+          onActiveTurnChange={setActiveTurn}
+          jumpRequest={jumpRequest}
+          onJumpToTarget={handleJumpToTarget}
         />
       ) : null}
       {ended || run?.status === "paused" ? (
@@ -1742,6 +1769,9 @@ export function DiscussionComposer({
           providers={providers}
           options={options}
           timeline={timeline}
+          steps={data?.steps}
+          activeTurn={activeTurn}
+          onJumpToTarget={handleJumpToTarget}
           runActive={!!run && !ended}
           canEditModels={!ended && !busy && run?.status !== "paused"}
           audience={audience}

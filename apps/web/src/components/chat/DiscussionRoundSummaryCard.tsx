@@ -171,7 +171,7 @@ export function DiscussionRoundSummaryCard({
       <section
         data-timeline-row-id={rowId}
         role="status"
-        className="rounded-xl border border-border/70 bg-card/75 p-4 text-sm"
+        className="rounded-xl border border-border/70 bg-card/75 p-4 text-sm transition-shadow duration-300 data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background"
       >
         <div className="flex items-start gap-2.5">
           <MergeIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden />
@@ -194,7 +194,7 @@ export function DiscussionRoundSummaryCard({
       <section
         data-timeline-row-id={rowId}
         role="alert"
-        className="rounded-xl border border-destructive/30 bg-destructive/5 p-4 text-sm"
+        className="rounded-xl border border-destructive/30 bg-destructive/5 p-4 text-sm transition-shadow duration-300 data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background"
       >
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="flex min-w-0 flex-1 items-start gap-2.5">
@@ -258,7 +258,7 @@ export function DiscussionRoundSummaryCard({
       data-timeline-row-id={rowId}
       data-find-active={findActive ? "true" : undefined}
       className={cn(
-        "rounded-xl border border-border/70 bg-card/75 p-4 text-sm",
+        "rounded-xl border border-border/70 bg-card/75 p-4 text-sm transition-shadow duration-300 data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background",
         findActive && "ring-2 ring-primary/40 ring-offset-2 ring-offset-background",
       )}
     >

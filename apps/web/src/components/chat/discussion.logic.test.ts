@@ -36,6 +36,7 @@ import {
   discussionMemberSummaries,
   discussionMentionedSkills,
   discussionMentions,
+  discussionOutlineTurns,
   discussionProcessCollapseDefault,
   discussionQueuedCancelDraftRestore,
   discussionQueuedSummary,
@@ -47,6 +48,7 @@ import {
   discussionTimeline,
   discussionTurnItems,
   discussionTurnSummary,
+  discussionVisibleTurnFromRects,
   discussionStreamText,
   discussionSources,
   discussionUnsupportedSlashCommand,
@@ -1907,5 +1909,220 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
     );
     expect(crossViewFallbackHit.matches).toEqual([]);
     expect(crossViewFallbackHit.otherViews).toEqual([{ scope: "0,1", audience: [0, 1], count: 1 }]);
+  });
+
+  it("builds discussion outline turns across public, independent, private and group scopes and filters PASS replies", () => {
+    const models = participants.map(({ model }) => ({ model }));
+    const steps: WorkflowStep[] = [
+      step("reply-0-0-0", "t0", "Use **SQLite** with WAL mode"),
+      step("reply-0-0-1", "t1", "[[PASS]]"),
+      step("reply-0-1-1", "t1", "@Codex let's benchmark WAL first"),
+      step("reply-0-2-2", "t2", "[[PASS]]"),
+      { ...step("reply-0-3-2", "t2", null), status: "failed" },
+      step("summary-0", "sum-0", {
+        member: 1,
+        model: "b",
+        headline: "Adopt SQLite WAL after benchmark",
+        conclusions: [{ text: "Enable WAL mode", members: ["Codex", "AGY"] }],
+        disagreements: [],
+        decisions: ["Pick WAL checkpoint interval", "Confirm backup cadence"],
+      }),
+      step("message-1", null, {
+        visibility: "independent",
+        recipients: [0, 1],
+        automatic: false,
+        quotes: [],
+        question: "Compare migration safety across both options without leaking answers",
+        models,
+      }),
+      step("reply-1-0-0", "t0", "Option A stays reversible"),
+      { ...step("reply-1-0-1", "t1", "Drafting answer"), status: "running" },
+      step("message-2", null, {
+        visibility: "single",
+        recipients: [1],
+        automatic: false,
+        quotes: [],
+        question: "Private follow-up with AGY",
+        models,
+      }),
+      step("reply-2-0-1", "t1-priv", "Private detail"),
+      step("message-3", null, {
+        visibility: "group",
+        audience: [0, 2],
+        recipients: [0, 2],
+        automatic: true,
+        followUps: 2,
+        quotes: [],
+        question: "Group alignment",
+        models,
+      }),
+      step("reply-3-0-0", "t0-grp", "Ready to ship"),
+      { ...step("summary-3", "sum-3", null), status: "running" },
+    ];
+    const timeline = discussionTimeline(
+      {
+        ...input,
+        mode: "chat",
+        question: "How should we design local persistence?",
+        chat: {
+          visibility: "public",
+          recipients: [0, 1],
+          automatic: true,
+          followUps: 4,
+          quotes: [],
+        },
+      },
+      steps,
+    );
+
+    const outline = discussionOutlineTurns(timeline, steps, input.participants);
+    expect(outline).toEqual([
+      {
+        turn: 0,
+        scope: "public",
+        audience: null,
+        visibility: "public",
+        automatic: true,
+        title: "How should we design local…",
+        rowId: "message-0",
+        replies: [
+          {
+            name: "reply-0-0-0",
+            member: 0,
+            memberName: "Codex",
+            pass: 0,
+            replyTo: null,
+            preview: "Use SQLite with WAL mode",
+            status: "completed",
+          },
+          {
+            name: "reply-0-1-1",
+            member: 1,
+            memberName: "AGY",
+            pass: 1,
+            replyTo: "Codex",
+            preview: "@Codex let's benchmark WAL first",
+            status: "completed",
+          },
+        ],
+        summary: {
+          status: "completed",
+          headline: "Adopt SQLite WAL after benchmark",
+          decisionCount: 2,
+        },
+        isRunning: false,
+      },
+      {
+        turn: 1,
+        scope: "public",
+        audience: null,
+        visibility: "independent",
+        automatic: false,
+        title: "Compare migration safety across…",
+        rowId: "message-1",
+        replies: [
+          {
+            name: "reply-1-0-0",
+            member: 0,
+            memberName: "Codex",
+            pass: 0,
+            replyTo: null,
+            preview: "Option A stays reversible",
+            status: "completed",
+          },
+          {
+            name: "reply-1-0-1",
+            member: 1,
+            memberName: "AGY",
+            pass: 0,
+            replyTo: null,
+            preview: "Drafting answer",
+            status: "running",
+          },
+        ],
+        summary: null,
+        isRunning: true,
+      },
+      {
+        turn: 2,
+        scope: "1",
+        audience: [1],
+        visibility: "single",
+        automatic: false,
+        title: "Private follow-up with AGY",
+        rowId: "message-2",
+        replies: [
+          {
+            name: "reply-2-0-1",
+            member: 1,
+            memberName: "AGY",
+            pass: 0,
+            replyTo: null,
+            preview: "Private detail",
+            status: "completed",
+          },
+        ],
+        summary: null,
+        isRunning: false,
+      },
+      {
+        turn: 3,
+        scope: "0,2",
+        audience: [0, 2],
+        visibility: "group",
+        automatic: true,
+        title: "Group alignment",
+        rowId: "message-3",
+        replies: [
+          {
+            name: "reply-3-0-0",
+            member: 0,
+            memberName: "Codex",
+            pass: 0,
+            replyTo: null,
+            preview: "Ready to ship",
+            status: "completed",
+          },
+        ],
+        summary: {
+          status: "running",
+          headline: null,
+          decisionCount: 0,
+        },
+        isRunning: true,
+      },
+    ]);
+  });
+
+  it("picks the turn spanning the scroll-spy reading anchor or the closest visible turn", () => {
+    expect(discussionVisibleTurnFromRects(100, [])).toBeNull();
+    // Anchor line is containerTop + 120 = 220.
+    expect(
+      discussionVisibleTurnFromRects(100, [
+        { turn: 0, top: 80, bottom: 260 },
+        { turn: 1, top: 284, bottom: 520 },
+      ]),
+    ).toBe(0);
+    // Anchor sits in the gap between turn 0 (bottom 200) and turn 1 (top 224) -> turn 1 is closer.
+    expect(
+      discussionVisibleTurnFromRects(100, [
+        { turn: 0, top: -100, bottom: 200 },
+        { turn: 1, top: 224, bottom: 520 },
+      ]),
+    ).toBe(1);
+    // Turn 0 is completely scrolled above containerTop (bottom <= 100); pick visible turn 1.
+    expect(
+      discussionVisibleTurnFromRects(100, [
+        { turn: 0, top: -200, bottom: 90 },
+        { turn: 1, top: 400, bottom: 600 },
+      ]),
+    ).toBe(1);
+    // Exact boundary at anchor prefers the newly entering turn.
+    expect(
+      discussionVisibleTurnFromRects(100, [
+        { turn: 0, top: 40, bottom: 220 },
+        { turn: 1, top: 220, bottom: 440 },
+      ]),
+    ).toBe(1);
   });
 });

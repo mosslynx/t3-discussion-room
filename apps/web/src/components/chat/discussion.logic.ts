@@ -235,6 +235,143 @@ export function discussionTurnSummary(
   };
 }
 
+export interface DiscussionJumpTarget {
+  readonly audience: readonly number[] | null;
+  readonly turn: number;
+  readonly rowId: string;
+  readonly kind: "turn" | "reply" | "summary";
+  readonly replyName?: string | undefined;
+}
+
+export interface DiscussionOutlineReply {
+  readonly name: string;
+  readonly member: number;
+  readonly memberName: string;
+  readonly pass: number;
+  readonly replyTo: string | null;
+  readonly preview: string;
+  readonly status: WorkflowStep["status"];
+}
+
+export interface DiscussionOutlineSummary {
+  readonly status: WorkflowStep["status"];
+  readonly headline: string | null;
+  readonly decisionCount: number;
+}
+
+export interface DiscussionOutlineTurn {
+  readonly turn: number;
+  readonly scope: string;
+  readonly audience: readonly number[] | null;
+  readonly visibility: DiscussionMessage["visibility"];
+  readonly automatic: boolean;
+  readonly title: string;
+  readonly rowId: string;
+  readonly replies: ReadonlyArray<DiscussionOutlineReply>;
+  readonly summary: DiscussionOutlineSummary | null;
+  readonly isRunning: boolean;
+}
+
+export function discussionOutlineTurns(
+  allTimeline: DiscussionTimeline,
+  steps: ReadonlyArray<WorkflowStep>,
+  participants: DiscussionInput["participants"],
+): DiscussionOutlineTurn[] {
+  return allTimeline.map(({ turn, message, replies }) => {
+    const scope = discussionScope(message, participants.length);
+    const audience = scope === "public" ? null : discussionAudienceOf(message, participants.length);
+    const outlineReplies: DiscussionOutlineReply[] = [];
+    for (const reply of replies) {
+      const { name, member, step } = reply;
+      if (!step) continue;
+      if (step.status === "running") {
+        const pass = Number(name.match(/^reply-\d+-(\d+)-/)?.[1] ?? 0);
+        const preview =
+          typeof step.result === "string"
+            ? discussionPlainSummary(discussionStreamText(step.result))
+            : "";
+        outlineReplies.push({
+          name,
+          member,
+          memberName: participants[member]?.name ?? "",
+          pass,
+          replyTo: discussionReplyTo({ member, name, step }, pass, replies, participants) ?? null,
+          preview,
+          status: step.status,
+        });
+        continue;
+      }
+      if (step.status !== "completed" || typeof step.result !== "string") continue;
+      const trimmed = step.result.trim();
+      if (!trimmed || trimmed === DISCUSSION_PASS) continue;
+      const pass = Number(name.match(/^reply-\d+-(\d+)-/)?.[1] ?? 0);
+      outlineReplies.push({
+        name,
+        member,
+        memberName: participants[member]?.name ?? "",
+        pass,
+        replyTo: discussionReplyTo({ member, name, step }, pass, replies, participants) ?? null,
+        preview: discussionPlainSummary(step.result),
+        status: step.status,
+      });
+    }
+
+    const summaryState = discussionTurnSummary(steps, turn);
+    const summary: DiscussionOutlineSummary | null = summaryState.status
+      ? {
+          status: summaryState.status,
+          headline: summaryState.summary?.headline ?? null,
+          decisionCount: summaryState.summary?.decisions.length ?? 0,
+        }
+      : null;
+    const isRunning =
+      replies.some(({ step }) => step?.status === "running") || summary?.status === "running";
+
+    return {
+      turn,
+      scope,
+      audience,
+      visibility: message.visibility,
+      automatic: message.automatic,
+      title: discussionDisplayTitle(message.question, 36),
+      rowId: discussionMessageStep(turn),
+      replies: outlineReplies,
+      summary,
+      isRunning,
+    };
+  });
+}
+
+export const DISCUSSION_SCROLL_SPY_OFFSET_PX = 120;
+
+export function discussionVisibleTurnFromRects(
+  containerTop: number,
+  entries: ReadonlyArray<{ readonly turn: number; readonly top: number; readonly bottom: number }>,
+): number | null {
+  if (entries.length === 0) return null;
+  const anchor = containerTop + DISCUSSION_SCROLL_SPY_OFFSET_PX;
+  for (const entry of entries) {
+    if (entry.top <= anchor && entry.bottom > anchor) {
+      return entry.turn;
+    }
+  }
+  const visible = entries.filter((entry) => entry.bottom > containerTop);
+  const candidates = visible.length > 0 ? visible : entries;
+  let best = candidates[0]!;
+  let bestDistance =
+    best.bottom < anchor ? anchor - best.bottom : best.top > anchor ? best.top - anchor : 0;
+  for (let index = 1; index < candidates.length; index += 1) {
+    const entry = candidates[index]!;
+    const distance =
+      entry.bottom < anchor ? anchor - entry.bottom : entry.top > anchor ? entry.top - anchor : 0;
+    if (distance < bestDistance) {
+      best = entry;
+      bestDistance = distance;
+    }
+  }
+  return best.turn;
+}
+
 export function discussionProcessCollapseDefault(input: {
   readonly turn: number;
   readonly latestTurnInView: number;

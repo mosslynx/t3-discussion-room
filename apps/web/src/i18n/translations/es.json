@@ -23759,6 +23759,22 @@
   "c3b8868d5440b2df": "Seleccionar mensajes",
   "4035d39a0be72138": "Toda la conversación",
   "92635e569c6f3839": "Añadir al borrador",
+  "61fe3c858b583af6": "Público",
+  "f20d4fa397b35bef": ["Contraer ronda ", ["number"]],
+  "b231893b96e31e41": ["Expandir ronda ", ["number"]],
+  "50a6b63656458dae": "Libre",
+  "3d645f0aa6a3210d": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " decisión"],
+        "other": [["count"], " decisiones"]
+      }
+    ]
+  ],
+  "b73b5c977e149972": "Resumiendo…",
+  "844f581f32518746": ["Respondiendo a ", ["name"]],
   "2e9eaa9050a3b536": "Nuevo debate",
   "5aaa678c8c0c2f54": "Find in discussion",
   "77dbdb1f4b8a0e94": ["Quitar ", ["model"]],
@@ -23836,6 +23852,16 @@
   "d66e1eb8eddaf178": ["Members · ", ["count"], " replying"],
   "7cbb077c92b90863": "Members",
   "4533e5bb0ee480d2": "Discussion members",
+  "c91ed030a7f0a175": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Línea temporal · ", ["count"], " ronda"],
+        "other": ["Línea temporal · ", ["count"], " rondas"]
+      }
+    ]
+  ],
   "dcf07ad6ed656a41": ["Side chats · ", ["count"], " replying"],
   "4aedefa4f825a590": ["Group · ", ["names"]],
   "7609c8f08dfc6722": "Click to change model",
@@ -23925,6 +23951,7 @@
     ]
   ],
   "23b16fe02a6a2929": "Elegir miembro para resumir",
+  "3a5a46649ae20d33": "Línea temporal de la discusión",
   "748b606d16d86702": "Collapse reply",
   "5e527f6232534f11": "Replying…",
   "a3ac29b5648d773d": "1 queued",
@@ -23971,6 +23998,28 @@
       {
         "one": ["Inherited context (", ["count"], " public round)"],
         "other": ["Inherited context (", ["count"], " public rounds)"]
+      }
+    ]
+  ],
+  "72bc19f7ccfbafbf": ["Ronda ", ["current"], " / ", ["total"]],
+  "44add7f8c9712d1f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Cronología · ", ["count"], " ronda"],
+        "other": ["Cronología · ", ["count"], " rondas"]
+      }
+    ]
+  ],
+  "95b3c7fb4f5ca164": "Línea temporal de la discusión",
+  "fd5643f413f3e4ad": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " ronda"],
+        "other": [["count"], " rondas"]
       }
     ]
   ],

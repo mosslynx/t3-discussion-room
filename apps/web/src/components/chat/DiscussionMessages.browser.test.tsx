@@ -3,6 +3,7 @@ import {
   EnvironmentId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ThreadId,
   type DiscussionInput,
   type WorkflowRunDetail,
   type WorkflowStep,
@@ -14,9 +15,21 @@ import { page } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
 import type { AppModelOption } from "../../modelSelection";
 import type { ProviderInstanceEntry } from "../../providerInstances";
-import { discussionSources, discussionTimeline, discussionViewItems } from "./discussion.logic";
+import { useRightPanelStore } from "../../rightPanelStore";
+import { PopoverCreateHandle } from "../ui/popover";
+import { ChatCanvasContext } from "./ChatCanvasContext";
+import { resolveChatCanvasLayout } from "./chatCanvasLayout";
+import {
+  discussionOutlineTurns,
+  discussionSources,
+  discussionTimeline,
+  discussionViewItems,
+  type DiscussionJumpTarget,
+} from "./discussion.logic";
+import { DiscussionDetailsPanel } from "./DiscussionDetailsPanel";
 import { DiscussionMessages } from "./DiscussionMessages";
 import type { Audience } from "./DiscussionShare";
+import { DiscussionTimelineNav } from "./DiscussionTimelineNav";
 
 const environmentId = EnvironmentId.make("env-local");
 const agyInstanceId = ProviderInstanceId.make("antigravity");
@@ -547,4 +560,341 @@ it("toggles whole-turn and single-reply collapse and triggers summarize and cont
       turn: 1,
     }),
   );
+});
+
+it("expands only the active turn by default in DiscussionTimelineNav and fires jump callbacks for turn, summary, and replies", async () => {
+  const onJump = vi.fn();
+  const models = [{ model: "gemini-4-neon" }, { model: "gpt-5.4" }];
+  const fixture = makeOpenFloorFixture([
+    completedStep("summary-0", "t-sum-0", {
+      member: 1,
+      model: "gpt-5.4",
+      headline: "Adopt hybrid memory cache",
+      conclusions: [{ text: "Use LRU eviction", members: ["Antigravity", "Codex"] }],
+      disagreements: [],
+      decisions: ["Pick default TTL"],
+    }),
+    completedStep("message-1", null, {
+      visibility: "single",
+      recipients: [0],
+      automatic: false,
+      quotes: [],
+      question: "Private benchmark check",
+      models,
+    }),
+    completedStep("reply-1-0-0", "t-agy-priv", "Benchmark shows 2ms p99"),
+    completedStep("message-2", null, {
+      visibility: "public",
+      recipients: [0, 1],
+      automatic: false,
+      quotes: [],
+      question: "Finalize rollout checklist",
+      models,
+    }),
+    completedStep("reply-2-0-0", "t-agy-2", "Rollout checklist ready"),
+  ]);
+  const outlineTurns = discussionOutlineTurns(
+    fixture.allTimeline,
+    fixture.data.steps,
+    fixture.data.discussion!.participants,
+  );
+
+  await using screen = await render(
+    <DiscussionTimelineNav
+      turns={outlineTurns}
+      members={fixture.data.discussion!.participants}
+      providers={providers}
+      activeScope="public"
+      activeTurn={null}
+      onJump={onJump}
+    />,
+  );
+
+  // Without an explicit activeTurn, the latest turn in activeScope (turn 2) expands by default.
+  await expect.element(screen.getByText("Rollout checklist ready")).toBeVisible();
+  await expect.element(screen.getByText("Adopt hybrid memory cache")).not.toBeInTheDocument();
+  await expect.element(screen.getByText("Benchmark shows 2ms p99")).not.toBeInTheDocument();
+
+  // Expand round 1 (turn 0) via chevron and click its round summary and follow-up reply nodes.
+  await screen.getByRole("button", { name: "Expand round 1" }).click();
+  await expect.element(screen.getByText("Round summary")).toBeVisible();
+  await expect.element(screen.getByText("Adopt hybrid memory cache")).toBeVisible();
+  await expect.element(screen.getByText("1 decision")).toBeVisible();
+  await expect.element(screen.getByText("Antigravity converges on hybrid cache")).toBeVisible();
+
+  await screen.getByRole("button", { name: /Round summary.*Adopt hybrid memory cache/ }).click();
+  expect(onJump).toHaveBeenCalledWith({
+    audience: null,
+    turn: 0,
+    rowId: "summary-0",
+    kind: "summary",
+  });
+
+  await screen
+    .getByRole("button", { name: /Antigravity.*Antigravity converges on hybrid cache/ })
+    .click();
+  expect(onJump).toHaveBeenCalledWith({
+    audience: null,
+    turn: 0,
+    rowId: "reply-0-1-0",
+    kind: "reply",
+    replyName: "reply-0-1-0",
+  });
+
+  // Cross-view private turn displays member badge and passes its audience on click.
+  await screen.getByRole("button", { name: /Private benchmark check/ }).click();
+  expect(onJump).toHaveBeenCalledWith({
+    audience: [0],
+    turn: 1,
+    rowId: "message-1",
+    kind: "turn",
+  });
+});
+
+it("collapses static workspace details once a discussion starts and shows the discussion timeline in DiscussionDetailsPanel", async () => {
+  const onJumpToTarget = vi.fn();
+  const threadRef = {
+    environmentId,
+    threadId: ThreadId.make("discussion-details-test"),
+  };
+  useRightPanelStore.setState({ threadPanelVisibilityByThreadKey: {} });
+  useRightPanelStore.getState().setThreadPanelOpen(threadRef, "inline", true);
+
+  const anchor = document.createElement("div");
+  document.body.append(anchor);
+  using _anchorCleanup = { [Symbol.dispose]: () => anchor.remove() };
+  const handle = PopoverCreateHandle();
+  const container = { width: 1200, height: 800 };
+  const placement = { x: 908, y: 0, right: 12, width: 280, height: 760 } as const;
+  const fixture = makeOpenFloorFixture([
+    completedStep("summary-0", "t-sum-0", {
+      member: 1,
+      model: "gpt-5.4",
+      headline: "Hybrid memory cache agreed",
+      conclusions: [],
+      disagreements: [],
+      decisions: [],
+    }),
+  ]);
+  const baseHost = {
+    threadRef,
+    anchor: { current: anchor },
+    handle,
+    keybindings: [],
+    availableEditors: [],
+    showOpenInPicker: false,
+    openInShortcutEnabled: false,
+    activeProjectScripts: undefined,
+    preferredScriptId: null,
+    onRunProjectScript: vi.fn(),
+    onAddProjectScript: vi.fn(),
+    onUpdateProjectScript: vi.fn(),
+    onDeleteProjectScript: vi.fn(),
+  };
+  const renderPanel = (started: boolean) => (
+    <ChatCanvasContext
+      value={{
+        container,
+        lane: { padding: 48, minChatWidth: 640 },
+        layout: resolveChatCanvasLayout({ container, preview: null }),
+        previewKey: null,
+        measureDetailsCard: () => {},
+        detailsCardTopInset: 0,
+        preferredDetailsCard: placement,
+        detailsCardPlacement: placement,
+      }}
+    >
+      <DiscussionDetailsPanel
+        host={baseHost}
+        environmentId={environmentId}
+        gitCwd={null}
+        baseRef={"a".repeat(40)}
+        members={fixture.data.discussion!.participants}
+        selections={[
+          { instanceId: agyInstanceId, model: "gemini-4-neon" },
+          { instanceId: codexInstanceId, model: "gpt-5.4" },
+        ]}
+        providers={providers}
+        options={options}
+        timeline={started ? fixture.allTimeline : []}
+        steps={started ? fixture.data.steps : []}
+        activeTurn={0}
+        onJumpToTarget={onJumpToTarget}
+        runActive
+        canEditModels={false}
+        audience={null}
+        onViewAudience={vi.fn()}
+        onMemberModel={vi.fn()}
+      />
+    </ChatCanvasContext>
+  );
+
+  // Before the discussion starts, workspace controls stay expanded and no timeline section renders.
+  await using screen = await render(renderPanel(false));
+  await expect.element(screen.getByText("Base commit")).toBeVisible();
+  await expect.element(screen.getByText(/Discussion timeline/)).not.toBeInTheDocument();
+
+  // After the discussion starts, workspace collapses to a single expandable row and timeline renders.
+  await screen.rerender(renderPanel(true));
+  const workspaceToggle = screen.getByRole("button", { name: /Workspace.*aaaaaaaa/ });
+  await expect.element(workspaceToggle).toHaveAttribute("aria-expanded", "false");
+  await expect.element(screen.getByText("Base commit")).not.toBeInTheDocument();
+  await expect.element(screen.getByText("Discussion timeline · 1 round")).toBeVisible();
+  await expect.element(screen.getByText("Hybrid memory cache agreed")).toBeVisible();
+
+  await workspaceToggle.click();
+  await expect.element(workspaceToggle).toHaveAttribute("aria-expanded", "true");
+  await expect.element(screen.getByText("Base commit")).toBeVisible();
+
+  await screen.getByRole("button", { name: /Round summary.*Hybrid memory cache agreed/ }).click();
+  expect(onJumpToTarget).toHaveBeenCalledWith({
+    audience: null,
+    turn: 0,
+    rowId: "summary-0",
+    kind: "summary",
+  });
+});
+
+it("opens the narrow-screen top bar timeline popover and auto-expands collapsed process and reply on jump", async () => {
+  const models = [{ model: "gemini-4-neon" }, { model: "gpt-5.4" }];
+  const fixture = makeOpenFloorFixture([
+    completedStep("summary-0", "t-sum-0", {
+      member: 1,
+      model: "gpt-5.4",
+      headline: "Converge on hybrid cache",
+      conclusions: [],
+      disagreements: [],
+      decisions: [],
+    }),
+    completedStep("message-1", null, {
+      visibility: "public",
+      recipients: [0, 1],
+      automatic: false,
+      quotes: [],
+      question: "Follow-up eviction policy",
+      models,
+    }),
+    completedStep("reply-1-0-0", "t-agy-1", "Antigravity suggests LRU"),
+    completedStep("reply-1-0-1", "t-codex-1", "Codex confirms LRU"),
+  ]);
+
+  let latestTarget: DiscussionJumpTarget | null = null;
+  const onJumpToTarget = vi.fn((target: DiscussionJumpTarget) => {
+    latestTarget = target;
+  });
+
+  await using screen = await render(
+    renderView(fixture, null, {
+      activeTurn: 1,
+      onJumpToTarget,
+      jumpRequest: null,
+    }),
+  );
+
+  // Turn 0 process is collapsed by default because it has a completed summary.
+  await expect
+    .element(screen.getByText("Antigravity initial cache proposal"))
+    .not.toBeInTheDocument();
+
+  // Narrow-screen top bar shows the compact timeline trigger.
+  const timelineTrigger = screen.getByRole("button", { name: "Round 2 / 2" });
+  await expect.element(timelineTrigger).toBeVisible();
+  await timelineTrigger.click();
+
+  const popover = page.getByRole("dialog");
+  await expect.element(popover.getByText("Discussion timeline")).toBeVisible();
+  await popover.getByRole("button", { name: "Expand round 1" }).click();
+  await popover
+    .getByRole("button", { name: /Antigravity.*Antigravity initial cache proposal/ })
+    .click();
+
+  expect(onJumpToTarget).toHaveBeenCalledWith({
+    audience: null,
+    turn: 0,
+    rowId: "reply-0-0-0",
+    kind: "reply",
+    replyName: "reply-0-0-0",
+  });
+  await expect.element(popover).not.toBeInTheDocument();
+
+  // Applying the jumpRequest auto-expands turn 0's collapsed process and briefly highlights the row.
+  await screen.rerender(
+    renderView(fixture, null, {
+      activeTurn: 0,
+      onJumpToTarget,
+      jumpRequest: { id: 1, target: latestTarget! },
+    }),
+  );
+
+  await expect.element(screen.getByText("Antigravity initial cache proposal")).toBeVisible();
+  const targetRow = screen.container.querySelector('[data-timeline-row-id="reply-0-0-0"]');
+  expect(targetRow).not.toBeNull();
+  expect(targetRow?.getAttribute("data-jump-highlight")).toBe("true");
+
+  // Collapsing an individual reply on turn 1 and jumping to it re-expands that reply.
+  await screen.getByRole("button", { name: "Collapse reply" }).last().click();
+  const collapsedCodex = screen.getByRole("button", { name: /Codex.*Codex confirms LRU/ });
+  await expect.element(collapsedCodex).toHaveAttribute("aria-expanded", "false");
+
+  await screen.rerender(
+    renderView(fixture, null, {
+      activeTurn: 1,
+      onJumpToTarget,
+      jumpRequest: {
+        id: 2,
+        target: {
+          audience: null,
+          turn: 1,
+          rowId: "reply-1-0-1",
+          kind: "reply",
+          replyName: "reply-1-0-1",
+        },
+      },
+    }),
+  );
+  await expect.element(collapsedCodex).not.toBeInTheDocument();
+  await expect.element(screen.getByText("Codex confirms LRU")).toBeVisible();
+});
+
+it("auto-expands collapsed independent card and reply on jump and renders natural Chinese timeline copy", async () => {
+  const fixture = makeFixture();
+  const onJumpToTarget = vi.fn();
+  await using screen = await render(
+    renderView(fixture, null, {
+      activeTurn: 3,
+      onJumpToTarget,
+      jumpRequest: null,
+    }),
+    { locale: "zh" },
+  );
+
+  // Narrow-screen top bar shows natural Chinese progress copy and zero 单聊.
+  const trigger = screen.getByRole("button", { name: "第 4 / 4 轮" });
+  await expect.element(trigger).toBeVisible();
+  expect(screen.container.textContent).not.toContain("单聊");
+
+  // Turn 1 independent card is collapsed because later turns exist.
+  await expect.element(screen.getByText("Round 1 agy independent")).not.toBeInTheDocument();
+
+  await screen.rerender(
+    renderView(fixture, null, {
+      activeTurn: 1,
+      onJumpToTarget,
+      jumpRequest: {
+        id: 1,
+        target: {
+          audience: null,
+          turn: 1,
+          rowId: "reply-1-0-0",
+          kind: "reply",
+          replyName: "reply-1-0-0",
+        },
+      },
+    }),
+  );
+
+  // Jumping to an independent reply opens the card and expands that member's full answer.
+  await expect.element(screen.getByText("Round 1 agy independent")).toBeVisible();
+  const targetRow = screen.container.querySelector('[data-timeline-row-id="reply-1-0-0"]');
+  expect(targetRow?.getAttribute("data-jump-highlight")).toBe("true");
 });

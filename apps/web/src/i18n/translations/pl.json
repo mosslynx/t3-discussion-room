@@ -25438,6 +25438,24 @@
   "c3b8868d5440b2df": "Wybierz wiadomości",
   "4035d39a0be72138": "Cała rozmowa",
   "92635e569c6f3839": "Dodaj do wersji roboczej",
+  "61fe3c858b583af6": "Publiczny",
+  "f20d4fa397b35bef": ["Zwiń rundę ", ["number"]],
+  "b231893b96e31e41": ["Rozwiń rundę ", ["number"]],
+  "50a6b63656458dae": "Swobodna",
+  "3d645f0aa6a3210d": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " decyzja"],
+        "few": [["count"], " decyzje"],
+        "many": [["count"], " decyzji"],
+        "other": [["count"], " decyzji"]
+      }
+    ]
+  ],
+  "b73b5c977e149972": "Podsumowywanie…",
+  "844f581f32518746": ["Odpowiedź dla ", ["name"]],
   "2e9eaa9050a3b536": "Nowa dyskusja",
   "5aaa678c8c0c2f54": "Find in discussion",
   "77dbdb1f4b8a0e94": ["Usuń ", ["model"]],
@@ -25515,6 +25533,18 @@
   "d66e1eb8eddaf178": ["Members · ", ["count"], " replying"],
   "7cbb077c92b90863": "Members",
   "4533e5bb0ee480d2": "Discussion members",
+  "c91ed030a7f0a175": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Oś dyskusji · ", ["count"], " runda"],
+        "few": ["Oś dyskusji · ", ["count"], " rundy"],
+        "many": ["Oś dyskusji · ", ["count"], " rund"],
+        "other": ["Oś dyskusji · ", ["count"], " rund"]
+      }
+    ]
+  ],
   "dcf07ad6ed656a41": ["Side chats · ", ["count"], " replying"],
   "4aedefa4f825a590": ["Group · ", ["names"]],
   "7609c8f08dfc6722": "Click to change model",
@@ -25614,6 +25644,7 @@
     ]
   ],
   "23b16fe02a6a2929": "Wybierz członka do podsumowania",
+  "3a5a46649ae20d33": "Oś czasu dyskusji",
   "748b606d16d86702": "Collapse reply",
   "5e527f6232534f11": "Replying…",
   "a3ac29b5648d773d": "1 queued",
@@ -25660,6 +25691,32 @@
       {
         "one": ["Inherited context (", ["count"], " public round)"],
         "other": ["Inherited context (", ["count"], " public rounds)"]
+      }
+    ]
+  ],
+  "72bc19f7ccfbafbf": ["Runda ", ["current"], " / ", ["total"]],
+  "44add7f8c9712d1f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Oś czasu · ", ["count"], " runda"],
+        "few": ["Oś czasu · ", ["count"], " rundy"],
+        "many": ["Oś czasu · ", ["count"], " rund"],
+        "other": ["Oś czasu · ", ["count"], " rund"]
+      }
+    ]
+  ],
+  "95b3c7fb4f5ca164": "Oś czasu dyskusji",
+  "fd5643f413f3e4ad": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " runda"],
+        "few": [["count"], " rundy"],
+        "many": [["count"], " rund"],
+        "other": [["count"], " rund"]
       }
     ]
   ],

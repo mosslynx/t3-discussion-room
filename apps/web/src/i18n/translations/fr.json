@@ -23864,6 +23864,22 @@
   "c3b8868d5440b2df": "Choisir des messages",
   "4035d39a0be72138": "Toute la conversation",
   "92635e569c6f3839": "Ajouter au brouillon",
+  "61fe3c858b583af6": "Public",
+  "f20d4fa397b35bef": ["Replier le tour ", ["number"]],
+  "b231893b96e31e41": ["Déplier le tour ", ["number"]],
+  "50a6b63656458dae": "Libre",
+  "3d645f0aa6a3210d": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " décision"],
+        "other": [["count"], " décisions"]
+      }
+    ]
+  ],
+  "b73b5c977e149972": "Synthèse en cours…",
+  "844f581f32518746": ["En réponse à ", ["name"]],
   "2e9eaa9050a3b536": "Nouvelle discussion",
   "5aaa678c8c0c2f54": "Find in discussion",
   "77dbdb1f4b8a0e94": ["Retirer ", ["model"]],
@@ -23941,6 +23957,16 @@
   "d66e1eb8eddaf178": ["Members · ", ["count"], " replying"],
   "7cbb077c92b90863": "Members",
   "4533e5bb0ee480d2": "Discussion members",
+  "c91ed030a7f0a175": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Chronologie · ", ["count"], " tour"],
+        "other": ["Chronologie · ", ["count"], " tours"]
+      }
+    ]
+  ],
   "dcf07ad6ed656a41": ["Side chats · ", ["count"], " replying"],
   "4aedefa4f825a590": ["Group · ", ["names"]],
   "7609c8f08dfc6722": "Click to change model",
@@ -24030,6 +24056,7 @@
     ]
   ],
   "23b16fe02a6a2929": "Choisir un membre pour résumer",
+  "3a5a46649ae20d33": "Chronologie de la discussion",
   "748b606d16d86702": "Collapse reply",
   "5e527f6232534f11": "Replying…",
   "a3ac29b5648d773d": "1 queued",
@@ -24076,6 +24103,28 @@
       {
         "one": ["Inherited context (", ["count"], " public round)"],
         "other": ["Inherited context (", ["count"], " public rounds)"]
+      }
+    ]
+  ],
+  "72bc19f7ccfbafbf": ["Tour ", ["current"], " / ", ["total"]],
+  "44add7f8c9712d1f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Chronologie · ", ["count"], " tour"],
+        "other": ["Chronologie · ", ["count"], " tours"]
+      }
+    ]
+  ],
+  "95b3c7fb4f5ca164": "Chronologie de la discussion",
+  "fd5643f413f3e4ad": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " tour"],
+        "other": [["count"], " tours"]
       }
     ]
   ],

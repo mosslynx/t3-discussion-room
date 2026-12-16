@@ -16,6 +16,7 @@ import {
   Columns2Icon,
   GitBranchIcon,
   ListIcon,
+  ListTreeIcon,
   LockKeyholeIcon,
   MergeIcon,
   MessagesSquareIcon,
@@ -41,6 +42,7 @@ import {
 } from "react";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { observeResize } from "../../lib/observeResize";
+import { useOwnerWindow } from "../../lib/ownerWindow";
 import { cn } from "../../lib/utils";
 import type { AppModelOption } from "../../modelSelection";
 import type { ProviderInstanceEntry } from "../../providerInstances";
@@ -58,6 +60,7 @@ import {
   discussionBranchSummaries,
   discussionDefaultSummaryMember,
   discussionFindRevealTargets,
+  discussionOutlineTurns,
   discussionPlainSummary,
   discussionProcessCollapseDefault,
   discussionReplyChainPreview,
@@ -65,10 +68,12 @@ import {
   discussionRunningScopes,
   discussionStepEnvironmentId,
   discussionTurnSummary,
+  discussionVisibleTurnFromRects,
   independentTurnState,
   resolveDiscussionCompareLayout,
   shouldShowDiscussionScrollToBottom,
   type DiscussionFindMatch,
+  type DiscussionJumpTarget,
   type DiscussionTimeline,
   type DiscussionSource,
 } from "./discussion.logic";
@@ -78,6 +83,7 @@ import {
 } from "./DiscussionRoundSummaryCard";
 import type { Audience } from "./DiscussionShare";
 import { SourcePreview } from "./DiscussionShare";
+import { DiscussionTimelineNav } from "./DiscussionTimelineNav";
 import { DiscussionTurn } from "./DiscussionTurn";
 import { useThreadFindHighlights } from "./threadFindHighlights";
 
@@ -117,7 +123,7 @@ function DiscussionUserBubble({
       data-timeline-row-id={rowId}
       data-find-active={findActive ? "true" : undefined}
       className={cn(
-        "rounded-2xl bg-message px-4 py-2.5 text-sm leading-relaxed wrap-anywhere text-message-foreground",
+        "rounded-2xl bg-message px-4 py-2.5 text-sm leading-relaxed wrap-anywhere text-message-foreground transition-shadow duration-300 data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background",
         findActive && "ring-2 ring-primary/40 ring-offset-2 ring-offset-background",
       )}
       dir="auto"
@@ -215,6 +221,10 @@ export function DiscussionMessages({
   activeFindMatch,
   findNavigationId,
   findBar,
+  activeTurn,
+  onActiveTurnChange,
+  jumpRequest,
+  onJumpToTarget,
   showScrollToBottom,
   onShowScrollToBottomChange,
 }: {
@@ -246,10 +256,15 @@ export function DiscussionMessages({
   activeFindMatch: DiscussionFindMatch | null;
   findNavigationId: number;
   findBar?: ReactNode;
+  activeTurn?: number | null | undefined;
+  onActiveTurnChange?: ((turn: number | null) => void) | undefined;
+  jumpRequest?: { readonly id: number; readonly target: DiscussionJumpTarget } | null | undefined;
+  onJumpToTarget?: ((target: DiscussionJumpTarget) => void) | undefined;
   showScrollToBottom: boolean;
   onShowScrollToBottomChange: (show: boolean) => void;
 }) {
   const gt = useGT();
+  const ownerWindow = useOwnerWindow();
   const canvas = useChatCanvas();
   const canvasTimeline = use(ChatCanvasTimelineContext);
   const registerTimeline = canvasTimeline?.registerTimeline;
@@ -270,15 +285,70 @@ export function DiscussionMessages({
     () => new Map(),
   );
   const [summaryPickerTurn, setSummaryPickerTurn] = useState<number | null>(null);
+  const [timelinePopoverOpen, setTimelinePopoverOpen] = useState(false);
   const [compareTurns, setCompareTurns] = useState<ReadonlySet<number>>(() => new Set());
   const [openContextScopes, setOpenContextScopes] = useState<ReadonlySet<string>>(() => new Set());
   const [expandedAllContextScopes, setExpandedAllContextScopes] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
   const [lastRevealedKey, setLastRevealedKey] = useState<string | null>(null);
+  const [lastHandledJumpId, setLastHandledJumpId] = useState<number | null>(null);
   const follow = useRef(true);
   const lastTop = useRef(0);
   const lastScrolledFindKey = useRef<string | null>(null);
+  const lastScrolledJumpId = useRef<number | null>(null);
+  const highlightedElementRef = useRef<HTMLElement | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+
+  const activeScope = audience === null ? "public" : [...audience].sort((a, b) => a - b).join(",");
+  const jumpTargetScope = jumpRequest
+    ? jumpRequest.target.audience === null
+      ? "public"
+      : [...jumpRequest.target.audience].sort((a, b) => a - b).join(",")
+    : null;
+  const matchingJumpRequest = jumpRequest && jumpTargetScope === activeScope ? jumpRequest : null;
+  const jumpTurnItem = matchingJumpRequest
+    ? viewTimeline.find((item) => item.turn === matchingJumpRequest.target.turn)
+    : undefined;
+  if (
+    matchingJumpRequest !== null &&
+    jumpTurnItem !== undefined &&
+    matchingJumpRequest.id !== lastHandledJumpId
+  ) {
+    setLastHandledJumpId(matchingJumpRequest.id);
+    const { target } = matchingJumpRequest;
+    if (jumpTurnItem.message.visibility === "independent") {
+      const turnToOpen = target.turn;
+      setCardOpen((previous) =>
+        previous.get(turnToOpen) === true ? previous : new Map(previous).set(turnToOpen, true),
+      );
+      if (target.replyName) {
+        const replyToOpen = target.replyName;
+        setExpandedReplies((previous) => {
+          if (previous.has(replyToOpen)) return previous;
+          const next = new Set(previous);
+          next.add(replyToOpen);
+          return next;
+        });
+      }
+    } else if (target.kind === "reply" || target.kind === "turn") {
+      if (jumpTurnItem.replies.length >= 2) {
+        const turnToOpen = target.turn;
+        setProcessOpenOverrides((previous) =>
+          previous.get(turnToOpen) === true ? previous : new Map(previous).set(turnToOpen, true),
+        );
+      }
+      if (target.replyName) {
+        const replyToOpen = target.replyName;
+        setCollapsedReplies((previous) => {
+          if (!previous.has(replyToOpen)) return previous;
+          const next = new Set(previous);
+          next.delete(replyToOpen);
+          return next;
+        });
+      }
+    }
+  }
 
   const trimmedFindQuery = findOpen ? findQuery.trim() : "";
   const findActive = trimmedFindQuery.length > 0;
@@ -325,12 +395,17 @@ export function DiscussionMessages({
   }
 
   const syncScrollToBottom = useStableCallback(onShowScrollToBottomChange);
+  const syncActiveTurn = useStableCallback((nextTurn: number | null) => {
+    if (nextTurn !== (activeTurn ?? null)) {
+      onActiveTurnChange?.(nextTurn);
+    }
+  });
   const scrollToEnd = (animated = false) => {
     follow.current = true;
     syncScrollToBottom(false);
     const el = view.current;
     if (!el) return;
-    if (animated && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    if (animated && !ownerWindow.matchMedia("(prefers-reduced-motion: reduce)").matches) {
       el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     } else {
       el.scrollTop = el.scrollHeight;
@@ -349,7 +424,22 @@ export function DiscussionMessages({
     members.length,
     data.run.endedAt === null,
   );
-  const activeScope = audience === null ? "public" : audience.join(",");
+  const outlineTurns = discussionOutlineTurns(allTimeline, data.steps, members);
+  let effectiveActiveTurn: number | null = null;
+  if (
+    activeTurn !== null &&
+    activeTurn !== undefined &&
+    outlineTurns.some((item) => item.turn === activeTurn && item.scope === activeScope)
+  ) {
+    effectiveActiveTurn = activeTurn;
+  } else {
+    for (let index = outlineTurns.length - 1; index >= 0; index -= 1) {
+      if (outlineTurns[index]!.scope === activeScope) {
+        effectiveActiveTurn = outlineTurns[index]!.turn;
+        break;
+      }
+    }
+  }
   const otherScopeRunning = [...runningScopes].some((scope) => scope !== activeScope);
   const scrollToEndSummary =
     [
@@ -413,6 +503,60 @@ export function DiscussionMessages({
     lastScrolledFindKey.current = activeFindKey;
     row.scrollIntoView({ behavior: "smooth", block: "center" });
   }, [activeFindKey, activeFindMatch]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- scrolls the jumped discussion node into view before resize auto-follow and marks it briefly for focus
+  useLayoutEffect(() => {
+    if (!matchingJumpRequest || !jumpTurnItem) return;
+    if (lastScrolledJumpId.current === matchingJumpRequest.id) return;
+    const container = view.current;
+    if (!container) return;
+    const { target } = matchingJumpRequest;
+    const row =
+      container.querySelector<HTMLElement>(
+        `[data-timeline-row-id="${CSS.escape(target.rowId)}"]`,
+      ) ?? container.querySelector<HTMLElement>(`[data-discussion-turn="${target.turn}"]`);
+    if (!row) return;
+    follow.current = false;
+    lastScrolledJumpId.current = matchingJumpRequest.id;
+    const prefersReducedMotion =
+      typeof ownerWindow.matchMedia === "function" &&
+      ownerWindow.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    row.scrollIntoView({
+      behavior: prefersReducedMotion ? "auto" : "smooth",
+      block: "center",
+    });
+    if (highlightTimerRef.current !== null) {
+      ownerWindow.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+    if (highlightedElementRef.current && highlightedElementRef.current !== row) {
+      delete highlightedElementRef.current.dataset.jumpHighlight;
+    }
+    row.dataset.jumpHighlight = "true";
+    highlightedElementRef.current = row;
+    highlightTimerRef.current = ownerWindow.setTimeout(() => {
+      if (highlightedElementRef.current === row) {
+        delete row.dataset.jumpHighlight;
+        highlightedElementRef.current = null;
+      }
+      highlightTimerRef.current = null;
+    }, 1400);
+  }, [matchingJumpRequest, jumpTurnItem, ownerWindow]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears any pending jump highlight timer on unmount
+  useEffect(
+    () => () => {
+      if (highlightTimerRef.current !== null) {
+        ownerWindow.clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+      if (highlightedElementRef.current) {
+        delete highlightedElementRef.current.dataset.jumpHighlight;
+        highlightedElementRef.current = null;
+      }
+    },
+    [ownerWindow],
+  );
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keep the scroll port at the newest reply unless the reader scrolled up
   useLayoutEffect(() => {
@@ -507,6 +651,57 @@ export function DiscussionMessages({
       );
   };
 
+  const timelineTriggerLabel =
+    effectiveActiveTurn !== null
+      ? gt`Round ${{ current: effectiveActiveTurn + 1 }} / ${{ total: outlineTurns.length }}`
+      : gt`${plural(
+          { count: outlineTurns.length },
+          {
+            one: part`Timeline · ${{ count: outlineTurns.length }} round`,
+            other: part`Timeline · ${{ count: outlineTurns.length }} rounds`,
+          },
+        )}`;
+  const timelinePopoverTrigger =
+    !inlineDetailsVisible && outlineTurns.length > 0 && onJumpToTarget ? (
+      <Popover open={timelinePopoverOpen} onOpenChange={setTimelinePopoverOpen}>
+        <PopoverTrigger render={<Button size="xs" variant="ghost-muted" className="shrink-0" />}>
+          <ListTreeIcon aria-hidden />
+          <span className="tabular-nums">{timelineTriggerLabel}</span>
+        </PopoverTrigger>
+        <PopoverPopup side="bottom" align="end" width="md" padding="compact">
+          <div className="flex min-w-0 flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2 px-1">
+              <span className="text-xs font-medium text-foreground">
+                <T>Discussion timeline</T>
+              </span>
+              <span className="text-2xs tabular-nums text-muted-foreground">
+                {gt`${plural(
+                  { count: outlineTurns.length },
+                  {
+                    one: part`${{ count: outlineTurns.length }} round`,
+                    other: part`${{ count: outlineTurns.length }} rounds`,
+                  },
+                )}`}
+              </span>
+            </div>
+            <div className="max-h-72 overflow-y-auto">
+              <DiscussionTimelineNav
+                turns={outlineTurns}
+                members={members}
+                providers={providers}
+                activeScope={activeScope}
+                activeTurn={activeTurn ?? null}
+                onJump={(target) => {
+                  setTimelinePopoverOpen(false);
+                  onJumpToTarget(target);
+                }}
+              />
+            </div>
+          </div>
+        </PopoverPopup>
+      </Popover>
+    ) : null;
+
   return (
     <>
       <div data-chat-canvas-top-bar className="shrink-0">
@@ -576,7 +771,13 @@ export function DiscussionMessages({
                   ) : (
                     <div className="min-w-0 flex-1" />
                   )}
-                  <Button size="xs" variant="ghost-muted" onClick={openDetailsPanel}>
+                  {timelinePopoverTrigger}
+                  <Button
+                    size="xs"
+                    variant="ghost-muted"
+                    className="shrink-0"
+                    onClick={openDetailsPanel}
+                  >
                     <T>Details</T>
                   </Button>
                 </div>
@@ -603,9 +804,17 @@ export function DiscussionMessages({
                     : gt`Group · ${{ names: audience.map((i) => members[i]?.name).join(", ") }}`}
                 </span>
                 {!inlineDetailsVisible ? (
-                  <Button size="xs" variant="ghost-muted" onClick={openDetailsPanel}>
-                    <T>Details</T>
-                  </Button>
+                  <>
+                    {timelinePopoverTrigger}
+                    <Button
+                      size="xs"
+                      variant="ghost-muted"
+                      className="shrink-0"
+                      onClick={openDetailsPanel}
+                    >
+                      <T>Details</T>
+                    </Button>
+                  </>
                 ) : null}
               </div>
             </div>
@@ -636,6 +845,22 @@ export function DiscussionMessages({
                 following: follow.current,
               }),
             );
+            if (onActiveTurnChange) {
+              const containerTop = el.getBoundingClientRect().top;
+              const turnNodes = el.querySelectorAll<HTMLElement>("[data-discussion-turn]");
+              const entries: Array<{
+                readonly turn: number;
+                readonly top: number;
+                readonly bottom: number;
+              }> = [];
+              for (const node of turnNodes) {
+                const turnNumber = Number(node.dataset.discussionTurn);
+                if (!Number.isInteger(turnNumber)) continue;
+                const rect = node.getBoundingClientRect();
+                entries.push({ turn: turnNumber, top: rect.top, bottom: rect.bottom });
+              }
+              syncActiveTurn(discussionVisibleTurnFromRects(containerTop, entries));
+            }
           }}
         >
           <MarkdownFindContext value={findActive}>
@@ -969,7 +1194,7 @@ export function DiscussionMessages({
                             data-timeline-row-id={name}
                             data-find-active={isReplyFindActive ? "true" : undefined}
                             className={cn(
-                              "min-w-0",
+                              "min-w-0 transition-shadow duration-300 data-[jump-highlight=true]:rounded-xl data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background",
                               isReplyFindActive &&
                                 "-mx-2 rounded-xl px-2 py-1 ring-2 ring-primary/40",
                             )}
@@ -1206,7 +1431,7 @@ export function DiscussionMessages({
                           data-timeline-row-id={name}
                           data-find-active={isReplyFindActive ? "true" : undefined}
                           className={cn(
-                            "group/reply flex min-w-0 flex-col gap-2 rounded-lg border border-border/60 bg-background/80 p-3",
+                            "group/reply flex min-w-0 flex-col gap-2 rounded-lg border border-border/60 bg-background/80 p-3 transition-shadow duration-300 data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background",
                             isReplyFindActive && "ring-2 ring-primary/40",
                           )}
                         >
@@ -1238,6 +1463,7 @@ export function DiscussionMessages({
                             message.visibility === "independent"
                               ? "group/reply grid grid-cols-[1.25rem_minmax(0,1fr)] gap-x-2 gap-y-1 py-2.5 first:pt-1 last:pb-1"
                               : "group/reply grid grid-cols-[1.25rem_minmax(0,1fr)] gap-x-2 gap-y-1",
+                            "transition-shadow duration-300 data-[jump-highlight=true]:rounded-xl data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background",
                             isReplyFindActive &&
                               "-mx-2 rounded-xl px-2 py-1.5 ring-2 ring-primary/40",
                           )}
@@ -1307,11 +1533,12 @@ export function DiscussionMessages({
                   <div
                     key={turn}
                     data-discussion-turn={turn}
-                    className={
+                    className={cn(
                       message.visibility === "independent"
                         ? "w-full min-w-0 space-y-4"
-                        : "mx-auto w-full min-w-0 max-w-(--chat-content-max-width) space-y-6"
-                    }
+                        : "mx-auto w-full min-w-0 max-w-(--chat-content-max-width) space-y-6",
+                      "transition-shadow duration-300 data-[jump-highlight=true]:rounded-xl data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background",
+                    )}
                   >
                     {message.visibility === "independent" ? (
                       <div className="mx-auto w-full min-w-0 max-w-(--chat-content-max-width)">

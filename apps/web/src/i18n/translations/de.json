@@ -23822,6 +23822,22 @@
   "c3b8868d5440b2df": "Nachrichten auswählen",
   "4035d39a0be72138": "Gesamtes Gespräch",
   "92635e569c6f3839": "Zum Entwurf hinzufügen",
+  "61fe3c858b583af6": "Öffentlich",
+  "f20d4fa397b35bef": ["Runde ", ["number"], " einklappen"],
+  "b231893b96e31e41": ["Runde ", ["number"], " ausklappen"],
+  "50a6b63656458dae": "Frei",
+  "3d645f0aa6a3210d": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " Entscheidung"],
+        "other": [["count"], " Entscheidungen"]
+      }
+    ]
+  ],
+  "b73b5c977e149972": "Wird zusammengefasst…",
+  "844f581f32518746": ["Antwort an ", ["name"]],
   "2e9eaa9050a3b536": "Neue Diskussion",
   "5aaa678c8c0c2f54": "Find in discussion",
   "77dbdb1f4b8a0e94": [["model"], " entfernen"],
@@ -23899,6 +23915,16 @@
   "d66e1eb8eddaf178": ["Members · ", ["count"], " replying"],
   "7cbb077c92b90863": "Members",
   "4533e5bb0ee480d2": "Discussion members",
+  "c91ed030a7f0a175": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Diskussionsverlauf · ", ["count"], " Runde"],
+        "other": ["Diskussionsverlauf · ", ["count"], " Runden"]
+      }
+    ]
+  ],
   "dcf07ad6ed656a41": ["Side chats · ", ["count"], " replying"],
   "4aedefa4f825a590": ["Group · ", ["names"]],
   "7609c8f08dfc6722": "Click to change model",
@@ -23988,6 +24014,7 @@
     ]
   ],
   "23b16fe02a6a2929": "Mitglied für Zusammenfassung wählen",
+  "3a5a46649ae20d33": "Diskussionsverlauf",
   "748b606d16d86702": "Collapse reply",
   "5e527f6232534f11": "Replying…",
   "a3ac29b5648d773d": "1 queued",
@@ -24034,6 +24061,28 @@
       {
         "one": ["Inherited context (", ["count"], " public round)"],
         "other": ["Inherited context (", ["count"], " public rounds)"]
+      }
+    ]
+  ],
+  "72bc19f7ccfbafbf": ["Runde ", ["current"], " / ", ["total"]],
+  "44add7f8c9712d1f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Verlauf · ", ["count"], " Runde"],
+        "other": ["Verlauf · ", ["count"], " Runden"]
+      }
+    ]
+  ],
+  "95b3c7fb4f5ca164": "Diskussionsverlauf",
+  "fd5643f413f3e4ad": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " Runde"],
+        "other": [["count"], " Runden"]
       }
     ]
   ],

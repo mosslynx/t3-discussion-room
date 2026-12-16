@@ -17,13 +17,16 @@ import {
   type ProviderInstanceId,
   type ResolvedKeybindingsConfig,
   type ScopedThreadRef,
+  type WorkflowStep,
 } from "@t3tools/contracts";
 import { Link } from "@tanstack/react-router";
 import { Atom } from "effect/reactivity";
-import { T, useGT, Var } from "gt-react";
+import { part, plural, T, useGT, Var } from "gt-react";
 import {
   ArrowUpRightIcon,
   CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
   GitBranchIcon,
   GitCommitHorizontalIcon,
   LockKeyholeIcon,
@@ -55,13 +58,16 @@ import {
   discussionActiveMemberSummaries,
   discussionBranchSummaries,
   discussionCompactableMembers,
+  discussionOutlineTurns,
   discussionPublicBackground,
   discussionRunningScopes,
   type DiscussionActiveMemberSummary,
+  type DiscussionJumpTarget,
   type DiscussionMemberSummary,
   type DiscussionTimeline,
 } from "./discussion.logic";
 import type { Audience } from "./DiscussionShare";
+import { DiscussionTimelineNav } from "./DiscussionTimelineNav";
 import { OpenInPicker } from "./OpenInPicker";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { ThreadDetailsCard } from "./ThreadDetailsCard";
@@ -100,6 +106,9 @@ export interface DiscussionDetailsPanelProps {
   readonly providers: ReadonlyArray<ProviderInstanceEntry>;
   readonly options: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>;
   readonly timeline: DiscussionTimeline;
+  readonly steps?: ReadonlyArray<WorkflowStep> | undefined;
+  readonly activeTurn?: number | null | undefined;
+  readonly onJumpToTarget?: ((target: DiscussionJumpTarget) => void) | undefined;
   readonly runActive: boolean;
   readonly canEditModels: boolean;
   readonly audience: Audience;
@@ -603,6 +612,7 @@ function NewSideChatPopover({
 export function DiscussionDetailsPanel(props: DiscussionDetailsPanelProps) {
   const gt = useGT();
   const [copiedSha, setCopiedSha] = useState(false);
+  const [workspaceExpanded, setWorkspaceExpanded] = useState(false);
   const environment = useEnvironment(props.environmentId);
   const t3File = useT3ProjectFileState(
     props.environmentId,
@@ -637,6 +647,11 @@ export function DiscussionDetailsPanel(props: DiscussionDetailsPanelProps) {
   const runningBranchCount = visibleBranches.filter((branch) =>
     runningScopes.has(branch.audience.join(",")),
   ).length;
+  const outlineTurns = props.steps
+    ? discussionOutlineTurns(props.timeline, props.steps, props.members)
+    : [];
+  const hasStarted = props.timeline.length > 0;
+  const workspaceOpen = !hasStarted || workspaceExpanded;
   const machineKind = resolveEnvironmentMachineKind(environment?.serverConfig ?? null);
   const shortSha = props.baseRef ? props.baseRef.slice(0, 8) : null;
 
@@ -645,7 +660,7 @@ export function DiscussionDetailsPanel(props: DiscussionDetailsPanelProps) {
       threadRef={props.host.threadRef}
       anchor={props.host.anchor}
       handle={props.host.handle}
-      contentKey={`discussion:${props.members.length}:${visibleBranches.length}:${shortSha ?? ""}:${activeScope}`}
+      contentKey={`discussion:${props.members.length}:${visibleBranches.length}:${outlineTurns.length}:${shortSha ?? ""}:${activeScope}:${hasStarted ? (workspaceOpen ? "ws-open" : "ws-closed") : "ws-draft"}`}
     >
       {(density) => (
         <TooltipProvider>
@@ -656,84 +671,125 @@ export function DiscussionDetailsPanel(props: DiscussionDetailsPanelProps) {
             separated={false}
           >
             <div className="flex flex-col">
-              {density === "full" && environment ? (
-                <div className={cn(THREAD_DETAILS_PANEL_LOCKED_ROW_CLASS, "flex items-center")}>
+              {hasStarted ? (
+                <ThreadDetailsControl
+                  part="row"
+                  aria-expanded={workspaceOpen}
+                  onClick={() => setWorkspaceExpanded((open) => !open)}
+                >
                   <EnvironmentMachineIcon
                     kind={machineKind}
                     className={THREAD_DETAILS_PANEL_ICON_CLASS}
                     aria-hidden
                   />
                   <span className={cn("min-w-0 flex-1 truncate", THREAD_DETAILS_PANEL_LABEL_CLASS)}>
-                    {environment.label}
+                    {environment?.label ?? gt`Workspace`}
                   </span>
-                </div>
-              ) : null}
-
-              {density !== "essential" && props.host.showOpenInPicker ? (
-                <OpenInPicker
-                  keybindings={props.host.keybindings}
-                  environmentId={props.environmentId}
-                  availableEditors={props.host.availableEditors}
-                  openInCwd={props.gitCwd}
-                  enableShortcut={props.host.openInShortcutEnabled}
-                  displayMode="panel"
-                />
-              ) : null}
-
-              {shortSha && props.baseRef ? (
-                <SharedTooltipTrigger
-                  render={
-                    <ThreadDetailsControl
-                      part="row"
-                      aria-label={gt`Copy base commit ${{ sha: shortSha }}`}
-                      onClick={() => {
-                        void navigator.clipboard.writeText(props.baseRef!).then(() => {
-                          setCopiedSha(true);
-                          setTimeout(() => setCopiedSha(false), 1200);
-                        });
-                      }}
-                    />
-                  }
-                  label={
-                    copiedSha
-                      ? gt`Copied commit SHA`
-                      : gt`Base commit ${{ sha: props.baseRef }} · Click to copy`
-                  }
-                  side="left"
-                >
-                  {copiedSha ? (
-                    <CheckIcon
-                      className={cn(THREAD_DETAILS_PANEL_ICON_CLASS, "text-success")}
+                  {shortSha ? (
+                    <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
+                      {shortSha}
+                    </span>
+                  ) : null}
+                  {workspaceOpen ? (
+                    <ChevronDownIcon
+                      className="size-4 shrink-0 text-muted-foreground"
                       aria-hidden
                     />
                   ) : (
-                    <GitCommitHorizontalIcon
-                      className={THREAD_DETAILS_PANEL_ICON_CLASS}
+                    <ChevronRightIcon
+                      className="size-4 shrink-0 text-muted-foreground"
                       aria-hidden
                     />
                   )}
-                  <span className={cn("min-w-0 flex-1 truncate", THREAD_DETAILS_PANEL_LABEL_CLASS)}>
-                    <T>Base commit</T>
-                  </span>
-                  <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
-                    {shortSha}
-                  </span>
-                </SharedTooltipTrigger>
+                </ThreadDetailsControl>
               ) : null}
 
-              {props.host.activeProjectScripts !== undefined ? (
-                <ProjectScriptsControl
-                  environmentId={props.environmentId}
-                  displayMode="panel"
-                  scripts={props.host.activeProjectScripts}
-                  fileScripts={t3File.scripts}
-                  onActionsMenuOpen={t3File.refresh}
-                  preferredScriptId={props.host.preferredScriptId}
-                  onRunScript={props.host.onRunProjectScript}
-                  onAddScript={props.host.onAddProjectScript}
-                  onUpdateScript={props.host.onUpdateProjectScript}
-                  onDeleteScript={props.host.onDeleteProjectScript}
-                />
+              {workspaceOpen ? (
+                <>
+                  {(hasStarted || density === "full") && environment ? (
+                    <div className={cn(THREAD_DETAILS_PANEL_LOCKED_ROW_CLASS, "flex items-center")}>
+                      <EnvironmentMachineIcon
+                        kind={machineKind}
+                        className={THREAD_DETAILS_PANEL_ICON_CLASS}
+                        aria-hidden
+                      />
+                      <span
+                        className={cn("min-w-0 flex-1 truncate", THREAD_DETAILS_PANEL_LABEL_CLASS)}
+                      >
+                        {environment.label}
+                      </span>
+                    </div>
+                  ) : null}
+
+                  {(hasStarted || density !== "essential") && props.host.showOpenInPicker ? (
+                    <OpenInPicker
+                      keybindings={props.host.keybindings}
+                      environmentId={props.environmentId}
+                      availableEditors={props.host.availableEditors}
+                      openInCwd={props.gitCwd}
+                      enableShortcut={props.host.openInShortcutEnabled}
+                      displayMode="panel"
+                    />
+                  ) : null}
+
+                  {shortSha && props.baseRef ? (
+                    <SharedTooltipTrigger
+                      render={
+                        <ThreadDetailsControl
+                          part="row"
+                          aria-label={gt`Copy base commit ${{ sha: shortSha }}`}
+                          onClick={() => {
+                            void navigator.clipboard.writeText(props.baseRef!).then(() => {
+                              setCopiedSha(true);
+                              setTimeout(() => setCopiedSha(false), 1200);
+                            });
+                          }}
+                        />
+                      }
+                      label={
+                        copiedSha
+                          ? gt`Copied commit SHA`
+                          : gt`Base commit ${{ sha: props.baseRef }} · Click to copy`
+                      }
+                      side="left"
+                    >
+                      {copiedSha ? (
+                        <CheckIcon
+                          className={cn(THREAD_DETAILS_PANEL_ICON_CLASS, "text-success")}
+                          aria-hidden
+                        />
+                      ) : (
+                        <GitCommitHorizontalIcon
+                          className={THREAD_DETAILS_PANEL_ICON_CLASS}
+                          aria-hidden
+                        />
+                      )}
+                      <span
+                        className={cn("min-w-0 flex-1 truncate", THREAD_DETAILS_PANEL_LABEL_CLASS)}
+                      >
+                        <T>Base commit</T>
+                      </span>
+                      <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
+                        {shortSha}
+                      </span>
+                    </SharedTooltipTrigger>
+                  ) : null}
+
+                  {props.host.activeProjectScripts !== undefined ? (
+                    <ProjectScriptsControl
+                      environmentId={props.environmentId}
+                      displayMode="panel"
+                      scripts={props.host.activeProjectScripts}
+                      fileScripts={t3File.scripts}
+                      onActionsMenuOpen={t3File.refresh}
+                      preferredScriptId={props.host.preferredScriptId}
+                      onRunScript={props.host.onRunProjectScript}
+                      onAddScript={props.host.onAddProjectScript}
+                      onUpdateScript={props.host.onUpdateProjectScript}
+                      onDeleteScript={props.host.onDeleteProjectScript}
+                    />
+                  ) : null}
+                </>
               ) : null}
             </div>
           </ThreadDetailsSection>
@@ -805,6 +861,32 @@ export function DiscussionDetailsPanel(props: DiscussionDetailsPanelProps) {
               </ThreadDetailsControl>
             ) : null}
           </ThreadDetailsSection>
+
+          {outlineTurns.length > 0 && props.onJumpToTarget ? (
+            <ThreadDetailsSection
+              headingId="discussion-details-timeline-heading"
+              title={gt`${plural(
+                { count: outlineTurns.length },
+                {
+                  one: part`Discussion timeline · ${{ count: outlineTurns.length }} round`,
+                  other: part`Discussion timeline · ${{ count: outlineTurns.length }} rounds`,
+                },
+              )}`}
+              data-discussion-timeline-panel
+            >
+              <div className="max-h-[18rem] overflow-y-auto">
+                <DiscussionTimelineNav
+                  turns={outlineTurns}
+                  members={props.members}
+                  providers={props.providers}
+                  activeScope={activeScope}
+                  activeTurn={props.activeTurn ?? null}
+                  onJump={props.onJumpToTarget}
+                  compact
+                />
+              </div>
+            </ThreadDetailsSection>
+          ) : null}
 
           {props.members.length >= 2 ? (
             <ThreadDetailsSection
