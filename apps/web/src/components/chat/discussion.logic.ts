@@ -246,6 +246,40 @@ export function discussionPublicBackground(timeline: DiscussionTimeline) {
   return timeline.filter(({ message }) => message.visibility === "public");
 }
 
+export interface DiscussionBranchContextItem {
+  readonly kind: "public" | "independent";
+  readonly turn: number;
+  readonly message: DiscussionMessage;
+  readonly replies: DiscussionTimeline[number]["replies"];
+}
+
+export function discussionBranchContext(
+  timeline: DiscussionTimeline,
+  audience: readonly number[] | null,
+): DiscussionBranchContextItem[] {
+  if (audience === null || audience.length === 0) return [];
+  const privateMember = audience.length === 1 ? audience[0]! : null;
+  const items: DiscussionBranchContextItem[] = [];
+  for (const { turn, message, replies } of timeline) {
+    if (message.visibility === "public") {
+      items.push({ kind: "public", turn, message, replies });
+      continue;
+    }
+    if (privateMember === null || message.visibility !== "independent") continue;
+    const ownReplies = replies.filter(
+      ({ member, step }) =>
+        member === privateMember &&
+        step?.status === "completed" &&
+        typeof step.result === "string" &&
+        step.result.trim().length > 0 &&
+        step.result.trim() !== DISCUSSION_PASS,
+    );
+    if (ownReplies.length === 0) continue;
+    items.push({ kind: "independent", turn, message, replies: ownReplies });
+  }
+  return items;
+}
+
 export function discussionBranchSummaries(timeline: DiscussionTimeline, members: number) {
   const branches = new Map<string, { audience: number[]; count: number }>();
   for (const { message } of timeline) {
@@ -454,6 +488,47 @@ export function discussionMemberSummaries(
       options: selection?.options ?? rowModel?.options ?? participant.options,
       status,
       threadRef,
+    };
+  });
+}
+
+export interface DiscussionActiveMemberSummary extends DiscussionMemberSummary {
+  readonly hasScopedThread: boolean;
+}
+
+export function discussionActiveMemberSummaries(input: {
+  readonly allTimeline: DiscussionTimeline;
+  readonly audience: readonly number[] | null;
+  readonly participants: DiscussionInput["participants"];
+  readonly selections: ReadonlyArray<ModelSelection>;
+  readonly discussionEnvironmentId: EnvironmentId;
+  readonly runActive: boolean;
+}): DiscussionActiveMemberSummary[] {
+  const overall = discussionMemberSummaries(
+    input.allTimeline,
+    input.participants,
+    input.selections,
+    input.discussionEnvironmentId,
+    input.runActive,
+  );
+  const scopedTimeline = discussionViewItems(
+    input.allTimeline,
+    input.audience,
+    input.participants.length,
+  );
+  const scoped = discussionMemberSummaries(
+    scopedTimeline,
+    input.participants,
+    input.selections,
+    input.discussionEnvironmentId,
+    input.runActive,
+  );
+  return overall.map((member, index) => {
+    const scopedThreadRef = scoped[index]?.threadRef ?? null;
+    return {
+      ...member,
+      threadRef: scopedThreadRef ?? member.threadRef,
+      hasScopedThread: scopedThreadRef !== null,
     };
   });
 }

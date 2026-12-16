@@ -15,6 +15,8 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   DISCUSSION_NEW_PARAM,
   collectSidebarDiscussions,
+  discussionActiveMemberSummaries,
+  discussionBranchContext,
   discussionCompactMemberTarget,
   discussionFindResult,
   discussionFindRevealTargets,
@@ -344,6 +346,185 @@ describe("multi-agent discussion", () => {
         ({ turn }) => turn,
       ),
     ).toEqual([1, 2]);
+  });
+
+  it("builds private and group branch context without leaking other members' unpublished independent replies", () => {
+    const models = participants.map(({ model }) => ({ model }));
+    const base = { models, automatic: false, quotes: [] as string[] };
+    const timeline = discussionTimeline(
+      {
+        ...input,
+        mode: "chat",
+        question: "Round 0 independent question",
+        chat: { ...base, visibility: "independent", recipients: [0, 1, 2] },
+      },
+      [
+        step("reply-0-0-0", "ind-0", "Codex independent 0"),
+        step("reply-0-0-1", "ind-1", "AGY independent 0"),
+        { ...step("reply-0-0-2", "ind-2", null), status: "failed" },
+        step("message-1", null, {
+          ...base,
+          visibility: "public",
+          recipients: [0, 1],
+          question: "Round 1 public question",
+        }),
+        step("reply-1-0-0", "pub-0", "Codex public 1"),
+        step("reply-1-0-1", "pub-1", "AGY public 1"),
+        step("message-2", null, {
+          ...base,
+          visibility: "independent",
+          recipients: [0, 1, 2],
+          question: "Round 2 independent question",
+        }),
+        step("reply-2-0-0", "ind-0b", "Codex independent 2"),
+        { ...step("reply-2-0-1", "ind-1b", "partial text"), status: "running" },
+        step("reply-2-0-2", "ind-2b", "   "),
+        step("message-3", null, {
+          ...base,
+          visibility: "single",
+          recipients: [1],
+          question: "AGY private question",
+        }),
+        step("reply-3-0-1", "priv-1", "AGY private reply"),
+        step("message-4", null, {
+          ...base,
+          visibility: "group",
+          audience: [0, 1],
+          recipients: [0, 1],
+          question: "Group question",
+        }),
+        step("reply-4-0-0", "grp-0", "Codex group reply"),
+      ],
+    );
+
+    expect(discussionBranchContext(timeline, null)).toEqual([]);
+    expect(discussionBranchContext(timeline, [])).toEqual([]);
+
+    const codexPrivate = discussionBranchContext(timeline, [0]);
+    expect(
+      codexPrivate.map((item) => ({
+        kind: item.kind,
+        turn: item.turn,
+        replyMembers: item.replies.map((reply) => reply.member),
+        replyTexts: item.replies.map((reply) => reply.step?.result),
+      })),
+    ).toEqual([
+      {
+        kind: "independent",
+        turn: 0,
+        replyMembers: [0],
+        replyTexts: ["Codex independent 0"],
+      },
+      {
+        kind: "public",
+        turn: 1,
+        replyMembers: [0, 1],
+        replyTexts: ["Codex public 1", "AGY public 1"],
+      },
+      {
+        kind: "independent",
+        turn: 2,
+        replyMembers: [0],
+        replyTexts: ["Codex independent 2"],
+      },
+    ]);
+
+    const agyPrivate = discussionBranchContext(timeline, [1]);
+    expect(
+      agyPrivate.map((item) => ({
+        kind: item.kind,
+        turn: item.turn,
+        replyMembers: item.replies.map((reply) => reply.member),
+        replyTexts: item.replies.map((reply) => reply.step?.result),
+      })),
+    ).toEqual([
+      {
+        kind: "independent",
+        turn: 0,
+        replyMembers: [1],
+        replyTexts: ["AGY independent 0"],
+      },
+      {
+        kind: "public",
+        turn: 1,
+        replyMembers: [0, 1],
+        replyTexts: ["Codex public 1", "AGY public 1"],
+      },
+    ]);
+
+    const codexTwoPrivate = discussionBranchContext(timeline, [2]);
+    expect(codexTwoPrivate.map((item) => ({ kind: item.kind, turn: item.turn }))).toEqual([
+      { kind: "public", turn: 1 },
+    ]);
+
+    const groupContext = discussionBranchContext(timeline, [0, 1]);
+    expect(groupContext.map((item) => ({ kind: item.kind, turn: item.turn }))).toEqual([
+      { kind: "public", turn: 1 },
+    ]);
+  });
+
+  it("prefers the active view thread ref per member and falls back to overall thread ref", () => {
+    const models = participants.map(({ model }) => ({ model }));
+    const timeline = discussionTimeline(
+      {
+        ...input,
+        mode: "chat",
+        chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+      },
+      [
+        step("reply-0-0-0", "pub-0", "public 0"),
+        step("reply-0-0-1", "pub-1", "public 1"),
+        step("message-1", null, {
+          visibility: "single",
+          recipients: [0],
+          automatic: false,
+          quotes: [],
+          question: "private 0",
+          models,
+        }),
+        step("reply-1-0-0", "priv-0", "private reply 0"),
+        step("message-2", null, {
+          visibility: "public",
+          recipients: [0],
+          automatic: false,
+          quotes: [],
+          question: "later public",
+          models,
+        }),
+        step("reply-2-0-0", "pub-0", "public 0 later"),
+      ],
+    );
+
+    const privateSummaries = discussionActiveMemberSummaries({
+      allTimeline: timeline,
+      audience: [0],
+      participants: input.participants,
+      selections: participants,
+      discussionEnvironmentId: EnvironmentId.make("local"),
+      runActive: true,
+    });
+    expect(
+      privateSummaries.map((member) => ({
+        index: member.index,
+        threadId: member.threadRef?.threadId ?? null,
+        hasScopedThread: member.hasScopedThread,
+      })),
+    ).toEqual([
+      { index: 0, threadId: "priv-0", hasScopedThread: true },
+      { index: 1, threadId: "pub-1", hasScopedThread: false },
+      { index: 2, threadId: null, hasScopedThread: false },
+    ]);
+
+    const publicSummaries = discussionActiveMemberSummaries({
+      allTimeline: timeline,
+      audience: null,
+      participants: input.participants,
+      selections: participants,
+      discussionEnvironmentId: EnvironmentId.make("local"),
+      runActive: true,
+    });
+    expect(publicSummaries[0]?.threadRef?.threadId).toBe("pub-0");
+    expect(publicSummaries[0]?.hasScopedThread).toBe(true);
   });
 
   it("derives the reply target for an open-floor follow-up", () => {

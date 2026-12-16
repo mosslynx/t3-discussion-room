@@ -1129,38 +1129,6 @@ export function DiscussionComposer({
           }}
         />
       ) : null}
-      {run ? (
-        <DiscussionFindBar
-          open={findOpen}
-          query={findQuery}
-          matchCount={findMatchCount}
-          activeIndex={clampedFindActiveIndex}
-          navigationId={findNavigationId}
-          focusRequestId={findFocusRequestId}
-          onQueryChange={(nextQuery) => {
-            setFindQuery(nextQuery);
-            setFindActiveIndex(0);
-            setFindNavigationId((count) => count + 1);
-          }}
-          onNext={() => {
-            if (findMatchCount === 0) return;
-            setFindActiveIndex(stepThreadFindIndex(clampedFindActiveIndex, findMatchCount, 1));
-            setFindNavigationId((count) => count + 1);
-          }}
-          onPrevious={() => {
-            if (findMatchCount === 0) return;
-            setFindActiveIndex(stepThreadFindIndex(clampedFindActiveIndex, findMatchCount, -1));
-            setFindNavigationId((count) => count + 1);
-          }}
-          onClose={() => {
-            onFindOpenChange(false);
-            composerRef.current?.focusAtEnd();
-          }}
-          otherViews={findResult.otherViews}
-          members={members}
-          onSelectAudience={(branch) => changeAudience(branch)}
-        />
-      ) : null}
       {data ? (
         <DiscussionMessages
           environmentId={environmentId}
@@ -1185,6 +1153,44 @@ export function DiscussionComposer({
           findQuery={findQuery}
           activeFindMatch={activeFindMatch}
           findNavigationId={findNavigationId}
+          findBar={
+            run ? (
+              <DiscussionFindBar
+                open={findOpen}
+                query={findQuery}
+                matchCount={findMatchCount}
+                activeIndex={clampedFindActiveIndex}
+                navigationId={findNavigationId}
+                focusRequestId={findFocusRequestId}
+                onQueryChange={(nextQuery) => {
+                  setFindQuery(nextQuery);
+                  setFindActiveIndex(0);
+                  setFindNavigationId((count) => count + 1);
+                }}
+                onNext={() => {
+                  if (findMatchCount === 0) return;
+                  setFindActiveIndex(
+                    stepThreadFindIndex(clampedFindActiveIndex, findMatchCount, 1),
+                  );
+                  setFindNavigationId((count) => count + 1);
+                }}
+                onPrevious={() => {
+                  if (findMatchCount === 0) return;
+                  setFindActiveIndex(
+                    stepThreadFindIndex(clampedFindActiveIndex, findMatchCount, -1),
+                  );
+                  setFindNavigationId((count) => count + 1);
+                }}
+                onClose={() => {
+                  onFindOpenChange(false);
+                  composerRef.current?.focusAtEnd();
+                }}
+                otherViews={findResult.otherViews}
+                members={members}
+                onSelectAudience={(branch) => changeAudience(branch)}
+              />
+            ) : null
+          }
           showScrollToBottom={showScrollToBottom}
           onShowScrollToBottomChange={setShowScrollToBottom}
         />

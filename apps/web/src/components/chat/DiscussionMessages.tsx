@@ -31,6 +31,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type ReactNode,
   type RefObject,
 } from "react";
 import { useStableCallback } from "../../hooks/useStableCallback";
@@ -46,10 +47,10 @@ import { MarkdownFindContext } from "./markdownFindContext";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { ScrollToEndButton } from "./TimelineOverlays";
 import {
+  discussionBranchContext,
   discussionBranchSummaries,
   discussionFindRevealTargets,
   discussionPlainSummary,
-  discussionPublicBackground,
   discussionReplyTo,
   discussionRunningScopes,
   discussionStepEnvironmentId,
@@ -191,6 +192,7 @@ export function DiscussionMessages({
   findQuery,
   activeFindMatch,
   findNavigationId,
+  findBar,
   showScrollToBottom,
   onShowScrollToBottomChange,
 }: {
@@ -216,6 +218,7 @@ export function DiscussionMessages({
   findQuery: string;
   activeFindMatch: DiscussionFindMatch | null;
   findNavigationId: number;
+  findBar?: ReactNode;
   showScrollToBottom: boolean;
   onShowScrollToBottomChange: (show: boolean) => void;
 }) {
@@ -284,7 +287,6 @@ export function DiscussionMessages({
   useImperativeHandle(jumpToEnd, () => () => scrollToEnd(false));
   const members = data.discussion!.participants;
   const canReply = data.run.endedAt === null && !disabled;
-  const background = discussionPublicBackground(allTimeline);
   const branches = discussionBranchSummaries(allTimeline, members.length);
   const runningScopes = discussionRunningScopes(
     allTimeline,
@@ -377,6 +379,36 @@ export function DiscussionMessages({
     });
   }, [syncScrollToBottom]);
 
+  const branchContext = discussionBranchContext(allTimeline, audience);
+  const publicContextCount = branchContext.filter((item) => item.kind === "public").length;
+  const independentContextCount = branchContext.length - publicContextCount;
+  const privateMemberName =
+    audience !== null && audience.length === 1 ? (members[audience[0]!]?.name ?? "") : "";
+  const branchContextSummary =
+    publicContextCount > 0 && independentContextCount > 0
+      ? gt`${plural(
+          { total: branchContext.length },
+          {
+            one: part`Inherited context (${{ total: branchContext.length }} round · ${{ publicCount: publicContextCount }} public, ${{ independentCount: independentContextCount }} independent)`,
+            other: part`Inherited context (${{ total: branchContext.length }} rounds · ${{ publicCount: publicContextCount }} public, ${{ independentCount: independentContextCount }} independent)`,
+          },
+        )}`
+      : independentContextCount > 0
+        ? gt`${plural(
+            { count: independentContextCount },
+            {
+              one: part`Inherited context (${{ count: independentContextCount }} independent round from ${{ name: privateMemberName }})`,
+              other: part`Inherited context (${{ count: independentContextCount }} independent rounds from ${{ name: privateMemberName }})`,
+            },
+          )}`
+        : gt`${plural(
+            { count: publicContextCount },
+            {
+              one: part`Inherited context (${{ count: publicContextCount }} public round)`,
+              other: part`Inherited context (${{ count: publicContextCount }} public rounds)`,
+            },
+          )}`;
+
   const openDetailsPanel = () => {
     if (!detailsThreadRef) return;
     useRightPanelStore
@@ -390,108 +422,111 @@ export function DiscussionMessages({
 
   return (
     <>
-      {audience === null ? (
-        inlineDetailsVisible ? null : (
-          <div className="shrink-0 border-b border-border/60">
-            <div className="chat-composer-lane flex h-8 w-full min-w-0 items-center">
-              <div className="mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) items-center gap-2">
-                <button
-                  type="button"
-                  className="inline-flex min-w-0 shrink-0 cursor-pointer items-center gap-2 rounded-md py-0.5 text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                  onClick={openDetailsPanel}
-                >
-                  <span className="flex shrink-0 items-center -space-x-1">
-                    {members.slice(0, 4).map((member) => {
-                      const provider = providers.find(
-                        (item) => item.instanceId === member.instanceId,
-                      );
-                      return (
-                        <span
-                          key={member.name}
-                          className="inline-flex size-4.5 items-center justify-center rounded-full border border-background bg-muted"
+      <div data-chat-canvas-top-bar className="shrink-0">
+        {audience === null ? (
+          inlineDetailsVisible ? null : (
+            <div className="border-b border-border/60">
+              <div className="chat-composer-lane flex h-8 w-full min-w-0 items-center">
+                <div className="mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) items-center gap-2">
+                  <button
+                    type="button"
+                    className="inline-flex min-w-0 shrink-0 cursor-pointer items-center gap-2 rounded-md py-0.5 text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                    onClick={openDetailsPanel}
+                  >
+                    <span className="flex shrink-0 items-center -space-x-1">
+                      {members.slice(0, 4).map((member) => {
+                        const provider = providers.find(
+                          (item) => item.instanceId === member.instanceId,
+                        );
+                        return (
+                          <span
+                            key={member.name}
+                            className="inline-flex size-4.5 items-center justify-center rounded-full border border-background bg-muted"
+                          >
+                            {provider ? (
+                              <ProviderInstanceIcon
+                                {...provider}
+                                className="size-3"
+                                iconClassName="size-3"
+                              />
+                            ) : (
+                              <MessagesSquareIcon className="size-2.5" aria-hidden />
+                            )}
+                          </span>
+                        );
+                      })}
+                    </span>
+                    <span className="truncate font-medium text-foreground/85">
+                      {gt`${plural(
+                        { count: members.length },
+                        {
+                          one: part`${{ count: members.length }} member`,
+                          other: part`${{ count: members.length }} members`,
+                        },
+                      )}`}
+                    </span>
+                  </button>
+                  {branches.length > 0 ? (
+                    <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                      {branches.map(({ audience: branch, count }) => (
+                        <Button
+                          key={branch.join(",")}
+                          size="xs"
+                          variant="ghost-muted"
+                          onClick={() => onViewAudience(branch)}
                         >
-                          {provider ? (
-                            <ProviderInstanceIcon
-                              {...provider}
-                              className="size-3"
-                              iconClassName="size-3"
-                            />
-                          ) : (
-                            <MessagesSquareIcon className="size-2.5" aria-hidden />
-                          )}
-                        </span>
-                      );
-                    })}
-                  </span>
-                  <span className="truncate font-medium text-foreground/85">
-                    {gt`${plural(
-                      { count: members.length },
-                      {
-                        one: part`${{ count: members.length }} member`,
-                        other: part`${{ count: members.length }} members`,
-                      },
-                    )}`}
-                  </span>
-                </button>
-                {branches.length > 0 ? (
-                  <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-                    {branches.map(({ audience: branch, count }) => (
-                      <Button
-                        key={branch.join(",")}
-                        size="xs"
-                        variant="ghost-muted"
-                        onClick={() => onViewAudience(branch)}
-                      >
-                        <LockKeyholeIcon aria-hidden />
-                        <span className="max-w-28 truncate">
-                          {branch.map((i) => members[i]?.name).join(", ")}
-                        </span>
-                        <span className="tabular-nums">({count})</span>
-                        {runningScopes.has(branch.join(",")) ? (
-                          <span className="size-1.5 rounded-full bg-info" aria-hidden />
-                        ) : null}
-                      </Button>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="min-w-0 flex-1" />
-                )}
-                <Button size="xs" variant="ghost-muted" onClick={openDetailsPanel}>
-                  <T>Details</T>
+                          <LockKeyholeIcon aria-hidden />
+                          <span className="max-w-28 truncate">
+                            {branch.map((i) => members[i]?.name).join(", ")}
+                          </span>
+                          <span className="tabular-nums">({count})</span>
+                          {runningScopes.has(branch.join(",")) ? (
+                            <span className="size-1.5 rounded-full bg-info" aria-hidden />
+                          ) : null}
+                        </Button>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="min-w-0 flex-1" />
+                  )}
+                  <Button size="xs" variant="ghost-muted" onClick={openDetailsPanel}>
+                    <T>Details</T>
+                  </Button>
+                </div>
+              </div>
+            </div>
+          )
+        ) : (
+          <div className="border-b border-border/60">
+            <div className="chat-composer-lane flex h-9 w-full min-w-0 items-center">
+              <div className="mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) items-center gap-1.5 text-xs">
+                <Button size="xs" variant="ghost-muted" onClick={() => onViewAudience(null)}>
+                  ← {gt`Back to discussion`}
+                  {otherScopeRunning ? (
+                    <span className="size-1.5 rounded-full bg-info" aria-hidden />
+                  ) : null}
                 </Button>
+                <span className="text-muted-foreground/60" aria-hidden>
+                  ·
+                </span>
+                <LockKeyholeIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+                <span className="min-w-0 flex-1 truncate font-medium text-foreground/85">
+                  {audience.length === 1
+                    ? gt`Private chat with ${{ name: members[audience[0]!]?.name ?? "" }}`
+                    : gt`Group · ${{ names: audience.map((i) => members[i]?.name).join(", ") }}`}
+                </span>
+                {!inlineDetailsVisible ? (
+                  <Button size="xs" variant="ghost-muted" onClick={openDetailsPanel}>
+                    <T>Details</T>
+                  </Button>
+                ) : null}
               </div>
             </div>
           </div>
-        )
-      ) : (
-        <div className="shrink-0 border-b border-border/60">
-          <div className="chat-composer-lane flex h-9 w-full min-w-0 items-center">
-            <div className="mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) items-center gap-1.5 text-xs">
-              <Button size="xs" variant="ghost-muted" onClick={() => onViewAudience(null)}>
-                ← {gt`Back to discussion`}
-                {otherScopeRunning ? (
-                  <span className="size-1.5 rounded-full bg-info" aria-hidden />
-                ) : null}
-              </Button>
-              <span className="text-muted-foreground/60" aria-hidden>
-                ·
-              </span>
-              <LockKeyholeIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
-              <span className="min-w-0 flex-1 truncate font-medium text-foreground/85">
-                {audience.length === 1
-                  ? gt`Private chat with ${{ name: members[audience[0]!]?.name ?? "" }}`
-                  : gt`Group · ${{ names: audience.map((i) => members[i]?.name).join(", ") }}`}
-              </span>
-              {!inlineDetailsVisible ? (
-                <Button size="xs" variant="ghost-muted" onClick={openDetailsPanel}>
-                  <T>Details</T>
-                </Button>
-              ) : null}
-            </div>
-          </div>
-        </div>
-      )}
+        )}
+      </div>
       <div className="relative flex min-h-0 flex-1 flex-col">
+        {findBar}
         {/* oxlint-disable-next-line t3code/require-centered-scroll-gutter -- discussion scroll gutter aligns with ChatCanvas lane variables via messages-timeline-scroll */}
         <div
           className="@container/discussion-scroll messages-timeline-scroll min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-y-contain [overflow-anchor:none]"
@@ -518,20 +553,41 @@ export function DiscussionMessages({
         >
           <MarkdownFindContext value={findActive}>
             <div className="flex min-h-full w-full min-w-0 flex-col gap-6 py-4">
-              {audience !== null && background.length > 0 ? (
+              {audience !== null && branchContext.length > 0 ? (
                 <details className="mx-auto w-full min-w-0 max-w-(--chat-content-max-width) rounded-lg border border-border/60 bg-muted/20 px-3 py-2 text-sm">
-                  <summary className="cursor-pointer text-xs text-muted-foreground">{gt`Public meeting context (${background.length} messages)`}</summary>
+                  <summary className="cursor-pointer text-xs text-muted-foreground">
+                    {branchContextSummary}
+                  </summary>
                   <div className="mt-2 grid max-h-64 gap-3 overflow-y-auto border-l pl-3 text-xs text-muted-foreground">
-                    {background.map(({ turn, message, replies }) => (
-                      <div key={turn} className="border-b pb-2 last:border-b-0 last:pb-0">
-                        <div className="font-medium">{gt`You`}</div>
-                        <div className="whitespace-pre-wrap">
-                          {byId.get(discussionMessageStep(turn))?.text ?? message.question}
+                    {branchContext.map(({ kind, turn, message, replies }) => (
+                      <div
+                        key={turn}
+                        className="space-y-1.5 border-b pb-2 last:border-b-0 last:pb-0"
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="inline-flex items-center gap-1 rounded-md border border-border/60 bg-background/70 px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
+                            {kind === "independent" ? (
+                              <Columns2Icon className="size-3 shrink-0" aria-hidden />
+                            ) : (
+                              <MessagesSquareIcon className="size-3 shrink-0" aria-hidden />
+                            )}
+                            {kind === "independent"
+                              ? gt`Independent answer · ${{ name: privateMemberName }} only`
+                              : gt`Public discussion`}
+                          </span>
+                        </div>
+                        <div>
+                          <div className="font-medium text-foreground/85">{gt`You`}</div>
+                          <div className="whitespace-pre-wrap text-foreground/85" dir="auto">
+                            {byId.get(discussionMessageStep(turn))?.text ?? message.question}
+                          </div>
                         </div>
                         {replies.map(({ member, step, name }) =>
                           typeof step?.result === "string" && step.result.trim() ? (
                             <div key={name} className="mt-1">
-                              <span className="font-medium">{members[member]?.name}</span>
+                              <span className="font-medium text-foreground/85">
+                                {members[member]?.name}
+                              </span>
                               <ChatMarkdown
                                 text={step.result}
                                 cwd={undefined}
@@ -547,10 +603,17 @@ export function DiscussionMessages({
               ) : null}
               {audience !== null && viewTimeline.length === 0 ? (
                 <p className="mx-auto w-full min-w-0 max-w-(--chat-content-max-width) rounded-lg border border-dashed px-3 py-3 text-xs text-muted-foreground">
-                  <T>
-                    This view inherits the public meeting context. Messages here stay private unless
-                    you share them.
-                  </T>
+                  {branchContext.length > 0 ? (
+                    <T>
+                      This view inherits the context shown above. Messages here stay private to you
+                      and the selected members and will not flow back into the public discussion.
+                    </T>
+                  ) : (
+                    <T>
+                      No prior context inherited yet. Messages here stay private to you and the
+                      selected members and will not flow back into the public discussion.
+                    </T>
+                  )}
                 </p>
               ) : null}
               {timeline.map(({ turn, message, replies }) => {
@@ -845,20 +908,23 @@ export function DiscussionMessages({
                                 message.visibility !== "independent" ||
                                 isCompare ||
                                 expandedReplies.has(name);
-                              const iconButton = provider ? (
-                                <button
-                                  type="button"
-                                  className="shrink-0"
-                                  disabled={!canReply}
-                                  aria-label={gt`Private chat with ${{ name: author.name }}`}
-                                  onClick={() => onReply(member)}
-                                >
-                                  <ProviderInstanceIcon
-                                    {...provider}
-                                    className={isCompare ? "size-4" : "mt-1 size-4"}
-                                    iconClassName="size-4"
-                                  />
-                                </button>
+                              const isAlreadyPrivateWithMember =
+                                audience !== null &&
+                                audience.length === 1 &&
+                                audience[0] === member;
+                              const memberIcon = provider ? (
+                                <ProviderInstanceIcon
+                                  {...provider}
+                                  className={isCompare ? "size-4" : "mt-1 size-4"}
+                                  iconClassName="size-4"
+                                />
+                              ) : (
+                                <MessagesSquareIcon
+                                  className={isCompare ? "size-4" : "mt-1 size-4"}
+                                />
+                              );
+                              const iconButton = isAlreadyPrivateWithMember ? (
+                                <span className="shrink-0">{memberIcon}</span>
                               ) : (
                                 <button
                                   type="button"
@@ -867,21 +933,23 @@ export function DiscussionMessages({
                                   aria-label={gt`Private chat with ${{ name: author.name }}`}
                                   onClick={() => onReply(member)}
                                 >
-                                  <MessagesSquareIcon
-                                    className={isCompare ? "size-4" : "mt-1 size-4"}
-                                  />
+                                  {memberIcon}
                                 </button>
                               );
                               const headerContent = (
                                 <>
-                                  <button
-                                    type="button"
-                                    className="font-medium hover:underline"
-                                    disabled={!canReply}
-                                    onClick={() => onReply(member)}
-                                  >
-                                    {author.name}
-                                  </button>
+                                  {isAlreadyPrivateWithMember ? (
+                                    <span className="font-medium">{author.name}</span>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      className="font-medium hover:underline"
+                                      disabled={!canReply}
+                                      onClick={() => onReply(member)}
+                                    >
+                                      {author.name}
+                                    </button>
+                                  )}
                                   <span className="text-xs wrap-anywhere text-muted-foreground">
                                     {modelName}
                                   </span>
@@ -942,14 +1010,16 @@ export function DiscussionMessages({
                                         {copied === name ? <CheckIcon /> : <CopyIcon />}
                                         {copied === name ? gt`Copied` : gt`Copy`}
                                       </Button>
-                                      <Button
-                                        size="xs"
-                                        variant="ghost-muted"
-                                        onClick={() => onReply(member)}
-                                      >
-                                        <ReplyIcon />
-                                        {labels.single}
-                                      </Button>
+                                      {!isAlreadyPrivateWithMember ? (
+                                        <Button
+                                          size="xs"
+                                          variant="ghost-muted"
+                                          onClick={() => onReply(member)}
+                                        >
+                                          <ReplyIcon />
+                                          {labels.single}
+                                        </Button>
+                                      ) : null}
                                       {quoteIds.includes(name) && !selectedQuotes.includes(name) ? (
                                         <Button
                                           variant="ghost-muted"

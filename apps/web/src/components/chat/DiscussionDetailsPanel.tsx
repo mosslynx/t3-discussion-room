@@ -48,10 +48,11 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
 import { hasAvailableCompactionProvider } from "./compaction.logic";
 import {
+  discussionActiveMemberSummaries,
   discussionBranchSummaries,
-  discussionMemberSummaries,
   discussionPublicBackground,
   discussionRunningScopes,
+  type DiscussionActiveMemberSummary,
   type DiscussionMemberSummary,
   type DiscussionTimeline,
 } from "./discussion.logic";
@@ -111,17 +112,19 @@ function DiscussionMemberRow({
   modelLabel,
   canEditModels,
   isPrivateActive,
+  isInActiveBranch,
   isCompacting,
   onMemberModel,
   onPrivateChat,
   onCompactMember,
 }: {
-  readonly member: DiscussionMemberSummary;
+  readonly member: DiscussionActiveMemberSummary;
   readonly provider: ProviderInstanceEntry | undefined;
   readonly providers: ReadonlyArray<ProviderInstanceEntry>;
   readonly modelLabel: string;
   readonly canEditModels: boolean;
   readonly isPrivateActive: boolean;
+  readonly isInActiveBranch: boolean;
   readonly isCompacting: boolean;
   readonly onMemberModel: () => void;
   readonly onPrivateChat: () => void;
@@ -190,6 +193,8 @@ function DiscussionMemberRow({
   const displayBranch = branch && !/^discussion-[a-f0-9]+$/i.test(branch) ? branch : null;
   const worktreeName =
     projection?.thread.worktreePath?.split(/[\\/]/).filter(Boolean).at(-1) ?? null;
+  const isForkedThread = projection?.thread.lineage?.relationshipToParent === "fork";
+  const showBranchInheritance = isInActiveBranch && member.hasScopedThread && projection !== null;
 
   const statusText =
     member.status === "running"
@@ -253,6 +258,19 @@ function DiscussionMemberRow({
             </span>
             <span className="flex w-full min-w-0 items-center gap-1 text-2xs font-normal leading-3.5 text-muted-foreground">
               <span className="min-w-0 truncate">{modelLabel}</span>
+              {showBranchInheritance ? (
+                <span className="inline-flex shrink-0 items-center gap-0.5">
+                  <span aria-hidden>·</span>
+                  {isForkedThread ? (
+                    <GitBranchIcon className="size-2.5 shrink-0" aria-hidden />
+                  ) : null}
+                  <span>
+                    {isForkedThread
+                      ? gt({ context: "discussion branch inheritance badge" })`Fork`
+                      : gt({ context: "discussion branch inheritance badge" })`Standalone`}
+                  </span>
+                </span>
+              ) : null}
               {displayBranch ? (
                 <span className="inline-flex min-w-0 shrink items-center gap-0.5 truncate">
                   <span aria-hidden>·</span>
@@ -276,6 +294,13 @@ function DiscussionMemberRow({
                   : usedTokensLabel
                     ? gt`Context: ${{ used: usedTokensLabel }} tokens`
                     : null}
+              </span>
+            ) : null}
+            {projection ? (
+              <span className="text-muted-foreground">
+                {isForkedThread
+                  ? gt`Context inheritance: Native fork (reuses prior memory)`
+                  : gt`Context inheritance: Standalone context`}
               </span>
             ) : null}
             {branch ? (
@@ -481,13 +506,14 @@ export function DiscussionDetailsPanel(props: DiscussionDetailsPanelProps) {
     props.environmentId,
     props.host.activeProjectScripts ? props.gitCwd : null,
   );
-  const memberSummaries = discussionMemberSummaries(
-    props.timeline,
-    props.members,
-    props.selections,
-    props.environmentId,
-    props.runActive,
-  );
+  const memberSummaries = discussionActiveMemberSummaries({
+    allTimeline: props.timeline,
+    audience: props.audience,
+    participants: props.members,
+    selections: props.selections,
+    discussionEnvironmentId: props.environmentId,
+    runActive: props.runActive,
+  });
   const runningMemberCount = memberSummaries.filter((member) => member.status === "running").length;
   const branches = discussionBranchSummaries(props.timeline, props.members.length);
   const runningScopes = discussionRunningScopes(
@@ -642,6 +668,9 @@ export function DiscussionDetailsPanel(props: DiscussionDetailsPanelProps) {
                         props.audience !== null &&
                         props.audience.length === 1 &&
                         props.audience[0] === member.index
+                      }
+                      isInActiveBranch={
+                        props.audience !== null && props.audience.includes(member.index)
                       }
                       isCompacting={props.compactingMemberIndex === member.index}
                       onMemberModel={() => props.onMemberModel(member.index)}

@@ -23750,8 +23750,12 @@
   "214e693e60091c93": "Failed",
   "f6c315f8e1fb8477": "Done",
   "9fd0cef59afa9e5e": "Ready",
+  "fc15df4175149ba7": "Fork",
+  "887f4d5840095f16": "Standalone",
   "b07c7fe7b2ef021a": ["Context: ", ["percent"], "% (", ["used"], " / ", ["max"], ")"],
   "2058212095a4c405": ["Context: ", ["used"], " tokens"],
+  "c358c0bb66a69105": "Context inheritance: Native fork (reuses prior memory)",
+  "cf5521b7884c46c3": "Context inheritance: Standalone context",
   "1a2833d12d962729": ["Worktree: ", ["worktree"]],
   "76e09c01f5f0460b": "Request failed.",
   "84e577a7795b3732": ["Question from ", ["name"]],
@@ -23778,6 +23782,7 @@
     ]
   ],
   "6b767525cb1a2892": "Back to discussion",
+  "e71cee31bd5dc76c": ["Independent answer · ", ["name"], " only"],
   "0170e63aa6514982": ["Private chat with ", ["name"]],
   "e01655e7cacfa468": ["Compact context for ", ["name"]],
   "ab10c4cdfe1b9035": "Compacting context…",
@@ -23811,14 +23816,14 @@
     " to start a private or group chat."
   ],
   "aadef200ee4bf417": "Matches in other views:",
-  "b50383b070b7e1d7": ["Public meeting context (", ["_gt_1"], " messages)"],
   "a27568d6bdc63be2": "Question only",
   "36d74c277e0d004a": [["_gt_1"], " replies shared publicly"],
   "8629d87e66a1d01f": [["_gt_1"], " replies"],
   "06ea74ce486a8251": ["Completed ", ["_gt_1"], " / ", ["_gt_2"]],
   "f65edcbdf432c929": "Debate libre",
   "5602d61816870977": "Sin respuesta",
-  "326d526cbeabb284": "This view inherits the public meeting context. Messages here stay private unless you share them.",
+  "bded7ad56055f68d": "This view inherits the context shown above. Messages here stay private to you and the selected members and will not flow back into the public discussion.",
+  "68a8714bc38a2766": "No prior context inherited yet. Messages here stay private to you and the selected members and will not flow back into the public discussion.",
   "d805b7647f42a559": "Independent answers",
   "dc6de46021f4f9ec": "List",
   "a42c3f8ae084f3f5": "Compare",
@@ -23833,6 +23838,52 @@
   "748b606d16d86702": "Collapse reply",
   "5e527f6232534f11": "Replying…",
   "a3ac29b5648d773d": "1 queued",
+  "225b022cdc114ab9": [
+    [
+      "total",
+      "plural",
+      {
+        "one": [
+          "Inherited context (",
+          ["total"],
+          " round · ",
+          ["publicCount"],
+          " public, ",
+          ["independentCount"],
+          " independent)"
+        ],
+        "other": [
+          "Inherited context (",
+          ["total"],
+          " rounds · ",
+          ["publicCount"],
+          " public, ",
+          ["independentCount"],
+          " independent)"
+        ]
+      }
+    ]
+  ],
+  "50f19595a662e017": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Inherited context (", ["count"], " independent round from ", ["name"], ")"],
+        "other": ["Inherited context (", ["count"], " independent rounds from ", ["name"], ")"]
+      }
+    ]
+  ],
+  "da34c2703584a965": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Inherited context (", ["count"], " public round)"],
+        "other": ["Inherited context (", ["count"], " public rounds)"]
+      }
+    ]
+  ],
   "72ee914c9f4daed0": "Debate entre agentes",
   "45d7bdfd6ff6a8f5": "Debatir",
   "fb4ca546f6941cd0": "Debates recientes",
