@@ -129,6 +129,7 @@ import {
   type DiscussionActiveMemberSummary,
   type DiscussionMemberSummary,
   type DiscussionSource,
+  type DiscussionTimeline,
   toggleDiscussionModel,
 } from "./discussion.logic";
 import { ProviderModelPicker } from "./ProviderModelPicker";
@@ -187,6 +188,7 @@ export function DiscussionComposer({
   const [compactingMemberIndices, setCompactingMemberIndices] = useState<ReadonlySet<number>>(
     () => new Set(),
   );
+  const [summarizingTurns, setSummarizingTurns] = useState<ReadonlySet<number>>(() => new Set());
   const attempt = useRef<{ id: string; payload: string } | null>(null);
   const composerRef = useRef<ChatComposerHandle>(null);
   const promptRef = useRef("");
@@ -203,6 +205,7 @@ export function DiscussionComposer({
     latest?.visibility === "independent" ? "independent" : latest?.automatic ? "free" : "normal",
   );
   const [followUps, setFollowUps] = useState(latest?.followUps ?? 3);
+  const [autoSummarize, setAutoSummarize] = useState(latest?.autoSummarize !== undefined);
   const [includeHistory, setIncludeHistory] = useState(latest?.includeHistory ?? false);
   const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>(
     latest?.runtimeMode ?? input?.runtimeMode ?? "approval-required",
@@ -875,6 +878,8 @@ export function DiscussionComposer({
         attachmentId: ids[index]!,
       })),
     });
+    const autoSummarizeMember =
+      recipients.find((index) => eligible.includes(index)) ?? audience?.[0] ?? 0;
     const routing = {
       visibility: mode,
       recipients,
@@ -885,6 +890,7 @@ export function DiscussionComposer({
       ...(shares.length ? { shares } : {}),
       ...(response === "share" ? { shareOnly: true } : {}),
       ...(automatic ? { followUps } : {}),
+      ...(automatic && autoSummarize ? { autoSummarize: autoSummarizeMember } : {}),
       ...(mode === "independent" && effectiveIncludeHistory ? { includeHistory: true } : {}),
       ...(context || attachments.length
         ? { materials: { attachments, ...(context ? { context } : {}) } }
@@ -933,6 +939,110 @@ export function DiscussionComposer({
     refresh();
     setBusy(false);
     return result._tag === "Success";
+  };
+  const canContinue =
+    !!run &&
+    !ended &&
+    run.status !== "paused" &&
+    ready &&
+    !busy &&
+    canUpdate &&
+    available !== false &&
+    !queuedDiscussion &&
+    selections.length >= 2 &&
+    !unavailable &&
+    !runtimeModeCeilingDenial &&
+    submitted !== turn;
+  const summarizeTurn = async (targetTurn: number, memberIndex: number) => {
+    if (
+      !run ||
+      ended ||
+      run.status === "paused" ||
+      !canUpdate ||
+      summarizingTurns.has(targetTurn)
+    ) {
+      return;
+    }
+    setSummarizingTurns((previous) => new Set(previous).add(targetTurn));
+    setError(null);
+    const result = await update({
+      environmentId,
+      input: {
+        runId: run.runId,
+        turn: targetTurn,
+        action: { _tag: "summarize", member: memberIndex },
+      },
+    });
+    setSummarizingTurns((previous) => {
+      if (!previous.has(targetTurn)) return previous;
+      const next = new Set(previous);
+      next.delete(targetTurn);
+      return next;
+    });
+    if (result._tag === "Failure") {
+      const failureMessage = formatEnvironmentQueryError(result.cause, m);
+      setError(failureMessage);
+      toastManager.add({ type: "error", title: failureMessage });
+      return;
+    }
+    refresh();
+  };
+  const continueOpenFloor = async (turnItem: DiscussionTimeline[number]) => {
+    if (!canContinue || !run) return;
+    const continueEligible = audience ?? members.map((_, index) => index);
+    if (continueEligible.length < 2) return;
+    const continueFollowUps = turnItem.message.followUps ?? followUps;
+    const continueMessage: DiscussionMessage = {
+      visibility: audience === null ? "public" : "group",
+      ...(audience ? { audience } : {}),
+      recipients: continueEligible,
+      automatic: true,
+      followUps: continueFollowUps,
+      ...(autoSummarize ? { autoSummarize: continueEligible[0] ?? 0 } : {}),
+      runtimeMode: compatibleRuntimeMode,
+      quotes: [],
+      question: gt`Please continue the discussion and address any remaining open points.`,
+      models: selections.map(({ model, options }) => ({
+        model,
+        ...(options ? { options } : {}),
+      })),
+    };
+    setBusy(true);
+    setError(null);
+    const result = await update({
+      environmentId,
+      input: {
+        runId: run.runId,
+        turn,
+        action: {
+          _tag: "send",
+          id: randomUUID(),
+          message: continueMessage,
+        },
+      },
+    });
+    if (result._tag === "Failure") {
+      setError(formatEnvironmentQueryError(result.cause, m));
+    } else {
+      attempt.current = null;
+      setSubmitted(turn);
+      jumpToEnd.current?.();
+      refresh();
+    }
+    setBusy(false);
+  };
+  const handleUseDecision = (decisionText: string) => {
+    const trimmed = decisionText.trim();
+    if (!trimmed) return;
+    const promptLead = gt`Regarding "${{ decision: trimmed }}": `;
+    const store = useComposerDraftStore.getState();
+    const livePrompt = store.getComposerDraft(target)?.prompt ?? "";
+    const nextPrompt =
+      livePrompt.trim().length > 0 ? `${livePrompt.trimEnd()}\n${promptLead}` : promptLead;
+    store.setPrompt(target, nextPrompt);
+    promptRef.current = nextPrompt;
+    composerRef.current?.resetCursorState({ prompt: nextPrompt, cursor: nextPrompt.length });
+    composerRef.current?.focusAtEnd();
   };
   useImperativeHandle(controls, () => ({
     find: () => {
@@ -1156,8 +1266,8 @@ export function DiscussionComposer({
     ...queuedBannerItems,
   ];
   const findResult =
-    findOpen && run
-      ? discussionFindResult(timeline, sources, audience, members.length, findQuery)
+    findOpen && run && data
+      ? discussionFindResult(timeline, sources, audience, members.length, findQuery, data.steps)
       : EMPTY_DISCUSSION_FIND_RESULT;
   const findMatchCount = findResult.matches.length;
   const clampedFindActiveIndex =
@@ -1176,11 +1286,15 @@ export function DiscussionComposer({
           : audience && audience.length > 1
             ? gt`Only selected members can see this`
             : speakers.length && automatic
-              ? gt`${{ names: speakerNames }} reply first, others may follow up`
+              ? autoSummarize
+                ? gt`${{ names: speakerNames }} reply first, others may follow up · Auto-summarize`
+                : gt`${{ names: speakerNames }} reply first, others may follow up`
               : speakers.length
                 ? gt`Only ${{ names: speakerNames }} will reply`
                 : automatic
-                  ? gt`Up to ${{ count: followUps }} follow-ups`
+                  ? autoSummarize
+                    ? gt`Up to ${{ count: followUps }} follow-ups · Auto-summarize`
+                    : gt`Up to ${{ count: followUps }} follow-ups`
                   : gt`All members reply`;
   return (
     <>
@@ -1191,6 +1305,8 @@ export function DiscussionComposer({
           members={members}
           followUps={followUps}
           onFollowUpsChange={setFollowUps}
+          autoSummarize={autoSummarize}
+          onAutoSummarizeChange={setAutoSummarize}
           onCancel={() => setSharing(null)}
           onConfirm={chooseShare}
         />
@@ -1255,6 +1371,17 @@ export function DiscussionComposer({
             changeAudience([index], "normal");
             if (sourceId) setShares([sourceId]);
           }}
+          onSummarize={
+            canUpdate && !ended && run?.status !== "paused"
+              ? (targetTurn, memberIndex) => void summarizeTurn(targetTurn, memberIndex)
+              : undefined
+          }
+          onContinueOpenFloor={
+            canContinue ? (turnItem) => void continueOpenFloor(turnItem) : undefined
+          }
+          onUseDecision={!ended && run?.status !== "paused" ? handleUseDecision : undefined}
+          canContinue={canContinue}
+          summarizingTurns={summarizingTurns}
           audience={audience}
           onViewAudience={(value) => changeAudience(value)}
           findOpen={findOpen && !!run}
@@ -1349,7 +1476,12 @@ export function DiscussionComposer({
                   sharing={shares.length > 0}
                   {...(audience?.length === 1
                     ? {}
-                    : { followUps, onFollowUpsChange: setFollowUps })}
+                    : {
+                        followUps,
+                        onFollowUpsChange: setFollowUps,
+                        autoSummarize,
+                        onAutoSummarizeChange: setAutoSummarize,
+                      })}
                 />
                 {response === "independent" ? (
                   <label

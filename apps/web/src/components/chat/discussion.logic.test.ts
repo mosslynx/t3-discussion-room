@@ -28,6 +28,7 @@ import {
   discussionBranchContext,
   discussionCompactableMembers,
   discussionCompactMemberTarget,
+  discussionDefaultSummaryMember,
   discussionFindResult,
   discussionFindRevealTargets,
   discussionIndependentPriorRoundCount,
@@ -35,14 +36,17 @@ import {
   discussionMemberSummaries,
   discussionMentionedSkills,
   discussionMentions,
+  discussionProcessCollapseDefault,
   discussionQueuedCancelDraftRestore,
   discussionQueuedSummary,
+  discussionReplyChainPreview,
   discussionRunProjectId,
   discussionSearchParamValue,
   discussionSendActionMode,
   discussionSidebarStatus,
   discussionTimeline,
   discussionTurnItems,
+  discussionTurnSummary,
   discussionStreamText,
   discussionSources,
   discussionUnsupportedSlashCommand,
@@ -728,14 +732,22 @@ describe("multi-agent discussion", () => {
 
     expect(discussionFindRevealTargets(publicFind.matches[0]!)).toEqual({
       expandCardTurn: null,
+      expandProcessTurn: null,
       expandReplyName: null,
+    });
+    expect(discussionFindRevealTargets(publicFind.matches[1]!)).toEqual({
+      expandCardTurn: null,
+      expandProcessTurn: 0,
+      expandReplyName: "reply-0-0-0",
     });
     expect(discussionFindRevealTargets(publicFind.matches[2]!)).toEqual({
       expandCardTurn: 1,
+      expandProcessTurn: null,
       expandReplyName: "reply-1-0-1",
     });
     expect(discussionFindRevealTargets(null)).toEqual({
       expandCardTurn: null,
+      expandProcessTurn: null,
       expandReplyName: null,
     });
 
@@ -1618,5 +1630,282 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
         citation: { ...citation, text: "Short excerpt" },
       }),
     ).toBe("> Short excerpt");
+  });
+
+  it("decodes round summaries, derives process collapse defaults, default summarizers, and reply chain previews", () => {
+    const structuredSummary = {
+      member: 1,
+      model: "b",
+      headline: "Adopt WAL mode first",
+      conclusions: [{ text: "Enable `journal_mode=WAL`", members: ["Codex", "AGY"] }],
+      disagreements: [
+        {
+          topic: "Sync mode",
+          positions: [
+            { member: "Codex", stance: "NORMAL is fast enough" },
+            { member: "AGY", stance: "FULL for zero data loss" },
+          ],
+        },
+      ],
+      decisions: ["Pick synchronous=NORMAL or FULL"],
+    };
+    const fallbackSummary = {
+      member: 0,
+      model: "a",
+      headline: "Fallback summary",
+      conclusions: [],
+      disagreements: [],
+      decisions: [],
+      markdown: "## Summary\n- Keep single writer",
+    };
+
+    const steps: WorkflowStep[] = [
+      step("summary-0", "sum-0", structuredSummary),
+      { ...step("summary-1", "sum-1", null), status: "running" },
+      { ...step("summary-2", "sum-2", null), status: "failed", detail: "Timeout" },
+      step("summary-3", "sum-3", fallbackSummary),
+      step("summary-4", "sum-4", { broken: true }),
+    ];
+
+    expect(discussionTurnSummary(steps, 0)).toMatchObject({
+      status: "completed",
+      summary: structuredSummary,
+    });
+    expect(discussionTurnSummary(steps, 1)).toMatchObject({
+      status: "running",
+      summary: null,
+    });
+    expect(discussionTurnSummary(steps, 2)).toMatchObject({
+      status: "failed",
+      summary: null,
+    });
+    expect(discussionTurnSummary(steps, 3)).toMatchObject({
+      status: "completed",
+      summary: fallbackSummary,
+    });
+    expect(discussionTurnSummary(steps, 4)).toMatchObject({
+      status: "completed",
+      summary: null,
+    });
+    expect(discussionTurnSummary(steps, 5)).toEqual({
+      step: undefined,
+      status: null,
+      summary: null,
+    });
+
+    expect(
+      discussionProcessCollapseDefault({
+        turn: 1,
+        latestTurnInView: 1,
+        visibility: "public",
+        automatic: false,
+        replyCount: 2,
+        hasCompletedSummary: true,
+        isRunning: false,
+      }),
+    ).toBe(true);
+    expect(
+      discussionProcessCollapseDefault({
+        turn: 0,
+        latestTurnInView: 1,
+        visibility: "public",
+        automatic: true,
+        replyCount: 2,
+        hasCompletedSummary: false,
+        isRunning: false,
+      }),
+    ).toBe(true);
+    expect(
+      discussionProcessCollapseDefault({
+        turn: 0,
+        latestTurnInView: 1,
+        visibility: "group",
+        automatic: false,
+        replyCount: 4,
+        hasCompletedSummary: false,
+        isRunning: false,
+      }),
+    ).toBe(true);
+    expect(
+      discussionProcessCollapseDefault({
+        turn: 0,
+        latestTurnInView: 1,
+        visibility: "public",
+        automatic: false,
+        replyCount: 3,
+        hasCompletedSummary: false,
+        isRunning: false,
+      }),
+    ).toBe(false);
+    expect(
+      discussionProcessCollapseDefault({
+        turn: 1,
+        latestTurnInView: 1,
+        visibility: "public",
+        automatic: true,
+        replyCount: 6,
+        hasCompletedSummary: false,
+        isRunning: false,
+      }),
+    ).toBe(false);
+    expect(
+      discussionProcessCollapseDefault({
+        turn: 0,
+        latestTurnInView: 1,
+        visibility: "independent",
+        automatic: true,
+        replyCount: 4,
+        hasCompletedSummary: true,
+        isRunning: false,
+      }),
+    ).toBe(false);
+    expect(
+      discussionProcessCollapseDefault({
+        turn: 0,
+        latestTurnInView: 1,
+        visibility: "public",
+        automatic: true,
+        replyCount: 4,
+        hasCompletedSummary: true,
+        isRunning: true,
+      }),
+    ).toBe(false);
+    expect(
+      discussionProcessCollapseDefault({
+        turn: 0,
+        latestTurnInView: 1,
+        visibility: "public",
+        automatic: true,
+        replyCount: 1,
+        hasCompletedSummary: true,
+        isRunning: false,
+      }),
+    ).toBe(false);
+
+    const models = participants.map(({ model }) => ({ model }));
+    const timeline = discussionTimeline(
+      {
+        ...input,
+        mode: "chat",
+        chat: {
+          visibility: "public",
+          recipients: [0, 1],
+          automatic: true,
+          followUps: 4,
+          quotes: [],
+        },
+      },
+      [
+        step("reply-0-0-0", "t0", "First"),
+        step("reply-0-0-1", "t1", "Second"),
+        step("reply-0-1-1", "t1", "Same speaker again"),
+        step("reply-0-2-2", "t2", "[[PASS]]"),
+        { ...step("reply-0-3-0", "t0", null), status: "failed" },
+        step("message-1", null, {
+          visibility: "group",
+          audience: [1, 2],
+          recipients: [1, 2],
+          automatic: false,
+          quotes: [],
+          question: "Group check",
+          models,
+        }),
+        { ...step("reply-1-0-1", "t1", null), status: "running" },
+      ],
+    );
+
+    expect(discussionDefaultSummaryMember(timeline[0]!, 3)).toBe(1);
+    expect(discussionDefaultSummaryMember(timeline[1]!, 3)).toBe(1);
+    expect(
+      discussionReplyChainPreview(
+        [
+          { member: 0, step: step("reply-0-0-0", "t0", "First") },
+          { member: 0, step: step("reply-0-1-0", "t0", "Follow up same") },
+          { member: 1, step: step("reply-0-2-1", "t1", "Peer") },
+          { member: 2, step: step("reply-0-3-2", "t2", "[[PASS]]") },
+          { member: 2, step: { ...step("reply-0-4-2", "t2", "Running"), status: "running" } },
+          { member: 0, step: step("reply-0-5-0", "t0", "Closing") },
+        ],
+        input.participants,
+      ),
+    ).toEqual(["Codex", "AGY", "Codex"]);
+  });
+
+  it("indexes completed round summaries in discussion find across structured fields and markdown fallback", () => {
+    const models = participants.map(({ model }) => ({ model }));
+    const steps: WorkflowStep[] = [
+      step("reply-0-0-0", "t0", "Initial reply"),
+      step("reply-0-0-1", "t1", "Second reply"),
+      step("summary-0", "sum-0", {
+        member: 1,
+        model: "b",
+        headline: "Headline consensus",
+        conclusions: [{ text: "Use `?pure=1` query flag", members: ["Codex"] }],
+        disagreements: [
+          {
+            topic: "Cache TTL",
+            positions: [{ member: "AGY", stance: "Keep 60s window" }],
+          },
+        ],
+        decisions: ["Confirm rollout window"],
+      }),
+      step("message-1", null, {
+        visibility: "group",
+        audience: [0, 1],
+        recipients: [0, 1],
+        automatic: false,
+        quotes: [],
+        question: "Group follow-up",
+        models,
+      }),
+      step("reply-1-0-0", "t0", "Group reply A"),
+      step("reply-1-0-1", "t1", "Group reply B"),
+      step("summary-1", "sum-1", {
+        member: 0,
+        model: "a",
+        headline: "Group fallback",
+        conclusions: [],
+        disagreements: [],
+        decisions: [],
+        markdown: "Fallback body mentioning **blue-green** deploy",
+      }),
+    ];
+    const timeline = discussionTimeline(
+      {
+        ...input,
+        mode: "chat",
+        question: "Main topic",
+        chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+      },
+      steps,
+    );
+    const sources = discussionSources(timeline, input.participants);
+
+    const pureHit = discussionFindResult(timeline, sources, null, 3, "pure=1", steps);
+    expect(pureHit.matches).toEqual([
+      expect.objectContaining({ id: "summary-0", turn: 0, kind: "summary", member: 1 }),
+    ]);
+    expect(discussionFindRevealTargets(pureHit.matches[0]!)).toEqual({
+      expandCardTurn: null,
+      expandProcessTurn: null,
+      expandReplyName: null,
+    });
+
+    const disagreementHit = discussionFindResult(timeline, sources, null, 3, "60s window", steps);
+    expect(disagreementHit.matches.map((match) => match.id)).toEqual(["summary-0"]);
+
+    const decisionHit = discussionFindResult(timeline, sources, null, 3, "rollout window", steps);
+    expect(decisionHit.matches.map((match) => match.id)).toEqual(["summary-0"]);
+
+    const crossViewFallbackHit = discussionFindResult(
+      timeline,
+      sources,
+      null,
+      3,
+      "blue-green",
+      steps,
+    );
+    expect(crossViewFallbackHit.matches).toEqual([]);
+    expect(crossViewFallbackHit.otherViews).toEqual([{ scope: "0,1", audience: [0, 1], count: 1 }]);
   });
 });

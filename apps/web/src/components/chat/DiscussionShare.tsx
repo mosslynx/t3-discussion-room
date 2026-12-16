@@ -121,6 +121,8 @@ export function ResponsePicker({
   disabled,
   followUps,
   onFollowUpsChange,
+  autoSummarize,
+  onAutoSummarizeChange,
 }: {
   mode: ResponseMode;
   onChange: (value: ResponseMode) => void;
@@ -129,6 +131,8 @@ export function ResponsePicker({
   disabled: boolean;
   followUps?: number;
   onFollowUpsChange?: (value: number) => void;
+  autoSummarize?: boolean;
+  onAutoSummarizeChange?: (value: boolean) => void;
 }) {
   const gt = useGT();
   const [open, setOpen] = useState(false);
@@ -179,6 +183,17 @@ export function ResponsePicker({
                   </Button>
                 ))}
               </div>
+              {onAutoSummarizeChange ? (
+                <label className="mt-2 flex cursor-pointer items-center gap-2 px-2 py-1 text-xs text-muted-foreground hover:text-foreground">
+                  <Checkbox
+                    checked={autoSummarize ?? false}
+                    onCheckedChange={(checked) => onAutoSummarizeChange(checked === true)}
+                  />
+                  <span>
+                    <T>Auto-summarize when done</T>
+                  </span>
+                </label>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -229,6 +244,8 @@ export function DiscussionShare({
   onConfirm,
   followUps,
   onFollowUpsChange,
+  autoSummarize,
+  onAutoSummarizeChange,
 }: {
   anchor: DiscussionSource;
   sources: readonly DiscussionSource[];
@@ -237,6 +254,8 @@ export function DiscussionShare({
   onConfirm: (ids: string[], audience: Audience, mode: ResponseMode) => void;
   followUps: number;
   onFollowUpsChange: (value: number) => void;
+  autoSummarize?: boolean;
+  onAutoSummarizeChange?: (value: boolean) => void;
 }) {
   const [ids, setIds] = useState([anchor.id]);
   const [audience, setAudience] = useState<Audience>([]);
@@ -335,7 +354,15 @@ export function DiscussionShare({
                 mode={mode}
                 onChange={setMode}
                 disabled={false}
-                {...(audience?.length === 1 ? {} : { followUps, onFollowUpsChange })}
+                {...(audience?.length === 1
+                  ? {}
+                  : {
+                      followUps,
+                      onFollowUpsChange,
+                      ...(onAutoSummarizeChange
+                        ? { autoSummarize: autoSummarize ?? false, onAutoSummarizeChange }
+                        : {}),
+                    })}
               />
             </div>
           </div>

@@ -12615,6 +12615,8 @@
   "7d90f8c7db46c3e9": "Najpierw wybierz projekt",
   "b9d6cc05ed639b3c": "Ta wersja robocza nie wskazuje już dostępnego projektu.",
   "6526628c1a28d2a6": "Wersja robocza zmieniła się podczas przygotowywania tej wiadomości. Przejrzyj ją i wyślij ponownie.",
+  "6ee957a54f9ce948": "Kontynuuj dyskusję i odnieś się do pozostałych otwartych kwestii.",
+  "6aef02386fc96014": ["W sprawie „", ["decision"], "”: "],
   "001e2d35c41b9749": "Nie udało się dołączyć zrzutu ekranu.",
   "b2fa95657153aa6a": [["count"], " models"],
   "7566f56ca0c89f26": "Cancel queued message",
@@ -12623,8 +12625,13 @@
   "d0a917d3f25a2f80": "Replies hidden from each other",
   "5be1a080bdd8945e": ["Only you and ", ["name"], " can see this"],
   "69d42058e28359e5": "Only selected members can see this",
+  "d60e9f9b80d74e90": [
+    ["names"],
+    " odpowiada jako pierwszy, inni mogą zabrać głos · Auto-podsumowanie"
+  ],
   "08fa49239115a35e": [["names"], " reply first, others may follow up"],
   "a1dfa56a3612c44e": ["Only ", ["names"], " will reply"],
+  "1290e5dd4dbade59": ["Do ", ["count"], " kolejnych wypowiedzi · Auto-podsumowanie"],
   "f8f4f1b0f9980ae1": ["Up to ", ["count"], " follow-ups"],
   "28a406ff4ea03c7f": "All members reply",
   "f91f77b068e4b597": [
@@ -17399,6 +17406,7 @@
   "c70997735272aa6c": "Skopiuj token i sparuj z innego klienta, używając osiągalnego hosta tego backendu.",
   "13488d9b83ff07dc": "Udostępnij",
   "8525353366daa718": "Tylko udostępnij",
+  "9fe957f13a3fa9ed": "Zwiń dyskusję",
   "5adbfd44f824ee4e": "Można dotrzeć do tego komputera przez",
   "a04b8b310b86dada": "Kopiuj tylko kod",
   "ee9a4237b04b3cf5": "Brak kodu QR dla tego punktu końcowego. Inne urządzenie skanujące link pętli zwrotnej wybrałoby samo siebie; zamiast tego skopiuj adres URL do użycia na tym komputerze.",
@@ -25405,6 +25413,20 @@
   "4edb542f7a9a946d": "Wszyscy",
   "0d665f273064e88d": "Rozpocznij drugą rundę",
   "3df31e0eae9a0b66": "Zatrzymaj dyskusję",
+  "2ce986a77ac938af": "Kluczowe wnioski",
+  "ad2259a105795a6e": "Otwarte rozbieżności",
+  "34e5969cf61a21ca": "Wymaga Twojej decyzji",
+  "c860642c09ac24ae": ["Podsumował: ", ["name"]],
+  "9b589458336933ad": "Podsumuj za pomocą",
+  "716169708ce840af": "Podsumowywanie tej rundy…",
+  "93a2051f64d38694": "Łączenie ustaleń, rozbieżności i otwartych decyzji…",
+  "f830d842e61b19db": "Nie udało się podsumować rundy",
+  "7243a629cb087d50": "Ponów podsumowanie",
+  "b5c179eec9d1da7c": "Podsumowanie rundy",
+  "64da494cc3251905": "Podsumuj ponownie",
+  "590315ce8fcdb5b0": "Kluczowe wnioski",
+  "a4a4c69e070a8f9a": "Otwarte rozbieżności",
+  "f15ca1e0edf624e9": "Wymaga Twojej decyzji",
   "d7b483541f54da18": "Dyskusja",
   "15660687171dcdf1": "Tylko udostępnij",
   "0396f74541616c6b": "Odbiorcy",
@@ -25425,6 +25447,7 @@
   "6a29e1b969d552b8": "Oczekiwanie na odpowiedź…",
   "11b08e14fa5e6160": "Co chcecie omówić?",
   "82d4362685bf1fe5": "Limit kolejnych wypowiedzi",
+  "61bdbe6c52623ba2": "Automatycznie podsumuj po zakończeniu",
   "80086ed7cbcfd30d": "Udostępnione wiadomości",
   "707c33514f122147": [
     "Każdy model zużywa Twój limit i korzysta z osobnego drzewa roboczego od commitu",
@@ -25527,7 +25550,70 @@
   "be43f50dcc1bd9cd": "Cytuj publicznie",
   "28e59991de9b1a7b": "Share all publicly",
   "f39c1b26ed9e2e56": "Choose to share",
+  "9c33410ee6f70fba": "Podsumuj tę rundę",
+  "9f53e297fca09874": "Kontynuuj dyskusję",
   "149badf01be2d183": "Automatyczne odpowiedzi",
+  "c89eb034946ca061": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Pokaż całą dyskusję (", ["count"], " odpowiedź)"],
+        "few": ["Pokaż całą dyskusję (", ["count"], " odpowiedzi)"],
+        "many": ["Pokaż całą dyskusję (", ["count"], " odpowiedzi)"],
+        "other": ["Pokaż całą dyskusję (", ["count"], " odpowiedzi)"]
+      }
+    ]
+  ],
+  "996b1e1d70c37efd": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Swobodna dyskusja · ", ["count"], " odpowiedź"],
+        "few": ["Swobodna dyskusja · ", ["count"], " odpowiedzi"],
+        "many": ["Swobodna dyskusja · ", ["count"], " odpowiedzi"],
+        "other": ["Swobodna dyskusja · ", ["count"], " odpowiedzi"]
+      }
+    ]
+  ],
+  "3265e79025fb41a1": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Dyskusja grupowa · ", ["count"], " odpowiedź"],
+        "few": ["Dyskusja grupowa · ", ["count"], " odpowiedzi"],
+        "many": ["Dyskusja grupowa · ", ["count"], " odpowiedzi"],
+        "other": ["Dyskusja grupowa · ", ["count"], " odpowiedzi"]
+      }
+    ]
+  ],
+  "197959a9e849a959": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Dyskusja publiczna · ", ["count"], " odpowiedź"],
+        "few": ["Dyskusja publiczna · ", ["count"], " odpowiedzi"],
+        "many": ["Dyskusja publiczna · ", ["count"], " odpowiedzi"],
+        "other": ["Dyskusja publiczna · ", ["count"], " odpowiedzi"]
+      }
+    ]
+  ],
+  "a916d5c1cd960a41": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Swobodna dyskusja zakończona · ", ["count"], " odpowiedź"],
+        "few": ["Swobodna dyskusja zakończona · ", ["count"], " odpowiedzi"],
+        "many": ["Swobodna dyskusja zakończona · ", ["count"], " odpowiedzi"],
+        "other": ["Swobodna dyskusja zakończona · ", ["count"], " odpowiedzi"]
+      }
+    ]
+  ],
+  "23b16fe02a6a2929": "Wybierz członka do podsumowania",
   "748b606d16d86702": "Collapse reply",
   "5e527f6232534f11": "Replying…",
   "a3ac29b5648d773d": "1 queued",

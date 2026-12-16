@@ -11593,6 +11593,8 @@
   "7d90f8c7db46c3e9": "Escolha um projeto primeiro",
   "b9d6cc05ed639b3c": "Este rascunho não aponta mais para um projeto disponível.",
   "6526628c1a28d2a6": "O rascunho mudou enquanto esta mensagem era preparada. Revise e envie novamente.",
+  "6ee957a54f9ce948": "Continue a discussão e trate dos pontos ainda em aberto.",
+  "6aef02386fc96014": ["Sobre \"", ["decision"], "\": "],
   "001e2d35c41b9749": "Não foi possível anexar a captura de tela.",
   "b2fa95657153aa6a": [["count"], " models"],
   "7566f56ca0c89f26": "Cancel queued message",
@@ -11601,8 +11603,13 @@
   "d0a917d3f25a2f80": "Replies hidden from each other",
   "5be1a080bdd8945e": ["Only you and ", ["name"], " can see this"],
   "69d42058e28359e5": "Only selected members can see this",
+  "d60e9f9b80d74e90": [
+    ["names"],
+    " responde primeiro, outros podem complementar · Resumo automático"
+  ],
   "08fa49239115a35e": [["names"], " reply first, others may follow up"],
   "a1dfa56a3612c44e": ["Only ", ["names"], " will reply"],
+  "1290e5dd4dbade59": ["Até ", ["count"], " réplicas · Resumo automático"],
   "f8f4f1b0f9980ae1": ["Up to ", ["count"], " follow-ups"],
   "28a406ff4ea03c7f": "All members reply",
   "f91f77b068e4b597": [
@@ -16061,6 +16068,7 @@
   "c70997735272aa6c": "Copie o token e faça o pareamento em outro cliente usando o host acessível deste backend.",
   "13488d9b83ff07dc": "Compartilhar",
   "8525353366daa718": "Apenas compartilhar",
+  "9fe957f13a3fa9ed": "Recolher discussão",
   "5adbfd44f824ee4e": "Acessar esta máquina via",
   "a04b8b310b86dada": "Copiar só o código",
   "ee9a4237b04b3cf5": "Sem QR code para este endpoint. Outro dispositivo que escaneasse um link de loopback chamaria a si mesmo; copie a URL para usar nesta máquina.",
@@ -23735,6 +23743,20 @@
   "4edb542f7a9a946d": "Todos",
   "0d665f273064e88d": "Iniciar segunda rodada",
   "3df31e0eae9a0b66": "Parar discussão",
+  "2ce986a77ac938af": "Conclusões principais",
+  "ad2259a105795a6e": "Divergências em aberto",
+  "34e5969cf61a21ca": "Precisa da sua decisão",
+  "c860642c09ac24ae": ["Resumido por ", ["name"]],
+  "9b589458336933ad": "Resumir com",
+  "716169708ce840af": "Resumindo esta rodada…",
+  "93a2051f64d38694": "Consolidando consensos, divergências e decisões pendentes…",
+  "f830d842e61b19db": "Falha ao resumir a rodada",
+  "7243a629cb087d50": "Tentar resumir novamente",
+  "b5c179eec9d1da7c": "Resumo da rodada",
+  "64da494cc3251905": "Resumir novamente",
+  "590315ce8fcdb5b0": "Conclusões principais",
+  "a4a4c69e070a8f9a": "Divergências em aberto",
+  "f15ca1e0edf624e9": "Precisa da sua decisão",
   "d7b483541f54da18": "Discussão",
   "15660687171dcdf1": "Apenas compartilhar",
   "0396f74541616c6b": "Visível para",
@@ -23755,6 +23777,7 @@
   "6a29e1b969d552b8": "Aguardando resposta…",
   "11b08e14fa5e6160": "O que vocês querem discutir?",
   "82d4362685bf1fe5": "Limite de réplicas",
+  "61bdbe6c52623ba2": "Resumir automaticamente ao concluir",
   "80086ed7cbcfd30d": "Mensagens compartilhadas",
   "707c33514f122147": [
     "Cada modelo consome sua cota e usa uma árvore de trabalho separada a partir do commit",
@@ -23857,7 +23880,60 @@
   "be43f50dcc1bd9cd": "Citar publicamente",
   "28e59991de9b1a7b": "Share all publicly",
   "f39c1b26ed9e2e56": "Choose to share",
+  "9c33410ee6f70fba": "Resumir esta rodada",
+  "9f53e297fca09874": "Continuar discussão",
   "149badf01be2d183": "Respostas automáticas",
+  "c89eb034946ca061": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Mostrar discussão completa (", ["count"], " resposta)"],
+        "other": ["Mostrar discussão completa (", ["count"], " respostas)"]
+      }
+    ]
+  ],
+  "996b1e1d70c37efd": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Discussão livre · ", ["count"], " resposta"],
+        "other": ["Discussão livre · ", ["count"], " respostas"]
+      }
+    ]
+  ],
+  "3265e79025fb41a1": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Discussão em grupo · ", ["count"], " resposta"],
+        "other": ["Discussão em grupo · ", ["count"], " respostas"]
+      }
+    ]
+  ],
+  "197959a9e849a959": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Discussão pública · ", ["count"], " resposta"],
+        "other": ["Discussão pública · ", ["count"], " respostas"]
+      }
+    ]
+  ],
+  "a916d5c1cd960a41": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Discussão livre encerrada · ", ["count"], " resposta"],
+        "other": ["Discussão livre encerrada · ", ["count"], " respostas"]
+      }
+    ]
+  ],
+  "23b16fe02a6a2929": "Escolher membro para resumir",
   "748b606d16d86702": "Collapse reply",
   "5e527f6232534f11": "Replying…",
   "a3ac29b5648d773d": "1 queued",

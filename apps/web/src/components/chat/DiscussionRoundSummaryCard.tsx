@@ -1,0 +1,461 @@
+import {
+  type DiscussionInput,
+  type DiscussionRoundSummary,
+  discussionSummaryStep,
+  type WorkflowStep,
+} from "@t3tools/contracts";
+import { T, useGT } from "gt-react";
+import {
+  AlertCircleIcon,
+  ArrowUpRightIcon,
+  CheckIcon,
+  CopyIcon,
+  MergeIcon,
+  MessageSquarePlusIcon,
+  MessagesSquareIcon,
+  RefreshCwIcon,
+} from "lucide-react";
+import { useState } from "react";
+import { cn } from "../../lib/utils";
+import type { ProviderInstanceEntry } from "../../providerInstances";
+import ChatMarkdown from "../ChatMarkdown";
+import { Button } from "../ui/button";
+import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
+import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
+import { discussionPlainSummary } from "./discussion.logic";
+
+function withUniqueKeys<T>(
+  items: ReadonlyArray<T>,
+  baseKey: (item: T) => string,
+): Array<{ readonly key: string; readonly item: T }> {
+  const seen = new Map<string, number>();
+  return items.map((item) => {
+    const base = baseKey(item);
+    const count = (seen.get(base) ?? 0) + 1;
+    seen.set(base, count);
+    return { key: count === 1 ? base : `${base}#${count}`, item };
+  });
+}
+
+function formatRoundSummaryCopyText(
+  summary: DiscussionRoundSummary,
+  labels: {
+    readonly conclusions: string;
+    readonly disagreements: string;
+    readonly decisions: string;
+  },
+): string {
+  const hasStructured =
+    summary.conclusions.length > 0 ||
+    summary.disagreements.length > 0 ||
+    summary.decisions.length > 0;
+  if (!hasStructured && summary.markdown?.trim()) {
+    return summary.markdown.trim();
+  }
+  const sections: string[] = [summary.headline];
+  if (summary.conclusions.length > 0) {
+    sections.push(
+      `## ${labels.conclusions}\n${summary.conclusions
+        .map((point, index) => {
+          const attributed = point.members?.length ? ` (${point.members.join(", ")})` : "";
+          return `${index + 1}. ${point.text}${attributed}`;
+        })
+        .join("\n")}`,
+    );
+  }
+  if (summary.disagreements.length > 0) {
+    sections.push(
+      `## ${labels.disagreements}\n${summary.disagreements
+        .map((entry) =>
+          [
+            `- ${entry.topic}`,
+            ...entry.positions.map((position) => `  - ${position.member}: ${position.stance}`),
+          ].join("\n"),
+        )
+        .join("\n")}`,
+    );
+  }
+  if (summary.decisions.length > 0) {
+    sections.push(
+      `## ${labels.decisions}\n${summary.decisions.map((decision) => `- ${decision}`).join("\n")}`,
+    );
+  }
+  return sections.join("\n\n");
+}
+
+export function DiscussionSummaryMemberList({
+  audienceMembers,
+  members,
+  providers,
+  activeMember,
+  onSelect,
+}: {
+  readonly audienceMembers: readonly number[];
+  readonly members: DiscussionInput["participants"];
+  readonly providers: ReadonlyArray<ProviderInstanceEntry>;
+  readonly activeMember?: number | undefined;
+  readonly onSelect: (memberIndex: number) => void;
+}) {
+  return (
+    <div className="grid min-w-44 gap-1">
+      <span className="px-2 py-1 text-xs text-muted-foreground">
+        <T>Summarize with</T>
+      </span>
+      {audienceMembers.map((memberIndex) => {
+        const member = members[memberIndex];
+        if (!member) return null;
+        const provider = providers.find((item) => item.instanceId === member.instanceId);
+        return (
+          <Button
+            key={`${memberIndex}-${member.name}`}
+            size="sm"
+            variant={activeMember === memberIndex ? "secondary" : "ghost"}
+            className="w-full justify-start"
+            onClick={() => onSelect(memberIndex)}
+          >
+            {provider ? (
+              <ProviderInstanceIcon
+                {...provider}
+                className="size-3.5 shrink-0"
+                iconClassName="size-3.5"
+              />
+            ) : (
+              <MessagesSquareIcon className="size-3.5 shrink-0" aria-hidden />
+            )}
+            <span className="truncate" dir="auto">
+              {member.name}
+            </span>
+          </Button>
+        );
+      })}
+    </div>
+  );
+}
+
+export function DiscussionRoundSummaryCard({
+  turn,
+  step,
+  status,
+  summary,
+  members,
+  audienceMembers,
+  defaultMemberIndex,
+  providers,
+  canSummarize,
+  busy = false,
+  findActive = false,
+  onSummarize,
+  onUseDecision,
+}: {
+  readonly turn: number;
+  readonly step: WorkflowStep;
+  readonly status: WorkflowStep["status"];
+  readonly summary: DiscussionRoundSummary | null;
+  readonly members: DiscussionInput["participants"];
+  readonly audienceMembers: readonly number[];
+  readonly defaultMemberIndex: number;
+  readonly providers: ReadonlyArray<ProviderInstanceEntry>;
+  readonly canSummarize: boolean;
+  readonly busy?: boolean;
+  readonly findActive?: boolean;
+  readonly onSummarize?: ((memberIndex: number) => void) | undefined;
+  readonly onUseDecision?: ((decisionText: string) => void) | undefined;
+}) {
+  const gt = useGT();
+  const [copied, setCopied] = useState(false);
+  const [resummarizeOpen, setResummarizeOpen] = useState(false);
+  const rowId = discussionSummaryStep(turn);
+
+  if (status === "running") {
+    return (
+      <section
+        data-timeline-row-id={rowId}
+        role="status"
+        className="rounded-xl border border-border/70 bg-card/75 p-4 text-sm"
+      >
+        <div className="flex items-start gap-2.5">
+          <MergeIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden />
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <div className="font-medium text-foreground">
+              <T>Summarizing this round…</T>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              <T>Merging consensus, disagreements, and open decisions…</T>
+            </p>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
+  if (status === "failed" || !summary) {
+    const detail = step.detail?.trim();
+    return (
+      <section
+        data-timeline-row-id={rowId}
+        role="alert"
+        className="rounded-xl border border-destructive/30 bg-destructive/5 p-4 text-sm"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            <AlertCircleIcon className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden />
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="font-medium text-foreground">
+                <T>Round summary failed</T>
+              </div>
+              {detail ? (
+                <p className="line-clamp-2 text-xs wrap-anywhere text-muted-foreground">{detail}</p>
+              ) : null}
+            </div>
+          </div>
+          {canSummarize && onSummarize ? (
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={busy}
+              onClick={() => onSummarize(defaultMemberIndex)}
+            >
+              <RefreshCwIcon />
+              <T>Retry summary</T>
+            </Button>
+          ) : null}
+        </div>
+      </section>
+    );
+  }
+
+  const summarizer = members[summary.member];
+  const summarizerProvider = summarizer
+    ? providers.find((item) => item.instanceId === summarizer.instanceId)
+    : undefined;
+  const hasStructured =
+    summary.conclusions.length > 0 ||
+    summary.disagreements.length > 0 ||
+    summary.decisions.length > 0;
+  const markdownFallback = !hasStructured && summary.markdown?.trim() ? summary.markdown : null;
+  const normalizedHeadline = summary.headline.replace(/…$/, "").trim();
+  const showHeadline =
+    hasStructured ||
+    !markdownFallback ||
+    (summary.headline !== "…" &&
+      normalizedHeadline.length > 0 &&
+      !discussionPlainSummary(markdownFallback).startsWith(normalizedHeadline));
+
+  const copySummary = () => {
+    const text = formatRoundSummaryCopyText(summary, {
+      conclusions: gt`Key conclusions`,
+      disagreements: gt`Open disagreements`,
+      decisions: gt`Needs your decision`,
+    });
+    void navigator.clipboard?.writeText(text).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1200);
+    });
+  };
+
+  return (
+    <section
+      data-timeline-row-id={rowId}
+      data-find-active={findActive ? "true" : undefined}
+      className={cn(
+        "rounded-xl border border-border/70 bg-card/75 p-4 text-sm",
+        findActive && "ring-2 ring-primary/40 ring-offset-2 ring-offset-background",
+      )}
+    >
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+          <MergeIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+          <span className="font-medium text-foreground">
+            <T>Round summary</T>
+          </span>
+          {summarizer ? (
+            <span className="inline-flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
+              {summarizerProvider ? (
+                <ProviderInstanceIcon
+                  {...summarizerProvider}
+                  className="size-3.5 shrink-0"
+                  iconClassName="size-3.5"
+                />
+              ) : null}
+              <span className="truncate">{gt`Summarized by ${{ name: summarizer.name }}`}</span>
+            </span>
+          ) : null}
+        </div>
+        <div className="ml-auto flex shrink-0 items-center gap-1">
+          <Button size="xs" variant="ghost-muted" onClick={copySummary}>
+            {copied ? <CheckIcon /> : <CopyIcon />}
+            {copied ? gt`Copied` : gt`Copy`}
+          </Button>
+          {canSummarize && onSummarize && audienceMembers.length > 0 ? (
+            <Popover open={resummarizeOpen} onOpenChange={setResummarizeOpen}>
+              <PopoverTrigger render={<Button size="xs" variant="ghost-muted" disabled={busy} />}>
+                <RefreshCwIcon />
+                <T>Re-summarize</T>
+              </PopoverTrigger>
+              <PopoverPopup side="bottom" align="end" padding="compact">
+                <DiscussionSummaryMemberList
+                  audienceMembers={audienceMembers}
+                  members={members}
+                  providers={providers}
+                  activeMember={summary.member}
+                  onSelect={(memberIndex) => {
+                    setResummarizeOpen(false);
+                    onSummarize(memberIndex);
+                  }}
+                />
+              </PopoverPopup>
+            </Popover>
+          ) : null}
+        </div>
+      </div>
+
+      {showHeadline ? (
+        <p
+          data-thread-find-text="true"
+          dir="auto"
+          className="mt-3 font-medium leading-relaxed wrap-anywhere text-foreground"
+        >
+          {summary.headline}
+        </p>
+      ) : null}
+
+      {summary.conclusions.length > 0 ? (
+        <div className="mt-3.5 space-y-2">
+          <h4 className="text-xs font-medium text-muted-foreground">
+            <T>Key conclusions</T>
+          </h4>
+          <ol className="space-y-2">
+            {withUniqueKeys(summary.conclusions, (point) => point.text).map(
+              ({ key, item: point }, index) => (
+                <li key={key} className="flex items-start gap-2.5">
+                  <span className="mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-md bg-muted/60 text-xs font-medium tabular-nums text-muted-foreground">
+                    {index + 1}
+                  </span>
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div data-thread-find-text="true" dir="auto">
+                      <ChatMarkdown
+                        text={point.text}
+                        cwd={undefined}
+                        className="text-sm leading-relaxed [&>p]:my-0"
+                      />
+                    </div>
+                    {point.members && point.members.length > 0 ? (
+                      <div className="flex flex-wrap items-center gap-1">
+                        {withUniqueKeys(point.members, (memberName) => memberName).map(
+                          ({ key: memberKey, item: memberName }) => (
+                            <span
+                              key={memberKey}
+                              data-thread-find-text="true"
+                              className="rounded-md bg-muted/60 px-1.5 py-0.5 text-2xs text-muted-foreground"
+                            >
+                              {memberName}
+                            </span>
+                          ),
+                        )}
+                      </div>
+                    ) : null}
+                  </div>
+                </li>
+              ),
+            )}
+          </ol>
+        </div>
+      ) : null}
+
+      {summary.disagreements.length > 0 ? (
+        <div className="mt-3.5 space-y-2">
+          <h4 className="text-xs font-medium text-muted-foreground">
+            <T>Open disagreements</T>
+          </h4>
+          <div className="space-y-2">
+            {withUniqueKeys(summary.disagreements, (entry) => entry.topic).map(
+              ({ key, item: entry }) => (
+                <div key={key} className="space-y-1.5 rounded-lg bg-muted/30 px-3 py-2">
+                  <div
+                    data-thread-find-text="true"
+                    dir="auto"
+                    className="text-xs font-medium wrap-anywhere text-foreground"
+                  >
+                    {entry.topic}
+                  </div>
+                  <div className="space-y-1">
+                    {withUniqueKeys(
+                      entry.positions,
+                      (position) => `${position.member}:${position.stance}`,
+                    ).map(({ key: positionKey, item: position }) => (
+                      <div
+                        key={positionKey}
+                        className="flex items-baseline gap-2 text-xs leading-relaxed"
+                      >
+                        <span
+                          data-thread-find-text="true"
+                          className="shrink-0 rounded-md bg-muted/60 px-1.5 py-0.5 text-2xs font-medium text-foreground/85"
+                        >
+                          {position.member}
+                        </span>
+                        <span
+                          data-thread-find-text="true"
+                          dir="auto"
+                          className="min-w-0 flex-1 wrap-anywhere text-muted-foreground"
+                        >
+                          {position.stance}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ),
+            )}
+          </div>
+        </div>
+      ) : null}
+
+      {summary.decisions.length > 0 ? (
+        <div className="mt-3.5 space-y-2">
+          <h4 className="text-xs font-medium text-muted-foreground">
+            <T>Needs your decision</T>
+          </h4>
+          <div className="space-y-1.5">
+            {withUniqueKeys(summary.decisions, (decision) => decision).map(
+              ({ key, item: decision }) => (
+                <button
+                  key={key}
+                  type="button"
+                  disabled={!onUseDecision}
+                  onClick={() => onUseDecision?.(decision)}
+                  className="group/decision flex w-full min-w-0 cursor-pointer items-start gap-2 rounded-lg bg-muted/35 px-3 py-2 text-left text-sm leading-relaxed text-foreground transition-colors hover:bg-muted/70 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:opacity-70"
+                >
+                  <MessageSquarePlusIcon
+                    className="mt-0.5 size-3.5 shrink-0 text-muted-foreground transition-colors group-hover/decision:text-foreground"
+                    aria-hidden
+                  />
+                  <span
+                    data-thread-find-text="true"
+                    dir="auto"
+                    className="min-w-0 flex-1 wrap-anywhere"
+                  >
+                    {decision}
+                  </span>
+                  <ArrowUpRightIcon
+                    className="mt-0.5 size-3.5 shrink-0 text-muted-foreground/70 transition-colors group-hover/decision:text-foreground"
+                    aria-hidden
+                  />
+                </button>
+              ),
+            )}
+          </div>
+        </div>
+      ) : null}
+
+      {markdownFallback ? (
+        <div data-thread-find-text="true" className="mt-2.5">
+          <ChatMarkdown
+            text={markdownFallback}
+            cwd={undefined}
+            className="text-sm leading-relaxed"
+          />
+        </div>
+      ) : null}
+    </section>
+  );
+}

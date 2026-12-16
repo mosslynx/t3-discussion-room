@@ -16,8 +16,10 @@ import {
   discussionAudienceOf,
   discussionScope,
   DiscussionMessage,
+  DiscussionRoundSummary,
   discussionMessageStep,
   discussionReplyStep,
+  discussionSummaryStep,
   discussionProjectTag,
   EnvironmentId,
   ProjectId,
@@ -208,6 +210,113 @@ export function discussionTimeline(input: DiscussionInput, steps: ReadonlyArray<
 
 export type DiscussionTimeline = ReturnType<typeof discussionTimeline>;
 
+const decodeRoundSummary = Schema.decodeUnknownOption(DiscussionRoundSummary);
+
+export interface DiscussionTurnSummaryState {
+  readonly step: WorkflowStep | undefined;
+  readonly status: WorkflowStep["status"] | null;
+  readonly summary: DiscussionRoundSummary | null;
+}
+
+export function discussionTurnSummary(
+  steps: ReadonlyArray<WorkflowStep>,
+  turn: number,
+): DiscussionTurnSummaryState {
+  const step = steps.find((entry) => entry.name === discussionSummaryStep(turn));
+  if (!step) {
+    return { step: undefined, status: null, summary: null };
+  }
+  const parsed =
+    step.status === "completed" ? Option.getOrNull(decodeRoundSummary(step.result)) : null;
+  return {
+    step,
+    status: step.status,
+    summary: parsed,
+  };
+}
+
+export function discussionProcessCollapseDefault(input: {
+  readonly turn: number;
+  readonly latestTurnInView: number;
+  readonly visibility: DiscussionMessage["visibility"];
+  readonly automatic: boolean;
+  readonly replyCount: number;
+  readonly hasCompletedSummary: boolean;
+  readonly isRunning: boolean;
+}): boolean {
+  if (input.visibility === "independent" || input.isRunning || input.replyCount < 2) {
+    return false;
+  }
+  if (input.hasCompletedSummary) {
+    return true;
+  }
+  return input.turn < input.latestTurnInView && (input.automatic || input.replyCount >= 4);
+}
+
+export function discussionDefaultSummaryMember(
+  turnItem: DiscussionTimeline[number],
+  memberCount: number,
+): number {
+  const audience = discussionAudienceOf(turnItem.message, memberCount);
+  for (let index = turnItem.replies.length - 1; index >= 0; index -= 1) {
+    const reply = turnItem.replies[index]!;
+    if (
+      reply.step?.status === "completed" &&
+      typeof reply.step.result === "string" &&
+      reply.step.result.trim().length > 0 &&
+      reply.step.result.trim() !== DISCUSSION_PASS &&
+      audience.includes(reply.member)
+    ) {
+      return reply.member;
+    }
+  }
+  return audience[0] ?? 0;
+}
+
+export function discussionReplyChainPreview(
+  replies: ReadonlyArray<{ readonly member: number; readonly step?: WorkflowStep | undefined }>,
+  members: ReadonlyArray<{ readonly name: string }>,
+): string[] {
+  const chain: string[] = [];
+  for (const { member, step } of replies) {
+    if (
+      step?.status !== "completed" ||
+      typeof step.result !== "string" ||
+      !step.result.trim() ||
+      step.result.trim() === DISCUSSION_PASS
+    ) {
+      continue;
+    }
+    const name = members[member]?.name;
+    if (!name) continue;
+    if (chain.at(-1) !== name) {
+      chain.push(name);
+    }
+  }
+  return chain;
+}
+
+function discussionSummaryPlainText(summary: DiscussionRoundSummary): string {
+  const parts: string[] = [discussionPlainSummary(summary.headline)];
+  for (const point of summary.conclusions) {
+    parts.push(discussionPlainSummary(point.text));
+    if (point.members?.length) parts.push(...point.members);
+  }
+  for (const disagreement of summary.disagreements) {
+    parts.push(discussionPlainSummary(disagreement.topic));
+    for (const position of disagreement.positions) {
+      parts.push(position.member, discussionPlainSummary(position.stance));
+    }
+  }
+  for (const decision of summary.decisions) {
+    parts.push(discussionPlainSummary(decision));
+  }
+  if (summary.markdown?.trim()) {
+    parts.push(discussionPlainSummary(summary.markdown));
+  }
+  return parts.filter(Boolean).join("\n");
+}
+
 export function discussionStepEnvironmentId(
   stepEnvironmentId: string | null,
   discussionEnvironmentId: EnvironmentId,
@@ -323,7 +432,7 @@ export function discussionSearchItems(
 export interface DiscussionFindMatch {
   readonly id: string;
   readonly turn: number;
-  readonly kind: "question" | "reply";
+  readonly kind: "question" | "reply" | "summary";
   readonly member: number | null;
   readonly replyName: string | null;
   readonly isIndependent: boolean;
@@ -353,6 +462,7 @@ export function discussionFindResult(
   activeAudience: readonly number[] | null,
   memberCount: number,
   query: string,
+  steps?: ReadonlyArray<WorkflowStep>,
 ): DiscussionFindResult {
   const trimmed = query.trim();
   if (!trimmed) return EMPTY_DISCUSSION_FIND_RESULT;
@@ -412,6 +522,24 @@ export function discussionFindResult(
         });
       }
     }
+    if (steps) {
+      const { summary } = discussionTurnSummary(steps, turn);
+      if (summary) {
+        const summaryText = discussionSummaryPlainText(summary);
+        if (countThreadSearchOccurrences(summaryText, trimmed) > 0) {
+          recordMatch({
+            id: discussionSummaryStep(turn),
+            turn,
+            kind: "summary",
+            member: summary.member,
+            replyName: null,
+            isIndependent,
+            scope,
+            audience,
+          });
+        }
+      }
+    }
   }
 
   const otherViews = [...otherByScope.values()].sort((left, right) => {
@@ -425,13 +553,22 @@ export function discussionFindResult(
 
 export function discussionFindRevealTargets(match: DiscussionFindMatch | null): {
   readonly expandCardTurn: number | null;
+  readonly expandProcessTurn: number | null;
   readonly expandReplyName: string | null;
 } {
-  if (!match || !match.isIndependent || match.kind !== "reply") {
-    return { expandCardTurn: null, expandReplyName: null };
+  if (!match || match.kind !== "reply") {
+    return { expandCardTurn: null, expandProcessTurn: null, expandReplyName: null };
+  }
+  if (match.isIndependent) {
+    return {
+      expandCardTurn: match.turn,
+      expandProcessTurn: null,
+      expandReplyName: match.replyName,
+    };
   }
   return {
-    expandCardTurn: match.turn,
+    expandCardTurn: null,
+    expandProcessTurn: match.turn,
     expandReplyName: match.replyName,
   };
 }
