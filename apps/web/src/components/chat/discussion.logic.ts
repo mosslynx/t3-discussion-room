@@ -2,10 +2,12 @@ import { workflowAnswer } from "@t3tools/client-runtime/workflows";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { foldSearchQuery, foldWords } from "@t3tools/shared/paletteSearch";
 import { foldLatinDiacritics } from "@t3tools/shared/path";
+import { countThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
 import {
   DISCUSSION_WORKFLOW,
   DISCUSSION_FOLLOW_UPS,
   DISCUSSION_PASS,
+  discussionAudienceOf,
   discussionScope,
   DiscussionMessage,
   discussionMessageStep,
@@ -13,15 +15,18 @@ import {
   discussionProjectTag,
   EnvironmentId,
   ProjectId,
+  ThreadId,
   type ComposerContextRecord,
   type DiscussionInput,
   type ModelSelection,
+  type ProviderInstanceId,
   type RuntimeMode,
   type WorkflowRun,
   type WorkflowStep,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { DETAILS_CARD_CLEARANCE } from "./chatCanvasLayout";
 import { markdownPlainText } from "./timelineMinimapItems";
 
 export function toggleDiscussionModel(
@@ -262,6 +267,216 @@ export function discussionSearchItems(
       .map((source) => source.turn),
   );
   return timeline.filter(({ turn }) => turns.has(turn));
+}
+
+export interface DiscussionFindMatch {
+  readonly id: string;
+  readonly turn: number;
+  readonly kind: "question" | "reply";
+  readonly member: number | null;
+  readonly replyName: string | null;
+  readonly isIndependent: boolean;
+  readonly scope: string;
+  readonly audience: readonly number[] | null;
+}
+
+export interface DiscussionOtherViewMatchSummary {
+  readonly scope: string;
+  readonly audience: readonly number[] | null;
+  readonly count: number;
+}
+
+export interface DiscussionFindResult {
+  readonly matches: readonly DiscussionFindMatch[];
+  readonly otherViews: readonly DiscussionOtherViewMatchSummary[];
+}
+
+export const EMPTY_DISCUSSION_FIND_RESULT: DiscussionFindResult = {
+  matches: [],
+  otherViews: [],
+};
+
+export function discussionFindResult(
+  timeline: DiscussionTimeline,
+  sources: readonly DiscussionSource[],
+  activeAudience: readonly number[] | null,
+  memberCount: number,
+  query: string,
+): DiscussionFindResult {
+  const trimmed = query.trim();
+  if (!trimmed) return EMPTY_DISCUSSION_FIND_RESULT;
+
+  const sourceTextById = new Map(sources.map((source) => [source.id, source.text]));
+  const activeScope =
+    activeAudience === null ? "public" : [...activeAudience].sort((a, b) => a - b).join(",");
+  const matches: DiscussionFindMatch[] = [];
+  const otherByScope = new Map<
+    string,
+    { scope: string; audience: readonly number[] | null; count: number }
+  >();
+
+  const recordMatch = (match: DiscussionFindMatch) => {
+    if (match.scope === activeScope) {
+      matches.push(match);
+      return;
+    }
+    const existing = otherByScope.get(match.scope);
+    if (existing) existing.count += 1;
+    else otherByScope.set(match.scope, { scope: match.scope, audience: match.audience, count: 1 });
+  };
+
+  for (const { turn, message, replies } of timeline) {
+    const scope = discussionScope(message, memberCount);
+    const audience = scope === "public" ? null : discussionAudienceOf(message, memberCount);
+    const isIndependent = message.visibility === "independent";
+    const questionId = discussionMessageStep(turn);
+    const questionText = sourceTextById.get(questionId) ?? message.question;
+    if (countThreadSearchOccurrences(questionText, trimmed) > 0) {
+      recordMatch({
+        id: questionId,
+        turn,
+        kind: "question",
+        member: null,
+        replyName: null,
+        isIndependent,
+        scope,
+        audience,
+      });
+    }
+    for (const { name, member, step } of replies) {
+      if (typeof step?.result !== "string") continue;
+      const trimmedResult = step.result.trim();
+      if (!trimmedResult || trimmedResult === DISCUSSION_PASS) continue;
+      const visibleText = discussionPlainSummary(step.result);
+      if (countThreadSearchOccurrences(visibleText, trimmed) > 0) {
+        recordMatch({
+          id: name,
+          turn,
+          kind: "reply",
+          member,
+          replyName: name,
+          isIndependent,
+          scope,
+          audience,
+        });
+      }
+    }
+  }
+
+  const otherViews = [...otherByScope.values()].sort((left, right) => {
+    if (left.scope === "public") return -1;
+    if (right.scope === "public") return 1;
+    return 0;
+  });
+
+  return { matches, otherViews };
+}
+
+export function discussionFindRevealTargets(match: DiscussionFindMatch | null): {
+  readonly expandCardTurn: number | null;
+  readonly expandReplyName: string | null;
+} {
+  if (!match || !match.isIndependent || match.kind !== "reply") {
+    return { expandCardTurn: null, expandReplyName: null };
+  }
+  return {
+    expandCardTurn: match.turn,
+    expandReplyName: match.replyName,
+  };
+}
+
+export type DiscussionMemberStatus = "running" | "completed" | "failed" | "idle";
+
+export interface DiscussionMemberSummary {
+  readonly index: number;
+  readonly name: string;
+  readonly instanceId: ProviderInstanceId;
+  readonly model: string;
+  readonly options?: ModelSelection["options"] | undefined;
+  readonly status: DiscussionMemberStatus;
+  readonly threadRef: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId } | null;
+}
+
+export function discussionMemberSummaries(
+  timeline: DiscussionTimeline,
+  participants: DiscussionInput["participants"],
+  selections: ReadonlyArray<ModelSelection>,
+  discussionEnvironmentId: EnvironmentId,
+  runActive: boolean,
+): DiscussionMemberSummary[] {
+  const latestModelRow = timeline.at(-1)?.message.models;
+  return participants.map((participant, index) => {
+    let running = false;
+    let latestStatus: WorkflowStep["status"] | null = null;
+    let threadRef: DiscussionMemberSummary["threadRef"] = null;
+
+    for (let turnIndex = timeline.length - 1; turnIndex >= 0; turnIndex -= 1) {
+      const replies = timeline[turnIndex]!.replies;
+      for (let replyIndex = replies.length - 1; replyIndex >= 0; replyIndex -= 1) {
+        const reply = replies[replyIndex]!;
+        if (reply.member !== index || !reply.step) continue;
+        if (runActive && reply.step.status === "running") running = true;
+        if (latestStatus === null) latestStatus = reply.step.status;
+        if (threadRef === null && reply.step.threadId) {
+          threadRef = {
+            environmentId: discussionStepEnvironmentId(
+              reply.step.environmentId,
+              discussionEnvironmentId,
+            ),
+            threadId: ThreadId.make(reply.step.threadId),
+          };
+        }
+      }
+    }
+
+    const status: DiscussionMemberStatus = running
+      ? "running"
+      : latestStatus === "failed"
+        ? "failed"
+        : latestStatus === "completed"
+          ? "completed"
+          : "idle";
+    const selection = selections[index];
+    const rowModel = latestModelRow?.[index];
+    return {
+      index,
+      name: participant.name,
+      instanceId: participant.instanceId,
+      model: selection?.model ?? rowModel?.model ?? participant.model,
+      options: selection?.options ?? rowModel?.options ?? participant.options,
+      status,
+      threadRef,
+    };
+  });
+}
+
+export const DISCUSSION_COMPARE_MAX_WIDTH = 1152;
+
+export function resolveDiscussionCompareLayout(input: {
+  readonly containerWidth: number;
+  readonly lanePadding: number;
+  readonly chatLeft: number;
+  readonly chatWidth: number;
+  readonly chatInsetStart: number;
+  readonly inlineDetailsCardX: number | null;
+  readonly maxCompareWidth?: number;
+}): { readonly marginInlineStart: number; readonly maxWidth: number } | null {
+  if (input.containerWidth <= 0) return null;
+  const maxCompareWidth = input.maxCompareWidth ?? DISCUSSION_COMPARE_MAX_WIDTH;
+  const laneStart = input.lanePadding + input.chatInsetStart;
+  const laneEnd =
+    input.inlineDetailsCardX !== null
+      ? input.inlineDetailsCardX - DETAILS_CARD_CLEARANCE
+      : input.containerWidth - input.lanePadding;
+  const availableWidth = Math.max(0, laneEnd - laneStart);
+  if (availableWidth <= 0) return null;
+  const width = Math.min(maxCompareWidth, availableWidth);
+  const idealLeft = input.chatLeft + (input.chatWidth - width) / 2;
+  const left = Math.max(laneStart, Math.min(idealLeft, laneEnd - width));
+  return {
+    marginInlineStart: Math.max(0, Math.round(left - laneStart)),
+    maxWidth: Math.round(width),
+  };
 }
 
 export function discussionReplyTo(

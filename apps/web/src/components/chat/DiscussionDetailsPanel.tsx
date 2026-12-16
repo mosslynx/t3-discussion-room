@@ -1,0 +1,707 @@
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import {
+  deriveLatestContextWindowSnapshot,
+  keptProviderTurns,
+  latestProviderTurnTokenUsage,
+} from "@t3tools/client-runtime/state/context-window";
+import {
+  resolveEnvironmentMachineKind,
+  type DiscussionInput,
+  type EditorId,
+  type EnvironmentId,
+  type ModelSelection,
+  type ProjectScript,
+  type ProviderInstanceId,
+  type ResolvedKeybindingsConfig,
+  type ScopedThreadRef,
+} from "@t3tools/contracts";
+import { Link } from "@tanstack/react-router";
+import { T, useGT, Var } from "gt-react";
+import {
+  ArrowUpRightIcon,
+  CheckIcon,
+  GitBranchIcon,
+  GitCommitHorizontalIcon,
+  LockKeyholeIcon,
+  MessagesSquareIcon,
+  PlusIcon,
+} from "lucide-react";
+import { useState, type ComponentProps } from "react";
+import { useT3ProjectFileState } from "../../hooks/useT3ProjectFileScripts";
+import { useFormattingLocale } from "../../i18n/I18nProvider";
+import { formatContextWindowTokens } from "../../lib/contextWindow";
+import { cn } from "../../lib/utils";
+import type { AppModelOption } from "../../modelSelection";
+import type { ProviderInstanceEntry } from "../../providerInstances";
+import { useQuietThreadProjection, useQuietThreadVisibleTurnItems } from "../../state/entities";
+import { useEnvironment } from "../../state/environments";
+import { buildThreadRouteParams } from "../../threadRoutes";
+import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
+import ProjectScriptsControl, { type ProjectScriptActionResult } from "../ProjectScriptsControl";
+import { Button } from "../ui/button";
+import { Checkbox } from "../ui/checkbox";
+import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
+import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
+import {
+  discussionBranchSummaries,
+  discussionMemberSummaries,
+  discussionPublicBackground,
+  discussionRunningScopes,
+  type DiscussionMemberSummary,
+  type DiscussionTimeline,
+} from "./discussion.logic";
+import type { Audience } from "./DiscussionShare";
+import { OpenInPicker } from "./OpenInPicker";
+import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
+import { ThreadDetailsCard } from "./ThreadDetailsCard";
+import { ThreadDetailsControl } from "./ThreadDetailsControl";
+import {
+  THREAD_DETAILS_PANEL_ICON_CLASS,
+  THREAD_DETAILS_PANEL_LABEL_CLASS,
+  THREAD_DETAILS_PANEL_LOCKED_ROW_CLASS,
+} from "./threadDetailsPanelStyles";
+import { ThreadDetailsSection } from "./ThreadDetailsSection";
+
+export interface DiscussionDetailsHostProps extends Pick<
+  ComponentProps<typeof ThreadDetailsCard>,
+  "anchor" | "handle"
+> {
+  readonly threadRef: ScopedThreadRef;
+  readonly keybindings: ResolvedKeybindingsConfig;
+  readonly availableEditors: ReadonlyArray<EditorId>;
+  readonly showOpenInPicker: boolean;
+  readonly openInShortcutEnabled: boolean;
+  readonly activeProjectScripts: ReadonlyArray<ProjectScript> | undefined;
+  readonly preferredScriptId: string | null;
+  readonly onRunProjectScript: (script: ProjectScript) => void;
+  readonly onAddProjectScript: ComponentProps<typeof ProjectScriptsControl>["onAddScript"];
+  readonly onUpdateProjectScript: ComponentProps<typeof ProjectScriptsControl>["onUpdateScript"];
+  readonly onDeleteProjectScript: (scriptId: string) => Promise<ProjectScriptActionResult>;
+}
+
+export interface DiscussionDetailsPanelProps {
+  readonly host: DiscussionDetailsHostProps;
+  readonly environmentId: EnvironmentId;
+  readonly gitCwd: string | null;
+  readonly baseRef: string | null;
+  readonly members: DiscussionInput["participants"];
+  readonly selections: ReadonlyArray<ModelSelection>;
+  readonly providers: ReadonlyArray<ProviderInstanceEntry>;
+  readonly options: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>;
+  readonly timeline: DiscussionTimeline;
+  readonly runActive: boolean;
+  readonly canEditModels: boolean;
+  readonly audience: Audience;
+  readonly onViewAudience: (audience: Audience) => void;
+  readonly onMemberModel: (index: number) => void;
+  readonly onChooseMembers?: (() => void) | undefined;
+}
+
+function DiscussionMemberRow({
+  member,
+  provider,
+  modelLabel,
+  canEditModels,
+  isPrivateActive,
+  onMemberModel,
+  onPrivateChat,
+}: {
+  readonly member: DiscussionMemberSummary;
+  readonly provider: ProviderInstanceEntry | undefined;
+  readonly modelLabel: string;
+  readonly canEditModels: boolean;
+  readonly isPrivateActive: boolean;
+  readonly onMemberModel: () => void;
+  readonly onPrivateChat: () => void;
+}) {
+  const gt = useGT();
+  const locale = useFormattingLocale();
+  const scopedRef = member.threadRef
+    ? scopeThreadRef(member.threadRef.environmentId, member.threadRef.threadId)
+    : null;
+  const projection = useQuietThreadProjection(scopedRef)?.projection ?? null;
+  const visibleTurnItems = useQuietThreadVisibleTurnItems(scopedRef);
+  const activeProviderThreadId = projection?.thread.activeProviderThreadId ?? null;
+  const activeProviderThread =
+    projection?.providerThreads.find((thread) => thread.id === activeProviderThreadId) ?? null;
+  const liveUsage = projection
+    ? latestProviderTurnTokenUsage(
+        keptProviderTurns(projection).filter(
+          (turn) => turn.providerThreadId === activeProviderThreadId,
+        ),
+        projection,
+        activeProviderThread,
+      )
+    : null;
+  const contextWindow = projection
+    ? deriveLatestContextWindowSnapshot(visibleTurnItems, liveUsage, activeProviderThread)
+    : null;
+  const usedPercent =
+    contextWindow &&
+    contextWindow.maxTokens != null &&
+    contextWindow.maxTokens > 0 &&
+    contextWindow.usedPercentage !== null
+      ? Math.round(Math.max(0, Math.min(100, contextWindow.usedPercentage)))
+      : null;
+  const usedTokensLabel = contextWindow
+    ? formatContextWindowTokens(contextWindow.usedTokens, locale)
+    : null;
+  const maxTokensLabel =
+    contextWindow?.maxTokens != null && contextWindow.maxTokens > 0
+      ? formatContextWindowTokens(contextWindow.maxTokens, locale)
+      : null;
+  const contextBadge = usedPercent !== null ? `${usedPercent}%` : usedTokensLabel;
+  const branch = projection?.thread.branch ?? null;
+  const displayBranch = branch && !/^discussion-[a-f0-9]+$/i.test(branch) ? branch : null;
+  const worktreeName =
+    projection?.thread.worktreePath?.split(/[\\/]/).filter(Boolean).at(-1) ?? null;
+
+  const statusText =
+    member.status === "running"
+      ? gt({ context: "discussion member status" })`Replying`
+      : member.status === "failed"
+        ? gt({ context: "discussion member status" })`Failed`
+        : member.status === "completed"
+          ? gt({ context: "discussion member status" })`Done`
+          : gt({ context: "discussion member status" })`Ready`;
+
+  return (
+    <li className="group flex min-w-0 items-center gap-0.5 rounded-lg">
+      <Tooltip>
+        <TooltipTrigger
+          delay={200}
+          render={
+            <ThreadDetailsControl
+              part="row"
+              multiline
+              disabled={!canEditModels}
+              aria-label={gt`Change model for ${{ name: member.name }}`}
+              onClick={onMemberModel}
+              className="min-w-0 flex-1"
+            />
+          }
+        >
+          <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
+            {provider ? (
+              <ProviderInstanceIcon
+                {...provider}
+                className="size-4"
+                iconClassName="size-4 shrink-0"
+              />
+            ) : (
+              <MessagesSquareIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
+            )}
+            <span
+              className={cn(
+                "absolute -right-1 -bottom-1 size-2 rounded-full border-2 border-card",
+                member.status === "running"
+                  ? "bg-info"
+                  : member.status === "failed"
+                    ? "bg-destructive"
+                    : member.status === "completed"
+                      ? "bg-success"
+                      : "bg-muted-foreground/45",
+              )}
+              aria-hidden="true"
+            />
+          </span>
+          <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
+            <span className="flex w-full min-w-0 items-center gap-1.5">
+              <span className="min-w-0 truncate font-medium leading-4 text-foreground/85">
+                {member.name}
+              </span>
+              {contextBadge ? (
+                <span className="ms-auto shrink-0 text-2xs font-normal tabular-nums text-muted-foreground">
+                  {contextBadge}
+                </span>
+              ) : null}
+            </span>
+            <span className="flex w-full min-w-0 items-center gap-1 text-2xs font-normal leading-3.5 text-muted-foreground">
+              <span className="min-w-0 truncate">{modelLabel}</span>
+              {displayBranch ? (
+                <span className="inline-flex min-w-0 shrink items-center gap-0.5 truncate">
+                  <span aria-hidden>·</span>
+                  <GitBranchIcon className="size-2.5 shrink-0" aria-hidden />
+                  <span className="truncate">{displayBranch}</span>
+                </span>
+              ) : null}
+            </span>
+          </span>
+        </TooltipTrigger>
+        <TooltipPopup side="left">
+          <div className="flex max-w-60 flex-col gap-0.5 text-xs">
+            <span className="font-medium text-foreground">{member.name}</span>
+            <span className="text-muted-foreground">
+              {modelLabel} · {statusText}
+            </span>
+            {contextWindow ? (
+              <span className="text-muted-foreground">
+                {usedPercent !== null && maxTokensLabel && usedTokensLabel
+                  ? gt`Context: ${{ percent: usedPercent }}% (${{ used: usedTokensLabel }} / ${{ max: maxTokensLabel }})`
+                  : usedTokensLabel
+                    ? gt`Context: ${{ used: usedTokensLabel }} tokens`
+                    : null}
+              </span>
+            ) : null}
+            {branch ? (
+              <span className="text-muted-foreground">{gt`Branch: ${{ branch }}`}</span>
+            ) : worktreeName ? (
+              <span className="text-muted-foreground">
+                {gt`Worktree: ${{ worktree: worktreeName }}`}
+              </span>
+            ) : null}
+            {canEditModels ? (
+              <span className="text-muted-foreground">
+                <T>Click to change model</T>
+              </span>
+            ) : null}
+          </div>
+        </TooltipPopup>
+      </Tooltip>
+
+      <div className="flex shrink-0 items-center gap-0.5 pe-1">
+        <SharedTooltipTrigger
+          render={
+            <ThreadDetailsControl
+              size="icon-xs"
+              variant="ghost"
+              part="icon"
+              tone={isPrivateActive ? "primary" : "muted"}
+              aria-label={gt`Private chat with ${{ name: member.name }}`}
+              aria-pressed={isPrivateActive}
+              onClick={onPrivateChat}
+            />
+          }
+          label={gt`Private chat with ${{ name: member.name }}`}
+          side="left"
+        >
+          <LockKeyholeIcon className="size-3.5" aria-hidden />
+        </SharedTooltipTrigger>
+
+        {scopedRef ? (
+          <SharedTooltipTrigger
+            render={
+              <ThreadDetailsControl
+                size="icon-xs"
+                variant="ghost"
+                part="icon"
+                tone="muted"
+                aria-label={gt`Open thread for ${{ name: member.name }}`}
+                render={
+                  <Link to="/$environmentId/$threadId" params={buildThreadRouteParams(scopedRef)} />
+                }
+              >
+                <ArrowUpRightIcon className="size-3.5" aria-hidden />
+              </ThreadDetailsControl>
+            }
+            label={gt`Open member thread`}
+            side="left"
+          />
+        ) : null}
+      </div>
+    </li>
+  );
+}
+
+function NewSideChatPopover({
+  members,
+  providers,
+  onSelectAudience,
+}: {
+  readonly members: DiscussionInput["participants"];
+  readonly providers: ReadonlyArray<ProviderInstanceEntry>;
+  readonly onSelectAudience: (audience: Audience) => void;
+}) {
+  const gt = useGT();
+  const [open, setOpen] = useState(false);
+  const [selected, setSelected] = useState<number[]>([]);
+
+  const toggleIndex = (index: number, checked: boolean) => {
+    setSelected((previous) =>
+      checked
+        ? [...new Set([...previous, index])].sort((a, b) => a - b)
+        : previous.filter((value) => value !== index),
+    );
+  };
+
+  const confirmLabel =
+    selected.length === 0
+      ? gt`Start side chat`
+      : selected.length === 1
+        ? gt`Start private chat`
+        : selected.length === members.length
+          ? gt`Open public discussion`
+          : gt`Start group discussion`;
+
+  return (
+    <Popover
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (nextOpen) setSelected([]);
+        setOpen(nextOpen);
+      }}
+    >
+      <SharedTooltipTrigger
+        render={
+          <PopoverTrigger
+            render={
+              <ThreadDetailsControl
+                size="icon-xs"
+                variant="ghost"
+                part="icon"
+                aria-label={gt`New side chat`}
+              />
+            }
+          />
+        }
+        label={gt`New side chat`}
+        side="left"
+      >
+        <PlusIcon className="size-3.5" aria-hidden />
+      </SharedTooltipTrigger>
+      <PopoverPopup side="left" align="start">
+        <div className="grid min-w-52 gap-3">
+          <div className="grid gap-0.5">
+            <span className="text-xs font-medium text-foreground">
+              <T>New side chat</T>
+            </span>
+            <span className="text-2xs text-muted-foreground">
+              <T>Pick 1 member for a private chat, or 2+ for a group.</T>
+            </span>
+          </div>
+          <div className="grid gap-2 text-sm">
+            {members.map((member, index) => {
+              const provider = providers.find((item) => item.instanceId === member.instanceId);
+              return (
+                <label key={member.name} className="flex cursor-pointer items-center gap-2">
+                  <Checkbox
+                    checked={selected.includes(index)}
+                    onCheckedChange={(checked) => toggleIndex(index, checked === true)}
+                  />
+                  {provider ? (
+                    <ProviderInstanceIcon
+                      {...provider}
+                      className="size-3.5 shrink-0"
+                      iconClassName="size-3.5"
+                    />
+                  ) : null}
+                  <span className="min-w-0 truncate" dir="auto">
+                    {member.name}
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+          <Button
+            size="sm"
+            disabled={selected.length === 0}
+            onClick={() => {
+              onSelectAudience(selected.length === members.length ? null : selected);
+              setOpen(false);
+            }}
+          >
+            {confirmLabel}
+          </Button>
+        </div>
+      </PopoverPopup>
+    </Popover>
+  );
+}
+
+export function DiscussionDetailsPanel(props: DiscussionDetailsPanelProps) {
+  const gt = useGT();
+  const [copiedSha, setCopiedSha] = useState(false);
+  const environment = useEnvironment(props.environmentId);
+  const t3File = useT3ProjectFileState(
+    props.environmentId,
+    props.host.activeProjectScripts ? props.gitCwd : null,
+  );
+  const memberSummaries = discussionMemberSummaries(
+    props.timeline,
+    props.members,
+    props.selections,
+    props.environmentId,
+    props.runActive,
+  );
+  const runningMemberCount = memberSummaries.filter((member) => member.status === "running").length;
+  const branches = discussionBranchSummaries(props.timeline, props.members.length);
+  const runningScopes = discussionRunningScopes(
+    props.timeline,
+    props.members.length,
+    props.runActive,
+  );
+  const publicCount = discussionPublicBackground(props.timeline).length;
+  const activeScope =
+    props.audience === null ? "public" : [...props.audience].sort((a, b) => a - b).join(",");
+  const activeAudienceIncluded =
+    props.audience === null || branches.some((branch) => branch.audience.join(",") === activeScope);
+  const visibleBranches =
+    props.audience !== null && !activeAudienceIncluded
+      ? [{ audience: [...props.audience].sort((a, b) => a - b), count: 0 }, ...branches]
+      : branches;
+  const runningBranchCount = visibleBranches.filter((branch) =>
+    runningScopes.has(branch.audience.join(",")),
+  ).length;
+  const machineKind = resolveEnvironmentMachineKind(environment?.serverConfig ?? null);
+  const shortSha = props.baseRef ? props.baseRef.slice(0, 8) : null;
+
+  return (
+    <ThreadDetailsCard
+      threadRef={props.host.threadRef}
+      anchor={props.host.anchor}
+      handle={props.host.handle}
+      contentKey={`discussion:${props.members.length}:${visibleBranches.length}:${shortSha ?? ""}:${activeScope}`}
+    >
+      {(density) => (
+        <TooltipProvider>
+          <ThreadDetailsSection
+            headingId="discussion-details-workspace-heading"
+            title={gt`Workspace`}
+            showHeading={false}
+            separated={false}
+          >
+            <div className="flex flex-col">
+              {density === "full" && environment ? (
+                <div className={cn(THREAD_DETAILS_PANEL_LOCKED_ROW_CLASS, "flex items-center")}>
+                  <EnvironmentMachineIcon
+                    kind={machineKind}
+                    className={THREAD_DETAILS_PANEL_ICON_CLASS}
+                    aria-hidden
+                  />
+                  <span className={cn("min-w-0 flex-1 truncate", THREAD_DETAILS_PANEL_LABEL_CLASS)}>
+                    {environment.label}
+                  </span>
+                </div>
+              ) : null}
+
+              {density !== "essential" && props.host.showOpenInPicker ? (
+                <OpenInPicker
+                  keybindings={props.host.keybindings}
+                  environmentId={props.environmentId}
+                  availableEditors={props.host.availableEditors}
+                  openInCwd={props.gitCwd}
+                  enableShortcut={props.host.openInShortcutEnabled}
+                  displayMode="panel"
+                />
+              ) : null}
+
+              {shortSha && props.baseRef ? (
+                <SharedTooltipTrigger
+                  render={
+                    <ThreadDetailsControl
+                      part="row"
+                      aria-label={gt`Copy base commit ${{ sha: shortSha }}`}
+                      onClick={() => {
+                        void navigator.clipboard.writeText(props.baseRef!).then(() => {
+                          setCopiedSha(true);
+                          setTimeout(() => setCopiedSha(false), 1200);
+                        });
+                      }}
+                    />
+                  }
+                  label={
+                    copiedSha
+                      ? gt`Copied commit SHA`
+                      : gt`Base commit ${{ sha: props.baseRef }} · Click to copy`
+                  }
+                  side="left"
+                >
+                  {copiedSha ? (
+                    <CheckIcon
+                      className={cn(THREAD_DETAILS_PANEL_ICON_CLASS, "text-success")}
+                      aria-hidden
+                    />
+                  ) : (
+                    <GitCommitHorizontalIcon
+                      className={THREAD_DETAILS_PANEL_ICON_CLASS}
+                      aria-hidden
+                    />
+                  )}
+                  <span className={cn("min-w-0 flex-1 truncate", THREAD_DETAILS_PANEL_LABEL_CLASS)}>
+                    <T>Base commit</T>
+                  </span>
+                  <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
+                    {shortSha}
+                  </span>
+                </SharedTooltipTrigger>
+              ) : null}
+
+              {props.host.activeProjectScripts !== undefined ? (
+                <ProjectScriptsControl
+                  environmentId={props.environmentId}
+                  displayMode="panel"
+                  scripts={props.host.activeProjectScripts}
+                  fileScripts={t3File.scripts}
+                  onActionsMenuOpen={t3File.refresh}
+                  preferredScriptId={props.host.preferredScriptId}
+                  onRunScript={props.host.onRunProjectScript}
+                  onAddScript={props.host.onAddProjectScript}
+                  onUpdateScript={props.host.onUpdateProjectScript}
+                  onDeleteScript={props.host.onDeleteProjectScript}
+                />
+              ) : null}
+            </div>
+          </ThreadDetailsSection>
+
+          <ThreadDetailsSection
+            headingId="discussion-details-members-heading"
+            title={
+              runningMemberCount > 0
+                ? gt`Members · ${{ count: runningMemberCount }} replying`
+                : gt`Members`
+            }
+            data-thread-relationships-panel
+          >
+            {memberSummaries.length > 0 ? (
+              <ul
+                aria-label={gt`Discussion members`}
+                className="m-0 max-h-[15rem] list-none overflow-y-auto p-0"
+              >
+                {memberSummaries.map((member) => {
+                  const provider = props.providers.find(
+                    (item) => item.instanceId === member.instanceId,
+                  );
+                  const modelLabel =
+                    props.options
+                      .get(member.instanceId)
+                      ?.find((option) => option.slug === member.model)?.name ?? member.model;
+                  return (
+                    <DiscussionMemberRow
+                      key={`${member.index}:${member.name}`}
+                      member={member}
+                      provider={provider}
+                      modelLabel={modelLabel}
+                      canEditModels={props.canEditModels}
+                      isPrivateActive={
+                        props.audience !== null &&
+                        props.audience.length === 1 &&
+                        props.audience[0] === member.index
+                      }
+                      onMemberModel={() => props.onMemberModel(member.index)}
+                      onPrivateChat={() => props.onViewAudience([member.index])}
+                    />
+                  );
+                })}
+              </ul>
+            ) : props.onChooseMembers ? (
+              <ThreadDetailsControl part="row" onClick={props.onChooseMembers}>
+                <PlusIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
+                <span className={THREAD_DETAILS_PANEL_LABEL_CLASS}>
+                  <T>Choose at least two models</T>
+                </span>
+              </ThreadDetailsControl>
+            ) : null}
+          </ThreadDetailsSection>
+
+          {props.members.length >= 2 ? (
+            <ThreadDetailsSection
+              headingId="discussion-details-side-chats-heading"
+              title={
+                runningBranchCount > 0
+                  ? gt`Side chats · ${{ count: runningBranchCount }} replying`
+                  : gt`Side chats`
+              }
+              data-thread-side-chats-panel
+              actions={
+                <NewSideChatPopover
+                  members={props.members}
+                  providers={props.providers}
+                  onSelectAudience={props.onViewAudience}
+                />
+              }
+            >
+              <ul
+                aria-label={gt`Side chat branches`}
+                className="m-0 max-h-[13.5rem] list-none overflow-y-auto p-0"
+              >
+                {props.audience !== null ? (
+                  <li className="flex items-center">
+                    <ThreadDetailsControl part="row" onClick={() => props.onViewAudience(null)}>
+                      <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
+                        <MessagesSquareIcon
+                          className={THREAD_DETAILS_PANEL_ICON_CLASS}
+                          aria-hidden
+                        />
+                        {runningScopes.has("public") ? (
+                          <span
+                            className="absolute -right-1 -bottom-1 size-2 rounded-full border-2 border-card bg-info"
+                            aria-hidden="true"
+                          />
+                        ) : null}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate font-medium text-foreground/85">
+                        <T>Main room (Public discussion)</T>
+                      </span>
+                      {publicCount > 0 ? (
+                        <span className="shrink-0 text-2xs tabular-nums text-muted-foreground">
+                          {publicCount}
+                        </span>
+                      ) : null}
+                    </ThreadDetailsControl>
+                  </li>
+                ) : null}
+                {visibleBranches.map(({ audience: branchAudience, count }) => {
+                  const branchScope = branchAudience.join(",");
+                  const isActive = activeScope === branchScope;
+                  const isRunning = runningScopes.has(branchScope);
+                  const branchLabel =
+                    branchAudience.length === 1
+                      ? gt`Private chat with ${{ name: props.members[branchAudience[0]!]?.name ?? "" }}`
+                      : gt`Group · ${{
+                          names: branchAudience
+                            .map((i) => props.members[i]?.name)
+                            .filter(Boolean)
+                            .join(", "),
+                        }}`;
+                  return (
+                    <li key={branchScope} className="flex items-center">
+                      <SharedTooltipTrigger
+                        render={
+                          <ThreadDetailsControl
+                            part="row"
+                            tone={isActive ? "primary" : "default"}
+                            aria-current={isActive ? "true" : undefined}
+                            onClick={() => props.onViewAudience(branchAudience)}
+                          />
+                        }
+                        label={branchLabel}
+                        side="left"
+                      >
+                        <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
+                          <LockKeyholeIcon
+                            className={THREAD_DETAILS_PANEL_ICON_CLASS}
+                            aria-hidden
+                          />
+                          {isRunning ? (
+                            <span
+                              className="absolute -right-1 -bottom-1 size-2 rounded-full border-2 border-card bg-info"
+                              aria-hidden="true"
+                            />
+                          ) : null}
+                        </span>
+                        <span className="min-w-0 flex-1 truncate font-medium text-foreground/85">
+                          {branchLabel}
+                        </span>
+                        <span className="shrink-0 text-2xs tabular-nums text-muted-foreground">
+                          {count}
+                        </span>
+                      </SharedTooltipTrigger>
+                    </li>
+                  );
+                })}
+                {props.audience === null && visibleBranches.length === 0 ? (
+                  <li className="px-2.5 py-1 text-xs text-muted-foreground">
+                    <T>
+                      No side chats yet. Use <Var>+</Var> to start a private or group chat.
+                    </T>
+                  </li>
+                ) : null}
+              </ul>
+            </ThreadDetailsSection>
+          ) : null}
+        </TooltipProvider>
+      )}
+    </ThreadDetailsCard>
+  );
+}

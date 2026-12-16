@@ -13,7 +13,7 @@ import {
   type WorkflowRunDetail,
 } from "@t3tools/contracts";
 import { T, useGT, useMessages, Var } from "gt-react";
-import { XIcon, SearchIcon } from "lucide-react";
+import { XIcon } from "lucide-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   dedupeProviderSkillsByName,
@@ -45,7 +45,6 @@ import {
   type Audience,
   type ResponseMode,
 } from "./DiscussionShare";
-import { Input } from "../ui/input";
 import { useImperativeHandle, useRef, useState } from "react";
 import { useEnvironmentSettings } from "../../hooks/useSettings";
 
@@ -64,9 +63,10 @@ import { useAtomCommand } from "../../state/use-atom-command";
 
 import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
-import { LockKeyholeIcon } from "lucide-react";
 
 import { DiscussionAudience } from "./DiscussionAudience";
+import { DiscussionDetailsPanel } from "./DiscussionDetailsPanel";
+import { DiscussionFindBar } from "./DiscussionFindBar";
 import { ComposerFooterModeControls } from "./ComposerFooterControls";
 import { ComposerEffortColumn } from "./ComposerModelEffort";
 import { ComposerSurface } from "./ComposerSurface";
@@ -80,18 +80,21 @@ import {
   runtimeModeDenial,
 } from "./runtimeModeConfig";
 import {
+  EMPTY_DISCUSSION_FIND_RESULT,
+  discussionFindResult,
   discussionInput,
   discussionMentionedSkills,
   discussionMembers,
   discussionMentions,
+  discussionPlainSummary,
   discussionTimeline,
   discussionSources,
   discussionViewItems,
-  discussionSearchItems,
   type DiscussionSource,
   toggleDiscussionModel,
 } from "./discussion.logic";
 import { ProviderModelPicker } from "./ProviderModelPicker";
+import { stepThreadFindIndex } from "./threadFind";
 
 export function DiscussionComposer({
   renderComposer,
@@ -103,6 +106,9 @@ export function DiscussionComposer({
   state: { draft, threadKey },
   onRunChange,
   controls,
+  detailsHost,
+  findOpen,
+  onFindOpenChange,
   data,
   available,
   refresh,
@@ -152,7 +158,10 @@ export function DiscussionComposer({
   const [shares, setShares] = useState<string[]>([]);
   const [sharing, setSharing] = useState<DiscussionSource | null>(null);
   const [addressed, setAddressed] = useState<readonly number[]>([]);
-  const [search, setSearch] = useState<string | null>(null);
+  const [findQuery, setFindQuery] = useState("");
+  const [findActiveIndex, setFindActiveIndex] = useState(0);
+  const [findNavigationId, setFindNavigationId] = useState(0);
+  const [findFocusRequestId, setFindFocusRequestId] = useState(0);
   const [active, setActive] = useState(latest?.recipients[0] ?? 0);
   const [picker, setPicker] = useState<"members" | "model" | null>(null);
   const editingMember = !!input || audience !== null || picker === "model";
@@ -304,6 +313,10 @@ export function DiscussionComposer({
     setResponse(value?.length === 1 && next !== "share" ? "normal" : next);
     setError(null);
     setShares([]);
+    if (findOpen) {
+      setFindActiveIndex(0);
+      setFindNavigationId((count) => count + 1);
+    }
   };
   const address = (index: number) => {
     if (!eligible.includes(index)) return;
@@ -538,7 +551,15 @@ export function DiscussionComposer({
     return result._tag === "Success";
   };
   useImperativeHandle(controls, () => ({
-    find: () => setSearch(""),
+    find: () => {
+      if (!run) return;
+      onFindOpenChange(true);
+      setFindFocusRequestId((count) => count + 1);
+      if (findQuery.trim().length > 0) setFindNavigationId((count) => count + 1);
+    },
+    closeFind: () => {
+      onFindOpenChange(false);
+    },
     editor: () => composerRef.current,
     addPreview: (annotation, image) => {
       const store = useComposerDraftStore.getState();
@@ -675,19 +696,14 @@ export function DiscussionComposer({
     setSharing(null);
   };
   const scopedTimeline = discussionViewItems(timeline, audience, members.length);
-  const visible = search?.trim()
-    ? discussionSearchItems(scopedTimeline, sources, search)
-    : scopedTimeline;
-  const otherMatches = search?.trim()
-    ? discussionSearchItems(timeline, sources, search).filter((row) => !visible.includes(row))
-    : [];
-  const otherScopeCounts = [
-    ...new Set(otherMatches.map(({ message }) => discussionScope(message, members.length))),
-  ].map((scope) => ({
-    audience: scope === "public" ? null : scope.split(",").map(Number),
-    count: otherMatches.filter(({ message }) => discussionScope(message, members.length) === scope)
-      .length,
-  }));
+  const findResult =
+    findOpen && run
+      ? discussionFindResult(timeline, sources, audience, members.length, findQuery)
+      : EMPTY_DISCUSSION_FIND_RESULT;
+  const findMatchCount = findResult.matches.length;
+  const clampedFindActiveIndex =
+    findMatchCount > 0 ? Math.min(findActiveIndex, findMatchCount - 1) : 0;
+  const activeFindMatch = findResult.matches[clampedFindActiveIndex] ?? null;
   const speakerNames = speakers.map((i) => members[i]?.name).join(", ");
   const statusText =
     response === "share"
@@ -720,51 +736,45 @@ export function DiscussionComposer({
           onConfirm={chooseShare}
         />
       ) : null}
-      {search !== null ? (
-        <div className="mx-auto w-full min-w-0 max-w-(--chat-content-max-width) px-3 py-1 sm:px-6">
-          <div className="flex items-center gap-2">
-            <Input
-              autoFocus
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Escape") setSearch(null);
-              }}
-              placeholder={gt`Find in discussion`}
-            />
-            <Button
-              size="icon-xs"
-              variant="ghost"
-              aria-label={gt`Close`}
-              onClick={() => setSearch(null)}
-            >
-              <XIcon />
-            </Button>
-          </div>
-          {otherMatches.length ? (
-            <div className="flex flex-wrap items-center gap-1 pt-1 text-xs text-muted-foreground">
-              <T>Matches in other views</T>
-              {otherScopeCounts.map(({ audience: branch, count }) => (
-                <Button
-                  key={branch?.join(",") ?? "public"}
-                  size="xs"
-                  variant="ghost-muted"
-                  onClick={() => changeAudience(branch)}
-                >
-                  {branch ? <LockKeyholeIcon /> : null}{" "}
-                  {branch ? branch.map((i) => members[i]?.name).join(", ") : gt`Everyone`} ({count})
-                </Button>
-              ))}
-            </div>
-          ) : null}
-        </div>
+      {run ? (
+        <DiscussionFindBar
+          open={findOpen}
+          query={findQuery}
+          matchCount={findMatchCount}
+          activeIndex={clampedFindActiveIndex}
+          navigationId={findNavigationId}
+          focusRequestId={findFocusRequestId}
+          onQueryChange={(nextQuery) => {
+            setFindQuery(nextQuery);
+            setFindActiveIndex(0);
+            setFindNavigationId((count) => count + 1);
+          }}
+          onNext={() => {
+            if (findMatchCount === 0) return;
+            setFindActiveIndex(stepThreadFindIndex(clampedFindActiveIndex, findMatchCount, 1));
+            setFindNavigationId((count) => count + 1);
+          }}
+          onPrevious={() => {
+            if (findMatchCount === 0) return;
+            setFindActiveIndex(stepThreadFindIndex(clampedFindActiveIndex, findMatchCount, -1));
+            setFindNavigationId((count) => count + 1);
+          }}
+          onClose={() => {
+            onFindOpenChange(false);
+            composerRef.current?.focusAtEnd();
+          }}
+          otherViews={findResult.otherViews}
+          members={members}
+          onSelectAudience={(branch) => changeAudience(branch)}
+        />
       ) : null}
       {data ? (
         <DiscussionMessages
           environmentId={environmentId}
+          detailsThreadRef={detailsHost?.threadRef ?? null}
           jumpToEnd={jumpToEnd}
           data={data}
-          timeline={visible}
+          timeline={scopedTimeline}
           viewTimeline={scopedTimeline}
           allTimeline={timeline}
           sources={sources}
@@ -778,15 +788,17 @@ export function DiscussionComposer({
           onReply={(index) => changeAudience([index], "normal")}
           audience={audience}
           onViewAudience={(value) => changeAudience(value)}
-          onMemberModel={(index) => {
-            setActive(index);
-            setPicker("model");
-          }}
+          findOpen={findOpen && !!run}
+          findQuery={findQuery}
+          activeFindMatch={activeFindMatch}
+          findNavigationId={findNavigationId}
         />
       ) : null}
       {ended || run?.status === "paused" ? (
-        <div className="mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) items-center justify-between px-3 py-4 text-sm text-muted-foreground sm:px-6">
-          <span role="status">{run?.detail ?? gt`Stopped`}</span>
+        <div className="chat-composer-lane w-full shrink-0">
+          <div className="mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) items-center justify-between py-4 text-sm text-muted-foreground">
+            <span role="status">{run?.detail ?? gt`Stopped`}</span>
+          </div>
         </div>
       ) : (
         <>
@@ -794,13 +806,15 @@ export function DiscussionComposer({
           <div
             className={
               input
-                ? "mx-auto w-full min-w-0 max-w-(--chat-content-max-width) shrink-0 px-3 pb-4 pt-2 sm:px-6"
-                : "flex min-h-0 flex-1 overflow-y-auto px-3 sm:px-6"
+                ? "chat-composer-lane w-full shrink-0 pb-4 pt-2"
+                : "chat-composer-lane flex min-h-0 flex-1 overflow-y-auto"
             }
           >
             <div
               className={
-                input ? "contents" : "m-auto w-full min-w-0 max-w-(--chat-content-max-width) py-6"
+                input
+                  ? "mx-auto w-full min-w-0 max-w-(--chat-content-max-width)"
+                  : "m-auto w-full min-w-0 max-w-(--chat-content-max-width) py-6"
               }
             >
               {!input ? (
@@ -840,16 +854,6 @@ export function DiscussionComposer({
                 >
                   {statusText}
                 </span>
-                {run ? (
-                  <Button
-                    size="icon-xs"
-                    variant="ghost-muted"
-                    aria-label={gt`Find in discussion`}
-                    onClick={() => setSearch(search === null ? "" : null)}
-                  >
-                    <SearchIcon />
-                  </Button>
-                ) : null}
               </div>
               {shares.length ? (
                 <div className="mb-2 max-h-44 overflow-auto rounded-lg border px-3 py-2">
@@ -880,14 +884,18 @@ export function DiscussionComposer({
                       </Button>
                     </div>
                   </div>
-                  {sharePreview.map((source) => (
-                    <details key={source.id} className="border-l-2 pl-2">
-                      <summary className="cursor-pointer truncate text-xs">
-                        {source.author ?? gt`You`} · {source.text.slice(0, 70)}
-                      </summary>
-                      <SourcePreview source={source} />
-                    </details>
-                  ))}
+                  {sharePreview.map((source) => {
+                    const summary = discussionPlainSummary(source.text);
+                    return (
+                      <details key={source.id} className="border-l-2 pl-2">
+                        <summary className="cursor-pointer truncate text-xs">
+                          {source.author ?? gt`You`} · {summary.slice(0, 60)}
+                          {summary.length > 60 ? "…" : null}
+                        </summary>
+                        <SourcePreview source={source} />
+                      </details>
+                    );
+                  })}
                 </div>
               ) : null}
               <ComposerSurface.Shell>
@@ -998,6 +1006,28 @@ export function DiscussionComposer({
           </div>
         </>
       )}
+      {detailsHost ? (
+        <DiscussionDetailsPanel
+          host={detailsHost}
+          environmentId={environmentId}
+          gitCwd={gitCwd ?? null}
+          baseRef={input?.baseRef ?? baseRef}
+          members={members}
+          selections={selections}
+          providers={providers}
+          options={options}
+          timeline={timeline}
+          runActive={!!run && !ended}
+          canEditModels={!ended && !busy && run?.status !== "paused"}
+          audience={audience}
+          onViewAudience={(value) => changeAudience(value)}
+          onMemberModel={(index) => {
+            setActive(index);
+            setPicker("model");
+          }}
+          onChooseMembers={!input ? () => setPicker("members") : undefined}
+        />
+      ) : null}
     </>
   );
 }

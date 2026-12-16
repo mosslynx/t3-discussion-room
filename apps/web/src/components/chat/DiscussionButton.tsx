@@ -1,11 +1,13 @@
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import { useGT } from "gt-react";
 import { MessagesSquareIcon } from "lucide-react";
-import type { ReactNode, RefObject } from "react";
+import type { ComponentProps, ReactNode, RefObject } from "react";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { Button } from "../ui/button";
+import { ChatCanvas } from "./ChatCanvas";
 import type { ChatComposerHandle, ChatComposerProps } from "./ChatComposer";
 import DiscussionChat from "./DiscussionChat";
+import type { DiscussionDetailsHostProps } from "./DiscussionDetailsPanel";
 
 export interface DiscussionState {
   readonly threadKey: string;
@@ -16,6 +18,7 @@ export interface DiscussionState {
 
 export interface DiscussionHandle {
   find: () => void;
+  closeFind: () => void;
   editor: () => ChatComposerHandle | null;
   addPreview: (
     annotation: ReturnType<ChatComposerHandle["getSendContext"]>["previewAnnotations"][number],
@@ -35,6 +38,9 @@ export interface DiscussionProps {
   readonly providers: ReadonlyArray<ProviderInstanceEntry>;
   readonly state: DiscussionState;
   readonly onRunChange: (runId: string | null) => void;
+  readonly detailsHost: DiscussionDetailsHostProps | null;
+  readonly findOpen: boolean;
+  readonly onFindOpenChange: (open: boolean) => void;
 }
 
 export function DiscussionButton({ open, onClick }: { open: boolean; onClick: () => void }) {
@@ -55,14 +61,26 @@ export function DiscussionButton({ open, onClick }: { open: boolean; onClick: ()
 
 export function ChatBody({
   discussion,
+  canvas,
   children,
 }: {
   discussion: DiscussionProps | null;
+  canvas?: Omit<ComponentProps<typeof ChatCanvas>, "children"> | undefined;
   children: ReactNode;
 }) {
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1">
-      {discussion ? <DiscussionChat key={discussion.state.threadKey} {...discussion} /> : children}
+      {discussion ? (
+        canvas ? (
+          <ChatCanvas {...canvas}>
+            <DiscussionChat key={discussion.state.threadKey} {...discussion} />
+          </ChatCanvas>
+        ) : (
+          <DiscussionChat key={discussion.state.threadKey} {...discussion} />
+        )
+      ) : (
+        children
+      )}
     </div>
   );
 }

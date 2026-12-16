@@ -2446,6 +2446,7 @@ export default function ChatView(props: ChatViewProps) {
       : null;
   const canvasPreview = useThreadPreviewCanvasSource(activeThreadRef, shownPreviewMiniPlayer);
   const detailsCardThread = embedded ? null : activeThreadRef;
+  const effectiveCanvasPreview = openDiscussion ? null : canvasPreview;
   const threadPanelInlineOpen = useRightPanelStore((state) =>
     selectThreadPanelOpen(state.threadPanelVisibilityByThreadKey, detailsCardThread, "inline"),
   );
@@ -2458,7 +2459,7 @@ export default function ChatView(props: ChatViewProps) {
         measurements: selectCanvasMeasurements(state, rightPanelOpen),
         detailsCardMeasurement: state.detailsCardMeasurement,
         threadRef: detailsCardThread,
-        preview: canvasPreview,
+        preview: effectiveCanvasPreview,
         detailsCardInlineOpen: threadPanelInlineOpen,
       }).detailsCardMode,
   );
@@ -3356,7 +3357,26 @@ export default function ChatView(props: ChatViewProps) {
     : EMPTY_PROVIDER_SKILLS;
   const threadFindEnabled = isServerThread && serverConfig?.threadFind === true;
   const isThreadFindActive = useThreadFindOpen(activeThreadRef, threadFindEnabled);
+  const discussionFindKey = openDiscussion?.runId
+    ? `${routeThreadKey}:${openDiscussion.runId}`
+    : null;
+  const [discussionFindOpenKey, setDiscussionFindOpenKey] = useState<string | null>(null);
+  const discussionFindOpen =
+    discussionFindKey !== null && discussionFindOpenKey === discussionFindKey;
+  const setDiscussionFindOpen = (open: boolean) => {
+    setDiscussionFindOpenKey(open && discussionFindKey !== null ? discussionFindKey : null);
+  };
+  const setDiscussionFindOpenStable = useStableCallback(setDiscussionFindOpen);
+  const openDiscussionFind = () => {
+    if (!openDiscussion?.runId) return;
+    discussionControls.current?.find();
+  };
+  const openDiscussionFindStable = useStableCallback(openDiscussionFind);
   const openThreadFindStable = useStableCallback((threadRef: ScopedThreadRef) => {
+    if (openDiscussion?.runId) {
+      discussionControls.current?.find();
+      return;
+    }
     if (threadFindEnabled && scopedThreadKey(threadRef) === activeThreadKey) {
       openThreadFind(activeThreadKey);
     }
@@ -3375,10 +3395,15 @@ export default function ChatView(props: ChatViewProps) {
     keybindings,
     scriptKeybindings,
     getShortcutContext,
-    threadFindActive: isThreadFindActive,
+    threadFindActive: openDiscussion ? discussionFindOpen : isThreadFindActive,
     composerRef,
     branchToolbarRef,
     closeThreadFind: () => {
+      if (openDiscussion) {
+        discussionControls.current?.closeFind();
+        discussionControls.current?.editor()?.focusAtEnd();
+        return;
+      }
       if (activeThreadKey !== null) closeThreadFindIn(activeThreadKey);
       focusComposerStable();
     },
@@ -3402,6 +3427,7 @@ export default function ChatView(props: ChatViewProps) {
       },
       "chat.find": () => {
         if (openDiscussion) {
+          if (!openDiscussion.runId) return false;
           discussionControls.current?.find();
           return true;
         }
@@ -4351,6 +4377,8 @@ export default function ChatView(props: ChatViewProps) {
                     environmentId={environmentId}
                     runId={openDiscussion.runId}
                     onRunChange={changeDiscussion}
+                    onFind={openDiscussion.runId ? openDiscussionFindStable : undefined}
+                    findShortcutLabel={shortcutLabelForCommand(keybindings, "chat.find")}
                   />
                 ) : null
               }
@@ -4415,7 +4443,7 @@ export default function ChatView(props: ChatViewProps) {
               {...(activeDraftLogicalProjectKey
                 ? { onOpenProjectSettings: handleOpenDraftProjectSettingsStable }
                 : {})}
-              {...(threadFindEnabled && !openDiscussion
+              {...(openDiscussion?.runId || threadFindEnabled
                 ? { onFindInThread: openThreadFindStable }
                 : {})}
             />
@@ -4423,6 +4451,18 @@ export default function ChatView(props: ChatViewProps) {
         )}
 
         <ChatBody
+          canvas={
+            openDiscussion && discussionProject
+              ? {
+                  store: chatCanvasStore,
+                  rightPanelOpen,
+                  threadRef: detailsCardThread,
+                  preview: null,
+                  detailsCardTopInset: discussionFindOpen ? THREAD_FIND_BAR_RESERVED_HEIGHT : 0,
+                  composerOverlayElement: null,
+                }
+              : undefined
+          }
           discussion={
             openDiscussion && discussionProject
               ? {
@@ -4435,6 +4475,31 @@ export default function ChatView(props: ChatViewProps) {
                   baseRef: gitStatusQuery.data?.headSha ?? null,
                   providers: providerInstanceEntries,
                   onRunChange: changeDiscussion,
+                  findOpen: discussionFindOpen,
+                  onFindOpenChange: setDiscussionFindOpenStable,
+                  detailsHost: detailsCardThread
+                    ? {
+                        threadRef: detailsCardThread,
+                        anchor: threadPanelPopoverAnchorRef,
+                        handle: threadPanelPopoverHandle,
+                        keybindings,
+                        availableEditors,
+                        showOpenInPicker,
+                        openInShortcutEnabled: !(
+                          rightPanelOpen &&
+                          renderedRightPanelSurface?.kind === "file" &&
+                          renderedRightPanelSurface.attachment === undefined
+                        ),
+                        activeProjectScripts: activeProject ? activeProjectScripts : undefined,
+                        preferredScriptId: activeProject
+                          ? (lastInvokedScriptByProjectId[activeProject.id] ?? null)
+                          : null,
+                        onRunProjectScript: runProjectScriptStable,
+                        onAddProjectScript: saveProjectScriptStable,
+                        onUpdateProjectScript: updateProjectScriptStable,
+                        onDeleteProjectScript: deleteProjectScriptStable,
+                      }
+                    : null,
                 }
               : null
           }

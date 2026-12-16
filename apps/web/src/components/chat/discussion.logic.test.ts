@@ -13,7 +13,10 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   DISCUSSION_NEW_PARAM,
   collectSidebarDiscussions,
+  discussionFindResult,
+  discussionFindRevealTargets,
   discussionInput,
+  discussionMemberSummaries,
   discussionMentionedSkills,
   discussionMentions,
   discussionRunProjectId,
@@ -27,6 +30,7 @@ import {
   interleaveSidebarEntries,
   mergeSidebarSearchResults,
   parseDiscussionSearchParam,
+  resolveDiscussionCompareLayout,
   searchSidebarDiscussions,
   selectDiscussionSearchParam,
   shareSelection,
@@ -46,6 +50,7 @@ import {
   discussionDisplayTitle,
   validateChatDiscussionSearch,
 } from "./discussion.logic";
+import { DETAILS_CARD_CLEARANCE } from "./chatCanvasLayout";
 
 const codex = { instanceId: ProviderInstanceId.make("codex"), model: "a" };
 const agy = { instanceId: ProviderInstanceId.make("agy"), model: "b" };
@@ -454,6 +459,207 @@ describe("multi-agent discussion", () => {
       step("second-1", "b", "B2"),
     ]);
     expect(all.second.map((row) => row.step?.result)).toEqual([undefined, "B2", undefined]);
+  });
+
+  it("indexes in-page find matches across questions and replies, counts cross-view hits, and computes auto-expand targets", () => {
+    const models = participants.map(({ model }) => ({ model }));
+    const base = { models, automatic: false, quotes: [] as string[] };
+    const timeline = discussionTimeline(
+      {
+        ...input,
+        mode: "chat",
+        question: "Compare SQLite and Postgres",
+        chat: { ...base, visibility: "public", recipients: [0, 1] },
+      },
+      [
+        step("reply-0-0-0", "t-0", "Use **SQLite** for local speed"),
+        step("reply-0-0-1", "t-1", "[[PASS]]"),
+        step("message-1", null, {
+          ...base,
+          visibility: "independent",
+          recipients: [0, 1],
+          question: "Independent check",
+        }),
+        step("reply-1-0-0", "t-0", "No mention here"),
+        step("reply-1-0-1", "t-1", "Hidden `sqlite` details inside independent card"),
+        step("message-2", null, {
+          ...base,
+          visibility: "single",
+          recipients: [1],
+          question: "Private sqlite question",
+        }),
+        step("reply-2-0-1", "t-1", "Private SQLITE reply"),
+        step("message-3", null, {
+          ...base,
+          visibility: "group",
+          audience: [0, 2],
+          recipients: [0, 2],
+          question: "Group topic",
+        }),
+        step("reply-3-0-2", "t-2", "Group sqlite note"),
+      ],
+    );
+    const sources = discussionSources(timeline, input.participants);
+
+    expect(discussionFindResult(timeline, sources, null, 3, "   ")).toEqual({
+      matches: [],
+      otherViews: [],
+    });
+
+    const publicFind = discussionFindResult(timeline, sources, null, 3, "SQLITE");
+    expect(
+      publicFind.matches.map((match) => ({
+        id: match.id,
+        turn: match.turn,
+        kind: match.kind,
+        isIndependent: match.isIndependent,
+      })),
+    ).toEqual([
+      { id: "message-0", turn: 0, kind: "question", isIndependent: false },
+      { id: "reply-0-0-0", turn: 0, kind: "reply", isIndependent: false },
+      { id: "reply-1-0-1", turn: 1, kind: "reply", isIndependent: true },
+    ]);
+    expect(publicFind.otherViews).toEqual([
+      { scope: "1", audience: [1], count: 2 },
+      { scope: "0,2", audience: [0, 2], count: 1 },
+    ]);
+
+    expect(discussionFindRevealTargets(publicFind.matches[0]!)).toEqual({
+      expandCardTurn: null,
+      expandReplyName: null,
+    });
+    expect(discussionFindRevealTargets(publicFind.matches[2]!)).toEqual({
+      expandCardTurn: 1,
+      expandReplyName: "reply-1-0-1",
+    });
+    expect(discussionFindRevealTargets(null)).toEqual({
+      expandCardTurn: null,
+      expandReplyName: null,
+    });
+
+    const privateFind = discussionFindResult(timeline, sources, [1], 3, "sqlite");
+    expect(privateFind.matches.map((match) => match.id)).toEqual(["message-2", "reply-2-0-1"]);
+    expect(privateFind.otherViews).toEqual([
+      { scope: "public", audience: null, count: 3 },
+      { scope: "0,2", audience: [0, 2], count: 1 },
+    ]);
+  });
+
+  it("summarizes member statuses, latest thread refs, and live model selections", () => {
+    const models = participants.map(({ model }) => ({ model }));
+    const timeline = discussionTimeline(
+      {
+        ...input,
+        mode: "chat",
+        chat: { visibility: "public", recipients: [0, 1, 2], automatic: false, quotes: [] },
+      },
+      [
+        { ...step("reply-0-0-0", "thread-a", "done"), environmentId: "remote-env" },
+        { ...step("reply-0-0-1", "thread-b", null), status: "running" },
+        { ...step("reply-0-0-2", null, null), status: "failed" },
+        step("message-1", null, {
+          visibility: "public",
+          recipients: [0],
+          automatic: false,
+          quotes: [],
+          question: "follow-up",
+          models,
+        }),
+        { ...step("reply-1-0-0", null, null), status: "failed" },
+      ],
+    );
+    const updatedSelections = [
+      { ...codex, model: "gpt-5.4" },
+      agy,
+      { ...other, options: [{ id: "effort", value: "high" }] },
+    ];
+    const summaries = discussionMemberSummaries(
+      timeline,
+      input.participants,
+      updatedSelections,
+      EnvironmentId.make("local-env"),
+      true,
+    );
+    expect(summaries).toEqual([
+      {
+        index: 0,
+        name: "Codex",
+        instanceId: codex.instanceId,
+        model: "gpt-5.4",
+        options: undefined,
+        status: "failed",
+        threadRef: { environmentId: "remote-env", threadId: "thread-a" },
+      },
+      {
+        index: 1,
+        name: "AGY",
+        instanceId: agy.instanceId,
+        model: "b",
+        options: undefined,
+        status: "running",
+        threadRef: { environmentId: "local-env", threadId: "thread-b" },
+      },
+      {
+        index: 2,
+        name: "Codex (2)",
+        instanceId: other.instanceId,
+        model: "c",
+        options: [{ id: "effort", value: "high" }],
+        status: "failed",
+        threadRef: null,
+      },
+    ]);
+  });
+
+  it("keeps side-by-side compare cards clear of the inline details card across viewports", () => {
+    const narrow = resolveDiscussionCompareLayout({
+      containerWidth: 900,
+      lanePadding: 48,
+      chatLeft: 66,
+      chatWidth: 768,
+      chatInsetStart: 0,
+      inlineDetailsCardX: null,
+    });
+    expect(narrow).toEqual({ marginInlineStart: 0, maxWidth: 804 });
+
+    const desktop1360 = resolveDiscussionCompareLayout({
+      containerWidth: 1360,
+      lanePadding: 48,
+      chatLeft: 268,
+      chatWidth: 768,
+      chatInsetStart: 0,
+      inlineDetailsCardX: 1068,
+    });
+    expect(desktop1360).toEqual({ marginInlineStart: 0, maxWidth: 988 });
+    expect(48 + desktop1360!.marginInlineStart + desktop1360!.maxWidth).toBeLessThanOrEqual(
+      1068 - DETAILS_CARD_CLEARANCE,
+    );
+
+    const desktop1440 = resolveDiscussionCompareLayout({
+      containerWidth: 1440,
+      lanePadding: 48,
+      chatLeft: 336,
+      chatWidth: 768,
+      chatInsetStart: 0,
+      inlineDetailsCardX: 1148,
+    });
+    expect(desktop1440).toEqual({ marginInlineStart: 0, maxWidth: 1068 });
+    expect(48 + desktop1440!.marginInlineStart + desktop1440!.maxWidth).toBeLessThanOrEqual(
+      1148 - DETAILS_CARD_CLEARANCE,
+    );
+
+    const desktop1920 = resolveDiscussionCompareLayout({
+      containerWidth: 1920,
+      lanePadding: 48,
+      chatLeft: 576,
+      chatWidth: 768,
+      chatInsetStart: 0,
+      inlineDetailsCardX: 1628,
+    });
+    expect(desktop1920).toEqual({ marginInlineStart: 336, maxWidth: 1152 });
+    expect(48 + desktop1920!.marginInlineStart + desktop1920!.maxWidth).toBeLessThanOrEqual(
+      1628 - DETAILS_CARD_CLEARANCE,
+    );
   });
 });
 

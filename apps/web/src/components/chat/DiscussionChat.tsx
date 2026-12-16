@@ -2,15 +2,16 @@ import { Link } from "@tanstack/react-router";
 import { DISCUSSION_WORKFLOW } from "@t3tools/contracts";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { T, useGT } from "gt-react";
-import { ChevronDownIcon, PlusIcon, ArrowUpRightIcon } from "lucide-react";
+import { ChevronDownIcon, PlusIcon, ArrowUpRightIcon, SearchIcon } from "lucide-react";
 
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 
-import { Menu, MenuItem, MenuPopup, MenuTrigger, MenuSeparator } from "../ui/menu";
+import { Menu, MenuItem, MenuPopup, MenuTrigger, MenuSeparator, MenuShortcut } from "../ui/menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import type { DiscussionProps } from "./DiscussionButton";
 import { DiscussionComposer } from "./DiscussionComposer";
+import { DiscussionDetailsPanel } from "./DiscussionDetailsPanel";
 import { DiscussionRounds } from "./DiscussionRounds";
 import { discussionDisplayTitle, recentDiscussions } from "./discussion.logic";
 
@@ -19,7 +20,13 @@ export function DiscussionTitle({
   project,
   runId,
   onRunChange,
-}: Pick<DiscussionProps, "project" | "environmentId" | "onRunChange"> & { runId: string | null }) {
+  onFind,
+  findShortcutLabel,
+}: Pick<DiscussionProps, "project" | "environmentId" | "onRunChange"> & {
+  runId: string | null;
+  onFind?: (() => void) | undefined;
+  findShortcutLabel?: string | null | undefined;
+}) {
   const gt = useGT();
   const live = useEnvironmentQuery(serverEnvironment.workflowsLive({ environmentId, input: {} }));
   const recent = recentDiscussions(live.data?.runs ?? [], project);
@@ -54,6 +61,13 @@ export function DiscussionTitle({
           <PlusIcon />
           <T>New discussion</T>
         </MenuItem>
+        {onFind ? (
+          <MenuItem onClick={onFind}>
+            <SearchIcon />
+            <T>Find in discussion</T>
+            {findShortcutLabel ? <MenuShortcut>{findShortcutLabel}</MenuShortcut> : null}
+          </MenuItem>
+        ) : null}
         {runId ? (
           <MenuItem render={<Link to="/workflows" search={{ env: environmentId, run: runId }} />}>
             <ArrowUpRightIcon />
@@ -89,34 +103,64 @@ export default function DiscussionChat(props: DiscussionProps) {
     (item) => item.name === DISCUSSION_WORKFLOW && item.version === 1,
   );
   const data = detail.data;
+  const fallbackDetailsPanel =
+    props.detailsHost && (runId === null ? false : !data || data.discussion?.mode !== "chat") ? (
+      <DiscussionDetailsPanel
+        host={props.detailsHost}
+        environmentId={environmentId}
+        gitCwd={props.gitCwd ?? null}
+        baseRef={data?.discussion?.baseRef ?? props.baseRef}
+        members={data?.discussion?.participants ?? []}
+        selections={[]}
+        providers={props.providers}
+        options={new Map()}
+        timeline={[]}
+        runActive={data ? data.run.endedAt === null : false}
+        canEditModels={false}
+        audience={null}
+        onViewAudience={() => {}}
+        onMemberModel={() => {}}
+      />
+    ) : null;
   return (
     <section
       aria-label={gt`Multi-agent discussion`}
-      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+      className="flex min-h-0 min-w-0 flex-1 flex-col"
     >
       {live.error || detail.error ? (
-        <p role="alert" className="px-3 text-sm text-destructive sm:px-6">
-          {live.error ?? detail.error}
-        </p>
+        <div className="chat-composer-lane w-full shrink-0">
+          <p
+            role="alert"
+            className="mx-auto w-full max-w-(--chat-content-max-width) text-sm text-destructive"
+          >
+            {live.error ?? detail.error}
+          </p>
+        </div>
       ) : null}
       {runId && !data ? (
         detail.error ? null : (
-          <p role="status" className="px-3 sm:px-6">
-            <T>Loading…</T>
-          </p>
+          <div className="chat-composer-lane w-full">
+            <p role="status" className="mx-auto w-full max-w-(--chat-content-max-width) py-4">
+              <T>Loading…</T>
+            </p>
+          </div>
         )
       ) : data && (!data.discussion || data.discussion.project !== project) ? (
-        <p role="alert" className="px-3 sm:px-6">
-          <T>This server doesn’t support discussions.</T>
-        </p>
+        <div className="chat-composer-lane w-full">
+          <p role="alert" className="mx-auto w-full max-w-(--chat-content-max-width) py-4">
+            <T>This server doesn’t support discussions.</T>
+          </p>
+        </div>
       ) : data && data.discussion?.mode !== "chat" ? (
-        <div className="mx-auto flex min-h-0 w-full max-w-(--chat-content-max-width) flex-1 flex-col px-3 sm:px-6">
-          <DiscussionRounds
-            key={runId}
-            data={data}
-            environmentId={environmentId}
-            onBack={() => onRunChange(null)}
-          />
+        <div className="chat-composer-lane flex min-h-0 w-full flex-1 flex-col">
+          <div className="mx-auto flex min-h-0 w-full max-w-(--chat-content-max-width) flex-1 flex-col">
+            <DiscussionRounds
+              key={runId}
+              data={data}
+              environmentId={environmentId}
+              onBack={() => onRunChange(null)}
+            />
+          </div>
         </div>
       ) : (
         <DiscussionComposer
@@ -127,6 +171,7 @@ export default function DiscussionChat(props: DiscussionProps) {
           refresh={detail.refresh}
         />
       )}
+      {fallbackDetailsPanel}
     </section>
   );
 }
