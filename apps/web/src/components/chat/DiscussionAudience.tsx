@@ -49,7 +49,7 @@ export function DiscussionAudience({
         }
       >
         <AtSignIcon />
-        <span className="max-w-24 truncate sm:max-w-44">
+        <span className="max-w-20 truncate @md/composer-surface:max-w-36 @lg/composer-surface:max-w-44">
           {recipients.length === members.length && names.length > 28
             ? gt`Everyone`
             : names || gt`Who should respond?`}

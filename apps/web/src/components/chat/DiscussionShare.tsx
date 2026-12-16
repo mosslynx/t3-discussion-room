@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { T, useGT } from "gt-react";
 import { UsersIcon, LockKeyholeIcon, ChevronDownIcon, PaperclipIcon } from "lucide-react";
+import type { ProviderInstanceEntry } from "../../providerInstances";
 import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
 import {
@@ -14,6 +15,7 @@ import {
 } from "../ui/dialog";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { shareSelection, type DiscussionSource } from "./discussion.logic";
+import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 
 export type Audience = readonly number[] | null;
 export type ResponseMode = "normal" | "independent" | "free" | "share";
@@ -353,6 +355,92 @@ export function DiscussionShare({
             }
           >
             <T>Add to draft</T>
+          </Button>
+        </DialogFooter>
+      </DialogPopup>
+    </Dialog>
+  );
+}
+
+export function DiscussionSideChatDialog({
+  members,
+  providers,
+  onCancel,
+  onConfirm,
+}: {
+  readonly members: ReadonlyArray<{ readonly name: string; readonly instanceId: string }>;
+  readonly providers: ReadonlyArray<ProviderInstanceEntry>;
+  readonly onCancel: () => void;
+  readonly onConfirm: (audience: Audience) => void;
+}) {
+  const gt = useGT();
+  const [selected, setSelected] = useState<number[]>([]);
+  const toggleIndex = (index: number, checked: boolean) => {
+    setSelected((previous) =>
+      checked
+        ? [...new Set([...previous, index])].sort((a, b) => a - b)
+        : previous.filter((value) => value !== index),
+    );
+  };
+  const confirmLabel =
+    selected.length === 0
+      ? gt`Start side chat`
+      : selected.length === 1
+        ? gt`Start private chat`
+        : selected.length === members.length
+          ? gt`Open public discussion`
+          : gt`Start group discussion`;
+
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) onCancel();
+      }}
+    >
+      <DialogPopup className="max-w-sm">
+        <DialogHeader>
+          <DialogTitle>
+            <T>New side chat</T>
+          </DialogTitle>
+          <DialogDescription>
+            <T>Pick 1 member for a private chat, or 2+ for a group.</T>
+          </DialogDescription>
+        </DialogHeader>
+        <DialogPanel>
+          <div className="grid gap-2 text-sm">
+            {members.map((member, index) => {
+              const provider = providers.find((item) => item.instanceId === member.instanceId);
+              return (
+                <label key={member.name} className="flex cursor-pointer items-center gap-2">
+                  <Checkbox
+                    checked={selected.includes(index)}
+                    onCheckedChange={(checked) => toggleIndex(index, checked === true)}
+                  />
+                  {provider ? (
+                    <ProviderInstanceIcon
+                      {...provider}
+                      className="size-4 shrink-0"
+                      iconClassName="size-4"
+                    />
+                  ) : null}
+                  <span className="min-w-0 truncate" dir="auto">
+                    {member.name}
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+        </DialogPanel>
+        <DialogFooter>
+          <Button variant="ghost" onClick={onCancel}>
+            <T>Cancel</T>
+          </Button>
+          <Button
+            disabled={selected.length === 0}
+            onClick={() => onConfirm(selected.length === members.length ? null : selected)}
+          >
+            {confirmLabel}
           </Button>
         </DialogFooter>
       </DialogPopup>

@@ -48,6 +48,10 @@ interface ComposerPrimaryActionsProps {
   pendingAction: PendingActionState | null;
   isRunning: boolean;
   interruptOnSend?: boolean;
+  /** When true, active-turn alternate send stops the current turn and sends immediately (e.g. discussions). */
+  alternateInterruptOnSend?: boolean;
+  /** When true, a follow-up is already queued and normal send must not silently overwrite it. */
+  queueOccupied?: boolean;
   canInterrupt: boolean;
   runId?: string | null;
   followUpBehavior?: "queue" | "steer";
@@ -67,6 +71,7 @@ interface ComposerPrimaryActionsProps {
   preserveComposerFocusOnPointerDown?: boolean;
   isEditingQueuedMessage?: boolean;
   onSubmitMessage?: MouseEventHandler<HTMLButtonElement>;
+  onInterruptSend?: (() => void) | undefined;
   onResume?: () => void;
   onPreviousPendingQuestion: () => void;
   onInterrupt: () => void;
@@ -283,6 +288,8 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   pendingAction,
   isRunning,
   interruptOnSend = false,
+  alternateInterruptOnSend = false,
+  queueOccupied = false,
   canInterrupt,
   runId = null,
   followUpBehavior = "steer",
@@ -300,6 +307,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   preserveComposerFocusOnPointerDown = false,
   isEditingQueuedMessage = false,
   onSubmitMessage,
+  onInterruptSend,
   onResume,
   onPreviousPendingQuestion,
   onInterrupt,
@@ -444,10 +452,14 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
       ? gt`Update queued message`
       : compactsBeforeSend
         ? gt`Compact and send`
-        : isRunning && interruptOnSend
-          ? gt`Stop and send`
+        : isRunning && (interruptOnSend || (alternateInterruptOnSend && !isQueuing))
+          ? queueOccupied
+            ? gt`Stop and replace queued message`
+            : gt`Stop and send`
           : isQueuing
-            ? gt`Queue message`
+            ? queueOccupied
+              ? gt`Message already queued`
+              : gt`Queue message`
             : isRunning
               ? gt`Steer message`
               : gt`Submit message`;
@@ -464,8 +476,15 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
               : gt`Submitting message`
             : null));
   const modifier = isMacPlatform(navigator.platform) ? "⌘" : "Ctrl";
-  const dispatchTooltip =
-    alternateAction === "queue"
+  const dispatchTooltip = alternateInterruptOnSend
+    ? queueOccupied
+      ? alternateShortcutLabel
+        ? gt`A message is already queued. ${{ modifier }}-click or ${{ shortcut: alternateShortcutLabel }} to stop and replace it now`
+        : gt`A message is already queued. ${{ modifier }}-click to stop and replace it now`
+      : alternateShortcutLabel
+        ? gt`Click to queue after this round, ${{ modifier }}-click or ${{ shortcut: alternateShortcutLabel }} to stop and send now`
+        : gt`Click to queue after this round, ${{ modifier }}-click to stop and send now`
+    : alternateAction === "queue"
       ? alternateShortcutLabel
         ? gt`Click to steer, ${{ modifier }}-click or ${{ shortcut: alternateShortcutLabel }} to queue`
         : gt`Click to steer, ${{ modifier }}-click to queue`
@@ -481,6 +500,41 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
         : submitLabel);
 
   const isBusyOrHeld = isSendBusy || isSendHeld;
+  const interruptSendAction =
+    alternateInterruptOnSend &&
+    isRunning &&
+    hasSendableContent &&
+    !isEditingQueuedMessage &&
+    !showResume &&
+    onInterruptSend ? (
+      <SharedTooltipTrigger
+        render={
+          <Button
+            size="icon-xs"
+            variant="ghost-muted"
+            {...pointerFocusProps}
+            disabled={isBusyOrHeld || isSendDisabled || isEnvironmentUnavailable}
+            aria-label={queueOccupied ? gt`Stop and replace queued message` : gt`Stop and send now`}
+            onClick={(event) => {
+              event.preventDefault();
+              if (stopPhase === "landed") return;
+              onInterruptSend();
+            }}
+          />
+        }
+        label={
+          queueOccupied
+            ? alternateShortcutLabel
+              ? gt`Stop current round and replace queued message (${{ shortcut: alternateShortcutLabel }})`
+              : gt`Stop current round and replace queued message`
+            : alternateShortcutLabel
+              ? gt`Stop current round and send now (${{ shortcut: alternateShortcutLabel }})`
+              : gt`Stop current round and send now`
+        }
+      >
+        <CornerUpRightIcon className="size-3.5" aria-hidden="true" />
+      </SharedTooltipTrigger>
+    ) : null;
   const sendButton = (
     <ComposerSubmitButton
       type={showResume ? "button" : "submit"}
@@ -536,6 +590,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     return withStopButton(
       <>
         {children}
+        {interruptSendAction}
         {submit}
       </>,
     );
@@ -577,6 +632,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
         <span className="text-muted-foreground">{compactTokens}</span>
       </SharedTooltipTrigger>
       {children}
+      {interruptSendAction}
       {submit}
     </div>,
   );

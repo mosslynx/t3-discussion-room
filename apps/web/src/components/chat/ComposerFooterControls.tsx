@@ -207,6 +207,8 @@ export const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryA
   } | null;
   isRunning: boolean;
   interruptOnSend?: boolean;
+  alternateInterruptOnSend?: boolean;
+  queueOccupied?: boolean;
   canInterrupt: boolean;
   runId: string | null;
   followUpBehavior: "queue" | "steer";
@@ -223,6 +225,7 @@ export const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryA
   preserveComposerFocusOnPointerDown?: boolean;
   isEditingQueuedMessage: boolean;
   onSubmitMessage: React.MouseEventHandler<HTMLButtonElement>;
+  onInterruptSend?: (() => void) | undefined;
   onResume: () => void;
   onPreviousPendingQuestion: () => void;
   onInterrupt: () => void;
@@ -239,6 +242,8 @@ export const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryA
         pendingAction={props.pendingAction}
         isRunning={props.isRunning}
         interruptOnSend={props.interruptOnSend ?? false}
+        alternateInterruptOnSend={props.alternateInterruptOnSend ?? false}
+        queueOccupied={props.queueOccupied ?? false}
         canInterrupt={props.canInterrupt}
         runId={props.runId}
         followUpBehavior={props.followUpBehavior}
@@ -256,6 +261,7 @@ export const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryA
         preserveComposerFocusOnPointerDown={props.preserveComposerFocusOnPointerDown ?? false}
         isEditingQueuedMessage={props.isEditingQueuedMessage}
         onSubmitMessage={props.onSubmitMessage}
+        onInterruptSend={props.onInterruptSend}
         onResume={props.onResume}
         onPreviousPendingQuestion={props.onPreviousPendingQuestion}
         onInterrupt={props.onInterrupt}

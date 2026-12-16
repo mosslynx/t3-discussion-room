@@ -1,3 +1,4 @@
+import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
 import {
   DISCUSSION_WORKFLOW,
   DiscussionStartInput,
@@ -5,6 +6,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   discussionProjectTag,
+  type DiscussionMessage,
   type WorkflowRun,
   type WorkflowStep,
 } from "@t3tools/contracts";
@@ -13,19 +15,25 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   DISCUSSION_NEW_PARAM,
   collectSidebarDiscussions,
+  discussionCompactMemberTarget,
   discussionFindResult,
   discussionFindRevealTargets,
   discussionInput,
   discussionMemberSummaries,
   discussionMentionedSkills,
   discussionMentions,
+  discussionQueuedCancelDraftRestore,
+  discussionQueuedSummary,
   discussionRunProjectId,
   discussionSearchParamValue,
+  discussionSendActionMode,
   discussionSidebarStatus,
   discussionTimeline,
   discussionTurnItems,
   discussionStreamText,
   discussionSources,
+  discussionUnsupportedSlashCommand,
+  formatDiscussionQueuedScope,
   groupSidebarProjectEntries,
   interleaveSidebarEntries,
   mergeSidebarSearchResults,
@@ -34,6 +42,7 @@ import {
   searchSidebarDiscussions,
   selectDiscussionSearchParam,
   shareSelection,
+  shouldShowDiscussionScrollToBottom,
   sidebarDiscussionKey,
   discussionRounds,
   toggleDiscussionModel,
@@ -926,5 +935,268 @@ describe("sidebar discussion integration logic", () => {
       sidebarDiscussionKey(envLocal, "d-project"),
       "thread:t2",
     ]);
+  });
+});
+
+describe("discussion queue, scroll, compaction, and slash command logic", () => {
+  const models = participants.map(({ model }) => ({ model }));
+  const baseMessage = {
+    question: "Next **question**\nwith [notes.md](notes.md) details",
+    models,
+    automatic: false,
+    quotes: [] as string[],
+  };
+
+  it("formats queued discussion scope labels and plain single-line summaries", () => {
+    expect(
+      formatDiscussionQueuedScope(
+        { visibility: "public", recipients: [0, 1, 2] },
+        input.participants,
+      ),
+    ).toBe("Queued · Everyone");
+    expect(
+      formatDiscussionQueuedScope({ visibility: "public", recipients: [0] }, input.participants),
+    ).toBe("Queued · Codex");
+    expect(
+      formatDiscussionQueuedScope({ visibility: "single", recipients: [1] }, input.participants),
+    ).toBe("Queued · Private chat with AGY");
+    expect(
+      formatDiscussionQueuedScope(
+        { visibility: "group", audience: [0, 2], recipients: [0, 2] },
+        input.participants,
+      ),
+    ).toBe("Queued · Group · Codex, Codex (2)");
+    expect(
+      formatDiscussionQueuedScope(
+        { visibility: "independent", recipients: [0, 1, 2] },
+        input.participants,
+      ),
+    ).toBe("Queued · Independent answers");
+    expect(
+      formatDiscussionQueuedScope(
+        { visibility: "independent", audience: [0, 1], recipients: [0, 1] },
+        input.participants,
+      ),
+    ).toBe("Queued · Independent answers · Codex, AGY");
+
+    expect(discussionQueuedSummary(baseMessage)).toBe("Next question with notes.md details");
+    expect(
+      discussionQueuedSummary({
+        question: ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
+        materials: {
+          attachments: [
+            {
+              type: "image",
+              id: "img-1",
+              name: "diagram.png",
+              mimeType: "image/png",
+              sizeBytes: 128,
+            },
+          ],
+        },
+      }),
+    ).toBe("diagram.png");
+    expect(
+      discussionQueuedSummary({
+        question: ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
+        shares: ["reply-0-0-0"],
+      }),
+    ).toBe("Shared messages");
+  });
+
+  it("dispatches gentle queue by default while running and blocks silent queue overwrites", () => {
+    expect(
+      discussionSendActionMode({ canStop: false, hasQueued: false, interruptRequested: false }),
+    ).toBe("send");
+    expect(
+      discussionSendActionMode({ canStop: true, hasQueued: false, interruptRequested: false }),
+    ).toBe("queue");
+    expect(
+      discussionSendActionMode({ canStop: true, hasQueued: false, interruptRequested: true }),
+    ).toBe("interrupt");
+    expect(
+      discussionSendActionMode({ canStop: true, hasQueued: true, interruptRequested: false }),
+    ).toBe("blocked-by-queue");
+    expect(
+      discussionSendActionMode({ canStop: true, hasQueued: true, interruptRequested: true }),
+    ).toBe("interrupt");
+  });
+
+  it("restores cancelled queued drafts only into matching empty scopes", () => {
+    const publicQueued: DiscussionMessage = {
+      ...baseMessage,
+      visibility: "public",
+      recipients: [0, 1, 2],
+    };
+    const privateQueued: DiscussionMessage = {
+      ...baseMessage,
+      visibility: "single",
+      audience: [1],
+      recipients: [1],
+      question: "Private follow-up",
+    };
+
+    expect(
+      discussionQueuedCancelDraftRestore({
+        queued: publicQueued,
+        memberCount: 3,
+        currentScope: "public",
+        currentPrompt: "   ",
+      }),
+    ).toBe(publicQueued.question);
+    expect(
+      discussionQueuedCancelDraftRestore({
+        queued: publicQueued,
+        memberCount: 3,
+        currentScope: "public",
+        currentPrompt: "Already typing something else",
+      }),
+    ).toBeNull();
+    expect(
+      discussionQueuedCancelDraftRestore({
+        queued: privateQueued,
+        memberCount: 3,
+        currentScope: "public",
+        currentPrompt: "",
+      }),
+    ).toBeNull();
+    expect(
+      discussionQueuedCancelDraftRestore({
+        queued: { ...publicQueued, question: ATTACHMENT_ONLY_BOOTSTRAP_PROMPT },
+        memberCount: 3,
+        currentScope: "public",
+        currentPrompt: "",
+      }),
+    ).toBeNull();
+    expect(
+      discussionQueuedCancelDraftRestore({
+        queued: { ...publicQueued, shareOnly: true },
+        memberCount: 3,
+        currentScope: "public",
+        currentPrompt: "",
+      }),
+    ).toBeNull();
+  });
+
+  it("resolves private branch compaction target and gates supported slash commands", () => {
+    const timeline = discussionTimeline(
+      {
+        ...input,
+        mode: "chat",
+        chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+      },
+      [
+        step("reply-0-0-0", "public-t0", "public reply"),
+        step("reply-0-0-1", "public-t1", "public reply 1"),
+        step("message-1", null, {
+          ...baseMessage,
+          visibility: "single",
+          audience: [0],
+          recipients: [0],
+        }),
+        step("reply-1-0-0", "private-t0", "private reply"),
+      ],
+    );
+
+    const privateTarget = discussionCompactMemberTarget({
+      scopedTimeline: discussionViewItems(timeline, [0], 3),
+      allTimeline: timeline,
+      participants: input.participants,
+      selections: participants,
+      discussionEnvironmentId: EnvironmentId.make("local"),
+      runActive: true,
+      memberIndex: 0,
+    });
+    expect(privateTarget?.threadRef?.threadId).toBe("private-t0");
+
+    const fallbackTarget = discussionCompactMemberTarget({
+      scopedTimeline: discussionViewItems(timeline, [1], 3),
+      allTimeline: timeline,
+      participants: input.participants,
+      selections: participants,
+      discussionEnvironmentId: EnvironmentId.make("local"),
+      runActive: true,
+      memberIndex: 1,
+    });
+    expect(fallbackTarget?.threadRef?.threadId).toBe("public-t1");
+
+    const missingTarget = discussionCompactMemberTarget({
+      scopedTimeline: [],
+      allTimeline: timeline,
+      participants: input.participants,
+      selections: participants,
+      discussionEnvironmentId: EnvironmentId.make("local"),
+      runActive: true,
+      memberIndex: 2,
+    });
+    expect(missingTarget).toBeNull();
+
+    expect(
+      discussionUnsupportedSlashCommand({
+        question: "/usage-limits",
+        allowUsageLimits: true,
+        allowSideChat: true,
+        allowCompact: false,
+      }),
+    ).toBe(false);
+    expect(
+      discussionUnsupportedSlashCommand({
+        question: "/side compare options",
+        allowUsageLimits: false,
+        allowSideChat: true,
+        allowCompact: false,
+      }),
+    ).toBe(false);
+    expect(
+      discussionUnsupportedSlashCommand({
+        question: "/compact",
+        allowUsageLimits: false,
+        allowSideChat: true,
+        allowCompact: true,
+      }),
+    ).toBe(false);
+    expect(
+      discussionUnsupportedSlashCommand({
+        question: "/compact",
+        allowUsageLimits: false,
+        allowSideChat: true,
+        allowCompact: false,
+      }),
+    ).toBe(true);
+    expect(
+      discussionUnsupportedSlashCommand({
+        question: "/clear",
+        allowUsageLimits: true,
+        allowSideChat: true,
+        allowCompact: true,
+      }),
+    ).toBe(true);
+  });
+
+  it("shows scroll-to-bottom only when detached more than 80px above the end", () => {
+    expect(
+      shouldShowDiscussionScrollToBottom({
+        scrollHeight: 1000,
+        scrollTop: 500,
+        clientHeight: 420,
+        following: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowDiscussionScrollToBottom({
+        scrollHeight: 1000,
+        scrollTop: 499,
+        clientHeight: 420,
+        following: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldShowDiscussionScrollToBottom({
+        scrollHeight: 1000,
+        scrollTop: 200,
+        clientHeight: 420,
+        following: true,
+      }),
+    ).toBe(false);
   });
 });

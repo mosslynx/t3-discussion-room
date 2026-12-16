@@ -1,5 +1,11 @@
 import { useAtomValue } from "@effect/atom-react";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
+  isAtomCommandInterrupted,
+  squashAtomCommandFailure,
+} from "@t3tools/client-runtime/state/runtime";
+import {
+  AuthOrchestrationOperateScope,
   clampManagedRuntimeMode,
   discussionScope,
   PROVIDER_DISPLAY_NAMES,
@@ -13,13 +19,15 @@ import {
   type WorkflowRunDetail,
 } from "@t3tools/contracts";
 import { T, useGT, useMessages, Var } from "gt-react";
-import { XIcon } from "lucide-react";
+import { ArrowUpIcon, CircleAlertIcon, Clock3Icon, XIcon } from "lucide-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   dedupeProviderSkillsByName,
   resolveProviderSkillsForCwd,
 } from "@t3tools/client-runtime/providerSkills";
 import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
+import { parseSideChatCommand } from "@t3tools/shared/composerTrigger";
+import { isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
 import { useComposerDraftStore, useComposerThreadDraft } from "../../composerDraftStore";
 import { buildMessageContext } from "../../lib/composerContextRecords";
 import {
@@ -37,9 +45,11 @@ import {
 import { prepareTurnAttachments, resolveMultipleModelTargets } from "./chatViewSend";
 import { composerDraftContentChanged, referencedThreadContexts } from "./composerSend.logic";
 import type { ChatComposerHandle, ChatComposerProps } from "./ChatComposer";
+import type { ComposerBannerStackItem } from "./ComposerBannerStack";
 import {
   AudiencePicker,
   DiscussionShare,
+  DiscussionSideChatDialog,
   ResponsePicker,
   SourcePreview,
   type Audience,
@@ -48,9 +58,13 @@ import {
 import { useImperativeHandle, useRef, useState } from "react";
 import { useEnvironmentSettings } from "../../hooks/useSettings";
 
-import { randomUUID } from "../../lib/utils";
+import { newMessageId, randomUUID } from "../../lib/utils";
 import { getAppModelOptionsForInstance } from "../../modelSelection";
-import { isProviderInstancePickerReady } from "../../providerInstances";
+import {
+  isProviderInstancePickerReady,
+  isProviderInstancePickerVisible,
+} from "../../providerInstances";
+import { useQuietThreadProjection } from "../../state/entities";
 import { formatEnvironmentQueryError } from "../../state/query";
 import { useManagedPolicy } from "../../state/managedPolicy";
 import {
@@ -59,19 +73,31 @@ import {
   useProviderRuntimeModeLimits,
 } from "../../state/runtimeModeLimits";
 import { serverEnvironment } from "../../state/server";
+import { useEnvironmentScope } from "../../state/session";
+import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { useOrchestrationCommand } from "../../state/use-orchestration-command";
+import { DEFAULT_INTERACTION_MODE } from "../../types";
 
 import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
+import { toastManager } from "../ui/toast";
 
+import { hasAvailableCompactionProvider } from "./compaction.logic";
+import { ComposerControl } from "./ComposerControl";
 import { DiscussionAudience } from "./DiscussionAudience";
 import { DiscussionDetailsPanel } from "./DiscussionDetailsPanel";
 import { DiscussionFindBar } from "./DiscussionFindBar";
 import { ComposerFooterModeControls } from "./ComposerFooterControls";
-import { ComposerEffortColumn } from "./ComposerModelEffort";
+import {
+  ComposerEffortColumn,
+  ComposerPickerFooter,
+  describeComposerEffort,
+} from "./ComposerModelEffort";
 import { ComposerSurface } from "./ComposerSurface";
 import type { DiscussionProps } from "./DiscussionButton";
 import { DiscussionMessages } from "./DiscussionMessages";
+import { hasProviderSetup } from "./ProviderStatusBanner";
 import {
   draftRuntimeModeLimitsInstance,
   draftSupportedRuntimeModes,
@@ -81,15 +107,22 @@ import {
 } from "./runtimeModeConfig";
 import {
   EMPTY_DISCUSSION_FIND_RESULT,
+  discussionCompactMemberTarget,
   discussionFindResult,
   discussionInput,
   discussionMentionedSkills,
   discussionMembers,
   discussionMentions,
   discussionPlainSummary,
+  discussionQueuedCancelDraftRestore,
+  discussionQueuedSummary,
+  discussionSendActionMode,
   discussionTimeline,
   discussionSources,
+  discussionUnsupportedSlashCommand,
   discussionViewItems,
+  formatDiscussionQueuedScope,
+  type DiscussionMemberSummary,
   type DiscussionSource,
   toggleDiscussionModel,
 } from "./discussion.logic";
@@ -109,6 +142,10 @@ export function DiscussionComposer({
   detailsHost,
   findOpen,
   onFindOpenChange,
+  onOpenProviderSetup,
+  onAddProvider,
+  onUsageLimitsCommand,
+  usageLimitsBanner,
   data,
   available,
   refresh,
@@ -125,6 +162,7 @@ export function DiscussionComposer({
   const timeline = input && data ? discussionTimeline(input, data.steps) : [];
   const latest = timeline.at(-1)?.message;
   const run = data?.run;
+  const queuedDiscussion = data?.queuedDiscussion;
   const turn = timeline.length;
   const ready = !run || (run.status === "waiting" && run.detail === discussionMessageStep(turn));
   const ended = !!run && run.endedAt !== null;
@@ -132,9 +170,16 @@ export function DiscussionComposer({
   const canUpdate = useAtomValue(serverEnvironment.updateDiscussion.permissionAtom(environmentId));
   const start = useAtomCommand(serverEnvironment.startDiscussion, { reportFailure: false });
   const update = useAtomCommand(serverEnvironment.updateDiscussion, { reportFailure: false });
+  const startThreadTurn = useOrchestrationCommand(threadEnvironment.startTurn, {
+    reportFailure: false,
+  });
   const [busy, setBusy] = useState(false);
   const [submitted, setSubmitted] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+  const [sideChatPickerOpen, setSideChatPickerOpen] = useState(false);
+  const [pendingSideChatPrompt, setPendingSideChatPrompt] = useState("");
+  const [compactingMemberIndex, setCompactingMemberIndex] = useState<number | null>(null);
   const attempt = useRef<{ id: string; payload: string } | null>(null);
   const composerRef = useRef<ChatComposerHandle>(null);
   const promptRef = useRef("");
@@ -165,9 +210,15 @@ export function DiscussionComposer({
   const [active, setActive] = useState(latest?.recipients[0] ?? 0);
   const [picker, setPicker] = useState<"members" | "model" | null>(null);
   const editingMember = !!input || audience !== null || picker === "model";
+  const visibleProviders = providers.filter(isProviderInstancePickerVisible);
   const entries = providers.filter(isProviderInstancePickerReady);
   const options = new Map(
     entries.map(
+      (entry) => [entry.instanceId, getAppModelOptionsForInstance(settings, entry)] as const,
+    ),
+  );
+  const pickerOptions = new Map(
+    visibleProviders.map(
       (entry) => [entry.instanceId, getAppModelOptionsForInstance(settings, entry)] as const,
     ),
   );
@@ -221,6 +272,31 @@ export function DiscussionComposer({
   const draftKey = `meeting-${run?.runId ?? threadKey}-${draftScope}-${response === "independent" ? "independent" : "chat"}${shares.length ? "-share-" + shares.join(",") : ""}`;
   const target = scopeThreadRef(environmentId, ThreadId.make(draftKey));
   const currentDraft = useComposerThreadDraft(target);
+  const scopedTimeline = discussionViewItems(timeline, audience, members.length);
+  const privateCompactTarget =
+    run && !ended && run.status !== "paused" && mode === "single" && audience?.length === 1
+      ? discussionCompactMemberTarget({
+          scopedTimeline,
+          allTimeline: timeline,
+          participants: members,
+          selections,
+          discussionEnvironmentId: environmentId,
+          runActive: !ended,
+          memberIndex: audience[0]!,
+        })
+      : null;
+  const privateCompactScopedRef = privateCompactTarget?.threadRef
+    ? scopeThreadRef(
+        privateCompactTarget.threadRef.environmentId,
+        privateCompactTarget.threadRef.threadId,
+      )
+    : null;
+  const canOperatePrivateMember = useEnvironmentScope(
+    privateCompactTarget?.threadRef?.environmentId ?? null,
+    AuthOrchestrationOperateScope,
+  );
+  const privateCompactProjection =
+    useQuietThreadProjection(privateCompactScopedRef)?.projection ?? null;
   const runtimeModeLimitsFor = runtimeModeLimitsTarget(
     environmentId,
     draftRuntimeModeLimitsInstance(
@@ -313,6 +389,7 @@ export function DiscussionComposer({
     setResponse(value?.length === 1 && next !== "share" ? "normal" : next);
     setError(null);
     setShares([]);
+    setShowScrollToBottom(false);
     if (findOpen) {
       setFindActiveIndex(0);
       setFindNavigationId((count) => count + 1);
@@ -325,6 +402,54 @@ export function DiscussionComposer({
       addressed.includes(index) ? addressed.filter((i) => i !== index) : [...addressed, index],
     );
   };
+  const canStop = !!run && !ended && !ready && !busy && canUpdate && turn > 0;
+  const discussionHasNonPromptContent =
+    currentDraft.images.length > 0 ||
+    currentDraft.files.length > 0 ||
+    currentDraft.terminalContexts.length > 0 ||
+    currentDraft.previewAnnotations.length > 0 ||
+    currentDraft.reviewComments.length > 0 ||
+    currentDraft.threadContexts.length > 0 ||
+    currentDraft.environmentContexts.length > 0 ||
+    currentDraft.replyTo !== null ||
+    shares.length > 0;
+  const discussionUsageLimitsCommand =
+    onUsageLimitsCommand && !discussionHasNonPromptContent ? onUsageLimitsCommand : undefined;
+  const privateCompactProvider = privateCompactTarget
+    ? providers.find((item) => item.instanceId === privateCompactTarget.instanceId)
+    : undefined;
+  const privateCompactThreadBusy =
+    privateCompactTarget?.status === "running" ||
+    (privateCompactProjection?.runs.some(
+      (item) =>
+        item.status === "preparing" ||
+        item.status === "queued" ||
+        item.status === "starting" ||
+        item.status === "running",
+    ) ??
+      false);
+  const privateCompactAvailable =
+    privateCompactTarget !== null &&
+    canOperatePrivateMember &&
+    privateCompactProvider !== undefined &&
+    hasAvailableCompactionProvider({
+      providers,
+      driverKind: privateCompactProvider.driverKind,
+      instanceId: privateCompactTarget.instanceId,
+      lockedInstanceId: privateCompactTarget.instanceId,
+    });
+  const privateCompactEnabled =
+    privateCompactAvailable &&
+    !privateCompactThreadBusy &&
+    !canStop &&
+    !busy &&
+    compactingMemberIndex === null;
+  const sideChatCommandAvailable = members.length >= 2 && !discussionHasNonPromptContent;
+  const localCommandDraft =
+    !discussionHasNonPromptContent &&
+    ((discussionUsageLimitsCommand !== undefined && isUsageLimitsCommand(question)) ||
+      (sideChatCommandAvailable && parseSideChatCommand(question) !== null) ||
+      (privateCompactEnabled && /^\s*\/compact\s*$/i.test(question)));
   const unavailable = selections.some(
     ({ instanceId, model }, i) =>
       (!input || recipients.includes(i) || (automatic && eligible.includes(i))) &&
@@ -338,7 +463,12 @@ export function DiscussionComposer({
           currentDraft.environmentContexts.length ||
           currentDraft.replyTo
         ? gt`Share selected text instead of linking another thread.`
-        : /^\s*\/(?:clear|compact|goal|side|btw|logout|context|usage-limits)(?:\s|$)/.test(question)
+        : discussionUnsupportedSlashCommand({
+              question,
+              allowUsageLimits: discussionUsageLimitsCommand !== undefined,
+              allowSideChat: sideChatCommandAvailable,
+              allowCompact: privateCompactEnabled && !discussionHasNonPromptContent,
+            })
           ? gt`Open the member thread to run this command.`
           : !(run ? canUpdate : canStart)
             ? gt`You don’t have permission to start a discussion.`
@@ -361,7 +491,6 @@ export function DiscussionComposer({
                             : !recipients.length
                               ? gt`Who should respond?`
                               : null;
-  const canStop = !!run && !ended && !ready && !busy && canUpdate && turn > 0;
   const clearSent = (sent: typeof currentDraft) => {
     const store = useComposerDraftStore.getState();
     if (!composerDraftContentChanged(sent, store.getComposerDraft(target) ?? null)) {
@@ -374,7 +503,63 @@ export function DiscussionComposer({
     setShares([]);
     if (response === "share") setResponse("normal");
   };
-  const deliver = async (post: { turn: number; id: string; message: DiscussionMessage }) => {
+  const compactMember = async (member: DiscussionMemberSummary) => {
+    if (compactingMemberIndex !== null || !member.threadRef) return;
+    const memberSelection = selections[member.index] ?? {
+      instanceId: member.instanceId,
+      model: member.model,
+      ...(member.options ? { options: member.options } : {}),
+    };
+    const memberProvider = providers.find((item) => item.instanceId === member.instanceId);
+    if (
+      !memberProvider ||
+      !hasAvailableCompactionProvider({
+        providers,
+        driverKind: memberProvider.driverKind,
+        instanceId: member.instanceId,
+        lockedInstanceId: member.instanceId,
+      })
+    ) {
+      setError(gt`This provider does not support manual context compaction.`);
+      return;
+    }
+    setCompactingMemberIndex(member.index);
+    setError(null);
+    const result = await startThreadTurn({
+      environmentId: member.threadRef.environmentId,
+      input: {
+        threadId: member.threadRef.threadId,
+        message: {
+          messageId: newMessageId(),
+          role: "user",
+          text: "/compact",
+          attachments: [],
+        },
+        modelSelection: memberSelection,
+        runtimeMode: compatibleRuntimeMode,
+        interactionMode: DEFAULT_INTERACTION_MODE,
+        createdAt: new Date().toISOString(),
+      },
+    });
+    setCompactingMemberIndex(null);
+    if (result._tag === "Failure") {
+      if (!isAtomCommandInterrupted(result)) {
+        const cause = squashAtomCommandFailure(result);
+        setError(thrownErrorMessage(cause, m) ?? gt`Failed to compact context.`);
+      }
+      return;
+    }
+    toastManager.add({
+      type: "info",
+      title: gt`Compacting context for ${{ name: member.name }}`,
+    });
+  };
+  const deliver = async (post: {
+    turn: number;
+    id: string;
+    message: DiscussionMessage;
+    interrupt: boolean;
+  }) => {
     if (!run) return;
     const result = await update({
       environmentId,
@@ -385,29 +570,122 @@ export function DiscussionComposer({
           _tag: "send",
           id: post.id,
           message: post.message,
-          ...(!ready ? { interrupt: true } : {}),
+          ...(post.interrupt ? { interrupt: true } : {}),
         },
       },
     });
     if (result._tag === "Failure") setError(formatEnvironmentQueryError(result.cause, m));
     else {
-      setSubmitted(post.turn);
+      attempt.current = null;
+      if (ready) setSubmitted(post.turn);
       jumpToEnd.current?.();
       clearSent(currentDraft);
       refresh();
     }
     setBusy(false);
   };
-  const send = async () => {
+  const sendQueuedNow = async () => {
+    if (busy || !run || !queuedDiscussion || !canUpdate || ended || run.status === "paused") return;
+    setBusy(true);
+    setError(null);
+    const result = await update({
+      environmentId,
+      input: {
+        runId: run.runId,
+        turn: queuedDiscussion.turn,
+        action: {
+          _tag: "send",
+          id: randomUUID(),
+          message: queuedDiscussion.message,
+          interrupt: true,
+        },
+      },
+    });
+    if (result._tag === "Failure") setError(formatEnvironmentQueryError(result.cause, m));
+    else {
+      attempt.current = null;
+      jumpToEnd.current?.();
+      refresh();
+    }
+    setBusy(false);
+  };
+  const cancelQueued = async () => {
+    if (busy || !run || !queuedDiscussion || !canUpdate || ended || run.status === "paused") return;
+    setBusy(true);
+    setError(null);
+    const result = await update({
+      environmentId,
+      input: {
+        runId: run.runId,
+        turn: queuedDiscussion.turn,
+        action: { _tag: "dequeue" },
+      },
+    });
+    if (result._tag === "Failure") setError(formatEnvironmentQueryError(result.cause, m));
+    else {
+      attempt.current = null;
+      const store = useComposerDraftStore.getState();
+      const livePrompt = store.getComposerDraft(target)?.prompt ?? "";
+      const restored = discussionQueuedCancelDraftRestore({
+        queued: queuedDiscussion.message,
+        memberCount: members.length,
+        currentScope: scope,
+        currentPrompt: livePrompt,
+      });
+      if (restored !== null) {
+        store.setPrompt(target, restored);
+        promptRef.current = restored;
+        composerRef.current?.resetCursorState({ prompt: restored, cursor: restored.length });
+        composerRef.current?.focusAtEnd();
+      }
+      refresh();
+    }
+    setBusy(false);
+  };
+  const send = async (options?: { readonly interrupt?: boolean }) => {
+    if (discussionUsageLimitsCommand && isUsageLimitsCommand(question)) {
+      discussionUsageLimitsCommand();
+      clearSent(currentDraft);
+      return;
+    }
+    const sideCommand = sideChatCommandAvailable ? parseSideChatCommand(question) : null;
+    if (sideCommand !== null) {
+      setPendingSideChatPrompt(sideCommand.prompt);
+      setSideChatPickerOpen(true);
+      clearSent(currentDraft);
+      return;
+    }
+    if (
+      privateCompactTarget !== null &&
+      privateCompactEnabled &&
+      !discussionHasNonPromptContent &&
+      /^\s*\/compact\s*$/i.test(question)
+    ) {
+      clearSent(currentDraft);
+      void compactMember(privateCompactTarget);
+      return;
+    }
     if (
       busy ||
       !(ready || canStop) ||
       blocked ||
       !available ||
       selections.length < 2 ||
-      submitted === turn
+      (ready && submitted === turn)
     )
       return;
+    const actionMode = discussionSendActionMode({
+      canStop,
+      hasQueued: queuedDiscussion !== undefined,
+      interruptRequested: options?.interrupt === true,
+    });
+    if (actionMode === "blocked-by-queue") {
+      setError(
+        gt`A message is already queued. Send or cancel it above, or stop the current round to replace it.`,
+      );
+      return;
+    }
+    const interrupt = actionMode === "interrupt";
     const composer = composerRef.current;
     const content = composer?.getSendContext();
     if (!content || !composer || composer.hasPendingAttachments() || content.prompt !== question)
@@ -516,7 +794,7 @@ export function DiscussionComposer({
       ? null
       : discussionInput(project, baseRef, text, "chat", selections, names, compatibleRuntimeMode);
     if (!run && !initial) return;
-    const payload = JSON.stringify([turn, message, initial]);
+    const payload = JSON.stringify([turn, interrupt, message, initial]);
     const id = attempt.current?.payload === payload ? attempt.current.id : randomUUID();
     attempt.current = { payload, id };
     setError(null);
@@ -528,13 +806,14 @@ export function DiscussionComposer({
       });
       if (result._tag === "Failure") setError(formatEnvironmentQueryError(result.cause, m));
       else {
+        attempt.current = null;
         clearSent(currentDraft);
         onRunChange(result.value.runId);
       }
       setBusy(false);
     } else if (run) {
       setBusy(true);
-      await deliver({ turn, id, message });
+      await deliver({ turn, id, message, interrupt });
     } else setBusy(false);
   };
   const stop = async () => {
@@ -601,6 +880,13 @@ export function DiscussionComposer({
         }
       : null;
 
+  const effort = oneModel
+    ? describeComposerEffort(traits, settings.effortDisplay, "xs", m)
+    : { suffix: null, detail: null };
+  const providerSetupInstanceId = !currentId
+    ? providers.find((item) => hasProviderSetup(item.snapshot))?.instanceId
+    : undefined;
+
   const problem = blocked ?? error;
   const controlsBar = (
     <RuntimeModeLimitsTargetContext value={runtimeModeLimitsFor}>
@@ -641,7 +927,7 @@ export function DiscussionComposer({
         </Button>
       )}
       <div className="min-w-1 flex-1" />
-      <div className="min-w-0 shrink-0 max-sm:[&_[data-composer-control-label]]:sr-only">
+      <div className="min-w-0 shrink-0 @max-[560px]/composer-surface:[&_[data-composer-control-label]]:sr-only">
         <ComposerFooterModeControls
           runtimeMode={compatibleRuntimeMode}
           runtimeModeOptions={compatibleRuntimeModeOptions}
@@ -655,18 +941,23 @@ export function DiscussionComposer({
         <ProviderModelPicker
           isComposerOwned
           environmentId={environmentId}
+          workspaceCwd={gitCwd}
           activeInstanceId={currentId}
           model={selected?.model ?? ""}
+          size="xs"
+          triggerClassName="group/model-trigger data-popup-open:bg-accent data-popup-open:text-foreground min-w-13 shrink @max-[480px]/composer-surface:[&_[data-composer-secondary-trait]]:hidden"
+          triggerSuffix={effort.suffix}
+          triggerDetail={effort.detail}
           instanceEntries={
             oneModel
-              ? entries.filter((item) => item.instanceId === currentId)
+              ? visibleProviders.filter((item) => item.instanceId === currentId)
               : input || audience
-                ? entries.filter((item) =>
+                ? visibleProviders.filter((item) =>
                     members.some((member) => member.instanceId === item.instanceId),
                   )
-                : entries
+                : visibleProviders
           }
-          modelOptionsByInstance={options}
+          modelOptionsByInstance={pickerOptions}
           lockedProvider={null}
           {...(!oneModel && selections.length > 1
             ? {
@@ -684,10 +975,36 @@ export function DiscussionComposer({
           onOpenChange={(open) => setPicker(open ? "members" : null)}
           disabled={busy}
           onInstanceModelChange={choose}
+          onOpenProviderSetup={onOpenProviderSetup}
+          {...(onAddProvider ? { onAddProvider } : {})}
           popupAlign="end"
           effortColumn={<ComposerEffortColumn traits={traits} />}
+          footer={
+            <ComposerPickerFooter
+              traits={traits}
+              runtimeMode={compatibleRuntimeMode}
+              runtimeModeOptions={compatibleRuntimeModeOptions}
+              onRuntimeModeChange={setRuntimeMode}
+            />
+          }
         />
-      ) : null}
+      ) : (
+        <ComposerControl
+          type="button"
+          size="xs"
+          disabled={!providerSetupInstanceId}
+          onClick={() => {
+            if (providerSetupInstanceId) {
+              onOpenProviderSetup(providerSetupInstanceId);
+            }
+          }}
+          data-chat-provider-unavailable="true"
+          className="shrink-0"
+        >
+          <CircleAlertIcon className="size-4" />
+          {providerSetupInstanceId ? gt`Open provider settings` : gt`No provider available`}
+        </ComposerControl>
+      )}
     </RuntimeModeLimitsTargetContext>
   );
   const chooseShare = (ids: string[], to: Audience, next: ResponseMode) => {
@@ -695,7 +1012,44 @@ export function DiscussionComposer({
     setShares(ids);
     setSharing(null);
   };
-  const scopedTimeline = discussionViewItems(timeline, audience, members.length);
+  const queuedBannerItems: readonly ComposerBannerStackItem[] =
+    run && queuedDiscussion && !ended && run.status !== "paused"
+      ? [
+          {
+            id: `discussion-queued:${run.runId}:${queuedDiscussion.turn}`,
+            variant: "info",
+            icon: <Clock3Icon />,
+            title: formatDiscussionQueuedScope(queuedDiscussion.message, members, m),
+            description: discussionQueuedSummary(queuedDiscussion.message, m),
+            actions: (
+              <>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={busy || !canUpdate}
+                  onClick={() => void sendQueuedNow()}
+                >
+                  <ArrowUpIcon />
+                  <T>Send now</T>
+                </Button>
+                <Button
+                  size="xs"
+                  variant="ghost-muted"
+                  disabled={busy || !canUpdate}
+                  aria-label={gt`Cancel queued message`}
+                  onClick={() => void cancelQueued()}
+                >
+                  <T>Cancel</T>
+                </Button>
+              </>
+            ),
+          },
+        ]
+      : [];
+  const discussionBannerItems: readonly ComposerBannerStackItem[] = [
+    ...(usageLimitsBanner ? [usageLimitsBanner] : []),
+    ...queuedBannerItems,
+  ];
   const findResult =
     findOpen && run
       ? discussionFindResult(timeline, sources, audience, members.length, findQuery)
@@ -734,6 +1088,45 @@ export function DiscussionComposer({
           onFollowUpsChange={setFollowUps}
           onCancel={() => setSharing(null)}
           onConfirm={chooseShare}
+        />
+      ) : null}
+      {sideChatPickerOpen && members.length >= 2 ? (
+        <DiscussionSideChatDialog
+          members={members}
+          providers={providers}
+          onCancel={() => {
+            if (pendingSideChatPrompt.trim().length > 0) {
+              const store = useComposerDraftStore.getState();
+              if (!store.getComposerDraft(target)?.prompt.trim()) {
+                store.setPrompt(target, pendingSideChatPrompt);
+                promptRef.current = pendingSideChatPrompt;
+              }
+            }
+            setPendingSideChatPrompt("");
+            setSideChatPickerOpen(false);
+          }}
+          onConfirm={(nextAudience) => {
+            const nextResponse: ResponseMode = nextAudience?.length === 1 ? "normal" : response;
+            changeAudience(nextAudience, nextResponse);
+            const carriedPrompt = pendingSideChatPrompt;
+            setPendingSideChatPrompt("");
+            setSideChatPickerOpen(false);
+            if (carriedPrompt.trim().length > 0) {
+              const nextScope = nextAudience?.join(",") ?? "public";
+              const nextDraftScope =
+                !input && nextAudience
+                  ? nextAudience
+                      .map((i) => selections[i]?.instanceId + "-" + selections[i]?.model)
+                      .join(",")
+                  : nextScope;
+              const nextDraftKey = `meeting-${run?.runId ?? threadKey}-${nextDraftScope}-${nextResponse === "independent" ? "independent" : "chat"}`;
+              const nextTarget = scopeThreadRef(environmentId, ThreadId.make(nextDraftKey));
+              const store = useComposerDraftStore.getState();
+              if (!store.getComposerDraft(nextTarget)?.prompt.trim()) {
+                store.setPrompt(nextTarget, carriedPrompt);
+              }
+            }
+          }}
         />
       ) : null}
       {run ? (
@@ -792,6 +1185,8 @@ export function DiscussionComposer({
           findQuery={findQuery}
           activeFindMatch={activeFindMatch}
           findNavigationId={findNavigationId}
+          showScrollToBottom={showScrollToBottom}
+          onShowScrollToBottomChange={setShowScrollToBottom}
         />
       ) : null}
       {ended || run?.status === "paused" ? (
@@ -861,15 +1256,47 @@ export function DiscussionComposer({
                     <span className="text-xs text-muted-foreground">
                       <T>Shared messages</T>
                     </span>
-                    <div className="flex gap-1">
-                      <Button
-                        size="xs"
-                        variant="outline"
-                        disabled={busy || !!blocked}
-                        onClick={() => void send()}
-                      >
-                        {canStop ? gt`Stop and send` : gt`Send`}
-                      </Button>
+                    <div className="flex items-center gap-1">
+                      {canStop ? (
+                        queuedDiscussion ? (
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            disabled={busy || !!blocked}
+                            onClick={() => void send({ interrupt: true })}
+                          >
+                            {gt`Stop and replace`}
+                          </Button>
+                        ) : (
+                          <>
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              disabled={busy || !!blocked}
+                              onClick={() => void send({ interrupt: false })}
+                            >
+                              {gt`Queue after round`}
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="ghost-muted"
+                              disabled={busy || !!blocked}
+                              onClick={() => void send({ interrupt: true })}
+                            >
+                              {gt`Stop and send`}
+                            </Button>
+                          </>
+                        )
+                      ) : (
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          disabled={busy || !!blocked}
+                          onClick={() => void send()}
+                        >
+                          {gt`Send`}
+                        </Button>
+                      )}
                       <Button
                         size="icon-xs"
                         variant="ghost-muted"
@@ -920,7 +1347,7 @@ export function DiscussionComposer({
                       pendingUserInputs: [],
                       activePendingIsResponding: false,
                       respondingRequestIds: [],
-                      bannerItems: [],
+                      bannerItems: discussionBannerItems,
                       multipleModelSelections: selections.filter((_, i) => recipients.includes(i)),
                       reportedModelSelection: null,
                       activeThreadModelSelection: selected,
@@ -930,28 +1357,51 @@ export function DiscussionComposer({
                       supportsMultipleModels: false,
                       phase: canStop ? "running" : "ready",
                       canInterrupt: canStop,
-                      canSteer: false,
+                      canSteer: canStop,
                       canResume: false,
                       isPreparingWorktree: false,
                       isRevertingCheckpoint: false,
                       resumeCompactionTokens: null,
-                      scrollToEndShown: false,
-                      compactThreadUnavailable: true,
-                      compactDisabled: true,
-                      sideChatAvailable: false,
+                      scrollToEndShown: showScrollToBottom && !findOpen,
+                      compactThreadUnavailable: !privateCompactAvailable,
+                      compactDisabled: !privateCompactEnabled,
+                      onCompactContext: () => {
+                        if (privateCompactTarget && privateCompactEnabled) {
+                          void compactMember(privateCompactTarget);
+                        }
+                      },
+                      sideChatAvailable: members.length >= 2,
+                      sideChatDisabledReason: null,
                       onFreshSession: undefined,
-                      onUsageLimitsCommand: undefined,
+                      onUsageLimitsCommand: discussionUsageLimitsCommand,
                       editingQueuedAttachments: null,
                       removedEditingQueuedAttachments: [],
                       isSendBusy: busy,
-                      sendDisabledReason:
-                        blocked ?? (selections.length < 2 ? gt`Choose at least two models` : null),
-                      onSend: (event) => {
+                      sendDisabledReason: localCommandDraft
+                        ? null
+                        : (blocked ??
+                          (selections.length < 2 ? gt`Choose at least two models` : null)),
+                      onSend: (event, dispatchMode, submissionIntent) => {
                         event?.preventDefault();
-                        void send();
+                        const interrupt =
+                          canStop && (dispatchMode === "steer" || submissionIntent === "alternate");
+                        void send({ interrupt });
                       },
                       onInterrupt: () => void stop(),
-                      onSteerNextQueuedMessage: () => false,
+                      onSteerNextQueuedMessage: () => {
+                        if (
+                          busy ||
+                          !run ||
+                          !queuedDiscussion ||
+                          !canUpdate ||
+                          ended ||
+                          run.status === "paused"
+                        ) {
+                          return false;
+                        }
+                        void sendQueuedNow();
+                        return true;
+                      },
                       captureDetachedSend: undefined,
                       onProviderModelSelect: choose,
                       readPromptHistory: () => ({
@@ -983,6 +1433,14 @@ export function DiscussionComposer({
                           setAddressed((previous) => [...new Set([...previous, index])]);
                         },
                         onModel: () => setPicker("members"),
+                        onSideChat:
+                          members.length >= 2
+                            ? () => {
+                                setPendingSideChatPrompt("");
+                                setSideChatPickerOpen(true);
+                              }
+                            : undefined,
+                        hasQueuedMessage: queuedDiscussion !== undefined,
                       },
                     })}
                   </div>
@@ -1026,6 +1484,10 @@ export function DiscussionComposer({
             setPicker("model");
           }}
           onChooseMembers={!input ? () => setPicker("members") : undefined}
+          onCompactMember={
+            !ended && run?.status !== "paused" ? (member) => void compactMember(member) : undefined
+          }
+          compactingMemberIndex={compactingMemberIndex}
         />
       ) : null}
     </>

@@ -464,6 +464,8 @@ export interface ChatComposerProps {
     members: ReadonlyArray<{ name: string; index: number }>;
     onMention: (index: number) => void;
     onModel: () => void;
+    onSideChat?: (() => void) | undefined;
+    hasQueuedMessage?: boolean;
     skills: ServerProvider["skills"];
   };
   composerDraftTarget: ScopedThreadRef | DraftId;
@@ -1522,13 +1524,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   });
 
   const isComposerApprovalState = activePendingApproval !== null;
-  // A send declines the approvals shown here to redirect the agent, so it steers the waiting
-  // turn instead of queueing behind it. Approvals the typing guard holds stay unseen and pending.
-  const followUpBehavior = pendingApprovals.some(
-    (approval) => !heldRequestIds.has(approval.requestId),
-  )
-    ? "steer"
-    : settings.followUpBehavior;
+  // Discussions default to gentle queuing during active rounds; normal threads redirect visible approvals.
+  const followUpBehavior = props.discussion
+    ? "queue"
+    : pendingApprovals.some((approval) => !heldRequestIds.has(approval.requestId))
+      ? "steer"
+      : settings.followUpBehavior;
   const composerSuggestionsVisible = composerMenuOpen;
   const composerSuggestionListVisible = composerSuggestionsVisible && composerMenuItems.length > 0;
   const activePendingUserInput = pendingUserInputs[0] ?? null;
@@ -2578,6 +2579,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       }
       if (item.command === "side" || item.command === "btw") {
         if (props.sideChatDisabledReason) return;
+        if (props.discussion?.onSideChat) {
+          const applied = applyPromptReplacement(trigger.rangeStart, trigger.rangeEnd, "", {
+            expectedText: snapshot.value.slice(trigger.rangeStart, trigger.rangeEnd),
+            focusEditorAfterReplace: false,
+          });
+          if (applied) {
+            setComposerHighlightedItemId(null);
+            props.discussion.onSideChat();
+          }
+          return;
+        }
         const applied = applyPromptReplacement(
           trigger.rangeStart,
           trigger.rangeEnd,
@@ -2982,6 +2994,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     );
   };
   const handleSubmitMessageStable = useStableCallback(handleSubmitMessage);
+  const handleInterruptSendMessage = () => {
+    submitComposer(undefined, "steer", "alternate");
+  };
+  const handleInterruptSendMessageStable = useStableCallback(handleInterruptSendMessage);
   const submitCitationAndSend = () => {
     return submitComposer(
       undefined,
@@ -5020,7 +5036,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     runId={activeThread?.runtime?.activeRunId ?? null}
                     followUpBehavior={followUpBehavior}
                     canSteer={canSteer}
-                    interruptOnSend={!!props.discussion}
+                    alternateInterruptOnSend={!!props.discussion}
+                    queueOccupied={props.discussion?.hasQueuedMessage === true}
                     alternateShortcutLabel={alternateSendShortcutLabel}
                     stopShortcutLabel={stopShortcutLabel}
                     voiceInputActive={voiceInputActive}
@@ -5034,6 +5051,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     preserveComposerFocusOnPointerDown={isMobileViewport}
                     isEditingQueuedMessage={isEditingQueuedMessage}
                     onSubmitMessage={handleSubmitMessageStable}
+                    onInterruptSend={
+                      props.discussion ? handleInterruptSendMessageStable : undefined
+                    }
                     onResume={onResume}
                     onPreviousPendingQuestion={onPreviousActivePendingUserInputQuestion}
                     onInterrupt={handleInterruptPrimaryActionStable}

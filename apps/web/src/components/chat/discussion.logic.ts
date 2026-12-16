@@ -1,8 +1,14 @@
 import { workflowAnswer } from "@t3tools/client-runtime/workflows";
-import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
+import {
+  isAttachmentOnlyBootstrapPrompt,
+  replaceComposerContextReferences,
+} from "@t3tools/shared/composerContextReferences";
+import { composerFileLinksToPlainText } from "@t3tools/shared/composerInlineTokens";
+import { parseSideChatCommand } from "@t3tools/shared/composerTrigger";
 import { foldSearchQuery, foldWords } from "@t3tools/shared/paletteSearch";
 import { foldLatinDiacritics } from "@t3tools/shared/path";
 import { countThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
+import { isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
 import {
   DISCUSSION_WORKFLOW,
   DISCUSSION_FOLLOW_UPS,
@@ -26,6 +32,8 @@ import {
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { mSource, msg } from "gt-react";
+import type { MessageResolver } from "../../i18n/messages";
 import { DETAILS_CARD_CLEARANCE } from "./chatCanvasLayout";
 import { markdownPlainText } from "./timelineMinimapItems";
 
@@ -907,4 +915,160 @@ export function discussionRounds(input: DiscussionInput, steps: ReadonlyArray<Wo
     };
   });
   return { first, second: second.some(({ step }) => step) ? second : [] };
+}
+
+export const DISCUSSION_SCROLL_TO_BOTTOM_THRESHOLD_PX = 80;
+
+export function shouldShowDiscussionScrollToBottom(input: {
+  readonly scrollHeight: number;
+  readonly scrollTop: number;
+  readonly clientHeight: number;
+  readonly following: boolean;
+}): boolean {
+  const distanceFromBottom = input.scrollHeight - input.scrollTop - input.clientHeight;
+  return !input.following && distanceFromBottom > DISCUSSION_SCROLL_TO_BOTTOM_THRESHOLD_PX;
+}
+
+export type DiscussionSendActionMode = "send" | "queue" | "interrupt" | "blocked-by-queue";
+
+export function discussionSendActionMode(input: {
+  readonly canStop: boolean;
+  readonly hasQueued: boolean;
+  readonly interruptRequested: boolean;
+}): DiscussionSendActionMode {
+  if (!input.canStop) return "send";
+  if (input.interruptRequested) return "interrupt";
+  return input.hasQueued ? "blocked-by-queue" : "queue";
+}
+
+export function formatDiscussionQueuedScope(
+  message: Pick<DiscussionMessage, "visibility" | "audience" | "recipients" | "shareOnly">,
+  members: ReadonlyArray<{ readonly name: string }>,
+  resolve: MessageResolver = mSource,
+): string {
+  const joinNames = (indices: ReadonlyArray<number>) =>
+    indices
+      .map((index) => members[index]?.name)
+      .filter((name): name is string => Boolean(name))
+      .join(", ");
+
+  if (message.visibility === "independent") {
+    const scoped =
+      message.audience && message.audience.length < members.length
+        ? joinNames(message.audience)
+        : "";
+    return scoped
+      ? resolve(msg`Queued · Independent answers · ${{ names: scoped }}`)
+      : resolve(msg("Queued · Independent answers"));
+  }
+  if (message.visibility === "single") {
+    const target = message.audience?.[0] ?? message.recipients[0];
+    const name = target === undefined ? "" : (members[target]?.name ?? "");
+    return name
+      ? resolve(msg`Queued · Private chat with ${{ name }}`)
+      : resolve(msg("Queued · Private chat"));
+  }
+  if (message.visibility === "group") {
+    const names = joinNames(message.audience ?? message.recipients);
+    return names
+      ? resolve(msg`Queued · Group · ${{ names }}`)
+      : resolve(msg("Queued · Group discussion"));
+  }
+  if (
+    !message.shareOnly &&
+    message.recipients.length > 0 &&
+    message.recipients.length < members.length
+  ) {
+    const names = joinNames(message.recipients);
+    if (names) return resolve(msg`Queued · ${{ names }}`);
+  }
+  return resolve(msg("Queued · Everyone"));
+}
+
+export function discussionQueuedSummary(
+  message: Pick<DiscussionMessage, "question" | "materials" | "shares">,
+  resolve: MessageResolver = mSource,
+): string {
+  if (isAttachmentOnlyBootstrapPrompt(message.question)) {
+    const fileNames = (message.materials?.attachments ?? [])
+      .map((file) => file.name.trim())
+      .filter(Boolean);
+    if (fileNames.length > 0) return fileNames.join(", ");
+    return message.shares?.length
+      ? resolve(msg("Shared messages"))
+      : resolve(msg("Attached files"));
+  }
+  const plain = discussionPlainSummary(
+    composerFileLinksToPlainText(
+      replaceComposerContextReferences(message.question, (entry) => entry.label),
+    ),
+  )
+    .replace(/\s+/g, " ")
+    .trim();
+  if (plain) return plain;
+  const fileNames = (message.materials?.attachments ?? [])
+    .map((file) => file.name.trim())
+    .filter(Boolean);
+  if (fileNames.length > 0) return fileNames.join(", ");
+  return message.shares?.length ? resolve(msg("Shared messages")) : "";
+}
+
+export function discussionQueuedCancelDraftRestore(input: {
+  readonly queued: DiscussionMessage;
+  readonly memberCount: number;
+  readonly currentScope: string;
+  readonly currentPrompt: string;
+}): string | null {
+  if (input.currentPrompt.trim().length > 0) return null;
+  if (discussionScope(input.queued, input.memberCount) !== input.currentScope) return null;
+  if (input.queued.shareOnly || isAttachmentOnlyBootstrapPrompt(input.queued.question)) return null;
+  return input.queued.question.trim().length > 0 ? input.queued.question : null;
+}
+
+export function discussionCompactMemberTarget(input: {
+  readonly scopedTimeline: DiscussionTimeline;
+  readonly allTimeline: DiscussionTimeline;
+  readonly participants: DiscussionInput["participants"];
+  readonly selections: ReadonlyArray<ModelSelection>;
+  readonly discussionEnvironmentId: EnvironmentId;
+  readonly runActive: boolean;
+  readonly memberIndex: number;
+}): DiscussionMemberSummary | null {
+  const overall = discussionMemberSummaries(
+    input.allTimeline,
+    input.participants,
+    input.selections,
+    input.discussionEnvironmentId,
+    input.runActive,
+  )[input.memberIndex];
+  if (!overall) return null;
+  const scoped = discussionMemberSummaries(
+    input.scopedTimeline,
+    input.participants,
+    input.selections,
+    input.discussionEnvironmentId,
+    input.runActive,
+  )[input.memberIndex];
+  const threadRef = scoped?.threadRef ?? overall.threadRef;
+  if (threadRef === null) return null;
+  return {
+    ...overall,
+    threadRef,
+    status:
+      overall.status === "running" || scoped?.status === "running" ? "running" : overall.status,
+  };
+}
+
+export function discussionUnsupportedSlashCommand(input: {
+  readonly question: string;
+  readonly allowUsageLimits: boolean;
+  readonly allowSideChat: boolean;
+  readonly allowCompact: boolean;
+}): boolean {
+  const trimmed = input.question.trim();
+  if (!trimmed.startsWith("/")) return false;
+  if (input.allowUsageLimits && isUsageLimitsCommand(trimmed)) return false;
+  if (input.allowSideChat && parseSideChatCommand(trimmed) !== null) return false;
+  if (input.allowCompact && /^\/compact$/i.test(trimmed)) return false;
+  return /^\/(?:clear|compact|goal|side|btw|logout|context|usage-limits)(?:\s|$)/i.test(trimmed);
 }

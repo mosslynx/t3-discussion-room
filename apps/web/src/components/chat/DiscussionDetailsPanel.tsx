@@ -5,6 +5,7 @@ import {
   latestProviderTurnTokenUsage,
 } from "@t3tools/client-runtime/state/context-window";
 import {
+  AuthOrchestrationOperateScope,
   resolveEnvironmentMachineKind,
   type DiscussionInput,
   type EditorId,
@@ -24,6 +25,7 @@ import {
   GitCommitHorizontalIcon,
   LockKeyholeIcon,
   MessagesSquareIcon,
+  Minimize2Icon,
   PlusIcon,
 } from "lucide-react";
 import { useState, type ComponentProps } from "react";
@@ -35,6 +37,7 @@ import type { AppModelOption } from "../../modelSelection";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { useQuietThreadProjection, useQuietThreadVisibleTurnItems } from "../../state/entities";
 import { useEnvironment } from "../../state/environments";
+import { useEnvironmentScope } from "../../state/session";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import ProjectScriptsControl, { type ProjectScriptActionResult } from "../ProjectScriptsControl";
@@ -43,6 +46,7 @@ import { Checkbox } from "../ui/checkbox";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
+import { hasAvailableCompactionProvider } from "./compaction.logic";
 import {
   discussionBranchSummaries,
   discussionMemberSummaries,
@@ -96,32 +100,62 @@ export interface DiscussionDetailsPanelProps {
   readonly onViewAudience: (audience: Audience) => void;
   readonly onMemberModel: (index: number) => void;
   readonly onChooseMembers?: (() => void) | undefined;
+  readonly onCompactMember?: ((member: DiscussionMemberSummary) => void) | undefined;
+  readonly compactingMemberIndex?: number | null | undefined;
 }
 
 function DiscussionMemberRow({
   member,
   provider,
+  providers,
   modelLabel,
   canEditModels,
   isPrivateActive,
+  isCompacting,
   onMemberModel,
   onPrivateChat,
+  onCompactMember,
 }: {
   readonly member: DiscussionMemberSummary;
   readonly provider: ProviderInstanceEntry | undefined;
+  readonly providers: ReadonlyArray<ProviderInstanceEntry>;
   readonly modelLabel: string;
   readonly canEditModels: boolean;
   readonly isPrivateActive: boolean;
+  readonly isCompacting: boolean;
   readonly onMemberModel: () => void;
   readonly onPrivateChat: () => void;
+  readonly onCompactMember?: ((member: DiscussionMemberSummary) => void) | undefined;
 }) {
   const gt = useGT();
   const locale = useFormattingLocale();
   const scopedRef = member.threadRef
     ? scopeThreadRef(member.threadRef.environmentId, member.threadRef.threadId)
     : null;
+  const canOperateMember = useEnvironmentScope(
+    member.threadRef?.environmentId ?? null,
+    AuthOrchestrationOperateScope,
+  );
   const projection = useQuietThreadProjection(scopedRef)?.projection ?? null;
   const visibleTurnItems = useQuietThreadVisibleTurnItems(scopedRef);
+  const supportsCompaction =
+    provider !== undefined &&
+    hasAvailableCompactionProvider({
+      providers,
+      driverKind: provider.driverKind,
+      instanceId: member.instanceId,
+      lockedInstanceId: member.instanceId,
+    });
+  const threadRunning =
+    member.status === "running" ||
+    (projection?.runs.some(
+      (run) =>
+        run.status === "preparing" ||
+        run.status === "queued" ||
+        run.status === "starting" ||
+        run.status === "running",
+    ) ??
+      false);
   const activeProviderThreadId = projection?.thread.activeProviderThreadId ?? null;
   const activeProviderThread =
     projection?.providerThreads.find((thread) => thread.id === activeProviderThreadId) ?? null;
@@ -278,6 +312,36 @@ function DiscussionMemberRow({
         >
           <LockKeyholeIcon className="size-3.5" aria-hidden />
         </SharedTooltipTrigger>
+
+        {scopedRef && supportsCompaction && onCompactMember ? (
+          <SharedTooltipTrigger
+            render={
+              <span className="inline-flex">
+                <ThreadDetailsControl
+                  size="icon-xs"
+                  variant="ghost"
+                  part="icon"
+                  tone="muted"
+                  disabled={!canOperateMember || threadRunning || isCompacting}
+                  aria-label={gt`Compact context for ${{ name: member.name }}`}
+                  onClick={() => onCompactMember(member)}
+                >
+                  <Minimize2Icon className="size-3.5" aria-hidden />
+                </ThreadDetailsControl>
+              </span>
+            }
+            label={
+              isCompacting
+                ? gt`Compacting context…`
+                : threadRunning
+                  ? gt`Wait for ${{ name: member.name }} to finish before compacting`
+                  : !canOperateMember
+                    ? gt`This connection cannot change threads.`
+                    : gt`Compact context for ${{ name: member.name }}`
+            }
+            side="left"
+          />
+        ) : null}
 
         {scopedRef ? (
           <SharedTooltipTrigger
@@ -571,6 +635,7 @@ export function DiscussionDetailsPanel(props: DiscussionDetailsPanelProps) {
                       key={`${member.index}:${member.name}`}
                       member={member}
                       provider={provider}
+                      providers={props.providers}
                       modelLabel={modelLabel}
                       canEditModels={props.canEditModels}
                       isPrivateActive={
@@ -578,8 +643,10 @@ export function DiscussionDetailsPanel(props: DiscussionDetailsPanelProps) {
                         props.audience.length === 1 &&
                         props.audience[0] === member.index
                       }
+                      isCompacting={props.compactingMemberIndex === member.index}
                       onMemberModel={() => props.onMemberModel(member.index)}
                       onPrivateChat={() => props.onViewAudience([member.index])}
+                      onCompactMember={props.onCompactMember}
                     />
                   );
                 })}

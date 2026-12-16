@@ -1,4 +1,4 @@
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId, ProviderInstanceId } from "@t3tools/contracts";
 import { useGT } from "gt-react";
 import { MessagesSquareIcon } from "lucide-react";
 import type { ComponentProps, ReactNode, RefObject } from "react";
@@ -6,6 +6,7 @@ import type { ProviderInstanceEntry } from "../../providerInstances";
 import { Button } from "../ui/button";
 import { ChatCanvas } from "./ChatCanvas";
 import type { ChatComposerHandle, ChatComposerProps } from "./ChatComposer";
+import type { ComposerBannerStackItem } from "./ComposerBannerStack";
 import DiscussionChat from "./DiscussionChat";
 import type { DiscussionDetailsHostProps } from "./DiscussionDetailsPanel";
 
@@ -41,6 +42,10 @@ export interface DiscussionProps {
   readonly detailsHost: DiscussionDetailsHostProps | null;
   readonly findOpen: boolean;
   readonly onFindOpenChange: (open: boolean) => void;
+  readonly onOpenProviderSetup: (instanceId: ProviderInstanceId) => void;
+  readonly onAddProvider?: (() => void) | undefined;
+  readonly onUsageLimitsCommand?: (() => void) | undefined;
+  readonly usageLimitsBanner?: ComposerBannerStackItem | null | undefined;
 }
 
 export function DiscussionButton({ open, onClick }: { open: boolean; onClick: () => void }) {
