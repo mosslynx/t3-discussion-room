@@ -212,7 +212,7 @@ export function DiscussionMessages({
   providers: ReadonlyArray<ProviderInstanceEntry>;
   options: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>;
   onQuote: (ids: string[]) => void;
-  onReply: (index: number) => void;
+  onReply: (index: number, sourceId?: string) => void;
   disabled: boolean;
   findOpen: boolean;
   findQuery: string;
@@ -1014,7 +1014,7 @@ export function DiscussionMessages({
                                         <Button
                                           size="xs"
                                           variant="ghost-muted"
-                                          onClick={() => onReply(member)}
+                                          onClick={() => onReply(member, source?.id)}
                                         >
                                           <ReplyIcon />
                                           {labels.single}

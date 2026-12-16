@@ -1,25 +1,36 @@
-import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
+import {
+  ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
+  toKindScopedComposerContextId,
+} from "@t3tools/shared/composerContextReferences";
 import {
   DISCUSSION_WORKFLOW,
   DiscussionStartInput,
   EnvironmentId,
+  MessageId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  ThreadId,
   discussionProjectTag,
   type DiscussionMessage,
+  type ServerProvider,
   type WorkflowRun,
   type WorkflowStep,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
+import { formatInlineContextReference } from "../../lib/composerContextReferences";
+import { deriveProviderInstanceEntries } from "../../providerInstances";
 import {
   DISCUSSION_NEW_PARAM,
   collectSidebarDiscussions,
   discussionActiveMemberSummaries,
   discussionBranchContext,
+  discussionCompactableMembers,
   discussionCompactMemberTarget,
   discussionFindResult,
   discussionFindRevealTargets,
+  discussionIndependentPriorRoundCount,
   discussionInput,
   discussionMemberSummaries,
   discussionMentionedSkills,
@@ -36,6 +47,7 @@ import {
   discussionSources,
   discussionUnsupportedSlashCommand,
   formatDiscussionQueuedScope,
+  formatDiscussionReplyToQuestion,
   groupSidebarProjectEntries,
   interleaveSidebarEntries,
   mergeSidebarSearchResults,
@@ -1379,5 +1391,232 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
         following: true,
       }),
     ).toBe(false);
+  });
+
+  it("counts only public rounds that server includeHistory passes to independent turns", () => {
+    expect(discussionIndependentPriorRoundCount([])).toBe(0);
+
+    const noPublicTimeline = discussionTimeline(
+      {
+        ...input,
+        mode: "chat",
+        chat: { visibility: "independent", recipients: [0, 1], automatic: false, quotes: [] },
+      },
+      [
+        step("reply-0-0-0", "ind-0", "independent 0"),
+        step("message-1", null, {
+          ...baseMessage,
+          visibility: "single",
+          audience: [0],
+          recipients: [0],
+        }),
+        step("message-2", null, {
+          ...baseMessage,
+          visibility: "group",
+          audience: [0, 1],
+          recipients: [0, 1],
+        }),
+      ],
+    );
+    expect(discussionIndependentPriorRoundCount(noPublicTimeline)).toBe(0);
+
+    const mixedTimeline = discussionTimeline(
+      {
+        ...input,
+        mode: "chat",
+        chat: { visibility: "public", recipients: [0, 1, 2], automatic: false, quotes: [] },
+      },
+      [
+        step("reply-0-0-0", "pub-0", "public 0"),
+        step("message-1", null, {
+          ...baseMessage,
+          visibility: "independent",
+          recipients: [0, 1],
+        }),
+        step("message-2", null, {
+          ...baseMessage,
+          visibility: "group",
+          audience: [0, 1],
+          recipients: [0, 1],
+        }),
+        step("message-3", null, {
+          ...baseMessage,
+          visibility: "public",
+          recipients: [0, 1, 2],
+          shareOnly: true,
+          shares: ["reply-0-0-0"],
+        }),
+        step("message-4", null, {
+          ...baseMessage,
+          visibility: "public",
+          recipients: [1],
+        }),
+      ],
+    );
+    expect(discussionIndependentPriorRoundCount(mixedTimeline)).toBe(3);
+  });
+
+  it("selects compactable members by active thread, compaction support, operate scope, and idle status", () => {
+    const localEnv = EnvironmentId.make("local");
+    const remoteEnv = EnvironmentId.make("remote");
+    const makeProvider = (
+      instanceId: ProviderInstanceId,
+      driver: ServerProvider["driver"],
+      canCompact: boolean,
+    ): ServerProvider => ({
+      instanceId,
+      driver,
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-01-01T00:00:00.000Z",
+      models: [],
+      slashCommands: canCompact ? [{ name: "compact", description: "Compact context" }] : [],
+      skills: [],
+    });
+    const providerEntries = deriveProviderInstanceEntries([
+      makeProvider(codex.instanceId, ProviderDriverKind.make("codex"), true),
+      makeProvider(agy.instanceId, ProviderDriverKind.make("antigravity"), false),
+    ]);
+    const members = [
+      {
+        index: 0,
+        name: "Codex",
+        instanceId: codex.instanceId,
+        model: codex.model,
+        status: "completed" as const,
+        threadRef: { environmentId: localEnv, threadId: ThreadId.make("t-0") },
+        hasScopedThread: true,
+      },
+      {
+        index: 1,
+        name: "AGY",
+        instanceId: agy.instanceId,
+        model: agy.model,
+        status: "completed" as const,
+        threadRef: { environmentId: localEnv, threadId: ThreadId.make("t-1") },
+        hasScopedThread: true,
+      },
+      {
+        index: 2,
+        name: "Codex (2)",
+        instanceId: other.instanceId,
+        model: other.model,
+        status: "running" as const,
+        threadRef: { environmentId: localEnv, threadId: ThreadId.make("t-2") },
+        hasScopedThread: true,
+      },
+      {
+        index: 3,
+        name: "Codex remote",
+        instanceId: codex.instanceId,
+        model: codex.model,
+        status: "idle" as const,
+        threadRef: { environmentId: remoteEnv, threadId: ThreadId.make("t-3") },
+        hasScopedThread: true,
+      },
+      {
+        index: 4,
+        name: "Codex no thread",
+        instanceId: codex.instanceId,
+        model: codex.model,
+        status: "idle" as const,
+        threadRef: null,
+        hasScopedThread: false,
+      },
+      {
+        index: 5,
+        name: "Codex duplicate ref",
+        instanceId: codex.instanceId,
+        model: codex.model,
+        status: "completed" as const,
+        threadRef: { environmentId: localEnv, threadId: ThreadId.make("t-0") },
+        hasScopedThread: true,
+      },
+    ];
+
+    expect(
+      discussionCompactableMembers({
+        members,
+        providers: providerEntries,
+        operableEnvironments: new Set([localEnv]),
+      }).map((member) => member.index),
+    ).toEqual([0, 2]);
+
+    expect(
+      discussionCompactableMembers({
+        members,
+        providers: providerEntries,
+        operableEnvironments: new Set([localEnv]),
+        idleOnly: true,
+      }).map((member) => member.index),
+    ).toEqual([0]);
+
+    expect(
+      discussionCompactableMembers({
+        members,
+        providers: providerEntries,
+        operableEnvironments: new Set(),
+      }),
+    ).toEqual([]);
+  });
+
+  it("formats native replyTo excerpts into a quoted discussion question prefix", () => {
+    const contextId = toKindScopedComposerContextId("response", "msg-1");
+    const citation = {
+      version: 1 as const,
+      environmentId: EnvironmentId.make("local"),
+      threadId: ThreadId.make("thread-1"),
+      messageId: MessageId.make("msg-1"),
+      text: "Line one\r\n\r\nLine two",
+      start: 0,
+      end: 20,
+      prefix: "",
+      suffix: "",
+    };
+
+    expect(formatDiscussionReplyToQuestion("Plain question", null)).toBe("Plain question");
+
+    expect(
+      formatDiscussionReplyToQuestion("Can we benchmark WAL mode?", {
+        contextId,
+        label: "Line one",
+        citation,
+      }),
+    ).toBe("> Line one\n>\n> Line two\n\nCan we benchmark WAL mode?");
+
+    expect(
+      formatDiscussionReplyToQuestion("Dig deeper on this", {
+        contextId,
+        label: "Line one",
+        citation: { ...citation, comment: "Check write lock contention" },
+        subagents: [{ threadId: ThreadId.make("sub-1"), title: "SQLite Researcher" }],
+      }),
+    ).toBe(
+      "> SQLite Researcher:\n> Line one\n>\n> Line two\n\nCheck write lock contention\n\nDig deeper on this",
+    );
+
+    const inlineRef = formatInlineContextReference({
+      kind: "response",
+      contextId,
+      label: "Fallback label",
+    });
+    expect(
+      formatDiscussionReplyToQuestion(`${inlineRef} Follow up`, {
+        contextId,
+        label: "Fallback label",
+        citation: { ...citation, text: "   " },
+      }),
+    ).toBe("> Fallback label\n\nFollow up");
+
+    expect(
+      formatDiscussionReplyToQuestion("   ", {
+        contextId,
+        label: "Short excerpt",
+        citation: { ...citation, text: "Short excerpt" },
+      }),
+    ).toBe("> Short excerpt");
   });
 });

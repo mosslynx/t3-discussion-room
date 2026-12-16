@@ -18,7 +18,7 @@ import {
   type RuntimeMode,
   type WorkflowRunDetail,
 } from "@t3tools/contracts";
-import { T, useGT, useMessages, Var } from "gt-react";
+import { part, plural, T, useGT, useMessages, Var } from "gt-react";
 import { ArrowUpIcon, CircleAlertIcon, Clock3Icon, XIcon } from "lucide-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
@@ -58,12 +58,13 @@ import {
 import { useImperativeHandle, useRef, useState } from "react";
 import { useEnvironmentSettings } from "../../hooks/useSettings";
 
-import { newMessageId, randomUUID } from "../../lib/utils";
+import { cn, newMessageId, randomUUID } from "../../lib/utils";
 import { getAppModelOptionsForInstance } from "../../modelSelection";
 import {
   isProviderInstancePickerReady,
   isProviderInstancePickerVisible,
 } from "../../providerInstances";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { useQuietThreadProjection } from "../../state/entities";
 import { formatEnvironmentQueryError } from "../../state/query";
 import { useManagedPolicy } from "../../state/managedPolicy";
@@ -73,8 +74,8 @@ import {
   useProviderRuntimeModeLimits,
 } from "../../state/runtimeModeLimits";
 import { serverEnvironment } from "../../state/server";
-import { useEnvironmentScope } from "../../state/session";
-import { threadEnvironment } from "../../state/threads";
+import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
+import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { DEFAULT_INTERACTION_MODE } from "../../types";
@@ -107,8 +108,10 @@ import {
 } from "./runtimeModeConfig";
 import {
   EMPTY_DISCUSSION_FIND_RESULT,
+  discussionCompactableMembers,
   discussionCompactMemberTarget,
   discussionFindResult,
+  discussionIndependentPriorRoundCount,
   discussionInput,
   discussionMentionedSkills,
   discussionMembers,
@@ -122,6 +125,8 @@ import {
   discussionUnsupportedSlashCommand,
   discussionViewItems,
   formatDiscussionQueuedScope,
+  formatDiscussionReplyToQuestion,
+  type DiscussionActiveMemberSummary,
   type DiscussionMemberSummary,
   type DiscussionSource,
   toggleDiscussionModel,
@@ -179,7 +184,9 @@ export function DiscussionComposer({
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [sideChatPickerOpen, setSideChatPickerOpen] = useState(false);
   const [pendingSideChatPrompt, setPendingSideChatPrompt] = useState("");
-  const [compactingMemberIndex, setCompactingMemberIndex] = useState<number | null>(null);
+  const [compactingMemberIndices, setCompactingMemberIndices] = useState<ReadonlySet<number>>(
+    () => new Set(),
+  );
   const attempt = useRef<{ id: string; payload: string } | null>(null);
   const composerRef = useRef<ChatComposerHandle>(null);
   const promptRef = useRef("");
@@ -273,6 +280,8 @@ export function DiscussionComposer({
   const target = scopeThreadRef(environmentId, ThreadId.make(draftKey));
   const currentDraft = useComposerThreadDraft(target);
   const scopedTimeline = discussionViewItems(timeline, audience, members.length);
+  const priorDiscussionCount = discussionIndependentPriorRoundCount(timeline);
+  const effectiveIncludeHistory = includeHistory && priorDiscussionCount > 0;
   const privateCompactTarget =
     run && !ended && run.status !== "paused" && mode === "single" && audience?.length === 1
       ? discussionCompactMemberTarget({
@@ -443,7 +452,7 @@ export function DiscussionComposer({
     !privateCompactThreadBusy &&
     !canStop &&
     !busy &&
-    compactingMemberIndex === null;
+    compactingMemberIndices.size === 0;
   const sideChatCommandAvailable = members.length >= 2 && !discussionHasNonPromptContent;
   const localCommandDraft =
     !discussionHasNonPromptContent &&
@@ -459,9 +468,7 @@ export function DiscussionComposer({
     ? gt`Choose speakers within the audience.`
     : unsupported.length && response !== "share"
       ? gt`Skill unavailable for ${{ members: unsupported.join(", ") }}`
-      : referencedThreadContexts(currentDraft).length ||
-          currentDraft.environmentContexts.length ||
-          currentDraft.replyTo
+      : referencedThreadContexts(currentDraft).length || currentDraft.environmentContexts.length
         ? gt`Share selected text instead of linking another thread.`
         : discussionUnsupportedSlashCommand({
               question,
@@ -498,13 +505,17 @@ export function DiscussionComposer({
       releaseDraftAttachments([...sent.images, ...sent.files]);
       promptRef.current = "";
       composerRef.current?.resetCursorState();
+    } else if (sent.replyTo !== null && store.getComposerDraft(target)?.replyTo === sent.replyTo) {
+      store.setReplyTo(target, null);
     }
     setAddressed([]);
     setShares([]);
     if (response === "share") setResponse("normal");
   };
-  const compactMember = async (member: DiscussionMemberSummary) => {
-    if (compactingMemberIndex !== null || !member.threadRef) return;
+  const runMemberCompaction = async (
+    member: DiscussionMemberSummary,
+  ): Promise<{ readonly ok: true } | { readonly ok: false; readonly message: string | null }> => {
+    if (!member.threadRef) return { ok: false, message: null };
     const memberSelection = selections[member.index] ?? {
       instanceId: member.instanceId,
       model: member.model,
@@ -520,11 +531,11 @@ export function DiscussionComposer({
         lockedInstanceId: member.instanceId,
       })
     ) {
-      setError(gt`This provider does not support manual context compaction.`);
-      return;
+      return {
+        ok: false,
+        message: gt`This provider does not support manual context compaction.`,
+      };
     }
-    setCompactingMemberIndex(member.index);
-    setError(null);
     const result = await startThreadTurn({
       environmentId: member.threadRef.environmentId,
       input: {
@@ -541,18 +552,108 @@ export function DiscussionComposer({
         createdAt: new Date().toISOString(),
       },
     });
-    setCompactingMemberIndex(null);
     if (result._tag === "Failure") {
-      if (!isAtomCommandInterrupted(result)) {
-        const cause = squashAtomCommandFailure(result);
-        setError(thrownErrorMessage(cause, m) ?? gt`Failed to compact context.`);
+      if (isAtomCommandInterrupted(result)) {
+        return { ok: false, message: null };
       }
+      const cause = squashAtomCommandFailure(result);
+      return {
+        ok: false,
+        message: thrownErrorMessage(cause, m) ?? gt`Failed to compact context.`,
+      };
+    }
+    return { ok: true };
+  };
+  const compactMember = async (member: DiscussionMemberSummary) => {
+    if (compactingMemberIndices.size > 0 || !member.threadRef) return;
+    setCompactingMemberIndices(new Set([member.index]));
+    setError(null);
+    const outcome = await runMemberCompaction(member);
+    setCompactingMemberIndices(new Set());
+    if (!outcome.ok) {
+      if (outcome.message) setError(outcome.message);
       return;
     }
     toastManager.add({
       type: "info",
       title: gt`Compacting context for ${{ name: member.name }}`,
     });
+  };
+  const compactAllMembers = async (targets: ReadonlyArray<DiscussionActiveMemberSummary>) => {
+    if (compactingMemberIndices.size > 0 || busy || canStop || ended || run?.status === "paused") {
+      return;
+    }
+    const operableEnvironments = new Set(
+      targets.flatMap((member) =>
+        member.threadRef &&
+        readEnvironmentScope(member.threadRef.environmentId, AuthOrchestrationOperateScope)
+          ? [member.threadRef.environmentId]
+          : [],
+      ),
+    );
+    const eligibleTargets = discussionCompactableMembers({
+      members: targets,
+      providers,
+      operableEnvironments,
+      idleOnly: true,
+    }).filter((member) => {
+      const ref = member.threadRef;
+      if (!ref) return false;
+      const projection = appAtomRegistry.get(
+        environmentThreadDetails.quietThreadAtom(scopeThreadRef(ref.environmentId, ref.threadId)),
+      )?.projection;
+      return !(
+        projection?.runs.some(
+          (item) =>
+            item.status === "preparing" ||
+            item.status === "queued" ||
+            item.status === "starting" ||
+            item.status === "running",
+        ) ?? false
+      );
+    });
+    if (eligibleTargets.length === 0) return;
+    setCompactingMemberIndices(new Set(eligibleTargets.map((member) => member.index)));
+    setError(null);
+    const outcomes = await Promise.all(
+      eligibleTargets.map(async (member) => ({
+        member,
+        outcome: await runMemberCompaction(member),
+      })),
+    );
+    setCompactingMemberIndices(new Set());
+    const succeeded = outcomes.filter(({ outcome }) => outcome.ok);
+    const failures = outcomes.flatMap(({ member, outcome }) =>
+      !outcome.ok && outcome.message ? [{ member, message: outcome.message }] : [],
+    );
+    if (failures.length > 0) {
+      setError(
+        eligibleTargets.length === 1
+          ? failures[0]!.message
+          : gt`Failed to compact context: ${{
+              details: failures
+                .map(({ member, message }) => `${member.name}: ${message}`)
+                .join(" · "),
+            }}`,
+      );
+    }
+    if (succeeded.length === 1) {
+      toastManager.add({
+        type: "info",
+        title: gt`Compacting context for ${{ name: succeeded[0]!.member.name }}`,
+      });
+    } else if (succeeded.length > 1) {
+      toastManager.add({
+        type: "info",
+        title: gt`${plural(
+          { count: succeeded.length },
+          {
+            one: part`Compacting context for ${{ count: succeeded.length }} member`,
+            other: part`Compacting context for ${{ count: succeeded.length }} members`,
+          },
+        )}`,
+      });
+    }
   };
   const deliver = async (post: {
     turn: number;
@@ -701,8 +802,12 @@ export function DiscussionComposer({
       return;
     }
     const snapshot = snapshotComposerSend({ ...content, sendableTerminalContexts, replyTo: null });
-    const text = question.trim()
-      ? question
+    const questionWithReply = formatDiscussionReplyToQuestion(
+      question.trim() ? question : "",
+      currentDraft.replyTo,
+    );
+    const text = questionWithReply.trim()
+      ? questionWithReply
       : snapshot.attachments.length
         ? ATTACHMENT_ONLY_BOOTSTRAP_PROMPT
         : shares.length
@@ -780,7 +885,7 @@ export function DiscussionComposer({
       ...(shares.length ? { shares } : {}),
       ...(response === "share" ? { shareOnly: true } : {}),
       ...(automatic ? { followUps } : {}),
-      ...(mode === "independent" && includeHistory ? { includeHistory: true } : {}),
+      ...(mode === "independent" && effectiveIncludeHistory ? { includeHistory: true } : {}),
       ...(context || attachments.length
         ? { materials: { attachments, ...(context ? { context } : {}) } }
         : {}),
@@ -1063,7 +1168,7 @@ export function DiscussionComposer({
     response === "share"
       ? gt`No immediate reply`
       : response === "independent"
-        ? includeHistory
+        ? effectiveIncludeHistory
           ? gt`Replies hidden from each other · Includes prior discussion`
           : gt`Replies hidden from each other`
         : audience?.length === 1
@@ -1146,7 +1251,10 @@ export function DiscussionComposer({
           options={options}
           disabled={busy}
           onQuote={(ids) => chooseShare(ids, null, "normal")}
-          onReply={(index) => changeAudience([index], "normal")}
+          onReply={(index, sourceId) => {
+            changeAudience([index], "normal");
+            if (sourceId) setShares([sourceId]);
+          }}
           audience={audience}
           onViewAudience={(value) => changeAudience(value)}
           findOpen={findOpen && !!run}
@@ -1244,9 +1352,30 @@ export function DiscussionComposer({
                     : { followUps, onFollowUpsChange: setFollowUps })}
                 />
                 {response === "independent" ? (
-                  <label className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
-                    <Checkbox checked={includeHistory} onCheckedChange={setIncludeHistory} />
-                    <T>Include prior discussion</T>
+                  <label
+                    className={cn(
+                      "flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground",
+                      priorDiscussionCount === 0
+                        ? "cursor-not-allowed opacity-60"
+                        : "cursor-pointer",
+                    )}
+                  >
+                    <Checkbox
+                      checked={effectiveIncludeHistory}
+                      disabled={busy || priorDiscussionCount === 0}
+                      onCheckedChange={(checked) => setIncludeHistory(checked === true)}
+                    />
+                    <span>
+                      {priorDiscussionCount > 0
+                        ? gt`${plural(
+                            { count: priorDiscussionCount },
+                            {
+                              one: part`Include prior discussion (${{ count: priorDiscussionCount }} round)`,
+                              other: part`Include prior discussion (${{ count: priorDiscussionCount }} rounds)`,
+                            },
+                          )}`
+                        : gt`Include prior discussion (none yet)`}
+                    </span>
                   </label>
                 ) : null}
                 <span
@@ -1493,7 +1622,13 @@ export function DiscussionComposer({
           onCompactMember={
             !ended && run?.status !== "paused" ? (member) => void compactMember(member) : undefined
           }
-          compactingMemberIndex={compactingMemberIndex}
+          onCompactAllMembers={
+            !ended && run?.status !== "paused"
+              ? (targets) => void compactAllMembers(targets)
+              : undefined
+          }
+          compactingMemberIndices={compactingMemberIndices}
+          isDiscussionRunning={canStop || busy}
         />
       ) : null}
     </>

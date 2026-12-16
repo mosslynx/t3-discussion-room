@@ -1,9 +1,11 @@
+import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   deriveLatestContextWindowSnapshot,
   keptProviderTurns,
   latestProviderTurnTokenUsage,
 } from "@t3tools/client-runtime/state/context-window";
+import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import {
   AuthOrchestrationOperateScope,
   resolveEnvironmentMachineKind,
@@ -17,6 +19,7 @@ import {
   type ScopedThreadRef,
 } from "@t3tools/contracts";
 import { Link } from "@tanstack/react-router";
+import { Atom } from "effect/reactivity";
 import { T, useGT, Var } from "gt-react";
 import {
   ArrowUpRightIcon,
@@ -37,7 +40,8 @@ import type { AppModelOption } from "../../modelSelection";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { useQuietThreadProjection, useQuietThreadVisibleTurnItems } from "../../state/entities";
 import { useEnvironment } from "../../state/environments";
-import { useEnvironmentScope } from "../../state/session";
+import { useEnvironmentScope, useEnvironmentsWithScope } from "../../state/session";
+import { environmentThreadDetails } from "../../state/threads";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import ProjectScriptsControl, { type ProjectScriptActionResult } from "../ProjectScriptsControl";
@@ -50,6 +54,7 @@ import { hasAvailableCompactionProvider } from "./compaction.logic";
 import {
   discussionActiveMemberSummaries,
   discussionBranchSummaries,
+  discussionCompactableMembers,
   discussionPublicBackground,
   discussionRunningScopes,
   type DiscussionActiveMemberSummary,
@@ -102,7 +107,110 @@ export interface DiscussionDetailsPanelProps {
   readonly onMemberModel: (index: number) => void;
   readonly onChooseMembers?: (() => void) | undefined;
   readonly onCompactMember?: ((member: DiscussionMemberSummary) => void) | undefined;
-  readonly compactingMemberIndex?: number | null | undefined;
+  readonly onCompactAllMembers?:
+    | ((members: ReadonlyArray<DiscussionActiveMemberSummary>) => void)
+    | undefined;
+  readonly compactingMemberIndices?: ReadonlySet<number> | undefined;
+  readonly isDiscussionRunning?: boolean | undefined;
+}
+
+function hasActiveThreadRun(runs: ReadonlyArray<{ readonly status: string }> | undefined): boolean {
+  return (
+    runs?.some(
+      (run) =>
+        run.status === "preparing" ||
+        run.status === "queued" ||
+        run.status === "starting" ||
+        run.status === "running",
+    ) ?? false
+  );
+}
+
+const anyDiscussionMemberThreadRunningAtom = Atom.family((refsKey: string) => {
+  const refs = refsKey
+    ? refsKey
+        .split("\n")
+        .map((key) => parseThreadKey(key))
+        .filter((ref): ref is ScopedThreadRef => ref !== null)
+    : [];
+  return Atom.make((get) =>
+    refs.some((ref) =>
+      hasActiveThreadRun(get(environmentThreadDetails.quietThreadAtom(ref))?.projection.runs),
+    ),
+  ).pipe(Atom.withLabel(`web-discussion-member-running:${refsKey}`));
+});
+
+function CompactAllMembersAction({
+  members,
+  providers,
+  isDiscussionRunning,
+  isCompactingAny,
+  onCompactAllMembers,
+}: {
+  readonly members: ReadonlyArray<DiscussionActiveMemberSummary>;
+  readonly providers: ReadonlyArray<ProviderInstanceEntry>;
+  readonly isDiscussionRunning: boolean;
+  readonly isCompactingAny: boolean;
+  readonly onCompactAllMembers: (members: ReadonlyArray<DiscussionActiveMemberSummary>) => void;
+}) {
+  const gt = useGT();
+  const memberEnvironments = members.flatMap((member) =>
+    member.threadRef ? [{ environmentId: member.threadRef.environmentId }] : [],
+  );
+  const memberThreadRefsKey = members
+    .flatMap((member) =>
+      member.threadRef
+        ? [threadKey(scopeThreadRef(member.threadRef.environmentId, member.threadRef.threadId))]
+        : [],
+    )
+    .join("\n");
+  const operableEnvironments = useEnvironmentsWithScope(
+    memberEnvironments,
+    AuthOrchestrationOperateScope,
+  );
+  const anyMemberThreadRunning = useAtomValue(
+    anyDiscussionMemberThreadRunningAtom(memberThreadRefsKey),
+  );
+  const compactableMembers = discussionCompactableMembers({
+    members,
+    providers,
+    operableEnvironments,
+  });
+  if (compactableMembers.length === 0) return null;
+  const anyMemberRunning =
+    isDiscussionRunning ||
+    anyMemberThreadRunning ||
+    members.some((member) => member.status === "running");
+  const disabled = isCompactingAny || anyMemberRunning;
+
+  return (
+    <SharedTooltipTrigger
+      render={
+        <span className="inline-flex">
+          <ThreadDetailsControl
+            size="icon-xs"
+            variant="ghost"
+            part="icon"
+            tone={isCompactingAny ? "primary" : "muted"}
+            disabled={disabled}
+            aria-busy={isCompactingAny || undefined}
+            aria-label={gt`Compact all members`}
+            onClick={() => onCompactAllMembers(compactableMembers)}
+          >
+            <Minimize2Icon className="size-3.5" aria-hidden />
+          </ThreadDetailsControl>
+        </span>
+      }
+      label={
+        isCompactingAny
+          ? gt`Compacting context…`
+          : anyMemberRunning
+            ? gt`Wait for running members to finish before compacting`
+            : gt`Compact all members`
+      }
+      side="left"
+    />
+  );
 }
 
 function DiscussionMemberRow({
@@ -114,6 +222,7 @@ function DiscussionMemberRow({
   isPrivateActive,
   isInActiveBranch,
   isCompacting,
+  isCompactingAny,
   onMemberModel,
   onPrivateChat,
   onCompactMember,
@@ -126,6 +235,7 @@ function DiscussionMemberRow({
   readonly isPrivateActive: boolean;
   readonly isInActiveBranch: boolean;
   readonly isCompacting: boolean;
+  readonly isCompactingAny: boolean;
   readonly onMemberModel: () => void;
   readonly onPrivateChat: () => void;
   readonly onCompactMember?: ((member: DiscussionMemberSummary) => void) | undefined;
@@ -149,16 +259,7 @@ function DiscussionMemberRow({
       instanceId: member.instanceId,
       lockedInstanceId: member.instanceId,
     });
-  const threadRunning =
-    member.status === "running" ||
-    (projection?.runs.some(
-      (run) =>
-        run.status === "preparing" ||
-        run.status === "queued" ||
-        run.status === "starting" ||
-        run.status === "running",
-    ) ??
-      false);
+  const threadRunning = member.status === "running" || hasActiveThreadRun(projection?.runs);
   const activeProviderThreadId = projection?.thread.activeProviderThreadId ?? null;
   const activeProviderThread =
     projection?.providerThreads.find((thread) => thread.id === activeProviderThreadId) ?? null;
@@ -346,8 +447,9 @@ function DiscussionMemberRow({
                   size="icon-xs"
                   variant="ghost"
                   part="icon"
-                  tone="muted"
-                  disabled={!canOperateMember || threadRunning || isCompacting}
+                  tone={isCompacting ? "primary" : "muted"}
+                  disabled={!canOperateMember || threadRunning || isCompacting || isCompactingAny}
+                  aria-busy={isCompacting || undefined}
                   aria-label={gt`Compact context for ${{ name: member.name }}`}
                   onClick={() => onCompactMember(member)}
                 >
@@ -356,7 +458,7 @@ function DiscussionMemberRow({
               </span>
             }
             label={
-              isCompacting
+              isCompacting || isCompactingAny
                 ? gt`Compacting context…`
                 : threadRunning
                   ? gt`Wait for ${{ name: member.name }} to finish before compacting`
@@ -515,6 +617,8 @@ export function DiscussionDetailsPanel(props: DiscussionDetailsPanelProps) {
     runActive: props.runActive,
   });
   const runningMemberCount = memberSummaries.filter((member) => member.status === "running").length;
+  const isCompactingAny = (props.compactingMemberIndices?.size ?? 0) > 0;
+  const hasAnyMemberThread = memberSummaries.some((member) => member.threadRef !== null);
   const branches = discussionBranchSummaries(props.timeline, props.members.length);
   const runningScopes = discussionRunningScopes(
     props.timeline,
@@ -642,6 +746,17 @@ export function DiscussionDetailsPanel(props: DiscussionDetailsPanelProps) {
                 : gt`Members`
             }
             data-thread-relationships-panel
+            actions={
+              props.onCompactAllMembers && hasAnyMemberThread ? (
+                <CompactAllMembersAction
+                  members={memberSummaries}
+                  providers={props.providers}
+                  isDiscussionRunning={props.isDiscussionRunning === true}
+                  isCompactingAny={isCompactingAny}
+                  onCompactAllMembers={props.onCompactAllMembers}
+                />
+              ) : undefined
+            }
           >
             {memberSummaries.length > 0 ? (
               <ul
@@ -672,7 +787,8 @@ export function DiscussionDetailsPanel(props: DiscussionDetailsPanelProps) {
                       isInActiveBranch={
                         props.audience !== null && props.audience.includes(member.index)
                       }
-                      isCompacting={props.compactingMemberIndex === member.index}
+                      isCompacting={props.compactingMemberIndices?.has(member.index) ?? false}
+                      isCompactingAny={isCompactingAny}
                       onMemberModel={() => props.onMemberModel(member.index)}
                       onPrivateChat={() => props.onViewAudience([member.index])}
                       onCompactMember={props.onCompactMember}

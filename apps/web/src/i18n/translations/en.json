@@ -11398,6 +11398,17 @@
   "a1dfa56a3612c44e": ["Only ", ["names"], " will reply"],
   "f8f4f1b0f9980ae1": ["Up to ", ["count"], " follow-ups"],
   "28a406ff4ea03c7f": "All members reply",
+  "f91f77b068e4b597": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Include prior discussion (", ["count"], " round)"],
+        "other": ["Include prior discussion (", ["count"], " rounds)"]
+      }
+    ]
+  ],
+  "e7a081908be5b8eb": "Include prior discussion (none yet)",
   "1d8596a114602a13": "Stop and replace",
   "001688a4c4c4f90d": "Queue after round",
   "26006502d8e24184": "Includes prior discussion",
@@ -23430,7 +23441,6 @@
   "b56f8e6d9e016608": "Round 2 · Peer review",
   "6a29e1b969d552b8": "Waiting for reply…",
   "11b08e14fa5e6160": "What should everyone discuss?",
-  "460dea7b372b9e5c": "Include prior discussion",
   "82d4362685bf1fe5": "Follow-up limit",
   "80086ed7cbcfd30d": "Shared messages",
   "707c33514f122147": [
@@ -23442,6 +23452,7 @@
     },
     ". Attach uncommitted changes to share them."
   ],
+  "8bc04db585255fc1": "Compact all members",
   "f9af66f0ef3a66b0": "Replying",
   "214e693e60091c93": "Failed",
   "f6c315f8e1fb8477": "Done",
@@ -23482,6 +23493,7 @@
   "0170e63aa6514982": ["Private chat with ", ["name"]],
   "e01655e7cacfa468": ["Compact context for ", ["name"]],
   "ab10c4cdfe1b9035": "Compacting context…",
+  "ac1bf885ccb6a310": "Wait for running members to finish before compacting",
   "ced61cdaae87b6dc": ["Wait for ", ["name"], " to finish before compacting"],
   "ee91aa0d1252dd9a": ["Open thread for ", ["name"]],
   "f39d404deeb25942": "Open member thread",
@@ -23592,6 +23604,17 @@
   "03485526a88e2d7e": "Choose at least two models",
   "5a114fc8b0b6ace3": "This provider does not support manual context compaction.",
   "bd58e30355f2cbdb": ["Compacting context for ", ["name"]],
+  "f074da1e7535e027": ["Failed to compact context: ", ["details"]],
+  "9797a6d2263c40e8": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Compacting context for ", ["count"], " member"],
+        "other": ["Compacting context for ", ["count"], " members"]
+      }
+    ]
+  ],
   "048eb688d7e66f35": "A message is already queued. Send or cancel it above, or stop the current round to replace it.",
   "4fadb744ea0df646": "Reattach the expired terminal selection.",
   "b1bb5983a12edc9e": "Shared messages",

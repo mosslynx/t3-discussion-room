@@ -26,6 +26,7 @@ import {
   type DiscussionInput,
   type ModelSelection,
   type ProviderInstanceId,
+  type ResponseContextRecord,
   type RuntimeMode,
   type WorkflowRun,
   type WorkflowStep,
@@ -34,7 +35,10 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { mSource, msg } from "gt-react";
 import type { MessageResolver } from "../../i18n/messages";
+import { removeInlineContextReference } from "../../lib/composerContextReferences";
+import type { ProviderInstanceEntry } from "../../providerInstances";
 import { DETAILS_CARD_CLEARANCE } from "./chatCanvasLayout";
+import { hasAvailableCompactionProvider } from "./compaction.logic";
 import { markdownPlainText } from "./timelineMinimapItems";
 
 export function toggleDiscussionModel(
@@ -244,6 +248,11 @@ export function discussionViewItems(
 
 export function discussionPublicBackground(timeline: DiscussionTimeline) {
   return timeline.filter(({ message }) => message.visibility === "public");
+}
+
+// Server conversation() only injects public-scope history into independent turns when includeHistory is set.
+export function discussionIndependentPriorRoundCount(timeline: DiscussionTimeline): number {
+  return discussionPublicBackground(timeline).length;
 }
 
 export interface DiscussionBranchContextItem {
@@ -1132,6 +1141,59 @@ export function discussionCompactMemberTarget(input: {
     status:
       overall.status === "running" || scoped?.status === "running" ? "running" : overall.status,
   };
+}
+
+export function discussionCompactableMembers(input: {
+  readonly members: ReadonlyArray<DiscussionActiveMemberSummary>;
+  readonly providers: ReadonlyArray<ProviderInstanceEntry>;
+  readonly operableEnvironments: ReadonlySet<EnvironmentId>;
+  readonly idleOnly?: boolean;
+}): DiscussionActiveMemberSummary[] {
+  const seenThreads = new Set<string>();
+  return input.members.filter((member) => {
+    if (!member.threadRef) return false;
+    if (input.idleOnly && member.status === "running") return false;
+    if (!input.operableEnvironments.has(member.threadRef.environmentId)) return false;
+    const provider = input.providers.find((item) => item.instanceId === member.instanceId);
+    if (
+      !provider ||
+      !hasAvailableCompactionProvider({
+        providers: input.providers,
+        driverKind: provider.driverKind,
+        instanceId: member.instanceId,
+        lockedInstanceId: member.instanceId,
+      })
+    ) {
+      return false;
+    }
+    const threadKey = `${member.threadRef.environmentId}:${member.threadRef.threadId}`;
+    if (seenThreads.has(threadKey)) return false;
+    seenThreads.add(threadKey);
+    return true;
+  });
+}
+
+export function formatDiscussionReplyToQuestion(
+  question: string,
+  replyTo: Pick<ResponseContextRecord, "contextId" | "citation" | "label" | "subagents"> | null,
+): string {
+  if (!replyTo) return question;
+  const cleanedQuestion = removeInlineContextReference(question, replyTo.contextId).prompt;
+  const excerpt = (replyTo.citation.text.trim() || replyTo.label.trim()).replace(/\r\n/g, "\n");
+  if (!excerpt) return cleanedQuestion;
+  const quotedLines = excerpt.split("\n").map((line) => (line.length > 0 ? `> ${line}` : ">"));
+  const subagentTitles = replyTo.subagents
+    ?.map((subagent) => subagent.title.trim())
+    .filter(Boolean)
+    .join(", ");
+  const header = subagentTitles ? [`> ${subagentTitles}:`] : [];
+  const comment = replyTo.citation.comment?.trim();
+  const trimmedQuestion = cleanedQuestion.trim();
+  return [
+    [...header, ...quotedLines].join("\n"),
+    ...(comment ? [comment] : []),
+    ...(trimmedQuestion ? [cleanedQuestion] : []),
+  ].join("\n\n");
 }
 
 export function discussionUnsupportedSlashCommand(input: {
