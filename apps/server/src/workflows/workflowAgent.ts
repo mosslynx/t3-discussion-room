@@ -36,6 +36,7 @@ import * as WorkflowStore from "./WorkflowStore.ts";
 /** A thread an agent step ran in, to hand to a later step that should continue it. */
 export interface AgentThread {
   readonly threadId: string;
+  readonly turnId?: string;
   /** The linked environment it is in. Absent for this one. */
   readonly environment?: string | undefined;
 }
@@ -90,6 +91,8 @@ const AGENT_OPTIONS = [
   "runtimeMode",
   "interactionMode",
   "discussion",
+  "forkFrom",
+  "forkFallback",
 ];
 
 // What only shapes a new thread: a continued one keeps its project, machine, model and modes.
@@ -102,6 +105,8 @@ const NEW_THREAD_OPTIONS = [
   "runtimeMode",
   "interactionMode",
   "discussion",
+  "forkFrom",
+  "forkFallback",
 ] as const;
 
 /** What the engine needs to see one turn of an agent step through to its end. */
@@ -219,6 +224,15 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
     );
   }
   const run = yield* claim(name);
+  if (
+    (options.forkFrom || options.forkFallback) &&
+    (run.workflow !== DISCUSSION_WORKFLOW ||
+      !options.discussion ||
+      !options.forkFrom ||
+      !options.forkFallback)
+  ) {
+    return yield* Effect.die(new Error("Only a new discussion branch can inherit a thread."));
+  }
   if (options.materials && run.workflow !== DISCUSSION_WORKFLOW) {
     return yield* Effect.die(new Error("Only a discussion may supply meeting materials."));
   }
@@ -259,6 +273,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
       : Duration.toMillis(Duration.fromInputUnsafe(options.timeout));
   const threadOf = (turn: AgentTurn): AgentThread => ({
     threadId: turn.threadId,
+    ...(run.workflow === DISCUSSION_WORKFLOW ? { turnId: turn.turnId } : {}),
     ...(turn.environment === undefined ? {} : { environment: turn.environment }),
   });
   const launchRuntimeMode = options.thread === undefined ? options.runtimeMode : undefined;
@@ -273,6 +288,9 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
           runtimeMode: launchRuntimeMode,
           interactionMode: options.interactionMode,
           ...(options.discussion ? { discussion: true } : {}),
+          ...(options.forkFrom && options.forkFallback
+            ? { forkFrom: options.forkFrom, forkFallback: options.forkFallback }
+            : {}),
         };
   // What the agent's thread touches, its issue and the pull requests it links, is this step's.
   const touches = stepReferences(run.store, run.runId, name);
@@ -293,7 +311,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
         outputSchema,
         model: options.model,
         ...(run.workflow === DISCUSSION_WORKFLOW &&
-        options.thread !== undefined &&
+        thread !== undefined &&
         options.runtimeMode !== undefined
           ? { runtimeMode: options.runtimeMode }
           : {}),
@@ -428,6 +446,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
       ),
     );
 
+  let attemptThread = options.thread;
   for (let round = 0; ; round++) {
     let turn = yield* journaled(
       run,
@@ -436,7 +455,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
       AgentTurn,
       Effect.andThen(
         run.store.stepStarted(run.runId, name, "agent"),
-        start(`${round}`, options.brief, options.thread),
+        start(`${round}`, options.brief, attemptThread),
       ),
     );
     // Counted from the step's first turn, so corrections do not buy more time.
@@ -515,7 +534,10 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
     // or on the same thread for a step that continues one, since only that thread has its project.
     // Anything else is not tried again behind a person's back: one they stopped, one that never
     // started, or one that did its work and would not give its result, which may have acted.
-    if (round % 2 === 0 && died && !lingers) continue;
+    if (round % 2 === 0 && died && !lingers) {
+      if (chatTurn) attemptThread = threadOf(turn);
+      continue;
+    }
     if (onFailure === "return") {
       yield* journaled(
         run,
@@ -530,7 +552,11 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
       return {
         outcome: "failed",
         reason: problem,
-        ...(turn.failed === undefined ? { thread: threadOf(turn) } : {}),
+        ...(turn.failed === undefined
+          ? { thread: threadOf(turn) }
+          : chatTurn && attemptThread
+            ? { thread: attemptThread }
+            : {}),
       };
     }
     // Fails the first time it is reached, which pauses the run here. Resuming the run reaches it

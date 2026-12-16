@@ -1,5 +1,6 @@
 import {
   type MilestoneEvent,
+  discussionMessageStep,
   MilestoneId,
   type WorkflowCounts,
   type WorkflowRunProgress,
@@ -422,6 +423,7 @@ export class WorkflowStore extends Context.Service<
     /** The threads of agent steps still running in this run, with each step's own turn. */
     readonly runningThreads: (runId: string) => Effect.Effect<ReadonlyArray<RunningThread>>;
     readonly waitAt: (address: SignalAddress) => Effect.Effect<WaitRow | undefined>;
+    readonly discussionCanQueue: (runId: string, turn: number) => Effect.Effect<boolean>;
     /** Every open wait on `key`, in one workflow or in all of them. */
     readonly waitsOn: (
       key: string,
@@ -1506,6 +1508,21 @@ export const make = Effect.gen(function* () {
           ...(row.turn_id === null ? {} : { turnId: row.turn_id }),
         },
       }));
+    }),
+    discussionCanQueue: Effect.fn("WorkflowStore.discussionCanQueue")(function* (runId, turn) {
+      if (turn < 1) return false;
+      const rows = yield* sql`
+        SELECT 1 FROM workflow_runs WHERE run_id = ${runId} AND ended_at IS NULL
+          AND status IN ('running', 'waiting')
+          AND (${turn} = 1 OR EXISTS (
+            SELECT 1 FROM workflow_steps WHERE run_id = ${runId}
+              AND name = ${discussionMessageStep(turn - 1)} AND status = 'completed'
+          ))
+          AND NOT EXISTS (
+            SELECT 1 FROM workflow_steps WHERE run_id = ${runId} AND name = ${discussionMessageStep(turn)}
+          )
+      `.pipe(Effect.orDie);
+      return rows.length > 0;
     }),
     waitAt: Effect.fn("WorkflowStore.waitAt")(function* (address) {
       const rows = yield* (

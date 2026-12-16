@@ -600,12 +600,15 @@ it("keeps discussion titles short without changing concise questions", () => {
   );
 });
 
-const discussionRuntime = Effect.fn("discussionRuntime")(function* () {
+const discussionRuntime = Effect.fn("discussionRuntime")(function* (
+  noFork: ReadonlySet<string> = new Set(),
+) {
   type Started = Parameters<WorkflowAgents["Service"]["start"]>[0];
   const starts = yield* Queue.unbounded<Started>();
   const settled = yield* Queue.unbounded<string>();
   const turns = new Map<string, Deferred.Deferred<AgentResult>>();
   const stopImmediately = new Set<string>();
+  const interrupted = new Set<string>();
   const store = Layer.effect(
     WorkflowStore.WorkflowStore,
     Effect.map(WorkflowStore.make, (real) =>
@@ -630,7 +633,18 @@ const discussionRuntime = Effect.fn("discussionRuntime")(function* () {
       start: (input) =>
         Effect.gen(function* () {
           turns.set(input.key, yield* Deferred.make<AgentResult>());
-          yield* Queue.offer(starts, input);
+          const fallback =
+            input.launch?.forkFrom && noFork.has(input.model!.instanceId)
+              ? input.launch.forkFallback!()
+              : undefined;
+          if (fallback) {
+            const { materials: _, ...rest } = input;
+            yield* Queue.offer(starts, {
+              ...rest,
+              prompt: fallback.brief,
+              ...(fallback.materials ? { materials: fallback.materials } : {}),
+            });
+          } else yield* Queue.offer(starts, input);
           return {
             threadId:
               input.thread ??
@@ -643,6 +657,7 @@ const discussionRuntime = Effect.fn("discussionRuntime")(function* () {
       result: ({ turnId }) => Deferred.await(turns.get(turnId)!),
       interrupt: ({ turnId }) =>
         Effect.gen(function* () {
+          if (turnId) interrupted.add(turnId);
           if (turnId && stopImmediately.has(turnId)) {
             yield* Deferred.succeed(turns.get(turnId)!, {
               ending: "stopped",
@@ -666,7 +681,7 @@ const discussionRuntime = Effect.fn("discussionRuntime")(function* () {
     );
   const end = (input: Started, reply: string, ending: AgentResult["ending"] = "completed") =>
     Deferred.succeed(turns.get(input.key)!, { ending, reply, detail: ending });
-  return { runtime, starts, settled, take, end, stopImmediately };
+  return { runtime, starts, settled, take, end, stopImmediately, interrupted };
 });
 
 it.effect(
@@ -731,7 +746,9 @@ it.effect(
   "discussion chat separates private and public sessions, sends only new public text and resets independent context",
   () =>
     Effect.gen(function* () {
-      const { runtime, starts, take, end, stopImmediately } = yield* discussionRuntime();
+      const { runtime, starts, take, end, stopImmediately } = yield* discussionRuntime(
+        new Set(["agy"]),
+      );
       yield* Effect.gen(function* () {
         const workflows = yield* Workflows.Workflows;
         const chat = {
@@ -959,6 +976,323 @@ it.effect(
         }
         yield* ready(13);
         yield* workflows.cancel(runId);
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+const sharedPost = {
+  visibility: "public",
+  recipients: [0, 1],
+  automatic: false,
+  quotes: [],
+  models: panel.map(({ model }) => ({ model })),
+  question: "opening",
+} as const;
+
+const openChat = Effect.fn("openChat")(function* (message: DiscussionMessage) {
+  const workflows = yield* Workflows.Workflows;
+  const { question, models: _, ...chat } = message;
+  const { runId } = yield* workflows.start(
+    DISCUSSION_WORKFLOW,
+    { ...discussionInput, question, mode: "chat", chat },
+    { idempotencyKey: "chat" },
+  );
+  return {
+    ready: (turn: number) => workflows.waitFor(runId, (row) => row.detail === `message-${turn}`),
+    send: (turn: number, message: DiscussionMessage, id = String(turn), interrupt = false) =>
+      workflows.updateDiscussion({
+        runId,
+        turn,
+        action: { _tag: "send", id, message, ...(interrupt ? { interrupt } : {}) },
+      }),
+    stop: (turn: number) => workflows.updateDiscussion({ runId, turn, action: { _tag: "stop" } }),
+    cancel: workflows.cancel(runId),
+  };
+});
+
+it.effect(
+  "discussion forks each direct and group thread once and only catches up its public history",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, take, end } = yield* discussionRuntime();
+      yield* Effect.gen(function* () {
+        const { ready, send, cancel } = yield* openChat(sharedPost);
+        const [a, b] = yield* take(2);
+        yield* end(a!, "opening-A");
+        yield* end(b!, "opening-B");
+        yield* ready(1);
+        const direct = {
+          ...sharedPost,
+          visibility: "single",
+          recipients: [0],
+          question: "A only",
+          runtimeMode: "full-access",
+          models: [{ model: "new-model" }, ...sharedPost.models.slice(1)],
+        } as const;
+        yield* send(1, direct);
+        const privateA = yield* Queue.take(starts);
+        assert.deepStrictEqual(privateA.launch?.forkFrom, {
+          threadId: a!.origin.step,
+          turnId: a!.key,
+        });
+        assert.equal(privateA.launch?.runtimeMode, "full-access");
+        assert.equal(privateA.model?.model, "new-model");
+        assert.notInclude(privateA.prompt, '"opening"');
+        assert.notInclude(privateA.prompt, "opening-A");
+        assert.include(privateA.prompt, "opening-B");
+        yield* end(privateA, "A secret");
+        yield* ready(2);
+        yield* send(2, { ...direct, recipients: [1], question: "B only" });
+        const privateB = yield* Queue.take(starts);
+        assert.equal(privateB.launch?.forkFrom?.threadId, b!.origin.step);
+        assert.notInclude(privateB.prompt, "A only");
+        assert.notInclude(privateB.prompt, "A secret");
+        yield* end(privateB, "B secret");
+        yield* ready(3);
+        const group = {
+          ...sharedPost,
+          visibility: "group",
+          audience: [0, 1],
+          recipients: [0],
+          question: "AB only",
+        } as const;
+        yield* send(3, { ...group, shares: [privateA.origin.step], shareOnly: true });
+        yield* ready(4);
+        for (const turn of [4, 5, 6]) {
+          yield* send(turn, { ...sharedPost, recipients: [0], question: "public-" + turn });
+          const next = yield* Queue.take(starts);
+          assert.equal(next.thread, a!.origin.step);
+          assert.isUndefined(next.launch);
+          assert.notInclude(next.prompt, "secret");
+          assert.notInclude(next.prompt, 'only"');
+          yield* end(next, "news-" + turn);
+          yield* ready(turn + 1);
+        }
+        yield* send(7, { ...direct, runtimeMode: "approval-required", models: sharedPost.models });
+        const back = yield* Queue.take(starts);
+        assert.equal(back.thread, privateA.origin.step);
+        assert.isUndefined(back.launch);
+        assert.equal(back.runtimeMode, "approval-required");
+        assert.equal(back.model?.model, panel[0]!.model);
+        assert.notInclude(back.prompt, "opening");
+        assert.notInclude(back.prompt, "secret");
+        assert.notInclude(back.prompt, "AB only");
+        for (const turn of [4, 5, 6]) assert.include(back.prompt, "news-" + turn);
+        yield* end(back, "second private");
+        yield* ready(8);
+        yield* send(8, group);
+        const ab = yield* Queue.take(starts);
+        assert.equal(ab.launch?.forkFrom?.threadId, a!.origin.step);
+        assert.include(ab.prompt, "A secret");
+        for (const forbidden of [
+          "B secret",
+          "second private",
+          "A only",
+          "news-",
+          "public-",
+          "opening",
+        ])
+          assert.notInclude(ab.prompt, forbidden);
+        yield* end(ab, "AB answer");
+        yield* ready(9);
+        yield* send(9, { ...group, audience: [2, 0], question: "AC only" });
+        const ac = yield* Queue.take(starts);
+        assert.equal(ac.launch?.forkFrom?.threadId, a!.origin.step);
+        assert.notInclude(ac.prompt, "AB");
+        assert.notInclude(ac.prompt, "secret");
+        yield* end(ac, "AC answer");
+        yield* ready(10);
+        for (const [turn, message, thread] of [
+          [10, { ...group, audience: [1, 0] }, ab],
+          [11, direct, privateA],
+          [12, { ...sharedPost, recipients: [0] }, a!],
+        ] as const) {
+          yield* send(turn, message);
+          const resumed = yield* Queue.take(starts);
+          assert.equal(resumed.thread, thread.origin.step);
+          assert.isUndefined(resumed.launch);
+          for (const forbidden of ["AC answer", "AB answer", "secret", "news-"])
+            assert.notInclude(resumed.prompt, forbidden);
+          yield* end(resumed, "done");
+          yield* ready(turn + 1);
+        }
+        yield* cancel;
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "discussion inherits only one's own unpublished answer and deduplicates later publication across mixed providers",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, take, end } = yield* discussionRuntime(new Set(["agy"]));
+      yield* Effect.gen(function* () {
+        const blind = { ...sharedPost, visibility: "independent" } as const;
+        const { ready, send, cancel } = yield* openChat(blind);
+        const first = yield* take(2);
+        for (const [i, item] of first.entries()) yield* end(item, "blind-" + i);
+        yield* ready(1);
+        const direct = {
+          ...sharedPost,
+          visibility: "single",
+          recipients: [0],
+          question: "private",
+        } as const;
+        for (const i of [0, 1]) {
+          yield* send(i + 1, { ...direct, recipients: [i] });
+          const dm = yield* Queue.take(starts);
+          assert.equal(dm.launch?.forkFrom?.threadId, first[i]!.origin.step);
+          assert.notInclude(dm.prompt, "blind-" + (1 - i));
+          if (i === 0) assert.notInclude(dm.prompt, "blind-0");
+          else assert.include(dm.prompt, "blind-1");
+          yield* end(dm, "secret-" + i);
+          yield* ready(i + 2);
+        }
+        const materials = {
+          attachments: [
+            {
+              type: "file",
+              id: ChatAttachmentId.make("public"),
+              name: "public.txt",
+              mimeType: "text/plain",
+              sizeBytes: 6,
+            },
+          ],
+        } as const;
+        yield* send(3, {
+          ...sharedPost,
+          question: "publish",
+          quotes: first.map((s) => s.origin.step),
+          materials,
+        });
+        for (const [i, item] of (yield* take(2)).entries()) {
+          assert.equal(item.launch?.forkFrom?.threadId, first[i]!.origin.step);
+          assert.notInclude(item.prompt, "secret");
+          assert.include(item.prompt, "blind-" + (1 - i));
+          if (i === 0) assert.notInclude(item.prompt, "blind-0");
+          else assert.include(item.prompt, "blind-1");
+          assert.equal(item.materials?.attachments[0]?.id, "retained-public");
+          yield* end(item, "published-" + i);
+        }
+        yield* ready(4);
+        for (const i of [0, 1]) {
+          yield* send(4 + i, { ...direct, recipients: [i] });
+          const dm = yield* Queue.take(starts);
+          assert.equal(dm.thread, `reply-${i + 1}-0-${i}`);
+          assert.isUndefined(dm.launch);
+          assert.notInclude(dm.prompt, "blind-" + i);
+          assert.include(dm.prompt, "blind-" + (1 - i));
+          assert.equal(dm.materials?.attachments[0]?.id, "retained-public");
+          yield* end(dm, "private-again");
+          yield* ready(5 + i);
+        }
+        yield* send(6, { ...blind, question: "reset", includeHistory: true });
+        for (const [i, item] of (yield* take(2)).entries()) {
+          assert.isTrue(item.freshContext);
+          assert.include(item.prompt, "published-");
+          assert.notInclude(item.prompt, "private-again");
+          yield* end(item, "unpublished-" + i);
+        }
+        yield* ready(7);
+        yield* send(7, sharedPost);
+        for (const item of yield* take(2)) {
+          assert.isUndefined(item.launch);
+          assert.notInclude(item.prompt, "unpublished");
+          yield* end(item, "back in public");
+        }
+        yield* ready(8);
+        yield* send(8, direct);
+        const dm = yield* Queue.take(starts);
+        assert.equal(dm.thread, "reply-1-0-0");
+        assert.include(dm.prompt, "unpublished-0");
+        assert.notInclude(dm.prompt, "unpublished-1");
+        yield* end(dm, "done");
+        yield* ready(9);
+        yield* cancel;
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "discussion queues one message through follow-ups, cancels it on stop and replaces it on interrupt",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, end, interrupted, stopImmediately } = yield* discussionRuntime();
+      yield* Effect.gen(function* () {
+        const { ready, send, stop, cancel } = yield* openChat({
+          ...sharedPost,
+          recipients: [0],
+          automatic: true,
+          followUps: 1,
+        });
+        const first = yield* Queue.take(starts);
+        const queued = {
+          ...sharedPost,
+          recipients: [0],
+          question: "queued",
+          materials: {
+            attachments: [
+              {
+                type: "file",
+                id: ChatAttachmentId.make("queued"),
+                name: "queued.txt",
+                mimeType: "text/plain",
+                sizeBytes: 6,
+              },
+            ],
+          },
+        } as const;
+        assert.isTrue(Result.isFailure(yield* Effect.result(send(2, queued))));
+        yield* send(1, queued);
+        yield* send(1, queued);
+        assert.isTrue(Result.isFailure(yield* Effect.result(send(1, queued, "other"))));
+        assert.equal(interrupted.size, 0);
+        assert.equal(yield* Queue.size(starts), 0);
+        yield* end(first, "first answer");
+        const peer = yield* Queue.take(starts);
+        assert.equal(peer.origin.step, "reply-0-1-1");
+        assert.notInclude(peer.prompt, "queued");
+        yield* end(peer, "peer answer");
+        const next = yield* Queue.take(starts);
+        assert.equal(next.origin.step, "reply-1-0-0");
+        assert.include(next.prompt, "peer answer");
+        assert.equal(next.materials?.attachments[0]?.id, "retained-queued");
+        assert.equal(interrupted.size, 0);
+        yield* send(1, queued);
+        assert.isTrue(Result.isFailure(yield* Effect.result(send(1, queued, "stale"))));
+        yield* send(2, queued);
+        stopImmediately.add(next.key);
+        yield* stop(1);
+        yield* ready(2);
+        assert.isTrue(interrupted.has(next.key));
+        assert.equal(yield* Queue.size(starts), 0);
+        yield* send(2, { ...queued, question: "keep" }, "new");
+        const active = yield* Queue.take(starts);
+        stopImmediately.add(active.key);
+        yield* send(3, { ...queued, question: "discard" });
+        const urgent = { ...queued, question: "urgent" };
+        yield* send(3, urgent, "replace", true);
+        yield* send(3, urgent, "replace", true);
+        const replacement = yield* Queue.take(starts);
+        assert.isTrue(interrupted.has(active.key));
+        assert.include(replacement.prompt, "urgent");
+        assert.notInclude(replacement.prompt, "discard");
+        yield* end(replacement, "done");
+        yield* ready(4);
+        assert.equal(yield* Queue.size(starts), 0);
+        yield* cancel;
       }).pipe(
         Effect.provide(runtime),
         Effect.scoped,

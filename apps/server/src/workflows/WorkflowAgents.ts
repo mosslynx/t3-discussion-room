@@ -37,6 +37,13 @@ export interface AgentLaunch {
   readonly interactionMode?: ProviderInteractionMode | undefined;
   /** A local discussion thread has no T3 MCP tools and returns only the assistant's own text. */
   readonly discussion?: true | undefined;
+  /** The exact turn whose context the new discussion branch would inherit. */
+  readonly forkFrom?: { readonly threadId: string; readonly turnId?: string } | undefined;
+  /** Build the full transcript only when the provider cannot fork. */
+  readonly forkFallback?: () => {
+    readonly brief: string;
+    readonly materials?: DiscussionMaterials;
+  };
 }
 
 export const AgentTurn = Schema.Struct({

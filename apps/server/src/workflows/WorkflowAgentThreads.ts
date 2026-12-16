@@ -2,11 +2,14 @@
 import {
   CommandId,
   DISCUSSION_WORKFLOW,
+  DiscussionMaterials,
+  getProviderAttachmentLimitError,
   MessageId,
   type ModelSelection,
   ProjectId,
   ProviderInstanceId,
-  type RunId,
+  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+  RunId,
   ThreadId,
 } from "@t3tools/contracts";
 import {
@@ -31,11 +34,15 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-import { OrchestratorCommandRejectedError } from "../orchestration-v2/Orchestrator.ts";
+import {
+  DiscussionFork,
+  OrchestratorCommandRejectedError,
+} from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadIssueService from "../orchestration-v2/ThreadIssueService.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -57,6 +64,7 @@ const ISSUE_LINK_TIMEOUT = Duration.seconds(30);
 // A message refused before it was stored says why (such as its length), so the script can fix it.
 const isRejected = Schema.is(OrchestratorCommandRejectedError);
 const isLaunchError = Schema.is(ThreadLaunch.ThreadLaunchError);
+const isMaterials = Schema.is(DiscussionMaterials);
 const refusalOf = (cause: unknown): string | undefined =>
   isRejected(cause)
     ? typeof cause.cause === "string"
@@ -77,6 +85,7 @@ const make = Effect.gen(function* () {
     FileSystem.FileSystem | ServerConfig.ServerConfig | DocumentText.DocumentText
   >();
   const launches = yield* ThreadLaunch.ThreadLaunchService;
+  const setup = yield* WorktreeSetupTracker.WorktreeSetupTracker;
   const projects = yield* ProjectService.ProjectService;
   const providers = yield* ProviderRegistry.ProviderRegistry;
   const settings = yield* ServerSettings.ServerSettingsService;
@@ -282,29 +291,123 @@ const make = Effect.gen(function* () {
         input.launch?.discussion && workspace?.type === "worktree" && !workspace.branch
           ? { ...workspace, branch: `discussion-${id.slice(-16)}` }
           : (workspace ?? ({ type: "root" } as const));
+      const threadId = ThreadId.make(id);
+      const launch = {
+        commandId,
+        threadId,
+        projectId,
+        title: input.title,
+        titleRenamed: true,
+        modelSelection,
+        runtimeMode: input.launch?.runtimeMode ?? defaults.defaultRuntimeMode,
+        interactionMode: input.launch?.interactionMode ?? "default",
+        workspaceStrategy,
+        createdBy: "system",
+        creationSource: "server",
+        workflowRun: {
+          environmentId: here,
+          ...input.origin,
+          ...(input.launch?.discussion ? { discussion: true } : {}),
+        },
+      } satisfies ThreadLaunch.ThreadLaunchInput;
+      let text = input.prompt;
+      let materials = input.materials;
+      const { forkFrom, forkFallback } = input.launch ?? {};
+      if (
+        forkFrom &&
+        forkFallback &&
+        input.launch?.discussion &&
+        input.origin.workflow === DISCUSSION_WORKFLOW &&
+        workspaceStrategy.type === "worktree"
+      ) {
+        const forked = yield* Effect.result(
+          threads
+            .dispatch({
+              type: "thread.fork",
+              commandId: CommandId.make(`${id}:fork`),
+              sourceThreadId: ThreadId.make(forkFrom.threadId),
+              sourcePoint: forkFrom.turnId
+                ? { type: "run", runId: RunId.make(forkFrom.turnId) }
+                : { type: "latest_stable" },
+              targetThreadId: threadId,
+              title: input.title,
+              createdBy: "system",
+              creationSource: "server",
+            })
+            .pipe(
+              Effect.provideService(DiscussionFork, {
+                projectId,
+                modelSelection,
+                runtimeMode: launch.runtimeMode,
+                workflowRun: launch.workflowRun,
+              }),
+            ),
+        );
+        if (forked._tag === "Success") {
+          // Fork dispatch consumes the context on the first send, even with defer_start.
+          // Prepare the empty fork first so no provider can start in the source checkout.
+          yield* launches
+            .launch({
+              ...launch,
+              commandId: CommandId.make(`${id}:workspace-claim`),
+              reuseExistingThread: true,
+            })
+            .pipe(Effect.mapError(failed("Could not prepare the discussion branch")));
+          yield* setup.awaitWorkspaceRelease(threadId);
+          const shell = yield* threads
+            .getThreadShell(threadId)
+            .pipe(Effect.mapError(failed("Could not read the discussion branch")));
+          if (
+            !shell?.worktreePath ||
+            (yield* setup.workspaceFailure(threadId)) !== null ||
+            !shell.workflowRun?.discussion ||
+            shell.workflowRun.runId !== input.origin.runId ||
+            shell.workflowRun.step !== input.origin.step
+          ) {
+            return yield* new WorkflowAgentError({ reason: "The discussion branch is not ready." });
+          }
+          const sent = yield* threads
+            .sendToThread({
+              projectId,
+              commandId,
+              threadId,
+              messageId,
+              text,
+              ...(materials ?? { attachments: [] }),
+              modelSelection,
+              runtimeMode: launch.runtimeMode,
+              mode: "queue",
+              createdBy: "system",
+              creationSource: "server",
+            })
+            .pipe(Effect.mapError(failed("Could not send to the discussion branch")));
+          return { threadId, turnId: sent.run.id };
+        }
+        yield* Effect.logDebug("Starting a discussion branch with its transcript", {
+          threadId,
+          errorTag: forked.failure._tag,
+        });
+        const fallback = forkFallback();
+        text = fallback.brief;
+        materials = fallback.materials;
+        if (
+          text.length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS ||
+          (materials &&
+            (!isMaterials(materials) || getProviderAttachmentLimitError(materials.attachments)))
+        ) {
+          return yield* new WorkflowAgentError({
+            reason: "The discussion transcript exceeds the input limit.",
+          });
+        }
+      }
       const launched = yield* launches
         .launch({
-          commandId,
-          threadId: ThreadId.make(id),
-          projectId,
-          title: input.title,
-          titleRenamed: true,
-          modelSelection,
-          runtimeMode: input.launch?.runtimeMode ?? defaults.defaultRuntimeMode,
-          interactionMode: input.launch?.interactionMode ?? "default",
-          workspaceStrategy,
+          ...launch,
           initialMessage: {
             messageId,
-            text: input.prompt,
-            ...(input.materials ?? { attachments: [] }),
+            text,
+            ...(materials ?? { attachments: [] }),
             ...outputSchema,
-          },
-          createdBy: "system",
-          creationSource: "server",
-          workflowRun: {
-            environmentId: here,
-            ...input.origin,
-            ...(input.launch?.discussion ? { discussion: true } : {}),
           },
         })
         .pipe(Effect.mapError(failed("Could not start the thread")));

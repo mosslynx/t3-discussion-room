@@ -28,6 +28,7 @@ import {
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type ChatAttachment,
   CommandId,
+  DISCUSSION_WORKFLOW,
   type GuestMessageId,
   isCompactionCommandMessage,
   isDeliveredProviderTurn,
@@ -676,6 +677,17 @@ export interface OrchestratorV2Shape {
 export class OrchestratorV2 extends Context.Service<OrchestratorV2, OrchestratorV2Shape>()(
   "t3/orchestration-v2/Orchestrator/OrchestratorV2",
 ) {}
+
+// Only the local workflow can stamp a discussion branch. Never take this from a client command.
+export const DiscussionFork = Context.Reference<
+  | {
+      readonly projectId: ProjectId;
+      readonly workflowRun: NonNullable<OrchestrationV2AppThread["workflowRun"]>;
+      readonly runtimeMode: RuntimeMode;
+      readonly modelSelection: ModelSelection;
+    }
+  | undefined
+>("t3/orchestration-v2/DiscussionFork", { defaultValue: () => undefined });
 
 /** Run ordinals can skip values: a queued run moves past newer runs when it starts. */
 function nextRunOrdinal(projection: Pick<OrchestrationV2ThreadProjection, "runs">): number {
@@ -6851,9 +6863,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       "orchestration_v2.source_point_type": command.sourcePoint.type,
     });
 
+    const discussion = yield* DiscussionFork;
     const sourceProjection = yield* projectionStore
       .getThreadRecords(command.sourceThreadId, [
         "runs",
+        ...(discussion ? (["providerSessions"] as const) : []),
         ...(command.sourcePoint.type === "checkpoint" ? (["checkpoints"] as const) : []),
         "providerThreads",
         "providerTurns",
@@ -6924,6 +6938,40 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     const sourceProviderThread =
       sourceRun === null ? undefined : providerThreadForRun(sourceProjection, sourceRun);
+    if (discussion) {
+      const source = sourceProjection.thread;
+      const session = sourceProjection.providerSessions.find(
+        (candidate) => candidate.id === sourceProviderThread?.providerSessionId,
+      );
+      if (
+        !source.workflowRun?.discussion ||
+        source.workflowRun.workflow !== DISCUSSION_WORKFLOW ||
+        source.workflowRun.runId !== discussion.workflowRun.runId ||
+        source.workflowRun.environmentId !== discussion.workflowRun.environmentId ||
+        source.projectId !== discussion.projectId ||
+        sourceRun === null ||
+        (sourceRun.status !== "completed" && sourceRun.status !== "waiting") ||
+        sourceProjection.runs.some((run) => run.ordinal > sourceRun.ordinal) ||
+        sourceRun.providerInstanceId !== discussion.modelSelection.instanceId ||
+        sourceProviderThread?.nativeThreadRef?.strength !== "strong" ||
+        !session
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "No matching completed discussion turn to fork.",
+        });
+      }
+      yield* commandPolicy
+        .ensureNativeFork({
+          commandId: command.commandId,
+          threadId: command.targetThreadId,
+          providerInstanceId: discussion.modelSelection.instanceId,
+          capabilities: session.capabilities,
+          fromSpecificTurn: false,
+        })
+        .pipe(mapDispatchError(command));
+    }
     const now = command.createdAt ?? (yield* DateTime.now);
     const emitEvent = emit(events, command);
     const transferId = yield* mapDispatchError(command)(
@@ -6936,13 +6984,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // A fork the user sees as its own thread stays with its source's group, and an ungrouped
     // source joins a new one with it. A side chat does not. The source's lock is held here.
     const groupsFork =
+      !discussion &&
       command.sideChat !== true &&
       (yield* serverSettings.getSettings.pipe(Effect.orDie)).threadGroupsEnabled;
     const sourceGroup = sourceProjection.thread.group ?? undefined;
     const madeGroup =
       groupsFork && sourceGroup === undefined ? newGroupFor(sourceProjection.thread) : undefined;
     const group = groupsFork ? (sourceGroup ?? madeGroup) : undefined;
-    const { targetThread, transfer } = yield* threadForkService
+    const { targetThread: fork, transfer } = yield* threadForkService
       .plan({
         sourceProjection,
         sourceRun,
@@ -6966,6 +7015,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       })
       .pipe(mapDispatchError(command));
 
+    // The workflow prepares its own worktree before sending the branch's first message.
+    const targetThread = discussion
+      ? {
+          ...fork,
+          ...discussion,
+          providerInstanceId: discussion.modelSelection.instanceId,
+          interactionMode: "default" as const,
+          titleRenamed: true,
+          lineage: { ...fork.lineage, workflowStep: true },
+          worktreePath: null,
+          branch: null,
+        }
+      : fork;
     yield* emitEvent({
       type: "thread.created",
       threadId: command.targetThreadId,
