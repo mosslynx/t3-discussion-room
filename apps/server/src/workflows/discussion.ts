@@ -383,7 +383,7 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
       let complete = true;
       for (const [i, answer] of replies.entries()) {
         const { key, name, member, current, inherited, fromAnswer, privateReply } = plans[i]!;
-        if (answer.thread) {
+        if (answer.thread && (current || answer.outcome === "done")) {
           if (answer.outcome === "done") {
             if (fromAnswer) inherited.add(fromAnswer.entry);
             if (privateReply) inherited.add(privateReply);

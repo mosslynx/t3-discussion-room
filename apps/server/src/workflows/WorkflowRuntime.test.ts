@@ -645,13 +645,15 @@ const discussionRuntime = Effect.fn("discussionRuntime")(function* (
               ...(fallback.materials ? { materials: fallback.materials } : {}),
             });
           } else yield* Queue.offer(starts, input);
+          const replyThread = input.key.endsWith("/0") ? input.origin.step : input.key;
           return {
             threadId:
               input.thread ??
               (input.origin.step.startsWith("reply-")
-                ? input.origin.step
+                ? replyThread
                 : `thread-${input.model?.instanceId}`),
             turnId: input.key,
+            ...(fallback ? { usedForkFallback: true } : {}),
           };
         }),
       result: ({ turnId }) => Deferred.await(turns.get(turnId)!),
@@ -1131,6 +1133,119 @@ it.effect(
 );
 
 it.effect(
+  "discussion retries a failed fork with its full transcript and keeps only the successful thread",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, take, end } = yield* discussionRuntime();
+      yield* Effect.gen(function* () {
+        const { ready, send, cancel } = yield* openChat({
+          ...sharedPost,
+          materials: {
+            attachments: [
+              {
+                type: "file",
+                id: ChatAttachmentId.make("public"),
+                name: "public.txt",
+                mimeType: "text/plain",
+                sizeBytes: 6,
+              },
+            ],
+          },
+        });
+        const [a, b] = yield* take(2);
+        yield* end(a!, "answer-A");
+        yield* end(b!, "answer-B");
+        yield* ready(1);
+        const direct = { ...sharedPost, visibility: "single", recipients: [0] } as const;
+        yield* send(1, { ...direct, question: "private-A" });
+        const fork = yield* Queue.take(starts);
+        assert.equal(fork.launch?.forkFrom?.threadId, a!.origin.step);
+        assert.notInclude(fork.prompt, "opening");
+        assert.isUndefined(fork.materials);
+        yield* end(fork, "partial", "failed");
+        const retry = yield* Queue.take(starts);
+        assert.isUndefined(retry.thread);
+        assert.isTrue(retry.launch?.discussion);
+        assert.isUndefined(retry.launch?.forkFrom);
+        assert.isUndefined(retry.launch?.forkFallback);
+        assert.notEqual(retry.key, fork.key);
+        assert.deepStrictEqual(
+          JSON.parse(retry.prompt.split("\n").at(-1)!).map((entry: { text: string }) => entry.text),
+          ["opening", "answer-A", "answer-B", "private-A"],
+        );
+        assert.deepStrictEqual(retry.materials, a!.materials);
+        yield* end(retry, "secret-A");
+        yield* ready(2);
+
+        yield* send(2, { ...direct, recipients: [1], question: "private-B" });
+        const other = yield* Queue.take(starts);
+        assert.equal(other.launch?.forkFrom?.threadId, b!.origin.step);
+        yield* end(other, "partial", "failed");
+        const failed = yield* Queue.take(starts);
+        assert.isUndefined(failed.thread);
+        assert.isUndefined(failed.launch?.forkFrom);
+        assert.notInclude(failed.prompt, "private-A");
+        assert.notInclude(failed.prompt, "secret-A");
+        yield* end(failed, "partial again", "failed");
+        yield* ready(3);
+
+        yield* send(3, { ...direct, recipients: [1], question: "try again" });
+        const fresh = yield* Queue.take(starts);
+        assert.isUndefined(fresh.thread);
+        assert.deepStrictEqual(fresh.launch?.forkFrom, other.launch?.forkFrom);
+        assert.include(fresh.prompt, "private-B");
+        assert.notInclude(fresh.prompt, "partial");
+        yield* end(fresh, "secret-B");
+        yield* ready(4);
+        yield* send(4, { ...direct, question: "continue-A" });
+        const next = yield* Queue.take(starts);
+        assert.equal(next.thread, retry.key);
+        assert.isUndefined(next.launch);
+        assert.isUndefined(next.materials);
+        assert.deepStrictEqual(JSON.parse(next.prompt.split("\n").at(-1)!), [
+          { author: "user", text: "continue-A", quotes: [] },
+        ]);
+        yield* end(next, "done");
+        yield* ready(5);
+        yield* cancel;
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "discussion fails a fork retry safely when only the full transcript exceeds the limit",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, end } = yield* discussionRuntime();
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const post = { ...sharedPost, recipients: [0] } as const;
+        const { runId, ready, send, cancel } = yield* openChat(post);
+        yield* end(yield* Queue.take(starts), "a".repeat(120_000));
+        yield* ready(1);
+        yield* send(1, { ...post, visibility: "single", question: "private" });
+        const fork = yield* Queue.take(starts);
+        yield* end(fork, "", "failed");
+        yield* ready(2);
+        const { steps } = yield* workflows.get(runId);
+        const step = steps.find(({ name }) => name === fork.origin.step);
+        assert.equal(step?.status, "failed");
+        assert.include(step?.detail ?? "", "transcript exceeds the input limit");
+        assert.equal(yield* Queue.size(starts), 0);
+        yield* cancel;
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
   "discussion inherits only one's own unpublished answer and deduplicates later publication across mixed providers",
   () =>
     Effect.gen(function* () {
@@ -1149,11 +1264,18 @@ it.effect(
         } as const;
         for (const i of [0, 1]) {
           yield* send(i + 1, { ...direct, recipients: [i] });
-          const dm = yield* Queue.take(starts);
+          let dm = yield* Queue.take(starts);
           assert.equal(dm.launch?.forkFrom?.threadId, first[i]!.origin.step);
           assert.notInclude(dm.prompt, "blind-" + (1 - i));
           if (i === 0) assert.notInclude(dm.prompt, "blind-0");
-          else assert.include(dm.prompt, "blind-1");
+          else {
+            assert.include(dm.prompt, "blind-1");
+            yield* end(dm, "partial", "failed");
+            dm = yield* Queue.take(starts);
+            assert.equal(dm.thread, "reply-2-0-1");
+            assert.isUndefined(dm.launch);
+            assert.notInclude(dm.prompt, "blind-1");
+          }
           yield* end(dm, "secret-" + i);
           yield* ready(i + 2);
         }

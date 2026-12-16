@@ -2,13 +2,10 @@
 import {
   CommandId,
   DISCUSSION_WORKFLOW,
-  DiscussionMaterials,
-  getProviderAttachmentLimitError,
   MessageId,
   type ModelSelection,
   ProjectId,
   ProviderInstanceId,
-  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -48,6 +45,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as WorkflowAgentLinks from "./WorkflowAgentLinks.ts";
 import {
+  discussionTranscript,
   isProjectPath,
   launchOnContinue,
   WorkflowAgentError,
@@ -64,7 +62,6 @@ const ISSUE_LINK_TIMEOUT = Duration.seconds(30);
 // A message refused before it was stored says why (such as its length), so the script can fix it.
 const isRejected = Schema.is(OrchestratorCommandRejectedError);
 const isLaunchError = Schema.is(ThreadLaunch.ThreadLaunchError);
-const isMaterials = Schema.is(DiscussionMaterials);
 const refusalOf = (cause: unknown): string | undefined =>
   isRejected(cause)
     ? typeof cause.cause === "string"
@@ -387,18 +384,9 @@ const make = Effect.gen(function* () {
           threadId,
           errorTag: forked.failure._tag,
         });
-        const fallback = forkFallback();
+        const fallback = yield* discussionTranscript(forkFallback);
         text = fallback.brief;
         materials = fallback.materials;
-        if (
-          text.length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS ||
-          (materials &&
-            (!isMaterials(materials) || getProviderAttachmentLimitError(materials.attachments)))
-        ) {
-          return yield* new WorkflowAgentError({
-            reason: "The discussion transcript exceeds the input limit.",
-          });
-        }
       }
       const launched = yield* launches
         .launch({
@@ -420,7 +408,11 @@ const make = Effect.gen(function* () {
         });
       }
       yield* showIssue(input.issue, launched.threadId);
-      return { threadId: launched.threadId, turnId: run.id };
+      return {
+        threadId: launched.threadId,
+        turnId: run.id,
+        ...(forkFrom ? { usedForkFallback: true } : {}),
+      };
     }),
     result: Effect.fn("WorkflowAgentThreads.result")(function* (turn, options) {
       const environment = elsewhere(turn.environment);

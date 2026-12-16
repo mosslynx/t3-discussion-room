@@ -1,14 +1,16 @@
-import type {
+import {
   DiscussionMaterials,
-  ModelSelection,
-  OrchestrationV2ThreadLaunchWorkspaceStrategy,
-  ProviderInteractionMode,
-  RuntimeMode,
+  getProviderAttachmentLimitError,
+  type ModelSelection,
+  type OrchestrationV2ThreadLaunchWorkspaceStrategy,
+  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+  type ProviderInteractionMode,
+  type RuntimeMode,
 } from "@t3tools/contracts";
 import { isWindowsDrivePath } from "@t3tools/shared/path";
 import * as Context from "effect/Context";
 import type * as Duration from "effect/Duration";
-import type * as Effect from "effect/Effect";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import type { IssueAddress } from "./WorkflowForge.ts";
@@ -46,9 +48,28 @@ export interface AgentLaunch {
   };
 }
 
+const isMaterials = Schema.is(DiscussionMaterials);
+export const discussionTranscript = Effect.fn("WorkflowAgents.discussionTranscript")(function* (
+  build: NonNullable<AgentLaunch["forkFallback"]>,
+) {
+  const { brief, materials } = build();
+  if (
+    brief.length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS ||
+    (materials &&
+      (!isMaterials(materials) || getProviderAttachmentLimitError(materials.attachments)))
+  ) {
+    return yield* new WorkflowAgentError({
+      reason: "The discussion transcript exceeds the input limit.",
+    });
+  }
+  return { brief, materials };
+});
+
 export const AgentTurn = Schema.Struct({
   threadId: Schema.String,
   turnId: Schema.String,
+  /** Fork dispatch already fell back to a new thread with the full transcript. */
+  usedForkFallback: Schema.optional(Schema.Boolean),
   /** The linked environment the thread is in. Absent for this one. */
   environment: Schema.optional(Schema.String),
   /** When the step's first turn started, which its time limit counts from. */

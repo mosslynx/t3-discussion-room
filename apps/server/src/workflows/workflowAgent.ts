@@ -26,6 +26,7 @@ import type { IssueAddress } from "./WorkflowForge.ts";
 import {
   type AgentLaunch,
   type AgentModel,
+  discussionTranscript,
   WorkflowAgentError,
   AgentResult,
   AgentTurn,
@@ -288,26 +289,36 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
           runtimeMode: launchRuntimeMode,
           interactionMode: options.interactionMode,
           ...(options.discussion ? { discussion: true } : {}),
-          ...(options.forkFrom && options.forkFallback
-            ? { forkFrom: options.forkFrom, forkFallback: options.forkFallback }
-            : {}),
         };
+  const fork =
+    options.forkFrom && options.forkFallback
+      ? { ...launch, forkFrom: options.forkFrom, forkFallback: options.forkFallback }
+      : undefined;
   // What the agent's thread touches, its issue and the pull requests it links, is this step's.
   const touches = stepReferences(run.store, run.runId, name);
   const chatTurn = run.workflow === DISCUSSION_WORKFLOW ? /^reply-(\d+)-/.exec(name) : null;
   const stopped = chatTurn
     ? run.store.marked(run.runId, discussionStopKey(Number(chatTurn[1])))
     : Effect.succeed(false);
-  const start = (key: string, prompt: string, thread: AgentThread | undefined) =>
-    agents
-      .start({
+  const start = (
+    key: string,
+    prompt: string,
+    thread: AgentThread | undefined,
+    fallback?: AgentLaunch["forkFallback"],
+  ) => {
+    const request = Effect.gen(function* () {
+      const { brief, materials } = fallback
+        ? yield* discussionTranscript(fallback)
+        : { brief: prompt, materials: options.materials };
+      const initial = fallback ? launch : (fork ?? launch);
+      return yield* agents.start({
         key: `${run.runId}/${name}/${key}`,
         origin: { runId: run.runId, workflow: run.workflow, step: name },
         title: options.title ?? `${run.workflow}: ${name}`,
         // Only the step's own `thread` is refused them; a correction on the thread it made is not.
-        launch: thread === undefined || thread === options.thread ? launch : undefined,
-        prompt,
-        ...(options.materials ? { materials: options.materials } : {}),
+        launch: thread === undefined || thread === options.thread ? initial : undefined,
+        prompt: brief,
+        ...(materials ? { materials } : {}),
         outputSchema,
         model: options.model,
         ...(run.workflow === DISCUSSION_WORKFLOW &&
@@ -320,42 +331,38 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
         thread: thread?.threadId,
         ...(options.freshContext ? { freshContext: true } : {}),
         issue: options.issue,
-      })
-      .pipe(
-        Effect.provideContext(touches),
-        (launchTurn) =>
-          chatTurn
-            ? Effect.flatMap(stopped, (stop) =>
-                stop
-                  ? Effect.fail(new WorkflowAgentError({ reason: "Discussion turn stopped." }))
-                  : launchTurn,
-              )
-            : launchTurn,
-        Effect.tap((turn) =>
-          run.store.stepThread(
-            run.runId,
-            name,
-            turn.threadId,
-            turn.environment ?? null,
-            turn.turnId,
+      });
+    });
+    return request.pipe(
+      Effect.provideContext(touches),
+      (launchTurn) =>
+        chatTurn
+          ? Effect.flatMap(stopped, (stop) =>
+              stop
+                ? Effect.fail(new WorkflowAgentError({ reason: "Discussion turn stopped." }))
+                : launchTurn,
+            )
+          : launchTurn,
+      Effect.tap((turn) =>
+        run.store.stepThread(run.runId, name, turn.threadId, turn.environment ?? null, turn.turnId),
+      ),
+      Effect.tap((turn) =>
+        chatTurn
+          ? Effect.flatMap(stopped, (stop) => (stop ? agents.interrupt(turn) : Effect.void))
+          : Effect.void,
+      ),
+      Effect.zipWith(Clock.currentTimeMillis, (turn, startedAt): AgentTurn => ({
+        ...turn,
+        startedAt,
+      })),
+      // No machine, no project, no link: for a step that takes failure as an answer, that is one.
+      onFailure === "pause"
+        ? identity
+        : Effect.catch((error) =>
+            Effect.succeed<AgentTurn>({ threadId: "", turnId: "", failed: text(error) }),
           ),
-        ),
-        Effect.tap((turn) =>
-          chatTurn
-            ? Effect.flatMap(stopped, (stop) => (stop ? agents.interrupt(turn) : Effect.void))
-            : Effect.void,
-        ),
-        Effect.zipWith(Clock.currentTimeMillis, (turn, startedAt): AgentTurn => ({
-          ...turn,
-          startedAt,
-        })),
-        // No machine, no project, no link: for a step that takes failure as an answer, that is one.
-        onFailure === "pause"
-          ? identity
-          : Effect.catch((error) =>
-              Effect.succeed<AgentTurn>({ threadId: "", turnId: "", failed: text(error) }),
-            ),
-      );
+    );
+  };
   /**
    * The turn's result. The engine watches the turn outside the run and wakes the run once it
    * ends, so an engine that stops while an agent works is not held up by it.
@@ -447,6 +454,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
     );
 
   let attemptThread = options.thread;
+  let fallback: AgentLaunch["forkFallback"];
   for (let round = 0; ; round++) {
     let turn = yield* journaled(
       run,
@@ -455,7 +463,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
       AgentTurn,
       Effect.andThen(
         run.store.stepStarted(run.runId, name, "agent"),
-        start(`${round}`, options.brief, attemptThread),
+        start(`${round}`, options.brief, attemptThread, fallback),
       ),
     );
     // Counted from the step's first turn, so corrections do not buy more time.
@@ -535,7 +543,9 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
     // Anything else is not tried again behind a person's back: one they stopped, one that never
     // started, or one that did its work and would not give its result, which may have acted.
     if (round % 2 === 0 && died && !lingers) {
-      if (chatTurn) attemptThread = threadOf(turn);
+      // A provider can accept a fork locally but reject its first turn remotely.
+      if (fork && !fallback && !turn.usedForkFallback) fallback = fork.forkFallback;
+      else if (chatTurn) attemptThread = threadOf(turn);
       continue;
     }
     if (onFailure === "return") {
