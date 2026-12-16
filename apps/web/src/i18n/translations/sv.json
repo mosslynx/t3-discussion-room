@@ -7814,6 +7814,8 @@
   "b80b9f86f2172c46": "Alla projekt",
   "7f1ecb85ce32596b": "Det gick inte att kopiera grenen",
   "373e4ba119612e4e": "Det gick inte att kopiera tråd-ID",
+  "dc4d89cd58c54576": "Open discussion",
+  "fbe473ce58e6472f": "New discussion",
   "98fc8937fe327596": "Trådens titel får inte vara tom",
   "44d341907571bd4f": "Det gick inte att byta namn på tråden",
   "19180f7cff28da58": "Det gick inte att markera tråden som klar",
@@ -21359,6 +21361,8 @@
   "2fbd421139ce3c29": "Gå tillbaka",
   "c4828c33d09ed09c": "Gå framåt",
   "18600b36873c0a35": "T3 Code start",
+  "44961d41ac4f3082": "Paused",
+  "19260ff11f9d169d": "Ended",
   "aba2fe3ecdb4e1ed": [
     [
       "count",
@@ -21481,6 +21485,14 @@
     ]
   ],
   "5d951bbad16901a1": "Fäst",
+  "c6d5ee2a74398976": ["New discussion in ", ["project"]],
+  "f9135fab96ae6c19": [
+    "New discussion in ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "c44f94c59e5d5430": [
     [
       "count",

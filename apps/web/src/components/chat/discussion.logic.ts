@@ -1,5 +1,7 @@
 import { workflowAnswer } from "@t3tools/client-runtime/workflows";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
+import { foldSearchQuery, foldWords } from "@t3tools/shared/paletteSearch";
+import { foldLatinDiacritics } from "@t3tools/shared/path";
 import {
   DISCUSSION_WORKFLOW,
   DISCUSSION_FOLLOW_UPS,
@@ -10,6 +12,7 @@ import {
   discussionReplyStep,
   discussionProjectTag,
   EnvironmentId,
+  ProjectId,
   type ComposerContextRecord,
   type DiscussionInput,
   type ModelSelection,
@@ -381,6 +384,292 @@ export function recentDiscussions(runs: ReadonlyArray<WorkflowRun>, project: str
     (run) =>
       run.workflow === DISCUSSION_WORKFLOW && run.tags?.includes(discussionProjectTag(project)),
   );
+}
+
+export const DISCUSSION_NEW_PARAM = "new";
+const DISCUSSION_PROJECT_TAG_PREFIX = discussionProjectTag("");
+
+export interface ChatDiscussionSearch {
+  readonly discussion?: string | undefined;
+}
+
+export type DiscussionRouteParam =
+  | { readonly kind: "new" }
+  | { readonly kind: "run"; readonly runId: string };
+
+export function validateChatDiscussionSearch(raw: Record<string, unknown>): ChatDiscussionSearch {
+  const value = typeof raw.discussion === "string" ? raw.discussion.trim() : "";
+  return value.length > 0 ? { discussion: value } : {};
+}
+
+export function parseDiscussionSearchParam(value: unknown): DiscussionRouteParam | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return null;
+  if (trimmed === DISCUSSION_NEW_PARAM) return { kind: "new" };
+  return { kind: "run", runId: trimmed };
+}
+
+export function discussionSearchParamValue(runId: string | null): string {
+  const trimmed = runId?.trim() ?? "";
+  return trimmed.length > 0 ? trimmed : DISCUSSION_NEW_PARAM;
+}
+
+export function selectDiscussionSearchParam(location: {
+  readonly search: Record<string, unknown>;
+}): string | null {
+  const raw = location.search.discussion;
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export interface SidebarDiscussionItem {
+  readonly environmentId: EnvironmentId;
+  readonly projectId: ProjectId;
+  readonly run: WorkflowRun;
+}
+
+export type SidebarDiscussionStatus = "running" | "paused" | "waiting" | "ended";
+
+export function sidebarDiscussionKey(environmentId: EnvironmentId, runId: string): string {
+  return `discussion:${environmentId}:${runId}`;
+}
+
+export function discussionRunProjectId(run: Pick<WorkflowRun, "tags">): ProjectId | null {
+  const tag = run.tags?.find(
+    (entry) =>
+      entry.startsWith(DISCUSSION_PROJECT_TAG_PREFIX) &&
+      entry.length > DISCUSSION_PROJECT_TAG_PREFIX.length,
+  );
+  return tag ? ProjectId.make(tag.slice(DISCUSSION_PROJECT_TAG_PREFIX.length)) : null;
+}
+
+export function discussionSortTimestampMs(
+  run: Pick<WorkflowRun, "updatedAt" | "startedAt">,
+): number {
+  const updated = Date.parse(run.updatedAt);
+  if (Number.isFinite(updated)) return updated;
+  const started = Date.parse(run.startedAt);
+  return Number.isFinite(started) ? started : 0;
+}
+
+export function discussionSidebarStatus(
+  run: Pick<WorkflowRun, "status" | "endedAt">,
+): SidebarDiscussionStatus {
+  if (run.endedAt !== null) return "ended";
+  if (run.status === "running") return "running";
+  if (run.status === "paused") return "paused";
+  if (run.status === "waiting") return "waiting";
+  return "ended";
+}
+
+export function sortSidebarDiscussions(
+  discussions: ReadonlyArray<SidebarDiscussionItem>,
+): SidebarDiscussionItem[] {
+  return [...discussions].sort(
+    (left, right) =>
+      discussionSortTimestampMs(right.run) - discussionSortTimestampMs(left.run) ||
+      left.run.runId.localeCompare(right.run.runId) ||
+      left.environmentId.localeCompare(right.environmentId),
+  );
+}
+
+export function collectSidebarDiscussions(input: {
+  readonly runsByEnvironment: ReadonlyArray<readonly [EnvironmentId, ReadonlyArray<WorkflowRun>]>;
+  readonly projectKeys?: ReadonlySet<string> | undefined;
+  readonly scopedProjectKeys?: ReadonlySet<string> | null | undefined;
+}): SidebarDiscussionItem[] {
+  const collected: SidebarDiscussionItem[] = [];
+  for (const [environmentId, runs] of input.runsByEnvironment) {
+    for (const run of runs) {
+      if (run.workflow !== DISCUSSION_WORKFLOW || run.status === "skipped") continue;
+      const projectId = discussionRunProjectId(run);
+      if (projectId === null) continue;
+      const projectKey = `${environmentId}:${projectId}`;
+      if (input.projectKeys !== undefined && !input.projectKeys.has(projectKey)) continue;
+      if (
+        input.scopedProjectKeys !== null &&
+        input.scopedProjectKeys !== undefined &&
+        !input.scopedProjectKeys.has(projectKey)
+      ) {
+        continue;
+      }
+      collected.push({ environmentId, projectId, run });
+    }
+  }
+  return sortSidebarDiscussions(collected);
+}
+
+export type SidebarMixedEntry<TThread, TDiscussion = SidebarDiscussionItem> =
+  | { readonly kind: "thread"; readonly thread: TThread }
+  | { readonly kind: "discussion"; readonly discussion: TDiscussion };
+
+/**
+ * Interleaves already-ordered threads and updatedAt-descending discussions by timestamp
+ * descending while preserving the relative order of threads.
+ */
+export function interleaveSidebarEntries<
+  TThread,
+  TDiscussion extends { readonly run: Pick<WorkflowRun, "updatedAt" | "startedAt"> },
+>(
+  threads: ReadonlyArray<TThread>,
+  discussions: ReadonlyArray<TDiscussion>,
+  getThreadSortMs: (thread: TThread) => number,
+): Array<SidebarMixedEntry<TThread, TDiscussion>> {
+  if (discussions.length === 0) {
+    return threads.map((thread) => ({ kind: "thread", thread }));
+  }
+  if (threads.length === 0) {
+    return discussions.map((discussion) => ({ kind: "discussion", discussion }));
+  }
+  const merged: Array<SidebarMixedEntry<TThread, TDiscussion>> = [];
+  let discussionIndex = 0;
+  for (const thread of threads) {
+    const threadMs = getThreadSortMs(thread);
+    while (discussionIndex < discussions.length) {
+      const candidate = discussions[discussionIndex]!;
+      if (discussionSortTimestampMs(candidate.run) < threadMs) break;
+      merged.push({ kind: "discussion", discussion: candidate });
+      discussionIndex += 1;
+    }
+    merged.push({ kind: "thread", thread });
+  }
+  while (discussionIndex < discussions.length) {
+    merged.push({ kind: "discussion", discussion: discussions[discussionIndex]! });
+    discussionIndex += 1;
+  }
+  return merged;
+}
+
+export function groupSidebarProjectEntries<
+  TGroup extends {
+    readonly memberProjectRefs: ReadonlyArray<{
+      readonly environmentId: EnvironmentId;
+      readonly projectId: string;
+    }>;
+  },
+  TThread extends { readonly environmentId: EnvironmentId; readonly projectId: string },
+  TDiscussion extends SidebarDiscussionItem,
+>(input: {
+  readonly groups: ReadonlyArray<TGroup>;
+  readonly threads: ReadonlyArray<TThread>;
+  readonly discussions: ReadonlyArray<TDiscussion>;
+  readonly keepEmpty: (group: TGroup) => boolean;
+  readonly getThreadSortMs: (thread: TThread) => number;
+}): Array<{
+  readonly group: TGroup;
+  readonly entries: Array<SidebarMixedEntry<TThread, TDiscussion>>;
+}> {
+  const buckets = input.groups.map((group) => ({
+    group,
+    threads: [] as TThread[],
+    discussions: [] as TDiscussion[],
+  }));
+  const bucketByProject = new Map<string, (typeof buckets)[number]>();
+  for (const bucket of buckets) {
+    for (const ref of bucket.group.memberProjectRefs) {
+      bucketByProject.set(`${ref.environmentId}:${ref.projectId}`, bucket);
+    }
+  }
+  for (const thread of input.threads) {
+    bucketByProject.get(`${thread.environmentId}:${thread.projectId}`)?.threads.push(thread);
+  }
+  for (const discussion of input.discussions) {
+    bucketByProject
+      .get(`${discussion.environmentId}:${discussion.projectId}`)
+      ?.discussions.push(discussion);
+  }
+  return buckets
+    .filter(
+      (bucket) =>
+        bucket.threads.length > 0 || bucket.discussions.length > 0 || input.keepEmpty(bucket.group),
+    )
+    .map((bucket) => ({
+      group: bucket.group,
+      entries: interleaveSidebarEntries(bucket.threads, bucket.discussions, input.getThreadSortMs),
+    }));
+}
+
+export interface SidebarDiscussionSearchHit {
+  readonly discussion: SidebarDiscussionItem;
+  readonly matchedTitle: boolean;
+}
+
+export function searchSidebarDiscussions(
+  discussions: ReadonlyArray<SidebarDiscussionItem>,
+  query: string,
+  options: {
+    readonly projectTitleOf?: (discussion: SidebarDiscussionItem) => string | null;
+    readonly environmentLabelOf?: (discussion: SidebarDiscussionItem) => string | null;
+  } = {},
+): SidebarDiscussionSearchHit[] {
+  const needle = foldSearchQuery(foldLatinDiacritics(query));
+  if (needle.length === 0) return [];
+  const words = needle.startsWith('"') ? [needle.slice(1, -1)] : needle.split(" ");
+  if (words.every((word) => word.length === 0)) return [];
+  const hits: SidebarDiscussionSearchHit[] = [];
+  for (const discussion of discussions) {
+    const plainTitle = replaceComposerContextReferences(
+      discussion.run.title,
+      (entry) => entry.label,
+    );
+    const foldedTitle = foldWords(foldLatinDiacritics(plainTitle));
+    const projectTitle = options.projectTitleOf?.(discussion) ?? null;
+    const environmentLabel = options.environmentLabelOf?.(discussion) ?? null;
+    const combined = foldWords(
+      foldLatinDiacritics([plainTitle, projectTitle, environmentLabel].filter(Boolean).join(" ")),
+    );
+    if (!words.every((word) => combined.includes(word))) continue;
+    const matchedTitle = words.every((word) => foldedTitle.includes(word));
+    hits.push({ discussion, matchedTitle });
+  }
+  return hits.sort(
+    (left, right) =>
+      Number(right.matchedTitle) - Number(left.matchedTitle) ||
+      discussionSortTimestampMs(right.discussion.run) -
+        discussionSortTimestampMs(left.discussion.run) ||
+      left.discussion.run.runId.localeCompare(right.discussion.run.runId),
+  );
+}
+
+export type SidebarSearchResult<TThread> =
+  | { readonly kind: "thread"; readonly key: string; readonly thread: TThread }
+  | {
+      readonly kind: "discussion";
+      readonly key: string;
+      readonly discussion: SidebarDiscussionItem;
+    };
+
+export function mergeSidebarSearchResults<TThread>(input: {
+  readonly threadTitleResults: ReadonlyArray<TThread>;
+  readonly threadContentResults: ReadonlyArray<TThread>;
+  readonly discussionResults: ReadonlyArray<SidebarDiscussionSearchHit>;
+  readonly threadKeyOf: (thread: TThread) => string;
+}): Array<SidebarSearchResult<TThread>> {
+  const titleMatchedDiscussions: Array<SidebarSearchResult<TThread>> = [];
+  const projectMatchedDiscussions: Array<SidebarSearchResult<TThread>> = [];
+  for (const hit of input.discussionResults) {
+    const entry: SidebarSearchResult<TThread> = {
+      kind: "discussion",
+      key: sidebarDiscussionKey(hit.discussion.environmentId, hit.discussion.run.runId),
+      discussion: hit.discussion,
+    };
+    if (hit.matchedTitle) titleMatchedDiscussions.push(entry);
+    else projectMatchedDiscussions.push(entry);
+  }
+  const threadTitles: Array<SidebarSearchResult<TThread>> = input.threadTitleResults.map(
+    (thread) => ({ kind: "thread", key: input.threadKeyOf(thread), thread }),
+  );
+  const threadContents: Array<SidebarSearchResult<TThread>> = input.threadContentResults.map(
+    (thread) => ({ kind: "thread", key: input.threadKeyOf(thread), thread }),
+  );
+  return [
+    ...threadTitles,
+    ...titleMatchedDiscussions,
+    ...projectMatchedDiscussions,
+    ...threadContents,
+  ];
 }
 
 export function discussionRounds(input: DiscussionInput, steps: ReadonlyArray<WorkflowStep>) {

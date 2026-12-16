@@ -365,12 +365,14 @@ import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
 import { resolveScrollToEndClearance } from "./composerFooterLayout";
 import { ChatHeader } from "./chat/ChatHeader";
 import { DiscussionTitle } from "./chat/DiscussionChat";
+import { discussionSearchParamValue, parseDiscussionSearchParam } from "./chat/discussion.logic";
 import {
   ChatBody,
   DiscussionButton,
   type DiscussionHandle,
   type DiscussionState,
 } from "./chat/DiscussionButton";
+import { usePendingDiscussionParam, useRouteDiscussionParam } from "./sidebar/discussionNavigation";
 import { useSideChat } from "./chat/useSideChat";
 import { sideThreadComposer, sideThreadKindOf } from "@t3tools/client-runtime/side-thread";
 import { useOpenSurfaceInMainView } from "../hooks/useOpenSurfaceInMainView";
@@ -612,10 +614,14 @@ export default function ChatView(props: ChatViewProps) {
   const handleNewThread = useNewThreadHandler();
   const routeThreadRef = scopeThreadRef(environmentId, threadId);
   const routeThreadKey = scopedThreadKey(routeThreadRef);
-  const [discussion, setDiscussion] = useState<DiscussionState | null>(null);
+  const [discussionMemory, setDiscussionMemory] = useState<{
+    readonly threadKey: string;
+    readonly runId: string | null;
+    readonly draft: DiscussionState["draft"];
+    readonly backgroundOpen: boolean;
+  } | null>(null);
   const discussionControls = useRef<DiscussionHandle>(null);
-  const currentDiscussion = discussion?.threadKey === routeThreadKey ? discussion : null;
-  const openDiscussion = currentDiscussion?.open ? currentDiscussion : null;
+  const routeDiscussionParam = useRouteDiscussionParam(routeKind, environmentId, threadId, draftId);
   const currentRouteThreadKeyRef = useRef<string | null>(routeThreadKey);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes the committed route thread key to a ref that async handlers check before applying results
   useLayoutEffect(() => {
@@ -1416,6 +1422,79 @@ export default function ChatView(props: ChatViewProps) {
       ? scopeProjectRef(activeThreadEnvironmentId, activeThreadProjectId)
       : null;
   const activeProject = useProject(activeProjectRef);
+  const pendingDiscussionParam = usePendingDiscussionParam(
+    environmentId,
+    embedded || poppedOut ? null : (activeProject?.id ?? null),
+  );
+  const currentDiscussion =
+    discussionMemory?.threadKey === routeThreadKey ? discussionMemory : null;
+  const effectiveDiscussionParam =
+    embedded || poppedOut
+      ? null
+      : routeDiscussionParam === null
+        ? pendingDiscussionParam
+        : routeDiscussionParam;
+  const parsedRouteDiscussion =
+    typeof effectiveDiscussionParam === "string"
+      ? parseDiscussionSearchParam(effectiveDiscussionParam)
+      : null;
+  let openDiscussion: DiscussionState | null;
+  if (embedded || poppedOut) {
+    openDiscussion = null;
+  } else if (parsedRouteDiscussion !== null) {
+    const urlRunId = parsedRouteDiscussion.kind === "run" ? parsedRouteDiscussion.runId : null;
+    const retainedDraft =
+      currentDiscussion && currentDiscussion.runId === urlRunId ? currentDiscussion.draft : null;
+    if (
+      currentDiscussion === null ||
+      currentDiscussion.runId !== urlRunId ||
+      !currentDiscussion.backgroundOpen
+    ) {
+      setDiscussionMemory({
+        threadKey: routeThreadKey,
+        runId: urlRunId,
+        draft: retainedDraft,
+        backgroundOpen: true,
+      });
+    }
+    openDiscussion = {
+      threadKey: routeThreadKey,
+      open: true,
+      runId: urlRunId,
+      draft: retainedDraft,
+    };
+  } else if (effectiveDiscussionParam === null) {
+    if (currentDiscussion?.backgroundOpen) {
+      setDiscussionMemory({ ...currentDiscussion, backgroundOpen: false });
+    }
+    openDiscussion = null;
+  } else {
+    openDiscussion = currentDiscussion?.backgroundOpen
+      ? {
+          threadKey: routeThreadKey,
+          open: true,
+          runId: currentDiscussion.runId,
+          draft: currentDiscussion.draft,
+        }
+      : null;
+  }
+  const navigateDiscussionSearch = (nextDiscussion: string | null, replace = false) => {
+    const search = nextDiscussion === null ? {} : { discussion: nextDiscussion };
+    if (routeKind === "draft" && draftId !== null) {
+      return navigate({
+        to: "/draft/$draftId",
+        params: { draftId },
+        search,
+        replace,
+      });
+    }
+    return navigate({
+      to: "/$environmentId/$threadId",
+      params: buildThreadRouteParams(routeThreadRef),
+      search,
+      replace,
+    });
+  };
   const canMoveWorkspace = useAtomValue(canMoveThreadWorkspaceAtom(environmentId));
   const workspacePath = activeThread?.worktreePath ?? activeProject?.workspaceRoot;
   const missingPath = missingWorkspacePath(serverRuntime?.lastError);
@@ -1463,6 +1542,9 @@ export default function ChatView(props: ChatViewProps) {
       ? draftFallback.selection
       : activeProjectSettings.settings.defaultModelSelection;
   const handleNewThreadInActiveProject = () => {
+    if (openDiscussion && routeKind === "draft" && draftId !== null) {
+      void navigateDiscussionSearch(null);
+    }
     startNewThreadForProject(activeProjectRef, handleNewThread);
   };
   const handleNewThreadInActiveProjectStable = useStableCallback(handleNewThreadInActiveProject);
@@ -4059,10 +4141,17 @@ export default function ChatView(props: ChatViewProps) {
     serverConfig?.settings.workflowsEnabled
       ? activeProject
       : null;
-  const changeDiscussion = (runId: string | null) =>
-    setDiscussion((current) =>
-      current && current === openDiscussion ? { ...current, runId, draft: null } : current,
-    );
+  const changeDiscussion = (runId: string | null) => {
+    if (!openDiscussion) return;
+    const replace = openDiscussion.runId === null && runId !== null;
+    setDiscussionMemory({
+      threadKey: routeThreadKey,
+      runId,
+      draft: null,
+      backgroundOpen: true,
+    });
+    void navigateDiscussionSearch(discussionSearchParamValue(runId), replace);
+  };
 
   const renderComposer = (overrides?: Partial<ChatComposerProps>) => (
     <ChatComposer
@@ -4279,6 +4368,16 @@ export default function ChatView(props: ChatViewProps) {
                   <DiscussionButton
                     open={openDiscussion !== null}
                     onClick={() => {
+                      if (openDiscussion) {
+                        setDiscussionMemory({
+                          threadKey: routeThreadKey,
+                          runId: openDiscussion.runId,
+                          draft: null,
+                          backgroundOpen: false,
+                        });
+                        void navigateDiscussionSearch(null);
+                        return;
+                      }
                       const draft = composerRef.current?.getSendContext() ?? null;
                       if (
                         !currentDiscussion &&
@@ -4294,21 +4393,19 @@ export default function ChatView(props: ChatViewProps) {
                         if (!useComposerDraftStore.getState().getComposerDraft(target))
                           setComposerDraftPrompt(target, draft.prompt);
                       }
-                      setDiscussion(
-                        openDiscussion
-                          ? { ...openDiscussion, open: false }
-                          : {
-                              threadKey: routeThreadKey,
-                              open: true,
-                              runId: currentDiscussion
-                                ? currentDiscussion.runId
-                                : activeThread.workflowRun?.discussion &&
-                                    activeThread.workflowRun.workflow === DISCUSSION_WORKFLOW
-                                  ? activeThread.workflowRun.runId
-                                  : null,
-                              draft,
-                            },
-                      );
+                      const nextRunId = currentDiscussion
+                        ? currentDiscussion.runId
+                        : activeThread.workflowRun?.discussion &&
+                            activeThread.workflowRun.workflow === DISCUSSION_WORKFLOW
+                          ? activeThread.workflowRun.runId
+                          : null;
+                      setDiscussionMemory({
+                        threadKey: routeThreadKey,
+                        runId: nextRunId,
+                        draft,
+                        backgroundOpen: false,
+                      });
+                      void navigateDiscussionSearch(discussionSearchParamValue(nextRunId));
                     }}
                   />
                 ) : null

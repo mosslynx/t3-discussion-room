@@ -1,20 +1,36 @@
 import {
+  DISCUSSION_WORKFLOW,
   DiscussionStartInput,
   EnvironmentId,
+  ProjectId,
   ProviderInstanceId,
+  discussionProjectTag,
+  type WorkflowRun,
   type WorkflowStep,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  DISCUSSION_NEW_PARAM,
+  collectSidebarDiscussions,
   discussionInput,
   discussionMentionedSkills,
   discussionMentions,
+  discussionRunProjectId,
+  discussionSearchParamValue,
+  discussionSidebarStatus,
   discussionTimeline,
   discussionTurnItems,
   discussionStreamText,
   discussionSources,
+  groupSidebarProjectEntries,
+  interleaveSidebarEntries,
+  mergeSidebarSearchResults,
+  parseDiscussionSearchParam,
+  searchSidebarDiscussions,
+  selectDiscussionSearchParam,
   shareSelection,
+  sidebarDiscussionKey,
   discussionRounds,
   toggleDiscussionModel,
   discussionViewItems,
@@ -28,6 +44,7 @@ import {
   discussionPlainSummary,
   discussionWorkLabel,
   discussionDisplayTitle,
+  validateChatDiscussionSearch,
 } from "./discussion.logic";
 
 const codex = { instanceId: ProviderInstanceId.make("codex"), model: "a" };
@@ -437,5 +454,271 @@ describe("multi-agent discussion", () => {
       step("second-1", "b", "B2"),
     ]);
     expect(all.second.map((row) => row.step?.result)).toEqual([undefined, "B2", undefined]);
+  });
+});
+
+function makeWorkflowRun(overrides: Partial<WorkflowRun> & { runId: string }): WorkflowRun {
+  return {
+    workflow: DISCUSSION_WORKFLOW,
+    version: 1,
+    title: "Architecture review",
+    status: "waiting",
+    detail: null,
+    result: null,
+    pauses: 0,
+    retired: false,
+    resumesAt: null,
+    parentRunId: null,
+    parentStep: null,
+    tags: [discussionProjectTag("proj-a")],
+    startedAt: "2026-06-01T10:00:00.000Z",
+    updatedAt: "2026-06-01T10:00:00.000Z",
+    endedAt: null,
+    ...overrides,
+  };
+}
+
+describe("sidebar discussion integration logic", () => {
+  const envLocal = EnvironmentId.make("local");
+  const envRemote = EnvironmentId.make("remote");
+  const projA = ProjectId.make("proj-a");
+  const projB = ProjectId.make("proj-b");
+
+  it("validates, parses and formats discussion route search params", () => {
+    expect(validateChatDiscussionSearch({})).toEqual({});
+    expect(validateChatDiscussionSearch({ discussion: "   " })).toEqual({});
+    expect(validateChatDiscussionSearch({ discussion: 42 })).toEqual({});
+    expect(validateChatDiscussionSearch({ discussion: " run-1 " })).toEqual({
+      discussion: "run-1",
+    });
+    expect(validateChatDiscussionSearch({ discussion: DISCUSSION_NEW_PARAM })).toEqual({
+      discussion: "new",
+    });
+
+    expect(parseDiscussionSearchParam(null)).toBeNull();
+    expect(parseDiscussionSearchParam("  ")).toBeNull();
+    expect(parseDiscussionSearchParam("new")).toEqual({ kind: "new" });
+    expect(parseDiscussionSearchParam(" run-99 ")).toEqual({ kind: "run", runId: "run-99" });
+
+    expect(discussionSearchParamValue(null)).toBe("new");
+    expect(discussionSearchParamValue("   ")).toBe("new");
+    expect(discussionSearchParamValue("run-99")).toBe("run-99");
+
+    expect(selectDiscussionSearchParam({ search: {} })).toBeNull();
+    expect(selectDiscussionSearchParam({ search: { discussion: "  run-7  " } })).toBe("run-7");
+  });
+
+  it("collects, attributes, filters and sorts discussions by updatedAt descending", () => {
+    expect(
+      discussionRunProjectId(makeWorkflowRun({ runId: "r0", tags: ["other", "project/"] })),
+    ).toBeNull();
+    expect(
+      discussionRunProjectId(makeWorkflowRun({ runId: "r0", tags: ["foo", "project/proj-a"] })),
+    ).toBe(projA);
+
+    expect(
+      discussionSidebarStatus(makeWorkflowRun({ runId: "s1", status: "running", endedAt: null })),
+    ).toBe("running");
+    expect(
+      discussionSidebarStatus(makeWorkflowRun({ runId: "s2", status: "paused", endedAt: null })),
+    ).toBe("paused");
+    expect(
+      discussionSidebarStatus(makeWorkflowRun({ runId: "s3", status: "waiting", endedAt: null })),
+    ).toBe("waiting");
+    expect(
+      discussionSidebarStatus(
+        makeWorkflowRun({
+          runId: "s4",
+          status: "running",
+          endedAt: "2026-06-01T11:00:00.000Z",
+        }),
+      ),
+    ).toBe("ended");
+
+    const runsLocal = [
+      makeWorkflowRun({
+        runId: "old",
+        updatedAt: "2026-06-01T08:00:00.000Z",
+        tags: [discussionProjectTag(projA)],
+      }),
+      makeWorkflowRun({
+        runId: "other-workflow",
+        workflow: "t3.other",
+        updatedAt: "2026-06-01T12:00:00.000Z",
+      }),
+      makeWorkflowRun({
+        runId: "skipped",
+        status: "skipped",
+        updatedAt: "2026-06-01T12:30:00.000Z",
+      }),
+      makeWorkflowRun({
+        runId: "no-project",
+        tags: [],
+        updatedAt: "2026-06-01T12:45:00.000Z",
+      }),
+      makeWorkflowRun({
+        runId: "newest",
+        status: "running",
+        updatedAt: "2026-06-01T11:00:00.000Z",
+        tags: [discussionProjectTag(projB)],
+      }),
+    ];
+    const runsRemote = [
+      makeWorkflowRun({
+        runId: "mid",
+        updatedAt: "2026-06-01T09:30:00.000Z",
+        tags: [discussionProjectTag(projA)],
+      }),
+    ];
+
+    const all = collectSidebarDiscussions({
+      runsByEnvironment: [
+        [envLocal, runsLocal],
+        [envRemote, runsRemote],
+      ],
+      projectKeys: new Set([
+        `${envLocal}:${projA}`,
+        `${envLocal}:${projB}`,
+        `${envRemote}:${projA}`,
+      ]),
+    });
+    expect(all.map((item) => item.run.runId)).toEqual(["newest", "mid", "old"]);
+
+    const scoped = collectSidebarDiscussions({
+      runsByEnvironment: [
+        [envLocal, runsLocal],
+        [envRemote, runsRemote],
+      ],
+      scopedProjectKeys: new Set([`${envLocal}:${projA}`]),
+    });
+    expect(scoped.map((item) => item.run.runId)).toEqual(["old"]);
+  });
+
+  it("interleaves threads and discussions and keeps discussion-only project folders", () => {
+    const tNew = {
+      id: "t-new",
+      environmentId: envLocal,
+      projectId: projA,
+      updatedAt: "2026-06-01T11:00:00.000Z",
+    };
+    const tOld = {
+      id: "t-old",
+      environmentId: envLocal,
+      projectId: projA,
+      updatedAt: "2026-06-01T09:00:00.000Z",
+    };
+    const dMid = {
+      environmentId: envLocal,
+      projectId: projA,
+      run: makeWorkflowRun({
+        runId: "d-mid",
+        updatedAt: "2026-06-01T10:00:00.000Z",
+        tags: [discussionProjectTag(projA)],
+      }),
+    };
+    const dOnlyB = {
+      environmentId: envLocal,
+      projectId: projB,
+      run: makeWorkflowRun({
+        runId: "d-only-b",
+        updatedAt: "2026-06-01T12:00:00.000Z",
+        tags: [discussionProjectTag(projB)],
+      }),
+    };
+
+    const mixed = interleaveSidebarEntries([tNew, tOld], [dMid], (thread) =>
+      Date.parse(thread.updatedAt),
+    );
+    expect(
+      mixed.map((entry) =>
+        entry.kind === "thread" ? entry.thread.id : entry.discussion.run.runId,
+      ),
+    ).toEqual(["t-new", "d-mid", "t-old"]);
+
+    const folders = groupSidebarProjectEntries({
+      groups: [
+        {
+          projectKey: "group-a",
+          memberProjectRefs: [{ environmentId: envLocal, projectId: projA }],
+        },
+        {
+          projectKey: "group-b",
+          memberProjectRefs: [{ environmentId: envLocal, projectId: projB }],
+        },
+        {
+          projectKey: "group-empty",
+          memberProjectRefs: [{ environmentId: envRemote, projectId: projB }],
+        },
+      ],
+      threads: [tNew, tOld],
+      discussions: [dOnlyB, dMid],
+      keepEmpty: () => false,
+      getThreadSortMs: (thread) => Date.parse(thread.updatedAt),
+    });
+    expect(folders.map((folder) => folder.group.projectKey)).toEqual(["group-a", "group-b"]);
+    expect(
+      folders[0]!.entries.map((entry) =>
+        entry.kind === "thread" ? entry.thread.id : entry.discussion.run.runId,
+      ),
+    ).toEqual(["t-new", "d-mid", "t-old"]);
+    expect(
+      folders[1]!.entries.map((entry) =>
+        entry.kind === "thread" ? entry.thread.id : entry.discussion.run.runId,
+      ),
+    ).toEqual(["d-only-b"]);
+  });
+
+  it("matches discussions by title and project name and merges them into sidebar search results", () => {
+    const dTitle = {
+      environmentId: envLocal,
+      projectId: projA,
+      run: makeWorkflowRun({
+        runId: "d-title",
+        title: "多智能体侧边栏架构方案",
+        updatedAt: "2026-06-01T10:00:00.000Z",
+        tags: [discussionProjectTag(projA)],
+      }),
+    };
+    const dProject = {
+      environmentId: envLocal,
+      projectId: projB,
+      run: makeWorkflowRun({
+        runId: "d-project",
+        title: "SQLite migration plan",
+        updatedAt: "2026-06-01T11:00:00.000Z",
+        tags: [discussionProjectTag(projB)],
+      }),
+    };
+    const projectTitles = new Map([
+      [`${envLocal}:${projA}`, "T3 Code"],
+      [`${envLocal}:${projB}`, "侧边栏工具"],
+    ]);
+    const hits = searchSidebarDiscussions([dProject, dTitle], "侧边栏", {
+      projectTitleOf: (item) =>
+        projectTitles.get(`${item.environmentId}:${item.projectId}`) ?? null,
+    });
+    expect(hits.map((hit) => [hit.discussion.run.runId, hit.matchedTitle])).toEqual([
+      ["d-title", true],
+      ["d-project", false],
+    ]);
+
+    const crossField = searchSidebarDiscussions([dProject, dTitle], "T3 架构", {
+      projectTitleOf: (item) =>
+        projectTitles.get(`${item.environmentId}:${item.projectId}`) ?? null,
+    });
+    expect(crossField.map((hit) => hit.discussion.run.runId)).toEqual(["d-title"]);
+
+    const merged = mergeSidebarSearchResults({
+      threadTitleResults: [{ id: "t1" }],
+      threadContentResults: [{ id: "t2" }],
+      discussionResults: hits,
+      threadKeyOf: (thread) => `thread:${thread.id}`,
+    });
+    expect(merged.map((item) => item.key)).toEqual([
+      "thread:t1",
+      sidebarDiscussionKey(envLocal, "d-title"),
+      sidebarDiscussionKey(envLocal, "d-project"),
+      "thread:t2",
+    ]);
   });
 });

@@ -105,6 +105,20 @@ export function getAppModalReturnThreadTarget() {
   return appModalReturnThreadTarget;
 }
 
+/** The `?discussion=` search parameter of the page Settings or Usage opened over, if any. */
+export function getAppModalReturnDiscussionParam(): string | null {
+  if (appModalReturnHref === null) return null;
+  const queryIndex = appModalReturnHref.indexOf("?");
+  if (queryIndex < 0) return null;
+  const hashIndex = appModalReturnHref.indexOf("#", queryIndex);
+  const search =
+    hashIndex < 0
+      ? appModalReturnHref.slice(queryIndex + 1)
+      : appModalReturnHref.slice(queryIndex + 1, hashIndex);
+  const value = new URLSearchParams(search).get("discussion")?.trim() ?? "";
+  return value.length > 0 ? value : null;
+}
+
 export function useNavigateToMainApp() {
   const navigate = useNavigate();
   return () => navigate({ href: mainAppHref ?? "/" });

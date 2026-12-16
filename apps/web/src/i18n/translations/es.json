@@ -7876,6 +7876,8 @@
   "b80b9f86f2172c46": "Todos los proyectos",
   "7f1ecb85ce32596b": "No se pudo copiar la rama",
   "373e4ba119612e4e": "No se pudo copiar el ID del hilo",
+  "dc4d89cd58c54576": "Open discussion",
+  "fbe473ce58e6472f": "New discussion",
   "98fc8937fe327596": "El título del hilo no puede estar vacío",
   "44d341907571bd4f": "No se pudo cambiar el nombre del hilo",
   "19180f7cff28da58": "No se pudo resolver el hilo",
@@ -21462,6 +21464,8 @@
   "2fbd421139ce3c29": "Atrás",
   "c4828c33d09ed09c": "Adelante",
   "18600b36873c0a35": "Inicio de T3 Code",
+  "44961d41ac4f3082": "Paused",
+  "19260ff11f9d169d": "Ended",
   "aba2fe3ecdb4e1ed": [
     [
       "count",
@@ -21585,6 +21589,14 @@
     ]
   ],
   "5d951bbad16901a1": "Fijados",
+  "c6d5ee2a74398976": ["New discussion in ", ["project"]],
+  "f9135fab96ae6c19": [
+    "New discussion in ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "c44f94c59e5d5430": [
     [
       "count",

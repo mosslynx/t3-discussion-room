@@ -7938,6 +7938,8 @@
   "b80b9f86f2172c46": "Alle Projekte",
   "7f1ecb85ce32596b": "Branch konnte nicht kopiert werden",
   "373e4ba119612e4e": "Thread-ID konnte nicht kopiert werden",
+  "dc4d89cd58c54576": "Open discussion",
+  "fbe473ce58e6472f": "New discussion",
   "98fc8937fe327596": "Der Thread-Titel darf nicht leer sein",
   "44d341907571bd4f": "Thread konnte nicht umbenannt werden",
   "19180f7cff28da58": "Thread konnte nicht erledigt werden",
@@ -21547,6 +21549,8 @@
   "2fbd421139ce3c29": "Zurück",
   "c4828c33d09ed09c": "Vorwärts",
   "18600b36873c0a35": "T3-Code-Startseite",
+  "44961d41ac4f3082": "Paused",
+  "19260ff11f9d169d": "Ended",
   "aba2fe3ecdb4e1ed": [
     [
       "count",
@@ -21670,6 +21674,14 @@
     ]
   ],
   "5d951bbad16901a1": "Angeheftet",
+  "c6d5ee2a74398976": ["New discussion in ", ["project"]],
+  "f9135fab96ae6c19": [
+    "New discussion in ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "c44f94c59e5d5430": [
     [
       "count",
