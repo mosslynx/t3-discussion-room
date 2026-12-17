@@ -15,9 +15,12 @@ import {
   subagentResultForRun,
 } from "@t3tools/provider-core/server/subagentProjection";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { remapComposerContextAttachments } from "@t3tools/shared/composerContextReferences";
 import * as FileSystem from "effect/FileSystem";
 import * as ServerConfig from "../config.ts";
+import { resolveAttachmentRelativePath } from "../attachmentPaths.ts";
+import { toSafeThreadAttachmentSegment } from "../attachmentStore.ts";
 import * as AttachmentClaims from "../orchestration-v2/AttachmentClaims.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
@@ -30,6 +33,7 @@ import * as Hex from "effect/encoding/Hex";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import {
   DiscussionFork,
@@ -78,6 +82,7 @@ const failed = (reason: string) => (cause: unknown) =>
 
 const make = Effect.gen(function* () {
   const threads = yield* ThreadManagement.ThreadManagementService;
+  const sql = yield* SqlClient.SqlClient;
   const files = yield* Effect.context<
     FileSystem.FileSystem | ServerConfig.ServerConfig | DocumentText.DocumentText
   >();
@@ -524,6 +529,63 @@ const make = Effect.gen(function* () {
   });
   // Thread launches and sends are user work, not engine bookkeeping, so they are never sampled.
   return WorkflowAgents.of({
+    deleteDiscussion: Effect.fn("WorkflowAgentThreads.deleteDiscussion")(
+      function* (runId, idempotencyKey) {
+        // A retry replaces the step's pointer, but every fork retains its original owner.
+        // Linked launches cannot create discussion threads. A peer can use the same run id.
+        const owned = yield* sql<{ thread_id: string }>`
+        SELECT thread_id FROM orchestration_v2_projection_threads
+        WHERE deleted_at IS NULL AND json_extract(payload_json, '$.lineage.workflowStep') = 1
+          AND json_extract(payload_json, '$.workflowRun.workflow') = ${DISCUSSION_WORKFLOW}
+          AND json_extract(payload_json, '$.workflowRun.runId') = ${runId}
+          AND json_extract(payload_json, '$.workflowRun.environmentId') = ${here}
+      `.pipe(
+          NodeSqliteClient.readOnly,
+          Effect.mapError(failed("Could not find discussion threads")),
+        );
+        for (const { thread_id } of owned) {
+          const threadId = ThreadId.make(thread_id);
+          yield* threads
+            .dispatch({
+              type: "thread.delete",
+              commandId: CommandId.make(`${threadId}:discussion-delete`),
+              threadId,
+            })
+            .pipe(
+              Effect.catch((cause) =>
+                Effect.gen(function* () {
+                  const shell = yield* threads
+                    .getThreadShell(threadId)
+                    .pipe(Effect.mapError(failed("Could not check discussion thread")));
+                  if (shell?.deletedAt === null)
+                    return yield* failed("Could not delete discussion thread")(cause);
+                }),
+              ),
+            );
+        }
+        const prefixes = yield* Effect.forEach([idempotencyKey, runId], (key) =>
+          Effect.map(idOf(key), (id) => `${toSafeThreadAttachmentSegment(id)}-`),
+        );
+        yield* Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+          const files = yield* fs.readDirectory(attachmentsDir).pipe(
+            Effect.catchIf(
+              (error) => error.reason._tag === "NotFound",
+              () => Effect.succeed([]),
+            ),
+          );
+          for (const relativePath of files) {
+            if (!prefixes.some((prefix) => relativePath.startsWith(prefix))) continue;
+            const path = resolveAttachmentRelativePath({ attachmentsDir, relativePath });
+            if (path) yield* fs.remove(path, { force: true });
+          }
+        }).pipe(
+          Effect.provideContext(files),
+          Effect.mapError(failed("Could not remove discussion files")),
+        );
+      },
+    ),
     retainMaterials: Effect.fn("WorkflowAgentThreads.retainMaterials")(
       function* (runId, materials) {
         const { attachments, context } = materials;
@@ -539,7 +601,7 @@ const make = Effect.gen(function* () {
           Effect.provideContext(files),
           Effect.mapError(failed("Could not save discussion files")),
         );
-        return {
+        const retained = {
           attachments: claimed.attachments,
           ...(context
             ? {
@@ -548,6 +610,12 @@ const make = Effect.gen(function* () {
                   context,
               }
             : {}),
+        };
+        return {
+          materials: retained,
+          release: AttachmentClaims.releaseClaimedAttachments(claimed.claimedPaths).pipe(
+            Effect.provideContext(files),
+          ),
         };
       },
     ),

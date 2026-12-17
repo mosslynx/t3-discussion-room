@@ -265,20 +265,24 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
     const turnMembers = message.members ?? initialMembers;
     const turnRemoved = message.removedMembers ?? [];
     while (independentReplies.length < turnMembers.length) independentReplies.push([]);
-    const problem = discussionMessageProblem(
-      message,
-      turnMembers.length,
-      (id) => independent.has(id),
-      (id) => sources.has(id),
-      turnRemoved,
-    );
-    if (problem) return yield* stop(problem);
+    if (turn >= replayUntil) {
+      const problem = discussionMessageProblem(
+        message,
+        turnMembers.length,
+        (id) => independent.has(id),
+        (id) => sources.has(id),
+        turnRemoved,
+      );
+      if (problem) return yield* stop(problem);
+    }
     const { visibility, question, quotes, models } = message;
     const turnRuntimeMode = message.runtimeMode ?? defaultRuntimeMode ?? "approval-required";
     const audience = discussionAudienceOf(message, turnMembers.length);
     const scope = discussionScope(message, turnMembers.length);
     const isolated = visibility === "independent";
-    const selections = [...new Set([...quotes, ...(message.shares ?? [])])];
+    const selections = [...new Set([...quotes, ...(message.shares ?? [])])].filter((id) =>
+      sources.has(id),
+    );
     const messageName = discussionMessageStep(turn);
     if (visibility === "public") {
       published.add(messageName);
@@ -300,12 +304,12 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
     );
     if (postMaterials) resources.set(post, postMaterials);
     if (!isolated) history.push({ scope, entry: post });
-    let speakers = message.recipients;
+    let speakers = message.recipients.filter((member) => turnMembers[member] !== undefined);
     let silent = 0;
     let nextMention: number | undefined;
     const summaryReplies: DiscussionSummaryReply[] = [];
     let stopped = false;
-    for (let pass = 0; !message.shareOnly; pass++) {
+    for (let pass = 0; !message.shareOnly && speakers.length; pass++) {
       const plans = speakers.map((member) => {
         const key = `${isolated ? "independent" : scope}/${member}`;
         const current = threads.get(key);
@@ -401,42 +405,40 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
           );
           return { brief, ...(inputMaterials ? { materials: inputMaterials } : {}) };
         };
-        const prompt = build(!!forkFrom);
         return {
           key,
           current,
           name,
           member,
-          prompt,
+          build,
           inherited,
           fromAnswer,
           privateReplies,
           ...(forkFrom ? { forkFrom, forkFallback: () => build(false) } : {}),
         };
       });
-      for (const {
-        prompt: { materials: inputMaterials },
-      } of plans) {
-        if (!inputMaterials) continue;
-        const limit = getProviderAttachmentLimitError(inputMaterials.attachments);
-        if (limit || !isMaterials(inputMaterials))
-          return yield* stop(limit ?? "The selected context exceeds the discussion limit.");
-      }
-      if (plans.some(({ prompt }) => prompt.brief.length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS)) {
-        return yield* stop(
-          "The discussion exceeds the input limit. No message in this round was sent.",
-        );
+      const prompts = turn >= replayUntil ? plans.map((plan) => plan.build(!!plan.forkFrom)) : [];
+      for (const { brief, materials: inputMaterials } of prompts) {
+        if (brief.length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS)
+          return yield* stop(
+            "The discussion exceeds the input limit. No message in this round was sent.",
+          );
+        if (inputMaterials) {
+          const limit = getProviderAttachmentLimitError(inputMaterials.attachments);
+          if (limit || !isMaterials(inputMaterials))
+            return yield* stop(limit ?? "The selected context exceeds the discussion limit.");
+        }
       }
       const replies =
         turn < replayUntil
           ? plans.map(({ name }) => recordedReply(recorded.get(name)))
           : yield* Effect.forEach(
               plans,
-              ({ current, name, member, prompt, forkFrom, forkFallback }) => {
+              ({ current, name, member, forkFrom, forkFallback }, index) => {
                 const participant = turnMembers[member]!;
                 const model = { instanceId: participant.instanceId, ...models[member]! };
                 return agent.try(name, {
-                  ...prompt,
+                  ...prompts[index]!,
                   model,
                   runtimeMode: turnRuntimeMode,
                   timeout: "10 minutes",

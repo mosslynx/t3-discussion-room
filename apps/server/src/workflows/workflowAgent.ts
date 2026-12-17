@@ -302,7 +302,8 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
       : undefined;
   // What the agent's thread touches, its issue and the pull requests it links, is this step's.
   const touches = stepReferences(run.store, run.runId, name);
-  const chatTurn = run.workflow === DISCUSSION_WORKFLOW ? /^reply-(\d+)-/.exec(name) : null;
+  const chatTurn =
+    run.workflow === DISCUSSION_WORKFLOW ? /^(?:reply|summary)-(\d+)(?:-|$)/.exec(name) : null;
   const stopped = chatTurn
     ? run.store.marked(run.runId, discussionStopKey(Number(chatTurn[1])))
     : Effect.succeed(false);

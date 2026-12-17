@@ -1,4 +1,9 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import {
+  DISCUSSION_WORKFLOW,
+  DISCUSSION_ARCHIVED_TAG,
+  DISCUSSION_PINNED_TAG,
+} from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -749,14 +754,112 @@ it.effect("pages of runs, each after the last run of the one before, list every 
   ),
 );
 
-it.effect("a run waiting on you is listed however many runs started after it", () =>
+it.effect(
+  "discussion changes advance the refresh key even at a fixed clock and preserve concurrent tags",
+  () =>
+    withStore(
+      Effect.gen(function* () {
+        const store = yield* WorkflowStore.WorkflowStore;
+        const runId = "room";
+        yield* store.runStarted({
+          runId,
+          workflow: DISCUSSION_WORKFLOW,
+          version: 1,
+          engineTag: "room@1",
+          idempotencyKey: "key",
+          input: { project: "p" },
+        });
+        const read = Effect.map(store.run(runId), (row) => row!);
+        let previous = (yield* read).updated_at;
+        const changed = Effect.fnUntraced(function* (write: Effect.Effect<unknown>) {
+          yield* write;
+          const row = yield* read;
+          assert.isTrue(row.updated_at > previous, `${row.updated_at} must follow ${previous}`);
+          previous = row.updated_at;
+          return row;
+        });
+        const tags = (row: WorkflowStore.RunRow) => WorkflowStore.jsonValue(row.tags_json);
+        yield* changed(store.runTags(runId, ["custom"]));
+        const pinned = yield* changed(
+          Effect.all(
+            [
+              store.discussionTags(runId, "pin"),
+              store.discussionStarted(runId, "Original", "project/p"),
+              store.runTitle(runId, "Renamed"),
+            ],
+            { concurrency: "unbounded" },
+          ),
+        );
+        assert.equal(pinned.title, "Renamed");
+        assert.deepStrictEqual(tags(pinned), ["custom", "project/p", DISCUSSION_PINNED_TAG]);
+        assert.deepStrictEqual(tags(yield* changed(store.discussionTags(runId, "archive"))), [
+          "custom",
+          "project/p",
+          DISCUSSION_ARCHIVED_TAG,
+        ]);
+        yield* changed(store.discussionTags(runId, "unarchive"));
+        yield* changed(store.discussionTags(runId, "pin"));
+        assert.deepStrictEqual(tags(yield* changed(store.discussionTags(runId, "unpin"))), [
+          "custom",
+          "project/p",
+        ]);
+        yield* changed(store.runTitle(runId, "New name"));
+        yield* changed(
+          store.recordDiscussionChange(runId, "member-1", { _tag: "remove", member: 1 }),
+        );
+        yield* changed(
+          store.recordDiscussionChange(runId, "summary-model-1", { summaryModel: null }),
+        );
+        yield* changed(store.stepStarted(runId, "summary-0", "step", "replace"));
+        yield* changed(store.stepThread(runId, "summary-0", "thread", null, "turn"));
+        yield* changed(store.mark(runId, "discussion-stop-0"));
+        yield* changed(store.stepEnded(runId, "summary-0", "failed", "stopped"));
+        const address = { runId, wait: "message-1" };
+        const mail = {
+          signalId: "queued",
+          address,
+          valueJson: "{}",
+          expiresAt: "2099-12-31T23:59:59.999Z",
+          sender,
+        };
+        yield* changed(store.mailPut(mail));
+        yield* changed(store.mailDelete(mail.signalId));
+        yield* changed(store.mailPut(mail));
+        yield* store.waitOpened({
+          runId,
+          name: address.wait,
+          workflow: DISCUSSION_WORKFLOW,
+          key: undefined,
+          token: "wait",
+          schemaJson: "{}",
+          requestJson: null,
+          watchJson: null,
+          deadline: null,
+        });
+        yield* changed(
+          store.mailDeliver(mail.signalId, runId, address.wait, { expired: false, value: {} }),
+        );
+        assert.isUndefined(yield* store.mailNext([address]));
+        yield* changed(store.runEnded(runId, "stopped", "limit", null));
+        yield* changed(store.reopenDiscussion(runId, 2, "restart"));
+        yield* changed(store.runTags(runId, [DISCUSSION_PINNED_TAG]));
+        yield* changed(store.runTitle(runId, `${DISCUSSION_WORKFLOW} key`));
+        assert.equal(yield* store.discussionStarted(runId, "Restored", "project/p"), 2);
+        const restored = yield* read;
+        assert.equal(restored.title, "Restored");
+        assert.deepStrictEqual(tags(restored), [DISCUSSION_PINNED_TAG, "project/p"]);
+      }),
+    ),
+);
+
+it.effect("old open and pinned discussions stay listed alongside runs waiting on you", () =>
   withStore(
     Effect.gen(function* () {
       const store = yield* WorkflowStore.WorkflowStore;
-      const start = (runId: string) =>
+      const start = (runId: string, workflow = "ask") =>
         store.runStarted({
           runId,
-          workflow: "ask",
+          workflow,
           version: 1,
           engineTag: "ask@1",
           idempotencyKey: runId,
@@ -777,7 +880,14 @@ it.effect("a run waiting on you is listed however many runs started after it", (
       });
       yield* start("paused");
       yield* store.runPaused("paused", "gave up", true);
-      for (let index = 0; index < 500; index++) {
+      yield* start("open", DISCUSSION_WORKFLOW);
+      yield* start("pinned", DISCUSSION_WORKFLOW);
+      yield* store.discussionTags("pinned", "pin");
+      const report = { summary: "done", log: "x".repeat(5000) };
+      yield* store.runEnded("pinned", "completed", null, report);
+      yield* start("closed", DISCUSSION_WORKFLOW);
+      yield* store.runEnded("closed", "completed", null, null);
+      for (let index = 0; index < 501; index++) {
         yield* TestClock.adjust("1 second");
         yield* start(`new-${index}`);
         yield* store.runEnded(`new-${index}`, "completed", null, null);
@@ -787,9 +897,23 @@ it.effect("a run waiting on you is listed however many runs started after it", (
         ["old"],
       );
       // Needs you lists the paused runs and open questions it is sent; one it is not sent is lost.
-      const listed = new Set((yield* store.runs(undefined)).map((run) => run.run_id));
+      const rows = yield* store.runs(undefined, "preview");
+      const listed = new Set(rows.map((run) => run.run_id));
       assert.isTrue(listed.has("old"));
       assert.isTrue(listed.has("paused"));
+      assert.isTrue(listed.has("open"));
+      assert.isTrue(listed.has("pinned"));
+      assert.isFalse(listed.has("closed"));
+      assert.equal(rows.length, 504);
+      assert.equal(rows[0]?.run_id, "new-500");
+      assert.equal(rows.find((row) => row.run_id === "pinned")?.result_json, '{"summary":"done"}');
+      const page = yield* store.runsWhere({
+        tag: DISCUSSION_PINNED_TAG,
+        result: "preview",
+        limit: 1,
+      });
+      assert.equal(page[0]?.result_json, '{"summary":"done"}');
+      assert.equal((yield* store.run("pinned"))?.result_json, JSON.stringify(report));
     }),
   ),
 );

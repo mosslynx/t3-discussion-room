@@ -42,6 +42,7 @@ export const layer = McpToolAccess.toLayer(WorkflowToolkit, {
           const limit = input.limit ?? 500;
           const runs = yield* workflows
             .list({
+              result: "preview",
               ...(input.status === undefined ? {} : { status: input.status }),
               ...(input.tag === undefined ? {} : { tag: input.tag }),
               ...(input.subject === undefined ? {} : { subject: input.subject }),
@@ -69,6 +70,14 @@ export const layer = McpToolAccess.toLayer(WorkflowToolkit, {
           const { runId } = yield* workflows
             .start(name, input.input === undefined ? {} : input.input, { idempotencyKey })
             .pipe(Effect.mapError(refused));
+          return yield* workflows.get(runId).pipe(Effect.mapError(refused));
+        }
+        if (input.action === "updateDiscussion") {
+          const runId = yield* required(input.runId, "runId");
+          const turn = yield* required(input.turn, "turn");
+          const action = yield* required(input.change, "change");
+          yield* workflows.updateDiscussion({ runId, turn, action }).pipe(Effect.mapError(refused));
+          if (action._tag === "delete") return {};
           return yield* workflows.get(runId).pipe(Effect.mapError(refused));
         }
         if (input.action === "signal") {

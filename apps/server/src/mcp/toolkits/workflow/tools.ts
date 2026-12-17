@@ -1,4 +1,10 @@
-import { OrchestratorMcpFailure, TrimmedNonEmptyString, WorkflowHook } from "@t3tools/contracts";
+import {
+  DiscussionAction,
+  OrchestratorMcpFailure,
+  TrimmedNonEmptyString,
+  WorkflowHook,
+  WorkflowRunDetail,
+} from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
@@ -17,12 +23,13 @@ const ExactName = Schema.String.check(
 
 const WorkflowTool = Tool.make("t3_workflow", {
   description:
-    "Durable workflow runs on this server. start: `workflow`, `input`, `idempotencyKey` (same key, same run). list: runs, newest first, by `status`, `tag` and `subject` (the web address or thread id a run is about); page with `limit` and `before` (the last run's id), and `more` says whether older runs follow (a page lists a skipped run no other run invoked only by `status`). read: one run and its steps. questions: what runs ask a person, by `kind`. hooks: the URL paths that start runs. store: what workflows keep, under keys starting with `key`; store_set a `key` to `value`; store_delete. signal: wake a wait with `value`, addressed by `runId` and `wait`, or by `workflow` and `channel`; answers a question as `{choice, reason?}`. withdraw: end the question `wait` of `runId` unanswered, with an optional `reason`; its run goes on as if the question timed out. resume: run a paused run's failed step again. cancel.",
+    "Durable workflow runs on this server. start with workflow, input and idempotencyKey (same key, same run). list previews newest first by status, tag or subject (URL or thread id). Page with limit and before (last run id), checking more. Pages omit top-level skipped runs unless filtered by status. read a runId for full results, steps and discussion. updateDiscussion takes runId, turn (zero-based) and a change such as {_tag:'pin'}. questions lists open questions by kind. hooks lists trigger paths. store lists keys by prefix, store_set writes key and value, store_delete removes a key. signal sends value to runId and wait or workflow and channel. Answer questions with {choice, reason?}. withdraw closes a question by runId and wait as timed out, with optional reason. resume retries a paused step. cancel ends a run.",
   parameters: Schema.Struct({
     action: Schema.Literals([
       ...WORKFLOW_READ_ACTIONS,
       "hooks",
       "start",
+      "updateDiscussion",
       "signal",
       "resume",
       "cancel",
@@ -34,6 +41,8 @@ const WorkflowTool = Tool.make("t3_workflow", {
     input: Schema.optional(Schema.Json),
     idempotencyKey: Schema.optional(TrimmedNonEmptyString),
     runId: Schema.optional(TrimmedNonEmptyString),
+    turn: Schema.optional(DiscussionAction.fields.turn),
+    change: Schema.optional(DiscussionAction.fields.action),
     status: Schema.optional(WorkflowRunStatus),
     tag: Schema.optional(ExactName),
     subject: Schema.optional(ExactName),
@@ -53,6 +62,8 @@ const WorkflowTool = Tool.make("t3_workflow", {
   }),
   success: Schema.Struct({
     run: Schema.optional(WorkflowRun),
+    discussion: WorkflowRunDetail.fields.discussion,
+    queuedDiscussion: WorkflowRunDetail.fields.queuedDiscussion,
     steps: Schema.optional(Schema.Array(WorkflowStep)),
     runs: Schema.optional(Schema.Array(WorkflowRun)),
     more: Schema.optional(Schema.Boolean),

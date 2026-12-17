@@ -32,8 +32,6 @@ import { DurableDeferred, WorkflowEngine } from "effect/workflow";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import {
   DEFAULT_WORKFLOW_SKIPPED_RUNS_KEPT,
-  DISCUSSION_ARCHIVED_TAG,
-  DISCUSSION_PINNED_TAG,
   DISCUSSION_WORKFLOW,
   type DiscussionAction,
   discussionAudienceOf,
@@ -46,7 +44,6 @@ import {
   discussionSummaryConfigStep,
   discussionSummaryStep,
   isDiscussionArchived,
-  isDiscussionPinned,
   resolveDiscussionRoster,
   type PullRequestListCursors,
   type WorkflowRunProgress,
@@ -315,11 +312,11 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   // Agent turns being watched now, by run and wait. The fibers live in the engine's scope, so a
   // reload stops them at once and the next engine picks the turns up from their open waits.
   const watchingTurns = new Set<string>();
-  const turnTasks = new Map<string, Set<Fiber.Fiber<void>>>();
-  const trackTurnTask = (runId: string, fiber: Fiber.Fiber<void>) => {
-    const tasks = turnTasks.get(runId) ?? new Set();
+  const turnTasks = new Map<string, Map<Fiber.Fiber<void>, number | undefined>>();
+  const trackTurnTask = (runId: string, fiber: Fiber.Fiber<void>, manualSummaryTurn?: number) => {
+    const tasks = turnTasks.get(runId) ?? new Map<Fiber.Fiber<void>, number | undefined>();
     turnTasks.set(runId, tasks);
-    tasks.add(fiber);
+    tasks.set(fiber, manualSummaryTurn);
     fiber.addObserver(() => {
       tasks.delete(fiber);
       if (tasks.size === 0) turnTasks.delete(runId);
@@ -430,121 +427,138 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   const retainMaterials = Effect.fn("Workflows.retainMaterials")(function* (
     key: string,
     materials: DiscussionMaterials,
+    committed: Effect.Effect<boolean>,
   ) {
     if (!agents.retainMaterials)
       return yield* new WorkflowInputError({ problem: "Discussion uploads are not available." });
-    return yield* agents
-      .retainMaterials(key, materials)
-      .pipe(Effect.mapError((error) => new WorkflowInputError({ problem: error.reason })));
+    const claim = yield* Effect.acquireRelease(
+      agents
+        .retainMaterials(key, materials)
+        .pipe(Effect.mapError((error) => new WorkflowInputError({ problem: error.reason }))),
+      ({ release }) => Effect.flatMap(committed, (kept) => (kept ? Effect.void : release)),
+    );
+    return claim.materials;
   });
-  const start: Workflows["Service"]["start"] = Effect.fn("Workflows.start")(
-    function* (name, input, options) {
-      // A parent written against one version of a child must not get another one's payload.
-      const found =
-        options.version === undefined
-          ? latest(name)
-          : registered.find(
-              ([candidate]) => candidate.name === name && candidate.version === options.version,
-            );
-      if (found === undefined) {
-        return yield* new WorkflowNotRegisteredError({
-          workflow: name,
-          ...(options.version === undefined ? {} : { version: options.version }),
-        });
-      }
-      const [definition, engine] = found;
-      // A key is one run of the workflow: the engine's own id also counts the version, so a
-      // start after a new version would otherwise begin the same work again.
-      const other = Effect.fnUntraced(function* (earlier: WorkflowStore.RunRow) {
-        if (
-          options.parent !== undefined &&
-          (earlier.parent_run_id !== options.parent.runId ||
-            earlier.parent_wait !== options.parent.wait)
-        ) {
-          return yield* new WorkflowInputError({
-            problem: `Run ${earlier.run_id} of ${name} was started by something else under this key, so it cannot be invoked. Give the invoke a key of its own.`,
-          });
-        }
-        if (earlier.ended_at === null) yield* handOver(earlier.run_id, dispatch(earlier));
-        return { runId: earlier.run_id };
-      });
-      const earlier = yield* store.runByKey(name, options.idempotencyKey);
-      // An ended run's journal may be pruned, so executing it again would start the work over.
-      if (
-        earlier !== undefined &&
-        (earlier.engine_tag !== engineTag(definition) || earlier.ended_at !== null)
-      ) {
-        return yield* other(earlier);
-      }
-      // A pruned run has no row to answer with, and its work must not start again. A live row
-      // another start just wrote is not a receipt: it goes on to the holder check below.
-      if (earlier === undefined && (yield* store.runPruned(name, options.idempotencyKey))) {
-        return yield* new WorkflowInputError({
-          problem: `The run of ${name} under this key was skipped and has since been deleted, so it is not started again. Give the start a key of its own.`,
-        });
-      }
-      const payloadCodec = Schema.toCodecJson(definition.payload);
-      const encode = Schema.encodeUnknownEffect(payloadCodec);
-      const encoded = yield* encode(input).pipe(
-        Effect.mapError(
-          (error) =>
-            new WorkflowInputError({
-              problem: `The payload does not fit workflow ${name}: ${text(error)}`,
-            }),
-        ),
-      );
-      const payload = { idempotencyKey: options.idempotencyKey, input: encoded as Schema.Json };
-      if (name === DISCUSSION_WORKFLOW) {
-        const decoded = decodeDiscussion(encoded);
-        if (Option.isSome(decoded) && decoded.value.mode === "chat" && decoded.value.chat) {
-          if (earlier) return yield* other(earlier);
-          const { chat, question, participants } = decoded.value;
-          const problem = discussionMessageProblem(
-            { ...chat, question, models: participants },
-            participants.length,
-            () => false,
+  const start: Workflows["Service"]["start"] = Effect.fn("Workflows.start")(function* (
+    name,
+    input,
+    options,
+  ) {
+    // A parent written against one version of a child must not get another one's payload.
+    const found =
+      options.version === undefined
+        ? latest(name)
+        : registered.find(
+            ([candidate]) => candidate.name === name && candidate.version === options.version,
           );
-          if (problem) return yield* new WorkflowInputError({ problem });
-          if (chat.materials?.attachments.length) {
-            const materials = yield* retainMaterials(options.idempotencyKey, chat.materials);
-            payload.input = encodeDiscussion({ ...decoded.value, chat: { ...chat, materials } });
-          }
-        }
-      }
-      // The row is written first, with who waits for it: the run's own first step writes the same
-      // row without that, and whichever write lands first is the one that stays.
-      const runId = yield* engine.executionId(payload);
-      yield* store.runStarted({
-        runId,
-        workflow: definition.name,
-        version: definition.version,
-        engineTag: engineTag(definition),
-        idempotencyKey: options.idempotencyKey,
-        input: payload.input,
-        parent: options.parent,
+    if (found === undefined) {
+      return yield* new WorkflowNotRegisteredError({
+        workflow: name,
+        ...(options.version === undefined ? {} : { version: options.version }),
       });
-      // The key is unique, so the row holding it is the run, even one another version started.
-      const holder = yield* store.runByKey(name, options.idempotencyKey);
-      if (holder !== undefined && holder.run_id !== runId) return yield* other(holder);
-      if (earlier === undefined && options.subject !== undefined) {
-        yield* subjectSet(store, runId, options.subject);
+    }
+    const [definition, engine] = found;
+    // A key is one run of the workflow: the engine's own id also counts the version, so a
+    // start after a new version would otherwise begin the same work again.
+    const other = Effect.fnUntraced(function* (earlier: WorkflowStore.RunRow) {
+      if (
+        options.parent !== undefined &&
+        (earlier.parent_run_id !== options.parent.runId ||
+          earlier.parent_wait !== options.parent.wait)
+      ) {
+        return yield* new WorkflowInputError({
+          problem: `Run ${earlier.run_id} of ${name} was started by something else under this key, so it cannot be invoked. Give the invoke a key of its own.`,
+        });
       }
-      yield* handOver(runId, withEngine(engine.execute(payload, { discard: true })));
-      if (options.parent !== undefined) {
-        // The key named a run that someone else started: it would never tell this parent.
-        const row = yield* store.run(runId);
-        if (
-          row?.parent_run_id !== options.parent.runId ||
-          row.parent_wait !== options.parent.wait
-        ) {
-          return yield* new WorkflowInputError({
-            problem: `Run ${runId} of ${name} was started by something else under this key, so it cannot be invoked. Give the invoke a key of its own.`,
-          });
+      if (earlier.ended_at === null) yield* handOver(earlier.run_id, dispatch(earlier));
+      return { runId: earlier.run_id };
+    });
+    const earlier = yield* store.runByKey(name, options.idempotencyKey);
+    // An ended run's journal may be pruned, so executing it again would start the work over.
+    if (
+      earlier !== undefined &&
+      (earlier.engine_tag !== engineTag(definition) || earlier.ended_at !== null)
+    ) {
+      return yield* other(earlier);
+    }
+    // A pruned run has no row to answer with, and its work must not start again. A live row
+    // another start just wrote is not a receipt: it goes on to the holder check below.
+    if (earlier === undefined && (yield* store.runPruned(name, options.idempotencyKey))) {
+      return yield* new WorkflowInputError({
+        problem: `The run of ${name} under this key was skipped and has since been deleted, so it is not started again. Give the start a key of its own.`,
+      });
+    }
+    const payloadCodec = Schema.toCodecJson(definition.payload);
+    const encode = Schema.encodeUnknownEffect(payloadCodec);
+    const encoded = yield* encode(input).pipe(
+      Effect.mapError(
+        (error) =>
+          new WorkflowInputError({
+            problem: `The payload does not fit workflow ${name}: ${text(error)}`,
+          }),
+      ),
+    );
+    const payload = { idempotencyKey: options.idempotencyKey, input: encoded as Schema.Json };
+    if (name === DISCUSSION_WORKFLOW) {
+      const decoded = decodeDiscussion(encoded);
+      if (Option.isSome(decoded) && decoded.value.mode === "chat" && decoded.value.chat) {
+        if (earlier) return yield* other(earlier);
+        const { chat, question, participants } = decoded.value;
+        const problem = discussionMessageProblem(
+          { ...chat, question, models: participants },
+          participants.length,
+          () => false,
+        );
+        if (problem) return yield* new WorkflowInputError({ problem });
+        if (chat.materials?.attachments.length) {
+          const materials = yield* retainMaterials(
+            options.idempotencyKey,
+            chat.materials,
+            Effect.map(
+              store.runByKey(name, options.idempotencyKey),
+              (row) => row?.input_json === WorkflowStore.jsonText(payload.input),
+            ),
+          );
+          payload.input = encodeDiscussion({ ...decoded.value, chat: { ...chat, materials } });
         }
       }
-      return { runId };
-    },
-  );
+    }
+    // The row is written first, with who waits for it: the run's own first step writes the same
+    // row without that, and whichever write lands first is the one that stays.
+    const runId = yield* engine.executionId(payload);
+    yield* store.runStarted({
+      runId,
+      workflow: definition.name,
+      version: definition.version,
+      engineTag: engineTag(definition),
+      idempotencyKey: options.idempotencyKey,
+      input: payload.input,
+      parent: options.parent,
+    });
+    // The key is unique, so the row holding it is the run, even one another version started.
+    const holder = yield* store.runByKey(name, options.idempotencyKey);
+    if (
+      holder !== undefined &&
+      (holder.run_id !== runId ||
+        (name === DISCUSSION_WORKFLOW &&
+          holder.input_json !== WorkflowStore.jsonText(payload.input)))
+    )
+      return yield* other(holder);
+    if (earlier === undefined && options.subject !== undefined) {
+      yield* subjectSet(store, runId, options.subject);
+    }
+    yield* handOver(runId, withEngine(engine.execute(payload, { discard: true })));
+    if (options.parent !== undefined) {
+      // The key named a run that someone else started: it would never tell this parent.
+      const row = yield* store.run(runId);
+      if (row?.parent_run_id !== options.parent.runId || row.parent_wait !== options.parent.wait) {
+        return yield* new WorkflowInputError({
+          problem: `Run ${runId} of ${name} was started by something else under this key, so it cannot be invoked. Give the invoke a key of its own.`,
+        });
+      }
+    }
+    return { runId };
+  }, Effect.scoped);
 
   const latestDefinitions = [...new Set(registered.map(([definition]) => definition.name))].map(
     (name) => latest(name)![0],
@@ -1451,14 +1465,29 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       yield* Effect.repeat(PubSub.take(changes), { until: (changed) => changed === runId });
     }
   }, Effect.scoped);
+  const stopManualSummaries = Effect.fn("WorkflowEngine.stopManualSummaries")(function* (
+    runId: string,
+    turn?: number,
+  ) {
+    const summaries = [...(turnTasks.get(runId) ?? [])].filter(
+      ([, number]) => number !== undefined && (turn === undefined || number === turn),
+    );
+    yield* Effect.forEach(summaries, ([fiber]) => Fiber.interrupt(fiber), {
+      concurrency: STOP_CONCURRENCY,
+      discard: true,
+    });
+    return summaries.length > 0;
+  });
   const stopDiscussionTurn = Effect.fn("Workflows.stopDiscussionTurn")(function* (
     runId: string,
     turn: number,
     ifRunning = false,
   ) {
-    const active = yield* store.runningThreads(runId);
+    const manual = yield* stopManualSummaries(runId, turn);
     const prefix = `reply-${turn}-`;
-    if (!active.some(({ name }) => name.startsWith(prefix))) {
+    const belongs = ({ name }: { name: string }) =>
+      name.startsWith(prefix) || name === discussionSummaryStep(turn);
+    if (!manual && !(yield* store.runningThreads(runId)).some(belongs)) {
       // A stop can arrive before the first launch records its thread, or between follow-ups.
       const steps = yield* store.steps(runId);
       const accepted =
@@ -1475,7 +1504,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     // Re-read after marking to include a launch that finished while the stop was recorded.
     const turns = yield* store.runningThreads(runId);
     yield* Effect.forEach(
-      turns.filter(({ name }) => name.startsWith(prefix)),
+      turns.filter(belongs),
       ({ turn: target }) =>
         stopTurn(target).pipe(
           Effect.tapError((error) =>
@@ -1498,20 +1527,15 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     const message = decodeDiscussionMessage(pending.valueJson);
     return Option.isSome(message) ? { turn, message: message.value } : undefined;
   });
-  const discardDiscussionMail = Effect.fn("WorkflowEngine.discardDiscussionMail")(function* (
-    runId: string,
-    signalId: string,
-  ) {
-    yield* store.mailDelete(signalId);
-    yield* PubSub.publish(store.changes, runId);
-  });
   const quietDiscussion = Effect.fn("WorkflowEngine.quietDiscussion")(function* (runId: string) {
+    yield* stopManualSummaries(runId);
     const before = yield* store.steps(runId);
     const turn = nextDiscussionTurn(before);
     const wait = discussionMessageStep(turn);
     const pending = yield* store.mailNext([{ runId, wait }]);
-    if (pending) yield* discardDiscussionMail(runId, pending.signalId);
-    const steps = pending ? yield* store.steps(runId) : before;
+    if (pending) yield* store.mailDelete(pending.signalId);
+    // deliverEarly can claim the queued message before mailNext sees it.
+    const steps = yield* store.steps(runId);
     const next = nextDiscussionTurn(steps);
     if (!steps.some((step) => step.name === discussionMessageStep(next))) {
       yield* stopDiscussionTurn(runId, next - 1, true);
@@ -1613,24 +1637,31 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     // A background step must never become the run's active agent wait on resume.
     const attempt = yield* store.stepStarted(runId, name, "step", "replace");
     const execute = Effect.gen(function* () {
-      const target = yield* agents.start({
-        key: `${runId}/${name}/manual/${attempt}`,
-        origin: { runId, workflow: DISCUSSION_WORKFLOW, step: name },
-        project,
-        title,
-        prompt: brief,
-        launch,
-        model,
-        thread: undefined,
-        environment: undefined,
-        outputSchema: undefined,
-      });
-      const result = yield* Effect.gen(function* () {
-        yield* store.stepThread(runId, name, target.threadId, null, target.turnId);
-        if ((yield* store.run(runId))?.ended_at !== null)
-          return yield* Effect.fail("Discussion ended.");
-        return yield* agents.result(target).pipe(Effect.timeout("10 minutes"));
-      }).pipe(Effect.onError(() => interruptSummary(target)));
+      const result = yield* Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const target = yield* link.inFlight.track(
+            runId,
+            agents.start({
+              key: `${runId}/${name}/manual/${attempt}`,
+              origin: { runId, workflow: DISCUSSION_WORKFLOW, step: name },
+              project,
+              title,
+              prompt: brief,
+              launch,
+              model,
+              thread: undefined,
+              environment: undefined,
+              outputSchema: undefined,
+            }),
+          );
+          return yield* Effect.gen(function* () {
+            yield* store.stepThread(runId, name, target.threadId, null, target.turnId);
+            if ((yield* store.run(runId))?.ended_at !== null)
+              return yield* Effect.fail("Discussion ended.");
+            return yield* restore(agents.result(target).pipe(Effect.timeout("10 minutes")));
+          }).pipe(Effect.onError(() => interruptSummary(target)));
+        }),
+      );
       if (result.ending !== "completed")
         return yield* store.stepEnded(runId, name, "failed", result.detail || result.ending);
       const summary = parseDiscussionSummaryResult(result.reply, by);
@@ -1646,7 +1677,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       Effect.interruptible,
       Effect.forkIn(scope, { startImmediately: true }),
     );
-    trackTurnTask(runId, fiber);
+    trackTurnTask(runId, fiber, turn);
   }, Effect.uninterruptible);
   const sendDiscussion = Effect.fn("Workflows.sendDiscussion")(function* (
     runId: string,
@@ -1712,14 +1743,29 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         problem: "The discussion has changed. Check the latest messages.",
       });
     if (pending?.signalId === id) {
-      if (!waiting) yield* stopDiscussionTurn(runId, turn - 1);
+      if (!waiting) yield* stopDiscussionTurn(runId, turn - 1, true);
       return "buffered" as const;
     }
+    let accepted = false;
     const retained = stamped.materials?.attachments.length
-      ? { ...stamped, materials: yield* retainMaterials(runId, stamped.materials) }
+      ? {
+          ...stamped,
+          materials: yield* retainMaterials(
+            runId,
+            stamped.materials,
+            Effect.gen(function* () {
+              // A wake can fail after the durable claim. Its recovery still needs the files.
+              return (
+                accepted ||
+                (yield* store.signalSeen(id)) ||
+                (yield* store.mailSender(id)) !== undefined
+              );
+            }),
+          ),
+        }
       : stamped;
-    if (pending) yield* discardDiscussionMail(runId, pending.signalId);
-    if (!waiting && interrupt) yield* stopDiscussionTurn(runId, turn - 1);
+    if (pending) yield* store.mailDelete(pending.signalId);
+    if (!waiting && interrupt) yield* stopDiscussionTurn(runId, turn - 1, true);
     // A discussion wait is unique per turn. Its durable mail bridges the last reply and wait opening.
     const delivered = yield* signalWait(
       address,
@@ -1728,27 +1774,19 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       waiting ? { questionToken: waiting.token } : "signal",
     );
     if (delivered === "delivered" || delivered === "buffered") {
+      accepted = true;
       const row = yield* store.run(runId);
-      if (row && row.ended_at === null) {
-        const run = toRun(row);
-        if (isDiscussionArchived(run))
-          yield* store.runTags(
-            runId,
-            run.tags!.filter((tag) => tag !== DISCUSSION_ARCHIVED_TAG),
-          );
-      }
+      if (row && row.ended_at === null && isDiscussionArchived(toRun(row)))
+        yield* store.discussionTags(runId, "unarchive");
     }
-    if (delivered === "buffered") {
-      yield* PubSub.publish(store.changes, runId);
-      return delivered;
-    }
+    if (delivered === "buffered") return delivered;
     if (delivered !== "delivered" && !(yield* store.signalSeen(id))) {
       return yield* new WorkflowInputError({
         problem: "Another message arrived first. Check the latest messages.",
       });
     }
     return delivered;
-  });
+  }, Effect.scoped);
   const discussionInput = Effect.fn("Workflows.discussionInput")(function* (
     row: WorkflowStore.RunRow,
     reopening = false,
@@ -1804,15 +1842,6 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       return yield* signalWait(address, value, options);
     },
   );
-  const recordDiscussionChange = Effect.fn("Workflows.recordDiscussionChange")(function* (
-    runId: string,
-    name: string,
-    change: Schema.Json,
-  ) {
-    yield* store.stepStarted(runId, name, "step", "replace");
-    yield* store.stepResult(runId, name, change, undefined, true);
-    yield* store.stepEnded(runId, name, "completed", null);
-  }, Effect.uninterruptible);
   const updateDiscussion: Workflows["Service"]["updateDiscussion"] = Effect.fn(
     "Workflows.updateDiscussion",
   )(
@@ -1842,20 +1871,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         action._tag === "pin" ||
         action._tag === "unpin"
       ) {
-        const run = toRun(row);
-        const tags = new Set(run.tags);
-        if (action._tag === "archive") {
-          if (!isDiscussionArchived(run)) yield* quietDiscussion(runId);
-          tags.delete(DISCUSSION_PINNED_TAG);
-          tags.add(DISCUSSION_ARCHIVED_TAG);
-        } else if (action._tag === "pin") {
-          tags.delete(DISCUSSION_ARCHIVED_TAG);
-          tags.add(DISCUSSION_PINNED_TAG);
-        } else if (action._tag === "unpin") {
-          if (!isDiscussionPinned(run)) return;
-          tags.delete(DISCUSSION_PINNED_TAG);
-        } else tags.delete(DISCUSSION_ARCHIVED_TAG);
-        return yield* store.runTags(runId, [...tags]);
+        if (action._tag === "archive") yield* quietDiscussion(runId);
+        return yield* store.discussionTags(runId, action._tag);
       }
       const input = yield* discussionInput(row);
       if (action._tag === "setSummaryModel") {
@@ -1864,15 +1881,19 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             problem: "Resume this discussion before changing its summary model.",
           });
         const { nextStepSeq } = yield* store.discussionSummaryConfig(runId, input.summaryModel);
-        return yield* recordDiscussionChange(runId, discussionSummaryConfigStep(nextStepSeq), {
-          summaryModel: action.summaryModel,
-        });
+        return yield* store.recordDiscussionChange(
+          runId,
+          discussionSummaryConfigStep(nextStepSeq),
+          {
+            summaryModel: action.summaryModel,
+          },
+        );
       }
       if (action._tag === "summarize") return yield* summarize(runId, input, turn, action);
       if (action._tag === "stop" || action._tag === "dequeue") {
         const wait = discussionMessageStep(action._tag === "stop" ? turn + 1 : turn);
         const pending = yield* store.mailNext([{ runId, wait }]);
-        if (pending) yield* discardDiscussionMail(runId, pending.signalId);
+        if (pending) yield* store.mailDelete(pending.signalId);
         if (action._tag === "stop") yield* stopDiscussionTurn(runId, turn);
         return;
       }
@@ -1921,7 +1942,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           change = { _tag: "restore", member };
         }
       }
-      yield* recordDiscussionChange(runId, discussionMemberStep(roster.nextStepSeq), change);
+      yield* store.recordDiscussionChange(runId, discussionMemberStep(roster.nextStepSeq), change);
     },
     (effect, { runId }) => discussionUpdates.withLock(runId, effect),
   );
@@ -2131,7 +2152,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       }
     }
     yield* link.inFlight.settled(runId);
-    yield* Effect.forEach([...(turnTasks.get(runId) ?? [])], Fiber.interrupt, {
+    yield* Effect.forEach([...(turnTasks.get(runId)?.keys() ?? [])], Fiber.interrupt, {
       discard: true,
     });
     if ((yield* store.runningThreads(runId)).length) yield* stopSteps(runId);
@@ -2144,6 +2165,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     row: WorkflowStore.RunRow,
   ) {
     yield* retireDiscussion(row);
+    if (agents.deleteDiscussion)
+      yield* agents
+        .deleteDiscussion(row.run_id, row.idempotency_key)
+        .pipe(Effect.mapError((error) => new WorkflowInputError({ problem: error.reason })));
     yield* store.deleteDiscussion(row.run_id);
     yield* placesFreed;
   });
@@ -2155,8 +2180,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       return yield* new WorkflowNotRegisteredError({ workflow: row.engine_tag });
     yield* retireDiscussion(row);
     const next = nextDiscussionTurn(yield* store.steps(runId));
-    const tags = (toRun(row).tags ?? []).filter((tag) => tag !== DISCUSSION_ARCHIVED_TAG);
-    yield* store.reopenDiscussion(runId, next, yield* random.uuidV4(), tags);
+    yield* store.reopenDiscussion(runId, next, yield* random.uuidV4());
     yield* handOver(runId, dispatch(row));
   });
 
@@ -2280,6 +2304,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         // One ordered list, so a page ends where the next begins. As in `t3 workflow list`, a
         // skipped run no other run invoked is listed only when asked for by status.
         const rows = yield* store.runsWhere({
+          result: filter.result,
           status: filter.status,
           tag: filter.tag,
           subject: filter.subject,
@@ -2290,8 +2315,13 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         return rows.map(toRun);
       }
       if (filter?.tag === undefined && filter?.subject === undefined)
-        return (yield* store.runs(filter?.status)).map(toRun);
-      const where = { status: filter.status, tag: filter.tag, subject: filter.subject };
+        return (yield* store.runs(filter?.status, filter?.result)).map(toRun);
+      const where = {
+        status: filter.status,
+        tag: filter.tag,
+        subject: filter.subject,
+        result: filter.result,
+      };
       if (filter.status !== undefined) return (yield* store.runsWhere(where)).map(toRun);
       // Skipped runs are counted apart, as in the unfiltered list, so they cannot push out the rest.
       const rows = [

@@ -28,6 +28,7 @@ import { assert, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 import {
   type ApplicationStoredEvent,
+  ChatAttachmentId,
   CheckpointId,
   CheckpointRef,
   CommandId,
@@ -68,7 +69,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { createAttachmentId } from "../attachmentStore.ts";
+import { createAttachmentId, createPendingAttachmentId } from "../attachmentStore.ts";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import * as ServerConfig from "../config.ts";
@@ -4226,7 +4227,7 @@ const layerWorkflowAgentThreadsDependencies = Layer.mergeAll(
 );
 
 const workflowThreadsWithFiles = WorkflowAgentThreads.layer.pipe(
-  Layer.provide(Layer.merge(NodeServices.layer, layerServerConfig)),
+  Layer.provideMerge(Layer.merge(NodeServices.layer, layerServerConfig)),
 );
 const layerWorkflowAgentThreads = workflowThreadsWithFiles.pipe(
   Layer.provide(
@@ -4238,6 +4239,77 @@ const layerWorkflowAgentThreads = workflowThreadsWithFiles.pipe(
 );
 
 it.layer(layerSharedApplicationDataPlaneTest)("workflow agent replies", (it) => {
+  it.effect(
+    "deleting a discussion removes every owned retry and summary plus both sets of upload copies",
+    () =>
+      Effect.gen(function* () {
+        const agents = yield* WorkflowAgents;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const now = yield* DateTime.now;
+        const runId = "cleanup-room";
+        const key = "cleanup-key";
+        const owner = {
+          environmentId: EnvironmentId.make("runtime-layer-test"),
+          workflow: DISCUSSION_WORKFLOW,
+          runId,
+          discussion: true,
+        } as const;
+        const threads = [
+          { ...owner, step: "reply-0-0-0" },
+          { ...owner, step: "reply-0-0-0" },
+          { ...owner, step: "summary-0" },
+          { ...owner, step: "summary-0", runId: "other" },
+          { ...owner, step: "reply-0-0-0", workflow: "other" },
+        ].map((workflowRun, index) => {
+          const threadId = ThreadId.make(`${runId}-${index}`);
+          return makeThread(threadId, now, {
+            workflowRun,
+            archivedAt: index === 0 ? now : null,
+            lineage: {
+              parentThreadId: null,
+              relationshipToParent: null,
+              rootThreadId: threadId,
+              workflowStep: true,
+            },
+          });
+        });
+        yield* (yield* EventSink.EventSinkV2).write({
+          events: threads.map((thread) => threadCreatedEvent(`${thread.id}:created`, thread)),
+        });
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+        const id = ChatAttachmentId.make(createPendingAttachmentId("txt"));
+        const pending = path.join(attachmentsDir, `${id}.txt`);
+        yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+        yield* fs.writeFileString(pending, "data");
+        yield* fs.writeFileString(pending + ".txt", "text");
+        const copies = yield* Effect.forEach([key, runId, "other"], (ownerKey) =>
+          Effect.gen(function* () {
+            const { materials } = yield* agents.retainMaterials!(ownerKey, {
+              attachments: [
+                { id, name: "data.txt", type: "file", sizeBytes: 4, mimeType: "text/plain" },
+              ],
+            });
+            const file = path.join(attachmentsDir, `${materials.attachments[0]!.id}.txt`);
+            assert.isTrue(yield* fs.exists(file));
+            assert.isTrue(yield* fs.exists(file + ".txt"));
+            return file;
+          }),
+        );
+        yield* agents.deleteDiscussion!(runId, key);
+        yield* agents.deleteDiscussion!(runId, key);
+        for (const [index, thread] of threads.entries()) {
+          const projection = yield* orchestrator.getThreadProjection(thread.id);
+          assert.equal(projection.thread.deletedAt !== null, index < 3);
+        }
+        for (const [index, file] of [...copies, pending].entries()) {
+          assert.equal(yield* fs.exists(file), index >= 2);
+          assert.equal(yield* fs.exists(file + ".txt"), index >= 2);
+        }
+      }).pipe(Effect.provide(layerWorkflowAgentThreads)),
+  );
+
   it.effect.each([true, false])(
     "a discussion branch uses the source session's native fork capability (canForkThread=%s)",
     (canForkThread) =>

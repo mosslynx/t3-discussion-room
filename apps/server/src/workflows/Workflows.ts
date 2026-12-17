@@ -140,6 +140,7 @@ export class Workflows extends Context.Service<
       WorkflowRunNotFoundError | WorkflowInputError
     >;
     readonly list: (filter?: {
+      readonly result?: "preview";
       readonly status?: WorkflowStore.WorkflowRunStatus;
       /** Only runs their workflow tagged with this. */
       readonly tag?: string;

@@ -1,6 +1,8 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
 import {
+  DISCUSSION_WORKFLOW,
+  type DiscussionAction,
   EnvironmentId,
   ProviderInstanceId,
   ThreadId,
@@ -82,6 +84,7 @@ const call = (input: WorkflowCallInput) =>
   });
 
 const changes: ReadonlyArray<WorkflowCallInput> = [
+  { action: "updateDiscussion", runId: "run-1", turn: 0, change: { _tag: "delete" } },
   { action: "start", workflow: "release", idempotencyKey: "trial" },
   { action: "signal", runId: "run-1", wait: "review", value: { choice: "yes" } },
   { action: "resume", runId: "run-1" },
@@ -106,6 +109,7 @@ it.effect("a caller below the broadest mode reads runs but does not start or cha
             signal: () => Effect.sync(() => (reached.push("signal"), "delivered" as const)),
             resume: reach("resume"),
             cancel: reach("cancel"),
+            updateDiscussion: reach("updateDiscussion"),
             withdraw: () => Effect.sync(() => (reached.push("withdraw"), "withdrawn" as const)),
             storeSet: reach("storeSet"),
             storeDelete: reach("storeDelete"),
@@ -122,6 +126,66 @@ it.effect("a caller below the broadest mode reads runs but does not start or cha
     expect(reached).toEqual([]);
     expect(results.slice(changes.length)).toEqual([{ runs: [] }, { questions: [] }]);
   }),
+);
+
+it.effect(
+  "discussion reads and changes preserve the queued turn, and deletion needs no second read",
+  () =>
+    Effect.gen(function* () {
+      const runId = "room";
+      const participants = ["A", "B"].map((name) => ({
+        name,
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "test",
+      }));
+      const chat = { visibility: "public", recipients: [0], automatic: false, quotes: [] } as const;
+      const discussion = {
+        project: "project",
+        baseRef: "main",
+        question: "Start",
+        mode: "chat",
+        chat,
+        participants,
+      } as const;
+      const queuedDiscussion = {
+        turn: 1,
+        message: {
+          ...chat,
+          question: "Next",
+          models: participants.map(({ model }) => ({ model })),
+        },
+      };
+      const updates: DiscussionAction[] = [];
+      const detail = {
+        ...emptyRun,
+        run: { ...makeRun(runId), workflow: DISCUSSION_WORKFLOW },
+        discussion,
+        queuedDiscussion,
+      };
+      const results = yield* Effect.forEach(
+        [
+          { action: "read", runId },
+          { action: "updateDiscussion", runId, turn: 0, change: { _tag: "pin" } },
+          { action: "updateDiscussion", runId, turn: 1, change: { _tag: "delete" } },
+        ] satisfies WorkflowCallInput[],
+        call,
+      ).pipe(
+        Effect.provide(
+          handlersWith({
+            get: () => Effect.succeed(detail),
+            updateDiscussion: (input) =>
+              Effect.sync(() => {
+                updates.push(input);
+              }),
+          }),
+        ),
+      );
+      expect(updates).toEqual([
+        { runId, turn: 0, action: { _tag: "pin" } },
+        { runId, turn: 1, action: { _tag: "delete" } },
+      ]);
+      expect(results).toEqual([detail, detail, {}]);
+    }),
 );
 
 it.effect("hook paths go only to a caller at the broadest mode", () =>
@@ -269,6 +333,10 @@ it.effect("a paged list asks for one run more than its limit to say whether more
     expect(yield* listed({ limit: 2 })).toEqual({ runs: runs.slice(0, 2), more: true });
     expect(yield* listed({ limit: 3, before: "r0" })).toEqual({ runs, more: false });
     expect(yield* listed({})).toEqual({ runs });
-    expect(asked).toEqual([{ limit: 3 }, { limit: 4, before: "r0" }, {}]);
+    expect(asked).toEqual([
+      { result: "preview", limit: 3 },
+      { result: "preview", limit: 4, before: "r0" },
+      { result: "preview" },
+    ]);
   }),
 );

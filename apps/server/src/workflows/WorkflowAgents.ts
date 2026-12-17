@@ -109,7 +109,17 @@ export class WorkflowAgents extends Context.Service<
     readonly retainMaterials?: (
       runId: string,
       materials: DiscussionMaterials,
-    ) => Effect.Effect<DiscussionMaterials, WorkflowAgentError>;
+    ) => Effect.Effect<
+      {
+        readonly materials: DiscussionMaterials;
+        readonly release: Effect.Effect<void>;
+      },
+      WorkflowAgentError
+    >;
+    readonly deleteDiscussion?: (
+      runId: string,
+      idempotencyKey: string,
+    ) => Effect.Effect<void, WorkflowAgentError>;
     /** Start a turn. The same `key` is the same turn, however often it is asked for. */
     readonly start: (input: {
       readonly key: string;

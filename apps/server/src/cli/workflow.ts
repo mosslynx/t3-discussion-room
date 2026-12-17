@@ -1,4 +1,4 @@
-import { WorkflowHook, WorkflowRunStatus } from "@t3tools/contracts";
+import { WorkflowHook, WorkflowRunDetail, WorkflowRunStatus } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
@@ -18,7 +18,12 @@ import {
   withThreadTools,
 } from "./thread.ts";
 
-const RunResult = Schema.Struct({ run: WorkflowRun, steps: Schema.Array(WorkflowStep) });
+const RunResult = Schema.Struct({
+  run: WorkflowRun,
+  steps: Schema.Array(WorkflowStep),
+  discussion: WorkflowRunDetail.fields.discussion,
+  queuedDiscussion: WorkflowRunDetail.fields.queuedDiscussion,
+});
 const RunsResult = Schema.Struct({
   runs: Schema.Array(WorkflowRun),
   more: Schema.optional(Schema.Boolean),

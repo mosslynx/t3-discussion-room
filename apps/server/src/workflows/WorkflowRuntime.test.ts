@@ -13,6 +13,7 @@ import {
   discussionSummaryStep,
   isDiscussionArchived,
   isDiscussionPinned,
+  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ProviderInstanceId,
   resolveDiscussionRoster,
   resolveDiscussionSummaryModel,
@@ -46,9 +47,9 @@ import WorkflowRunSubjectMigration from "../persistence/Migrations/119_WorkflowR
 import WorkflowOpenedRunReceiptsMigration from "../persistence/Migrations/122_WorkflowOpenedRunReceipts.ts";
 import WorkflowRunTagIndexMigration from "../persistence/Migrations/123_WorkflowRunTagIndex.ts";
 import WorkflowRunResultPreviewsMigration from "../persistence/Migrations/131_WorkflowRunResultPreviews.ts";
-import { type AgentResult, WorkflowAgents } from "./WorkflowAgents.ts";
+import { type AgentResult, WorkflowAgentError, WorkflowAgents } from "./WorkflowAgents.ts";
 import { discussionMessageProblem, discussionTitle } from "./discussionMessage.ts";
-import { parseDiscussionSummaryResult } from "./discussionSummary.ts";
+import { buildDiscussionSummaryPrompt, parseDiscussionSummaryResult } from "./discussionSummary.ts";
 import * as WorkflowEngine from "./WorkflowEngine.ts";
 import * as WorkflowRuntime from "./WorkflowRuntime.ts";
 import * as Workflows from "./Workflows.ts";
@@ -624,6 +625,10 @@ const discussionRuntime = Effect.fn("discussionRuntime")(function* (
   const turns = new Map<string, Deferred.Deferred<AgentResult>>();
   const stopImmediately = new Set<string>();
   const interrupted = new Set<string>();
+  const refuseStop = new Set<string>();
+  const released: string[] = [];
+  const deleted = new Map<string, string>();
+  const claims = new Map<string, Effect.Effect<void>>();
   const store = Layer.effect(
     WorkflowStore.WorkflowStore,
     Effect.map(WorkflowStore.make, (real) =>
@@ -637,13 +642,26 @@ const discussionRuntime = Effect.fn("discussionRuntime")(function* (
   const { fileSystem, at, runtime, database } = yield* setup({
     store,
     agents: {
+      deleteDiscussion: (runId, key) =>
+        Effect.sync(() => {
+          deleted.set(runId, key);
+        }),
       retainMaterials: (_, materials) =>
-        Effect.succeed({
-          ...materials,
-          attachments: materials.attachments.map((file) => ({
-            ...file,
-            id: ChatAttachmentId.make("retained-" + file.id),
-          })),
+        Effect.gen(function* () {
+          const id = materials.attachments[0]!.id;
+          yield* claims.get(id) ?? Effect.void;
+          return {
+            release: Effect.sync(() => {
+              released.push(id);
+            }),
+            materials: {
+              ...materials,
+              attachments: materials.attachments.map((file) => ({
+                ...file,
+                id: ChatAttachmentId.make("retained-" + file.id),
+              })),
+            },
+          };
         }),
       start: (input) =>
         Effect.gen(function* () {
@@ -674,6 +692,8 @@ const discussionRuntime = Effect.fn("discussionRuntime")(function* (
       result: ({ turnId }) => Deferred.await(turns.get(turnId)!),
       interrupt: ({ turnId }) =>
         Effect.gen(function* () {
+          if (turnId && refuseStop.has(turnId))
+            return yield* new WorkflowAgentError({ reason: "stop refused" });
           if (turnId) interrupted.add(turnId);
           if (turnId && stopImmediately.has(turnId)) {
             yield* Deferred.succeed(turns.get(turnId)!, {
@@ -700,7 +720,20 @@ const discussionRuntime = Effect.fn("discussionRuntime")(function* (
     Deferred.succeed(turns.get(input.key)!, { ending, reply, detail: ending });
   const db = <A, E>(query: (sql: SqlClient.SqlClient) => Effect.Effect<A, E>) =>
     Effect.flatMap(SqlClient.SqlClient, query).pipe(Effect.provide(database));
-  return { runtime, starts, settled, take, end, stopImmediately, interrupted, db };
+  return {
+    runtime,
+    starts,
+    settled,
+    take,
+    end,
+    stopImmediately,
+    interrupted,
+    db,
+    refuseStop,
+    released,
+    deleted,
+    claims,
+  };
 });
 
 it.effect(
@@ -1169,6 +1202,188 @@ const summaryModel = {
   options: [{ id: "reasoning", value: "medium" }],
 };
 
+it("discussion summary budgets escaped JSON and preserves both ends of each oversized contribution", () => {
+  const replies = ["A", "B", "C"].map((author, pass) => ({
+    author,
+    pass,
+    text: `head-${author}${'💡"\n\\\u0000'.repeat(25_000)}tail-${author}`,
+  }));
+  for (const question of ["What changed?", "start" + "\n".repeat(119_990) + "end"]) {
+    const prompt = buildDiscussionSummaryPrompt({ question, replies });
+    assert.isAtMost(prompt.length, PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+    assert.equal(prompt, buildDiscussionSummaryPrompt({ question, replies }));
+    const data = JSON.parse(prompt.split("\n").at(-1)!) as {
+      question: string;
+      replies: typeof replies;
+    };
+    assert.equal(data.question.slice(0, 5), question.slice(0, 5));
+    assert.equal(data.question.slice(-3), question.slice(-3));
+    assert.lengthOf(data.replies, replies.length);
+    for (const [index, reply] of data.replies.entries()) {
+      assert.equal(reply.author, replies[index]!.author);
+      assert.equal(reply.pass, index);
+      assert.isTrue(reply.text.startsWith(`head-${reply.author}`));
+      assert.isTrue(reply.text.endsWith(`tail-${reply.author}`));
+      assert.isTrue(reply.text.isWellFormed());
+    }
+  }
+});
+
+it.effect(
+  "discussion releases only unsuccessful upload claims and accepts an interrupt racing the next wait",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, db, released, refuseStop, claims, starts, end } = yield* discussionRuntime();
+      yield* Effect.gen(function* () {
+        const post = (id: string) => ({
+          ...sharedPost,
+          recipients: [0],
+          materials: discussionMaterials(id),
+        });
+        yield* db(
+          (sql) => sql`CREATE TRIGGER reject_start BEFORE INSERT ON workflow_runs
+        WHEN NEW.idempotency_key = 'reject' BEGIN SELECT RAISE(ABORT, 'reject'); END`,
+        );
+        assert.isTrue(
+          Exit.isFailure(yield* Effect.exit(openChat(post("failed-start"), undefined, "reject"))),
+        );
+        const { runId, ready, send, cancel } = yield* openChat(post("accepted"));
+        const first = yield* Queue.take(starts);
+        refuseStop.add(first.key);
+        const failure = yield* Effect.flip(send(1, post("failed-send"), "failed", true));
+        assert.include(failure.message, "Could not interrupt");
+        refuseStop.clear();
+        assert.deepStrictEqual(released, ["failed-start", "failed-send"]);
+        const claimed = yield* Deferred.make<void>();
+        const proceed = yield* Deferred.make<void>();
+        claims.set(
+          "racing",
+          Deferred.succeed(claimed, undefined).pipe(Effect.andThen(Deferred.await(proceed))),
+        );
+        const sending = yield* Effect.forkChild(send(1, post("racing"), "next", true));
+        yield* Deferred.await(claimed);
+        yield* end(first, "answer");
+        yield* ready(1);
+        yield* Deferred.succeed(proceed, undefined);
+        yield* Fiber.join(sending);
+        const next = yield* Queue.take(starts);
+        assert.equal(next.origin.runId, runId);
+        assert.equal(next.materials?.attachments[0]?.id, "retained-racing");
+        assert.deepStrictEqual(released, ["failed-start", "failed-send"]);
+        yield* cancel;
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "stopping and archiving discussions interrupt automatic and manual summaries including earlier turns",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, end, interrupted, stopImmediately } = yield* discussionRuntime();
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const post = { ...sharedPost, recipients: [0] };
+        const { runId, ready, stop, send, update, summarize, cancel } = yield* openChat({
+          ...post,
+          automatic: true,
+          autoSummarize: 0,
+          followUps: 1,
+        });
+        yield* end(yield* Queue.take(starts), "point");
+        yield* end(yield* Queue.take(starts), "[[PASS]]");
+        const automatic = yield* Queue.take(starts);
+        assert.equal(automatic.origin.step, "summary-0");
+        stopImmediately.add(automatic.key);
+        yield* stop(0);
+        yield* ready(1);
+        assert.isTrue(interrupted.has(automatic.key));
+        yield* summarize(0, 0);
+        const manual = yield* Queue.take(starts);
+        yield* stop(0);
+        assert.isTrue(interrupted.has(manual.key));
+        yield* summarize(0, 0);
+        const retry = yield* Queue.take(starts);
+        yield* send(1, post);
+        const reply = yield* Queue.take(starts);
+        stopImmediately.add(reply.key);
+        yield* update(1, { _tag: "archive" });
+        yield* ready(2);
+        assert.isTrue(interrupted.has(retry.key));
+        assert.isTrue(interrupted.has(reply.key));
+        const detail = yield* workflows.get(runId);
+        assert.equal(detail.steps.find((step) => step.name === "summary-0")?.status, "failed");
+        assert.isTrue(isDiscussionArchived(detail.run));
+        yield* cancel;
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "discussion reopens at the next wait after a prompt or accumulated attachment limit",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, end } = yield* discussionRuntime();
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const post = { ...sharedPost, recipients: [0] };
+        for (const limit of ["input limit", "attach up to"]) {
+          const tooLong = limit === "input limit";
+          const { runId, ready, send, update, cancel } = yield* openChat(
+            tooLong
+              ? { ...post, question: "x".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS) }
+              : {
+                  ...post,
+                  materials: {
+                    attachments: Array.from(
+                      { length: 100 },
+                      (_, i) => discussionMaterials(String(i)).attachments[0],
+                    ),
+                  },
+                },
+            undefined,
+            limit,
+          );
+          if (!tooLong) {
+            yield* end(yield* Queue.take(starts), "done");
+            yield* ready(1);
+            yield* send(1, { ...post, recipients: [1], materials: discussionMaterials("extra") });
+          }
+          const stopped = yield* workflows.waitFor(runId, (row) => row.endedAt !== null);
+          assert.include(stopped.detail ?? "", limit);
+          yield* update(0, { _tag: "reopen" });
+          const turn = tooLong ? 1 : 2;
+          assert.equal((yield* ready(turn)).status, "waiting");
+          assert.equal(yield* Queue.size(starts), 0);
+          yield* send(turn, {
+            ...post,
+            visibility: "independent",
+            recipients: [0, 1],
+            question: "fresh",
+          });
+          for (let i = 0; i < 2; i++) {
+            const next = yield* Queue.take(starts);
+            assert.include(next.prompt, "fresh");
+            yield* end(next, "done");
+          }
+          yield* ready(turn + 1);
+          yield* cancel;
+        }
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
 it("discussion replays only completed summary configuration and reserves unfinished sequence numbers", () => {
   const change = (seq: number, result: unknown, status = "completed") => ({
     name: discussionSummaryConfigStep(seq),
@@ -1453,7 +1668,7 @@ it.effect(
   "discussion deletes active, archived and ended runs while preserving other workflows",
   () =>
     Effect.gen(function* () {
-      const { runtime, starts, end, interrupted, db } = yield* discussionRuntime();
+      const { runtime, starts, end, interrupted, db, deleted } = yield* discussionRuntime();
       yield* Effect.gen(function* () {
         const workflows = yield* Workflows.Workflows;
         const other = yield* workflows.start("hold", {}, { idempotencyKey: "other" });
@@ -1476,6 +1691,7 @@ it.effect(
             else yield* cancel;
           }
           yield* update(0, { _tag: "delete" });
+          assert.equal(deleted.get(runId), state);
           if (state === "active") assert.isTrue(interrupted.has(first.key));
           assert.equal((yield* Effect.flip(workflows.get(runId)))._tag, "WorkflowRunNotFoundError");
           assert.isEmpty(

@@ -89,6 +89,36 @@ const serving =
   () =>
     Effect.succeed({ structuredContent: { run: makeRun(status), steps: [] } });
 
+it.effect("show --json retains the discussion and the message still in the queue", () =>
+  Effect.gen(function* () {
+    const participants = ["A", "B"].map((name) => ({ name, instanceId: "codex", model: "test" }));
+    const chat = { visibility: "public", recipients: [0], automatic: false, quotes: [] };
+    const discussion = {
+      project: "project",
+      baseRef: "main",
+      question: "Start",
+      mode: "chat",
+      chat,
+      participants,
+    };
+    const queuedDiscussion = {
+      turn: 1,
+      message: { ...chat, question: "Next", models: participants.map(({ model }) => ({ model })) },
+    };
+    const detail = {
+      run: { ...makeRun("running"), workflow: "t3.discussion" },
+      steps: [],
+      discussion,
+      queuedDiscussion,
+    };
+    const { error } = yield* runCli(["show", "run-1", "--json"], () =>
+      Effect.succeed({ structuredContent: detail }),
+    );
+    assert.isUndefined(error);
+    assert.deepStrictEqual(JSON.parse(String((yield* TestConsole.logLines).at(-1))), detail);
+  }),
+);
+
 it.effect("cancel sends --reason, and steers nothing when the run cannot take it", () =>
   Effect.gen(function* () {
     const cancelled = yield* runCli(
