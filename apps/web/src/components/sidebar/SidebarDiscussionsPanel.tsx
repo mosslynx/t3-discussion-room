@@ -1,21 +1,30 @@
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
+import { SCRATCH_PROJECT_TITLE } from "@t3tools/client-runtime/state/project-grouping";
+import { isScratchProject } from "@t3tools/client-runtime/state/projects";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import { PROJECT_FOLDER_PREVIEW_COUNT } from "@t3tools/client-runtime/state/thread-list";
 import type {
   ContextMenuSource,
   EnvironmentId,
   EnvironmentMachineKind,
   ScopedProjectRef,
 } from "@t3tools/contracts";
-import { T, useGT } from "gt-react";
+import { part, plural, T, useGT } from "gt-react";
 import { ChevronDownIcon, PlusIcon } from "lucide-react";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 
+import { cn } from "~/lib/utils";
 import { attachSidebarTree } from "../../lib/sidebarTree";
 import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
 import { textDirection } from "../../textDirection";
+import { resolveProjectExpanded } from "../../uiStateStore";
 import { ProjectFavicon } from "../ProjectFavicon";
+import { sidebarFolderExpansionKeys } from "../Sidebar.logic";
 import {
+  discussionSidebarStatus,
+  groupSidebarProjectEntries,
   sidebarDiscussionKey,
   visibleEndedSidebarDiscussions,
   type SidebarDiscussionItem,
@@ -24,8 +33,31 @@ import { Button } from "../ui/button";
 import { CollapsibleSectionHeader } from "../ui/collapsible-section-header";
 import { Menu, MenuItem, MenuItemDetail, MenuItemLabel, MenuPopup, MenuTrigger } from "../ui/menu";
 import { SidebarDiscussionRow } from "./SidebarDiscussionRow";
+import {
+  SIDEBAR_REVEAL_ROW_CLASS_NAME,
+  SidebarProjectFolderHeader,
+  sidebarFolderRowId,
+} from "./SidebarProjectFolderHeader";
 
 const EMPTY_FALLBACK_PROJECTS: ReadonlyArray<EnvironmentProject> = [];
+const EMPTY_THREADS: ReadonlyArray<EnvironmentThreadShell> = [];
+
+// Seeded dev databases or relocated T3 homes can leave a "No project" row whose workspaceRoot
+// no longer matches the current server's scratchWorkspaceRoot, leaving `isScratch` unset.
+export function isScratchDiscussionProject(
+  project: Pick<
+    EnvironmentProject,
+    "workspaceRoot" | "isScratch" | "title" | "projectIcon" | "repositoryIdentity"
+  >,
+  scratchWorkspaceRoot: string | null | undefined,
+): boolean {
+  if (isScratchProject(project, scratchWorkspaceRoot)) return true;
+  if (project.repositoryIdentity != null) return false;
+  return (
+    project.title === SCRATCH_PROJECT_TITLE ||
+    (project.projectIcon?.kind === "lucide" && project.projectIcon.name === "message-square-dashed")
+  );
+}
 
 export interface NewDiscussionProjectOption {
   readonly key: string;
@@ -65,8 +97,14 @@ export function resolveNewDiscussionProjects(input: {
 
   const eligible: NewDiscussionProjectOption[] = [];
   for (const project of orderedProjects) {
-    if (project.isScratch || project.archivedAt != null) continue;
-    if (input.serverConfigs.get(project.environmentId)?.settings.workflowsEnabled !== true) {
+    const serverConfig = input.serverConfigs.get(project.environmentId);
+    if (
+      project.archivedAt != null ||
+      isScratchDiscussionProject(project, serverConfig?.scratchWorkspaceRoot)
+    ) {
+      continue;
+    }
+    if (serverConfig?.settings.workflowsEnabled !== true) {
       continue;
     }
     const key = `${project.environmentId}:${project.id}`;
@@ -102,12 +140,26 @@ export interface SidebarDiscussionsPanelProps {
   readonly eligibleProjects: ReadonlyArray<NewDiscussionProjectOption>;
   readonly showEnvironmentLabels: boolean;
   readonly scopedProjectGroups: ReadonlyArray<SidebarProjectSnapshot>;
+  readonly folderGroups: ReadonlyArray<SidebarProjectSnapshot> | null;
+  readonly folderRowsMultiline: boolean;
+  readonly projectExpandedById: Readonly<Record<string, boolean>>;
   readonly projectByKey: ReadonlyMap<string, EnvironmentProject>;
   readonly projectIconFallbacksByKey: ReadonlyMap<string, ReadonlyArray<EnvironmentProject>>;
   readonly projectDisplayNameByKey: ReadonlyMap<string, string>;
   readonly environmentLabelById: ReadonlyMap<EnvironmentId, string>;
   readonly environmentMachineById: ReadonlyMap<EnvironmentId, EnvironmentMachineKind>;
   readonly revealActiveRow: (row: HTMLElement, rowKey: string) => (() => void) | undefined;
+  readonly onToggleProjectFolder: (group: SidebarProjectSnapshot) => void;
+  readonly onDragProject: ((key: string | null) => void) | undefined;
+  readonly draggedProject: SidebarProjectSnapshot | undefined;
+  readonly onDropProject: (group: SidebarProjectSnapshot) => void;
+  readonly canStartFolderDiscussion: (group: SidebarProjectSnapshot) => boolean;
+  readonly onNewFolderDiscussion: (group: SidebarProjectSnapshot) => void;
+  readonly onProjectFolderContextMenu: (
+    group: SidebarProjectSnapshot,
+    position: { x: number; y: number },
+    source: ContextMenuSource,
+  ) => void;
   readonly onNewDiscussion: (projectRef: ScopedProjectRef) => void;
   readonly onOpenDiscussion: (discussion: SidebarDiscussionItem) => void;
   readonly onEndDiscussion: (discussion: SidebarDiscussionItem) => void;
@@ -128,12 +180,22 @@ export function SidebarDiscussionsPanel({
   eligibleProjects,
   showEnvironmentLabels,
   scopedProjectGroups,
+  folderGroups,
+  folderRowsMultiline,
+  projectExpandedById,
   projectByKey,
   projectIconFallbacksByKey,
   projectDisplayNameByKey,
   environmentLabelById,
   environmentMachineById,
   revealActiveRow,
+  onToggleProjectFolder,
+  onDragProject,
+  draggedProject,
+  onDropProject,
+  canStartFolderDiscussion,
+  onNewFolderDiscussion,
+  onProjectFolderContextMenu,
   onNewDiscussion,
   onOpenDiscussion,
   onEndDiscussion,
@@ -142,15 +204,64 @@ export function SidebarDiscussionsPanel({
 }: SidebarDiscussionsPanelProps) {
   const gt = useGT();
   const [endedExpanded, setEndedExpanded] = useState(false);
+  const [showAllFolderKeys, setShowAllFolderKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleFolderShowAll = (projectKey: string) =>
+    setShowAllFolderKeys((current) => {
+      const next = new Set(current);
+      if (!next.delete(projectKey)) next.add(projectKey);
+      return next;
+    });
   const renderedEndedDiscussions = visibleEndedSidebarDiscussions({
     endedDiscussions,
     activeDiscussionKey,
     settledShelfExpanded: endedExpanded,
   });
+  const discussionFolders =
+    folderGroups === null
+      ? null
+      : groupSidebarProjectEntries({
+          groups: folderGroups,
+          threads: EMPTY_THREADS,
+          discussions: activeDiscussions,
+          keepEmpty: () => false,
+          getThreadSortMs: () => 0,
+        }).map((folder) => {
+          const collapsed = !resolveProjectExpanded(
+            projectExpandedById,
+            sidebarFolderExpansionKeys(folder.group),
+          );
+          const showAll = !collapsed && showAllFolderKeys.has(folder.group.projectKey);
+          // A closed folder previews nothing; either way the open discussion stays listed.
+          const previewCount = collapsed ? 0 : PROJECT_FOLDER_PREVIEW_COUNT;
+          const discussions = folder.entries.flatMap((entry) =>
+            entry.kind === "discussion" ? [entry.discussion] : [],
+          );
+          const isActiveDiscussion = (discussion: SidebarDiscussionItem) =>
+            sidebarDiscussionKey(discussion.environmentId, discussion.run.runId) ===
+            activeDiscussionKey;
+          const tail = discussions.slice(previewCount);
+          const hiddenDiscussions = tail.filter((discussion) => !isActiveDiscussion(discussion));
+          const listsAll = showAll || hiddenDiscussions.length === 0;
+          const visibleDiscussions = listsAll
+            ? discussions
+            : [...discussions.slice(0, previewCount), ...tail.filter(isActiveDiscussion)];
+          return {
+            group: folder.group,
+            collapsed,
+            discussions: visibleDiscussions,
+            hiddenCount: listsAll ? 0 : hiddenDiscussions.length,
+            hasHiddenRunningDiscussion:
+              !listsAll &&
+              hiddenDiscussions.some(
+                (discussion) => discussionSidebarStatus(discussion.run) === "running",
+              ),
+            canShowLess: showAll && hiddenDiscussions.length > 0,
+          };
+        });
 
   const renderDiscussionRow = (
     discussion: SidebarDiscussionItem,
-    variant: "card" | "slim",
+    variant: "card" | "slim" | "folder" | "folder-multiline",
     navigationParent?: string,
   ) => {
     const discussionKey = sidebarDiscussionKey(discussion.environmentId, discussion.run.runId);
@@ -289,7 +400,68 @@ export function SidebarDiscussionsPanel({
 
       {activeDiscussions.length > 0 || endedDiscussions.length > 0 ? (
         <ul ref={attachSidebarTree} role="presentation" className="flex flex-1 flex-col gap-px">
-          {activeDiscussions.map((discussion) => renderDiscussionRow(discussion, "card"))}
+          {discussionFolders !== null
+            ? discussionFolders.flatMap((folder) => {
+                const folderRow = sidebarFolderRowId(folder.group.projectKey);
+                const showMore = !folder.collapsed && folder.hiddenCount > 0;
+                const folderItems: ReactNode[] = [
+                  <SidebarProjectFolderHeader
+                    key={`discussion-folder:${folder.group.projectKey}`}
+                    group={folder.group}
+                    collapsed={folder.collapsed}
+                    hiddenThreads={EMPTY_THREADS}
+                    hiddenCount={folder.hiddenCount}
+                    hasHiddenRunningDiscussion={folder.hasHiddenRunningDiscussion}
+                    onDragProject={onDragProject}
+                    draggedProject={draggedProject}
+                    onDropProject={onDropProject}
+                    onToggle={onToggleProjectFolder}
+                    onNewDiscussion={
+                      canStartFolderDiscussion(folder.group) ? onNewFolderDiscussion : undefined
+                    }
+                    onContextMenu={onProjectFolderContextMenu}
+                  />,
+                  ...folder.discussions.map((discussion) =>
+                    renderDiscussionRow(
+                      discussion,
+                      folderRowsMultiline ? "folder-multiline" : "folder",
+                      folderRow,
+                    ),
+                  ),
+                ];
+                if (showMore || folder.canShowLess) {
+                  folderItems.push(
+                    <li
+                      key={`discussion-folder-more:${folder.group.projectKey}`}
+                      className="list-none"
+                    >
+                      <button
+                        type="button"
+                        data-sidebar-row={`${folderRow}:more`}
+                        data-sidebar-parent={folderRow}
+                        onClick={() => toggleFolderShowAll(folder.group.projectKey)}
+                        className={SIDEBAR_REVEAL_ROW_CLASS_NAME}
+                      >
+                        <ChevronDownIcon
+                          aria-hidden
+                          className={cn("size-4 shrink-0", !showMore && "rotate-180")}
+                        />
+                        {showMore
+                          ? gt`${plural(
+                              { count: folder.hiddenCount },
+                              {
+                                one: part`Show ${{ count: folder.hiddenCount }} more`,
+                                other: part`Show ${{ count: folder.hiddenCount }} more`,
+                              },
+                            )}`
+                          : gt`Show less`}
+                      </button>
+                    </li>,
+                  );
+                }
+                return folderItems;
+              })
+            : activeDiscussions.map((discussion) => renderDiscussionRow(discussion, "card"))}
           {endedDiscussions.length > 0 ? (
             <li className="relative mx-0.5 mt-auto h-8 list-none">
               <CollapsibleSectionHeader

@@ -1492,10 +1492,12 @@ function discussionItem(
 function workflowsServerConfig(
   environmentId: EnvironmentId,
   workflowsEnabled: boolean,
+  scratchWorkspaceRoot?: string | null,
 ): EnvironmentServerConfig {
   return {
     environment: { environmentId },
     settings: { ...DEFAULT_SERVER_SETTINGS, workflowsEnabled },
+    ...(scratchWorkspaceRoot !== undefined ? { scratchWorkspaceRoot } : {}),
   } as unknown as EnvironmentServerConfig;
 }
 
@@ -1917,5 +1919,364 @@ describe("sidebar discussions tab and cross-project navigation", () => {
     const results = screen.getByRole("listbox", { name: "Thread search results" });
     await expect.element(results.getByText("Alpha sync thread")).toBeVisible();
     await expect.element(results.getByText("Alpha architecture discussion")).toBeVisible();
+  });
+
+  it("groups active discussions into native project folders when boringSidebarEnabled is true", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+    const previousUiState = useUiStateStore.getState();
+    useUiStateStore.setState({ projectExpandedById: {}, sidebarProjectScopeKeys: [] });
+    stack.defer(() => useUiStateStore.setState(previousUiState, true));
+
+    const envId = EnvironmentId.make("local");
+    const gameProject = project("game");
+    const serverProject = project("server");
+    const emptyProject = project("empty");
+    const gameThread = makeThreadFixture({
+      environmentId: envId,
+      id: ThreadId.make("thread-game-host"),
+      projectId: gameProject.id,
+      title: "Game host thread",
+    });
+    const serverThread = makeThreadFixture({
+      environmentId: envId,
+      id: ThreadId.make("thread-server-host"),
+      projectId: serverProject.id,
+      title: "Server host thread",
+    });
+    const gameDiscussions = Array.from({ length: 8 }, (_, index) =>
+      discussionItem(gameProject.id, {
+        runId: `run-game-${index}`,
+        title: `Game discussion ${index}`,
+        status: index === 7 ? "running" : "waiting",
+        updatedAt: `2026-06-01T12:${String(59 - index).padStart(2, "0")}:00.000Z`,
+      }),
+    );
+    const serverDiscussion = discussionItem(serverProject.id, {
+      runId: "run-server-0",
+      title: "Server discussion 0",
+      status: "waiting",
+      updatedAt: "2026-06-01T11:00:00.000Z",
+    });
+    const endedGameDiscussion = discussionItem(gameProject.id, {
+      runId: "run-game-ended",
+      title: "Ended game brainstorm",
+      status: "completed",
+      updatedAt: "2026-06-01T08:00:00.000Z",
+      endedAt: "2026-06-01T08:00:00.000Z",
+    });
+    const startThread = vi.fn().mockResolvedValue(null);
+    const gameThreadRef = scopeThreadRef(envId, gameThread.id);
+
+    vi.mocked(useProjects).mockReturnValue([gameProject, serverProject, emptyProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([gameThread, serverThread]);
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([envId]);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([[envId, workflowsServerConfig(envId, true)]]),
+    );
+    vi.mocked(useSidebarDiscussions).mockReturnValue([
+      ...gameDiscussions,
+      serverDiscussion,
+      endedGameDiscussion,
+    ]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef: gameThreadRef });
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: gameThread,
+      defaultProjectRef: scopeProjectRef(envId, gameProject.id),
+      defaultProjectFallbackReady: true,
+      handleNewThread: startThread,
+      routeDraftId: null,
+      routeThreadRef: gameThreadRef,
+    });
+    stack.defer(() => {
+      vi.mocked(useConnectedEnvironmentIds).mockRestore();
+      vi.mocked(useServerConfigs).mockRestore();
+      vi.mocked(useSidebarDiscussions).mockRestore();
+    });
+
+    const root = createRootRoute({
+      component: () => (
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      ),
+    });
+    const router = createRouter({
+      routeTree: root.addChildren([
+        createRoute({ getParentRoute: () => root, path: "/" }),
+        createRoute({
+          getParentRoute: () => root,
+          path: "/$environmentId/$threadId",
+          validateSearch: validateChatDiscussionSearch,
+        }),
+      ]),
+      history: createMemoryHistory({
+        initialEntries: [`/${envId}/${gameThread.id}?discussion=run-game-2`],
+      }),
+      disableGlobalCatchBoundary: true,
+    });
+
+    await using screen = await render(
+      <I18nProvider>
+        <RouterProvider router={router} />
+      </I18nProvider>,
+      { router: false, locale: false },
+    );
+
+    await userEvent.click(screen.getByTestId("sidebar-tab-discussions"));
+
+    // Only projects with active discussions appear as folders (empty project omitted).
+    const folderNodes = () =>
+      Array.from(
+        screen.container.querySelectorAll<HTMLElement>('[data-testid="sidebar-project-folder"]'),
+      );
+    await vi.waitFor(() => {
+      expect(folderNodes()).toHaveLength(2);
+    });
+    const gameFolder = folderNodes().find((node) => node.textContent?.includes("game"))!;
+    const gameToggle = gameFolder.querySelector<HTMLButtonElement>("button[data-project-folder]")!;
+    const gameFolderRowId = gameToggle.dataset.sidebarRow!;
+    expect(gameToggle.getAttribute("aria-expanded")).toBe("true");
+    // Hidden running discussion behind Show more surfaces the working dot on the folder header.
+    expect(gameToggle.textContent).toContain(", working");
+
+    // Folder header in Discussions tab shows ONLY New discussion, never New thread.
+    expect(gameFolder.querySelector('button[aria-label="New discussion in game"]')).not.toBeNull();
+    expect(gameFolder.querySelector('button[aria-label="New thread in game"]')).toBeNull();
+
+    // Preview shows 6 rows under the game folder + Show 2 more button.
+    const gameChildRows = () =>
+      screen.container.querySelectorAll(
+        `[data-testid="sidebar-discussion-row"][data-sidebar-parent="${CSS.escape(gameFolderRowId)}"]`,
+      );
+    expect(gameChildRows()).toHaveLength(6);
+    const showMoreButton = screen.getByRole("button", { name: "Show 2 more" });
+    await expect.element(showMoreButton).toBeVisible();
+
+    // Clicking Show 2 more reveals all 8 discussions and switches to Show less.
+    await userEvent.click(showMoreButton);
+    expect(gameChildRows()).toHaveLength(8);
+    await expect.element(screen.getByText("Game discussion 7")).toBeVisible();
+    const showLessButton = screen.getByRole("button", { name: "Show less" });
+    await expect.element(showLessButton).toBeVisible();
+    await userEvent.click(showLessButton);
+    expect(gameChildRows()).toHaveLength(6);
+
+    // Collapsing the folder keeps the active discussion (run-game-2) visible, shows hidden count 7, and keeps working dot.
+    await userEvent.click(gameToggle);
+    await expect.element(gameToggle).toHaveAttribute("aria-expanded", "false");
+    expect(gameChildRows()).toHaveLength(1);
+    await expect.element(screen.getByText("Game discussion 2")).toBeVisible();
+    await expect.element(screen.getByText("Game discussion 0")).not.toBeInTheDocument();
+    expect(gameToggle.textContent).toContain("7");
+    expect(gameToggle.textContent).toContain(", working");
+    await expect
+      .element(screen.getByRole("button", { name: /^Show \d+ more$/ }))
+      .not.toBeInTheDocument();
+
+    // Folder-level New discussion button launches a new discussion in that project.
+    const folderNewDiscussionButton = gameFolder.querySelector<HTMLButtonElement>(
+      'button[aria-label="New discussion in game"]',
+    )!;
+    await act(() => folderNewDiscussionButton.click());
+    await vi.waitFor(() => {
+      expect(startThread).toHaveBeenCalledWith(scopeProjectRef(envId, gameProject.id), {
+        search: { discussion: "new" },
+      });
+    });
+
+    // Ended shelf stays docked and collapsible.
+    const endedToggle = screen.getByTestId("sidebar-ended-discussions-toggle");
+    await expect.element(endedToggle).toHaveAttribute("aria-expanded", "false");
+    await expect.element(screen.getByText("Ended game brainstorm")).not.toBeInTheDocument();
+    await userEvent.click(endedToggle);
+    await expect.element(endedToggle).toHaveAttribute("aria-expanded", "true");
+    await expect.element(screen.getByText("Ended game brainstorm")).toBeVisible();
+
+    // Sessions tab folder headers remain unchanged (both New thread and New discussion).
+    await userEvent.click(screen.getByTestId("sidebar-tab-sessions"));
+    const sessionsServerFolder = folderNodes().find((node) =>
+      node.textContent?.includes("server"),
+    )!;
+    expect(
+      sessionsServerFolder.querySelector('button[aria-label="New thread in server"]'),
+    ).not.toBeNull();
+    expect(
+      sessionsServerFolder.querySelector('button[aria-label="New discussion in server"]'),
+    ).not.toBeNull();
+  });
+
+  it("keeps flat discussion cards without project folders when boringSidebarEnabled is false", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: false });
+
+    const envId = EnvironmentId.make("local");
+    const serverProject = project("server");
+    const gameProject = project("game");
+    const serverDiscussion = discussionItem(serverProject.id, {
+      runId: "run-flat-server",
+      title: "Flat server discussion",
+      status: "waiting",
+      updatedAt: "2026-06-01T12:00:00.000Z",
+    });
+    const gameDiscussion = discussionItem(gameProject.id, {
+      runId: "run-flat-game",
+      title: "Flat game discussion",
+      status: "waiting",
+      updatedAt: "2026-06-01T11:00:00.000Z",
+    });
+
+    vi.mocked(useProjects).mockReturnValue([serverProject, gameProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([]);
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([envId]);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([[envId, workflowsServerConfig(envId, true)]]),
+    );
+    vi.mocked(useSidebarDiscussions).mockReturnValue([serverDiscussion, gameDiscussion]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: scopeProjectRef(envId, serverProject.id),
+      defaultProjectFallbackReady: true,
+      handleNewThread: vi.fn().mockResolvedValue(null),
+      routeDraftId: null,
+      routeThreadRef: null,
+    });
+    stack.defer(() => {
+      vi.mocked(useConnectedEnvironmentIds).mockRestore();
+      vi.mocked(useServerConfigs).mockRestore();
+      vi.mocked(useSidebarDiscussions).mockRestore();
+    });
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+
+    await userEvent.click(screen.getByTestId("sidebar-tab-discussions"));
+    await expect.element(screen.getByTestId("sidebar-project-folder")).not.toBeInTheDocument();
+    await expect.element(screen.getByText("Flat server discussion")).toBeVisible();
+    await expect.element(screen.getByText("Flat game discussion")).toBeVisible();
+    const rows = Array.from(
+      screen.container.querySelectorAll<HTMLElement>('[data-testid="sidebar-discussion-row"]'),
+    );
+    expect(rows).toHaveLength(2);
+    expect(rows.every((row) => row.dataset.sidebarParent === undefined)).toBe(true);
+  });
+
+  it("excludes scratch and orphaned No project entries from + New discussion and folder discussion actions", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+    const previousUiState = useUiStateStore.getState();
+    useUiStateStore.setState({ projectExpandedById: {}, sidebarProjectScopeKeys: [] });
+    stack.defer(() => useUiStateStore.setState(previousUiState, true));
+
+    const envId = EnvironmentId.make("local");
+    const serverProject = project("server");
+    const gameProject = project("game");
+    const scratchFlagged: Project = {
+      ...project("scratch-flagged"),
+      title: "No project",
+      isScratch: true,
+    };
+    const scratchByConfigPath: Project = {
+      ...project("scratch-by-path"),
+      title: "Workspace scratch",
+      workspaceRoot: "/dev/t3/scratch",
+    };
+    // Seeded dev DB / relocated home: workspaceRoot differs from serverConfig.scratchWorkspaceRoot,
+    // so `isScratch` is unset, while title / message-square-dashed icon identify it as scratch.
+    const orphanedNoProject: Project = {
+      ...project("orphaned-no-project"),
+      title: "No project",
+      workspaceRoot: "/live/.t3/scratch",
+      projectIcon: { kind: "lucide", name: "message-square-dashed", color: "gray" },
+      repositoryIdentity: null,
+    };
+    const orphanedRenamedScratch: Project = {
+      ...project("orphaned-renamed"),
+      title: "Scratchpad",
+      workspaceRoot: "/old/.t3/scratch",
+      projectIcon: { kind: "lucide", name: "message-square-dashed", color: "gray" },
+      repositoryIdentity: null,
+    };
+    const orphanedThread = makeThreadFixture({
+      environmentId: envId,
+      id: ThreadId.make("thread-orphaned-scratch"),
+      projectId: orphanedNoProject.id,
+      title: "Scratch note",
+    });
+
+    vi.mocked(useProjects).mockReturnValue([
+      serverProject,
+      gameProject,
+      scratchFlagged,
+      scratchByConfigPath,
+      orphanedNoProject,
+      orphanedRenamedScratch,
+    ]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([orphanedThread]);
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([envId]);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([[envId, workflowsServerConfig(envId, true, "/dev/t3/scratch")]]),
+    );
+    vi.mocked(useSidebarDiscussions).mockReturnValue([]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: scopeProjectRef(envId, serverProject.id),
+      defaultProjectFallbackReady: true,
+      handleNewThread: vi.fn().mockResolvedValue(null),
+      routeDraftId: null,
+      routeThreadRef: null,
+    });
+    stack.defer(() => {
+      vi.mocked(useConnectedEnvironmentIds).mockRestore();
+      vi.mocked(useServerConfigs).mockRestore();
+      vi.mocked(useSidebarDiscussions).mockRestore();
+    });
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+
+    // Even in Sessions folder mode, an orphaned No project folder offers New thread but NOT New discussion.
+    const orphanedFolder = Array.from(
+      screen.container.querySelectorAll<HTMLElement>('[data-testid="sidebar-project-folder"]'),
+    ).find((node) => node.textContent?.includes("No project"))!;
+    expect(orphanedFolder).toBeDefined();
+    expect(
+      orphanedFolder.querySelector('button[aria-label="New thread in No project"]'),
+    ).not.toBeNull();
+    expect(
+      orphanedFolder.querySelector('button[aria-label="New discussion in No project"]'),
+    ).toBeNull();
+
+    // + New discussion menu excludes all scratch / No project variants.
+    await userEvent.click(screen.getByTestId("sidebar-tab-discussions"));
+    await userEvent.click(screen.getByTestId("sidebar-new-discussion-button"));
+    await expect.element(page.getByTestId("sidebar-new-discussion-project-menu")).toBeVisible();
+    const optionTexts = Array.from(
+      document.querySelectorAll(
+        '[data-testid="sidebar-new-discussion-project-option"] [data-slot="menu-item-label"]',
+      ),
+    ).map((node) => node.textContent?.trim());
+    expect(optionTexts).toEqual(["server", "game"]);
   });
 });

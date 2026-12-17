@@ -299,6 +299,7 @@ import {
   useSidebarDrafts,
 } from "./sidebar/SidebarDraftBlock";
 import {
+  SIDEBAR_REVEAL_ROW_CLASS_NAME,
   SidebarProjectFolderHeader,
   sidebarFolderRowId,
 } from "./sidebar/SidebarProjectFolderHeader";
@@ -330,6 +331,7 @@ import {
 import { Button } from "./ui/button";
 import { SidebarDiscussionSearchResultRow } from "./sidebar/SidebarDiscussionRow";
 import {
+  isScratchDiscussionProject,
   resolveNewDiscussionProjects,
   SidebarDiscussionsPanel,
   type NewDiscussionProjectOption,
@@ -439,8 +441,6 @@ const EMPTY_PROVIDER_ENTRIES: ReadonlyMap<string, SidebarProviderEntry> = new Ma
 const EMPTY_THREADS: readonly EnvironmentThreadShell[] = [];
 const EMPTY_DRAFT_IDS: readonly DraftId[] = [];
 
-const REVEAL_ROW_CLASS_NAME =
-  "flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left text-sm text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground aria-disabled:cursor-default";
 const SETTLED_SHELF_EXPANDED_KEY = "t3code:sidebar:settled-expanded";
 const SNOOZED_SHELF_EXPANDED_KEY = "t3code:sidebar:snoozed-expanded";
 const WORKING_SHELF_EXPANDED_KEY = "t3code:sidebar:working-expanded";
@@ -705,6 +705,7 @@ function useSidebarThreads(input: {
     toggleSnoozedShelf: () => setSnoozedShelfExpanded((value) => !value),
     workingShelfExpanded,
     toggleWorkingShelf: () => setWorkingShelfExpanded((value) => !value),
+    projectExpandedById,
     projectFolders,
     toggleProjectFolder: (group: SidebarProjectSnapshot) => {
       const keys = sidebarFolderExpansionKeys(group);
@@ -1488,18 +1489,22 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       }),
     });
     const preferred = entry?.targetProject ?? group;
+    const preferredConfig = serverConfigs.get(preferred.environmentId);
     if (
-      !preferred.isScratch &&
-      serverConfigs.get(preferred.environmentId)?.settings.workflowsEnabled === true
+      preferred.archivedAt == null &&
+      !isScratchDiscussionProject(preferred, preferredConfig?.scratchWorkspaceRoot) &&
+      preferredConfig?.settings.workflowsEnabled === true
     ) {
       return scopeProjectRef(preferred.environmentId, preferred.id);
     }
-    const fallback = group.memberProjects.find(
-      (member) =>
-        !member.isScratch &&
+    const fallback = group.memberProjects.find((member) => {
+      const memberConfig = serverConfigs.get(member.environmentId);
+      return (
         member.archivedAt == null &&
-        serverConfigs.get(member.environmentId)?.settings.workflowsEnabled === true,
-    );
+        !isScratchDiscussionProject(member, memberConfig?.scratchWorkspaceRoot) &&
+        memberConfig?.settings.workflowsEnabled === true
+      );
+    });
     return fallback ? scopeProjectRef(fallback.environmentId, fallback.id) : null;
   };
   const startDiscussionInProjectFolder = useStableCallback((group: SidebarProjectSnapshot) => {
@@ -1648,6 +1653,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     },
   );
 
+  const sidebarFolderGroups = boringSidebarEnabled
+    ? scopedProjectGroups.length === 0
+      ? // An archived project keeps a folder for its active threads, below the rest.
+        [...scopeGroups, ...projectGroups.filter((project) => project.archived)]
+      : scopedProjectGroups
+    : null;
+
   const {
     pinnedThreads,
     draggableThreadKeys,
@@ -1669,6 +1681,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     toggleSnoozedShelf,
     workingShelfExpanded,
     toggleWorkingShelf,
+    projectExpandedById,
     projectFolders,
     toggleProjectFolder,
     toggleProjectFolderShowAll,
@@ -1695,12 +1708,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     routeRowThreadKey,
     activeThreadRowKey: isDiscussionOpen ? null : routeRowThreadKey,
     departingThreadKey,
-    folderGroups: boringSidebarEnabled
-      ? scopedProjectGroups.length === 0
-        ? // An archived project keeps a folder for its active threads, below the rest.
-          [...scopeGroups, ...projectGroups.filter((project) => project.archived)]
-        : scopedProjectGroups
-      : null,
+    folderGroups: sidebarFolderGroups,
     keepEmptyFolders: (group) =>
       scopedProjectGroups.length > 0 || (group.pinned && !group.archived),
   });
@@ -4253,12 +4261,22 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 eligibleProjects={eligibleDiscussionProjects}
                 showEnvironmentLabels={showProjectEnvironments || environmentLabelById.size > 1}
                 scopedProjectGroups={scopedProjectGroups}
+                folderGroups={sidebarFolderGroups}
+                folderRowsMultiline={folderRowsMultiline}
+                projectExpandedById={projectExpandedById}
                 projectByKey={projectByKey}
                 projectIconFallbacksByKey={projectIconFallbacksByKey}
                 projectDisplayNameByKey={projectDisplayNameByKey}
                 environmentLabelById={environmentLabelById}
                 environmentMachineById={environmentMachineById}
                 revealActiveRow={revealActiveRow}
+                onToggleProjectFolder={toggleProjectFolder}
+                onDragProject={manualProjectOrder ? setDraggedProjectKey : undefined}
+                draggedProject={draggedProject}
+                onDropProject={dropProject}
+                canStartFolderDiscussion={(group) => resolveFolderDiscussionTarget(group) !== null}
+                onNewFolderDiscussion={startDiscussionInProjectFolder}
+                onProjectFolderContextMenu={handleProjectFolderContextMenu}
                 onNewDiscussion={(projectRef) => openDiscussionInProject(projectRef, null)}
                 onOpenDiscussion={openDiscussionItem}
                 onEndDiscussion={endDiscussion}
@@ -4623,7 +4641,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                     onClick={() =>
                                       toggleProjectFolderShowAll(folder.group.projectKey)
                                     }
-                                    className={REVEAL_ROW_CLASS_NAME}
+                                    className={SIDEBAR_REVEAL_ROW_CLASS_NAME}
                                   >
                                     <ChevronDownIcon
                                       aria-hidden
@@ -4770,7 +4788,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             // A failed page was already counted when it was first asked for.
                             if (!olderSettledFailed) showMoreSettled();
                           }}
-                          className={REVEAL_ROW_CLASS_NAME}
+                          className={SIDEBAR_REVEAL_ROW_CLASS_NAME}
                         >
                           {/* Plus means "add", so revealing more uses a chevron. */}
                           <ChevronDownIcon aria-hidden className="size-4 shrink-0" />
