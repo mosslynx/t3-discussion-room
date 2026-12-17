@@ -343,6 +343,43 @@ export function discussionOutlineTurns(
   });
 }
 
+export interface DiscussionPendingDecision {
+  readonly turn: number;
+  readonly scope: string;
+  readonly audience: readonly number[] | null;
+  readonly text: string;
+}
+
+export function discussionPendingDecisions(
+  allTimeline: DiscussionTimeline,
+  steps: ReadonlyArray<WorkflowStep>,
+  participants: DiscussionInput["participants"],
+): DiscussionPendingDecision[] {
+  const seenScopes = new Set<string>();
+  const pending: DiscussionPendingDecision[] = [];
+
+  for (let index = allTimeline.length - 1; index >= 0; index -= 1) {
+    const { turn, message } = allTimeline[index]!;
+    const scope = discussionScope(message, participants.length);
+    if (seenScopes.has(scope)) continue;
+
+    const summaryState = discussionTurnSummary(steps, turn);
+    if (summaryState.status !== "completed" || summaryState.summary === null) continue;
+    seenScopes.add(scope);
+
+    const audience = scope === "public" ? null : discussionAudienceOf(message, participants.length);
+    const seenTexts = new Set<string>();
+    for (const rawDecision of summaryState.summary.decisions) {
+      const text = rawDecision.trim();
+      if (!text || seenTexts.has(text)) continue;
+      seenTexts.add(text);
+      pending.push({ turn, scope, audience, text });
+    }
+  }
+
+  return pending;
+}
+
 export const DISCUSSION_SCROLL_SPY_OFFSET_PX = 120;
 
 export function discussionVisibleTurnFromRects(
@@ -1549,6 +1586,22 @@ export function sanitizeDiscussionDecisionForComposer(decisionText: string): str
     .join("");
 }
 
+export function isDiscussionDecisionInDraft(input: {
+  readonly livePrompt: string;
+  readonly decisionText: string;
+  readonly formatLead?: ((decision: string) => string) | undefined;
+}): boolean {
+  const trimmed = input.decisionText.trim();
+  if (!trimmed || !input.livePrompt) return false;
+  const safeDecision = sanitizeDiscussionDecisionForComposer(trimmed);
+  const normalizedLead = input.formatLead ? input.formatLead(safeDecision).trim() : "";
+  return (
+    (normalizedLead.length > 0 && input.livePrompt.includes(normalizedLead)) ||
+    input.livePrompt.includes(safeDecision) ||
+    input.livePrompt.includes(trimmed)
+  );
+}
+
 export function appendDiscussionDecisionPrompt(input: {
   readonly livePrompt: string;
   readonly decisionText: string;
@@ -1556,16 +1609,11 @@ export function appendDiscussionDecisionPrompt(input: {
 }): string | null {
   const trimmed = input.decisionText.trim();
   if (!trimmed) return null;
-  const safeDecision = sanitizeDiscussionDecisionForComposer(trimmed);
-  const promptLead = input.formatLead(safeDecision);
-  const normalizedLead = promptLead.trim();
-  if (
-    (normalizedLead.length > 0 && input.livePrompt.includes(normalizedLead)) ||
-    input.livePrompt.includes(safeDecision) ||
-    input.livePrompt.includes(trimmed)
-  ) {
+  if (isDiscussionDecisionInDraft(input)) {
     return null;
   }
+  const safeDecision = sanitizeDiscussionDecisionForComposer(trimmed);
+  const promptLead = input.formatLead(safeDecision);
   return input.livePrompt.trim().length > 0
     ? `${input.livePrompt.trimEnd()}\n${promptLead}`
     : promptLead;

@@ -8,7 +8,7 @@ import { ChatCanvas } from "./ChatCanvas";
 import type { ChatComposerHandle, ChatComposerProps } from "./ChatComposer";
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
 import DiscussionChat from "./DiscussionChat";
-import type { DiscussionDetailsHostProps } from "./DiscussionDetailsPanel";
+import type { DiscussionWorkspaceHostProps } from "./DiscussionRoomSidebar";
 
 export interface DiscussionState {
   readonly threadKey: string;
@@ -39,7 +39,7 @@ export interface DiscussionProps {
   readonly providers: ReadonlyArray<ProviderInstanceEntry>;
   readonly state: DiscussionState;
   readonly onRunChange: (runId: string | null) => void;
-  readonly detailsHost: DiscussionDetailsHostProps | null;
+  readonly workspaceHost: DiscussionWorkspaceHostProps | null;
   readonly findOpen: boolean;
   readonly onFindOpenChange: (open: boolean) => void;
   readonly onOpenProviderSetup: (instanceId: ProviderInstanceId) => void;

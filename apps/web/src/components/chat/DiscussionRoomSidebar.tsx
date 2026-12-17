@@ -23,13 +23,13 @@ import { Link } from "@tanstack/react-router";
 import { Atom } from "effect/reactivity";
 import { part, plural, T, useGT } from "gt-react";
 import {
+  ArrowLeftIcon,
   ArrowUpRightIcon,
   CheckIcon,
-  ChevronDownIcon,
-  ChevronRightIcon,
   GitBranchIcon,
   GitCommitHorizontalIcon,
   LockKeyholeIcon,
+  MessageSquarePlusIcon,
   MessagesSquareIcon,
   Minimize2Icon,
   PlusIcon,
@@ -43,6 +43,7 @@ import type { AppModelOption } from "../../modelSelection";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { useQuietThreadProjection, useQuietThreadVisibleTurnItems } from "../../state/entities";
 import { useEnvironment } from "../../state/environments";
+import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope, useEnvironmentsWithScope } from "../../state/session";
 import { environmentThreadDetails } from "../../state/threads";
 import { buildThreadRouteParams } from "../../threadRoutes";
@@ -59,31 +60,28 @@ import {
   discussionBranchSummaries,
   discussionCompactableMembers,
   discussionOutlineTurns,
+  discussionPendingDecisions,
   discussionPublicBackground,
   discussionRunningScopes,
+  isDiscussionDecisionInDraft,
   type DiscussionActiveMemberSummary,
   type DiscussionJumpTarget,
   type DiscussionMemberSummary,
+  type DiscussionPendingDecision,
   type DiscussionTimeline,
 } from "./discussion.logic";
 import type { Audience } from "./DiscussionShare";
 import { DiscussionTimelineNav } from "./DiscussionTimelineNav";
 import { OpenInPicker } from "./OpenInPicker";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
-import { ThreadDetailsCard } from "./ThreadDetailsCard";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import {
   THREAD_DETAILS_PANEL_ICON_CLASS,
   THREAD_DETAILS_PANEL_LABEL_CLASS,
   THREAD_DETAILS_PANEL_LOCKED_ROW_CLASS,
 } from "./threadDetailsPanelStyles";
-import { ThreadDetailsSection } from "./ThreadDetailsSection";
 
-export interface DiscussionDetailsHostProps extends Pick<
-  ComponentProps<typeof ThreadDetailsCard>,
-  "anchor" | "handle"
-> {
-  readonly threadRef: ScopedThreadRef;
+export interface DiscussionWorkspaceHostProps {
   readonly keybindings: ResolvedKeybindingsConfig;
   readonly availableEditors: ReadonlyArray<EditorId>;
   readonly showOpenInPicker: boolean;
@@ -96,11 +94,11 @@ export interface DiscussionDetailsHostProps extends Pick<
   readonly onDeleteProjectScript: (scriptId: string) => Promise<ProjectScriptActionResult>;
 }
 
-export interface DiscussionDetailsPanelProps {
-  readonly host: DiscussionDetailsHostProps;
+export interface DiscussionRoomSidebarProps {
   readonly environmentId: EnvironmentId;
   readonly gitCwd: string | null;
   readonly baseRef: string | null;
+  readonly workspace: DiscussionWorkspaceHostProps | null;
   readonly members: DiscussionInput["participants"];
   readonly selections: ReadonlyArray<ModelSelection>;
   readonly providers: ReadonlyArray<ProviderInstanceEntry>;
@@ -121,6 +119,13 @@ export interface DiscussionDetailsPanelProps {
     | undefined;
   readonly compactingMemberIndices?: ReadonlySet<number> | undefined;
   readonly isDiscussionRunning?: boolean | undefined;
+  readonly draftPrompt?: string | undefined;
+  readonly onUseDecision?: ((decision: DiscussionPendingDecision) => void) | undefined;
+  readonly onBackToAllThreads: () => void;
+  readonly onEndDiscussion?: (() => void) | undefined;
+  readonly endingDiscussion?: boolean | undefined;
+  readonly onCloseMobile?: (() => void) | undefined;
+  readonly loading?: boolean | undefined;
 }
 
 function hasActiveThreadRun(runs: ReadonlyArray<{ readonly status: string }> | undefined): boolean {
@@ -217,7 +222,7 @@ function CompactAllMembersAction({
             ? gt`Wait for running members to finish before compacting`
             : gt`Compact all members`
       }
-      side="left"
+      side="right"
     />
   );
 }
@@ -343,7 +348,7 @@ function DiscussionMemberRow({
             )}
             <span
               className={cn(
-                "absolute -right-1 -bottom-1 size-2 rounded-full border-2 border-card",
+                "absolute -right-1 -bottom-1 size-2 rounded-full border-2 border-sidebar",
                 member.status === "running"
                   ? "bg-info"
                   : member.status === "failed"
@@ -391,7 +396,7 @@ function DiscussionMemberRow({
             </span>
           </span>
         </TooltipTrigger>
-        <TooltipPopup side="left">
+        <TooltipPopup side="right">
           <div className="flex max-w-60 flex-col gap-0.5 text-xs">
             <span className="font-medium text-foreground">{member.name}</span>
             <span className="text-muted-foreground">
@@ -443,7 +448,7 @@ function DiscussionMemberRow({
             />
           }
           label={gt`Private chat with ${{ name: member.name }}`}
-          side="left"
+          side="right"
         >
           <LockKeyholeIcon className="size-3.5" aria-hidden />
         </SharedTooltipTrigger>
@@ -475,7 +480,7 @@ function DiscussionMemberRow({
                     ? gt`This connection cannot change threads.`
                     : gt`Compact context for ${{ name: member.name }}`
             }
-            side="left"
+            side="right"
           />
         ) : null}
 
@@ -496,7 +501,7 @@ function DiscussionMemberRow({
               </ThreadDetailsControl>
             }
             label={gt`Open member thread`}
-            side="left"
+            side="right"
           />
         ) : null}
       </div>
@@ -508,10 +513,12 @@ function NewSideChatPopover({
   members,
   providers,
   onSelectAudience,
+  onCloseMobile,
 }: {
   readonly members: DiscussionInput["participants"];
   readonly providers: ReadonlyArray<ProviderInstanceEntry>;
   readonly onSelectAudience: (audience: Audience) => void;
+  readonly onCloseMobile?: (() => void) | undefined;
 }) {
   const gt = useGT();
   const [open, setOpen] = useState(false);
@@ -556,11 +563,11 @@ function NewSideChatPopover({
           />
         }
         label={gt`New side chat`}
-        side="left"
+        side="right"
       >
         <PlusIcon className="size-3.5" aria-hidden />
       </SharedTooltipTrigger>
-      <PopoverPopup side="left" align="start">
+      <PopoverPopup side="right" align="start">
         <div className="grid min-w-52 gap-3">
           <div className="grid gap-0.5">
             <span className="text-xs font-medium text-foreground">
@@ -599,6 +606,7 @@ function NewSideChatPopover({
             onClick={() => {
               onSelectAudience(selected.length === members.length ? null : selected);
               setOpen(false);
+              onCloseMobile?.();
             }}
           >
             {confirmLabel}
@@ -609,14 +617,17 @@ function NewSideChatPopover({
   );
 }
 
-export function DiscussionDetailsPanel(props: DiscussionDetailsPanelProps) {
+export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
   const gt = useGT();
+  const [activeTab, setActiveTab] = useState<"channels" | "members">("channels");
   const [copiedSha, setCopiedSha] = useState(false);
-  const [workspaceExpanded, setWorkspaceExpanded] = useState(false);
   const environment = useEnvironment(props.environmentId);
+  const canEndDiscussion = useAtomValue(
+    serverEnvironment.cancelWorkflowRun.permissionAtom(props.environmentId),
+  );
   const t3File = useT3ProjectFileState(
     props.environmentId,
-    props.host.activeProjectScripts ? props.gitCwd : null,
+    props.workspace?.activeProjectScripts ? props.gitCwd : null,
   );
   const memberSummaries = discussionActiveMemberSummaries({
     allTimeline: props.timeline,
@@ -644,69 +655,447 @@ export function DiscussionDetailsPanel(props: DiscussionDetailsPanelProps) {
     props.audience !== null && !activeAudienceIncluded
       ? [{ audience: [...props.audience].sort((a, b) => a - b), count: 0 }, ...branches]
       : branches;
-  const runningBranchCount = visibleBranches.filter((branch) =>
-    runningScopes.has(branch.audience.join(",")),
-  ).length;
   const outlineTurns = props.steps
     ? discussionOutlineTurns(props.timeline, props.steps, props.members)
     : [];
-  const hasStarted = props.timeline.length > 0;
-  const workspaceOpen = !hasStarted || workspaceExpanded;
+  const pendingDecisions = props.steps
+    ? discussionPendingDecisions(props.timeline, props.steps, props.members)
+    : [];
   const machineKind = resolveEnvironmentMachineKind(environment?.serverConfig ?? null);
   const shortSha = props.baseRef ? props.baseRef.slice(0, 8) : null;
+  const hasWorkspaceContent = Boolean(
+    environment ||
+    props.workspace?.showOpenInPicker ||
+    (shortSha && props.baseRef) ||
+    props.workspace?.activeProjectScripts !== undefined,
+  );
+  const showEndButton = props.runActive && props.onEndDiscussion !== undefined && canEndDiscussion;
 
   return (
-    <ThreadDetailsCard
-      threadRef={props.host.threadRef}
-      anchor={props.host.anchor}
-      handle={props.host.handle}
-      contentKey={`discussion:${props.members.length}:${visibleBranches.length}:${outlineTurns.length}:${shortSha ?? ""}:${activeScope}:${hasStarted ? (workspaceOpen ? "ws-open" : "ws-closed") : "ws-draft"}`}
-    >
-      {(density) => (
-        <TooltipProvider>
-          <ThreadDetailsSection
-            headingId="discussion-details-workspace-heading"
-            title={gt`Workspace`}
-            showHeading={false}
-            separated={false}
+    <TooltipProvider>
+      <div data-discussion-room-sidebar="" className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-border/60 px-2.5 py-2">
+          <Button size="xs" variant="ghost-muted" onClick={props.onBackToAllThreads}>
+            <ArrowLeftIcon aria-hidden />
+            <span className="truncate">
+              <T>All threads</T>
+            </span>
+          </Button>
+          {showEndButton ? (
+            <Button
+              size="xs"
+              variant="ghost-muted"
+              disabled={props.endingDiscussion}
+              onClick={props.onEndDiscussion}
+            >
+              <CheckIcon aria-hidden />
+              <span className="truncate">
+                <T>End discussion</T>
+              </span>
+            </Button>
+          ) : null}
+        </div>
+
+        <div
+          role="tablist"
+          aria-label={gt`Discussion room navigation`}
+          className="mx-2.5 mt-2 grid shrink-0 grid-cols-2 gap-1 rounded-lg bg-muted/40 p-0.5"
+        >
+          <button
+            id="discussion-room-tab-channels"
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "channels"}
+            aria-controls="discussion-room-panel-channels"
+            onClick={() => setActiveTab("channels")}
+            className={cn(
+              "flex min-w-0 cursor-pointer items-center justify-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+              activeTab === "channels"
+                ? "bg-background text-foreground shadow-2xs"
+                : "text-muted-foreground hover:text-foreground",
+            )}
           >
-            <div className="flex flex-col">
-              {hasStarted ? (
-                <ThreadDetailsControl
-                  part="row"
-                  aria-expanded={workspaceOpen}
-                  onClick={() => setWorkspaceExpanded((open) => !open)}
+            <span className="truncate">
+              <T>Channels & timeline</T>
+            </span>
+            {pendingDecisions.length > 0 ? (
+              <span className="shrink-0 rounded bg-muted/80 px-1 py-px text-3xs font-medium tabular-nums text-foreground/80">
+                {pendingDecisions.length}
+              </span>
+            ) : null}
+            {runningScopes.size > 0 ? (
+              <span className="size-1.5 shrink-0 rounded-full bg-info" aria-hidden="true" />
+            ) : null}
+          </button>
+          <button
+            id="discussion-room-tab-members"
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "members"}
+            aria-controls="discussion-room-panel-members"
+            onClick={() => setActiveTab("members")}
+            className={cn(
+              "flex min-w-0 cursor-pointer items-center justify-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+              activeTab === "members"
+                ? "bg-background text-foreground shadow-2xs"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            <span className="truncate">
+              {props.members.length > 0
+                ? gt`Members (${{ count: props.members.length }})`
+                : gt({ context: "discussion room sidebar members tab" })`Members`}
+            </span>
+            {runningMemberCount > 0 ? (
+              <span className="size-1.5 shrink-0 rounded-full bg-info" aria-hidden="true" />
+            ) : null}
+          </button>
+        </div>
+
+        {activeTab === "channels" ? (
+          <div
+            id="discussion-room-panel-channels"
+            role="tabpanel"
+            aria-labelledby="discussion-room-tab-channels"
+            className="min-h-0 flex-1 space-y-4 overflow-y-auto px-2 py-2.5"
+          >
+            {props.loading ? (
+              <p role="status" className="px-2 py-1 text-xs text-muted-foreground">
+                <T>Loading discussion…</T>
+              </p>
+            ) : (
+              <>
+                <section aria-labelledby="discussion-room-channels-heading" className="space-y-1">
+                  <div className="flex min-h-6 items-center justify-between gap-2 px-1.5">
+                    <h3
+                      id="discussion-room-channels-heading"
+                      className="min-w-0 truncate text-2xs font-medium text-muted-foreground select-none"
+                    >
+                      <T>Channels</T>
+                    </h3>
+                    {props.members.length >= 2 ? (
+                      <NewSideChatPopover
+                        members={props.members}
+                        providers={props.providers}
+                        onSelectAudience={props.onViewAudience}
+                        onCloseMobile={props.onCloseMobile}
+                      />
+                    ) : null}
+                  </div>
+                  <ul
+                    aria-label={gt`Discussion channels`}
+                    className="m-0 flex list-none flex-col gap-0.5 p-0"
+                  >
+                    <li className="flex items-center">
+                      <ThreadDetailsControl
+                        part="row"
+                        tone={props.audience === null ? "primary" : "default"}
+                        aria-current={props.audience === null ? "true" : undefined}
+                        onClick={() => {
+                          props.onViewAudience(null);
+                          props.onCloseMobile?.();
+                        }}
+                      >
+                        <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
+                          <MessagesSquareIcon
+                            className={THREAD_DETAILS_PANEL_ICON_CLASS}
+                            aria-hidden
+                          />
+                          {runningScopes.has("public") ? (
+                            <span
+                              className="absolute -right-1 -bottom-1 size-2 rounded-full border-2 border-sidebar bg-info"
+                              aria-hidden="true"
+                            />
+                          ) : null}
+                        </span>
+                        <span className="min-w-0 flex-1 truncate font-medium text-foreground/85">
+                          <T>Main room</T>
+                        </span>
+                        {publicCount > 0 ? (
+                          <span className="shrink-0 text-2xs tabular-nums text-muted-foreground">
+                            {publicCount}
+                          </span>
+                        ) : null}
+                      </ThreadDetailsControl>
+                    </li>
+                    {visibleBranches.map(({ audience: branchAudience, count }) => {
+                      const branchScope = branchAudience.join(",");
+                      const isActive = activeScope === branchScope;
+                      const isRunning = runningScopes.has(branchScope);
+                      const branchLabel =
+                        branchAudience.length === 1
+                          ? gt`Private chat with ${{ name: props.members[branchAudience[0]!]?.name ?? "" }}`
+                          : gt`Group · ${{
+                              names: branchAudience
+                                .map((i) => props.members[i]?.name)
+                                .filter(Boolean)
+                                .join(", "),
+                            }}`;
+                      return (
+                        <li key={branchScope} className="flex items-center">
+                          <SharedTooltipTrigger
+                            render={
+                              <ThreadDetailsControl
+                                part="row"
+                                tone={isActive ? "primary" : "default"}
+                                aria-current={isActive ? "true" : undefined}
+                                onClick={() => {
+                                  props.onViewAudience(branchAudience);
+                                  props.onCloseMobile?.();
+                                }}
+                              />
+                            }
+                            label={branchLabel}
+                            side="right"
+                          >
+                            <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
+                              <LockKeyholeIcon
+                                className={THREAD_DETAILS_PANEL_ICON_CLASS}
+                                aria-hidden
+                              />
+                              {isRunning ? (
+                                <span
+                                  className="absolute -right-1 -bottom-1 size-2 rounded-full border-2 border-sidebar bg-info"
+                                  aria-hidden="true"
+                                />
+                              ) : null}
+                            </span>
+                            <span className="min-w-0 flex-1 truncate font-medium text-foreground/85">
+                              {branchLabel}
+                            </span>
+                            {count > 0 ? (
+                              <span className="shrink-0 text-2xs tabular-nums text-muted-foreground">
+                                {count}
+                              </span>
+                            ) : null}
+                          </SharedTooltipTrigger>
+                        </li>
+                      );
+                    })}
+                    {props.members.length >= 2 &&
+                    props.audience === null &&
+                    visibleBranches.length === 0 ? (
+                      <li className="px-2.5 py-1 text-2xs text-muted-foreground/80">
+                        <T>Click + to start a private or group chat</T>
+                      </li>
+                    ) : null}
+                  </ul>
+                </section>
+
+                {outlineTurns.length > 0 && props.onJumpToTarget ? (
+                  <section
+                    aria-labelledby="discussion-room-timeline-heading"
+                    data-discussion-timeline-panel=""
+                    className="space-y-1"
+                  >
+                    <div className="flex min-h-6 items-center justify-between gap-2 px-1.5">
+                      <h3
+                        id="discussion-room-timeline-heading"
+                        className="min-w-0 truncate text-2xs font-medium text-muted-foreground select-none"
+                      >
+                        <T context="discussion room sidebar timeline heading">Timeline</T>
+                      </h3>
+                      <span className="shrink-0 text-2xs tabular-nums text-muted-foreground">
+                        {gt`${plural(
+                          { count: outlineTurns.length },
+                          {
+                            one: part`${{ count: outlineTurns.length }} round`,
+                            other: part`${{ count: outlineTurns.length }} rounds`,
+                          },
+                        )}`}
+                      </span>
+                    </div>
+                    <DiscussionTimelineNav
+                      turns={outlineTurns}
+                      members={props.members}
+                      providers={props.providers}
+                      activeScope={activeScope}
+                      activeTurn={props.activeTurn ?? null}
+                      onJump={(target) => {
+                        props.onJumpToTarget?.(target);
+                        props.onCloseMobile?.();
+                      }}
+                      compact
+                    />
+                  </section>
+                ) : null}
+
+                {pendingDecisions.length > 0 ? (
+                  <section
+                    aria-labelledby="discussion-room-decisions-heading"
+                    data-discussion-decisions-panel=""
+                    className="space-y-1.5"
+                  >
+                    <div className="flex min-h-6 items-center justify-between gap-2 px-1.5">
+                      <h3
+                        id="discussion-room-decisions-heading"
+                        className="min-w-0 truncate text-2xs font-medium text-muted-foreground select-none"
+                      >
+                        <T>Needs your decision</T>
+                      </h3>
+                      <span className="shrink-0 text-2xs tabular-nums text-muted-foreground">
+                        {pendingDecisions.length}
+                      </span>
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      {pendingDecisions.map((decision) => {
+                        const isInDraft =
+                          decision.scope === activeScope &&
+                          isDiscussionDecisionInDraft({
+                            livePrompt: props.draftPrompt ?? "",
+                            decisionText: decision.text,
+                          });
+                        const decisionScopeBadge =
+                          decision.scope !== activeScope
+                            ? decision.audience !== null
+                              ? decision.audience
+                                  .map((index) => props.members[index]?.name)
+                                  .filter(Boolean)
+                                  .join(", ")
+                              : gt({ context: "discussion timeline public room badge" })`Public`
+                            : null;
+                        return (
+                          <button
+                            key={`${decision.turn}:${decision.scope}:${decision.text}`}
+                            type="button"
+                            disabled={!props.onUseDecision}
+                            data-in-draft={isInDraft ? "true" : undefined}
+                            onClick={() => {
+                              props.onUseDecision?.(decision);
+                              props.onCloseMobile?.();
+                            }}
+                            className={cn(
+                              "group/decision flex w-full min-w-0 cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 text-left text-xs leading-snug transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:opacity-70",
+                              isInDraft
+                                ? "bg-accent/55 text-foreground"
+                                : "bg-muted/35 text-foreground/90 hover:bg-muted/70 hover:text-foreground",
+                            )}
+                          >
+                            {isInDraft ? (
+                              <CheckIcon
+                                className="mt-0.5 size-3.5 shrink-0 text-success"
+                                aria-hidden
+                              />
+                            ) : (
+                              <MessageSquarePlusIcon
+                                className="mt-0.5 size-3.5 shrink-0 text-muted-foreground transition-colors group-hover/decision:text-foreground"
+                                aria-hidden
+                              />
+                            )}
+                            <span dir="auto" className="line-clamp-2 min-w-0 flex-1 wrap-anywhere">
+                              {decision.text}
+                            </span>
+                            {decisionScopeBadge ? (
+                              <span className="mt-0.5 max-w-16 shrink-0 truncate rounded bg-muted/70 px-1 py-px text-3xs font-normal text-muted-foreground">
+                                {decisionScopeBadge}
+                              </span>
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </section>
+                ) : null}
+              </>
+            )}
+          </div>
+        ) : (
+          <div
+            id="discussion-room-panel-members"
+            role="tabpanel"
+            aria-labelledby="discussion-room-tab-members"
+            className="min-h-0 flex-1 space-y-4 overflow-y-auto px-2 py-2.5"
+          >
+            <section
+              aria-labelledby="discussion-room-members-heading"
+              data-thread-relationships-panel=""
+              className="space-y-1"
+            >
+              <div className="flex min-h-6 items-center justify-between gap-2 px-1.5">
+                <h3
+                  id="discussion-room-members-heading"
+                  className="min-w-0 truncate text-2xs font-medium text-muted-foreground select-none"
                 >
-                  <EnvironmentMachineIcon
-                    kind={machineKind}
-                    className={THREAD_DETAILS_PANEL_ICON_CLASS}
-                    aria-hidden
+                  {runningMemberCount > 0
+                    ? gt`Members · ${{ count: runningMemberCount }} replying`
+                    : gt`Members`}
+                </h3>
+                {props.onCompactAllMembers && hasAnyMemberThread ? (
+                  <CompactAllMembersAction
+                    members={memberSummaries}
+                    providers={props.providers}
+                    isDiscussionRunning={props.isDiscussionRunning === true}
+                    isCompactingAny={isCompactingAny}
+                    onCompactAllMembers={props.onCompactAllMembers}
                   />
-                  <span className={cn("min-w-0 flex-1 truncate", THREAD_DETAILS_PANEL_LABEL_CLASS)}>
-                    {environment?.label ?? gt`Workspace`}
+                ) : null}
+              </div>
+              {memberSummaries.length > 0 ? (
+                <ul
+                  aria-label={gt`Discussion members`}
+                  className="m-0 flex list-none flex-col gap-0.5 p-0"
+                >
+                  {memberSummaries.map((member) => {
+                    const provider = props.providers.find(
+                      (item) => item.instanceId === member.instanceId,
+                    );
+                    const modelLabel =
+                      props.options
+                        .get(member.instanceId)
+                        ?.find((option) => option.slug === member.model)?.name ?? member.model;
+                    return (
+                      <DiscussionMemberRow
+                        key={`${member.index}:${member.name}`}
+                        member={member}
+                        provider={provider}
+                        providers={props.providers}
+                        modelLabel={modelLabel}
+                        canEditModels={props.canEditModels}
+                        isPrivateActive={
+                          props.audience !== null &&
+                          props.audience.length === 1 &&
+                          props.audience[0] === member.index
+                        }
+                        isInActiveBranch={
+                          props.audience !== null && props.audience.includes(member.index)
+                        }
+                        isCompacting={props.compactingMemberIndices?.has(member.index) ?? false}
+                        isCompactingAny={isCompactingAny}
+                        onMemberModel={() => props.onMemberModel(member.index)}
+                        onPrivateChat={() => {
+                          props.onViewAudience([member.index]);
+                          props.onCloseMobile?.();
+                        }}
+                        onCompactMember={props.onCompactMember}
+                      />
+                    );
+                  })}
+                </ul>
+              ) : props.onChooseMembers ? (
+                <ThreadDetailsControl part="row" onClick={props.onChooseMembers}>
+                  <PlusIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
+                  <span className={THREAD_DETAILS_PANEL_LABEL_CLASS}>
+                    <T>Choose at least two models</T>
                   </span>
-                  {shortSha ? (
-                    <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
-                      {shortSha}
-                    </span>
-                  ) : null}
-                  {workspaceOpen ? (
-                    <ChevronDownIcon
-                      className="size-4 shrink-0 text-muted-foreground"
-                      aria-hidden
-                    />
-                  ) : (
-                    <ChevronRightIcon
-                      className="size-4 shrink-0 text-muted-foreground"
-                      aria-hidden
-                    />
-                  )}
                 </ThreadDetailsControl>
               ) : null}
+            </section>
 
-              {workspaceOpen ? (
-                <>
-                  {(hasStarted || density === "full") && environment ? (
+            {hasWorkspaceContent ? (
+              <section
+                aria-labelledby="discussion-room-workspace-heading"
+                className="space-y-1 border-t border-border/60 pt-3"
+              >
+                <div className="flex min-h-6 items-center justify-between gap-2 px-1.5">
+                  <h3
+                    id="discussion-room-workspace-heading"
+                    className="min-w-0 truncate text-2xs font-medium text-muted-foreground select-none"
+                  >
+                    <T>Workspace</T>
+                  </h3>
+                </div>
+                <div className="flex flex-col">
+                  {environment ? (
                     <div className={cn(THREAD_DETAILS_PANEL_LOCKED_ROW_CLASS, "flex items-center")}>
                       <EnvironmentMachineIcon
                         kind={machineKind}
@@ -721,13 +1110,13 @@ export function DiscussionDetailsPanel(props: DiscussionDetailsPanelProps) {
                     </div>
                   ) : null}
 
-                  {(hasStarted || density !== "essential") && props.host.showOpenInPicker ? (
+                  {props.workspace?.showOpenInPicker ? (
                     <OpenInPicker
-                      keybindings={props.host.keybindings}
+                      keybindings={props.workspace.keybindings}
                       environmentId={props.environmentId}
-                      availableEditors={props.host.availableEditors}
+                      availableEditors={props.workspace.availableEditors}
                       openInCwd={props.gitCwd}
-                      enableShortcut={props.host.openInShortcutEnabled}
+                      enableShortcut={props.workspace.openInShortcutEnabled}
                       displayMode="panel"
                     />
                   ) : null}
@@ -751,7 +1140,7 @@ export function DiscussionDetailsPanel(props: DiscussionDetailsPanelProps) {
                           ? gt`Copied commit SHA`
                           : gt`Base commit ${{ sha: props.baseRef }} · Click to copy`
                       }
-                      side="left"
+                      side="right"
                     >
                       {copiedSha ? (
                         <CheckIcon
@@ -775,225 +1164,26 @@ export function DiscussionDetailsPanel(props: DiscussionDetailsPanelProps) {
                     </SharedTooltipTrigger>
                   ) : null}
 
-                  {props.host.activeProjectScripts !== undefined ? (
+                  {props.workspace?.activeProjectScripts !== undefined ? (
                     <ProjectScriptsControl
                       environmentId={props.environmentId}
                       displayMode="panel"
-                      scripts={props.host.activeProjectScripts}
+                      scripts={props.workspace.activeProjectScripts}
                       fileScripts={t3File.scripts}
                       onActionsMenuOpen={t3File.refresh}
-                      preferredScriptId={props.host.preferredScriptId}
-                      onRunScript={props.host.onRunProjectScript}
-                      onAddScript={props.host.onAddProjectScript}
-                      onUpdateScript={props.host.onUpdateProjectScript}
-                      onDeleteScript={props.host.onDeleteProjectScript}
+                      preferredScriptId={props.workspace.preferredScriptId}
+                      onRunScript={props.workspace.onRunProjectScript}
+                      onAddScript={props.workspace.onAddProjectScript}
+                      onUpdateScript={props.workspace.onUpdateProjectScript}
+                      onDeleteScript={props.workspace.onDeleteProjectScript}
                     />
                   ) : null}
-                </>
-              ) : null}
-            </div>
-          </ThreadDetailsSection>
-
-          <ThreadDetailsSection
-            headingId="discussion-details-members-heading"
-            title={
-              runningMemberCount > 0
-                ? gt`Members · ${{ count: runningMemberCount }} replying`
-                : gt`Members`
-            }
-            data-thread-relationships-panel
-            actions={
-              props.onCompactAllMembers && hasAnyMemberThread ? (
-                <CompactAllMembersAction
-                  members={memberSummaries}
-                  providers={props.providers}
-                  isDiscussionRunning={props.isDiscussionRunning === true}
-                  isCompactingAny={isCompactingAny}
-                  onCompactAllMembers={props.onCompactAllMembers}
-                />
-              ) : undefined
-            }
-          >
-            {memberSummaries.length > 0 ? (
-              <ul
-                aria-label={gt`Discussion members`}
-                className="m-0 max-h-[15rem] list-none overflow-y-auto p-0"
-              >
-                {memberSummaries.map((member) => {
-                  const provider = props.providers.find(
-                    (item) => item.instanceId === member.instanceId,
-                  );
-                  const modelLabel =
-                    props.options
-                      .get(member.instanceId)
-                      ?.find((option) => option.slug === member.model)?.name ?? member.model;
-                  return (
-                    <DiscussionMemberRow
-                      key={`${member.index}:${member.name}`}
-                      member={member}
-                      provider={provider}
-                      providers={props.providers}
-                      modelLabel={modelLabel}
-                      canEditModels={props.canEditModels}
-                      isPrivateActive={
-                        props.audience !== null &&
-                        props.audience.length === 1 &&
-                        props.audience[0] === member.index
-                      }
-                      isInActiveBranch={
-                        props.audience !== null && props.audience.includes(member.index)
-                      }
-                      isCompacting={props.compactingMemberIndices?.has(member.index) ?? false}
-                      isCompactingAny={isCompactingAny}
-                      onMemberModel={() => props.onMemberModel(member.index)}
-                      onPrivateChat={() => props.onViewAudience([member.index])}
-                      onCompactMember={props.onCompactMember}
-                    />
-                  );
-                })}
-              </ul>
-            ) : props.onChooseMembers ? (
-              <ThreadDetailsControl part="row" onClick={props.onChooseMembers}>
-                <PlusIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
-                <span className={THREAD_DETAILS_PANEL_LABEL_CLASS}>
-                  <T>Choose at least two models</T>
-                </span>
-              </ThreadDetailsControl>
+                </div>
+              </section>
             ) : null}
-          </ThreadDetailsSection>
-
-          {outlineTurns.length > 0 && props.onJumpToTarget ? (
-            <ThreadDetailsSection
-              headingId="discussion-details-timeline-heading"
-              title={gt`${plural(
-                { count: outlineTurns.length },
-                {
-                  one: part`Discussion timeline · ${{ count: outlineTurns.length }} round`,
-                  other: part`Discussion timeline · ${{ count: outlineTurns.length }} rounds`,
-                },
-              )}`}
-              data-discussion-timeline-panel
-            >
-              <div className="max-h-[12rem] overflow-y-auto">
-                <DiscussionTimelineNav
-                  turns={outlineTurns}
-                  members={props.members}
-                  providers={props.providers}
-                  activeScope={activeScope}
-                  activeTurn={props.activeTurn ?? null}
-                  onJump={props.onJumpToTarget}
-                  compact
-                />
-              </div>
-            </ThreadDetailsSection>
-          ) : null}
-
-          {props.members.length >= 2 ? (
-            <ThreadDetailsSection
-              headingId="discussion-details-side-chats-heading"
-              title={
-                runningBranchCount > 0
-                  ? gt`Side chats · ${{ count: runningBranchCount }} replying`
-                  : gt`Side chats`
-              }
-              data-thread-side-chats-panel
-              actions={
-                <NewSideChatPopover
-                  members={props.members}
-                  providers={props.providers}
-                  onSelectAudience={props.onViewAudience}
-                />
-              }
-            >
-              <ul
-                aria-label={gt`Side chat branches`}
-                className="m-0 max-h-[13.5rem] list-none overflow-y-auto p-0"
-              >
-                {props.audience !== null ? (
-                  <li className="flex items-center">
-                    <ThreadDetailsControl part="row" onClick={() => props.onViewAudience(null)}>
-                      <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
-                        <MessagesSquareIcon
-                          className={THREAD_DETAILS_PANEL_ICON_CLASS}
-                          aria-hidden
-                        />
-                        {runningScopes.has("public") ? (
-                          <span
-                            className="absolute -right-1 -bottom-1 size-2 rounded-full border-2 border-card bg-info"
-                            aria-hidden="true"
-                          />
-                        ) : null}
-                      </span>
-                      <span className="min-w-0 flex-1 truncate font-medium text-foreground/85">
-                        <T>Main room (Public discussion)</T>
-                      </span>
-                      {publicCount > 0 ? (
-                        <span className="shrink-0 text-2xs tabular-nums text-muted-foreground">
-                          {publicCount}
-                        </span>
-                      ) : null}
-                    </ThreadDetailsControl>
-                  </li>
-                ) : null}
-                {visibleBranches.map(({ audience: branchAudience, count }) => {
-                  const branchScope = branchAudience.join(",");
-                  const isActive = activeScope === branchScope;
-                  const isRunning = runningScopes.has(branchScope);
-                  const branchLabel =
-                    branchAudience.length === 1
-                      ? gt`Private chat with ${{ name: props.members[branchAudience[0]!]?.name ?? "" }}`
-                      : gt`Group · ${{
-                          names: branchAudience
-                            .map((i) => props.members[i]?.name)
-                            .filter(Boolean)
-                            .join(", "),
-                        }}`;
-                  return (
-                    <li key={branchScope} className="flex items-center">
-                      <SharedTooltipTrigger
-                        render={
-                          <ThreadDetailsControl
-                            part="row"
-                            tone={isActive ? "primary" : "default"}
-                            aria-current={isActive ? "true" : undefined}
-                            onClick={() => props.onViewAudience(branchAudience)}
-                          />
-                        }
-                        label={branchLabel}
-                        side="left"
-                      >
-                        <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
-                          <LockKeyholeIcon
-                            className={THREAD_DETAILS_PANEL_ICON_CLASS}
-                            aria-hidden
-                          />
-                          {isRunning ? (
-                            <span
-                              className="absolute -right-1 -bottom-1 size-2 rounded-full border-2 border-card bg-info"
-                              aria-hidden="true"
-                            />
-                          ) : null}
-                        </span>
-                        <span className="min-w-0 flex-1 truncate font-medium text-foreground/85">
-                          {branchLabel}
-                        </span>
-                        <span className="shrink-0 text-2xs tabular-nums text-muted-foreground">
-                          {count}
-                        </span>
-                      </SharedTooltipTrigger>
-                    </li>
-                  );
-                })}
-                {props.audience === null && visibleBranches.length === 0 ? (
-                  <li className="truncate px-2.5 py-1 text-xs text-muted-foreground">
-                    <T>No side chats yet</T>
-                  </li>
-                ) : null}
-              </ul>
-            </ThreadDetailsSection>
-          ) : null}
-        </TooltipProvider>
-      )}
-    </ThreadDetailsCard>
+          </div>
+        )}
+      </div>
+    </TooltipProvider>
   );
 }

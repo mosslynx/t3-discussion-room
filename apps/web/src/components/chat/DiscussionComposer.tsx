@@ -56,6 +56,7 @@ import {
   type ResponseMode,
 } from "./DiscussionShare";
 import { useImperativeHandle, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useEnvironmentSettings } from "../../hooks/useSettings";
 
 import { cn, newMessageId, randomUUID } from "../../lib/utils";
@@ -80,15 +81,20 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { DEFAULT_INTERACTION_MODE } from "../../types";
 
+import {
+  formatDiscussionSidebarKey,
+  useDiscussionSidebarSlot,
+} from "../sidebar/discussionSidebarSlot";
 import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
+import { useSidebarMobile } from "../ui/sidebar";
 import { toastManager } from "../ui/toast";
 
 import { hasAvailableCompactionProvider } from "./compaction.logic";
 import { ComposerControl } from "./ComposerControl";
 import { DiscussionAudience } from "./DiscussionAudience";
-import { DiscussionDetailsPanel } from "./DiscussionDetailsPanel";
 import { DiscussionFindBar } from "./DiscussionFindBar";
+import { DiscussionRoomSidebar } from "./DiscussionRoomSidebar";
 import { ComposerFooterModeControls } from "./ComposerFooterControls";
 import {
   ComposerEffortColumn,
@@ -120,6 +126,7 @@ import {
   discussionPlainSummary,
   discussionQueuedCancelDraftRestore,
   discussionQueuedSummary,
+  discussionSearchParamValue,
   discussionSendActionMode,
   discussionTimeline,
   discussionSources,
@@ -130,6 +137,7 @@ import {
   type DiscussionActiveMemberSummary,
   type DiscussionJumpTarget,
   type DiscussionMemberSummary,
+  type DiscussionPendingDecision,
   type DiscussionSource,
   type DiscussionTimeline,
   toggleDiscussionModel,
@@ -144,10 +152,10 @@ export function DiscussionComposer({
   project,
   baseRef,
   providers,
-  state: { draft, threadKey },
+  state: { draft, runId, threadKey },
   onRunChange,
   controls,
-  detailsHost,
+  workspaceHost,
   findOpen,
   onFindOpenChange,
   onOpenProviderSetup,
@@ -164,6 +172,8 @@ export function DiscussionComposer({
 }) {
   const gt = useGT();
   const m = useMessages();
+  const discussionSidebarSlot = useDiscussionSidebarSlot();
+  const { isMobile, setOpenMobile } = useSidebarMobile();
   const settings = useEnvironmentSettings(environmentId);
   const managedPolicy = useManagedPolicy(environmentId);
   const input = data?.discussion;
@@ -178,10 +188,14 @@ export function DiscussionComposer({
   const canUpdate = useAtomValue(serverEnvironment.updateDiscussion.permissionAtom(environmentId));
   const start = useAtomCommand(serverEnvironment.startDiscussion, { reportFailure: false });
   const update = useAtomCommand(serverEnvironment.updateDiscussion, { reportFailure: false });
+  const cancelWorkflowRun = useAtomCommand(serverEnvironment.cancelWorkflowRun, {
+    reportFailure: false,
+  });
   const startThreadTurn = useOrchestrationCommand(threadEnvironment.startTurn, {
     reportFailure: false,
   });
   const [busy, setBusy] = useState(false);
+  const [endingDiscussion, setEndingDiscussion] = useState(false);
   const [submitted, setSubmitted] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
@@ -1074,6 +1088,65 @@ export function DiscussionComposer({
     composerRef.current?.resetCursorState({ prompt: nextPrompt, cursor: nextPrompt.length });
     composerRef.current?.focusAtEnd();
   };
+  const handleUsePendingDecision = (decision: DiscussionPendingDecision) => {
+    const normalizedAudience =
+      decision.audience === null ? null : [...decision.audience].sort((a, b) => a - b);
+    const targetScope = normalizedAudience === null ? "public" : normalizedAudience.join(",");
+    if (targetScope === scope) {
+      handleUseDecision(decision.text);
+      return;
+    }
+    const nextResponse: ResponseMode =
+      normalizedAudience?.length === 1 && response !== "share" ? "normal" : response;
+    changeAudience(normalizedAudience, nextResponse);
+    const nextDraftScope =
+      !input && normalizedAudience
+        ? normalizedAudience
+            .map((i) => selections[i]?.instanceId + "-" + selections[i]?.model)
+            .join(",")
+        : targetScope;
+    const nextDraftKey = `meeting-${run?.runId ?? threadKey}-${nextDraftScope}-${nextResponse === "independent" ? "independent" : "chat"}`;
+    const nextTarget = scopeThreadRef(environmentId, ThreadId.make(nextDraftKey));
+    const store = useComposerDraftStore.getState();
+    const livePrompt = store.getComposerDraft(nextTarget)?.prompt ?? "";
+    const nextPrompt = appendDiscussionDecisionPrompt({
+      livePrompt,
+      decisionText: decision.text,
+      formatLead: (item) => gt`Regarding "${{ decision: item }}": `,
+    });
+    if (nextPrompt !== null) {
+      store.setPrompt(nextTarget, nextPrompt);
+      promptRef.current = nextPrompt;
+    }
+    requestAnimationFrame(() => composerRef.current?.focusAtEnd());
+  };
+  const endDiscussion = async () => {
+    if (!run || ended || endingDiscussion) return;
+    setEndingDiscussion(true);
+    setError(null);
+    const result = await cancelWorkflowRun({
+      environmentId,
+      input: { runId: run.runId },
+    });
+    setEndingDiscussion(false);
+    if (result._tag === "Failure") {
+      if (!isAtomCommandInterrupted(result)) {
+        const message = thrownErrorMessage(squashAtomCommandFailure(result), m);
+        setError(message);
+        toastManager.add({
+          type: "error",
+          title: gt`Could not end discussion`,
+          description: message,
+        });
+      }
+      return;
+    }
+    refresh();
+  };
+  const currentDiscussionKey = formatDiscussionSidebarKey(
+    environmentId,
+    discussionSearchParamValue(run?.runId ?? runId),
+  );
   useImperativeHandle(controls, () => ({
     find: () => {
       if (!run) return;
@@ -1383,7 +1456,6 @@ export function DiscussionComposer({
       {data ? (
         <DiscussionMessages
           environmentId={environmentId}
-          detailsThreadRef={detailsHost?.threadRef ?? null}
           jumpToEnd={jumpToEnd}
           data={data}
           timeline={scopedTimeline}
@@ -1461,7 +1533,6 @@ export function DiscussionComposer({
           activeTurn={activeTurn}
           onActiveTurnChange={setActiveTurn}
           jumpRequest={jumpRequest}
-          onJumpToTarget={handleJumpToTarget}
         />
       ) : null}
       {ended || run?.status === "paused" ? (
@@ -1765,41 +1836,56 @@ export function DiscussionComposer({
           </div>
         </>
       )}
-      {detailsHost ? (
-        <DiscussionDetailsPanel
-          host={detailsHost}
-          environmentId={environmentId}
-          gitCwd={gitCwd ?? null}
-          baseRef={input?.baseRef ?? baseRef}
-          members={members}
-          selections={selections}
-          providers={providers}
-          options={options}
-          timeline={timeline}
-          steps={data?.steps}
-          activeTurn={activeTurn}
-          onJumpToTarget={handleJumpToTarget}
-          runActive={!!run && !ended}
-          canEditModels={!ended && !busy && run?.status !== "paused"}
-          audience={audience}
-          onViewAudience={(value) => changeAudience(value)}
-          onMemberModel={(index) => {
-            setActive(index);
-            setPicker("model");
-          }}
-          onChooseMembers={!input ? () => setPicker("members") : undefined}
-          onCompactMember={
-            !ended && run?.status !== "paused" ? (member) => void compactMember(member) : undefined
-          }
-          onCompactAllMembers={
-            !ended && run?.status !== "paused"
-              ? (targets) => void compactAllMembers(targets)
-              : undefined
-          }
-          compactingMemberIndices={compactingMemberIndices}
-          isDiscussionRunning={canStop || busy}
-        />
-      ) : null}
+      {discussionSidebarSlot?.slotElement
+        ? createPortal(
+            <DiscussionRoomSidebar
+              environmentId={environmentId}
+              gitCwd={gitCwd ?? null}
+              baseRef={input?.baseRef ?? baseRef}
+              workspace={workspaceHost}
+              members={members}
+              selections={selections}
+              providers={providers}
+              options={options}
+              timeline={timeline}
+              steps={data?.steps}
+              activeTurn={activeTurn}
+              onJumpToTarget={handleJumpToTarget}
+              runActive={!!run && !ended}
+              canEditModels={!ended && !busy && run?.status !== "paused"}
+              audience={audience}
+              onViewAudience={(value) => changeAudience(value)}
+              onMemberModel={(index) => {
+                setActive(index);
+                setPicker("model");
+              }}
+              onChooseMembers={!input ? () => setPicker("members") : undefined}
+              onCompactMember={
+                !ended && run?.status !== "paused"
+                  ? (member) => void compactMember(member)
+                  : undefined
+              }
+              onCompactAllMembers={
+                !ended && run?.status !== "paused"
+                  ? (targets) => void compactAllMembers(targets)
+                  : undefined
+              }
+              compactingMemberIndices={compactingMemberIndices}
+              isDiscussionRunning={canStop || busy}
+              draftPrompt={currentDraft.prompt}
+              onUseDecision={
+                !ended && run?.status !== "paused" ? handleUsePendingDecision : undefined
+              }
+              onBackToAllThreads={() =>
+                discussionSidebarSlot.setPeekedDiscussionKey(currentDiscussionKey)
+              }
+              onEndDiscussion={run && !ended ? () => void endDiscussion() : undefined}
+              endingDiscussion={endingDiscussion}
+              onCloseMobile={isMobile ? () => setOpenMobile(false) : undefined}
+            />,
+            discussionSidebarSlot.slotElement,
+          )
+        : null}
     </>
   );
 }

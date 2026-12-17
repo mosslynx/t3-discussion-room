@@ -1,19 +1,37 @@
 import { Link } from "@tanstack/react-router";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import {
+  isAtomCommandInterrupted,
+  squashAtomCommandFailure,
+} from "@t3tools/client-runtime/state/runtime";
 import { DISCUSSION_WORKFLOW } from "@t3tools/contracts";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
-import { T, useGT } from "gt-react";
+import { T, useGT, useMessages } from "gt-react";
 import { ChevronDownIcon, PlusIcon, ArrowUpRightIcon, SearchIcon } from "lucide-react";
+import { useState } from "react";
+import { createPortal } from "react-dom";
 
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
+import { useAtomCommand } from "../../state/use-atom-command";
 
+import {
+  formatDiscussionSidebarKey,
+  useDiscussionSidebarSlot,
+} from "../sidebar/discussionSidebarSlot";
 import { Menu, MenuItem, MenuPopup, MenuTrigger, MenuSeparator, MenuShortcut } from "../ui/menu";
+import { useSidebarMobile } from "../ui/sidebar";
+import { toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import type { DiscussionProps } from "./DiscussionButton";
 import { DiscussionComposer } from "./DiscussionComposer";
-import { DiscussionDetailsPanel } from "./DiscussionDetailsPanel";
+import { DiscussionRoomSidebar } from "./DiscussionRoomSidebar";
 import { DiscussionRounds } from "./DiscussionRounds";
-import { discussionDisplayTitle, recentDiscussions } from "./discussion.logic";
+import {
+  discussionDisplayTitle,
+  discussionSearchParamValue,
+  recentDiscussions,
+} from "./discussion.logic";
 
 export function DiscussionTitle({
   environmentId,
@@ -89,12 +107,19 @@ export function DiscussionTitle({
 
 export default function DiscussionChat(props: DiscussionProps) {
   const gt = useGT();
+  const m = useMessages();
   const {
     environmentId,
     project,
     state: { runId },
     onRunChange,
   } = props;
+  const discussionSidebarSlot = useDiscussionSidebarSlot();
+  const { isMobile, setOpenMobile } = useSidebarMobile();
+  const cancelWorkflowRun = useAtomCommand(serverEnvironment.cancelWorkflowRun, {
+    reportFailure: false,
+  });
+  const [endingDiscussion, setEndingDiscussion] = useState(false);
   const live = useEnvironmentQuery(serverEnvironment.workflowsLive({ environmentId, input: {} }));
   const detail = useEnvironmentQuery(
     runId === null ? null : serverEnvironment.workflowRun({ environmentId, input: { runId } }),
@@ -103,25 +128,63 @@ export default function DiscussionChat(props: DiscussionProps) {
     (item) => item.name === DISCUSSION_WORKFLOW && item.version === 1,
   );
   const data = detail.data;
-  const fallbackDetailsPanel =
-    props.detailsHost && (runId === null ? false : !data || data.discussion?.mode !== "chat") ? (
-      <DiscussionDetailsPanel
-        host={props.detailsHost}
-        environmentId={environmentId}
-        gitCwd={props.gitCwd ?? null}
-        baseRef={data?.discussion?.baseRef ?? props.baseRef}
-        members={data?.discussion?.participants ?? []}
-        selections={[]}
-        providers={props.providers}
-        options={new Map()}
-        timeline={[]}
-        runActive={data ? data.run.endedAt === null : false}
-        canEditModels={false}
-        audience={null}
-        onViewAudience={() => {}}
-        onMemberModel={() => {}}
-      />
-    ) : null;
+  const currentDiscussionKey = formatDiscussionSidebarKey(
+    environmentId,
+    discussionSearchParamValue(runId),
+  );
+  const endFallbackDiscussion = async () => {
+    if (!data || data.run.endedAt !== null || endingDiscussion) return;
+    setEndingDiscussion(true);
+    const result = await cancelWorkflowRun({
+      environmentId,
+      input: { runId: data.run.runId },
+    });
+    setEndingDiscussion(false);
+    if (result._tag === "Failure") {
+      if (!isAtomCommandInterrupted(result)) {
+        toastManager.add({
+          type: "error",
+          title: gt`Could not end discussion`,
+          description: thrownErrorMessage(squashAtomCommandFailure(result), m),
+        });
+      }
+      return;
+    }
+    detail.refresh();
+  };
+  const fallbackRoomSidebar =
+    discussionSidebarSlot?.slotElement &&
+    runId !== null &&
+    (!data || data.discussion?.mode !== "chat")
+      ? createPortal(
+          <DiscussionRoomSidebar
+            environmentId={environmentId}
+            gitCwd={props.gitCwd ?? null}
+            baseRef={data?.discussion?.baseRef ?? props.baseRef}
+            workspace={props.workspaceHost}
+            members={data?.discussion?.participants ?? []}
+            selections={[]}
+            providers={props.providers}
+            options={new Map()}
+            timeline={[]}
+            runActive={data ? data.run.endedAt === null : false}
+            canEditModels={false}
+            audience={null}
+            onViewAudience={() => {}}
+            onMemberModel={() => {}}
+            onBackToAllThreads={() =>
+              discussionSidebarSlot.setPeekedDiscussionKey(currentDiscussionKey)
+            }
+            onEndDiscussion={
+              data && data.run.endedAt === null ? () => void endFallbackDiscussion() : undefined
+            }
+            endingDiscussion={endingDiscussion}
+            onCloseMobile={isMobile ? () => setOpenMobile(false) : undefined}
+            loading={!data && !detail.error}
+          />,
+          discussionSidebarSlot.slotElement,
+        )
+      : null;
   return (
     <section
       aria-label={gt`Multi-agent discussion`}
@@ -171,7 +234,7 @@ export default function DiscussionChat(props: DiscussionProps) {
           refresh={detail.refresh}
         />
       )}
-      {fallbackDetailsPanel}
+      {fallbackRoomSidebar}
     </section>
   );
 }

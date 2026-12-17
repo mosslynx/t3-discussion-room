@@ -7899,6 +7899,7 @@
   "663f4b255cfd45d7": "Klara",
   "3fa8f2db539948b2": "Läser in",
   "b655b62eded46c1a": "Kunde inte läsa in äldre trådar. Försök igen",
+  "a5f5a30968a96a7f": "Tillbaka till aktuell diskussion",
   "08ff4b5e32bc46b8": "Inga matchande projekt.",
   "6392f9e0f61ae70c": "Inga projekt än",
   "19df05d390e2c3ae": "Visa alla projekt",
@@ -10840,7 +10841,6 @@
   "e9cc11706d0f04d4": "Fler trådåtgärder",
   "e570baebc968676c": ["Sidochattar · ", ["runningSideChats"], " körs"],
   "f3867dc4375508d8": "Sidochattar",
-  "0e00600beafca11c": "Side chat branches",
   "89dbdb4e59a009c0": [
     {
       "i": 1,
@@ -21423,6 +21423,12 @@
   "44961d41ac4f3082": "Paused",
   "19260ff11f9d169d": "Ended",
   "cf13d0e1cf6e10e4": "Avsluta diskussion",
+  "2d35549541ae21e6": "Kanaler och tidslinje",
+  "c15f4a9b0fa0a604": "Läser in diskussion…",
+  "0e0f4e8e9e031451": "Kanaler",
+  "c3fd7899505ddf1b": "Huvudrum",
+  "236aa5114c46229c": "Klicka på + för att starta en privat eller gruppchatt",
+  "381504467600d58c": "Tidslinje",
   "21dba98e78c1594c": "Avsluta",
   "aba2fe3ecdb4e1ed": [
     [
@@ -23705,30 +23711,22 @@
   "96fe4ef9f17b4f37": "Open public discussion",
   "2b1a9f238c848d61": "Start group discussion",
   "9f2a43af80632028": "New side chat",
+  "aeeb4a4e2b60b927": "Navigering i diskussionsrummet",
+  "4b6fcafd351f47a2": ["Medlemmar (", ["count"], ")"],
+  "34a24d32220115ac": "Medlemmar",
+  "fa625677c60894e1": "Diskussionskanaler",
   "4c3a31c82713fc0d": ["Copy base commit ", ["sha"]],
   "980412fa12c55cb2": "Copied commit SHA",
   "a97a98297ab75584": ["Base commit ", ["sha"], " · Click to copy"],
   "d66e1eb8eddaf178": ["Members · ", ["count"], " replying"],
   "7cbb077c92b90863": "Members",
   "4533e5bb0ee480d2": "Discussion members",
-  "c91ed030a7f0a175": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Diskussionstidslinje · ", ["count"], " omgång"],
-        "other": ["Diskussionstidslinje · ", ["count"], " omgångar"]
-      }
-    ]
-  ],
-  "dcf07ad6ed656a41": ["Side chats · ", ["count"], " replying"],
   "4aedefa4f825a590": ["Group · ", ["names"]],
   "7609c8f08dfc6722": "Click to change model",
   "7102fb5cce984b7f": "New side chat",
   "df710099cd971a14": "Pick 1 member for a private chat, or 2+ for a group.",
+  "2763be595fdda7ff": "Alla trådar",
   "5eb8fa8d9104953c": "Base commit",
-  "758112b3630fe46a": "Main room (Public discussion)",
-  "e63372680161356f": "Inga sidochattar ännu",
   "aadef200ee4bf417": "Matches in other views:",
   "a27568d6bdc63be2": "Question only",
   "36d74c277e0d004a": [["_gt_1"], " replies shared publicly"],
@@ -23803,7 +23801,7 @@
     ]
   ],
   "23b16fe02a6a2929": "Välj medlem för sammanfattning",
-  "3a5a46649ae20d33": "Diskussionstidslinje",
+  "f7a32a40813f328f": "Diskussionsnav",
   "748b606d16d86702": "Collapse reply",
   "5e527f6232534f11": "Replying…",
   "a3ac29b5648d773d": "1 queued",
@@ -23854,16 +23852,6 @@
     ]
   ],
   "72bc19f7ccfbafbf": ["Omgång ", ["current"], " / ", ["total"]],
-  "44add7f8c9712d1f": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Tidslinje · ", ["count"], " omgång"],
-        "other": ["Tidslinje · ", ["count"], " omgångar"]
-      }
-    ]
-  ],
   "95b3c7fb4f5ca164": "Diskussionstidslinje",
   "fd5643f413f3e4ad": [
     [

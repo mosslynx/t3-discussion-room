@@ -377,6 +377,7 @@ import {
   type DiscussionState,
 } from "./chat/DiscussionButton";
 import { usePendingDiscussionParam, useRouteDiscussionParam } from "./sidebar/discussionNavigation";
+import { useDiscussionSidebarSlot } from "./sidebar/discussionSidebarSlot";
 import { useSideChat } from "./chat/useSideChat";
 import { sideThreadComposer, sideThreadKindOf } from "@t3tools/client-runtime/side-thread";
 import { useOpenSurfaceInMainView } from "../hooks/useOpenSurfaceInMainView";
@@ -1443,6 +1444,7 @@ export default function ChatView(props: ChatViewProps) {
     environmentId,
     embedded || poppedOut ? null : (activeProject?.id ?? null),
   );
+  const discussionSidebarSlot = useDiscussionSidebarSlot();
   const currentDiscussion =
     discussionMemory?.threadKey === routeThreadKey ? discussionMemory : null;
   const effectiveDiscussionParam =
@@ -2462,7 +2464,7 @@ export default function ChatView(props: ChatViewProps) {
       ? activePreviewMiniPlayer
       : null;
   const canvasPreview = useThreadPreviewCanvasSource(activeThreadRef, shownPreviewMiniPlayer);
-  const detailsCardThread = embedded ? null : activeThreadRef;
+  const detailsCardThread = embedded || openDiscussion ? null : activeThreadRef;
   const effectiveCanvasPreview = openDiscussion ? null : canvasPreview;
   const threadPanelInlineOpen = useRightPanelStore((state) =>
     selectThreadPanelOpen(state.threadPanelVisibilityByThreadKey, detailsCardThread, "inline"),
@@ -3433,6 +3435,7 @@ export default function ChatView(props: ChatViewProps) {
             "modelPicker.toggle": ({ event }) => {
               if (!event.repeat) discussionControls.current?.toggleModelPicker();
             },
+            "threadPanel.toggle": () => false,
           }
         : {}),
       "rightPanel.close": ({ event }) => {
@@ -4143,10 +4146,11 @@ export default function ChatView(props: ChatViewProps) {
     keybindings,
     "rightPanel.toggleMaximized",
   );
+  const showThreadDetailsControl = openDiscussion === null;
   const panelToggleControls = (
     <PanelLayoutControls
       {...panelToggleControlProps}
-      showThreadPanelControl={!inlineRightPanelOwnsTitleBar}
+      showThreadPanelControl={showThreadDetailsControl && !inlineRightPanelOwnsTitleBar}
     />
   );
   const threadPanelHeaderControl = <ThreadPanelHeaderControl {...panelToggleControlProps} />;
@@ -4186,6 +4190,7 @@ export default function ChatView(props: ChatViewProps) {
       : null;
   const changeDiscussion = (runId: string | null) => {
     if (!openDiscussion) return;
+    discussionSidebarSlot?.setPeekedDiscussionKey(null);
     const replace = openDiscussion.runId === null && runId !== null;
     setDiscussionMemory({
       threadKey: routeThreadKey,
@@ -4381,7 +4386,9 @@ export default function ChatView(props: ChatViewProps) {
               />
             ) : null}
             {!rightPanelControlsAtRoot && !rightPanelControlsInPanel ? panelLayoutControls : null}
-            {inlineRightPanelOwnsTitleBar ? threadPanelHeaderControl : null}
+            {showThreadDetailsControl && inlineRightPanelOwnsTitleBar
+              ? threadPanelHeaderControl
+              : null}
             <ChatHeader
               activeThreadEnvironmentId={activeThread.environmentId}
               activeThreadId={activeThread.id}
@@ -4413,6 +4420,7 @@ export default function ChatView(props: ChatViewProps) {
                   <DiscussionButton
                     open={openDiscussion !== null}
                     onClick={() => {
+                      discussionSidebarSlot?.setPeekedDiscussionKey(null);
                       if (openDiscussion) {
                         setDiscussionMemory({
                           threadKey: routeThreadKey,
@@ -4473,9 +4481,9 @@ export default function ChatView(props: ChatViewProps) {
               ? {
                   store: chatCanvasStore,
                   rightPanelOpen,
-                  threadRef: detailsCardThread,
+                  threadRef: null,
                   preview: null,
-                  detailsCardTopInset: discussionFindOpen ? THREAD_FIND_BAR_RESERVED_HEIGHT : 0,
+                  detailsCardTopInset: 0,
                   composerOverlayElement: null,
                 }
               : undefined
@@ -4499,29 +4507,24 @@ export default function ChatView(props: ChatViewProps) {
                   onUsageLimitsCommand:
                     usageLimitsOffered && usageLimitsKey !== null ? openUsageLimits : undefined,
                   usageLimitsBanner,
-                  detailsHost: detailsCardThread
-                    ? {
-                        threadRef: detailsCardThread,
-                        anchor: threadPanelPopoverAnchorRef,
-                        handle: threadPanelPopoverHandle,
-                        keybindings,
-                        availableEditors,
-                        showOpenInPicker,
-                        openInShortcutEnabled: !(
-                          rightPanelOpen &&
-                          renderedRightPanelSurface?.kind === "file" &&
-                          renderedRightPanelSurface.attachment === undefined
-                        ),
-                        activeProjectScripts: activeProject ? activeProjectScripts : undefined,
-                        preferredScriptId: activeProject
-                          ? (lastInvokedScriptByProjectId[activeProject.id] ?? null)
-                          : null,
-                        onRunProjectScript: runProjectScriptStable,
-                        onAddProjectScript: saveProjectScriptStable,
-                        onUpdateProjectScript: updateProjectScriptStable,
-                        onDeleteProjectScript: deleteProjectScriptStable,
-                      }
-                    : null,
+                  workspaceHost: {
+                    keybindings,
+                    availableEditors,
+                    showOpenInPicker,
+                    openInShortcutEnabled: !(
+                      rightPanelOpen &&
+                      renderedRightPanelSurface?.kind === "file" &&
+                      renderedRightPanelSurface.attachment === undefined
+                    ),
+                    activeProjectScripts: activeProject ? activeProjectScripts : undefined,
+                    preferredScriptId: activeProject
+                      ? (lastInvokedScriptByProjectId[activeProject.id] ?? null)
+                      : null,
+                    onRunProjectScript: runProjectScriptStable,
+                    onAddProjectScript: saveProjectScriptStable,
+                    onUpdateProjectScript: updateProjectScriptStable,
+                    onDeleteProjectScript: deleteProjectScriptStable,
+                  },
                 }
               : null
           }

@@ -7,7 +7,6 @@ import {
   discussionSummaryStep,
   type EnvironmentId,
   type ProviderInstanceId,
-  type ScopedThreadRef,
   type WorkflowStep,
   type WorkflowRunDetail,
 } from "@t3tools/contracts";
@@ -16,10 +15,10 @@ import {
   Columns2Icon,
   GitBranchIcon,
   ListIcon,
-  ListTreeIcon,
   LockKeyholeIcon,
   MergeIcon,
   MessagesSquareIcon,
+  PanelLeftIcon,
   QuoteIcon,
   ReplyIcon,
   ShareIcon,
@@ -46,18 +45,17 @@ import { useOwnerWindow } from "../../lib/ownerWindow";
 import { cn } from "../../lib/utils";
 import type { AppModelOption } from "../../modelSelection";
 import type { ProviderInstanceEntry } from "../../providerInstances";
-import { selectThreadPanelOpen, useRightPanelStore } from "../../rightPanelStore";
 import ChatMarkdown from "../ChatMarkdown";
 import { Button } from "../ui/button";
 import { Group, GroupSeparator } from "../ui/group";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
-import { ChatCanvasTimelineContext, useChatCanvas } from "./ChatCanvasContext";
+import { useSidebar } from "../ui/sidebar";
+import { ChatCanvasTimelineContext } from "./ChatCanvasContext";
 import { MarkdownFindContext } from "./markdownFindContext";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { ScrollToEndButton } from "./TimelineOverlays";
 import {
   discussionBranchContext,
-  discussionBranchSummaries,
   discussionDefaultSummaryMember,
   discussionFindRevealTargets,
   discussionOutlineTurns,
@@ -70,7 +68,6 @@ import {
   discussionTurnSummary,
   discussionVisibleTurnFromRects,
   independentTurnState,
-  resolveDiscussionCompareLayout,
   shouldShowDiscussionScrollToBottom,
   type DiscussionFindMatch,
   type DiscussionJumpTarget,
@@ -83,7 +80,6 @@ import {
 } from "./DiscussionRoundSummaryCard";
 import type { Audience } from "./DiscussionShare";
 import { SourcePreview } from "./DiscussionShare";
-import { DiscussionTimelineNav } from "./DiscussionTimelineNav";
 import { DiscussionTurn } from "./DiscussionTurn";
 import { useThreadFindHighlights } from "./threadFindHighlights";
 
@@ -194,7 +190,6 @@ function DiscussionUserBubble({
 
 export function DiscussionMessages({
   environmentId,
-  detailsThreadRef,
   data,
   jumpToEnd,
   timeline,
@@ -224,12 +219,10 @@ export function DiscussionMessages({
   activeTurn,
   onActiveTurnChange,
   jumpRequest,
-  onJumpToTarget,
   showScrollToBottom,
   onShowScrollToBottomChange,
 }: {
   environmentId: EnvironmentId;
-  detailsThreadRef: ScopedThreadRef | null;
   data: WorkflowRunDetail;
   jumpToEnd: RefObject<(() => void) | null>;
   timeline: DiscussionTimeline;
@@ -259,21 +252,15 @@ export function DiscussionMessages({
   activeTurn?: number | null | undefined;
   onActiveTurnChange?: ((turn: number | null) => void) | undefined;
   jumpRequest?: { readonly id: number; readonly target: DiscussionJumpTarget } | null | undefined;
-  onJumpToTarget?: ((target: DiscussionJumpTarget) => void) | undefined;
   showScrollToBottom: boolean;
   onShowScrollToBottomChange: (show: boolean) => void;
 }) {
   const gt = useGT();
   const ownerWindow = useOwnerWindow();
-  const canvas = useChatCanvas();
+  const { isMobile, open, openMobile, toggleSidebar } = useSidebar();
+  const sidebarVisible = isMobile ? openMobile : open;
   const canvasTimeline = use(ChatCanvasTimelineContext);
   const registerTimeline = canvasTimeline?.registerTimeline;
-  const detailsCardInlineOpen = useRightPanelStore((state) =>
-    detailsThreadRef === null
-      ? false
-      : selectThreadPanelOpen(state.threadPanelVisibilityByThreadKey, detailsThreadRef, "inline"),
-  );
-  const inlineDetailsVisible = canvas?.detailsCardPlacement !== null && detailsCardInlineOpen;
   const view = useRef<HTMLDivElement>(null);
   const [scrollContainer, setScrollContainer] = useState<HTMLDivElement | null>(null);
   const [activity, setActivity] = useState<string | null>(null);
@@ -285,7 +272,6 @@ export function DiscussionMessages({
     () => new Map(),
   );
   const [summaryPickerTurn, setSummaryPickerTurn] = useState<number | null>(null);
-  const [timelinePopoverOpen, setTimelinePopoverOpen] = useState(false);
   const [compareTurns, setCompareTurns] = useState<ReadonlySet<number>>(() => new Set());
   const [openContextScopes, setOpenContextScopes] = useState<ReadonlySet<string>>(() => new Set());
   const [expandedAllContextScopes, setExpandedAllContextScopes] = useState<ReadonlySet<string>>(
@@ -418,7 +404,6 @@ export function DiscussionMessages({
   const latestTurnInView = viewTimeline.at(-1)?.turn ?? -1;
   const latestAllTurn = allTimeline.at(-1)?.turn ?? -1;
   const stepNames = new Set(data.steps.map((step) => step.name));
-  const branches = discussionBranchSummaries(allTimeline, members.length);
   const runningScopes = discussionRunningScopes(
     allTimeline,
     members.length,
@@ -452,19 +437,6 @@ export function DiscussionMessages({
   const quotes = new Map(
     allTimeline.flatMap(({ replies }) => replies.map((reply) => [reply.name, reply] as const)),
   );
-  const compareLayout =
-    canvas && canvas.container.width > 0
-      ? resolveDiscussionCompareLayout({
-          containerWidth: canvas.container.width,
-          lanePadding: canvas.lane.padding,
-          chatLeft: canvas.layout.chat.left,
-          chatWidth: canvas.layout.chat.width,
-          chatInsetStart: canvas.layout.chat.insetStart,
-          inlineDetailsCardX: inlineDetailsVisible
-            ? (canvas.detailsCardPlacement?.x ?? null)
-            : null,
-        })
-      : null;
 
   const activeFindKey =
     findActive && activeFindMatch ? `${findNavigationId}:${activeFindMatch.id}` : null;
@@ -640,187 +612,86 @@ export function DiscussionMessages({
     });
   };
 
-  const openDetailsPanel = () => {
-    if (!detailsThreadRef) return;
-    useRightPanelStore
-      .getState()
-      .setThreadPanelOpen(
-        detailsThreadRef,
-        canvas?.detailsCardPlacement ? "inline" : "popover",
-        true,
-      );
-  };
-
-  const timelineTriggerLabel =
-    effectiveActiveTurn !== null
-      ? gt`Round ${{ current: effectiveActiveTurn + 1 }} / ${{ total: outlineTurns.length }}`
-      : gt`${plural(
-          { count: outlineTurns.length },
-          {
-            one: part`Timeline · ${{ count: outlineTurns.length }} round`,
-            other: part`Timeline · ${{ count: outlineTurns.length }} rounds`,
-          },
-        )}`;
-  const timelinePopoverTrigger =
-    !inlineDetailsVisible && outlineTurns.length > 0 && onJumpToTarget ? (
-      <Popover open={timelinePopoverOpen} onOpenChange={setTimelinePopoverOpen}>
-        <PopoverTrigger render={<Button size="xs" variant="ghost-muted" className="shrink-0" />}>
-          <ListTreeIcon aria-hidden />
-          <span className="tabular-nums">{timelineTriggerLabel}</span>
-        </PopoverTrigger>
-        <PopoverPopup side="bottom" align="end" width="md" padding="compact">
-          <div className="flex min-w-0 flex-col gap-1.5">
-            <div className="flex items-center justify-between gap-2 px-1">
-              <span className="text-xs font-medium text-foreground">
-                <T>Discussion timeline</T>
-              </span>
-              <span className="text-2xs tabular-nums text-muted-foreground">
-                {gt`${plural(
-                  { count: outlineTurns.length },
-                  {
-                    one: part`${{ count: outlineTurns.length }} round`,
-                    other: part`${{ count: outlineTurns.length }} rounds`,
-                  },
-                )}`}
-              </span>
-            </div>
-            <div className="max-h-72 overflow-y-auto">
-              <DiscussionTimelineNav
-                turns={outlineTurns}
-                members={members}
-                providers={providers}
-                activeScope={activeScope}
-                activeTurn={activeTurn ?? null}
-                onJump={(target) => {
-                  setTimelinePopoverOpen(false);
-                  onJumpToTarget(target);
-                }}
-              />
-            </div>
-          </div>
-        </PopoverPopup>
-      </Popover>
-    ) : null;
+  const roundProgressLabel =
+    outlineTurns.length > 0
+      ? effectiveActiveTurn !== null
+        ? gt`Round ${{ current: effectiveActiveTurn + 1 }} / ${{ total: outlineTurns.length }}`
+        : gt`${plural(
+            { count: outlineTurns.length },
+            {
+              one: part`${{ count: outlineTurns.length }} round`,
+              other: part`${{ count: outlineTurns.length }} rounds`,
+            },
+          )}`
+      : null;
 
   return (
     <>
-      <div data-chat-canvas-top-bar className="shrink-0">
-        {audience === null ? (
-          inlineDetailsVisible ? null : (
-            <div className="border-b border-border/60">
-              <div className="chat-composer-lane flex h-8 w-full min-w-0 items-center">
-                <div className="mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) items-center gap-2">
-                  <button
-                    type="button"
-                    className="inline-flex min-w-0 shrink-0 cursor-pointer items-center gap-2 rounded-md py-0.5 text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                    onClick={openDetailsPanel}
-                  >
-                    <span className="flex shrink-0 items-center -space-x-1">
-                      {members.slice(0, 4).map((member) => {
-                        const provider = providers.find(
-                          (item) => item.instanceId === member.instanceId,
-                        );
-                        return (
-                          <span
-                            key={member.name}
-                            className="inline-flex size-4.5 items-center justify-center rounded-full border border-background bg-muted"
-                          >
-                            {provider ? (
-                              <ProviderInstanceIcon
-                                {...provider}
-                                className="size-3"
-                                iconClassName="size-3"
-                              />
-                            ) : (
-                              <MessagesSquareIcon className="size-2.5" aria-hidden />
-                            )}
-                          </span>
-                        );
-                      })}
-                    </span>
-                    <span className="truncate font-medium text-foreground/85">
-                      {gt`${plural(
-                        { count: members.length },
-                        {
-                          one: part`${{ count: members.length }} member`,
-                          other: part`${{ count: members.length }} members`,
-                        },
-                      )}`}
-                    </span>
-                  </button>
-                  {branches.length > 0 ? (
-                    <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-                      {branches.map(({ audience: branch, count }) => (
-                        <Button
-                          key={branch.join(",")}
-                          size="xs"
-                          variant="ghost-muted"
-                          onClick={() => onViewAudience(branch)}
-                        >
-                          <LockKeyholeIcon aria-hidden />
-                          <span className="max-w-28 truncate">
-                            {branch.map((i) => members[i]?.name).join(", ")}
-                          </span>
-                          <span className="tabular-nums">({count})</span>
-                          {runningScopes.has(branch.join(",")) ? (
-                            <span className="size-1.5 rounded-full bg-info" aria-hidden />
-                          ) : null}
-                        </Button>
-                      ))}
-                    </div>
-                  ) : (
-                    <div className="min-w-0 flex-1" />
-                  )}
-                  {timelinePopoverTrigger}
-                  <Button
-                    size="xs"
-                    variant="ghost-muted"
-                    className="shrink-0"
-                    onClick={openDetailsPanel}
-                  >
-                    <T>Details</T>
-                  </Button>
-                </div>
-              </div>
-            </div>
-          )
-        ) : (
-          <div className="border-b border-border/60">
+      {audience === null ? (
+        sidebarVisible ? null : (
+          <div data-chat-canvas-top-bar className="shrink-0 border-b border-border/60">
             <div className="chat-composer-lane flex h-9 w-full min-w-0 items-center">
-              <div className="mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) items-center gap-1.5 text-xs">
-                <Button size="xs" variant="ghost-muted" onClick={() => onViewAudience(null)}>
-                  ← {gt`Back to discussion`}
-                  {otherScopeRunning ? (
+              <div className="mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) items-center gap-2 text-xs">
+                <Button
+                  size="xs"
+                  variant="ghost-muted"
+                  className="shrink-0"
+                  onClick={toggleSidebar}
+                >
+                  <PanelLeftIcon aria-hidden />
+                  <T>Discussion nav</T>
+                  {runningScopes.size > 0 ? (
                     <span className="size-1.5 rounded-full bg-info" aria-hidden />
                   ) : null}
                 </Button>
-                <span className="text-muted-foreground/60" aria-hidden>
-                  ·
+                <span className="min-w-0 truncate text-muted-foreground">
+                  {gt`${plural(
+                    { count: members.length },
+                    {
+                      one: part`${{ count: members.length }} member`,
+                      other: part`${{ count: members.length }} members`,
+                    },
+                  )}`}
+                  {roundProgressLabel ? ` · ${roundProgressLabel}` : null}
                 </span>
-                <LockKeyholeIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
-                <span className="min-w-0 flex-1 truncate font-medium text-foreground/85">
-                  {audience.length === 1
-                    ? gt`Private chat with ${{ name: members[audience[0]!]?.name ?? "" }}`
-                    : gt`Group · ${{ names: audience.map((i) => members[i]?.name).join(", ") }}`}
-                </span>
-                {!inlineDetailsVisible ? (
-                  <>
-                    {timelinePopoverTrigger}
-                    <Button
-                      size="xs"
-                      variant="ghost-muted"
-                      className="shrink-0"
-                      onClick={openDetailsPanel}
-                    >
-                      <T>Details</T>
-                    </Button>
-                  </>
-                ) : null}
               </div>
             </div>
           </div>
-        )}
-      </div>
+        )
+      ) : (
+        <div data-chat-canvas-top-bar className="shrink-0 border-b border-border/60">
+          <div className="chat-composer-lane flex h-9 w-full min-w-0 items-center">
+            <div className="mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) items-center gap-1.5 text-xs">
+              <Button size="xs" variant="ghost-muted" onClick={() => onViewAudience(null)}>
+                ← {gt`Back to discussion`}
+                {otherScopeRunning ? (
+                  <span className="size-1.5 rounded-full bg-info" aria-hidden />
+                ) : null}
+              </Button>
+              <span className="text-muted-foreground/60" aria-hidden>
+                ·
+              </span>
+              <LockKeyholeIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+              <span className="min-w-0 flex-1 truncate font-medium text-foreground/85">
+                {audience.length === 1
+                  ? gt`Private chat with ${{ name: members[audience[0]!]?.name ?? "" }}`
+                  : gt`Group · ${{ names: audience.map((i) => members[i]?.name).join(", ") }}`}
+              </span>
+              {!sidebarVisible ? (
+                <Button
+                  size="xs"
+                  variant="ghost-muted"
+                  className="shrink-0"
+                  onClick={toggleSidebar}
+                >
+                  <PanelLeftIcon aria-hidden />
+                  <T>Discussion nav</T>
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      )}
       <div className="relative flex min-h-0 flex-1 flex-col">
         {findBar}
         {/* oxlint-disable-next-line t3code/require-centered-scroll-gutter -- discussion scroll gutter aligns with ChatCanvas lane variables via messages-timeline-scroll */}
@@ -1043,7 +914,6 @@ export function DiscussionMessages({
                   isOpen &&
                   replies.length >= 2 &&
                   compareTurns.has(turn);
-                const canCompare = compareLayout === null || compareLayout.maxWidth >= 672;
                 const summaryInfo = discussionTurnSummary(data.steps, turn);
                 const hasCompletedSummary =
                   summaryInfo.status === "completed" && summaryInfo.summary !== null;
@@ -1571,19 +1441,9 @@ export function DiscussionMessages({
                       className={
                         message.visibility === "independent"
                           ? isCompare
-                            ? compareLayout
-                              ? "@container/compare-card w-full min-w-0 rounded-xl border border-border/70 bg-card/70 p-3.5"
-                              : "@container/compare-card mx-auto w-full min-w-0 max-w-(--chat-content-max-width) rounded-xl border border-border/70 bg-card/70 p-3.5"
+                            ? "@container/compare-card mx-auto w-full min-w-0 max-w-6xl rounded-xl border border-border/70 bg-card/70 p-3.5"
                             : "mx-auto w-full min-w-0 max-w-(--chat-content-max-width) rounded-xl border border-border/70 bg-card/70 p-3.5"
                           : "contents"
-                      }
-                      style={
-                        isCompare && compareLayout
-                          ? {
-                              marginInlineStart: compareLayout.marginInlineStart,
-                              maxWidth: compareLayout.maxWidth,
-                            }
-                          : undefined
                       }
                     >
                       {message.visibility === "independent" ? (
@@ -1639,7 +1499,7 @@ export function DiscussionMessages({
                               />
                             </span>
                           </button>
-                          {isOpen && replies.length >= 2 && canCompare ? (
+                          {isOpen && replies.length >= 2 ? (
                             <Button
                               size="xs"
                               variant={isCompare ? "secondary" : "ghost-muted"}

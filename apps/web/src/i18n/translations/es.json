@@ -7961,6 +7961,7 @@
   "663f4b255cfd45d7": "Resueltos",
   "3fa8f2db539948b2": "Cargando",
   "b655b62eded46c1a": "No se pudieron cargar los hilos anteriores. Reintentar",
+  "a5f5a30968a96a7f": "Volver a la discusión actual",
   "08ff4b5e32bc46b8": "No hay proyectos que coincidan.",
   "6392f9e0f61ae70c": "Aún no hay proyectos",
   "19df05d390e2c3ae": "Mostrar todos los proyectos",
@@ -10871,7 +10872,6 @@
   "e9cc11706d0f04d4": "Más acciones del hilo",
   "e570baebc968676c": ["Chats laterales · ", ["runningSideChats"], " en curso"],
   "f3867dc4375508d8": "Chats laterales",
-  "0e00600beafca11c": "Side chat branches",
   "89dbdb4e59a009c0": [
     {
       "i": 1,
@@ -21529,6 +21529,12 @@
   "44961d41ac4f3082": "Paused",
   "19260ff11f9d169d": "Ended",
   "cf13d0e1cf6e10e4": "Finalizar discusión",
+  "2d35549541ae21e6": "Canales y cronología",
+  "c15f4a9b0fa0a604": "Cargando discusión…",
+  "0e0f4e8e9e031451": "Canales",
+  "c3fd7899505ddf1b": "Sala principal",
+  "236aa5114c46229c": "Haz clic en + para iniciar un chat privado o grupal",
+  "381504467600d58c": "Cronología",
   "21dba98e78c1594c": "Finalizar",
   "aba2fe3ecdb4e1ed": [
     [
@@ -23871,30 +23877,22 @@
   "96fe4ef9f17b4f37": "Open public discussion",
   "2b1a9f238c848d61": "Start group discussion",
   "9f2a43af80632028": "New side chat",
+  "aeeb4a4e2b60b927": "Navegación de la sala de discusión",
+  "4b6fcafd351f47a2": ["Miembros (", ["count"], ")"],
+  "34a24d32220115ac": "Miembros",
+  "fa625677c60894e1": "Canales de discusión",
   "4c3a31c82713fc0d": ["Copy base commit ", ["sha"]],
   "980412fa12c55cb2": "Copied commit SHA",
   "a97a98297ab75584": ["Base commit ", ["sha"], " · Click to copy"],
   "d66e1eb8eddaf178": ["Members · ", ["count"], " replying"],
   "7cbb077c92b90863": "Members",
   "4533e5bb0ee480d2": "Discussion members",
-  "c91ed030a7f0a175": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Línea temporal · ", ["count"], " ronda"],
-        "other": ["Línea temporal · ", ["count"], " rondas"]
-      }
-    ]
-  ],
-  "dcf07ad6ed656a41": ["Side chats · ", ["count"], " replying"],
   "4aedefa4f825a590": ["Group · ", ["names"]],
   "7609c8f08dfc6722": "Click to change model",
   "7102fb5cce984b7f": "New side chat",
   "df710099cd971a14": "Pick 1 member for a private chat, or 2+ for a group.",
+  "2763be595fdda7ff": "Todos los hilos",
   "5eb8fa8d9104953c": "Base commit",
-  "758112b3630fe46a": "Main room (Public discussion)",
-  "e63372680161356f": "Aún no hay chats laterales",
   "aadef200ee4bf417": "Matches in other views:",
   "a27568d6bdc63be2": "Question only",
   "36d74c277e0d004a": [["_gt_1"], " replies shared publicly"],
@@ -23969,7 +23967,7 @@
     ]
   ],
   "23b16fe02a6a2929": "Elegir miembro para resumir",
-  "3a5a46649ae20d33": "Línea temporal de la discusión",
+  "f7a32a40813f328f": "Navegación",
   "748b606d16d86702": "Collapse reply",
   "5e527f6232534f11": "Replying…",
   "a3ac29b5648d773d": "1 queued",
@@ -24020,16 +24018,6 @@
     ]
   ],
   "72bc19f7ccfbafbf": ["Ronda ", ["current"], " / ", ["total"]],
-  "44add7f8c9712d1f": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Cronología · ", ["count"], " ronda"],
-        "other": ["Cronología · ", ["count"], " rondas"]
-      }
-    ]
-  ],
   "95b3c7fb4f5ca164": "Línea temporal de la discusión",
   "fd5643f413f3e4ad": [
     [

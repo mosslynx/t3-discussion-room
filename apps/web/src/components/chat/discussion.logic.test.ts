@@ -39,6 +39,7 @@ import {
   discussionMentionedSkills,
   discussionMentions,
   discussionOutlineTurns,
+  discussionPendingDecisions,
   discussionProcessCollapseDefault,
   discussionQueuedCancelDraftRestore,
   discussionQueuedSummary,
@@ -58,6 +59,7 @@ import {
   formatDiscussionReplyToQuestion,
   groupSidebarProjectEntries,
   interleaveSidebarEntries,
+  isDiscussionDecisionInDraft,
   mergeSidebarSearchResults,
   parseDiscussionSearchParam,
   partitionSidebarDiscussions,
@@ -2286,5 +2288,137 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
         formatLead,
       }),
     ).toBeNull();
+
+    expect(
+      isDiscussionDecisionInDraft({
+        livePrompt: first!,
+        decisionText: "确认 mock-* 与 host-top100:* 规则",
+      }),
+    ).toBe(true);
+    expect(
+      isDiscussionDecisionInDraft({
+        livePrompt: 'Regarding "确认 mock-* 与 host-top100:* 规则": 都保留',
+        decisionText: "确认 mock-* 与 host-top100:* 规则",
+      }),
+    ).toBe(true);
+    expect(
+      isDiscussionDecisionInDraft({
+        livePrompt: first!,
+        decisionText: "Choose default cache TTL (30s vs 5m)",
+      }),
+    ).toBe(false);
+    expect(isDiscussionDecisionInDraft({ livePrompt: "", decisionText: "Pick TTL" })).toBe(false);
+  });
+
+  it("collects pending decisions from the latest completed summary per scope and supersedes older summaries", () => {
+    const models = participants.map(({ model }) => ({ model }));
+
+    expect(discussionPendingDecisions([], [], input.participants)).toEqual([]);
+
+    const baseSteps: WorkflowStep[] = [
+      step("reply-0-0-0", "t0", "Initial reply"),
+      step("summary-0", "sum-0", {
+        member: 0,
+        model: "a",
+        headline: "Round 0 summary",
+        conclusions: [],
+        disagreements: [],
+        decisions: [
+          "  Pick default cache TTL  ",
+          "Pick default cache TTL",
+          "Confirm fallback store",
+        ],
+      }),
+      step("message-1", null, {
+        visibility: "group",
+        audience: [0, 1],
+        recipients: [0, 1],
+        automatic: false,
+        quotes: [],
+        question: "Group follow-up",
+        models,
+      }),
+      step("reply-1-0-0", "t0-g", "Group reply"),
+      step("summary-1", "sum-1", {
+        member: 1,
+        model: "b",
+        headline: "Group summary",
+        conclusions: [],
+        disagreements: [],
+        decisions: ["Approve rollout window"],
+      }),
+      // Newer public turn with a running summary does not erase turn 0's completed public decisions.
+      step("message-2", null, {
+        visibility: "public",
+        recipients: [0, 1, 2],
+        automatic: false,
+        quotes: [],
+        question: "Follow-up public question",
+        models,
+      }),
+      { ...step("summary-2", "sum-2", null), status: "running" },
+      // Private turn with failed summary produces no decisions.
+      step("message-3", null, {
+        visibility: "single",
+        audience: [2],
+        recipients: [2],
+        automatic: false,
+        quotes: [],
+        question: "Private check",
+        models,
+      }),
+      { ...step("summary-3", "sum-3", null), status: "failed", detail: "Timeout" },
+    ];
+
+    const timeline = discussionTimeline(
+      {
+        ...input,
+        mode: "chat",
+        question: "Main cache discussion",
+        chat: { visibility: "public", recipients: [0, 1, 2], automatic: false, quotes: [] },
+      },
+      baseSteps,
+    );
+
+    expect(discussionPendingDecisions(timeline, baseSteps, input.participants)).toEqual([
+      { turn: 1, scope: "0,1", audience: [0, 1], text: "Approve rollout window" },
+      { turn: 0, scope: "public", audience: null, text: "Pick default cache TTL" },
+      { turn: 0, scope: "public", audience: null, text: "Confirm fallback store" },
+    ]);
+
+    // Once turn 2 (public) completes its summary, it supersedes turn 0's public decisions.
+    const supersededSteps = baseSteps.map((entry) =>
+      entry.name === "summary-2"
+        ? step("summary-2", "sum-2", {
+            member: 0,
+            model: "a",
+            headline: "Updated public summary",
+            conclusions: [],
+            disagreements: [],
+            decisions: ["Ship phase 1 today"],
+          })
+        : entry,
+    );
+    expect(discussionPendingDecisions(timeline, supersededSteps, input.participants)).toEqual([
+      { turn: 2, scope: "public", audience: null, text: "Ship phase 1 today" },
+      { turn: 1, scope: "0,1", audience: [0, 1], text: "Approve rollout window" },
+    ]);
+
+    // A newer completed summary with zero decisions clears that scope's pending decisions.
+    const clearedPublicSteps = baseSteps.map((entry) =>
+      entry.name === "summary-2"
+        ? step("summary-2", "sum-2", {
+            member: 0,
+            model: "a",
+            headline: "All resolved",
+            conclusions: [],
+            disagreements: [],
+            decisions: [],
+          })
+        : entry,
+    );
+    expect(discussionPendingDecisions(timeline, clearedPublicSteps, input.participants)).toEqual([
+      { turn: 1, scope: "0,1", audience: [0, 1], text: "Approve rollout window" },
+    ]);
   });
 });

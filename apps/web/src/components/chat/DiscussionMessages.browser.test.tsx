@@ -5,7 +5,6 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
-  ThreadId,
   type DiscussionInput,
   type WorkflowRunDetail,
   type WorkflowStep,
@@ -18,22 +17,18 @@ import { page } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
 import type { AppModelOption } from "../../modelSelection";
 import type { ProviderInstanceEntry } from "../../providerInstances";
-import { useRightPanelStore } from "../../rightPanelStore";
 import { serverEnvironment } from "../../state/server";
 import { SidebarDiscussionRow } from "../sidebar/SidebarDiscussionRow";
-import { PopoverCreateHandle } from "../ui/popover";
 import { SharedTooltipProvider } from "../ui/shared-tooltip";
-import { ChatCanvasContext } from "./ChatCanvasContext";
-import { resolveChatCanvasLayout } from "./chatCanvasLayout";
+import { SidebarProvider } from "../ui/sidebar";
 import {
   discussionOutlineTurns,
   discussionSources,
   discussionTimeline,
   discussionViewItems,
-  type DiscussionJumpTarget,
 } from "./discussion.logic";
-import { DiscussionDetailsPanel } from "./DiscussionDetailsPanel";
 import { DiscussionMessages } from "./DiscussionMessages";
+import { DiscussionRoomSidebar } from "./DiscussionRoomSidebar";
 import type { Audience } from "./DiscussionShare";
 import { DiscussionTimelineNav } from "./DiscussionTimelineNav";
 
@@ -205,41 +200,45 @@ function makeFixture() {
 function renderView(
   fixture: ReturnType<typeof makeFixture>,
   audience: Audience,
-  overrides: Partial<ComponentProps<typeof DiscussionMessages>> = {},
+  overrides: Partial<ComponentProps<typeof DiscussionMessages>> & {
+    readonly sidebarOpen?: boolean;
+  } = {},
 ) {
+  const { sidebarOpen = true, ...messageOverrides } = overrides;
   const viewTimeline = discussionViewItems(
     fixture.allTimeline,
     audience,
     fixture.data.discussion!.participants.length,
   );
   return (
-    <DiscussionMessages
-      environmentId={environmentId}
-      detailsThreadRef={null}
-      data={fixture.data}
-      jumpToEnd={{ current: null }}
-      timeline={viewTimeline}
-      viewTimeline={viewTimeline}
-      allTimeline={fixture.allTimeline}
-      audience={audience}
-      onViewAudience={vi.fn()}
-      sources={fixture.sources}
-      onShare={vi.fn()}
-      selectedQuotes={[]}
-      labels={labels}
-      providers={providers}
-      options={options}
-      onQuote={vi.fn()}
-      onReply={vi.fn()}
-      disabled={false}
-      findOpen={false}
-      findQuery=""
-      activeFindMatch={null}
-      findNavigationId={0}
-      showScrollToBottom={false}
-      onShowScrollToBottomChange={vi.fn()}
-      {...overrides}
-    />
+    <SidebarProvider defaultOpen={sidebarOpen}>
+      <DiscussionMessages
+        environmentId={environmentId}
+        data={fixture.data}
+        jumpToEnd={{ current: null }}
+        timeline={viewTimeline}
+        viewTimeline={viewTimeline}
+        allTimeline={fixture.allTimeline}
+        audience={audience}
+        onViewAudience={vi.fn()}
+        sources={fixture.sources}
+        onShare={vi.fn()}
+        selectedQuotes={[]}
+        labels={labels}
+        providers={providers}
+        options={options}
+        onQuote={vi.fn()}
+        onReply={vi.fn()}
+        disabled={false}
+        findOpen={false}
+        findQuery=""
+        activeFindMatch={null}
+        findNavigationId={0}
+        showScrollToBottom={false}
+        onShowScrollToBottomChange={vi.fn()}
+        {...messageOverrides}
+      />
+    </SidebarProvider>
   );
 }
 
@@ -661,35 +660,35 @@ it("collapses member replies by default in DiscussionTimelineNav, shows compact 
   });
 });
 
-it("collapses static workspace details once a discussion starts and shows the discussion timeline in DiscussionDetailsPanel", async () => {
+it("renders DiscussionRoomSidebar two-tab navigation, channels, timeline jumps, pending decisions draft state, and end permission gating", async () => {
+  const onBackToAllThreads = vi.fn();
+  const onEndDiscussion = vi.fn();
+  const onViewAudience = vi.fn();
   const onJumpToTarget = vi.fn();
-  const threadRef = {
-    environmentId,
-    threadId: ThreadId.make("discussion-details-test"),
-  };
-  useRightPanelStore.setState({ threadPanelVisibilityByThreadKey: {} });
-  useRightPanelStore.getState().setThreadPanelOpen(threadRef, "inline", true);
-
-  const anchor = document.createElement("div");
-  document.body.append(anchor);
-  using _anchorCleanup = { [Symbol.dispose]: () => anchor.remove() };
-  const handle = PopoverCreateHandle();
-  const container = { width: 1200, height: 800 };
-  const placement = { x: 908, y: 0, right: 12, width: 280, height: 760 } as const;
+  const onUseDecision = vi.fn();
+  const onMemberModel = vi.fn();
+  const models = [{ model: "gemini-4-neon" }, { model: "gpt-5.4" }];
   const fixture = makeOpenFloorFixture([
     completedStep("summary-0", "t-sum-0", {
       member: 1,
       model: "gpt-5.4",
       headline: "Hybrid memory cache agreed",
-      conclusions: [],
+      conclusions: [{ text: "Keep L1 cache in memory", members: ["Antigravity", "Codex"] }],
       disagreements: [],
-      decisions: [],
+      decisions: ["Choose default cache TTL (30s vs 5m)", "Confirm mock-* fallback rule"],
     }),
+    completedStep("message-1", null, {
+      visibility: "single",
+      audience: [0],
+      recipients: [0],
+      automatic: false,
+      quotes: [],
+      question: "Private latency check",
+      models,
+    }),
+    completedStep("reply-1-0-0", "t-agy-priv", "Latency under 2ms"),
   ]);
-  const baseHost = {
-    threadRef,
-    anchor: { current: anchor },
-    handle,
+  const workspaceHost = {
     keybindings: [],
     availableEditors: [],
     showOpenInPicker: false,
@@ -701,76 +700,160 @@ it("collapses static workspace details once a discussion starts and shows the di
     onUpdateProjectScript: vi.fn(),
     onDeleteProjectScript: vi.fn(),
   };
-  const renderPanel = (started: boolean) => (
-    <ChatCanvasContext
-      value={{
-        container,
-        lane: { padding: 48, minChatWidth: 640 },
-        layout: resolveChatCanvasLayout({ container, preview: null }),
-        previewKey: null,
-        measureDetailsCard: () => {},
-        detailsCardTopInset: 0,
-        preferredDetailsCard: placement,
-        detailsCardPlacement: placement,
-      }}
-    >
-      <DiscussionDetailsPanel
-        host={baseHost}
-        environmentId={environmentId}
-        gitCwd={null}
-        baseRef={"a".repeat(40)}
-        members={fixture.data.discussion!.participants}
-        selections={[
-          { instanceId: agyInstanceId, model: "gemini-4-neon" },
-          { instanceId: codexInstanceId, model: "gpt-5.4" },
-        ]}
-        providers={providers}
-        options={options}
-        timeline={started ? fixture.allTimeline : []}
-        steps={started ? fixture.data.steps : []}
-        activeTurn={0}
-        onJumpToTarget={onJumpToTarget}
-        runActive
-        canEditModels={false}
-        audience={null}
-        onViewAudience={vi.fn()}
-        onMemberModel={vi.fn()}
-      />
-    </ChatCanvasContext>
+
+  const allowedRegistry = AtomRegistry.make({
+    initialValues: [
+      Atom.initialValue(serverEnvironment.cancelWorkflowRun.permissionAtom(environmentId), true),
+    ],
+  });
+
+  const renderSidebar = (
+    overrides: {
+      readonly registry?: AtomRegistry.AtomRegistry;
+      readonly draftPrompt?: string;
+      readonly runActive?: boolean;
+    } = {},
+  ) => (
+    <RegistryContext.Provider value={overrides.registry ?? allowedRegistry}>
+      <SharedTooltipProvider>
+        <DiscussionRoomSidebar
+          environmentId={environmentId}
+          gitCwd={null}
+          baseRef={"a".repeat(40)}
+          workspace={workspaceHost}
+          members={fixture.data.discussion!.participants}
+          selections={[
+            { instanceId: agyInstanceId, model: "gemini-4-neon" },
+            { instanceId: codexInstanceId, model: "gpt-5.4" },
+          ]}
+          providers={providers}
+          options={options}
+          timeline={fixture.allTimeline}
+          steps={fixture.data.steps}
+          activeTurn={0}
+          onJumpToTarget={onJumpToTarget}
+          runActive={overrides.runActive ?? true}
+          canEditModels
+          audience={null}
+          onViewAudience={onViewAudience}
+          onMemberModel={onMemberModel}
+          draftPrompt={overrides.draftPrompt ?? ""}
+          onUseDecision={onUseDecision}
+          onBackToAllThreads={onBackToAllThreads}
+          onEndDiscussion={onEndDiscussion}
+        />
+      </SharedTooltipProvider>
+    </RegistryContext.Provider>
   );
 
-  // Before the discussion starts, workspace controls stay expanded and no timeline section renders.
-  await using screen = await render(renderPanel(false));
-  await expect.element(screen.getByText("Base commit")).toBeVisible();
-  await expect.element(screen.getByText(/Discussion timeline/)).not.toBeInTheDocument();
+  await using screen = await render(renderSidebar());
 
-  // After the discussion starts, workspace collapses to a single expandable row and timeline renders.
-  await screen.rerender(renderPanel(true));
-  const workspaceToggle = screen.getByRole("button", { name: /Workspace.*aaaaaaaa/ });
-  await expect.element(workspaceToggle).toHaveAttribute("aria-expanded", "false");
+  // No floating right-hand ThreadDetailsCard exists in the discussion room sidebar.
+  expect(screen.container.querySelector("[data-thread-details-card]")).toBeNull();
+
+  // Top action row: "All threads" and permission-gated "End discussion".
+  await screen.getByRole("button", { name: "All threads" }).click();
+  expect(onBackToAllThreads).toHaveBeenCalledTimes(1);
+
+  await screen.getByRole("button", { name: "End discussion" }).click();
+  expect(onEndDiscussion).toHaveBeenCalledTimes(1);
+
+  // Default Tab 1 ("Channels & timeline") shows Channels, Timeline, and Needs your decision — never Workspace.
+  const channelsTab = screen.getByRole("tab", { name: /Channels & timeline/ });
+  const membersTab = screen.getByRole("tab", { name: /Members \(2\)/ });
+  await expect.element(channelsTab).toHaveAttribute("aria-selected", "true");
+  await expect.element(membersTab).toHaveAttribute("aria-selected", "false");
   await expect.element(screen.getByText("Base commit")).not.toBeInTheDocument();
-  await expect.element(screen.getByText("Discussion timeline · 1 round")).toBeVisible();
-  await expect.element(screen.getByText("Round summary")).toBeVisible();
-  await expect.element(screen.getByText("Hybrid memory cache agreed")).not.toBeInTheDocument();
+
+  // Channels list: Main room active + private branch clickable.
   await expect
-    .element(screen.getByText("Antigravity initial cache proposal"))
-    .not.toBeInTheDocument();
-  await expect.element(screen.getByText("No side chats yet")).toBeVisible();
+    .element(screen.getByRole("button", { name: /Main room/ }))
+    .toHaveAttribute("aria-current", "true");
+  await screen.getByRole("button", { name: /Private chat with Antigravity/ }).click();
+  expect(onViewAudience).toHaveBeenCalledWith([0]);
 
-  await workspaceToggle.click();
-  await expect.element(workspaceToggle).toHaveAttribute("aria-expanded", "true");
-  await expect.element(screen.getByText("Base commit")).toBeVisible();
-
-  await screen.getByRole("button", { name: "Round summary" }).click();
+  // Timeline jump from left sidebar.
+  await screen.getByRole("button", { name: /Round summary.*2 decisions/ }).click();
   expect(onJumpToTarget).toHaveBeenCalledWith({
     audience: null,
     turn: 0,
     rowId: "summary-0",
     kind: "summary",
   });
+
+  // Pending decisions list: click inserts decision and reflects in-draft checkmark state.
+  const ttlDecision = screen.getByRole("button", {
+    name: "Choose default cache TTL (30s vs 5m)",
+  });
+  const wildcardDecision = screen.getByRole("button", {
+    name: "Confirm mock-* fallback rule",
+  });
+  await expect.element(ttlDecision).not.toHaveAttribute("data-in-draft");
+  await expect.element(wildcardDecision).not.toHaveAttribute("data-in-draft");
+  await ttlDecision.click();
+  expect(onUseDecision).toHaveBeenCalledWith({
+    turn: 0,
+    scope: "public",
+    audience: null,
+    text: "Choose default cache TTL (30s vs 5m)",
+  });
+
+  await screen.rerender(
+    renderSidebar({
+      draftPrompt: 'Regarding "Confirm `mock-*` fallback rule": keep it',
+    }),
+  );
+  await expect
+    .element(screen.getByRole("button", { name: "Confirm mock-* fallback rule" }))
+    .toHaveAttribute("data-in-draft", "true");
+  await expect
+    .element(screen.getByRole("button", { name: "Choose default cache TTL (30s vs 5m)" }))
+    .not.toHaveAttribute("data-in-draft");
+
+  // Switch to Tab 2 ("Members (2)") to access members and workspace details.
+  await membersTab.click();
+  await expect.element(membersTab).toHaveAttribute("aria-selected", "true");
+  await expect.element(screen.getByText("Base commit")).toBeVisible();
+  await expect.element(screen.getByText("Gemini 4 Neon")).toBeVisible();
+  await expect.element(screen.getByText("GPT-5.4")).toBeVisible();
+  await expect.element(screen.getByText("Main room")).not.toBeInTheDocument();
+
+  await screen.getByRole("button", { name: "Private chat with Codex" }).click();
+  expect(onViewAudience).toHaveBeenCalledWith([1]);
+
+  // End discussion button hides when cancelWorkflowRun permission is denied.
+  const deniedRegistry = AtomRegistry.make({
+    initialValues: [
+      Atom.initialValue(serverEnvironment.cancelWorkflowRun.permissionAtom(environmentId), false),
+    ],
+  });
+  await screen.rerender(renderSidebar({ registry: deniedRegistry }));
+  await expect
+    .element(screen.getByRole("button", { name: "End discussion" }))
+    .not.toBeInTheDocument();
+
+  // Verify Chinese locale labels cleanly and contain zero 单聊.
+  const zhRegistry = AtomRegistry.make({
+    initialValues: [
+      Atom.initialValue(serverEnvironment.cancelWorkflowRun.permissionAtom(environmentId), true),
+    ],
+  });
+  await using zhScreen = await render(renderSidebar({ registry: zhRegistry }), { locale: "zh" });
+  await expect.element(zhScreen.getByRole("button", { name: "所有会话" })).toBeVisible();
+  await expect.element(zhScreen.getByRole("button", { name: "结束讨论" })).toBeVisible();
+  await expect.element(zhScreen.getByRole("tab", { name: /频道与脉络/ })).toBeVisible();
+  await expect.element(zhScreen.getByRole("tab", { name: /成员 \(2\)/ })).toBeVisible();
+  await expect.element(zhScreen.getByText("主会场")).toBeVisible();
+  await expect.element(zhScreen.getByText("讨论脉络")).toBeVisible();
+  await expect.element(zhScreen.getByText("待你拍板")).toBeVisible();
+  expect(zhScreen.container.textContent).not.toContain("单聊");
+  await zhScreen.getByRole("tab", { name: /成员 \(2\)/ }).click();
+  await expect.element(zhScreen.getByText("工作区")).toBeVisible();
+  expect(zhScreen.container.textContent).not.toContain("单聊");
 });
 
-it("opens the narrow-screen top bar timeline popover and auto-expands collapsed process and reply on jump", async () => {
+it("hides main-room top bar when sidebar is open, reveals collapsed-sidebar nav button, and auto-expands collapsed process and reply on jump", async () => {
+  await page.viewport(1280, 800);
   const models = [{ model: "gemini-4-neon" }, { model: "gpt-5.4" }];
   const fixture = makeOpenFloorFixture([
     completedStep("summary-0", "t-sum-0", {
@@ -793,68 +876,90 @@ it("opens the narrow-screen top bar timeline popover and auto-expands collapsed 
     completedStep("reply-1-0-1", "t-codex-1", "Codex confirms LRU"),
   ]);
 
-  let latestTarget: DiscussionJumpTarget | null = null;
-  const onJumpToTarget = vi.fn((target: DiscussionJumpTarget) => {
-    latestTarget = target;
-  });
-
+  // Expanded sidebar + main room: zero redundant top bar and zero floating right card.
   await using screen = await render(
     renderView(fixture, null, {
+      sidebarOpen: true,
       activeTurn: 1,
-      onJumpToTarget,
+      jumpRequest: null,
+    }),
+  );
+
+  expect(screen.container.querySelector("[data-chat-canvas-top-bar]")).toBeNull();
+  expect(screen.container.querySelector("[data-thread-details-card]")).toBeNull();
+  await expect.element(screen.getByRole("button", { name: "Details" })).not.toBeInTheDocument();
+  await expect
+    .element(screen.getByRole("button", { name: /Discussion nav/ }))
+    .not.toBeInTheDocument();
+
+  // Expanded sidebar + private chat: single-line breadcrumb without Details or nav button.
+  await screen.rerender(renderView(fixture, [0], { sidebarOpen: true }));
+  await expect.element(screen.getByRole("button", { name: /Back to discussion/ })).toBeVisible();
+  await expect.element(screen.getByText("Private chat with Antigravity")).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "Details" })).not.toBeInTheDocument();
+  await expect
+    .element(screen.getByRole("button", { name: /Discussion nav/ }))
+    .not.toBeInTheDocument();
+
+  // Collapsed sidebar + main room: shows lightweight expand-navigation button with progress hint.
+  await using collapsedScreen = await render(
+    renderView(fixture, null, {
+      sidebarOpen: false,
+      activeTurn: 1,
       jumpRequest: null,
     }),
   );
 
   // Turn 0 process is collapsed by default because it has a completed summary.
   await expect
-    .element(screen.getByText("Antigravity initial cache proposal"))
+    .element(collapsedScreen.getByText("Antigravity initial cache proposal"))
     .not.toBeInTheDocument();
 
-  // Narrow-screen top bar shows the compact timeline trigger.
-  const timelineTrigger = screen.getByRole("button", { name: "Round 2 / 2" });
-  await expect.element(timelineTrigger).toBeVisible();
-  await timelineTrigger.click();
+  const navTrigger = collapsedScreen.getByRole("button", { name: /Discussion nav/ });
+  await expect.element(navTrigger).toBeVisible();
+  await expect.element(collapsedScreen.getByText("2 members · Round 2 / 2")).toBeVisible();
 
-  const popover = page.getByRole("dialog");
-  await expect.element(popover.getByText("Discussion timeline")).toBeVisible();
-  await popover.getByRole("button", { name: "Expand round 1" }).click();
-  await popover
-    .getByRole("button", { name: /Antigravity.*Antigravity initial cache proposal/ })
-    .click();
+  // Clicking Discussion nav toggles the sidebar open, removing the redundant main-room bar.
+  await navTrigger.click();
+  await expect.element(navTrigger).not.toBeInTheDocument();
+  expect(collapsedScreen.container.querySelector("[data-chat-canvas-top-bar]")).toBeNull();
 
-  expect(onJumpToTarget).toHaveBeenCalledWith({
-    audience: null,
-    turn: 0,
-    rowId: "reply-0-0-0",
-    kind: "reply",
-    replyName: "reply-0-0-0",
-  });
-  await expect.element(popover).not.toBeInTheDocument();
-
-  // Applying the jumpRequest auto-expands turn 0's collapsed process and briefly highlights the row.
-  await screen.rerender(
+  // Applying a jumpRequest auto-expands turn 0's collapsed process and briefly highlights the row.
+  await collapsedScreen.rerender(
     renderView(fixture, null, {
+      sidebarOpen: false,
       activeTurn: 0,
-      onJumpToTarget,
-      jumpRequest: { id: 1, target: latestTarget! },
+      jumpRequest: {
+        id: 1,
+        target: {
+          audience: null,
+          turn: 0,
+          rowId: "reply-0-0-0",
+          kind: "reply",
+          replyName: "reply-0-0-0",
+        },
+      },
     }),
   );
 
-  await expect.element(screen.getByText("Antigravity initial cache proposal")).toBeVisible();
-  const targetRow = screen.container.querySelector('[data-timeline-row-id="reply-0-0-0"]');
+  await expect
+    .element(collapsedScreen.getByText("Antigravity initial cache proposal"))
+    .toBeVisible();
+  const targetRow = collapsedScreen.container.querySelector('[data-timeline-row-id="reply-0-0-0"]');
   expect(targetRow).not.toBeNull();
   expect(targetRow?.getAttribute("data-jump-highlight")).toBe("true");
 
   // Collapsing an individual reply on turn 1 and jumping to it re-expands that reply.
-  await screen.getByRole("button", { name: "Collapse reply" }).last().click();
-  const collapsedCodex = screen.getByRole("button", { name: /Codex.*Codex confirms LRU/ });
+  await collapsedScreen.getByRole("button", { name: "Collapse reply" }).last().click();
+  const collapsedCodex = collapsedScreen.getByRole("button", {
+    name: /Codex.*Codex confirms LRU/,
+  });
   await expect.element(collapsedCodex).toHaveAttribute("aria-expanded", "false");
 
-  await screen.rerender(
+  await collapsedScreen.rerender(
     renderView(fixture, null, {
+      sidebarOpen: false,
       activeTurn: 1,
-      onJumpToTarget,
       jumpRequest: {
         id: 2,
         target: {
@@ -868,24 +973,23 @@ it("opens the narrow-screen top bar timeline popover and auto-expands collapsed 
     }),
   );
   await expect.element(collapsedCodex).not.toBeInTheDocument();
-  await expect.element(screen.getByText("Codex confirms LRU")).toBeVisible();
+  await expect.element(collapsedScreen.getByText("Codex confirms LRU")).toBeVisible();
 });
 
-it("auto-expands collapsed independent card and reply on jump and renders natural Chinese timeline copy", async () => {
+it("auto-expands collapsed independent card and reply on jump and renders natural Chinese collapsed-sidebar nav copy", async () => {
   const fixture = makeFixture();
-  const onJumpToTarget = vi.fn();
   await using screen = await render(
     renderView(fixture, null, {
+      sidebarOpen: false,
       activeTurn: 3,
-      onJumpToTarget,
       jumpRequest: null,
     }),
     { locale: "zh" },
   );
 
-  // Narrow-screen top bar shows natural Chinese progress copy and zero 单聊.
-  const trigger = screen.getByRole("button", { name: "第 4 / 4 轮" });
-  await expect.element(trigger).toBeVisible();
+  // Collapsed-sidebar top bar shows natural Chinese navigation copy and zero 单聊.
+  await expect.element(screen.getByRole("button", { name: /会议导航/ })).toBeVisible();
+  await expect.element(screen.getByText("2 位成员 · 第 4 / 4 轮")).toBeVisible();
   expect(screen.container.textContent).not.toContain("单聊");
 
   // Turn 1 independent card is collapsed because later turns exist.
@@ -893,8 +997,8 @@ it("auto-expands collapsed independent card and reply on jump and renders natura
 
   await screen.rerender(
     renderView(fixture, null, {
+      sidebarOpen: false,
       activeTurn: 1,
-      onJumpToTarget,
       jumpRequest: {
         id: 1,
         target: {
