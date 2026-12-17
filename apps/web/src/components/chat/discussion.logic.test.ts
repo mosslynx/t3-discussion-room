@@ -45,6 +45,7 @@ import {
   discussionProcessCollapseDefault,
   discussionQueuedCancelDraftRestore,
   discussionQueuedSummary,
+  discussionQuotePreview,
   discussionReplyChainPreview,
   discussionRunProjectId,
   discussionSearchParamValue,
@@ -57,6 +58,7 @@ import {
   discussionSources,
   discussionUnsupportedSlashCommand,
   formatDiscussionQueuedScope,
+  formatDiscussionQuotedSourceQuestion,
   formatDiscussionReplyToQuestion,
   groupSidebarProjectEntries,
   interleaveSidebarEntries,
@@ -1834,6 +1836,33 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
         citation: { ...citation, text: "Short excerpt" },
       }),
     ).toBe("> Short excerpt");
+  });
+
+  it("formats lightweight quoted discussion replies without allowing blank sends", () => {
+    expect(discussionQuotePreview({ text: "**Bold** first line\n\nSecond line with `code`" })).toBe(
+      "Bold first line Second line with code",
+    );
+    expect(discussionQuotePreview({ text: "a".repeat(200) })).toBe(`${"a".repeat(140)}…`);
+
+    expect(formatDiscussionQuotedSourceQuestion("Plain question", null)).toBe("Plain question");
+    expect(
+      formatDiscussionQuotedSourceQuestion("   ", {
+        author: "MiniMax Code",
+        text: "Do not send without a prompt",
+      }),
+    ).toBe("   ");
+    expect(
+      formatDiscussionQuotedSourceQuestion("Why specifically point 2?", {
+        author: "MiniMax Code",
+        text: "Point 1\r\n\r\n\r\nPoint 2",
+      }),
+    ).toBe("> MiniMax Code:\n> Point 1\n>\n> Point 2\n\nWhy specifically point 2?");
+    expect(
+      formatDiscussionQuotedSourceQuestion("Explain this", {
+        author: null,
+        text: "b".repeat(520),
+      }),
+    ).toBe(`> ${"b".repeat(500)}…\n\nExplain this`);
   });
 
   it("decodes round summaries, derives process collapse defaults, default summarizers, and reply chain previews", () => {

@@ -209,6 +209,7 @@ export function DiscussionMessages({
   options,
   onQuote,
   onReply,
+  onReplyQuote,
   summaryModel,
   onSummarize,
   onContinueOpenFloor,
@@ -246,6 +247,7 @@ export function DiscussionMessages({
   options: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>;
   onQuote: (ids: string[]) => void;
   onReply: (index: number, sourceId?: string) => void;
+  onReplyQuote?: ((sourceId: string) => void) | undefined;
   summaryModel?: ModelSelection | null | undefined;
   onSummarize?: ((turn: number, memberIndex?: number) => void) | undefined;
   onContinueOpenFloor?: ((turnItem: DiscussionTimeline[number]) => void) | undefined;
@@ -1298,6 +1300,18 @@ export function DiscussionMessages({
                               {copied === name ? <CheckIcon /> : <CopyIcon />}
                               {copied === name ? gt`Copied` : gt`Copy`}
                             </Button>
+                            {source && onReplyQuote && !quoteIds.includes(name) ? (
+                              <Button
+                                size="xs"
+                                variant="ghost-muted"
+                                onClick={() => onReplyQuote(source.id)}
+                              >
+                                <QuoteIcon />
+                                <T context="verb, quotes a discussion reply in the composer">
+                                  Quote
+                                </T>
+                              </Button>
+                            ) : null}
                             {!isAlreadyPrivateWithMember ? (
                               <Button
                                 size="xs"

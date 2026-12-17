@@ -1735,6 +1735,38 @@ export function formatDiscussionReplyToQuestion(
   ].join("\n\n");
 }
 
+const DISCUSSION_QUOTE_PREVIEW_MAX_CHARS = 140;
+const DISCUSSION_QUOTE_EXCERPT_MAX_CHARS = 500;
+
+function truncateAtCodePoint(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const last = text.charCodeAt(maxChars - 1);
+  const end = last >= 0xd800 && last <= 0xdbff ? maxChars - 1 : maxChars;
+  return `${text.slice(0, end).trimEnd()}…`;
+}
+
+export function discussionQuotePreview(source: Pick<DiscussionSource, "text">): string {
+  const plain = markdownPlainText(source.text, { singleTilde: false }).replace(/\s+/g, " ").trim();
+  return truncateAtCodePoint(plain, DISCUSSION_QUOTE_PREVIEW_MAX_CHARS);
+}
+
+export function formatDiscussionQuotedSourceQuestion(
+  question: string,
+  source: Pick<DiscussionSource, "author" | "text"> | null,
+): string {
+  if (!source || !question.trim()) return question;
+  const normalized = source.text
+    .replace(/\r\n/g, "\n")
+    .trim()
+    .replace(/\n{3,}/g, "\n\n");
+  if (!normalized) return question;
+  const excerpt = truncateAtCodePoint(normalized, DISCUSSION_QUOTE_EXCERPT_MAX_CHARS);
+  const quotedLines = excerpt.split("\n").map((line) => (line.length > 0 ? `> ${line}` : ">"));
+  const author = source.author?.trim();
+  const header = author ? [`> ${author}:`] : [];
+  return [[...header, ...quotedLines].join("\n"), question].join("\n\n");
+}
+
 export function discussionUnsupportedSlashCommand(input: {
   readonly question: string;
   readonly allowUsageLimits: boolean;

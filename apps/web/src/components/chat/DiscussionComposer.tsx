@@ -29,6 +29,7 @@ import {
   ArrowUpIcon,
   CircleAlertIcon,
   Clock3Icon,
+  ReplyIcon,
   RotateCcwIcon,
   XIcon,
 } from "lucide-react";
@@ -141,6 +142,7 @@ import {
   discussionPlainSummary,
   discussionQueuedCancelDraftRestore,
   discussionQueuedSummary,
+  discussionQuotePreview,
   discussionSearchParamValue,
   discussionSendActionMode,
   discussionTimeline,
@@ -148,6 +150,7 @@ import {
   discussionUnsupportedSlashCommand,
   discussionViewItems,
   formatDiscussionQueuedScope,
+  formatDiscussionQuotedSourceQuestion,
   formatDiscussionReplyToQuestion,
   isTypingLeadingDiscussionMention,
   nextDiscussionMemberName,
@@ -325,6 +328,9 @@ export function DiscussionComposer({
   const [sharesByScope, setSharesByScope] = useState<ReadonlyMap<string, readonly string[]>>(
     () => new Map(),
   );
+  const [replyQuoteByScope, setReplyQuoteByScope] = useState<ReadonlyMap<string, string>>(
+    () => new Map(),
+  );
   const [sharing, setSharing] = useState<DiscussionSource | null>(null);
   const [addressed, setAddressed] = useState<readonly number[]>([]);
   const [findQuery, setFindQuery] = useState("");
@@ -444,8 +450,19 @@ export function DiscussionComposer({
       return next;
     });
   };
+  const replyQuoteId = replyQuoteByScope.get(scope) ?? null;
+  const setReplyQuoteForScope = (targetScope: string, sourceId: string | null) => {
+    setReplyQuoteByScope((previous) => {
+      const next = new Map(previous);
+      if (sourceId) next.set(targetScope, sourceId);
+      else next.delete(targetScope);
+      return next;
+    });
+  };
   const sources = discussionSources(timeline, members);
   const sharePreview = sources.filter((source) => shares.includes(source.id));
+  const replyQuoteSource =
+    replyQuoteId !== null ? (sources.find((source) => source.id === replyQuoteId) ?? null) : null;
   const mode =
     effectiveResponse === "independent"
       ? "independent"
@@ -958,6 +975,7 @@ export function DiscussionComposer({
     }
     setAddressed([]);
     setSharesForScope(scope, []);
+    setReplyQuoteForScope(scope, null);
     if (response === "share") setResponse("normal");
   };
   const runMemberCompaction = async (
@@ -1269,9 +1287,9 @@ export function DiscussionComposer({
       return;
     }
     const snapshot = snapshotComposerSend({ ...content, sendableTerminalContexts, replyTo: null });
-    const questionWithReply = formatDiscussionReplyToQuestion(
-      question.trim() ? question : "",
-      currentDraft.replyTo,
+    const questionWithReply = formatDiscussionQuotedSourceQuestion(
+      formatDiscussionReplyToQuestion(question.trim() ? question : "", currentDraft.replyTo),
+      replyQuoteSource,
     );
     const text = questionWithReply.trim()
       ? questionWithReply
@@ -1847,10 +1865,29 @@ export function DiscussionComposer({
           },
         ]
       : [];
+  const replyQuoteBannerItems: readonly ComposerBannerStackItem[] =
+    run && replyQuoteSource && !ended && run.status !== "paused"
+      ? [
+          {
+            id: `discussion-reply-quote:${replyQuoteSource.id}`,
+            variant: "default",
+            icon: <ReplyIcon />,
+            title: replyQuoteSource.author
+              ? gt({
+                  context: "banner title; the quoted discussion author follows",
+                })`Quoting ${{ author: replyQuoteSource.author }}`
+              : gt({ context: "banner title; the message being quoted follows" })`Quoting`,
+            description: <span dir="auto">{discussionQuotePreview(replyQuoteSource)}</span>,
+            dismissLabel: gt`Cancel quote`,
+            onDismiss: () => setReplyQuoteForScope(scope, null),
+          },
+        ]
+      : [];
   const discussionBannerItems: readonly ComposerBannerStackItem[] = [
     ...(usageLimitsBanner ? [usageLimitsBanner] : []),
     ...archivedBannerItems,
     ...queuedBannerItems,
+    ...replyQuoteBannerItems,
   ];
   const findResult =
     findOpen && run && data
@@ -1930,8 +1967,13 @@ export function DiscussionComposer({
           onReply={(index, sourceId) => {
             changeAudience([index], "normal");
             if (sourceId && !removedMemberSet.has(index)) {
-              setSharesForScope(String(index), [sourceId]);
+              setReplyQuoteForScope(String(index), sourceId);
             }
+            requestAnimationFrame(() => composerRef.current?.focusAtEnd());
+          }}
+          onReplyQuote={(sourceId) => {
+            setReplyQuoteForScope(scope, sourceId);
+            requestAnimationFrame(() => composerRef.current?.focusAtEnd());
           }}
           summaryModel={effectiveSummaryModel}
           onSummarize={
