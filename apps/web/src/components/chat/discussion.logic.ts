@@ -1737,6 +1737,14 @@ export function formatDiscussionReplyToQuestion(
 
 const DISCUSSION_QUOTE_PREVIEW_MAX_CHARS = 140;
 const DISCUSSION_QUOTE_EXCERPT_MAX_CHARS = 500;
+export const MAX_DISCUSSION_DRAFT_QUOTES = 10;
+
+export interface DiscussionDraftQuote {
+  readonly id: string;
+  readonly sourceId: string;
+  readonly author: string | null;
+  readonly text: string;
+}
 
 function truncateAtCodePoint(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
@@ -1745,26 +1753,82 @@ function truncateAtCodePoint(text: string, maxChars: number): string {
   return `${text.slice(0, end).trimEnd()}…`;
 }
 
+function normalizeQuoteText(text: string): string {
+  return text
+    .replace(/\r\n/g, "\n")
+    .trim()
+    .replace(/\n{3,}/g, "\n\n");
+}
+
+export function createDiscussionDraftQuote(input: {
+  readonly sourceId: string;
+  readonly author: string | null;
+  readonly text: string;
+}): DiscussionDraftQuote | null {
+  const normalized = normalizeQuoteText(input.text);
+  if (!normalized) return null;
+  const author = input.author?.trim() || null;
+  return {
+    id: `${input.sourceId}:${normalized.length}:${normalized.slice(0, 48)}:${normalized.slice(-24)}`,
+    sourceId: input.sourceId,
+    author,
+    text: normalized,
+  };
+}
+
+export function appendDiscussionDraftQuotes(
+  existing: ReadonlyArray<DiscussionDraftQuote>,
+  incoming: ReadonlyArray<DiscussionDraftQuote>,
+): ReadonlyArray<DiscussionDraftQuote> {
+  if (incoming.length === 0) return existing;
+  const seen = new Set(existing.map((item) => item.id));
+  const next = [...existing];
+  for (const item of incoming) {
+    if (seen.has(item.id)) continue;
+    if (next.length >= MAX_DISCUSSION_DRAFT_QUOTES) break;
+    seen.add(item.id);
+    next.push(item);
+  }
+  return next.length === existing.length ? existing : next;
+}
+
+export function removeDiscussionDraftQuote(
+  existing: ReadonlyArray<DiscussionDraftQuote>,
+  quoteId: string,
+): ReadonlyArray<DiscussionDraftQuote> {
+  const next = existing.filter((item) => item.id !== quoteId);
+  return next.length === existing.length ? existing : next;
+}
+
 export function discussionQuotePreview(source: Pick<DiscussionSource, "text">): string {
   const plain = markdownPlainText(source.text, { singleTilde: false }).replace(/\s+/g, " ").trim();
   return truncateAtCodePoint(plain, DISCUSSION_QUOTE_PREVIEW_MAX_CHARS);
+}
+
+export function formatDiscussionQuotedSourcesQuestion(
+  question: string,
+  quotes: ReadonlyArray<Pick<DiscussionSource, "author" | "text">>,
+): string {
+  if (quotes.length === 0 || !question.trim()) return question;
+  const blocks: string[] = [];
+  for (const source of quotes) {
+    const normalized = normalizeQuoteText(source.text);
+    if (!normalized) continue;
+    const excerpt = truncateAtCodePoint(normalized, DISCUSSION_QUOTE_EXCERPT_MAX_CHARS);
+    const quotedLines = excerpt.split("\n").map((line) => (line.length > 0 ? `> ${line}` : ">"));
+    const author = source.author?.trim();
+    const header = author ? [`> ${author}:`] : [];
+    blocks.push([...header, ...quotedLines].join("\n"));
+  }
+  if (blocks.length === 0) return question;
+  return [...blocks, question].join("\n\n");
 }
 
 export function formatDiscussionQuotedSourceQuestion(
   question: string,
   source: Pick<DiscussionSource, "author" | "text"> | null,
 ): string {
-  if (!source || !question.trim()) return question;
-  const normalized = source.text
-    .replace(/\r\n/g, "\n")
-    .trim()
-    .replace(/\n{3,}/g, "\n\n");
-  if (!normalized) return question;
-  const excerpt = truncateAtCodePoint(normalized, DISCUSSION_QUOTE_EXCERPT_MAX_CHARS);
-  const quotedLines = excerpt.split("\n").map((line) => (line.length > 0 ? `> ${line}` : ">"));
-  const author = source.author?.trim();
-  const header = author ? [`> ${author}:`] : [];
-  return [[...header, ...quotedLines].join("\n"), question].join("\n\n");
+  return source ? formatDiscussionQuotedSourcesQuestion(question, [source]) : question;
 }
 
 export function discussionUnsupportedSlashCommand(input: {

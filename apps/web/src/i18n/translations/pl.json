@@ -11439,6 +11439,7 @@
   "5d10a3131a8d5949": "Automatyzacja",
   "5582011065039481": "Agent",
   "d506b798402041ab": "Wyślij teraz",
+  "1bb80b98e2674e2b": "Wyczyść wszystko",
   "c7fdf86e32cbfc4f": "Otwórz dyskusję ponownie",
   "d68de6677bfadcf6": "Przywróć, aby odpowiedzieć",
   "5c01f6b65c5f199f": "Przywróć członków",
@@ -12646,6 +12647,17 @@
   "8a5aecede07e0175": ["Cytowanie ", ["author"]],
   "22f80eab5ecdd8ce": "Cytowanie",
   "24a9f3ac8b147be1": "Anuluj cytat",
+  "74d19115cdb3474b": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Cytowanie ", ["count"], " fragmentu"],
+        "other": ["Cytowanie ", ["count"], " fragmentów"]
+      }
+    ]
+  ],
+  "97813c2f756beca3": "Usuń cytat",
   "5ddca4f71dc9d265": [["name"], " został usunięty z tej dyskusji"],
   "9c6a038b881c63a1": ["Usunięci członkowie w tej grupie: ", ["names"]],
   "3f79599ce6d520e6": ["Przywróć ", ["name"], " do dyskusji"],
@@ -25540,6 +25552,7 @@
   "64da494cc3251905": "Podsumuj ponownie",
   "590315ce8fcdb5b0": "Kluczowe wnioski",
   "a4a4c69e070a8f9a": "Otwarte rozbieżności",
+  "13dd4a9c6e82094e": ["Cytuj (", ["count"], ")"],
   "e711ac6b3ee6b139": "W szkicu",
   "f15ca1e0edf624e9": "Wymaga Twojej decyzji",
   "ac9ba9d2ef17e5d4": "Usunięci",

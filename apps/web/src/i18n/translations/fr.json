@@ -10496,6 +10496,7 @@
   "5d10a3131a8d5949": "Automatisation",
   "5582011065039481": "Agent",
   "d506b798402041ab": "Envoyer maintenant",
+  "1bb80b98e2674e2b": "Tout effacer",
   "c7fdf86e32cbfc4f": "Rouvrir la discussion",
   "d68de6677bfadcf6": "Restaurer pour répondre",
   "5c01f6b65c5f199f": "Restaurer les membres",
@@ -11664,6 +11665,17 @@
   "8a5aecede07e0175": ["Citation de ", ["author"]],
   "22f80eab5ecdd8ce": "Citation",
   "24a9f3ac8b147be1": "Annuler la citation",
+  "74d19115cdb3474b": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Citation de ", ["count"], " extrait"],
+        "other": ["Citation de ", ["count"], " extraits"]
+      }
+    ]
+  ],
+  "97813c2f756beca3": "Supprimer la citation",
   "5ddca4f71dc9d265": [["name"], " a été retiré de cette discussion"],
   "9c6a038b881c63a1": ["Membres retirés dans ce groupe : ", ["names"]],
   "3f79599ce6d520e6": ["Réintégrer ", ["name"], " dans la discussion"],
@@ -23963,6 +23975,7 @@
   "64da494cc3251905": "Résumer à nouveau",
   "590315ce8fcdb5b0": "Conclusions clés",
   "a4a4c69e070a8f9a": "Désaccords ouverts",
+  "13dd4a9c6e82094e": ["Citer (", ["count"], ")"],
   "e711ac6b3ee6b139": "Dans le brouillon",
   "f15ca1e0edf624e9": "Décision attendue",
   "ac9ba9d2ef17e5d4": "Retirés",

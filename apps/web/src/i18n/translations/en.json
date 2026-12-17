@@ -10262,6 +10262,7 @@
   "5d10a3131a8d5949": "Automation",
   "5582011065039481": "Agent",
   "d506b798402041ab": "Send now",
+  "1bb80b98e2674e2b": "Clear all",
   "c7fdf86e32cbfc4f": "Reopen discussion",
   "d68de6677bfadcf6": "Restore to reply",
   "5c01f6b65c5f199f": "Restore members",
@@ -11417,6 +11418,17 @@
   "8a5aecede07e0175": ["Quoting ", ["author"]],
   "22f80eab5ecdd8ce": "Quoting",
   "24a9f3ac8b147be1": "Cancel quote",
+  "74d19115cdb3474b": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Quoting ", ["count"], " excerpt"],
+        "other": ["Quoting ", ["count"], " excerpts"]
+      }
+    ]
+  ],
+  "97813c2f756beca3": "Remove quote",
   "5ddca4f71dc9d265": [["name"], " was removed from this discussion"],
   "9c6a038b881c63a1": ["Removed members in this group: ", ["names"]],
   "3f79599ce6d520e6": ["Restore ", ["name"], " to discussion"],
@@ -23551,6 +23563,7 @@
   "64da494cc3251905": "Re-summarize",
   "590315ce8fcdb5b0": "Key conclusions",
   "a4a4c69e070a8f9a": "Open disagreements",
+  "13dd4a9c6e82094e": ["Cite (", ["count"], ")"],
   "e711ac6b3ee6b139": "In draft",
   "f15ca1e0edf624e9": "Needs your decision",
   "ac9ba9d2ef17e5d4": "Removed",

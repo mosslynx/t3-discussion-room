@@ -10527,6 +10527,7 @@
   "5d10a3131a8d5949": "Automatisierung",
   "5582011065039481": "Agent",
   "d506b798402041ab": "Jetzt senden",
+  "1bb80b98e2674e2b": "Alle entfernen",
   "c7fdf86e32cbfc4f": "Diskussion wieder öffnen",
   "d68de6677bfadcf6": "Wiederherstellen zum Antworten",
   "5c01f6b65c5f199f": "Mitglieder wiederherstellen",
@@ -11713,6 +11714,17 @@
   "8a5aecede07e0175": ["Zitiert ", ["author"]],
   "22f80eab5ecdd8ce": "Zitieren",
   "24a9f3ac8b147be1": "Zitat abbrechen",
+  "74d19115cdb3474b": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Zitiert ", ["count"], " Ausschnitt"],
+        "other": ["Zitiert ", ["count"], " Ausschnitte"]
+      }
+    ]
+  ],
+  "97813c2f756beca3": "Zitat entfernen",
   "5ddca4f71dc9d265": [["name"], " wurde aus dieser Diskussion entfernt"],
   "9c6a038b881c63a1": ["Entfernte Mitglieder in dieser Gruppe: ", ["names"]],
   "3f79599ce6d520e6": [["name"], " wieder zur Diskussion hinzufügen"],
@@ -23918,6 +23930,7 @@
   "64da494cc3251905": "Erneut zusammenfassen",
   "590315ce8fcdb5b0": "Kernaussagen",
   "a4a4c69e070a8f9a": "Offene Meinungsverschiedenheiten",
+  "13dd4a9c6e82094e": ["Zitieren (", ["count"], ")"],
   "e711ac6b3ee6b139": "Im Entwurf",
   "f15ca1e0edf624e9": "Deine Entscheidung nötig",
   "ac9ba9d2ef17e5d4": "Entfernt",

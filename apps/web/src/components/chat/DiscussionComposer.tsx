@@ -131,6 +131,8 @@ import {
 import {
   EMPTY_DISCUSSION_FIND_RESULT,
   appendDiscussionDecisionPrompt,
+  appendDiscussionDraftQuotes,
+  createDiscussionDraftQuote,
   discussionCompactableMembers,
   discussionCompactMemberTarget,
   discussionFindResult,
@@ -150,11 +152,13 @@ import {
   discussionUnsupportedSlashCommand,
   discussionViewItems,
   formatDiscussionQueuedScope,
-  formatDiscussionQuotedSourceQuestion,
+  formatDiscussionQuotedSourcesQuestion,
   formatDiscussionReplyToQuestion,
   isTypingLeadingDiscussionMention,
   nextDiscussionMemberName,
+  removeDiscussionDraftQuote,
   type DiscussionActiveMemberSummary,
+  type DiscussionDraftQuote,
   type DiscussionJumpTarget,
   type DiscussionMemberSummary,
   type DiscussionPendingDecision,
@@ -168,6 +172,8 @@ import { stepThreadFindIndex } from "./threadFind";
 function discussionDraftKey(ownerKey: string, scope: string): string {
   return `meeting-${ownerKey}-${scope}-chat`;
 }
+
+const EMPTY_REPLY_QUOTES: readonly DiscussionDraftQuote[] = [];
 
 function useStableScopedThreadRef(environmentId: EnvironmentId, threadId: string) {
   const [ref, setRef] = useState(() => scopeThreadRef(environmentId, ThreadId.make(threadId)));
@@ -328,9 +334,9 @@ export function DiscussionComposer({
   const [sharesByScope, setSharesByScope] = useState<ReadonlyMap<string, readonly string[]>>(
     () => new Map(),
   );
-  const [replyQuoteByScope, setReplyQuoteByScope] = useState<ReadonlyMap<string, string>>(
-    () => new Map(),
-  );
+  const [replyQuotesByScope, setReplyQuotesByScope] = useState<
+    ReadonlyMap<string, readonly DiscussionDraftQuote[]>
+  >(() => new Map());
   const [sharing, setSharing] = useState<DiscussionSource | null>(null);
   const [addressed, setAddressed] = useState<readonly number[]>([]);
   const [findQuery, setFindQuery] = useState("");
@@ -450,19 +456,43 @@ export function DiscussionComposer({
       return next;
     });
   };
-  const replyQuoteId = replyQuoteByScope.get(scope) ?? null;
-  const setReplyQuoteForScope = (targetScope: string, sourceId: string | null) => {
-    setReplyQuoteByScope((previous) => {
+  const replyQuotes = replyQuotesByScope.get(scope) ?? EMPTY_REPLY_QUOTES;
+  const addReplyQuotesForScope = (
+    targetScope: string,
+    incoming: readonly DiscussionDraftQuote[],
+  ) => {
+    if (incoming.length === 0) return;
+    setReplyQuotesByScope((previous) => {
+      const current = previous.get(targetScope) ?? EMPTY_REPLY_QUOTES;
+      const merged = appendDiscussionDraftQuotes(current, incoming);
+      if (merged === current) return previous;
       const next = new Map(previous);
-      if (sourceId) next.set(targetScope, sourceId);
+      next.set(targetScope, merged);
+      return next;
+    });
+  };
+  const removeReplyQuoteForScope = (targetScope: string, quoteId: string) => {
+    setReplyQuotesByScope((previous) => {
+      const current = previous.get(targetScope);
+      if (!current) return previous;
+      const filtered = removeDiscussionDraftQuote(current, quoteId);
+      if (filtered === current) return previous;
+      const next = new Map(previous);
+      if (filtered.length > 0) next.set(targetScope, filtered);
       else next.delete(targetScope);
+      return next;
+    });
+  };
+  const clearReplyQuotesForScope = (targetScope: string) => {
+    setReplyQuotesByScope((previous) => {
+      if (!previous.has(targetScope)) return previous;
+      const next = new Map(previous);
+      next.delete(targetScope);
       return next;
     });
   };
   const sources = discussionSources(timeline, members);
   const sharePreview = sources.filter((source) => shares.includes(source.id));
-  const replyQuoteSource =
-    replyQuoteId !== null ? (sources.find((source) => source.id === replyQuoteId) ?? null) : null;
   const mode =
     effectiveResponse === "independent"
       ? "independent"
@@ -975,7 +1005,7 @@ export function DiscussionComposer({
     }
     setAddressed([]);
     setSharesForScope(scope, []);
-    setReplyQuoteForScope(scope, null);
+    clearReplyQuotesForScope(scope);
     if (response === "share") setResponse("normal");
   };
   const runMemberCompaction = async (
@@ -1287,9 +1317,9 @@ export function DiscussionComposer({
       return;
     }
     const snapshot = snapshotComposerSend({ ...content, sendableTerminalContexts, replyTo: null });
-    const questionWithReply = formatDiscussionQuotedSourceQuestion(
+    const questionWithReply = formatDiscussionQuotedSourcesQuestion(
       formatDiscussionReplyToQuestion(question.trim() ? question : "", currentDraft.replyTo),
-      replyQuoteSource,
+      replyQuotes,
     );
     const text = questionWithReply.trim()
       ? questionWithReply
@@ -1865,23 +1895,75 @@ export function DiscussionComposer({
           },
         ]
       : [];
+  const singleReplyQuote = replyQuotes.length === 1 ? replyQuotes[0]! : null;
   const replyQuoteBannerItems: readonly ComposerBannerStackItem[] =
-    run && replyQuoteSource && !ended && run.status !== "paused"
-      ? [
-          {
-            id: `discussion-reply-quote:${replyQuoteSource.id}`,
-            variant: "default",
-            icon: <ReplyIcon />,
-            title: replyQuoteSource.author
-              ? gt({
-                  context: "banner title; the quoted discussion author follows",
-                })`Quoting ${{ author: replyQuoteSource.author }}`
-              : gt({ context: "banner title; the message being quoted follows" })`Quoting`,
-            description: <span dir="auto">{discussionQuotePreview(replyQuoteSource)}</span>,
-            dismissLabel: gt`Cancel quote`,
-            onDismiss: () => setReplyQuoteForScope(scope, null),
-          },
-        ]
+    run && replyQuotes.length > 0 && !ended && run.status !== "paused"
+      ? singleReplyQuote !== null
+        ? [
+            {
+              id: `discussion-reply-quote:${singleReplyQuote.id}`,
+              variant: "default",
+              icon: <ReplyIcon />,
+              title: singleReplyQuote.author
+                ? gt({
+                    context: "banner title; the quoted discussion author follows",
+                  })`Quoting ${{ author: singleReplyQuote.author }}`
+                : gt({ context: "banner title; the message being quoted follows" })`Quoting`,
+              description: <span dir="auto">{discussionQuotePreview(singleReplyQuote)}</span>,
+              dismissLabel: gt`Cancel quote`,
+              onDismiss: () => removeReplyQuoteForScope(scope, singleReplyQuote.id),
+            },
+          ]
+        : [
+            {
+              id: `discussion-reply-quotes:${scope}`,
+              variant: "default",
+              icon: <ReplyIcon />,
+              title: gt`${plural(
+                { count: replyQuotes.length },
+                {
+                  one: part`Quoting ${{ count: replyQuotes.length }} excerpt`,
+                  other: part`Quoting ${{ count: replyQuotes.length }} excerpts`,
+                },
+              )}`,
+              actions: (
+                <Button
+                  size="xs"
+                  variant="ghost-muted"
+                  onClick={() => clearReplyQuotesForScope(scope)}
+                >
+                  <T context="verb, clears all quoted discussion excerpts">Clear all</T>
+                </Button>
+              ),
+              children: (
+                <div className="max-h-32 space-y-1 overflow-y-auto pt-0.5">
+                  {replyQuotes.map((quote) => (
+                    <div
+                      key={quote.id}
+                      className="flex min-w-0 items-center gap-1.5 rounded-md bg-muted/45 px-2 py-1 text-xs"
+                    >
+                      {quote.author ? (
+                        <span className="max-w-28 shrink-0 truncate font-medium text-foreground/90">
+                          {quote.author}
+                        </span>
+                      ) : null}
+                      <span dir="auto" className="min-w-0 flex-1 truncate text-muted-foreground">
+                        {discussionQuotePreview(quote)}
+                      </span>
+                      <Button
+                        size="icon-xs"
+                        variant="ghost-muted"
+                        aria-label={gt`Remove quote`}
+                        onClick={() => removeReplyQuoteForScope(scope, quote.id)}
+                      >
+                        <XIcon aria-hidden />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              ),
+            },
+          ]
       : [];
   const discussionBannerItems: readonly ComposerBannerStackItem[] = [
     ...(usageLimitsBanner ? [usageLimitsBanner] : []),
@@ -1967,12 +2049,39 @@ export function DiscussionComposer({
           onReply={(index, sourceId) => {
             changeAudience([index], "normal");
             if (sourceId && !removedMemberSet.has(index)) {
-              setReplyQuoteForScope(String(index), sourceId);
+              const source = sources.find((item) => item.id === sourceId);
+              const quote = source
+                ? createDiscussionDraftQuote({
+                    sourceId: source.id,
+                    author: source.author,
+                    text: source.text,
+                  })
+                : null;
+              if (quote) addReplyQuotesForScope(String(index), [quote]);
             }
             requestAnimationFrame(() => composerRef.current?.focusAtEnd());
           }}
           onReplyQuote={(sourceId) => {
-            setReplyQuoteForScope(scope, sourceId);
+            const source = sources.find((item) => item.id === sourceId);
+            const quote = source
+              ? createDiscussionDraftQuote({
+                  sourceId: source.id,
+                  author: source.author,
+                  text: source.text,
+                })
+              : null;
+            if (quote) addReplyQuotesForScope(scope, [quote]);
+            requestAnimationFrame(() => composerRef.current?.focusAtEnd());
+          }}
+          onCiteSelection={(quotes) => {
+            addReplyQuotesForScope(scope, quotes);
+            requestAnimationFrame(() => composerRef.current?.focusAtEnd());
+          }}
+          onCiteSelectionInPrivate={(memberIndex, quotes) => {
+            changeAudience([memberIndex], "normal");
+            if (!removedMemberSet.has(memberIndex)) {
+              addReplyQuotesForScope(String(memberIndex), quotes);
+            }
             requestAnimationFrame(() => composerRef.current?.focusAtEnd());
           }}
           summaryModel={effectiveSummaryModel}

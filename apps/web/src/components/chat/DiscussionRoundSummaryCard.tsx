@@ -484,7 +484,11 @@ export function DiscussionRoundSummaryCard({
       </div>
 
       {hasBody ? (
-        <div className="mt-4 space-y-4">
+        <div
+          className="mt-4 space-y-4"
+          data-discussion-quote-source={discussionSummaryStep(turn)}
+          data-discussion-quote-author={attribution.label ?? ""}
+        >
           {showHeadline ? (
             <p
               data-thread-find-text="true"

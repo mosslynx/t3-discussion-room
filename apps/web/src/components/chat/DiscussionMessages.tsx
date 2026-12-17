@@ -72,11 +72,13 @@ import {
   discussionVisibleTurnFromRects,
   independentTurnState,
   shouldShowDiscussionScrollToBottom,
+  type DiscussionDraftQuote,
   type DiscussionFindMatch,
   type DiscussionJumpTarget,
   type DiscussionTimeline,
   type DiscussionSource,
 } from "./discussion.logic";
+import { DiscussionSelectionToolbar } from "./DiscussionSelectionToolbar";
 import {
   DiscussionRoundSummaryCard,
   DiscussionSummaryMemberList,
@@ -184,7 +186,13 @@ function DiscussionUserBubble({
           </details>
         );
       })}
-      <div dir="auto" data-thread-find-text="true" className="whitespace-pre-wrap">
+      <div
+        dir="auto"
+        data-thread-find-text="true"
+        data-discussion-quote-source={rowId}
+        data-discussion-quote-author=""
+        className="whitespace-pre-wrap"
+      >
         {text}
       </div>
     </div>
@@ -210,6 +218,8 @@ export function DiscussionMessages({
   onQuote,
   onReply,
   onReplyQuote,
+  onCiteSelection,
+  onCiteSelectionInPrivate,
   summaryModel,
   onSummarize,
   onContinueOpenFloor,
@@ -248,6 +258,10 @@ export function DiscussionMessages({
   onQuote: (ids: string[]) => void;
   onReply: (index: number, sourceId?: string) => void;
   onReplyQuote?: ((sourceId: string) => void) | undefined;
+  onCiteSelection?: ((quotes: readonly DiscussionDraftQuote[]) => void) | undefined;
+  onCiteSelectionInPrivate?:
+    | ((member: number, quotes: readonly DiscussionDraftQuote[]) => void)
+    | undefined;
   summaryModel?: ModelSelection | null | undefined;
   onSummarize?: ((turn: number, memberIndex?: number) => void) | undefined;
   onContinueOpenFloor?: ((turnItem: DiscussionTimeline[number]) => void) | undefined;
@@ -851,6 +865,8 @@ export function DiscussionMessages({
                                 </div>
                                 <div
                                   dir="auto"
+                                  data-discussion-quote-source={discussionMessageStep(turn)}
+                                  data-discussion-quote-author=""
                                   className="rounded-2xl bg-message/70 px-4 py-2.5 text-sm leading-relaxed wrap-anywhere whitespace-pre-wrap text-message-foreground/90"
                                 >
                                   {byId.get(discussionMessageStep(turn))?.text ?? message.question}
@@ -895,11 +911,17 @@ export function DiscussionMessages({
                                           {modelName}
                                         </span>
                                       </div>
-                                      <ChatMarkdown
-                                        text={step.result}
-                                        cwd={undefined}
-                                        className="text-sm leading-relaxed text-foreground/85"
-                                      />
+                                      <div
+                                        data-discussion-quote-source={name}
+                                        data-discussion-quote-author={author.name}
+                                        data-discussion-quote-member={String(member)}
+                                      >
+                                        <ChatMarkdown
+                                          text={step.result}
+                                          cwd={undefined}
+                                          className="text-sm leading-relaxed text-foreground/85"
+                                        />
+                                      </div>
                                     </div>
                                   </article>
                                 );
@@ -1433,7 +1455,12 @@ export function DiscussionMessages({
                           <div className="min-w-0 flex-1 max-h-[26rem] overflow-y-auto space-y-2">
                             {turnView}
                             {typeof step?.result === "string" && hasReply ? (
-                              <div data-thread-find-text="true">
+                              <div
+                                data-thread-find-text="true"
+                                data-discussion-quote-source={name}
+                                data-discussion-quote-author={author.name}
+                                data-discussion-quote-member={String(member)}
+                              >
                                 <ChatMarkdown
                                   text={step.result}
                                   cwd={undefined}
@@ -1497,7 +1524,12 @@ export function DiscussionMessages({
                                   </button>
                                 ) : null}
                                 {expandedReplies.has(name) ? (
-                                  <div data-thread-find-text="true">
+                                  <div
+                                    data-thread-find-text="true"
+                                    data-discussion-quote-source={name}
+                                    data-discussion-quote-author={author.name}
+                                    data-discussion-quote-member={String(member)}
+                                  >
                                     <ChatMarkdown
                                       text={step.result}
                                       cwd={undefined}
@@ -1507,7 +1539,12 @@ export function DiscussionMessages({
                                 ) : null}
                               </>
                             ) : typeof step?.result === "string" && hasReply ? (
-                              <div data-thread-find-text="true">
+                              <div
+                                data-thread-find-text="true"
+                                data-discussion-quote-source={name}
+                                data-discussion-quote-author={author.name}
+                                data-discussion-quote-member={String(member)}
+                              >
                                 <ChatMarkdown
                                   text={step.result}
                                   cwd={undefined}
@@ -1986,6 +2023,16 @@ export function DiscussionMessages({
             </div>
           </MarkdownFindContext>
         </div>
+        {canReply && (onCiteSelection || onCiteSelectionInPrivate) ? (
+          <DiscussionSelectionToolbar
+            viewport={scrollContainer}
+            privateLabel={labels.single}
+            currentPrivateMember={audience !== null && audience.length === 1 ? audience[0]! : null}
+            removedMembers={removedMemberSet}
+            onCite={onCiteSelection}
+            onCiteInPrivate={onCiteSelectionInPrivate}
+          />
+        ) : null}
         {showScrollToBottom && !findOpen ? (
           <ScrollToEndButton
             bottom={8}

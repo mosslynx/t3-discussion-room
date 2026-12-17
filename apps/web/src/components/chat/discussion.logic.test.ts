@@ -27,7 +27,9 @@ import { deriveProviderInstanceEntries } from "../../providerInstances";
 import {
   DISCUSSION_NEW_PARAM,
   appendDiscussionDecisionPrompt,
+  appendDiscussionDraftQuotes,
   collectSidebarDiscussions,
+  createDiscussionDraftQuote,
   discussionActiveMemberSummaries,
   discussionBranchContext,
   discussionCompactableMembers,
@@ -59,6 +61,7 @@ import {
   discussionUnsupportedSlashCommand,
   formatDiscussionQueuedScope,
   formatDiscussionQuotedSourceQuestion,
+  formatDiscussionQuotedSourcesQuestion,
   formatDiscussionReplyToQuestion,
   groupSidebarProjectEntries,
   interleaveSidebarEntries,
@@ -67,6 +70,7 @@ import {
   mergeSidebarSearchResults,
   nextDiscussionMemberName,
   parseDiscussionSearchParam,
+  removeDiscussionDraftQuote,
   resolveDiscussionCompareLayout,
   resolveDiscussionSummaryAttribution,
   sanitizeDiscussionDecisionForComposer,
@@ -1863,6 +1867,28 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
         text: "b".repeat(520),
       }),
     ).toBe(`> ${"b".repeat(500)}…\n\nExplain this`);
+
+    const q1 = createDiscussionDraftQuote({
+      sourceId: "reply-0-0-0",
+      author: "Codex",
+      text: "Privacy risk is higher",
+    })!;
+    const q2 = createDiscussionDraftQuote({
+      sourceId: "reply-0-0-1",
+      author: "Antigravity",
+      text: "Separate share-only vs follow-up",
+    })!;
+    const q1Dup = createDiscussionDraftQuote({
+      sourceId: "reply-0-0-0",
+      author: "Codex",
+      text: "  Privacy risk is higher  ",
+    })!;
+    const merged = appendDiscussionDraftQuotes(appendDiscussionDraftQuotes([], [q1]), [q1Dup, q2]);
+    expect(merged).toEqual([q1, q2]);
+    expect(formatDiscussionQuotedSourcesQuestion("Reconcile both points", merged)).toBe(
+      "> Codex:\n> Privacy risk is higher\n\n> Antigravity:\n> Separate share-only vs follow-up\n\nReconcile both points",
+    );
+    expect(removeDiscussionDraftQuote(merged, q1.id)).toEqual([q2]);
   });
 
   it("decodes round summaries, derives process collapse defaults, default summarizers, and reply chain previews", () => {

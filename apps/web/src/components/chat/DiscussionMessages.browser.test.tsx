@@ -2808,3 +2808,103 @@ it("disables New side chat on ended discussions, highlights multi-occurrence fin
     await page.viewport(1280, 800);
   }
 });
+
+it("shows native floating Cite toolbar for single-reply and cross-reply text selections without leaking chrome", async () => {
+  const fixture = makeFixture();
+  const onCiteSelection = vi.fn();
+  const onCiteSelectionInPrivate = vi.fn();
+  const onReplyQuote = vi.fn();
+  await using screen = await render(
+    renderView(fixture, null, {
+      onCiteSelection,
+      onCiteSelectionInPrivate,
+      onReplyQuote,
+    }),
+  );
+
+  // 1. Clicking Quote button under replies calls onReplyQuote for each reply.
+  const quoteButtons = screen.container.querySelectorAll<HTMLButtonElement>("button");
+  const visibleQuoteButtons = [...quoteButtons].filter(
+    (btn) => btn.textContent?.trim() === "Quote",
+  );
+  expect(visibleQuoteButtons.length).toBeGreaterThanOrEqual(2);
+  visibleQuoteButtons[0]!.click();
+  visibleQuoteButtons[1]!.click();
+  expect(onReplyQuote).toHaveBeenCalledTimes(2);
+
+  // 2. Selecting text inside a single reply opens floating toolbar with Cite + Private chat.
+  const reply0Source = screen.container.querySelector<HTMLElement>(
+    '[data-discussion-quote-source="reply-0-0-0"]',
+  )!;
+  const reply1Source = screen.container.querySelector<HTMLElement>(
+    '[data-discussion-quote-source="reply-0-0-1"]',
+  )!;
+  const selectRange = (startEl: HTMLElement, endEl: HTMLElement) => {
+    startEl.dispatchEvent(
+      new PointerEvent("pointerdown", { button: 0, isPrimary: true, bubbles: true }),
+    );
+    const range = document.createRange();
+    range.setStart(startEl, 0);
+    range.setEnd(endEl, endEl.childNodes.length);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+    document.dispatchEvent(new Event("selectionchange"));
+    window.dispatchEvent(
+      new PointerEvent("pointerup", { button: 0, isPrimary: true, bubbles: true }),
+    );
+    window.dispatchEvent(new MouseEvent("mouseup", { button: 0, detail: 1, bubbles: true }));
+  };
+
+  selectRange(reply0Source, reply0Source);
+  await expect.element(page.getByRole("toolbar", { name: "Selection actions" })).toBeVisible();
+  const singleToolbar = page.getByRole("toolbar", { name: "Selection actions" });
+  await expect.element(singleToolbar.getByRole("button", { name: "Private chat" })).toBeVisible();
+  await singleToolbar.getByRole("button", { name: "Cite selection in composer" }).click();
+  expect(onCiteSelection).toHaveBeenCalledTimes(1);
+  expect(onCiteSelection.mock.calls[0]![0]).toEqual([
+    expect.objectContaining({
+      sourceId: "reply-0-0-0",
+      author: "Antigravity",
+      text: "Round 0 agy reply",
+    }),
+  ]);
+
+  // 3. Dragging selection across TWO replies opens "Cite (2)" (without single-member Private chat) and captures both cleanly.
+  selectRange(reply0Source, reply1Source);
+  const multiToolbar = page.getByRole("toolbar", { name: "Selection actions" });
+  await expect.element(multiToolbar).toBeVisible();
+  const multiCiteButton = multiToolbar.getByRole("button", { name: "Cite selection in composer" });
+  await expect.element(multiCiteButton).toHaveTextContent("Cite (2)");
+  await expect
+    .element(multiToolbar.getByRole("button", { name: "Private chat" }))
+    .not.toBeInTheDocument();
+  await multiCiteButton.click();
+  expect(onCiteSelection).toHaveBeenCalledTimes(2);
+  expect(onCiteSelection.mock.calls[1]![0]).toEqual([
+    expect.objectContaining({
+      sourceId: "reply-0-0-0",
+      author: "Antigravity",
+      text: "Round 0 agy reply",
+    }),
+    expect.objectContaining({
+      sourceId: "reply-0-0-1",
+      author: "Codex",
+      text: "Round 0 codex reply",
+    }),
+  ]);
+
+  // 4. Selecting a single reply and clicking Private chat hands that member + excerpt to onCiteSelectionInPrivate.
+  selectRange(reply1Source, reply1Source);
+  const privateToolbar = page.getByRole("toolbar", { name: "Selection actions" });
+  await expect.element(privateToolbar).toBeVisible();
+  await privateToolbar.getByRole("button", { name: "Private chat" }).click();
+  expect(onCiteSelectionInPrivate).toHaveBeenCalledTimes(1);
+  expect(onCiteSelectionInPrivate).toHaveBeenCalledWith(1, [
+    expect.objectContaining({
+      sourceId: "reply-0-0-1",
+      author: "Codex",
+      text: "Round 0 codex reply",
+    }),
+  ]);
+});
