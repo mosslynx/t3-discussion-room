@@ -217,7 +217,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
   options: AgentOptions<A, I>,
   /** What a failure does: pause the run at this step, or come back as the step's answer. */
   onFailure: "pause" | "return",
-  summary?: (reply: string) => Schema.Json,
+  summary?: (reply: string) => Schema.Json | null,
 ): Effect.fn.Return<Attempt<A>, StepFailed, InRun> {
   checkOptions(`agent("${name}")`, options, AGENT_OPTIONS);
   if (
@@ -444,22 +444,45 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
       name,
       `agent/${name}/${round}/done`,
       Schema.Void,
-      Effect.all(
-        [
-          Effect.suspend(() =>
+      Effect.suspend(() => {
+        if (summary && typeof produced === "string") {
+          const parsed = summary(produced);
+          if (parsed === null) {
+            return Effect.andThen(
+              run.store.stepEnded(run.runId, name, "failed", "the agent returned an empty summary"),
+              run.store.runResumed(run.runId),
+            );
+          }
+          return Effect.all(
+            [
+              run.store.stepResult(
+                run.runId,
+                name,
+                parsed,
+                said,
+                run.workflow === DISCUSSION_WORKFLOW,
+              ),
+              run.store.stepEnded(run.runId, name, "completed", null),
+              run.store.runResumed(run.runId),
+            ],
+            { discard: true },
+          );
+        }
+        return Effect.all(
+          [
             run.store.stepResult(
               run.runId,
               name,
-              summary && typeof produced === "string" ? summary(produced) : produced,
+              produced,
               said,
               run.workflow === DISCUSSION_WORKFLOW,
             ),
-          ),
-          run.store.stepEnded(run.runId, name, "completed", null),
-          run.store.runResumed(run.runId),
-        ],
-        { discard: true },
-      ),
+            run.store.stepEnded(run.runId, name, "completed", null),
+            run.store.runResumed(run.runId),
+          ],
+          { discard: true },
+        );
+      }),
     );
 
   let attemptThread = options.thread;
@@ -599,7 +622,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
 export const summarizeDiscussion = (
   name: string,
   options: AgentOptions<string, string>,
-  parse: (reply: string) => Schema.Json,
+  parse: (reply: string) => Schema.Json | null,
 ) => Effect.orDie(attempt(name, options, "return", parse));
 
 const orPause = <A = string, I = string>(

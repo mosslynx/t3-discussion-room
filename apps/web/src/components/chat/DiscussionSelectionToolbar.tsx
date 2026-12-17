@@ -23,7 +23,8 @@ import { createDiscussionDraftQuote, type DiscussionDraftQuote } from "./discuss
 const CONTROL_SELECTOR = "button, input, textarea, select, [role=button], [contenteditable]";
 const EXCLUDED_SELECTOR = `${CONTROL_SELECTOR}, ${MARKDOWN_CHROME_SELECTOR}, [hidden], [aria-hidden=true], script, style, template, noscript, svg`;
 const BLOCK_SELECTOR =
-  "address, article, aside, blockquote, dd, div, dl, dt, figcaption, figure, footer, h1, h2, h3, h4, h5, h6, header, hr, li, main, nav, ol, p, pre, section, table, td, th, tr, ul";
+  "address, article, aside, blockquote, dd, div, dl, dt, figcaption, figure, footer, h1, h2, h3, h4, h5, h6, header, hr, li, main, nav, ol, p, pre, section, table, tr, ul";
+const TABLE_CELL_SELECTOR = "td, th";
 
 export interface CapturedDiscussionSelection {
   readonly quotes: readonly DiscussionDraftQuote[];
@@ -55,11 +56,14 @@ function extractRangeTextWithinSource(source: HTMLElement, range: Range): string
   if (clipped.collapsed) return "";
 
   const parts: string[] = [];
-  let separator = false;
+  let separator: "" | "\n" | "\t" = "";
+  const setSeparator = (next: "\n" | "\t") => {
+    if (next === "\n" || separator === "") separator = next;
+  };
   const append = (text: string) => {
     if (!text) return;
-    if (separator && parts.length > 0) parts.push("\n");
-    separator = false;
+    if (separator && parts.length > 0) parts.push(separator);
+    separator = "";
     parts.push(text);
   };
   const visit = (node: Node) => {
@@ -76,13 +80,16 @@ function extractRangeTextWithinSource(source: HTMLElement, range: Range): string
     const element = node as Element;
     if (element.matches(EXCLUDED_SELECTOR)) return;
     const block = element.matches(BLOCK_SELECTOR);
-    if (block || element.tagName === "BR") separator = true;
+    const cell = !block && element.matches(TABLE_CELL_SELECTOR);
+    if (block || element.tagName === "BR") setSeparator("\n");
+    else if (cell) setSeparator("\t");
     if (element.matches("[data-markdown-math]")) {
       append(element.getAttribute("data-markdown-copy")?.trim() ?? "");
     } else {
       for (const child of element.childNodes) visit(child);
     }
-    if (block) separator = true;
+    if (block) setSeparator("\n");
+    else if (cell) setSeparator("\t");
   };
   visit(source);
   return parts.join("");

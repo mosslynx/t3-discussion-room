@@ -1,5 +1,5 @@
 import { discussionSummaryStep, type DiscussionInput } from "@t3tools/contracts";
-import { part, plural, T, useGT } from "gt-react";
+import { T, useGT } from "gt-react";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -65,7 +65,7 @@ export function DiscussionTimelineNav({
             item.turn === defaultActiveTurn &&
             item.scope === activeScope;
           const hasCompletedSummary =
-            item.summary?.status === "completed" && item.summary.headline !== null;
+            item.summary?.status === "completed" && item.summary.hasContent;
           const hasSummaryNode = hasCompletedSummary || item.summary?.status === "running";
           const hasMemberChildren = item.replies.length > 0;
           const isExpanded = hasMemberChildren && (expandedTurnOverrides.get(item.turn) ?? false);
@@ -195,17 +195,6 @@ export function DiscussionTimelineNav({
                           className="size-1.5 shrink-0 rounded-full bg-info"
                           aria-hidden="true"
                         />
-                      ) : null}
-                      {item.summary.status === "completed" && item.summary.decisionCount > 0 ? (
-                        <span className="shrink-0 whitespace-nowrap rounded bg-muted/75 px-1 py-px text-3xs font-medium tabular-nums text-foreground/80">
-                          {gt`${plural(
-                            { count: item.summary.decisionCount },
-                            {
-                              one: part`${{ count: item.summary.decisionCount }} decision`,
-                              other: part`${{ count: item.summary.decisionCount }} decisions`,
-                            },
-                          )}`}
-                        </span>
                       ) : null}
                     </button>
                   ) : null}

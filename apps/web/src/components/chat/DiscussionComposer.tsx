@@ -130,7 +130,6 @@ import {
 } from "./runtimeModeConfig";
 import {
   EMPTY_DISCUSSION_FIND_RESULT,
-  appendDiscussionDecisionPrompt,
   appendDiscussionDraftQuotes,
   createDiscussionDraftQuote,
   discussionCompactableMembers,
@@ -161,7 +160,6 @@ import {
   type DiscussionDraftQuote,
   type DiscussionJumpTarget,
   type DiscussionMemberSummary,
-  type DiscussionPendingDecision,
   type DiscussionSource,
   type DiscussionTimeline,
   toggleDiscussionModel,
@@ -1550,51 +1548,6 @@ export function DiscussionComposer({
     }
     setBusy(false);
   };
-  const handleUseDecision = (decisionText: string) => {
-    const store = useComposerDraftStore.getState();
-    const livePrompt = store.getComposerDraft(target)?.prompt ?? "";
-    const nextPrompt = appendDiscussionDecisionPrompt({
-      livePrompt,
-      decisionText,
-      formatLead: (decision) => gt`Regarding "${{ decision }}": `,
-    });
-    if (nextPrompt === null) {
-      if (decisionText.trim().length > 0) {
-        composerRef.current?.focusAtEnd();
-      }
-      return;
-    }
-    store.setPrompt(target, nextPrompt);
-    promptRef.current = nextPrompt;
-    composerRef.current?.resetCursorState({ prompt: nextPrompt, cursor: nextPrompt.length });
-    composerRef.current?.focusAtEnd();
-  };
-  const handleUsePendingDecision = (decision: DiscussionPendingDecision) => {
-    const normalizedAudience =
-      decision.audience === null ? null : [...decision.audience].sort((a, b) => a - b);
-    const targetScope = normalizedAudience === null ? "public" : normalizedAudience.join(",");
-    if (targetScope === scope) {
-      handleUseDecision(decision.text);
-      return;
-    }
-    const nextResponse: ResponseMode =
-      normalizedAudience?.length === 1 && response !== "share" ? "normal" : response;
-    changeAudience(normalizedAudience, nextResponse);
-    const nextDraftKey = discussionDraftKey(run?.runId ?? threadKey, targetScope);
-    const nextTarget = scopeThreadRef(environmentId, ThreadId.make(nextDraftKey));
-    const store = useComposerDraftStore.getState();
-    const livePrompt = store.getComposerDraft(nextTarget)?.prompt ?? "";
-    const nextPrompt = appendDiscussionDecisionPrompt({
-      livePrompt,
-      decisionText: decision.text,
-      formatLead: (item) => gt`Regarding "${{ decision: item }}": `,
-    });
-    if (nextPrompt !== null) {
-      store.setPrompt(nextTarget, nextPrompt);
-      promptRef.current = nextPrompt;
-    }
-    requestAnimationFrame(() => composerRef.current?.focusAtEnd());
-  };
   const runLifecycleAction = async (
     action:
       | { readonly _tag: "archive" }
@@ -2093,12 +2046,6 @@ export function DiscussionComposer({
           onContinueOpenFloor={
             canContinue ? (turnItem) => void continueOpenFloor(turnItem) : undefined
           }
-          onUseDecision={
-            !ended && run?.status !== "paused" && removedInAudience.length === 0
-              ? handleUseDecision
-              : undefined
-          }
-          draftTarget={target}
           canContinue={canContinue}
           summarizingTurns={summarizingTurns}
           audience={audience}
@@ -2564,10 +2511,6 @@ export function DiscussionComposer({
               }
               compactingMemberIndices={compactingMemberIndices}
               isDiscussionRunning={canStop || busy}
-              draftTarget={target}
-              onUseDecision={
-                !ended && run?.status !== "paused" ? handleUsePendingDecision : undefined
-              }
               onBackToAllThreads={() =>
                 discussionSidebarSlot.setPeekedDiscussionKey(currentDiscussionKey)
               }

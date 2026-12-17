@@ -37,7 +37,6 @@ import {
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { mSource, msg } from "gt-react";
-import { parseInlineMarkdown } from "../../composer-rich-text";
 import type { MessageResolver } from "../../i18n/messages";
 import { removeInlineContextReference } from "../../lib/composerContextReferences";
 import type { ProviderInstanceEntry } from "../../providerInstances";
@@ -448,8 +447,7 @@ export interface DiscussionOutlineReply {
 
 export interface DiscussionOutlineSummary {
   readonly status: WorkflowStep["status"];
-  readonly headline: string | null;
-  readonly decisionCount: number;
+  readonly hasContent: boolean;
 }
 
 export interface DiscussionOutlineTurn {
@@ -513,8 +511,9 @@ export function discussionOutlineTurns(
     const summary: DiscussionOutlineSummary | null = summaryState.status
       ? {
           status: summaryState.status,
-          headline: summaryState.summary?.headline ?? null,
-          decisionCount: summaryState.summary?.decisions.length ?? 0,
+          hasContent:
+            summaryState.summary !== null &&
+            discussionSummaryMarkdown(summaryState.summary).length > 0,
         }
       : null;
     const isRunning =
@@ -533,43 +532,6 @@ export function discussionOutlineTurns(
       isRunning,
     };
   });
-}
-
-export interface DiscussionPendingDecision {
-  readonly turn: number;
-  readonly scope: string;
-  readonly audience: readonly number[] | null;
-  readonly text: string;
-}
-
-export function discussionPendingDecisions(
-  allTimeline: DiscussionTimeline,
-  steps: ReadonlyArray<WorkflowStep>,
-  participants: DiscussionInput["participants"],
-): DiscussionPendingDecision[] {
-  const seenScopes = new Set<string>();
-  const pending: DiscussionPendingDecision[] = [];
-
-  for (let index = allTimeline.length - 1; index >= 0; index -= 1) {
-    const { turn, message } = allTimeline[index]!;
-    const scope = discussionScope(message, participants.length);
-    if (seenScopes.has(scope)) continue;
-
-    const summaryState = discussionTurnSummary(steps, turn);
-    if (summaryState.status !== "completed" || summaryState.summary === null) continue;
-    seenScopes.add(scope);
-
-    const audience = scope === "public" ? null : discussionAudienceOf(message, participants.length);
-    const seenTexts = new Set<string>();
-    for (const rawDecision of summaryState.summary.decisions) {
-      const text = rawDecision.trim();
-      if (!text || seenTexts.has(text)) continue;
-      seenTexts.add(text);
-      pending.push({ turn, scope, audience, text });
-    }
-  }
-
-  return pending;
 }
 
 export const DISCUSSION_SCROLL_SPY_OFFSET_PX = 120;
@@ -614,10 +576,10 @@ export function discussionProcessCollapseDefault(input: {
   if (input.visibility === "independent" || input.isRunning || input.replyCount < 2) {
     return false;
   }
-  if (input.hasCompletedSummary) {
-    return true;
-  }
-  return input.turn < input.latestTurnInView && (input.automatic || input.replyCount >= 4);
+  return (
+    input.turn < input.latestTurnInView &&
+    (input.hasCompletedSummary || input.automatic || input.replyCount >= 4)
+  );
 }
 
 export function discussionDefaultSummaryMember(
@@ -669,25 +631,57 @@ export function discussionReplyChainPreview(
   return chain;
 }
 
+export interface DiscussionLegacySummaryLabels {
+  readonly conclusions: string;
+  readonly disagreements: string;
+  readonly decisions: string;
+}
+
+export function discussionSummaryMarkdown(
+  summary: DiscussionRoundSummary,
+  labels?: DiscussionLegacySummaryLabels,
+): string {
+  const markdown = summary.markdown?.trim();
+  if (markdown) return markdown;
+
+  const hasStructured =
+    summary.conclusions.length > 0 ||
+    summary.disagreements.length > 0 ||
+    summary.decisions.length > 0;
+  const sections: string[] = [];
+  const headline = summary.headline.trim();
+  if (headline && headline !== "…") {
+    sections.push(hasStructured ? `### ${headline}` : headline);
+  }
+  if (summary.conclusions.length > 0) {
+    const items = summary.conclusions
+      .map((point, index) => {
+        const attributed = point.members?.length ? ` (${point.members.join(", ")})` : "";
+        return `${index + 1}. ${point.text}${attributed}`;
+      })
+      .join("\n");
+    sections.push(labels ? `#### ${labels.conclusions}\n${items}` : items);
+  }
+  if (summary.disagreements.length > 0) {
+    const items = summary.disagreements
+      .map((entry) =>
+        [
+          `- **${entry.topic}**`,
+          ...entry.positions.map((position) => `  - **${position.member}**: ${position.stance}`),
+        ].join("\n"),
+      )
+      .join("\n");
+    sections.push(labels ? `#### ${labels.disagreements}\n${items}` : items);
+  }
+  if (summary.decisions.length > 0) {
+    const items = summary.decisions.map((decision) => `- ${decision}`).join("\n");
+    sections.push(labels ? `#### ${labels.decisions}\n${items}` : items);
+  }
+  return sections.join("\n\n");
+}
+
 function discussionSummaryPlainText(summary: DiscussionRoundSummary): string {
-  const parts: string[] = [discussionPlainSummary(summary.headline)];
-  for (const point of summary.conclusions) {
-    parts.push(discussionPlainSummary(point.text));
-    if (point.members?.length) parts.push(...point.members);
-  }
-  for (const disagreement of summary.disagreements) {
-    parts.push(discussionPlainSummary(disagreement.topic));
-    for (const position of disagreement.positions) {
-      parts.push(position.member, discussionPlainSummary(position.stance));
-    }
-  }
-  for (const decision of summary.decisions) {
-    parts.push(discussionPlainSummary(decision));
-  }
-  if (summary.markdown?.trim()) {
-    parts.push(discussionPlainSummary(summary.markdown));
-  }
-  return parts.filter(Boolean).join("\n");
+  return discussionPlainSummary(discussionSummaryMarkdown(summary));
 }
 
 export function discussionStepEnvironmentId(
@@ -1843,74 +1837,4 @@ export function discussionUnsupportedSlashCommand(input: {
   if (input.allowSideChat && parseSideChatCommand(trimmed) !== null) return false;
   if (input.allowCompact && /^\/compact$/i.test(trimmed)) return false;
   return /^\/(?:clear|compact|goal|side|btw|logout|context|usage-limits)(?:\s|$)/i.test(trimmed);
-}
-
-const INLINE_CODE_SPAN_PATTERN = /(`[^`\n]+`)/g;
-const WILDCARD_TOKEN_PATTERN = /[A-Za-z0-9_./:@-]*\*[A-Za-z0-9_./:@*-]*/g;
-
-function wrapWildcardTokensInCode(segment: string): string {
-  return segment.replace(WILDCARD_TOKEN_PATTERN, (raw) => {
-    const trailingMatch = /[.:]+$/.exec(raw);
-    const trailing = trailingMatch ? trailingMatch[0] : "";
-    const token = trailing ? raw.slice(0, -trailing.length) : raw;
-    if (
-      !token.includes("*") ||
-      !/[A-Za-z0-9]/.test(token) ||
-      /^\*{1,2}[A-Za-z0-9]+\*{1,2}$/.test(token)
-    ) {
-      return raw;
-    }
-    return `\`${token}\`${trailing}`;
-  });
-}
-
-// Wrap bare wildcard tokens like `mock-*` or `host-top100:*` in inline code so the rich-text
-// composer does not interpret paired asterisks across a decision lead as italic emphasis.
-export function sanitizeDiscussionDecisionForComposer(decisionText: string): string {
-  const trimmed = decisionText.trim();
-  if (!trimmed || !trimmed.includes("*")) return trimmed;
-  const wrapped = trimmed
-    .split(INLINE_CODE_SPAN_PATTERN)
-    .map((part, index) => (index % 2 === 1 ? part : wrapWildcardTokensInCode(part)))
-    .join("");
-  if (!parseInlineMarkdown(wrapped, false).some((span) => span.marks.includes("italic"))) {
-    return wrapped;
-  }
-  return wrapped
-    .split(INLINE_CODE_SPAN_PATTERN)
-    .map((part, index) => (index % 2 === 1 ? part : part.replace(/(?<!\*)\*(?!\*)/g, "`*`")))
-    .join("");
-}
-
-export function isDiscussionDecisionInDraft(input: {
-  readonly livePrompt: string;
-  readonly decisionText: string;
-  readonly formatLead?: ((decision: string) => string) | undefined;
-}): boolean {
-  const trimmed = input.decisionText.trim();
-  if (!trimmed || !input.livePrompt) return false;
-  const safeDecision = sanitizeDiscussionDecisionForComposer(trimmed);
-  const normalizedLead = input.formatLead ? input.formatLead(safeDecision).trim() : "";
-  return (
-    (normalizedLead.length > 0 && input.livePrompt.includes(normalizedLead)) ||
-    input.livePrompt.includes(safeDecision) ||
-    input.livePrompt.includes(trimmed)
-  );
-}
-
-export function appendDiscussionDecisionPrompt(input: {
-  readonly livePrompt: string;
-  readonly decisionText: string;
-  readonly formatLead: (decision: string) => string;
-}): string | null {
-  const trimmed = input.decisionText.trim();
-  if (!trimmed) return null;
-  if (isDiscussionDecisionInDraft(input)) {
-    return null;
-  }
-  const safeDecision = sanitizeDiscussionDecisionForComposer(trimmed);
-  const promptLead = input.formatLead(safeDecision);
-  return input.livePrompt.trim().length > 0
-    ? `${input.livePrompt.trimEnd()}\n${promptLead}`
-    : promptLead;
 }

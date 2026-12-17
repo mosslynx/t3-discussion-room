@@ -56,9 +56,11 @@ import { discussionMessageProblem, discussionStopKey } from "./discussionMessage
 import {
   discussionSummaryAgent,
   discussionSummaryTarget,
+  type DiscussionSummaryQuote,
   type DiscussionSummaryReply,
   isSummaryReply,
   parseDiscussionSummaryResult,
+  unwrapMarkdownFence,
 } from "./discussionSummary.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
@@ -1628,11 +1630,57 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       return yield* new WorkflowInputError({
         problem: "Choose an active member with access to this turn.",
       });
+    // Rebuild sources and publication state up to `turn` so independent rounds match `post.quotes`
+    // and never expose unpublished private quotes to a broader summary audience.
+    const sources = new Map<string, DiscussionSummaryQuote>();
+    const published = new Set<string>();
+    const stepByName = new Map(steps.map((step) => [step.name, step] as const));
+    let quoted: DiscussionSummaryQuote[] = [];
+    for (let currentTurn = 0; currentTurn <= turn; currentTurn++) {
+      const currentPost = stepByName.get(discussionMessageStep(currentTurn));
+      const currentMessage: DiscussionMessage | undefined =
+        currentTurn === 0 && input.chat
+          ? { ...input.chat, question: input.question, models: input.participants }
+          : currentPost?.status === "completed" && currentPost.result_json
+            ? Option.getOrUndefined(decodeDiscussionMessage(currentPost.result_json))
+            : undefined;
+      if (!currentMessage) continue;
+      const selections = [
+        ...new Set([...currentMessage.quotes, ...(currentMessage.shares ?? [])]),
+      ].filter((id) => sources.has(id));
+      const currentMessageName = discussionMessageStep(currentTurn);
+      if (currentMessage.visibility === "public") {
+        published.add(currentMessageName);
+        for (const id of selections) published.add(id);
+      }
+      if (currentTurn === turn) {
+        const visible =
+          currentMessage.visibility === "independent"
+            ? selections.filter((id) => published.has(id))
+            : selections;
+        quoted = visible.map((id) => sources.get(id)!);
+        break;
+      }
+      sources.set(currentMessageName, { author: "user", text: currentMessage.question });
+      const turnPrefix = `reply-${currentTurn}-`;
+      for (const step of steps) {
+        if (step.status !== "completed" || !step.result_json || !step.name.startsWith(turnPrefix))
+          continue;
+        const match = /^\d+-(\d+)$/.exec(step.name.slice(turnPrefix.length));
+        if (!match) continue;
+        const author = roster.participants[Number(match[1])]?.name;
+        const value = WorkflowStore.jsonValue(step.result_json);
+        if (!author || !isSummaryReply(value)) continue;
+        sources.set(step.name, { author, text: value });
+        if (currentMessage.visibility === "public") published.add(step.name);
+      }
+    }
     const { by, project, title, brief, model, ...launch } = discussionSummaryAgent(
       input.project,
       message.question,
       selected,
       replies,
+      quoted,
     );
     // A background step must never become the run's active agent wait on resume.
     const attempt = yield* store.stepStarted(runId, name, "step", "replace");
@@ -1664,6 +1712,13 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       );
       if (result.ending !== "completed")
         return yield* store.stepEnded(runId, name, "failed", result.detail || result.ending);
+      if (!unwrapMarkdownFence(result.reply))
+        return yield* store.stepEnded(
+          runId,
+          name,
+          "failed",
+          "The model returned an empty summary.",
+        );
       const summary = parseDiscussionSummaryResult(result.reply, by);
       yield* store.stepResult(runId, name, summary, undefined, true);
       yield* store.stepEnded(runId, name, "completed", null);

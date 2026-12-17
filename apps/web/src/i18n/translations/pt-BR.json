@@ -11616,7 +11616,6 @@
   "b9d6cc05ed639b3c": "Este rascunho não aponta mais para um projeto disponível.",
   "6526628c1a28d2a6": "O rascunho mudou enquanto esta mensagem era preparada. Revise e envie novamente.",
   "6ee957a54f9ce948": "Continue a discussão e trate dos pontos ainda em aberto.",
-  "6aef02386fc96014": ["Sobre \"", ["decision"], "\": "],
   "001e2d35c41b9749": "Não foi possível anexar a captura de tela.",
   "7566f56ca0c89f26": "Cancel queued message",
   "054a5ea3fe822081": "Esta discussão está arquivada",
@@ -23844,41 +23843,16 @@
   "2ce986a77ac938af": "Conclusões principais",
   "ad2259a105795a6e": "Divergências em aberto",
   "34e5969cf61a21ca": "Precisa da sua decisão",
-  "c860642c09ac24ae": ["Resumido por ", ["name"]],
-  "b054c18cc35b9d82": "Recolher",
-  "ea014407cf9b2de7": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Mostrar mais ", ["count"], " conclusão"],
-        "other": ["Mostrar mais ", ["count"], " conclusões"]
-      }
-    ]
-  ],
-  "fc50637f578badca": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Mostrar mais ", ["count"], " decisão"],
-        "other": ["Mostrar mais ", ["count"], " decisões"]
-      }
-    ]
-  ],
+  "e550eba59c33445e": "Resumo da rodada",
   "9b589458336933ad": "Resumir com",
   "528080e04a4d4954": "Padrão",
   "716169708ce840af": "Resumindo esta rodada…",
-  "93a2051f64d38694": "Consolidando consensos, divergências e decisões pendentes…",
+  "a57b70e03ed950af": "Sintetizando as respostas desta rodada…",
   "f830d842e61b19db": "Falha ao resumir a rodada",
   "7243a629cb087d50": "Tentar resumir novamente",
   "b5c179eec9d1da7c": "Resumo da rodada",
   "64da494cc3251905": "Resumir novamente",
-  "590315ce8fcdb5b0": "Conclusões principais",
-  "a4a4c69e070a8f9a": "Divergências em aberto",
   "13dd4a9c6e82094e": ["Citar (", ["count"], ")"],
-  "e711ac6b3ee6b139": "No rascunho",
-  "f15ca1e0edf624e9": "Precisa da sua decisão",
   "ac9ba9d2ef17e5d4": "Removidos",
   "405db0daceec98ab": "Restaurar",
   "255bb227ddfa7f2d": "Modelo de resumo",
@@ -23899,16 +23873,6 @@
   "f20d4fa397b35bef": ["Recolher rodada ", ["number"]],
   "b231893b96e31e41": ["Expandir rodada ", ["number"]],
   "50a6b63656458dae": "Livre",
-  "3d645f0aa6a3210d": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " decisão"],
-        "other": [["count"], " decisões"]
-      }
-    ]
-  ],
   "b73b5c977e149972": "Resumindo…",
   "844f581f32518746": ["Respondendo a ", ["name"]],
   "2e9eaa9050a3b536": "Nova discussão",

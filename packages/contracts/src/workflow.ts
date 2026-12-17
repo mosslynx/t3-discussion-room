@@ -170,6 +170,8 @@ export const DiscussionSummaryDisagreement = Schema.Struct({
   ),
 });
 export type DiscussionSummaryDisagreement = typeof DiscussionSummaryDisagreement.Type;
+// Legacy structured fields (conclusions/disagreements/decisions) remain in the wire schema so
+// existing SQLite runs and older clients stay compatible; new summaries render from `markdown`.
 export const DiscussionRoundSummary = Schema.Struct({
   member: Schema.optionalKey(NonNegativeInt),
   instanceId: Schema.optionalKey(ProviderInstanceId),

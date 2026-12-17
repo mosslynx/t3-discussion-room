@@ -21,12 +21,10 @@ import {
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
-import { parseInlineMarkdown } from "../../composer-rich-text";
 import { formatInlineContextReference } from "../../lib/composerContextReferences";
 import { deriveProviderInstanceEntries } from "../../providerInstances";
 import {
   DISCUSSION_NEW_PARAM,
-  appendDiscussionDecisionPrompt,
   appendDiscussionDraftQuotes,
   collectSidebarDiscussions,
   createDiscussionDraftQuote,
@@ -43,7 +41,6 @@ import {
   discussionMentionedSkills,
   discussionMentions,
   discussionOutlineTurns,
-  discussionPendingDecisions,
   discussionProcessCollapseDefault,
   discussionQueuedCancelDraftRestore,
   discussionQueuedSummary,
@@ -52,6 +49,7 @@ import {
   discussionRunProjectId,
   discussionSearchParamValue,
   discussionSendActionMode,
+  discussionSummaryMarkdown,
   discussionTimeline,
   discussionTurnItems,
   discussionTurnSummary,
@@ -65,7 +63,6 @@ import {
   formatDiscussionReplyToQuestion,
   groupSidebarProjectEntries,
   interleaveSidebarEntries,
-  isDiscussionDecisionInDraft,
   isTypingLeadingDiscussionMention,
   mergeSidebarSearchResults,
   nextDiscussionMemberName,
@@ -73,7 +70,6 @@ import {
   removeDiscussionDraftQuote,
   resolveDiscussionCompareLayout,
   resolveDiscussionSummaryAttribution,
-  sanitizeDiscussionDecisionForComposer,
   searchSidebarDiscussions,
   selectDiscussionSearchParam,
   shareSelection,
@@ -1952,9 +1948,32 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
       summary: null,
     });
 
+    // Latest turn stays expanded even when its summary completes; only older turns auto-collapse.
     expect(
       discussionProcessCollapseDefault({
         turn: 1,
+        latestTurnInView: 1,
+        visibility: "public",
+        automatic: false,
+        replyCount: 2,
+        hasCompletedSummary: true,
+        isRunning: false,
+      }),
+    ).toBe(false);
+    expect(
+      discussionProcessCollapseDefault({
+        turn: 1,
+        latestTurnInView: 1,
+        visibility: "public",
+        automatic: true,
+        replyCount: 4,
+        hasCompletedSummary: true,
+        isRunning: false,
+      }),
+    ).toBe(false);
+    expect(
+      discussionProcessCollapseDefault({
+        turn: 0,
         latestTurnInView: 1,
         visibility: "public",
         automatic: false,
@@ -2090,7 +2109,97 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
     ).toEqual(["Codex", "AGY", "Codex"]);
   });
 
-  it("indexes completed round summaries in discussion find across structured fields and markdown fallback", () => {
+  it("formats free-Markdown, legacy structured, and headline-only summaries without duplicating headlines", () => {
+    const legacyLabels = {
+      conclusions: "Key conclusions",
+      disagreements: "Open disagreements",
+      decisions: "Needs your decision",
+    };
+
+    // Free Markdown is returned verbatim (trimmed) without prepending headline or legacy slots.
+    expect(
+      discussionSummaryMarkdown(
+        {
+          member: 1,
+          model: "b",
+          headline: "Adopt WAL mode",
+          conclusions: [{ text: "Ignored legacy conclusion", members: ["Codex"] }],
+          disagreements: [],
+          decisions: ["Ignored legacy decision"],
+          markdown: "  ### Adopt WAL mode\n\n| Option | Latency |\n| --- | --- |\n| WAL | 2ms |  ",
+        },
+        legacyLabels,
+      ),
+    ).toBe("### Adopt WAL mode\n\n| Option | Latency |\n| --- | --- |\n| WAL | 2ms |");
+
+    // Legacy structured JSON renders cleanly with localized section headings (and omits them when labels omitted).
+    const legacyStructured = {
+      member: 1,
+      model: "b",
+      headline: "Adopt WAL mode first",
+      conclusions: [
+        { text: "Enable `journal_mode=WAL`", members: ["Codex", "AGY"] },
+        { text: "Keep single writer" },
+      ],
+      disagreements: [
+        {
+          topic: "Sync mode",
+          positions: [
+            { member: "Codex", stance: "NORMAL is fast enough" },
+            { member: "AGY", stance: "FULL for zero data loss" },
+          ],
+        },
+      ],
+      decisions: ["Pick synchronous=NORMAL or FULL"],
+    };
+    expect(discussionSummaryMarkdown(legacyStructured, legacyLabels)).toBe(
+      [
+        "### Adopt WAL mode first",
+        "#### Key conclusions\n1. Enable `journal_mode=WAL` (Codex, AGY)\n2. Keep single writer",
+        "#### Open disagreements\n- **Sync mode**\n  - **Codex**: NORMAL is fast enough\n  - **AGY**: FULL for zero data loss",
+        "#### Needs your decision\n- Pick synchronous=NORMAL or FULL",
+      ].join("\n\n"),
+    );
+    expect(discussionSummaryMarkdown(legacyStructured)).toBe(
+      [
+        "### Adopt WAL mode first",
+        "1. Enable `journal_mode=WAL` (Codex, AGY)\n2. Keep single writer",
+        "- **Sync mode**\n  - **Codex**: NORMAL is fast enough\n  - **AGY**: FULL for zero data loss",
+        "- Pick synchronous=NORMAL or FULL",
+      ].join("\n\n"),
+    );
+
+    // Legacy headline-only fallback omits heading markers; whitespace markdown falls back; ellipsis placeholder yields empty.
+    expect(
+      discussionSummaryMarkdown(
+        {
+          member: 0,
+          model: "a",
+          headline: "All members agree on keeping one cache tier",
+          conclusions: [],
+          disagreements: [],
+          decisions: [],
+          markdown: "   ",
+        },
+        legacyLabels,
+      ),
+    ).toBe("All members agree on keeping one cache tier");
+    expect(
+      discussionSummaryMarkdown(
+        {
+          member: 0,
+          model: "a",
+          headline: "…",
+          conclusions: [],
+          disagreements: [],
+          decisions: [],
+        },
+        legacyLabels,
+      ),
+    ).toBe("");
+  });
+
+  it("indexes completed round summaries in discussion find across legacy structured fields and free Markdown without duplicating headlines", () => {
     const models = participants.map(({ model }) => ({ model }));
     const steps: WorkflowStep[] = [
       step("reply-0-0-0", "t0", "Initial reply"),
@@ -2122,11 +2231,11 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
       step("summary-1", "sum-1", {
         member: 0,
         model: "a",
-        headline: "Group fallback",
+        headline: "Blue-green rollout",
         conclusions: [],
         disagreements: [],
         decisions: [],
-        markdown: "Fallback body mentioning **blue-green** deploy",
+        markdown: "### Blue-green rollout\n\nUse **blue-green** deploy",
       }),
     ];
     const timeline = discussionTimeline(
@@ -2156,7 +2265,8 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
     const decisionHit = discussionFindResult(timeline, sources, null, 3, "rollout window", steps);
     expect(decisionHit.matches.map((match) => match.id)).toEqual(["summary-0"]);
 
-    const crossViewFallbackHit = discussionFindResult(
+    // Free-Markdown summary whose headline mirrors the first line must count occurrences once (2, not 3).
+    const crossViewMarkdownHit = discussionFindResult(
       timeline,
       sources,
       null,
@@ -2164,8 +2274,21 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
       "blue-green",
       steps,
     );
-    expect(crossViewFallbackHit.matches).toEqual([]);
-    expect(crossViewFallbackHit.otherViews).toEqual([{ scope: "0,1", audience: [0, 1], count: 1 }]);
+    expect(crossViewMarkdownHit.matches).toEqual([]);
+    expect(crossViewMarkdownHit.otherViews).toEqual([{ scope: "0,1", audience: [0, 1], count: 2 }]);
+
+    const groupViewMarkdownHit = discussionFindResult(
+      timeline,
+      sources,
+      [0, 1],
+      3,
+      "blue-green",
+      steps,
+    );
+    expect(groupViewMarkdownHit.matches.map((match) => `${match.id}#${match.occurrence}`)).toEqual([
+      "summary-1#0",
+      "summary-1#1",
+    ]);
   });
 
   it("builds discussion outline turns across public, independent, private and group scopes and filters PASS replies", () => {
@@ -2264,8 +2387,7 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
         ],
         summary: {
           status: "completed",
-          headline: "Adopt SQLite WAL after benchmark",
-          decisionCount: 2,
+          hasContent: true,
         },
         isRunning: false,
       },
@@ -2343,12 +2465,30 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
         ],
         summary: {
           status: "running",
-          headline: null,
-          decisionCount: 0,
+          hasContent: false,
         },
         isRunning: true,
       },
     ]);
+
+    const emptySummarySteps = steps.map((entry) =>
+      entry.name === "summary-0"
+        ? step("summary-0", "sum-0", {
+            member: 1,
+            model: "b",
+            headline: "…",
+            conclusions: [],
+            disagreements: [],
+            decisions: [],
+          })
+        : entry,
+    );
+    expect(
+      discussionOutlineTurns(timeline, emptySummarySteps, input.participants)[0]?.summary,
+    ).toEqual({
+      status: "completed",
+      hasContent: false,
+    });
   });
 
   it("picks the turn spanning the scroll-spy reading anchor or the closest visible turn", () => {
@@ -2381,222 +2521,6 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
         { turn: 1, top: 220, bottom: 440 },
       ]),
     ).toBe(1);
-  });
-
-  it("deduplicates repeated decision prompts and shields paired wildcard asterisks from italic parsing", () => {
-    const formatLead = (decision: string) => `Regarding "${decision}": `;
-
-    const safeWildcards = sanitizeDiscussionDecisionForComposer(
-      "确认 mock-* 与 host-top100:* 规则",
-    );
-    expect(safeWildcards).toBe("确认 `mock-*` 与 `host-top100:*` 规则");
-    expect(
-      parseInlineMarkdown(formatLead(safeWildcards), false).some((span) =>
-        span.marks.includes("italic"),
-      ),
-    ).toBe(false);
-
-    const safeAdjacentPunct = sanitizeDiscussionDecisionForComposer(
-      "是否清理 mock-*、host-top100:*？",
-    );
-    expect(safeAdjacentPunct).toBe("是否清理 `mock-*`、`host-top100:*`？");
-    expect(
-      parseInlineMarkdown(formatLead(safeAdjacentPunct), false).some((span) =>
-        span.marks.includes("italic"),
-      ),
-    ).toBe(false);
-
-    const alreadyQuoted = "保持 `mock-*` 与 `host-top100:*` 不变";
-    expect(sanitizeDiscussionDecisionForComposer(alreadyQuoted)).toBe(alreadyQuoted);
-
-    const safeCjkWildcards = sanitizeDiscussionDecisionForComposer("前缀-*、后缀:*");
-    expect(
-      parseInlineMarkdown(formatLead(safeCjkWildcards), false).some((span) =>
-        span.marks.includes("italic"),
-      ),
-    ).toBe(false);
-
-    const first = appendDiscussionDecisionPrompt({
-      livePrompt: "",
-      decisionText: "确认 mock-* 与 host-top100:* 规则",
-      formatLead,
-    });
-    expect(first).toBe('Regarding "确认 `mock-*` 与 `host-top100:*` 规则": ');
-
-    // Repeated click on the same decision does not append a duplicate.
-    expect(
-      appendDiscussionDecisionPrompt({
-        livePrompt: first!,
-        decisionText: "确认 mock-* 与 host-top100:* 规则",
-        formatLead,
-      }),
-    ).toBeNull();
-
-    // Even after the user adds a reply or removes backticks, the same decision is not appended again.
-    expect(
-      appendDiscussionDecisionPrompt({
-        livePrompt: `${first!}都保留`,
-        decisionText: "确认 mock-* 与 host-top100:* 规则",
-        formatLead,
-      }),
-    ).toBeNull();
-    expect(
-      appendDiscussionDecisionPrompt({
-        livePrompt: 'Regarding "确认 mock-* 与 host-top100:* 规则": 都保留',
-        decisionText: "确认 mock-* 与 host-top100:* 规则",
-        formatLead,
-      }),
-    ).toBeNull();
-
-    // A different decision still appends cleanly on a new line.
-    const second = appendDiscussionDecisionPrompt({
-      livePrompt: first!,
-      decisionText: "Choose default cache TTL (30s vs 5m)",
-      formatLead,
-    });
-    expect(second).toBe(
-      'Regarding "确认 `mock-*` 与 `host-top100:*` 规则":\nRegarding "Choose default cache TTL (30s vs 5m)": ',
-    );
-
-    expect(
-      appendDiscussionDecisionPrompt({
-        livePrompt: "",
-        decisionText: "   ",
-        formatLead,
-      }),
-    ).toBeNull();
-
-    expect(
-      isDiscussionDecisionInDraft({
-        livePrompt: first!,
-        decisionText: "确认 mock-* 与 host-top100:* 规则",
-      }),
-    ).toBe(true);
-    expect(
-      isDiscussionDecisionInDraft({
-        livePrompt: 'Regarding "确认 mock-* 与 host-top100:* 规则": 都保留',
-        decisionText: "确认 mock-* 与 host-top100:* 规则",
-      }),
-    ).toBe(true);
-    expect(
-      isDiscussionDecisionInDraft({
-        livePrompt: first!,
-        decisionText: "Choose default cache TTL (30s vs 5m)",
-      }),
-    ).toBe(false);
-    expect(isDiscussionDecisionInDraft({ livePrompt: "", decisionText: "Pick TTL" })).toBe(false);
-  });
-
-  it("collects pending decisions from the latest completed summary per scope and supersedes older summaries", () => {
-    const models = participants.map(({ model }) => ({ model }));
-
-    expect(discussionPendingDecisions([], [], input.participants)).toEqual([]);
-
-    const baseSteps: WorkflowStep[] = [
-      step("reply-0-0-0", "t0", "Initial reply"),
-      step("summary-0", "sum-0", {
-        member: 0,
-        model: "a",
-        headline: "Round 0 summary",
-        conclusions: [],
-        disagreements: [],
-        decisions: [
-          "  Pick default cache TTL  ",
-          "Pick default cache TTL",
-          "Confirm fallback store",
-        ],
-      }),
-      step("message-1", null, {
-        visibility: "group",
-        audience: [0, 1],
-        recipients: [0, 1],
-        automatic: false,
-        quotes: [],
-        question: "Group follow-up",
-        models,
-      }),
-      step("reply-1-0-0", "t0-g", "Group reply"),
-      step("summary-1", "sum-1", {
-        member: 1,
-        model: "b",
-        headline: "Group summary",
-        conclusions: [],
-        disagreements: [],
-        decisions: ["Approve rollout window"],
-      }),
-      // Newer public turn with a running summary does not erase turn 0's completed public decisions.
-      step("message-2", null, {
-        visibility: "public",
-        recipients: [0, 1, 2],
-        automatic: false,
-        quotes: [],
-        question: "Follow-up public question",
-        models,
-      }),
-      { ...step("summary-2", "sum-2", null), status: "running" },
-      // Private turn with failed summary produces no decisions.
-      step("message-3", null, {
-        visibility: "single",
-        audience: [2],
-        recipients: [2],
-        automatic: false,
-        quotes: [],
-        question: "Private check",
-        models,
-      }),
-      { ...step("summary-3", "sum-3", null), status: "failed", detail: "Timeout" },
-    ];
-
-    const timeline = discussionTimeline(
-      {
-        ...input,
-        mode: "chat",
-        question: "Main cache discussion",
-        chat: { visibility: "public", recipients: [0, 1, 2], automatic: false, quotes: [] },
-      },
-      baseSteps,
-    );
-
-    expect(discussionPendingDecisions(timeline, baseSteps, input.participants)).toEqual([
-      { turn: 1, scope: "0,1", audience: [0, 1], text: "Approve rollout window" },
-      { turn: 0, scope: "public", audience: null, text: "Pick default cache TTL" },
-      { turn: 0, scope: "public", audience: null, text: "Confirm fallback store" },
-    ]);
-
-    // Once turn 2 (public) completes its summary, it supersedes turn 0's public decisions.
-    const supersededSteps = baseSteps.map((entry) =>
-      entry.name === "summary-2"
-        ? step("summary-2", "sum-2", {
-            member: 0,
-            model: "a",
-            headline: "Updated public summary",
-            conclusions: [],
-            disagreements: [],
-            decisions: ["Ship phase 1 today"],
-          })
-        : entry,
-    );
-    expect(discussionPendingDecisions(timeline, supersededSteps, input.participants)).toEqual([
-      { turn: 2, scope: "public", audience: null, text: "Ship phase 1 today" },
-      { turn: 1, scope: "0,1", audience: [0, 1], text: "Approve rollout window" },
-    ]);
-
-    // A newer completed summary with zero decisions clears that scope's pending decisions.
-    const clearedPublicSteps = baseSteps.map((entry) =>
-      entry.name === "summary-2"
-        ? step("summary-2", "sum-2", {
-            member: 0,
-            model: "a",
-            headline: "All resolved",
-            conclusions: [],
-            disagreements: [],
-            decisions: [],
-          })
-        : entry,
-    );
-    expect(discussionPendingDecisions(timeline, clearedPublicSteps, input.participants)).toEqual([
-      { turn: 1, scope: "0,1", audience: [0, 1], text: "Approve rollout window" },
-    ]);
   });
 
   it("discovers follow-up replies from mid-discussion added members and handles dynamic roster helpers", () => {

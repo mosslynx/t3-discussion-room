@@ -31,6 +31,7 @@ import {
   type DiscussionSummaryReply,
   isSummaryReply,
   parseDiscussionSummaryResult,
+  unwrapMarkdownFence,
 } from "./discussionSummary.ts";
 import { RunContext, stop, wait, workflow } from "./workflow.ts";
 import { jsonValue, type StepRow } from "./WorkflowStore.ts";
@@ -534,7 +535,7 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
       message.automatic &&
       choice !== undefined &&
       !stopped &&
-      summaryReplies.length
+      summaryReplies.length > 0
     ) {
       const name = discussionSummaryStep(turn);
       // A stop can land between speakers, or while the last reply is being committed.
@@ -543,7 +544,20 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
         success: Schema.Boolean,
         execute: run.store.marked(run.runId, discussionStopKey(turn)),
       });
-      if (!skipped) {
+      const hasMultipleAuthors =
+        summaryReplies.length >= 2 &&
+        new Set(summaryReplies.map((reply) => reply.author)).size >= 2;
+      const shouldSummarize =
+        !skipped &&
+        (hasMultipleAuthors ||
+          (yield* Activity.make({
+            name: `${name}/legacy-started`,
+            success: Schema.Boolean,
+            execute: Effect.map(run.store.steps(run.runId), (steps) =>
+              steps.some((step) => step.name === name),
+            ),
+          })));
+      if (shouldSummarize) {
         const selected =
           choice === true
             ? yield* Activity.make({
@@ -563,14 +577,16 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
           selected,
         );
         if (target) {
+          const summaryQuotes = post.quotes.map(({ author, text }) => ({ author, text }));
           const { by, ...options } = discussionSummaryAgent(
             project,
             question,
             target,
             summaryReplies,
+            summaryQuotes,
           );
           yield* summarizeDiscussion(name, { ...options, timeout: "10 minutes" }, (reply) =>
-            parseDiscussionSummaryResult(reply, by),
+            unwrapMarkdownFence(reply) ? parseDiscussionSummaryResult(reply, by) : null,
           );
         }
       }

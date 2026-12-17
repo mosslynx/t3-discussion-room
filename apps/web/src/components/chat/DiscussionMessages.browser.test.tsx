@@ -1,5 +1,4 @@
 import { RegistryContext } from "@effect/atom-react";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   DISCUSSION_ARCHIVED_TAG,
   DISCUSSION_PINNED_TAG,
@@ -8,7 +7,6 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
-  ThreadId,
   type DiscussionInput,
   type ModelSelection,
   type ServerProviderModel,
@@ -21,7 +19,6 @@ import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
-import { useComposerDraftStore } from "../../composerDraftStore";
 import type { AppModelOption } from "../../modelSelection";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { serverEnvironment } from "../../state/server";
@@ -305,6 +302,23 @@ function makeOpenFloorFixture(extraSteps: WorkflowStep[] = []) {
   return { data, allTimeline, sources, models };
 }
 
+function selectElementRange(startEl: HTMLElement, endEl: HTMLElement = startEl) {
+  startEl.dispatchEvent(
+    new PointerEvent("pointerdown", { button: 0, isPrimary: true, bubbles: true }),
+  );
+  const range = document.createRange();
+  range.setStart(startEl, 0);
+  range.setEnd(endEl, endEl.childNodes.length);
+  const sel = window.getSelection()!;
+  sel.removeAllRanges();
+  sel.addRange(range);
+  document.dispatchEvent(new Event("selectionchange"));
+  window.dispatchEvent(
+    new PointerEvent("pointerup", { button: 0, isPrimary: true, bubbles: true }),
+  );
+  window.dispatchEvent(new MouseEvent("mouseup", { button: 0, detail: 1, bubbles: true }));
+}
+
 it("toggles inherited branch context as native rows without details or nested scrollbars and expands earlier rounds", async () => {
   const fixture = makeFixture();
   await using screen = await render(renderView(fixture, [0]));
@@ -389,9 +403,8 @@ it("renders Chinese inherited context copy naturally without 单聊", async () =
   expect(screen.container.textContent).not.toContain("单聊");
 });
 
-it("renders running, structured completed, markdown fallback, and failed round summary cards and wires decision and summarize callbacks", async () => {
+it("renders running, free-Markdown, legacy structured, and failed round summary cards with neutral copy and compact attribution", async () => {
   const onSummarize = vi.fn();
-  const onUseDecision = vi.fn();
 
   const runningFixture = makeOpenFloorFixture([
     {
@@ -401,20 +414,66 @@ it("renders running, structured completed, markdown fallback, and failed round s
     },
   ]);
 
-  await using screen = await render(
-    renderView(runningFixture, null, { onSummarize, onUseDecision }),
-  );
+  await using screen = await render(renderView(runningFixture, null, { onSummarize }));
   expect(screen.container.querySelector('[data-discussion-turn="0"]')).not.toBeNull();
   expect(screen.container.querySelector('[data-timeline-row-id="summary-0"]')).not.toBeNull();
   await expect.element(screen.getByText("Summarizing this round…")).toBeVisible();
-  await expect
-    .element(screen.getByText("Merging consensus, disagreements, and open decisions…"))
-    .toBeVisible();
+  await expect.element(screen.getByText("Synthesizing this round's replies…")).toBeVisible();
   await expect
     .element(screen.getByRole("button", { name: "Summarize this round" }))
     .not.toBeInTheDocument();
 
-  const completedFixture = makeOpenFloorFixture([
+  // Free-Markdown completed summary on the latest turn keeps replies expanded and uses compact attribution.
+  const markdownFixture = makeOpenFloorFixture([
+    completedStep("summary-0", "t-sum-0", {
+      member: 1,
+      model: "gpt-5.4",
+      headline: "Adopt hybrid memory cache",
+      conclusions: [],
+      disagreements: [],
+      decisions: [],
+      markdown:
+        "### Adopt hybrid memory cache\n\n- Keep one L1 tier for MVP\n\n| Model | Default TTL |\n| --- | --- |\n| Antigravity | 30 seconds |\n| Codex | 5 minutes |",
+    }),
+  ]);
+
+  await screen.rerender(renderView(markdownFixture, null, { onSummarize }));
+  const summarySection = screen.container.querySelector<HTMLElement>(
+    '[data-timeline-row-id="summary-0"]',
+  )!;
+  await expect.element(screen.getByText("Round summary")).toBeVisible();
+  expect(summarySection.textContent).toContain("·");
+  expect(summarySection.textContent).toContain("Codex");
+  expect(summarySection.textContent).not.toContain("Summarized by");
+  await expect.element(screen.getByText("Adopt hybrid memory cache")).toBeVisible();
+  await expect.element(screen.getByText("Keep one L1 tier for MVP")).toBeVisible();
+  await expect.element(screen.getByText("30 seconds")).toBeVisible();
+  await expect.element(screen.getByText("5 minutes")).toBeVisible();
+  await expect.element(screen.getByText("Key conclusions")).not.toBeInTheDocument();
+  await expect.element(screen.getByText("Open disagreements")).not.toBeInTheDocument();
+  await expect.element(screen.getByText("Needs your decision")).not.toBeInTheDocument();
+
+  // Latest turn stays expanded even after its round summary completes.
+  await expect.element(screen.getByText("Antigravity initial cache proposal")).toBeVisible();
+  await expect
+    .element(screen.getByRole("button", { name: /Show full discussion/ }))
+    .not.toBeInTheDocument();
+
+  // Summary quote source stays neutral ("Round summary"), never attributed to the summarizer member.
+  const summaryQuoteSource = summarySection.querySelector<HTMLElement>(
+    '[data-discussion-quote-source="summary-0"]',
+  )!;
+  expect(summaryQuoteSource.dataset.discussionQuoteAuthor).toBe("Round summary");
+  expect(summaryQuoteSource.dataset.discussionQuoteMember).toBeUndefined();
+
+  await screen.getByRole("button", { name: "Re-summarize" }).click();
+  const resummarizeDialog = page.getByRole("dialog");
+  await expect.element(resummarizeDialog.getByText("Summarize with")).toBeVisible();
+  await resummarizeDialog.getByRole("button", { name: "Antigravity" }).click();
+  expect(onSummarize).toHaveBeenCalledWith(0, 0);
+
+  // Legacy structured summary renders cleanly through unified Markdown without 4-item folding or decision buttons.
+  const legacyFixture = makeOpenFloorFixture([
     completedStep("summary-0", "t-sum-0", {
       member: 1,
       model: "gpt-5.4",
@@ -424,6 +483,10 @@ it("renders running, structured completed, markdown fallback, and failed round s
           text: "Use `?pure=1` for read-through cache validation",
           members: ["Antigravity", "Codex"],
         },
+        { text: "Conclusion two" },
+        { text: "Conclusion three" },
+        { text: "Conclusion four" },
+        { text: "Conclusion five stays visible without folding" },
       ],
       disagreements: [
         {
@@ -437,72 +500,21 @@ it("renders running, structured completed, markdown fallback, and failed round s
       decisions: ["Choose default cache TTL (30s vs 5m)", "Confirm mock-* fallback rule"],
     }),
   ]);
-
-  await screen.rerender(renderView(completedFixture, null, { onSummarize, onUseDecision }));
-  await expect.element(screen.getByText("Round summary")).toBeVisible();
-  await expect.element(screen.getByText("Summarized by Codex")).toBeVisible();
+  await screen.rerender(renderView(legacyFixture, null, { onSummarize }));
   await expect
     .element(screen.getByText("Converge on an LRU memory cache with SQLite fallback"))
     .toBeVisible();
-  await expect.element(screen.getByText("Default TTL")).toBeVisible();
-  await expect.element(screen.getByText("30 seconds")).toBeVisible();
-
-  // Completed summary collapses the underlying multi-reply discussion process by default.
-  const expandProcess = screen.getByRole("button", { name: /Show full discussion \(3 replies\)/ });
-  await expect.element(expandProcess).toBeVisible();
-  await expect.element(expandProcess).toHaveAttribute("aria-expanded", "false");
+  await expect.element(screen.getByText("Key conclusions")).toBeVisible();
   await expect
-    .element(screen.getByText("Antigravity initial cache proposal"))
-    .not.toBeInTheDocument();
-
-  const decisionButton = screen.getByRole("button", {
-    name: "Choose default cache TTL (30s vs 5m)",
-  });
-  await expect.element(decisionButton).not.toHaveAttribute("data-in-draft");
-  await expect.element(screen.getByText("In draft")).not.toBeInTheDocument();
-  await decisionButton.click();
-  expect(onUseDecision).toHaveBeenCalledWith("Choose default cache TTL (30s vs 5m)");
-
-  // Matching draftPrompt marks only the matching decision as In draft (including wildcard sanitization).
-  await screen.rerender(
-    renderView(completedFixture, null, {
-      onSummarize,
-      onUseDecision,
-      draftPrompt: 'Regarding "Confirm `mock-*` fallback rule": keep it',
-    }),
-  );
-  const inDraftDecision = screen.getByRole("button", {
-    name: /Confirm mock-\* fallback rule.*In draft/,
-  });
-  await expect.element(inDraftDecision).toHaveAttribute("data-in-draft", "true");
+    .element(screen.getByText("Conclusion five stays visible without folding"))
+    .toBeVisible();
+  await expect.element(screen.getByText("Open disagreements")).toBeVisible();
+  await expect.element(screen.getByText("Default TTL")).toBeVisible();
+  await expect.element(screen.getByText("Needs your decision")).toBeVisible();
+  await expect.element(screen.getByText("Choose default cache TTL (30s vs 5m)")).toBeVisible();
   await expect
     .element(screen.getByRole("button", { name: "Choose default cache TTL (30s vs 5m)" }))
-    .not.toHaveAttribute("data-in-draft");
-  await inDraftDecision.click();
-  expect(onUseDecision).toHaveBeenLastCalledWith("Confirm mock-* fallback rule");
-
-  await screen.getByRole("button", { name: "Re-summarize" }).click();
-  const resummarizeDialog = page.getByRole("dialog");
-  await expect.element(resummarizeDialog.getByText("Summarize with")).toBeVisible();
-  await resummarizeDialog.getByRole("button", { name: "Antigravity" }).click();
-  expect(onSummarize).toHaveBeenCalledWith(0, 0);
-
-  const fallbackFixture = makeOpenFloorFixture([
-    completedStep("summary-0", "t-sum-0", {
-      member: 0,
-      model: "gemini-4-neon",
-      headline: "Markdown fallback summary",
-      conclusions: [],
-      disagreements: [],
-      decisions: [],
-      markdown: "Markdown fallback summary\n\n- Keep one cache tier for MVP",
-    }),
-  ]);
-  await screen.rerender(renderView(fallbackFixture, null, { onSummarize, onUseDecision }));
-  await expect.element(screen.getByText("Keep one cache tier for MVP")).toBeVisible();
-  await expect.element(screen.getByText("Key conclusions")).not.toBeInTheDocument();
-  await expect.element(screen.getByText("Open disagreements")).not.toBeInTheDocument();
-  await expect.element(screen.getByText("Needs your decision")).not.toBeInTheDocument();
+    .not.toBeInTheDocument();
 
   const failedFixture = makeOpenFloorFixture([
     {
@@ -511,26 +523,23 @@ it("renders running, structured completed, markdown fallback, and failed round s
       detail: "Rate limit exceeded",
     },
   ]);
-  await screen.rerender(renderView(failedFixture, null, { onSummarize, onUseDecision }));
+  await screen.rerender(renderView(failedFixture, null, { onSummarize }));
   await expect.element(screen.getByText("Round summary failed")).toBeVisible();
   await expect.element(screen.getByText("Rate limit exceeded")).toBeVisible();
   await screen.getByRole("button", { name: "Retry summary" }).click();
   expect(onSummarize).toHaveBeenLastCalledWith(0, 0);
 
-  // Verify Chinese "已在草稿" label renders cleanly with zero 单聊.
-  await using zhSummaryScreen = await render(
-    renderView(completedFixture, null, {
-      onSummarize,
-      onUseDecision,
-      draftPrompt: "关于「Confirm `mock-*` fallback rule」：保留",
-    }),
-    { locale: "zh" },
-  );
-  await expect
-    .element(
-      zhSummaryScreen.getByRole("button", { name: /Confirm mock-\* fallback rule.*已在草稿/ }),
-    )
-    .toHaveAttribute("data-in-draft", "true");
+  // Verify Chinese running & completed summary copy renders neutrally with zero 单聊.
+  await using zhSummaryScreen = await render(renderView(runningFixture, null, { onSummarize }), {
+    locale: "zh",
+  });
+  await expect.element(zhSummaryScreen.getByText("正在汇总本轮结论…")).toBeVisible();
+  await expect.element(zhSummaryScreen.getByText("正在整理本轮讨论…")).toBeVisible();
+  await zhSummaryScreen.rerender(renderView(markdownFixture, null, { onSummarize }));
+  const zhQuoteSource = zhSummaryScreen.container.querySelector<HTMLElement>(
+    '[data-discussion-quote-source="summary-0"]',
+  )!;
+  expect(zhQuoteSource.dataset.discussionQuoteAuthor).toBe("本轮结论");
   expect(zhSummaryScreen.container.textContent).not.toContain("单聊");
 });
 
@@ -665,12 +674,12 @@ it("collapses member replies by default in DiscussionTimelineNav, shows compact 
     .not.toBeInTheDocument();
   await expect.element(screen.getByText("Benchmark shows 2ms p99")).not.toBeInTheDocument();
 
-  // Round 1 shows its compact 1-line Round summary shortcut + decision badge without the 2-line headline.
+  // Round 1 shows its clean 1-line Round summary shortcut without decision badges or the headline.
   await expect.element(screen.getByText("Round summary")).toBeVisible();
-  await expect.element(screen.getByText("1 decision")).toBeVisible();
+  await expect.element(screen.getByText(/decision/i)).not.toBeInTheDocument();
   await expect.element(screen.getByText("Adopt hybrid memory cache")).not.toBeInTheDocument();
 
-  await screen.getByRole("button", { name: /Round summary.*1 decision/ }).click();
+  await screen.getByRole("button", { name: "Round summary" }).click();
   expect(onJump).toHaveBeenCalledWith({
     audience: null,
     turn: 0,
@@ -749,7 +758,7 @@ it("collapses member replies by default in DiscussionTimelineNav, shows compact 
   );
 });
 
-it("renders DiscussionRoomSidebar two-tab navigation, channels, timeline jumps, pending decisions draft state, inline member effort & anchored picker, and lifecycle permission gating", async () => {
+it("renders DiscussionRoomSidebar two-tab navigation, channels, timeline jumps without pending decisions, inline member effort & anchored picker, and lifecycle permission gating", async () => {
   await page.viewport(1280, 800);
   const onBackToAllThreads = vi.fn();
   const onArchiveDiscussion = vi.fn();
@@ -757,7 +766,6 @@ it("renders DiscussionRoomSidebar two-tab navigation, channels, timeline jumps, 
   const onReopenDiscussion = vi.fn();
   const onViewAudience = vi.fn();
   const onJumpToTarget = vi.fn();
-  const onUseDecision = vi.fn();
   const onMemberModelChange = vi.fn();
   const onMemberModelOptionsChange = vi.fn();
   const codexCapabilities: ServerProviderModel["capabilities"] = {
@@ -864,7 +872,6 @@ it("renders DiscussionRoomSidebar two-tab navigation, channels, timeline jumps, 
   const renderSidebar = (
     overrides: {
       readonly registry?: AtomRegistry.AtomRegistry;
-      readonly draftPrompt?: string;
       readonly runActive?: boolean;
       readonly isArchived?: boolean;
       readonly isEnded?: boolean;
@@ -901,8 +908,6 @@ it("renders DiscussionRoomSidebar two-tab navigation, channels, timeline jumps, 
             onViewAudience={onViewAudience}
             onMemberModelChange={onMemberModelChange}
             onMemberModelOptionsChange={onMemberModelOptionsChange}
-            draftPrompt={overrides.draftPrompt ?? ""}
-            onUseDecision={onUseDecision}
             onBackToAllThreads={onBackToAllThreads}
             onArchiveDiscussion={onArchiveDiscussion}
             onUnarchiveDiscussion={onUnarchiveDiscussion}
@@ -947,12 +952,13 @@ it("renders DiscussionRoomSidebar two-tab navigation, channels, timeline jumps, 
 
   await screen.rerender(renderSidebar());
 
-  // Default Tab 1 ("Channels & timeline") shows Channels, Timeline, and Needs your decision — never Workspace.
-  const channelsTab = screen.getByRole("tab", { name: /Channels & timeline/ });
+  // Default Tab 1 ("Channels & timeline") shows Channels and Timeline — never Workspace or Pending decisions.
+  const channelsTab = screen.getByRole("tab", { name: "Channels & timeline" });
   const membersTab = screen.getByRole("tab", { name: /Members \(2\)/ });
   await expect.element(channelsTab).toHaveAttribute("aria-selected", "true");
   await expect.element(membersTab).toHaveAttribute("aria-selected", "false");
   await expect.element(screen.getByText("Base commit")).not.toBeInTheDocument();
+  await expect.element(screen.getByText("Needs your decision")).not.toBeInTheDocument();
 
   // Channels list: Main room active + private branch clickable.
   await expect
@@ -961,43 +967,15 @@ it("renders DiscussionRoomSidebar two-tab navigation, channels, timeline jumps, 
   await screen.getByRole("button", { name: /Private chat with Antigravity/ }).click();
   expect(onViewAudience).toHaveBeenCalledWith([0]);
 
-  // Timeline jump from left sidebar.
-  await screen.getByRole("button", { name: /Round summary.*2 decisions/ }).click();
+  // Clean Round summary timeline jump without decision count badges.
+  await expect.element(screen.getByText(/decisions?/i)).not.toBeInTheDocument();
+  await screen.getByRole("button", { name: "Round summary" }).click();
   expect(onJumpToTarget).toHaveBeenCalledWith({
     audience: null,
     turn: 0,
     rowId: "summary-0",
     kind: "summary",
   });
-
-  // Pending decisions list: click inserts decision and reflects in-draft checkmark state.
-  const ttlDecision = screen.getByRole("button", {
-    name: "Choose default cache TTL (30s vs 5m)",
-  });
-  const wildcardDecision = screen.getByRole("button", {
-    name: "Confirm mock-* fallback rule",
-  });
-  await expect.element(ttlDecision).not.toHaveAttribute("data-in-draft");
-  await expect.element(wildcardDecision).not.toHaveAttribute("data-in-draft");
-  await ttlDecision.click();
-  expect(onUseDecision).toHaveBeenCalledWith({
-    turn: 0,
-    scope: "public",
-    audience: null,
-    text: "Choose default cache TTL (30s vs 5m)",
-  });
-
-  await screen.rerender(
-    renderSidebar({
-      draftPrompt: 'Regarding "Confirm `mock-*` fallback rule": keep it',
-    }),
-  );
-  await expect
-    .element(screen.getByRole("button", { name: "Confirm mock-* fallback rule" }))
-    .toHaveAttribute("data-in-draft", "true");
-  await expect
-    .element(screen.getByRole("button", { name: "Choose default cache TTL (30s vs 5m)" }))
-    .not.toHaveAttribute("data-in-draft");
 
   // Switch to Tab 2 ("Members (2)") to access members and workspace details.
   await membersTab.click();
@@ -1114,7 +1092,8 @@ it("renders DiscussionRoomSidebar two-tab navigation, channels, timeline jumps, 
   await expect.element(zhScreen.getByRole("tab", { name: /成员 \(2\)/ })).toBeVisible();
   await expect.element(zhScreen.getByText("主会场")).toBeVisible();
   await expect.element(zhScreen.getByText("讨论脉络")).toBeVisible();
-  await expect.element(zhScreen.getByText("待你拍板")).toBeVisible();
+  await expect.element(zhScreen.getByRole("button", { name: "本轮结论" })).toBeVisible();
+  await expect.element(zhScreen.getByText("待你拍板")).not.toBeInTheDocument();
   expect(zhScreen.container.textContent).not.toContain("单聊");
   await zhScreen.getByRole("tab", { name: /成员 \(2\)/ }).click();
   await expect.element(zhScreen.getByText("结论汇总")).toBeVisible();
@@ -1289,97 +1268,123 @@ it("auto-expands collapsed independent card and reply on jump and renders natura
   expect(targetRow?.getAttribute("data-jump-highlight")).toBe("true");
 });
 
-it("folds long round summary conclusions and decisions beyond 4 items and auto-expands on active find match", async () => {
-  const onUseDecision = vi.fn();
-  const fixture = makeOpenFloorFixture([
+it("quotes summary cards with neutral Round summary author, preserves tab-separated Markdown table cells, and hides Summarize when fewer than 2 replies completed", async () => {
+  const onCiteSelection = vi.fn();
+  const onCiteSelectionInPrivate = vi.fn();
+  const onSummarize = vi.fn();
+  const onContinueOpenFloor = vi.fn();
+
+  const summaryFixture = makeOpenFloorFixture([
     completedStep("summary-0", "t-sum-0", {
       member: 1,
       model: "gpt-5.4",
-      headline: "Consolidate cache and routing policies",
-      conclusions: [
-        { text: "Conclusion one", members: ["Antigravity"] },
-        { text: "Conclusion two", members: ["Codex"] },
-        { text: "Conclusion three", members: ["Antigravity"] },
-        { text: "Conclusion four", members: ["Codex"] },
-        { text: "Conclusion five hidden by default", members: ["Antigravity"] },
-        { text: "Conclusion six hidden by default", members: ["Codex"] },
-      ],
+      headline: "Cache TTL comparison",
+      conclusions: [],
       disagreements: [],
-      decisions: [
-        "Decision one",
-        "Decision two",
-        "Decision three",
-        "Decision four",
-        "Decision five hidden by default",
-        "Decision six hidden by default",
-      ],
+      decisions: [],
+      markdown:
+        "Keep L1 cache in memory.\n\n| Model | Default TTL |\n| --- | --- |\n| Antigravity | 30 seconds |\n| Codex | 5 minutes |",
     }),
   ]);
 
-  await using screen = await render(renderView(fixture, null, { onUseDecision }));
-
-  await expect.element(screen.getByText("Conclusion four")).toBeVisible();
-  await expect
-    .element(screen.getByText("Conclusion five hidden by default"))
-    .not.toBeInTheDocument();
-  await expect.element(screen.getByText("Decision four")).toBeVisible();
-  await expect.element(screen.getByText("Decision five hidden by default")).not.toBeInTheDocument();
-
-  const expandConclusions = screen.getByRole("button", { name: "Show 2 more conclusions" });
-  await expect.element(expandConclusions).toHaveAttribute("aria-expanded", "false");
-  await expandConclusions.click();
-  await expect.element(screen.getByText("Conclusion five hidden by default")).toBeVisible();
-  await expect.element(screen.getByText("Conclusion six hidden by default")).toBeVisible();
-
-  const collapseConclusions = screen.getByRole("button", { name: "Collapse" });
-  await expect.element(collapseConclusions).toHaveAttribute("aria-expanded", "true");
-  await collapseConclusions.click();
-  await expect
-    .element(screen.getByText("Conclusion five hidden by default"))
-    .not.toBeInTheDocument();
-
-  const expandDecisions = screen.getByRole("button", { name: "Show 2 more decisions" });
-  await expandDecisions.click();
-  const sixthDecision = screen.getByRole("button", { name: "Decision six hidden by default" });
-  await expect.element(sixthDecision).toBeVisible();
-  await sixthDecision.click();
-  expect(onUseDecision).toHaveBeenCalledWith("Decision six hidden by default");
-
-  // Re-collapse decisions, then activate a find match targeting summary-0 -> auto-expands everything.
-  await screen.getByRole("button", { name: "Collapse" }).click();
-  await expect.element(screen.getByText("Decision six hidden by default")).not.toBeInTheDocument();
-
-  await screen.rerender(
-    renderView(fixture, null, {
-      onUseDecision,
-      findOpen: true,
-      findQuery: "hidden by default",
-      activeFindMatch: {
-        id: "summary-0",
-        turn: 0,
-        kind: "summary",
-        member: 1,
-        replyName: null,
-        isIndependent: false,
-        scope: "public",
-        audience: null,
-        occurrence: 0,
-      },
-      findNavigationId: 1,
+  await using screen = await render(
+    renderView(summaryFixture, null, {
+      onCiteSelection,
+      onCiteSelectionInPrivate,
     }),
   );
-  await expect.element(screen.getByText("Conclusion five hidden by default")).toBeVisible();
-  await expect.element(screen.getByText("Decision six hidden by default")).toBeVisible();
 
-  // Verify Chinese folding copy has zero 单聊.
-  await using zhScreen = await render(renderView(fixture, null, { onUseDecision }), {
-    locale: "zh",
-  });
-  await expect.element(zhScreen.getByRole("button", { name: "展开其余 2 条结论" })).toBeVisible();
-  await expect.element(zhScreen.getByRole("button", { name: "展开其余 2 项" })).toBeVisible();
-  expect(zhScreen.container.textContent).not.toContain("单聊");
-  await zhScreen.getByRole("button", { name: "展开其余 2 条结论" }).click();
-  await expect.element(zhScreen.getByRole("button", { name: "收起" })).toBeVisible();
+  // Selecting prose in a summary card authored by Codex sends neutral author "Round summary" and hides Private chat.
+  const summarySource = screen.container.querySelector<HTMLElement>(
+    '[data-discussion-quote-source="summary-0"]',
+  )!;
+  const summaryParagraph = summarySource.querySelector<HTMLElement>("p")!;
+  selectElementRange(summaryParagraph);
+  const proseToolbar = page.getByRole("toolbar", { name: "Selection actions" });
+  await expect.element(proseToolbar).toBeVisible();
+  await expect
+    .element(proseToolbar.getByRole("button", { name: "Private chat" }))
+    .not.toBeInTheDocument();
+  await proseToolbar.getByRole("button", { name: "Cite selection in composer" }).click();
+  expect(onCiteSelection).toHaveBeenCalledTimes(1);
+  expect(onCiteSelection.mock.calls[0]![0]).toEqual([
+    expect.objectContaining({
+      sourceId: "summary-0",
+      author: "Round summary",
+      text: "Keep L1 cache in memory.",
+    }),
+  ]);
+
+  // Selecting a Markdown table separates cells with "\t" and rows with "\n" (not "\n" per cell).
+  const summaryTable = summarySource.querySelector<HTMLElement>("table")!;
+  selectElementRange(summaryTable);
+  const tableToolbar = page.getByRole("toolbar", { name: "Selection actions" });
+  await expect.element(tableToolbar).toBeVisible();
+  await tableToolbar.getByRole("button", { name: "Cite selection in composer" }).click();
+  expect(onCiteSelection).toHaveBeenCalledTimes(2);
+  expect(onCiteSelection.mock.calls[1]![0]).toEqual([
+    expect.objectContaining({
+      sourceId: "summary-0",
+      author: "Round summary",
+      text: "Model\tDefault TTL\nAntigravity\t30 seconds\nCodex\t5 minutes",
+    }),
+  ]);
+
+  // When fewer than 2 replies completed on an open-floor turn, Summarize is hidden while Continue remains available.
+  const singleCompletedDiscussion: DiscussionInput = {
+    project: "project-1",
+    baseRef: "a".repeat(40),
+    question: "Should we enable WAL?",
+    mode: "chat",
+    chat: {
+      visibility: "public",
+      recipients: [0, 1],
+      automatic: true,
+      followUps: 2,
+      quotes: [],
+    },
+    participants: [
+      { name: "Antigravity", instanceId: agyInstanceId, model: "gemini-4-neon" },
+      { name: "Codex", instanceId: codexInstanceId, model: "gpt-5.4" },
+    ],
+  };
+  const singleCompletedSteps: WorkflowStep[] = [
+    completedStep("reply-0-0-0", "t-agy-0", "Enable WAL mode by default"),
+    {
+      ...completedStep("reply-0-0-1", "t-codex-0", null),
+      status: "failed",
+      detail: "Timed out",
+    },
+  ];
+  const singleCompletedData: WorkflowRunDetail = {
+    ...summaryFixture.data,
+    discussion: singleCompletedDiscussion,
+    steps: singleCompletedSteps,
+  };
+  const singleCompletedTimeline = discussionTimeline(
+    singleCompletedDiscussion,
+    singleCompletedSteps,
+  );
+  const singleCompletedFixture = {
+    data: singleCompletedData,
+    allTimeline: singleCompletedTimeline,
+    sources: discussionSources(singleCompletedTimeline, singleCompletedDiscussion.participants),
+  };
+
+  await screen.rerender(
+    renderView(singleCompletedFixture, null, {
+      onSummarize,
+      onContinueOpenFloor,
+      canContinue: true,
+    }),
+  );
+  await expect
+    .element(screen.getByRole("button", { name: "Summarize this round" }))
+    .not.toBeInTheDocument();
+  const continueButton = screen.getByRole("button", { name: "Continue discussion" });
+  await expect.element(continueButton).toBeVisible();
+  await continueButton.click();
+  expect(onContinueOpenFloor).toHaveBeenCalledWith(expect.objectContaining({ turn: 0 }));
 });
 
 it("gates SidebarDiscussionRow lifecycle buttons, pin unpin, and inline rename by updateDiscussion permission and run state", async () => {
@@ -2353,7 +2358,12 @@ it("supports dedicated summary models in DiscussionMessages summary cards, dropd
       onSummarize,
     }),
   );
-  await expect.element(screen.getByText("Summarized by Claude Sonnet 4.6")).toBeVisible();
+  const dedicatedSummarySection = screen.container.querySelector<HTMLElement>(
+    '[data-timeline-row-id="summary-0"]',
+  )!;
+  await expect.element(screen.getByText("Claude Sonnet 4.6")).toBeVisible();
+  expect(dedicatedSummarySection.textContent).toContain("·");
+  expect(dedicatedSummarySection.textContent).not.toContain("Summarized by");
   await screen.getByRole("button", { name: "Re-summarize" }).click();
   const resummarizeDialog = page.getByRole("dialog");
   await expect
@@ -2595,7 +2605,7 @@ it("renders DiscussionRoomSidebar Summary model row, opens multi-provider picker
     .toBeDisabled();
 });
 
-it("disables New side chat on ended discussions, highlights multi-occurrence find matches, isolates draftTarget subscriptions, and guards missing clipboard", async () => {
+it("disables New side chat on ended discussions, highlights multi-occurrence find matches, and guards missing clipboard", async () => {
   await page.viewport(1280, 800);
   const registry = AtomRegistry.make({
     initialValues: [
@@ -2609,16 +2619,11 @@ it("disables New side chat on ended discussions, highlights multi-occurrence fin
       headline: "Cache layer keeps cache warm",
       conclusions: [{ text: "Keep warm cache entries", members: ["Antigravity"] }],
       disagreements: [],
-      decisions: ["Choose default cache TTL (30s vs 5m)"],
+      decisions: [],
     }),
   ]);
-  const draftTarget = scopeThreadRef(
-    environmentId,
-    ThreadId.make("discussion-draft-isolated-test"),
-  );
-  useComposerDraftStore.getState().setPrompt(draftTarget, "");
 
-  // 1. Ended discussion disables + New side chat in DiscussionRoomSidebar, and draftTarget updates decision leaf state.
+  // 1. Ended discussion disables + New side chat in DiscussionRoomSidebar.
   await using sidebarScreen = await render(
     <RegistryContext.Provider value={registry}>
       <SharedTooltipProvider>
@@ -2643,8 +2648,6 @@ it("disables New side chat on ended discussions, highlights multi-occurrence fin
             canEditModels={false}
             audience={null}
             onViewAudience={vi.fn()}
-            draftTarget={draftTarget}
-            onUseDecision={vi.fn()}
             onBackToAllThreads={vi.fn()}
           />
         </div>
@@ -2657,17 +2660,7 @@ it("disables New side chat on ended discussions, highlights multi-occurrence fin
     .element(sidebarScreen.getByText("Click + to start a private or group chat"))
     .not.toBeInTheDocument();
 
-  const sidebarDecision = sidebarScreen.getByRole("button", {
-    name: "Choose default cache TTL (30s vs 5m)",
-  });
-  await expect.element(sidebarDecision).not.toHaveAttribute("data-in-draft");
-  useComposerDraftStore
-    .getState()
-    .setPrompt(draftTarget, 'Regarding "Choose default cache TTL (30s vs 5m)": 30s');
-  await expect.element(sidebarDecision).toHaveAttribute("data-in-draft", "true");
-
-  // 2. Multi-occurrence find highlights the requested occurrence index inside a reply,
-  //    and draftTarget reflects in-draft state on DiscussionRoundSummaryCard.
+  // 2. Multi-occurrence find highlights the requested occurrence index inside a reply.
   const multiFixture = makeOpenFloorFixture([
     completedStep("message-1", null, {
       visibility: "public",
@@ -2684,14 +2677,13 @@ it("disables New side chat on ended discussions, highlights multi-occurrence fin
       headline: "Cache summary",
       conclusions: [],
       disagreements: [],
-      decisions: ["Choose default cache TTL (30s vs 5m)"],
+      decisions: [],
+      markdown: "Keep cache warm across restarts.",
     }),
   ]);
 
   await using messagesScreen = await render(
     renderView(multiFixture, null, {
-      draftTarget,
-      onUseDecision: vi.fn(),
       findOpen: true,
       findQuery: "cache",
       activeFindMatch: {
@@ -2709,22 +2701,6 @@ it("disables New side chat on ended discussions, highlights multi-occurrence fin
     }),
   );
 
-  await expect
-    .element(
-      messagesScreen.getByRole("button", {
-        name: /Choose default cache TTL \(30s vs 5m\).*In draft/,
-      }),
-    )
-    .toHaveAttribute("data-in-draft", "true");
-  useComposerDraftStore.getState().setPrompt(draftTarget, "");
-  await expect
-    .element(
-      messagesScreen.getByRole("button", {
-        name: "Choose default cache TTL (30s vs 5m)",
-      }),
-    )
-    .not.toHaveAttribute("data-in-draft");
-
   const readActiveHighlightOffset = () => {
     const highlight = CSS.highlights?.get("t3-thread-find-active");
     if (!highlight) return null;
@@ -2735,8 +2711,6 @@ it("disables New side chat on ended discussions, highlights multi-occurrence fin
 
   await messagesScreen.rerender(
     renderView(multiFixture, null, {
-      draftTarget,
-      onUseDecision: vi.fn(),
       findOpen: true,
       findQuery: "cache",
       activeFindMatch: {
@@ -2839,24 +2813,7 @@ it("shows native floating Cite toolbar for single-reply and cross-reply text sel
   const reply1Source = screen.container.querySelector<HTMLElement>(
     '[data-discussion-quote-source="reply-0-0-1"]',
   )!;
-  const selectRange = (startEl: HTMLElement, endEl: HTMLElement) => {
-    startEl.dispatchEvent(
-      new PointerEvent("pointerdown", { button: 0, isPrimary: true, bubbles: true }),
-    );
-    const range = document.createRange();
-    range.setStart(startEl, 0);
-    range.setEnd(endEl, endEl.childNodes.length);
-    const sel = window.getSelection()!;
-    sel.removeAllRanges();
-    sel.addRange(range);
-    document.dispatchEvent(new Event("selectionchange"));
-    window.dispatchEvent(
-      new PointerEvent("pointerup", { button: 0, isPrimary: true, bubbles: true }),
-    );
-    window.dispatchEvent(new MouseEvent("mouseup", { button: 0, detail: 1, bubbles: true }));
-  };
-
-  selectRange(reply0Source, reply0Source);
+  selectElementRange(reply0Source);
   await expect.element(page.getByRole("toolbar", { name: "Selection actions" })).toBeVisible();
   const singleToolbar = page.getByRole("toolbar", { name: "Selection actions" });
   await expect.element(singleToolbar.getByRole("button", { name: "Private chat" })).toBeVisible();
@@ -2871,7 +2828,7 @@ it("shows native floating Cite toolbar for single-reply and cross-reply text sel
   ]);
 
   // 3. Dragging selection across TWO replies opens "Cite (2)" (without single-member Private chat) and captures both cleanly.
-  selectRange(reply0Source, reply1Source);
+  selectElementRange(reply0Source, reply1Source);
   const multiToolbar = page.getByRole("toolbar", { name: "Selection actions" });
   await expect.element(multiToolbar).toBeVisible();
   const multiCiteButton = multiToolbar.getByRole("button", { name: "Cite selection in composer" });
@@ -2895,7 +2852,7 @@ it("shows native floating Cite toolbar for single-reply and cross-reply text sel
   ]);
 
   // 4. Selecting a single reply and clicking Private chat hands that member + excerpt to onCiteSelectionInPrivate.
-  selectRange(reply1Source, reply1Source);
+  selectElementRange(reply1Source);
   const privateToolbar = page.getByRole("toolbar", { name: "Selection actions" });
   await expect.element(privateToolbar).toBeVisible();
   await privateToolbar.getByRole("button", { name: "Private chat" }).click();

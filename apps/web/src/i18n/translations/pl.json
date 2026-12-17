@@ -12638,7 +12638,6 @@
   "b9d6cc05ed639b3c": "Ta wersja robocza nie wskazuje już dostępnego projektu.",
   "6526628c1a28d2a6": "Wersja robocza zmieniła się podczas przygotowywania tej wiadomości. Przejrzyj ją i wyślij ponownie.",
   "6ee957a54f9ce948": "Kontynuuj dyskusję i odnieś się do pozostałych otwartych kwestii.",
-  "6aef02386fc96014": ["W sprawie „", ["decision"], "”: "],
   "001e2d35c41b9749": "Nie udało się dołączyć zrzutu ekranu.",
   "7566f56ca0c89f26": "Cancel queued message",
   "054a5ea3fe822081": "Ta dyskusja jest zarchiwizowana",
@@ -25516,45 +25515,16 @@
   "2ce986a77ac938af": "Kluczowe wnioski",
   "ad2259a105795a6e": "Otwarte rozbieżności",
   "34e5969cf61a21ca": "Wymaga Twojej decyzji",
-  "c860642c09ac24ae": ["Podsumował: ", ["name"]],
-  "b054c18cc35b9d82": "Zwiń",
-  "ea014407cf9b2de7": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Pokaż jeszcze ", ["count"], " wniosek"],
-        "few": ["Pokaż jeszcze ", ["count"], " wnioski"],
-        "many": ["Pokaż jeszcze ", ["count"], " wniosków"],
-        "other": ["Pokaż jeszcze ", ["count"], " wniosku"]
-      }
-    ]
-  ],
-  "fc50637f578badca": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Pokaż jeszcze ", ["count"], " decyzję"],
-        "few": ["Pokaż jeszcze ", ["count"], " decyzje"],
-        "many": ["Pokaż jeszcze ", ["count"], " decyzji"],
-        "other": ["Pokaż jeszcze ", ["count"], " decyzji"]
-      }
-    ]
-  ],
+  "e550eba59c33445e": "Podsumowanie rundy",
   "9b589458336933ad": "Podsumuj za pomocą",
   "528080e04a4d4954": "Domyślne",
   "716169708ce840af": "Podsumowywanie tej rundy…",
-  "93a2051f64d38694": "Łączenie ustaleń, rozbieżności i otwartych decyzji…",
+  "a57b70e03ed950af": "Syntetyzowanie odpowiedzi z tej rundy…",
   "f830d842e61b19db": "Nie udało się podsumować rundy",
   "7243a629cb087d50": "Ponów podsumowanie",
   "b5c179eec9d1da7c": "Podsumowanie rundy",
   "64da494cc3251905": "Podsumuj ponownie",
-  "590315ce8fcdb5b0": "Kluczowe wnioski",
-  "a4a4c69e070a8f9a": "Otwarte rozbieżności",
   "13dd4a9c6e82094e": ["Cytuj (", ["count"], ")"],
-  "e711ac6b3ee6b139": "W szkicu",
-  "f15ca1e0edf624e9": "Wymaga Twojej decyzji",
   "ac9ba9d2ef17e5d4": "Usunięci",
   "405db0daceec98ab": "Przywróć",
   "255bb227ddfa7f2d": "Model podsumowania",
@@ -25579,18 +25549,6 @@
   "f20d4fa397b35bef": ["Zwiń rundę ", ["number"]],
   "b231893b96e31e41": ["Rozwiń rundę ", ["number"]],
   "50a6b63656458dae": "Swobodna",
-  "3d645f0aa6a3210d": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " decyzja"],
-        "few": [["count"], " decyzje"],
-        "many": [["count"], " decyzji"],
-        "other": [["count"], " decyzji"]
-      }
-    ]
-  ],
   "b73b5c977e149972": "Podsumowywanie…",
   "844f581f32518746": ["Odpowiedź dla ", ["name"]],
   "2e9eaa9050a3b536": "Nowa dyskusja",

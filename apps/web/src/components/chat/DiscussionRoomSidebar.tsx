@@ -33,7 +33,6 @@ import {
   GitCommitHorizontalIcon,
   LockKeyholeIcon,
   MergeIcon,
-  MessageSquarePlusIcon,
   MessagesSquareIcon,
   Minimize2Icon,
   MoreHorizontalIcon,
@@ -43,7 +42,6 @@ import {
   XIcon,
 } from "lucide-react";
 import { useRef, useState, type ComponentProps } from "react";
-import { resolveComposerDraftKey, useComposerDraftStore } from "../../composerDraftStore";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { useT3ProjectFileState } from "../../hooks/useT3ProjectFileScripts";
 import { useFormattingLocale } from "../../i18n/I18nProvider";
@@ -77,14 +75,11 @@ import {
   discussionBranchSummaries,
   discussionCompactableMembers,
   discussionOutlineTurns,
-  discussionPendingDecisions,
   discussionPublicBackground,
   discussionRunningScopes,
-  isDiscussionDecisionInDraft,
   type DiscussionActiveMemberSummary,
   type DiscussionJumpTarget,
   type DiscussionMemberSummary,
-  type DiscussionPendingDecision,
   type DiscussionTimeline,
 } from "./discussion.logic";
 import type { Audience } from "./DiscussionShare";
@@ -159,9 +154,6 @@ export interface DiscussionRoomSidebarProps {
     | undefined;
   readonly compactingMemberIndices?: ReadonlySet<number> | undefined;
   readonly isDiscussionRunning?: boolean | undefined;
-  readonly draftTarget?: ScopedThreadRef | null | undefined;
-  readonly draftPrompt?: string | undefined;
-  readonly onUseDecision?: ((decision: DiscussionPendingDecision) => void) | undefined;
   readonly onBackToAllThreads: () => void;
   readonly isArchived?: boolean | undefined;
   readonly isEnded?: boolean | undefined;
@@ -1181,70 +1173,6 @@ function DiscussionSummaryModelRow({
   );
 }
 
-function DiscussionSidebarDecisionButton({
-  decision,
-  isActiveScope,
-  scopeBadge,
-  draftTarget,
-  draftPrompt,
-  disabled,
-  onSelect,
-}: {
-  readonly decision: DiscussionPendingDecision;
-  readonly isActiveScope: boolean;
-  readonly scopeBadge: string | null;
-  readonly draftTarget?: ScopedThreadRef | null | undefined;
-  readonly draftPrompt: string;
-  readonly disabled: boolean;
-  readonly onSelect: () => void;
-}) {
-  const isInDraft = useComposerDraftStore((state) => {
-    if (!isActiveScope) return false;
-    const key = draftTarget ? resolveComposerDraftKey(state, draftTarget) : null;
-    const livePrompt = draftTarget
-      ? key
-        ? (state.draftsByThreadKey[key]?.prompt ?? "")
-        : ""
-      : draftPrompt;
-    return isDiscussionDecisionInDraft({
-      livePrompt,
-      decisionText: decision.text,
-    });
-  });
-
-  return (
-    <button
-      type="button"
-      disabled={disabled}
-      data-in-draft={isInDraft ? "true" : undefined}
-      onClick={onSelect}
-      className={cn(
-        "group/decision flex w-full min-w-0 cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 text-left text-xs leading-snug transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:opacity-70",
-        isInDraft
-          ? "bg-accent/55 text-foreground"
-          : "bg-muted/35 text-foreground/90 hover:bg-muted/70 hover:text-foreground",
-      )}
-    >
-      {isInDraft ? (
-        <CheckIcon className="mt-0.5 size-3.5 shrink-0 text-success" aria-hidden />
-      ) : (
-        <MessageSquarePlusIcon
-          className="mt-0.5 size-3.5 shrink-0 text-muted-foreground transition-colors group-hover/decision:text-foreground"
-          aria-hidden
-        />
-      )}
-      <span dir="auto" className="line-clamp-2 min-w-0 flex-1 wrap-anywhere">
-        {decision.text}
-      </span>
-      {scopeBadge ? (
-        <span className="mt-0.5 max-w-16 shrink-0 truncate rounded bg-muted/70 px-1 py-px text-3xs font-normal text-muted-foreground">
-          {scopeBadge}
-        </span>
-      ) : null}
-    </button>
-  );
-}
-
 function NewSideChatPopover({
   members,
   activeMemberIndices,
@@ -1520,13 +1448,6 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
     activeTab === "channels" && props.steps
       ? discussionOutlineTurns(props.timeline, props.steps, props.members)
       : [];
-  const hasCompletedSummaryStep =
-    props.steps?.some((step) => step.status === "completed" && step.name.startsWith("summary-")) ??
-    false;
-  const pendingDecisions =
-    hasCompletedSummaryStep && props.steps
-      ? discussionPendingDecisions(props.timeline, props.steps, props.members)
-      : [];
   const machineKind = resolveEnvironmentMachineKind(environment?.serverConfig ?? null);
   const shortSha = props.baseRef ? props.baseRef.slice(0, 8) : null;
   const hasWorkspaceContent = Boolean(
@@ -1628,11 +1549,6 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
             <span className="truncate">
               <T>Channels & timeline</T>
             </span>
-            {pendingDecisions.length > 0 ? (
-              <span className="shrink-0 rounded bg-muted/80 px-1 py-px text-3xs font-medium tabular-nums text-foreground/80">
-                {pendingDecisions.length}
-              </span>
-            ) : null}
             {runningScopes.size > 0 ? (
               <span className="size-1.5 shrink-0 rounded-full bg-info" aria-hidden="true" />
             ) : null}
@@ -1848,54 +1764,6 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                       }}
                       compact
                     />
-                  </section>
-                ) : null}
-
-                {pendingDecisions.length > 0 ? (
-                  <section
-                    aria-labelledby="discussion-room-decisions-heading"
-                    data-discussion-decisions-panel=""
-                    className="space-y-1.5"
-                  >
-                    <div className="flex min-h-6 items-center justify-between gap-2 px-1.5">
-                      <h3
-                        id="discussion-room-decisions-heading"
-                        className="min-w-0 truncate text-2xs font-medium text-muted-foreground select-none"
-                      >
-                        <T>Needs your decision</T>
-                      </h3>
-                      <span className="shrink-0 text-2xs tabular-nums text-muted-foreground">
-                        {pendingDecisions.length}
-                      </span>
-                    </div>
-                    <div className="flex flex-col gap-1">
-                      {pendingDecisions.map((decision) => {
-                        const decisionScopeBadge =
-                          decision.scope !== activeScope
-                            ? decision.audience !== null
-                              ? decision.audience
-                                  .map((index) => props.members[index]?.name)
-                                  .filter(Boolean)
-                                  .join(", ")
-                              : gt({ context: "discussion timeline public room badge" })`Public`
-                            : null;
-                        return (
-                          <DiscussionSidebarDecisionButton
-                            key={`${decision.turn}:${decision.scope}:${decision.text}`}
-                            decision={decision}
-                            isActiveScope={decision.scope === activeScope}
-                            scopeBadge={decisionScopeBadge}
-                            draftTarget={props.draftTarget}
-                            draftPrompt={props.draftPrompt ?? ""}
-                            disabled={!props.onUseDecision}
-                            onSelect={() => {
-                              props.onUseDecision?.(decision);
-                              props.onCloseMobile?.();
-                            }}
-                          />
-                        );
-                      })}
-                    </div>
                   </section>
                 ) : null}
               </>

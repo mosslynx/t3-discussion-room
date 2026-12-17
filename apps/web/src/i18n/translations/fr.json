@@ -11656,7 +11656,6 @@
   "b9d6cc05ed639b3c": "Ce brouillon ne renvoie plus à un projet disponible.",
   "6526628c1a28d2a6": "Le brouillon a changé pendant la préparation de ce message. Relisez-le et renvoyez-le.",
   "6ee957a54f9ce948": "Veuillez poursuivre la discussion et traiter les points encore ouverts.",
-  "6aef02386fc96014": ["À propos de « ", ["decision"], " » : "],
   "001e2d35c41b9749": "Impossible de joindre la capture d’écran.",
   "7566f56ca0c89f26": "Cancel queued message",
   "054a5ea3fe822081": "Cette discussion est archivée",
@@ -23943,41 +23942,16 @@
   "2ce986a77ac938af": "Conclusions clés",
   "ad2259a105795a6e": "Désaccords ouverts",
   "34e5969cf61a21ca": "Décision attendue",
-  "c860642c09ac24ae": ["Résumée par ", ["name"]],
-  "b054c18cc35b9d82": "Replier",
-  "ea014407cf9b2de7": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Afficher ", ["count"], " conclusion supplémentaire"],
-        "other": ["Afficher ", ["count"], " conclusions supplémentaires"]
-      }
-    ]
-  ],
-  "fc50637f578badca": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Afficher ", ["count"], " décision supplémentaire"],
-        "other": ["Afficher ", ["count"], " décisions supplémentaires"]
-      }
-    ]
-  ],
+  "e550eba59c33445e": "Résumé du tour",
   "9b589458336933ad": "Résumer avec",
   "528080e04a4d4954": "Par défaut",
   "716169708ce840af": "Synthèse de ce tour en cours…",
-  "93a2051f64d38694": "Fusion du consensus, des désaccords et des décisions en attente…",
+  "a57b70e03ed950af": "Synthèse des réponses de ce tour…",
   "f830d842e61b19db": "Échec du résumé du tour",
   "7243a629cb087d50": "Réessayer le résumé",
   "b5c179eec9d1da7c": "Résumé du tour",
   "64da494cc3251905": "Résumer à nouveau",
-  "590315ce8fcdb5b0": "Conclusions clés",
-  "a4a4c69e070a8f9a": "Désaccords ouverts",
   "13dd4a9c6e82094e": ["Citer (", ["count"], ")"],
-  "e711ac6b3ee6b139": "Dans le brouillon",
-  "f15ca1e0edf624e9": "Décision attendue",
   "ac9ba9d2ef17e5d4": "Retirés",
   "405db0daceec98ab": "Restaurer",
   "255bb227ddfa7f2d": "Modèle de résumé",
@@ -24002,16 +23976,6 @@
   "f20d4fa397b35bef": ["Replier le tour ", ["number"]],
   "b231893b96e31e41": ["Déplier le tour ", ["number"]],
   "50a6b63656458dae": "Libre",
-  "3d645f0aa6a3210d": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " décision"],
-        "other": [["count"], " décisions"]
-      }
-    ]
-  ],
   "b73b5c977e149972": "Synthèse en cours…",
   "844f581f32518746": ["En réponse à ", ["name"]],
   "2e9eaa9050a3b536": "Nouvelle discussion",

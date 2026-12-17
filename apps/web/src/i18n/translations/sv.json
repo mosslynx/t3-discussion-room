@@ -11540,7 +11540,6 @@
   "b9d6cc05ed639b3c": "Det här utkastet pekar inte längre på ett tillgängligt projekt.",
   "6526628c1a28d2a6": "Utkastet ändrades medan meddelandet förbereddes. Granska det och skicka igen.",
   "6ee957a54f9ce948": "Fortsätt diskussionen och reda ut eventuella återstående frågor.",
-  "6aef02386fc96014": ["Angående \"", ["decision"], "\": "],
   "001e2d35c41b9749": "Det gick inte att bifoga skärmbilden.",
   "7566f56ca0c89f26": "Cancel queued message",
   "054a5ea3fe822081": "Den här diskussionen är arkiverad",
@@ -23672,41 +23671,16 @@
   "2ce986a77ac938af": "Huvudslutsatser",
   "ad2259a105795a6e": "Öppna skiljaktigheter",
   "34e5969cf61a21ca": "Kräver ditt beslut",
-  "c860642c09ac24ae": ["Sammanfattat av ", ["name"]],
-  "b054c18cc35b9d82": "Fäll ihop",
-  "ea014407cf9b2de7": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Visa ", ["count"], " slutsats till"],
-        "other": ["Visa ", ["count"], " slutsatser till"]
-      }
-    ]
-  ],
-  "fc50637f578badca": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Visa ", ["count"], " beslut till"],
-        "other": ["Visa ", ["count"], " beslut till"]
-      }
-    ]
-  ],
+  "e550eba59c33445e": "Rundsammanfattning",
   "9b589458336933ad": "Sammanfatta med",
   "528080e04a4d4954": "Standard",
   "716169708ce840af": "Sammanfattar denna runda…",
-  "93a2051f64d38694": "Samlar samsyn, skiljaktigheter och öppna beslut…",
+  "a57b70e03ed950af": "Sammanställer svaren från denna runda…",
   "f830d842e61b19db": "Sammanfattningen av rundan misslyckades",
   "7243a629cb087d50": "Försök igen",
   "b5c179eec9d1da7c": "Rundsammanfattning",
   "64da494cc3251905": "Sammanfatta igen",
-  "590315ce8fcdb5b0": "Huvudslutsatser",
-  "a4a4c69e070a8f9a": "Öppna skiljaktigheter",
   "13dd4a9c6e82094e": ["Citera (", ["count"], ")"],
-  "e711ac6b3ee6b139": "I utkast",
-  "f15ca1e0edf624e9": "Kräver ditt beslut",
   "ac9ba9d2ef17e5d4": "Borttagna",
   "405db0daceec98ab": "Återställ",
   "255bb227ddfa7f2d": "Sammanfattningsmodell",
@@ -23731,16 +23705,6 @@
   "f20d4fa397b35bef": ["Fäll ihop omgång ", ["number"]],
   "b231893b96e31e41": ["Expandera omgång ", ["number"]],
   "50a6b63656458dae": "Fri",
-  "3d645f0aa6a3210d": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " beslut"],
-        "other": [["count"], " beslut"]
-      }
-    ]
-  ],
   "b73b5c977e149972": "Sammanfattar…",
   "844f581f32518746": ["Svarar ", ["name"]],
   "2e9eaa9050a3b536": "Ny diskussion",

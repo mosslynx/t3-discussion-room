@@ -11580,7 +11580,6 @@
   "b9d6cc05ed639b3c": "Este borrador ya no apunta a un proyecto disponible.",
   "6526628c1a28d2a6": "El borrador cambió mientras se preparaba este mensaje. Revísalo y vuelve a enviarlo.",
   "6ee957a54f9ce948": "Continúa el debate y aborda los puntos pendientes.",
-  "6aef02386fc96014": ["Sobre «", ["decision"], "»: "],
   "001e2d35c41b9749": "No se pudo adjuntar la captura de pantalla.",
   "7566f56ca0c89f26": "Cancel queued message",
   "054a5ea3fe822081": "Esta discusión está archivada",
@@ -23835,41 +23834,16 @@
   "2ce986a77ac938af": "Conclusiones clave",
   "ad2259a105795a6e": "Desacuerdos abiertos",
   "34e5969cf61a21ca": "Requiere tu decisión",
-  "c860642c09ac24ae": ["Resumido por ", ["name"]],
-  "b054c18cc35b9d82": "Contraer",
-  "ea014407cf9b2de7": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Mostrar ", ["count"], " conclusión más"],
-        "other": ["Mostrar ", ["count"], " conclusiones más"]
-      }
-    ]
-  ],
-  "fc50637f578badca": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Mostrar ", ["count"], " decisión más"],
-        "other": ["Mostrar ", ["count"], " decisiones más"]
-      }
-    ]
-  ],
+  "e550eba59c33445e": "Resumen de la ronda",
   "9b589458336933ad": "Resumir con",
   "528080e04a4d4954": "Predeterminado",
   "716169708ce840af": "Resumiendo esta ronda…",
-  "93a2051f64d38694": "Consolidando consensos, desacuerdos y decisiones pendientes…",
+  "a57b70e03ed950af": "Sintetizando las respuestas de esta ronda…",
   "f830d842e61b19db": "No se pudo resumir la ronda",
   "7243a629cb087d50": "Reintentar resumen",
   "b5c179eec9d1da7c": "Resumen de la ronda",
   "64da494cc3251905": "Volver a resumir",
-  "590315ce8fcdb5b0": "Conclusiones clave",
-  "a4a4c69e070a8f9a": "Desacuerdos abiertos",
   "13dd4a9c6e82094e": ["Citar (", ["count"], ")"],
-  "e711ac6b3ee6b139": "En borrador",
-  "f15ca1e0edf624e9": "Requiere tu decisión",
   "ac9ba9d2ef17e5d4": "Eliminados",
   "405db0daceec98ab": "Restaurar",
   "255bb227ddfa7f2d": "Modelo de resumen",
@@ -23890,16 +23864,6 @@
   "f20d4fa397b35bef": ["Contraer ronda ", ["number"]],
   "b231893b96e31e41": ["Expandir ronda ", ["number"]],
   "50a6b63656458dae": "Libre",
-  "3d645f0aa6a3210d": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " decisión"],
-        "other": [["count"], " decisiones"]
-      }
-    ]
-  ],
   "b73b5c977e149972": "Resumiendo…",
   "844f581f32518746": ["Respondiendo a ", ["name"]],
   "2e9eaa9050a3b536": "Nuevo debate",

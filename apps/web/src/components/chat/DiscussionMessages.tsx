@@ -10,7 +10,6 @@ import {
   type EnvironmentId,
   type ModelSelection,
   type ProviderInstanceId,
-  type ScopedThreadRef,
   type WorkflowStep,
   type WorkflowRunDetail,
 } from "@t3tools/contracts";
@@ -223,9 +222,6 @@ export function DiscussionMessages({
   summaryModel,
   onSummarize,
   onContinueOpenFloor,
-  onUseDecision,
-  draftTarget,
-  draftPrompt,
   canContinue,
   summarizingTurns,
   disabled,
@@ -265,9 +261,6 @@ export function DiscussionMessages({
   summaryModel?: ModelSelection | null | undefined;
   onSummarize?: ((turn: number, memberIndex?: number) => void) | undefined;
   onContinueOpenFloor?: ((turnItem: DiscussionTimeline[number]) => void) | undefined;
-  onUseDecision?: ((decisionText: string) => void) | undefined;
-  draftTarget?: ScopedThreadRef | null | undefined;
-  draftPrompt?: string | undefined;
   canContinue?: boolean | undefined;
   summarizingTurns?: ReadonlySet<number> | undefined;
   disabled: boolean;
@@ -1075,7 +1068,7 @@ export function DiscussionMessages({
                   canReply &&
                   data.run.status !== "paused" &&
                   !isTurnRunning &&
-                  completedReplies.length > 0 &&
+                  completedReplies.length >= 2 &&
                   onSummarize !== undefined;
                 const isEligibleForWrapUp =
                   (message.visibility === "public" || message.visibility === "group") &&
@@ -1085,7 +1078,10 @@ export function DiscussionMessages({
                   canReply &&
                   data.run.status !== "paused";
                 const showSummarizeAction =
-                  isEligibleForWrapUp && !summaryInfo.step && onSummarize !== undefined;
+                  isEligibleForWrapUp &&
+                  completedReplies.length >= 2 &&
+                  !summaryInfo.step &&
+                  onSummarize !== undefined;
                 const showContinueAction =
                   isEligibleForWrapUp &&
                   turn === latestTurnInView &&
@@ -1918,9 +1914,6 @@ export function DiscussionMessages({
                               ? (memberIndex) => onSummarize(turn, memberIndex)
                               : undefined
                           }
-                          onUseDecision={canReply && onUseDecision ? onUseDecision : undefined}
-                          draftTarget={draftTarget}
-                          draftPrompt={draftPrompt}
                         />
                       </div>
                     ) : null}
