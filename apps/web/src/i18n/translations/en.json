@@ -7737,7 +7737,9 @@
   "b80b9f86f2172c46": "All projects",
   "7f1ecb85ce32596b": "Failed to copy branch",
   "373e4ba119612e4e": "Failed to copy thread ID",
+  "61a91667dac749f3": "Could not end discussion",
   "dc4d89cd58c54576": "Open discussion",
+  "e0412b3b09739c82": "End discussion",
   "fbe473ce58e6472f": "New discussion",
   "98fc8937fe327596": "Thread title cannot be empty",
   "44d341907571bd4f": "Failed to rename thread",
@@ -21264,6 +21266,8 @@
   "18600b36873c0a35": "T3 Code home",
   "44961d41ac4f3082": "Paused",
   "19260ff11f9d169d": "Ended",
+  "cf13d0e1cf6e10e4": "End discussion",
+  "21dba98e78c1594c": "End",
   "aba2fe3ecdb4e1ed": [
     [
       "count",
@@ -23431,6 +23435,27 @@
   "ad2259a105795a6e": "Open disagreements",
   "34e5969cf61a21ca": "Needs your decision",
   "c860642c09ac24ae": ["Summarized by ", ["name"]],
+  "b054c18cc35b9d82": "Collapse",
+  "ea014407cf9b2de7": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Show ", ["count"], " more conclusion"],
+        "other": ["Show ", ["count"], " more conclusions"]
+      }
+    ]
+  ],
+  "fc50637f578badca": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Show ", ["count"], " more decision"],
+        "other": ["Show ", ["count"], " more decisions"]
+      }
+    ]
+  ],
   "9b589458336933ad": "Summarize with",
   "716169708ce840af": "Summarizing this round…",
   "93a2051f64d38694": "Merging consensus, disagreements, and open decisions…",
@@ -23562,14 +23587,7 @@
   "df710099cd971a14": "Pick 1 member for a private chat, or 2+ for a group.",
   "5eb8fa8d9104953c": "Base commit",
   "758112b3630fe46a": "Main room (Public discussion)",
-  "8f1cdb2c08b86ff5": [
-    "No side chats yet. Use ",
-    {
-      "i": 1,
-      "v": "v"
-    },
-    " to start a private or group chat."
-  ],
+  "e63372680161356f": "No side chats yet",
   "aadef200ee4bf417": "Matches in other views:",
   "a27568d6bdc63be2": "Question only",
   "36d74c277e0d004a": [["_gt_1"], " replies shared publicly"],

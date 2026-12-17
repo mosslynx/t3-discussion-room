@@ -7392,7 +7392,9 @@
   "b80b9f86f2172c46": "모든 프로젝트",
   "7f1ecb85ce32596b": "브랜치를 복사하지 못했습니다",
   "373e4ba119612e4e": "스레드 ID를 복사하지 못했습니다",
+  "61a91667dac749f3": "토론을 종료할 수 없습니다",
   "dc4d89cd58c54576": "Open discussion",
+  "e0412b3b09739c82": "토론 종료",
   "fbe473ce58e6472f": "New discussion",
   "98fc8937fe327596": "스레드 제목은 비워 둘 수 없습니다",
   "44d341907571bd4f": "스레드 이름을 바꾸지 못했습니다",
@@ -20465,6 +20467,8 @@
   "18600b36873c0a35": "T3 Code 홈",
   "44961d41ac4f3082": "Paused",
   "19260ff11f9d169d": "Ended",
+  "cf13d0e1cf6e10e4": "토론 종료",
+  "21dba98e78c1594c": "종료",
   "aba2fe3ecdb4e1ed": [
     [
       "count",
@@ -22516,6 +22520,25 @@
   "ad2259a105795a6e": "남은 이견",
   "34e5969cf61a21ca": "결정이 필요한 항목",
   "c860642c09ac24ae": [["name"], " 요약"],
+  "b054c18cc35b9d82": "접기",
+  "ea014407cf9b2de7": [
+    [
+      "count",
+      "plural",
+      {
+        "other": ["결론 ", ["count"], "개 더 보기"]
+      }
+    ]
+  ],
+  "fc50637f578badca": [
+    [
+      "count",
+      "plural",
+      {
+        "other": ["결정 항목 ", ["count"], "개 더 보기"]
+      }
+    ]
+  ],
   "9b589458336933ad": "요약할 멤버",
   "716169708ce840af": "이번 라운드를 요약하는 중…",
   "93a2051f64d38694": "합의 사항, 이견, 결정 필요 항목을 정리하는 중…",
@@ -22647,14 +22670,7 @@
   "df710099cd971a14": "Pick 1 member for a private chat, or 2+ for a group.",
   "5eb8fa8d9104953c": "Base commit",
   "758112b3630fe46a": "Main room (Public discussion)",
-  "8f1cdb2c08b86ff5": [
-    "No side chats yet. Use ",
-    {
-      "i": 1,
-      "v": "v"
-    },
-    " to start a private or group chat."
-  ],
+  "e63372680161356f": "아직 사이드 채팅이 없습니다",
   "aadef200ee4bf417": "Matches in other views:",
   "a27568d6bdc63be2": "Question only",
   "36d74c277e0d004a": [["_gt_1"], " replies shared publicly"],

@@ -7938,7 +7938,9 @@
   "b80b9f86f2172c46": "Alle Projekte",
   "7f1ecb85ce32596b": "Branch konnte nicht kopiert werden",
   "373e4ba119612e4e": "Thread-ID konnte nicht kopiert werden",
+  "61a91667dac749f3": "Diskussion konnte nicht beendet werden",
   "dc4d89cd58c54576": "Open discussion",
+  "e0412b3b09739c82": "Diskussion beenden",
   "fbe473ce58e6472f": "New discussion",
   "98fc8937fe327596": "Der Thread-Titel darf nicht leer sein",
   "44d341907571bd4f": "Thread konnte nicht umbenannt werden",
@@ -21611,6 +21613,8 @@
   "18600b36873c0a35": "T3-Code-Startseite",
   "44961d41ac4f3082": "Paused",
   "19260ff11f9d169d": "Ended",
+  "cf13d0e1cf6e10e4": "Diskussion beenden",
+  "21dba98e78c1594c": "Beenden",
   "aba2fe3ecdb4e1ed": [
     [
       "count",
@@ -23801,6 +23805,27 @@
   "ad2259a105795a6e": "Offene Meinungsverschiedenheiten",
   "34e5969cf61a21ca": "Deine Entscheidung nötig",
   "c860642c09ac24ae": ["Zusammengefasst von ", ["name"]],
+  "b054c18cc35b9d82": "Einklappen",
+  "ea014407cf9b2de7": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " weitere Schlussfolgerung anzeigen"],
+        "other": [["count"], " weitere Schlussfolgerungen anzeigen"]
+      }
+    ]
+  ],
+  "fc50637f578badca": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " weitere Entscheidung anzeigen"],
+        "other": [["count"], " weitere Entscheidungen anzeigen"]
+      }
+    ]
+  ],
   "9b589458336933ad": "Zusammenfassen mit",
   "716169708ce840af": "Diese Runde wird zusammengefasst…",
   "93a2051f64d38694": "Konsens, Meinungsverschiedenheiten und offene Entscheidungen werden gebündelt…",
@@ -23932,14 +23957,7 @@
   "df710099cd971a14": "Pick 1 member for a private chat, or 2+ for a group.",
   "5eb8fa8d9104953c": "Base commit",
   "758112b3630fe46a": "Main room (Public discussion)",
-  "8f1cdb2c08b86ff5": [
-    "No side chats yet. Use ",
-    {
-      "i": 1,
-      "v": "v"
-    },
-    " to start a private or group chat."
-  ],
+  "e63372680161356f": "Noch keine Nebenchats",
   "aadef200ee4bf417": "Matches in other views:",
   "a27568d6bdc63be2": "Question only",
   "36d74c277e0d004a": [["_gt_1"], " replies shared publicly"],

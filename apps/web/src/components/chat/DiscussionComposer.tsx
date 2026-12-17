@@ -108,6 +108,7 @@ import {
 } from "./runtimeModeConfig";
 import {
   EMPTY_DISCUSSION_FIND_RESULT,
+  appendDiscussionDecisionPrompt,
   discussionCompactableMembers,
   discussionCompactMemberTarget,
   discussionFindResult,
@@ -1055,13 +1056,19 @@ export function DiscussionComposer({
     setBusy(false);
   };
   const handleUseDecision = (decisionText: string) => {
-    const trimmed = decisionText.trim();
-    if (!trimmed) return;
-    const promptLead = gt`Regarding "${{ decision: trimmed }}": `;
     const store = useComposerDraftStore.getState();
     const livePrompt = store.getComposerDraft(target)?.prompt ?? "";
-    const nextPrompt =
-      livePrompt.trim().length > 0 ? `${livePrompt.trimEnd()}\n${promptLead}` : promptLead;
+    const nextPrompt = appendDiscussionDecisionPrompt({
+      livePrompt,
+      decisionText,
+      formatLead: (decision) => gt`Regarding "${{ decision }}": `,
+    });
+    if (nextPrompt === null) {
+      if (decisionText.trim().length > 0) {
+        composerRef.current?.focusAtEnd();
+      }
+      return;
+    }
     store.setPrompt(target, nextPrompt);
     promptRef.current = nextPrompt;
     composerRef.current?.resetCursorState({ prompt: nextPrompt, cursor: nextPrompt.length });

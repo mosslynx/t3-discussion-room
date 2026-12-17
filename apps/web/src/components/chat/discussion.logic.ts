@@ -36,6 +36,7 @@ import {
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { mSource, msg } from "gt-react";
+import { parseInlineMarkdown } from "../../composer-rich-text";
 import type { MessageResolver } from "../../i18n/messages";
 import { removeInlineContextReference } from "../../lib/composerContextReferences";
 import type { ProviderInstanceEntry } from "../../providerInstances";
@@ -1082,6 +1083,33 @@ export function collectSidebarDiscussions(input: {
   return sortSidebarDiscussions(collected);
 }
 
+export function partitionSidebarDiscussions(discussions: ReadonlyArray<SidebarDiscussionItem>): {
+  readonly active: SidebarDiscussionItem[];
+  readonly ended: SidebarDiscussionItem[];
+} {
+  const active: SidebarDiscussionItem[] = [];
+  const ended: SidebarDiscussionItem[] = [];
+  for (const discussion of discussions) {
+    if (discussion.run.endedAt === null) active.push(discussion);
+    else ended.push(discussion);
+  }
+  return { active, ended };
+}
+
+export function visibleEndedSidebarDiscussions(input: {
+  readonly endedDiscussions: ReadonlyArray<SidebarDiscussionItem>;
+  readonly activeDiscussionKey: string | null;
+  readonly settledShelfExpanded: boolean;
+}): SidebarDiscussionItem[] {
+  if (input.settledShelfExpanded) return [...input.endedDiscussions];
+  if (input.activeDiscussionKey === null) return [];
+  return input.endedDiscussions.filter(
+    (discussion) =>
+      sidebarDiscussionKey(discussion.environmentId, discussion.run.runId) ===
+      input.activeDiscussionKey,
+  );
+}
+
 export type SidebarMixedEntry<TThread, TDiscussion = SidebarDiscussionItem> =
   | { readonly kind: "thread"; readonly thread: TThread }
   | { readonly kind: "discussion"; readonly discussion: TDiscussion };
@@ -1482,4 +1510,63 @@ export function discussionUnsupportedSlashCommand(input: {
   if (input.allowSideChat && parseSideChatCommand(trimmed) !== null) return false;
   if (input.allowCompact && /^\/compact$/i.test(trimmed)) return false;
   return /^\/(?:clear|compact|goal|side|btw|logout|context|usage-limits)(?:\s|$)/i.test(trimmed);
+}
+
+const INLINE_CODE_SPAN_PATTERN = /(`[^`\n]+`)/g;
+const WILDCARD_TOKEN_PATTERN = /[A-Za-z0-9_./:@-]*\*[A-Za-z0-9_./:@*-]*/g;
+
+function wrapWildcardTokensInCode(segment: string): string {
+  return segment.replace(WILDCARD_TOKEN_PATTERN, (raw) => {
+    const trailingMatch = /[.:]+$/.exec(raw);
+    const trailing = trailingMatch ? trailingMatch[0] : "";
+    const token = trailing ? raw.slice(0, -trailing.length) : raw;
+    if (
+      !token.includes("*") ||
+      !/[A-Za-z0-9]/.test(token) ||
+      /^\*{1,2}[A-Za-z0-9]+\*{1,2}$/.test(token)
+    ) {
+      return raw;
+    }
+    return `\`${token}\`${trailing}`;
+  });
+}
+
+// Wrap bare wildcard tokens like `mock-*` or `host-top100:*` in inline code so the rich-text
+// composer does not interpret paired asterisks across a decision lead as italic emphasis.
+export function sanitizeDiscussionDecisionForComposer(decisionText: string): string {
+  const trimmed = decisionText.trim();
+  if (!trimmed || !trimmed.includes("*")) return trimmed;
+  const wrapped = trimmed
+    .split(INLINE_CODE_SPAN_PATTERN)
+    .map((part, index) => (index % 2 === 1 ? part : wrapWildcardTokensInCode(part)))
+    .join("");
+  if (!parseInlineMarkdown(wrapped, false).some((span) => span.marks.includes("italic"))) {
+    return wrapped;
+  }
+  return wrapped
+    .split(INLINE_CODE_SPAN_PATTERN)
+    .map((part, index) => (index % 2 === 1 ? part : part.replace(/(?<!\*)\*(?!\*)/g, "`*`")))
+    .join("");
+}
+
+export function appendDiscussionDecisionPrompt(input: {
+  readonly livePrompt: string;
+  readonly decisionText: string;
+  readonly formatLead: (decision: string) => string;
+}): string | null {
+  const trimmed = input.decisionText.trim();
+  if (!trimmed) return null;
+  const safeDecision = sanitizeDiscussionDecisionForComposer(trimmed);
+  const promptLead = input.formatLead(safeDecision);
+  const normalizedLead = promptLead.trim();
+  if (
+    (normalizedLead.length > 0 && input.livePrompt.includes(normalizedLead)) ||
+    input.livePrompt.includes(safeDecision) ||
+    input.livePrompt.includes(trimmed)
+  ) {
+    return null;
+  }
+  return input.livePrompt.trim().length > 0
+    ? `${input.livePrompt.trimEnd()}\n${promptLead}`
+    : promptLead;
 }

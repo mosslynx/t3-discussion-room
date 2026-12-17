@@ -1,6 +1,8 @@
+import { RegistryContext } from "@effect/atom-react";
 import {
   DISCUSSION_WORKFLOW,
   EnvironmentId,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
@@ -8,6 +10,7 @@ import {
   type WorkflowRunDetail,
   type WorkflowStep,
 } from "@t3tools/contracts";
+import { Atom, AtomRegistry } from "effect/reactivity";
 import type { ComponentProps } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
@@ -16,7 +19,10 @@ import { render } from "../../../test/render";
 import type { AppModelOption } from "../../modelSelection";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { useRightPanelStore } from "../../rightPanelStore";
+import { serverEnvironment } from "../../state/server";
+import { SidebarDiscussionRow } from "../sidebar/SidebarDiscussionRow";
 import { PopoverCreateHandle } from "../ui/popover";
+import { SharedTooltipProvider } from "../ui/shared-tooltip";
 import { ChatCanvasContext } from "./ChatCanvasContext";
 import { resolveChatCanvasLayout } from "./chatCanvasLayout";
 import {
@@ -562,7 +568,7 @@ it("toggles whole-turn and single-reply collapse and triggers summarize and cont
   );
 });
 
-it("expands only the active turn by default in DiscussionTimelineNav and fires jump callbacks for turn, summary, and replies", async () => {
+it("collapses member replies by default in DiscussionTimelineNav, shows compact round summary shortcuts, and expands replies on click", async () => {
   const onJump = vi.fn();
   const models = [{ model: "gemini-4-neon" }, { model: "gpt-5.4" }];
   const fixture = makeOpenFloorFixture([
@@ -610,25 +616,29 @@ it("expands only the active turn by default in DiscussionTimelineNav and fires j
     />,
   );
 
-  // Without an explicit activeTurn, the latest turn in activeScope (turn 2) expands by default.
-  await expect.element(screen.getByText("Rollout checklist ready")).toBeVisible();
-  await expect.element(screen.getByText("Adopt hybrid memory cache")).not.toBeInTheDocument();
+  // Member replies stay collapsed by default across all rounds, including the active round.
+  await expect.element(screen.getByText("Rollout checklist ready")).not.toBeInTheDocument();
+  await expect
+    .element(screen.getByText("Antigravity converges on hybrid cache"))
+    .not.toBeInTheDocument();
   await expect.element(screen.getByText("Benchmark shows 2ms p99")).not.toBeInTheDocument();
 
-  // Expand round 1 (turn 0) via chevron and click its round summary and follow-up reply nodes.
-  await screen.getByRole("button", { name: "Expand round 1" }).click();
+  // Round 1 shows its compact 1-line Round summary shortcut + decision badge without the 2-line headline.
   await expect.element(screen.getByText("Round summary")).toBeVisible();
-  await expect.element(screen.getByText("Adopt hybrid memory cache")).toBeVisible();
   await expect.element(screen.getByText("1 decision")).toBeVisible();
-  await expect.element(screen.getByText("Antigravity converges on hybrid cache")).toBeVisible();
+  await expect.element(screen.getByText("Adopt hybrid memory cache")).not.toBeInTheDocument();
 
-  await screen.getByRole("button", { name: /Round summary.*Adopt hybrid memory cache/ }).click();
+  await screen.getByRole("button", { name: /Round summary.*1 decision/ }).click();
   expect(onJump).toHaveBeenCalledWith({
     audience: null,
     turn: 0,
     rowId: "summary-0",
     kind: "summary",
   });
+
+  // Expand round 1 (turn 0) via chevron to reveal and jump to individual member replies.
+  await screen.getByRole("button", { name: "Expand round 1" }).click();
+  await expect.element(screen.getByText("Antigravity converges on hybrid cache")).toBeVisible();
 
   await screen
     .getByRole("button", { name: /Antigravity.*Antigravity converges on hybrid cache/ })
@@ -740,13 +750,18 @@ it("collapses static workspace details once a discussion starts and shows the di
   await expect.element(workspaceToggle).toHaveAttribute("aria-expanded", "false");
   await expect.element(screen.getByText("Base commit")).not.toBeInTheDocument();
   await expect.element(screen.getByText("Discussion timeline · 1 round")).toBeVisible();
-  await expect.element(screen.getByText("Hybrid memory cache agreed")).toBeVisible();
+  await expect.element(screen.getByText("Round summary")).toBeVisible();
+  await expect.element(screen.getByText("Hybrid memory cache agreed")).not.toBeInTheDocument();
+  await expect
+    .element(screen.getByText("Antigravity initial cache proposal"))
+    .not.toBeInTheDocument();
+  await expect.element(screen.getByText("No side chats yet")).toBeVisible();
 
   await workspaceToggle.click();
   await expect.element(workspaceToggle).toHaveAttribute("aria-expanded", "true");
   await expect.element(screen.getByText("Base commit")).toBeVisible();
 
-  await screen.getByRole("button", { name: /Round summary.*Hybrid memory cache agreed/ }).click();
+  await screen.getByRole("button", { name: "Round summary" }).click();
   expect(onJumpToTarget).toHaveBeenCalledWith({
     audience: null,
     turn: 0,
@@ -897,4 +912,207 @@ it("auto-expands collapsed independent card and reply on jump and renders natura
   await expect.element(screen.getByText("Round 1 agy independent")).toBeVisible();
   const targetRow = screen.container.querySelector('[data-timeline-row-id="reply-1-0-0"]');
   expect(targetRow?.getAttribute("data-jump-highlight")).toBe("true");
+});
+
+it("folds long round summary conclusions and decisions beyond 4 items and auto-expands on active find match", async () => {
+  const onUseDecision = vi.fn();
+  const fixture = makeOpenFloorFixture([
+    completedStep("summary-0", "t-sum-0", {
+      member: 1,
+      model: "gpt-5.4",
+      headline: "Consolidate cache and routing policies",
+      conclusions: [
+        { text: "Conclusion one", members: ["Antigravity"] },
+        { text: "Conclusion two", members: ["Codex"] },
+        { text: "Conclusion three", members: ["Antigravity"] },
+        { text: "Conclusion four", members: ["Codex"] },
+        { text: "Conclusion five hidden by default", members: ["Antigravity"] },
+        { text: "Conclusion six hidden by default", members: ["Codex"] },
+      ],
+      disagreements: [],
+      decisions: [
+        "Decision one",
+        "Decision two",
+        "Decision three",
+        "Decision four",
+        "Decision five hidden by default",
+        "Decision six hidden by default",
+      ],
+    }),
+  ]);
+
+  await using screen = await render(renderView(fixture, null, { onUseDecision }));
+
+  await expect.element(screen.getByText("Conclusion four")).toBeVisible();
+  await expect
+    .element(screen.getByText("Conclusion five hidden by default"))
+    .not.toBeInTheDocument();
+  await expect.element(screen.getByText("Decision four")).toBeVisible();
+  await expect.element(screen.getByText("Decision five hidden by default")).not.toBeInTheDocument();
+
+  const expandConclusions = screen.getByRole("button", { name: "Show 2 more conclusions" });
+  await expect.element(expandConclusions).toHaveAttribute("aria-expanded", "false");
+  await expandConclusions.click();
+  await expect.element(screen.getByText("Conclusion five hidden by default")).toBeVisible();
+  await expect.element(screen.getByText("Conclusion six hidden by default")).toBeVisible();
+
+  const collapseConclusions = screen.getByRole("button", { name: "Collapse" });
+  await expect.element(collapseConclusions).toHaveAttribute("aria-expanded", "true");
+  await collapseConclusions.click();
+  await expect
+    .element(screen.getByText("Conclusion five hidden by default"))
+    .not.toBeInTheDocument();
+
+  const expandDecisions = screen.getByRole("button", { name: "Show 2 more decisions" });
+  await expandDecisions.click();
+  const sixthDecision = screen.getByRole("button", { name: "Decision six hidden by default" });
+  await expect.element(sixthDecision).toBeVisible();
+  await sixthDecision.click();
+  expect(onUseDecision).toHaveBeenCalledWith("Decision six hidden by default");
+
+  // Re-collapse decisions, then activate a find match targeting summary-0 -> auto-expands everything.
+  await screen.getByRole("button", { name: "Collapse" }).click();
+  await expect.element(screen.getByText("Decision six hidden by default")).not.toBeInTheDocument();
+
+  await screen.rerender(
+    renderView(fixture, null, {
+      onUseDecision,
+      findOpen: true,
+      findQuery: "hidden by default",
+      activeFindMatch: {
+        id: "summary-0",
+        turn: 0,
+        kind: "summary",
+        member: 1,
+        replyName: null,
+        isIndependent: false,
+        scope: "public",
+        audience: null,
+      },
+      findNavigationId: 1,
+    }),
+  );
+  await expect.element(screen.getByText("Conclusion five hidden by default")).toBeVisible();
+  await expect.element(screen.getByText("Decision six hidden by default")).toBeVisible();
+
+  // Verify Chinese folding copy has zero 单聊.
+  await using zhScreen = await render(renderView(fixture, null, { onUseDecision }), {
+    locale: "zh",
+  });
+  await expect.element(zhScreen.getByRole("button", { name: "展开其余 2 条结论" })).toBeVisible();
+  await expect.element(zhScreen.getByRole("button", { name: "展开其余 2 项" })).toBeVisible();
+  expect(zhScreen.container.textContent).not.toContain("单聊");
+  await zhScreen.getByRole("button", { name: "展开其余 2 条结论" }).click();
+  await expect.element(zhScreen.getByRole("button", { name: "收起" })).toBeVisible();
+});
+
+it("gates the SidebarDiscussionRow end button by cancelWorkflowRun permission and run state", async () => {
+  const onOpen = vi.fn();
+  const onEnd = vi.fn();
+  const activeDiscussion = {
+    environmentId,
+    projectId: ProjectId.make("project-1"),
+    run: {
+      runId: "run-active",
+      workflow: DISCUSSION_WORKFLOW,
+      version: 1,
+      title: "Active sidebar discussion",
+      status: "waiting" as const,
+      detail: null,
+      result: null,
+      pauses: 0,
+      retired: false,
+      resumesAt: null,
+      parentRunId: null,
+      parentStep: null,
+      tags: ["project/project-1"],
+      startedAt: "2026-06-01T10:00:00.000Z",
+      updatedAt: "2026-06-01T10:01:00.000Z",
+      endedAt: null,
+    },
+  };
+  const endedDiscussion = {
+    ...activeDiscussion,
+    run: {
+      ...activeDiscussion.run,
+      runId: "run-ended",
+      title: "Ended sidebar discussion",
+      status: "cancelled" as const,
+      endedAt: "2026-06-01T10:05:00.000Z",
+    },
+  };
+
+  const allowedRegistry = AtomRegistry.make({
+    initialValues: [
+      Atom.initialValue(serverEnvironment.cancelWorkflowRun.permissionAtom(environmentId), true),
+    ],
+  });
+  await using allowedScreen = await render(
+    <RegistryContext.Provider value={allowedRegistry}>
+      <SharedTooltipProvider>
+        <ul>
+          <SidebarDiscussionRow
+            discussion={activeDiscussion}
+            variant="card"
+            isActive={false}
+            project={null}
+            projectDisplayName="T3 Code"
+            environmentLabel={null}
+            environmentMachine="server"
+            onOpen={onOpen}
+            onEnd={onEnd}
+          />
+          <SidebarDiscussionRow
+            discussion={endedDiscussion}
+            variant="slim"
+            isActive={false}
+            project={null}
+            projectDisplayName="T3 Code"
+            environmentLabel={null}
+            environmentMachine="server"
+            onOpen={onOpen}
+            onEnd={onEnd}
+          />
+        </ul>
+      </SharedTooltipProvider>
+    </RegistryContext.Provider>,
+  );
+
+  const endButton = allowedScreen.getByRole("button", { name: "End discussion" });
+  expect(
+    allowedScreen.container.querySelectorAll('button[aria-label="End discussion"]').length,
+  ).toBe(1);
+  await endButton.click();
+  expect(onEnd).toHaveBeenCalledTimes(1);
+  expect(onEnd).toHaveBeenCalledWith(activeDiscussion);
+  expect(onOpen).not.toHaveBeenCalled();
+
+  const deniedRegistry = AtomRegistry.make({
+    initialValues: [
+      Atom.initialValue(serverEnvironment.cancelWorkflowRun.permissionAtom(environmentId), false),
+    ],
+  });
+  await using deniedScreen = await render(
+    <RegistryContext.Provider value={deniedRegistry}>
+      <SharedTooltipProvider>
+        <ul>
+          <SidebarDiscussionRow
+            discussion={activeDiscussion}
+            variant="card"
+            isActive={false}
+            project={null}
+            projectDisplayName="T3 Code"
+            environmentLabel={null}
+            environmentMachine="server"
+            onOpen={onOpen}
+            onEnd={onEnd}
+          />
+        </ul>
+      </SharedTooltipProvider>
+    </RegistryContext.Provider>,
+  );
+
+  await expect
+    .element(deniedScreen.getByRole("button", { name: "End discussion" }))
+    .not.toBeInTheDocument();
 });

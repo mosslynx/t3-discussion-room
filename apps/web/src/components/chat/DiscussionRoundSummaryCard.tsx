@@ -4,11 +4,12 @@ import {
   discussionSummaryStep,
   type WorkflowStep,
 } from "@t3tools/contracts";
-import { T, useGT } from "gt-react";
+import { part, plural, T, useGT } from "gt-react";
 import {
   AlertCircleIcon,
   ArrowUpRightIcon,
   CheckIcon,
+  ChevronDownIcon,
   CopyIcon,
   MergeIcon,
   MessageSquarePlusIcon,
@@ -23,6 +24,9 @@ import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { discussionPlainSummary } from "./discussion.logic";
+
+const DEFAULT_VISIBLE_CONCLUSIONS = 4;
+const DEFAULT_VISIBLE_DECISIONS = 4;
 
 function withUniqueKeys<T>(
   items: ReadonlyArray<T>,
@@ -164,6 +168,8 @@ export function DiscussionRoundSummaryCard({
   const gt = useGT();
   const [copied, setCopied] = useState(false);
   const [resummarizeOpen, setResummarizeOpen] = useState(false);
+  const [conclusionsExpanded, setConclusionsExpanded] = useState(false);
+  const [decisionsExpanded, setDecisionsExpanded] = useState(false);
   const rowId = discussionSummaryStep(turn);
 
   if (status === "running") {
@@ -240,6 +246,20 @@ export function DiscussionRoundSummaryCard({
     (summary.headline !== "…" &&
       normalizedHeadline.length > 0 &&
       !discussionPlainSummary(markdownFallback).startsWith(normalizedHeadline));
+
+  const showAllConclusions =
+    findActive || conclusionsExpanded || summary.conclusions.length <= DEFAULT_VISIBLE_CONCLUSIONS;
+  const visibleConclusions = showAllConclusions
+    ? summary.conclusions
+    : summary.conclusions.slice(0, DEFAULT_VISIBLE_CONCLUSIONS);
+  const hiddenConclusionsCount = summary.conclusions.length - visibleConclusions.length;
+
+  const showAllDecisions =
+    findActive || decisionsExpanded || summary.decisions.length <= DEFAULT_VISIBLE_DECISIONS;
+  const visibleDecisions = showAllDecisions
+    ? summary.decisions
+    : summary.decisions.slice(0, DEFAULT_VISIBLE_DECISIONS);
+  const hiddenDecisionsCount = summary.decisions.length - visibleDecisions.length;
 
   const copySummary = () => {
     const text = formatRoundSummaryCopyText(summary, {
@@ -325,7 +345,7 @@ export function DiscussionRoundSummaryCard({
             <T>Key conclusions</T>
           </h4>
           <ol className="space-y-2">
-            {withUniqueKeys(summary.conclusions, (point) => point.text).map(
+            {withUniqueKeys(visibleConclusions, (point) => point.text).map(
               ({ key, item: point }, index) => (
                 <li key={key} className="flex items-start gap-2.5">
                   <span className="mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-md bg-muted/60 text-xs font-medium tabular-nums text-muted-foreground">
@@ -359,6 +379,28 @@ export function DiscussionRoundSummaryCard({
               ),
             )}
           </ol>
+          {!findActive && summary.conclusions.length > DEFAULT_VISIBLE_CONCLUSIONS ? (
+            <Button
+              size="xs"
+              variant="ghost-muted"
+              aria-expanded={conclusionsExpanded}
+              onClick={() => setConclusionsExpanded((expanded) => !expanded)}
+            >
+              <ChevronDownIcon
+                className={cn("transition-transform", conclusionsExpanded && "rotate-180")}
+                aria-hidden
+              />
+              {conclusionsExpanded
+                ? gt({ context: "collapse expanded round summary list" })`Collapse`
+                : gt`${plural(
+                    { count: hiddenConclusionsCount },
+                    {
+                      one: part`Show ${{ count: hiddenConclusionsCount }} more conclusion`,
+                      other: part`Show ${{ count: hiddenConclusionsCount }} more conclusions`,
+                    },
+                  )}`}
+            </Button>
+          ) : null}
         </div>
       ) : null}
 
@@ -416,7 +458,7 @@ export function DiscussionRoundSummaryCard({
             <T>Needs your decision</T>
           </h4>
           <div className="space-y-1.5">
-            {withUniqueKeys(summary.decisions, (decision) => decision).map(
+            {withUniqueKeys(visibleDecisions, (decision) => decision).map(
               ({ key, item: decision }) => (
                 <button
                   key={key}
@@ -444,6 +486,28 @@ export function DiscussionRoundSummaryCard({
               ),
             )}
           </div>
+          {!findActive && summary.decisions.length > DEFAULT_VISIBLE_DECISIONS ? (
+            <Button
+              size="xs"
+              variant="ghost-muted"
+              aria-expanded={decisionsExpanded}
+              onClick={() => setDecisionsExpanded((expanded) => !expanded)}
+            >
+              <ChevronDownIcon
+                className={cn("transition-transform", decisionsExpanded && "rotate-180")}
+                aria-hidden
+              />
+              {decisionsExpanded
+                ? gt({ context: "collapse expanded round summary list" })`Collapse`
+                : gt`${plural(
+                    { count: hiddenDecisionsCount },
+                    {
+                      one: part`Show ${{ count: hiddenDecisionsCount }} more decision`,
+                      other: part`Show ${{ count: hiddenDecisionsCount }} more decisions`,
+                    },
+                  )}`}
+            </Button>
+          ) : null}
         </div>
       ) : null}
 

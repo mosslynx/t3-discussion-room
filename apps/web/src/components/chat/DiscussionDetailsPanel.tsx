@@ -21,7 +21,7 @@ import {
 } from "@t3tools/contracts";
 import { Link } from "@tanstack/react-router";
 import { Atom } from "effect/reactivity";
-import { part, plural, T, useGT, Var } from "gt-react";
+import { part, plural, T, useGT } from "gt-react";
 import {
   ArrowUpRightIcon,
   CheckIcon,
@@ -874,7 +874,7 @@ export function DiscussionDetailsPanel(props: DiscussionDetailsPanelProps) {
               )}`}
               data-discussion-timeline-panel
             >
-              <div className="max-h-[18rem] overflow-y-auto">
+              <div className="max-h-[12rem] overflow-y-auto">
                 <DiscussionTimelineNav
                   turns={outlineTurns}
                   members={props.members}
@@ -985,10 +985,8 @@ export function DiscussionDetailsPanel(props: DiscussionDetailsPanelProps) {
                   );
                 })}
                 {props.audience === null && visibleBranches.length === 0 ? (
-                  <li className="px-2.5 py-1 text-xs text-muted-foreground">
-                    <T>
-                      No side chats yet. Use <Var>+</Var> to start a private or group chat.
-                    </T>
+                  <li className="truncate px-2.5 py-1 text-xs text-muted-foreground">
+                    <T>No side chats yet</T>
                   </li>
                 ) : null}
               </ul>

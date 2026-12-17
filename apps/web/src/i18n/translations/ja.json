@@ -7498,7 +7498,9 @@
   "b80b9f86f2172c46": "すべてのプロジェクト",
   "7f1ecb85ce32596b": "ブランチをコピーできませんでした",
   "373e4ba119612e4e": "スレッド ID をコピーできませんでした",
+  "61a91667dac749f3": "ディスカッションを終了できませんでした",
   "dc4d89cd58c54576": "Open discussion",
+  "e0412b3b09739c82": "ディスカッションを終了",
   "fbe473ce58e6472f": "New discussion",
   "98fc8937fe327596": "スレッドのタイトルは空にできません",
   "44d341907571bd4f": "スレッドの名前を変更できませんでした",
@@ -20619,6 +20621,8 @@
   "18600b36873c0a35": "T3 Code ホーム",
   "44961d41ac4f3082": "Paused",
   "19260ff11f9d169d": "Ended",
+  "cf13d0e1cf6e10e4": "ディスカッションを終了",
+  "21dba98e78c1594c": "終了",
   "aba2fe3ecdb4e1ed": [
     [
       "count",
@@ -22681,6 +22685,25 @@
   "ad2259a105795a6e": "残っている相違点",
   "34e5969cf61a21ca": "判断が必要な項目",
   "c860642c09ac24ae": [["name"], " が要約"],
+  "b054c18cc35b9d82": "折りたたむ",
+  "ea014407cf9b2de7": [
+    [
+      "count",
+      "plural",
+      {
+        "other": ["残り ", ["count"], " 件の結論を表示"]
+      }
+    ]
+  ],
+  "fc50637f578badca": [
+    [
+      "count",
+      "plural",
+      {
+        "other": ["残り ", ["count"], " 件の判断項目を表示"]
+      }
+    ]
+  ],
   "9b589458336933ad": "要約するメンバー",
   "716169708ce840af": "このラウンドを要約しています…",
   "93a2051f64d38694": "合意点・相違点・要判断事項をまとめています…",
@@ -22812,14 +22835,7 @@
   "df710099cd971a14": "Pick 1 member for a private chat, or 2+ for a group.",
   "5eb8fa8d9104953c": "Base commit",
   "758112b3630fe46a": "Main room (Public discussion)",
-  "8f1cdb2c08b86ff5": [
-    "No side chats yet. Use ",
-    {
-      "i": 1,
-      "v": "v"
-    },
-    " to start a private or group chat."
-  ],
+  "e63372680161356f": "サイドチャットはまだありません",
   "aadef200ee4bf417": "Matches in other views:",
   "a27568d6bdc63be2": "Question only",
   "36d74c277e0d004a": [["_gt_1"], " replies shared publicly"],

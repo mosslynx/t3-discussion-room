@@ -19,10 +19,12 @@ import {
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
+import { parseInlineMarkdown } from "../../composer-rich-text";
 import { formatInlineContextReference } from "../../lib/composerContextReferences";
 import { deriveProviderInstanceEntries } from "../../providerInstances";
 import {
   DISCUSSION_NEW_PARAM,
+  appendDiscussionDecisionPrompt,
   collectSidebarDiscussions,
   discussionActiveMemberSummaries,
   discussionBranchContext,
@@ -58,12 +60,15 @@ import {
   interleaveSidebarEntries,
   mergeSidebarSearchResults,
   parseDiscussionSearchParam,
+  partitionSidebarDiscussions,
   resolveDiscussionCompareLayout,
+  sanitizeDiscussionDecisionForComposer,
   searchSidebarDiscussions,
   selectDiscussionSearchParam,
   shareSelection,
   shouldShowDiscussionScrollToBottom,
   sidebarDiscussionKey,
+  visibleEndedSidebarDiscussions,
   discussionRounds,
   toggleDiscussionModel,
   discussionViewItems,
@@ -1143,6 +1148,79 @@ describe("sidebar discussion integration logic", () => {
       "thread:t2",
     ]);
   });
+
+  it("partitions active and ended sidebar discussions and keeps only the viewed ended discussion visible while Settled is collapsed", () => {
+    const activeRun = {
+      environmentId: envLocal,
+      projectId: projA,
+      run: makeWorkflowRun({
+        runId: "d-active",
+        title: "Active architecture review",
+        status: "waiting",
+        endedAt: null,
+        updatedAt: "2026-06-01T12:00:00.000Z",
+      }),
+    };
+    const endedRecent = {
+      environmentId: envLocal,
+      projectId: projA,
+      run: makeWorkflowRun({
+        runId: "d-ended-recent",
+        title: "Old finished review",
+        status: "cancelled",
+        endedAt: "2026-06-01T11:00:00.000Z",
+        updatedAt: "2026-06-01T11:00:00.000Z",
+      }),
+    };
+    const endedOlder = {
+      environmentId: envLocal,
+      projectId: projB,
+      run: makeWorkflowRun({
+        runId: "d-ended-older",
+        title: "Legacy audit",
+        status: "completed",
+        endedAt: "2026-06-01T09:00:00.000Z",
+        updatedAt: "2026-06-01T09:00:00.000Z",
+        tags: [discussionProjectTag(projB)],
+      }),
+    };
+
+    const all = [activeRun, endedRecent, endedOlder];
+    const partitioned = partitionSidebarDiscussions(all);
+    expect(partitioned.active.map((item) => item.run.runId)).toEqual(["d-active"]);
+    expect(partitioned.ended.map((item) => item.run.runId)).toEqual([
+      "d-ended-recent",
+      "d-ended-older",
+    ]);
+
+    expect(
+      visibleEndedSidebarDiscussions({
+        endedDiscussions: partitioned.ended,
+        activeDiscussionKey: null,
+        settledShelfExpanded: false,
+      }),
+    ).toEqual([]);
+
+    expect(
+      visibleEndedSidebarDiscussions({
+        endedDiscussions: partitioned.ended,
+        activeDiscussionKey: sidebarDiscussionKey(envLocal, "d-ended-older"),
+        settledShelfExpanded: false,
+      }).map((item) => item.run.runId),
+    ).toEqual(["d-ended-older"]);
+
+    expect(
+      visibleEndedSidebarDiscussions({
+        endedDiscussions: partitioned.ended,
+        activeDiscussionKey: null,
+        settledShelfExpanded: true,
+      }).map((item) => item.run.runId),
+    ).toEqual(["d-ended-recent", "d-ended-older"]);
+
+    expect(searchSidebarDiscussions(all, "Legacy").map((hit) => hit.discussion.run.runId)).toEqual([
+      "d-ended-older",
+    ]);
+  });
 });
 
 describe("discussion queue, scroll, compaction, and slash command logic", () => {
@@ -2124,5 +2202,89 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
         { turn: 1, top: 220, bottom: 440 },
       ]),
     ).toBe(1);
+  });
+
+  it("deduplicates repeated decision prompts and shields paired wildcard asterisks from italic parsing", () => {
+    const formatLead = (decision: string) => `Regarding "${decision}": `;
+
+    const safeWildcards = sanitizeDiscussionDecisionForComposer(
+      "确认 mock-* 与 host-top100:* 规则",
+    );
+    expect(safeWildcards).toBe("确认 `mock-*` 与 `host-top100:*` 规则");
+    expect(
+      parseInlineMarkdown(formatLead(safeWildcards), false).some((span) =>
+        span.marks.includes("italic"),
+      ),
+    ).toBe(false);
+
+    const safeAdjacentPunct = sanitizeDiscussionDecisionForComposer(
+      "是否清理 mock-*、host-top100:*？",
+    );
+    expect(safeAdjacentPunct).toBe("是否清理 `mock-*`、`host-top100:*`？");
+    expect(
+      parseInlineMarkdown(formatLead(safeAdjacentPunct), false).some((span) =>
+        span.marks.includes("italic"),
+      ),
+    ).toBe(false);
+
+    const alreadyQuoted = "保持 `mock-*` 与 `host-top100:*` 不变";
+    expect(sanitizeDiscussionDecisionForComposer(alreadyQuoted)).toBe(alreadyQuoted);
+
+    const safeCjkWildcards = sanitizeDiscussionDecisionForComposer("前缀-*、后缀:*");
+    expect(
+      parseInlineMarkdown(formatLead(safeCjkWildcards), false).some((span) =>
+        span.marks.includes("italic"),
+      ),
+    ).toBe(false);
+
+    const first = appendDiscussionDecisionPrompt({
+      livePrompt: "",
+      decisionText: "确认 mock-* 与 host-top100:* 规则",
+      formatLead,
+    });
+    expect(first).toBe('Regarding "确认 `mock-*` 与 `host-top100:*` 规则": ');
+
+    // Repeated click on the same decision does not append a duplicate.
+    expect(
+      appendDiscussionDecisionPrompt({
+        livePrompt: first!,
+        decisionText: "确认 mock-* 与 host-top100:* 规则",
+        formatLead,
+      }),
+    ).toBeNull();
+
+    // Even after the user adds a reply or removes backticks, the same decision is not appended again.
+    expect(
+      appendDiscussionDecisionPrompt({
+        livePrompt: `${first!}都保留`,
+        decisionText: "确认 mock-* 与 host-top100:* 规则",
+        formatLead,
+      }),
+    ).toBeNull();
+    expect(
+      appendDiscussionDecisionPrompt({
+        livePrompt: 'Regarding "确认 mock-* 与 host-top100:* 规则": 都保留',
+        decisionText: "确认 mock-* 与 host-top100:* 规则",
+        formatLead,
+      }),
+    ).toBeNull();
+
+    // A different decision still appends cleanly on a new line.
+    const second = appendDiscussionDecisionPrompt({
+      livePrompt: first!,
+      decisionText: "Choose default cache TTL (30s vs 5m)",
+      formatLead,
+    });
+    expect(second).toBe(
+      'Regarding "确认 `mock-*` 与 `host-top100:*` 规则":\nRegarding "Choose default cache TTL (30s vs 5m)": ',
+    );
+
+    expect(
+      appendDiscussionDecisionPrompt({
+        livePrompt: "",
+        decisionText: "   ",
+        formatLead,
+      }),
+    ).toBeNull();
   });
 });

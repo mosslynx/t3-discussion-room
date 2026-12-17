@@ -7876,7 +7876,9 @@
   "b80b9f86f2172c46": "Todos os projetos",
   "7f1ecb85ce32596b": "Falha ao copiar o branch",
   "373e4ba119612e4e": "Falha ao copiar o ID da thread",
+  "61a91667dac749f3": "Não foi possível encerrar a discussão",
   "dc4d89cd58c54576": "Open discussion",
+  "e0412b3b09739c82": "Encerrar discussão",
   "fbe473ce58e6472f": "New discussion",
   "98fc8937fe327596": "O título da thread não pode ficar vazio",
   "44d341907571bd4f": "Falha ao renomear a thread",
@@ -21555,6 +21557,8 @@
   "18600b36873c0a35": "Início do T3 Code",
   "44961d41ac4f3082": "Paused",
   "19260ff11f9d169d": "Ended",
+  "cf13d0e1cf6e10e4": "Encerrar discussão",
+  "21dba98e78c1594c": "Encerrar",
   "aba2fe3ecdb4e1ed": [
     [
       "count",
@@ -23747,6 +23751,27 @@
   "ad2259a105795a6e": "Divergências em aberto",
   "34e5969cf61a21ca": "Precisa da sua decisão",
   "c860642c09ac24ae": ["Resumido por ", ["name"]],
+  "b054c18cc35b9d82": "Recolher",
+  "ea014407cf9b2de7": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Mostrar mais ", ["count"], " conclusão"],
+        "other": ["Mostrar mais ", ["count"], " conclusões"]
+      }
+    ]
+  ],
+  "fc50637f578badca": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Mostrar mais ", ["count"], " decisão"],
+        "other": ["Mostrar mais ", ["count"], " decisões"]
+      }
+    ]
+  ],
   "9b589458336933ad": "Resumir com",
   "716169708ce840af": "Resumindo esta rodada…",
   "93a2051f64d38694": "Consolidando consensos, divergências e decisões pendentes…",
@@ -23878,14 +23903,7 @@
   "df710099cd971a14": "Pick 1 member for a private chat, or 2+ for a group.",
   "5eb8fa8d9104953c": "Base commit",
   "758112b3630fe46a": "Main room (Public discussion)",
-  "8f1cdb2c08b86ff5": [
-    "No side chats yet. Use ",
-    {
-      "i": 1,
-      "v": "v"
-    },
-    " to start a private or group chat."
-  ],
+  "e63372680161356f": "Nenhum chat paralelo ainda",
   "aadef200ee4bf417": "Matches in other views:",
   "a27568d6bdc63be2": "Question only",
   "36d74c277e0d004a": [["_gt_1"], " replies shared publicly"],

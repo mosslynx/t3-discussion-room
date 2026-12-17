@@ -1,8 +1,9 @@
+import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import type { ContextMenuSource, EnvironmentMachineKind } from "@t3tools/contracts";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
-import { useGT } from "gt-react";
-import { MessagesSquareIcon } from "lucide-react";
+import { T, useGT } from "gt-react";
+import { CheckIcon, MessagesSquareIcon } from "lucide-react";
 import {
   memo,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -12,10 +13,12 @@ import {
 import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
 import { contextMenuSourceOf } from "../../contextMenuSource";
+import { serverEnvironment } from "../../state/server";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { resolveSidebarRowAccessibility } from "../Sidebar.logic";
 import { ThreadHoverCard, ThreadHoverCardTrigger } from "../ThreadHoverCard";
+import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import {
   discussionDisplayTitle,
   discussionSidebarStatus,
@@ -123,9 +126,10 @@ const EMPTY_FALLBACK_PROJECTS: ReadonlyArray<EnvironmentProject> = [];
 
 export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
   readonly discussion: SidebarDiscussionItem;
-  readonly variant: "card" | "folder" | "folder-multiline";
+  readonly variant: "card" | "slim" | "folder" | "folder-multiline";
   readonly navigationParent?: string | undefined;
   readonly isActive: boolean;
+  readonly isEnding?: boolean | undefined;
   readonly revealRef?: ((row: HTMLElement, rowKey: string) => (() => void) | undefined) | undefined;
   readonly project: EnvironmentProject | null;
   readonly projectIconFallbacks?: ReadonlyArray<EnvironmentProject> | undefined;
@@ -133,6 +137,7 @@ export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
   readonly environmentLabel: string | null;
   readonly environmentMachine: EnvironmentMachineKind;
   readonly onOpen: (discussion: SidebarDiscussionItem) => void;
+  readonly onEnd?: ((discussion: SidebarDiscussionItem) => void) | undefined;
   readonly onContextMenu?:
     | ((
         discussion: SidebarDiscussionItem,
@@ -142,7 +147,7 @@ export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
     | undefined;
 }) {
   const gt = useGT();
-  const { discussion, variant, isActive, onOpen, onContextMenu, revealRef } = props;
+  const { discussion, variant, isActive, onOpen, onEnd, onContextMenu, revealRef } = props;
   const rowId = sidebarDiscussionKey(discussion.environmentId, discussion.run.runId);
   const status = discussionSidebarStatus(discussion.run);
   const statusLabel = discussionStatusLabel(status, gt);
@@ -158,6 +163,9 @@ export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
     isActive,
   });
   const projectIconFallbacks = props.projectIconFallbacks ?? EMPTY_FALLBACK_PROJECTS;
+  const hasEndPermission = useAtomValue(
+    serverEnvironment.cancelWorkflowRun.permissionAtom(discussion.environmentId),
+  );
   const rowRef = (row: HTMLElement | null) => (row === null ? undefined : revealRef?.(row, rowId));
   const handleActivate = () => onOpen(discussion);
   const handleKeyDown = (event: ReactKeyboardEvent) => {
@@ -171,7 +179,16 @@ export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
     event.preventDefault();
     onContextMenu(discussion, { x: event.clientX, y: event.clientY }, contextMenuSourceOf(event));
   };
+  const handleEndClick = (event: ReactMouseEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
+    onEnd?.(discussion);
+  };
   const isEnded = status === "ended";
+  const canEndDiscussion = !isEnded && onEnd !== undefined && hasEndPermission;
+  const timeTimestamp = isEnded
+    ? (discussion.run.endedAt ?? discussion.run.updatedAt)
+    : discussion.run.updatedAt;
   const rowSurfaceClassName = cn(
     "group/sidebar-row relative w-full cursor-pointer overflow-hidden rounded-md text-left outline-none select-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
     isActive
@@ -193,6 +210,7 @@ export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
   );
 
   if (variant !== "card") {
+    const isSlim = variant === "slim";
     const multiline = variant === "folder-multiline";
     return (
       <li
@@ -220,7 +238,9 @@ export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
                 rowSurfaceClassName,
                 multiline
                   ? "flex flex-col justify-center px-2.5 py-1.5 ps-9"
-                  : "flex h-9 items-center gap-2 px-2.5 ps-9",
+                  : isSlim
+                    ? "flex h-9 items-center gap-2.5 px-2.5"
+                    : "flex h-9 items-center gap-2 px-2.5 ps-9",
               )}
               onClick={handleActivate}
               onKeyDown={handleKeyDown}
@@ -240,22 +260,54 @@ export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
               className={cn(
                 "min-w-0 flex-1 truncate text-start text-sm",
                 isEnded && !isActive
-                  ? "font-normal text-sidebar-foreground/75 group-hover/sidebar-row:text-sidebar-foreground group-focus-visible/sidebar-row:text-sidebar-foreground"
+                  ? isSlim
+                    ? "font-normal text-secondary-label group-hover/sidebar-row:text-foreground group-focus-within/sidebar-row:text-foreground"
+                    : "font-normal text-sidebar-foreground/75 group-hover/sidebar-row:text-sidebar-foreground group-focus-visible/sidebar-row:text-sidebar-foreground"
                   : "font-medium text-sidebar-foreground",
               )}
               dir={textDirection(displayTitle)}
             >
               {displayTitle}
             </span>
-            <span className="ml-auto inline-flex h-6 min-w-8 shrink-0 items-center justify-end gap-1.5 text-xs tabular-nums text-secondary-label">
-              {statusDotClassName ? (
-                <span
-                  aria-hidden
-                  className={cn("size-1.5 shrink-0 rounded-full", statusDotClassName)}
-                />
+            <span className="group/sidebar-status-slot relative ml-auto flex h-6 min-w-8 shrink-0 items-center justify-end">
+              <span
+                className={cn(
+                  "inline-flex items-center justify-end gap-1.5 text-xs tabular-nums text-secondary-label transition-opacity",
+                  canEndDiscussion &&
+                    "group-any-hover/sidebar-row:opacity-0 group-has-[:focus-visible]/sidebar-status-slot:opacity-0",
+                )}
+              >
+                {statusDotClassName ? (
+                  <span
+                    aria-hidden
+                    className={cn("size-1.5 shrink-0 rounded-full", statusDotClassName)}
+                  />
+                ) : null}
+                {statusLabel ? <span className="sr-only">{statusLabel}</span> : null}
+                <RelativeTimeLabel timestamp={timeTimestamp} />
+              </span>
+              {canEndDiscussion ? (
+                <SharedTooltipTrigger
+                  side="right"
+                  render={
+                    <button
+                      type="button"
+                      aria-label={gt`End discussion`}
+                      disabled={props.isEnding}
+                      onClick={handleEndClick}
+                      onDoubleClick={(event) => event.stopPropagation()}
+                      className="pointer-events-none absolute inset-y-0 right-0 -mr-1 inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:pointer-events-auto focus-visible:opacity-100 group-any-hover/sidebar-row:pointer-events-auto group-any-hover/sidebar-row:opacity-100 disabled:cursor-default disabled:opacity-50"
+                    />
+                  }
+                  label={
+                    <>
+                      <T>End discussion</T>
+                    </>
+                  }
+                >
+                  <CheckIcon className="size-3" aria-hidden />
+                </SharedTooltipTrigger>
               ) : null}
-              {statusLabel ? <span className="sr-only">{statusLabel}</span> : null}
-              <RelativeTimeLabel timestamp={discussion.run.updatedAt} />
             </span>
           </div>
           {multiline ? (
@@ -311,22 +363,55 @@ export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
             ) : (
               <span className="min-w-0 flex-1" />
             )}
-            <span className="ml-auto inline-flex h-5 shrink-0 items-center justify-end gap-1.5 text-xs tabular-nums text-secondary-label">
-              {statusDotClassName ? (
-                <span
-                  className={cn(
-                    "inline-flex items-center gap-1 font-medium",
-                    status === "running" ? "text-info-foreground" : "text-warning-foreground",
-                  )}
-                >
+            <span className="group/sidebar-status-slot relative ml-auto flex h-5 shrink-0 items-stretch justify-end text-xs">
+              <span
+                className={cn(
+                  "flex items-center self-center justify-self-end gap-1.5 tabular-nums text-secondary-label",
+                  canEndDiscussion &&
+                    "pointer-events-none group-has-[:focus-visible]/sidebar-status-slot:absolute group-has-[:focus-visible]/sidebar-status-slot:right-0 group-has-[:focus-visible]/sidebar-status-slot:opacity-0 group-any-hover/sidebar-row:absolute group-any-hover/sidebar-row:right-0 group-any-hover/sidebar-row:opacity-0",
+                )}
+              >
+                {statusDotClassName ? (
                   <span
-                    aria-hidden
-                    className={cn("size-1.5 shrink-0 rounded-full", statusDotClassName)}
-                  />
-                  {statusLabel}
+                    className={cn(
+                      "inline-flex items-center gap-1 font-medium",
+                      status === "running" ? "text-info-foreground" : "text-warning-foreground",
+                    )}
+                  >
+                    <span
+                      aria-hidden
+                      className={cn("size-1.5 shrink-0 rounded-full", statusDotClassName)}
+                    />
+                    {statusLabel}
+                  </span>
+                ) : null}
+                <RelativeTimeLabel timestamp={timeTimestamp} />
+              </span>
+              {canEndDiscussion ? (
+                <span className="pointer-events-none absolute inset-y-0 right-0 flex items-stretch opacity-0 has-[:focus-visible]:pointer-events-auto has-[:focus-visible]:static has-[:focus-visible]:opacity-100 group-any-hover/sidebar-row:pointer-events-auto group-any-hover/sidebar-row:static group-any-hover/sidebar-row:opacity-100">
+                  <SharedTooltipTrigger
+                    side="right"
+                    render={
+                      <button
+                        type="button"
+                        aria-label={gt`End discussion`}
+                        disabled={props.isEnding}
+                        onClick={handleEndClick}
+                        onDoubleClick={(event) => event.stopPropagation()}
+                        className="-mr-1 inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground hover:text-foreground disabled:cursor-default disabled:opacity-50"
+                      />
+                    }
+                    label={
+                      <>
+                        <T>End discussion</T>
+                      </>
+                    }
+                  >
+                    <CheckIcon className="size-3.5" aria-hidden />
+                    <T context="verb, ends a sidebar discussion">End</T>
+                  </SharedTooltipTrigger>
                 </span>
               ) : null}
-              <RelativeTimeLabel timestamp={discussion.run.updatedAt} />
             </span>
           </div>
           <div className="mt-1 flex h-5 min-w-0 items-center gap-1.5">

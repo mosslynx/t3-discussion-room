@@ -50,6 +50,7 @@ import {
 import {
   activeSortKeys,
   getThreadSortTimestamp,
+  resolveSettledThreadTimestamp,
   sortSettledThreads,
 } from "@t3tools/client-runtime/state/thread-sort";
 import { threadGroups } from "@t3tools/client-runtime/state/thread-groups";
@@ -169,11 +170,12 @@ import {
   readEnvironmentThreadGroupsEnabled,
 } from "../state/entities";
 import { environmentPresentations } from "../state/presentation";
-import { primaryServerKeybindingsAtom } from "../state/server";
+import { primaryServerKeybindingsAtom, serverEnvironment } from "../state/server";
 import { environmentProjects } from "../state/projects";
 import { threadEnvironment } from "../state/threads";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../state/olderSettledShelf";
 import { useThreadSearch } from "../state/queries";
+import { useAtomCommand } from "../state/use-atom-command";
 import { threadTriagePermitted, useOrchestrationCommand } from "../state/use-orchestration-command";
 import {
   readEnvironmentScope,
@@ -311,9 +313,11 @@ import {
   groupSidebarProjectEntries,
   mergeSidebarSearchResults,
   parseDiscussionSearchParam,
+  partitionSidebarDiscussions,
   searchSidebarDiscussions,
   selectDiscussionSearchParam,
   sidebarDiscussionKey,
+  visibleEndedSidebarDiscussions,
   type SidebarDiscussionItem,
 } from "./chat/discussion.logic";
 import {
@@ -614,13 +618,20 @@ function useSidebarThreads(input: {
     visibleSnoozedThreads,
     visibleWorkingThreads,
   } = shelves;
+  const { active: activeDiscussions, ended: endedDiscussions } =
+    partitionSidebarDiscussions(discussions);
+  const renderedEndedDiscussions = visibleEndedSidebarDiscussions({
+    endedDiscussions,
+    activeDiscussionKey,
+    settledShelfExpanded,
+  });
   const projectFolders =
     folderGroups === null
       ? null
       : groupSidebarProjectEntries({
           groups: folderGroups,
           threads: activeThreads,
-          discussions,
+          discussions: activeDiscussions,
           keepEmpty,
           getThreadSortMs: (thread) => getThreadSortTimestamp(thread, "updated_at"),
         }).map((folder) => {
@@ -718,6 +729,9 @@ function useSidebarThreads(input: {
         return next;
       }),
     renderedSettledThreads,
+    activeDiscussions,
+    endedDiscussions,
+    renderedEndedDiscussions,
     visibleSnoozedThreads,
     visibleWorkingThreads,
     orderedThreadKeys: orderedThreads.map(threadShellKey),
@@ -1199,6 +1213,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     keys: ReadonlySet<string>;
   } | null>(null);
   const snoozingThreadKeysRef = useRef(new Set<string>());
+  const endingDiscussionKeysRef = useRef(new Set<string>());
+  const [endingDiscussionKeys, setEndingDiscussionKeys] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const cancelWorkflowRun = useAtomCommand(serverEnvironment.cancelWorkflowRun, {
+    reportFailure: false,
+  });
   const removeFromSelection = useThreadSelectionStore((s) => s.removeFromSelection);
   const openAddProjectCommandPalette = useStableCallback(() => {
     if (isMobile) setOpenMobile(false);
@@ -1463,6 +1484,40 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     const target = resolveFolderDiscussionTarget(group);
     if (target) openDiscussionInProject(target, null);
   });
+  const endDiscussion = useStableCallback((discussion: SidebarDiscussionItem) => {
+    if (discussion.run.endedAt !== null) return;
+    if (
+      !appAtomRegistry.get(
+        serverEnvironment.cancelWorkflowRun.permissionAtom(discussion.environmentId),
+      )
+    ) {
+      return;
+    }
+    const key = sidebarDiscussionKey(discussion.environmentId, discussion.run.runId);
+    if (endingDiscussionKeysRef.current.has(key)) return;
+    endingDiscussionKeysRef.current.add(key);
+    setEndingDiscussionKeys((previous) => new Set(previous).add(key));
+    void (async () => {
+      const result = await cancelWorkflowRun({
+        environmentId: discussion.environmentId,
+        input: { runId: discussion.run.runId },
+      });
+      endingDiscussionKeysRef.current.delete(key);
+      setEndingDiscussionKeys((previous) => {
+        if (!previous.has(key)) return previous;
+        const next = new Set(previous);
+        next.delete(key);
+        return next;
+      });
+      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+        toastManager.add({
+          type: "error",
+          title: gt`Could not end discussion`,
+          description: thrownErrorMessage(squashAtomCommandFailure(result), messages),
+        });
+      }
+    })();
+  });
   const handleDiscussionContextMenu = useStableCallback(
     (
       discussion: SidebarDiscussionItem,
@@ -1471,12 +1526,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     ) => {
       const api = readLocalApi();
       if (!api) return;
+      const canEnd =
+        discussion.run.endedAt === null &&
+        appAtomRegistry.get(
+          serverEnvironment.cancelWorkflowRun.permissionAtom(discussion.environmentId),
+        );
       void (async () => {
         const clicked = await settlePromise(() =>
           api.contextMenu.show(
             [
               { id: "open-discussion", label: gt`Open discussion` },
               { id: "open-run", label: gt`Open run` },
+              ...(canEnd ? [{ id: "end-discussion", label: gt`End discussion` }] : []),
             ],
             position,
             source,
@@ -1493,6 +1554,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               to: "/workflows",
               search: { env: discussion.environmentId, run: discussion.run.runId },
             });
+            return;
+          case "end-discussion":
+            endDiscussion(discussion);
             return;
         }
       })();
@@ -1587,6 +1651,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     toggleProjectFolder,
     toggleProjectFolderShowAll,
     renderedSettledThreads,
+    activeDiscussions,
+    endedDiscussions,
+    renderedEndedDiscussions,
     visibleSnoozedThreads,
     visibleWorkingThreads,
     orderedThreadKeys: allOrderedThreadKeys,
@@ -2522,8 +2589,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         activeThreads.length === 0 || (activeSection === "active" && activeThreads.length === 1),
       ) +
       Number(
-        renderedSettledThreads.length === 0 ||
-          (activeSection === "settled" && renderedSettledThreads.length === 1),
+        renderedSettledThreads.length + renderedEndedDiscussions.length === 0 ||
+          (activeSection === "settled" &&
+            renderedSettledThreads.length === 1 &&
+            renderedEndedDiscussions.length === 0),
       );
     setDragState({
       activeKey,
@@ -2549,15 +2618,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         event.activatorEvent instanceof PointerEvent ? event.activatorEvent.clientY : null,
     });
   };
+  const totalSettledCount = settledCount + endedDiscussions.length;
   const hasProjectFolders = projectFolders !== null && projectFolders.length > 0;
   // Subscribe to draft content only when an otherwise empty sidebar could toggle its empty state.
   const canShowEmptyState =
     !isSearchingThreads &&
     !hasProjectFolders &&
-    visibleDiscussions.length === 0 &&
+    activeDiscussions.length === 0 &&
     pinnedThreads.length + activeThreads.length + workingThreads.length + snoozedThreads.length ===
       0 &&
-    (settledCount === 0 || scopedProjectGroups.length > 0);
+    (totalSettledCount === 0 || scopedProjectGroups.length > 0);
   const showEmptyState = useComposerDraftStore(
     (store) =>
       canShowEmptyState &&
@@ -2684,9 +2754,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             .join(",")}`,
       )
       .join("\n") ??
-      visibleDiscussions
+      activeDiscussions
         .map((discussion) => sidebarDiscussionKey(discussion.environmentId, discussion.run.runId))
         .join(","),
+    renderedEndedDiscussions
+      .map((discussion) => sidebarDiscussionKey(discussion.environmentId, discussion.run.runId))
+      .join(","),
     draftIds.join("\n"),
   ].join("\0");
   const listMotionAnimate =
@@ -4027,7 +4100,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               ) : scopedProjectGroups.length > 0 ? (
                 <>
                   <span>
-                    {settledCount > 0
+                    {totalSettledCount > 0
                       ? scopedProjectGroups.length > 1
                         ? gt`No active threads in these projects`
                         : gt`No active threads in ${{ project: scopedProjectGroups[0]!.displayName }}`
@@ -4236,7 +4309,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                     };
                     const renderDiscussionRow = (
                       discussion: SidebarDiscussionItem,
-                      folderRow?: string,
+                      options?: {
+                        readonly variant?: "card" | "slim" | "folder" | "folder-multiline";
+                        readonly navigationParent?: string;
+                      },
                     ) => {
                       const discussionKey = sidebarDiscussionKey(
                         discussion.environmentId,
@@ -4249,15 +4325,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         <SidebarDiscussionRow
                           key={discussionKey}
                           discussion={discussion}
-                          variant={
-                            folderRow
-                              ? folderRowsMultiline
-                                ? "folder-multiline"
-                                : "folder"
-                              : "card"
-                          }
-                          navigationParent={folderRow}
+                          variant={options?.variant ?? "card"}
+                          navigationParent={options?.navigationParent}
                           isActive={isActive}
+                          isEnding={endingDiscussionKeys.has(discussionKey)}
                           revealRef={isActive ? revealActiveRow : undefined}
                           project={projectByKey.get(projectKey) ?? null}
                           projectIconFallbacks={projectIconFallbacksByKey.get(projectKey)}
@@ -4269,6 +4340,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             environmentMachineById.get(discussion.environmentId) ?? "server"
                           }
                           onOpen={openDiscussionItem}
+                          onEnd={endDiscussion}
                           onContextMenu={handleDiscussionContextMenu}
                         />
                       );
@@ -4295,11 +4367,26 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                     let inFlatActiveSection = false;
                     const flushFlatDiscussions = () => {
                       if (!inFlatActiveSection) return;
-                      while (flatDiscussionCursor < visibleDiscussions.length) {
-                        items.push(renderDiscussionRow(visibleDiscussions[flatDiscussionCursor]!));
+                      while (flatDiscussionCursor < activeDiscussions.length) {
+                        items.push(renderDiscussionRow(activeDiscussions[flatDiscussionCursor]!));
                         flatDiscussionCursor += 1;
                       }
                       inFlatActiveSection = false;
+                    };
+                    let settledDiscussionCursor = 0;
+                    let inSettledSection = false;
+                    const flushSettledDiscussions = () => {
+                      if (!inSettledSection) return;
+                      while (settledDiscussionCursor < renderedEndedDiscussions.length) {
+                        items.push(
+                          renderDiscussionRow(renderedEndedDiscussions[settledDiscussionCursor]!, {
+                            variant: "slim",
+                            navigationParent: "shelf:settled",
+                          }),
+                        );
+                        settledDiscussionCursor += 1;
+                      }
+                      inSettledSection = false;
                     };
                     for (const item of sidebarListItems) {
                       if (item.kind === "group") {
@@ -4395,15 +4482,41 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           if (inFlatActiveSection && item.section === "active" && !item.group) {
                             const threadMs = getThreadSortTimestamp(thread, "updated_at");
                             while (
-                              flatDiscussionCursor < visibleDiscussions.length &&
+                              flatDiscussionCursor < activeDiscussions.length &&
                               discussionSortTimestampMs(
-                                visibleDiscussions[flatDiscussionCursor]!.run,
+                                activeDiscussions[flatDiscussionCursor]!.run,
                               ) >= threadMs
                             ) {
                               items.push(
-                                renderDiscussionRow(visibleDiscussions[flatDiscussionCursor]!),
+                                renderDiscussionRow(activeDiscussions[flatDiscussionCursor]!),
                               );
                               flatDiscussionCursor += 1;
+                            }
+                          }
+                          if (inSettledSection && item.section === "settled" && !item.group) {
+                            const settledTimestamp = resolveSettledThreadTimestamp(thread);
+                            const parsedSettledMs = settledTimestamp
+                              ? Date.parse(settledTimestamp)
+                              : Number.NaN;
+                            const settledMs = Number.isFinite(parsedSettledMs)
+                              ? parsedSettledMs
+                              : 0;
+                            while (
+                              settledDiscussionCursor < renderedEndedDiscussions.length &&
+                              discussionSortTimestampMs(
+                                renderedEndedDiscussions[settledDiscussionCursor]!.run,
+                              ) >= settledMs
+                            ) {
+                              items.push(
+                                renderDiscussionRow(
+                                  renderedEndedDiscussions[settledDiscussionCursor]!,
+                                  {
+                                    variant: "slim",
+                                    navigationParent: "shelf:settled",
+                                  },
+                                ),
+                              );
+                              settledDiscussionCursor += 1;
                             }
                           }
                           items.push(renderThreadRow(thread, item.section));
@@ -4439,7 +4552,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             if (entry.kind === "thread") {
                               items.push(renderThreadRow(entry.thread, "active", folderRow));
                             } else {
-                              items.push(renderDiscussionRow(entry.discussion, folderRow));
+                              items.push(
+                                renderDiscussionRow(entry.discussion, {
+                                  variant: folderRowsMultiline ? "folder-multiline" : "folder",
+                                  navigationParent: folderRow,
+                                }),
+                              );
                             }
                           }
                           if (showMore || folder.canShowLess) {
@@ -4565,7 +4683,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 workingThreads.length + snoozedThreads.length === 0 && "mt-auto",
                               )}
                               label={gt({ context: "sidebar section" })`Settled`}
-                              count={settledCount}
+                              count={totalSettledCount}
                               dragging={from !== null}
                               isDropTarget={dragTargetSection === "settled"}
                               toggle={{
@@ -4576,6 +4694,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           );
                           break;
                         case "settled-placeholder":
+                          inSettledSection = true;
                           items.push(
                             <SidebarSectionPlaceholder
                               key="settled-placeholder"
@@ -4583,9 +4702,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               label={gt({ context: "sidebar section" })`Settled`}
                               showHint={
                                 from !== null &&
-                                (renderedSettledThreads.length === 0 ||
+                                (renderedSettledThreads.length + renderedEndedDiscussions.length ===
+                                  0 ||
                                   (from === "settled" &&
                                     renderedSettledThreads.length === 1 &&
+                                    renderedEndedDiscussions.length === 0 &&
                                     dragTargetSection !== null &&
                                     dragTargetSection !== "settled"))
                               }
@@ -4596,6 +4717,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       }
                     }
                     flushFlatDiscussions();
+                    flushSettledDiscussions();
                     return items;
                   })()}
                   {settledShelfExpanded && hiddenSettledCount > 0 ? (

@@ -67,8 +67,8 @@ export function DiscussionTimelineNav({
           const hasCompletedSummary =
             item.summary?.status === "completed" && item.summary.headline !== null;
           const hasSummaryNode = hasCompletedSummary || item.summary?.status === "running";
-          const hasChildren = hasSummaryNode || item.replies.length > 0;
-          const isExpanded = hasChildren && (expandedTurnOverrides.get(item.turn) ?? isActive);
+          const hasMemberChildren = item.replies.length > 0;
+          const isExpanded = hasMemberChildren && (expandedTurnOverrides.get(item.turn) ?? false);
           const ModeIcon =
             item.visibility === "independent"
               ? Columns2Icon
@@ -95,7 +95,7 @@ export function DiscussionTimelineNav({
                     : "text-foreground/80 hover:bg-muted/50",
                 )}
               >
-                {hasChildren ? (
+                {hasMemberChildren ? (
                   <button
                     type="button"
                     aria-expanded={isExpanded}
@@ -160,9 +160,6 @@ export function DiscussionTimelineNav({
                       {gt({ context: "discussion timeline open floor short badge" })`Open`}
                     </span>
                   ) : null}
-                  {hasCompletedSummary ? (
-                    <MergeIcon className="size-3 shrink-0 text-muted-foreground/80" aria-hidden />
-                  ) : null}
                   {item.replies.length > 0 ? (
                     <span className="shrink-0 text-2xs font-normal tabular-nums text-muted-foreground">
                       {item.replies.length}
@@ -170,7 +167,7 @@ export function DiscussionTimelineNav({
                   ) : null}
                 </button>
               </div>
-              {isExpanded ? (
+              {hasSummaryNode || isExpanded ? (
                 <div className="ml-3 mt-0.5 flex flex-col gap-0.5 border-l border-border/60 pl-2">
                   {hasSummaryNode && item.summary ? (
                     <button
@@ -183,9 +180,9 @@ export function DiscussionTimelineNav({
                           kind: "summary",
                         })
                       }
-                      className="flex w-full min-w-0 cursor-pointer items-start gap-1.5 rounded-md px-1.5 py-1 text-left text-xs text-foreground/85 transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                      className="flex w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-xs text-foreground/85 transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                     >
-                      <span className="relative mt-0.5 inline-flex size-3.5 shrink-0 items-center justify-center text-muted-foreground">
+                      <span className="relative inline-flex size-3.5 shrink-0 items-center justify-center text-muted-foreground">
                         <MergeIcon className="size-3.5" aria-hidden />
                         {item.summary.status === "running" ? (
                           <span
@@ -194,96 +191,90 @@ export function DiscussionTimelineNav({
                           />
                         ) : null}
                       </span>
-                      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                        <span className="flex min-w-0 items-center gap-1.5">
-                          <span className="shrink-0 font-medium text-foreground">
-                            <T>Round summary</T>
-                          </span>
-                          {item.summary.decisionCount > 0 ? (
-                            <span className="ms-auto shrink-0 rounded bg-muted/75 px-1 py-px text-3xs font-medium tabular-nums text-foreground/80">
-                              {gt`${plural(
-                                { count: item.summary.decisionCount },
-                                {
-                                  one: part`${{ count: item.summary.decisionCount }} decision`,
-                                  other: part`${{ count: item.summary.decisionCount }} decisions`,
-                                },
-                              )}`}
-                            </span>
-                          ) : null}
-                        </span>
-                        <span
-                          className="min-w-0 truncate text-2xs text-muted-foreground"
-                          dir="auto"
-                        >
-                          {item.summary.status === "running"
-                            ? gt`Summarizing…`
-                            : item.summary.headline}
-                        </span>
+                      <span className="min-w-0 flex-1 truncate font-medium text-foreground">
+                        {item.summary.status === "running" ? (
+                          gt`Summarizing…`
+                        ) : (
+                          <T>Round summary</T>
+                        )}
                       </span>
+                      {item.summary.status === "completed" && item.summary.decisionCount > 0 ? (
+                        <span className="shrink-0 whitespace-nowrap rounded bg-muted/75 px-1 py-px text-3xs font-medium tabular-nums text-foreground/80">
+                          {gt`${plural(
+                            { count: item.summary.decisionCount },
+                            {
+                              one: part`${{ count: item.summary.decisionCount }} decision`,
+                              other: part`${{ count: item.summary.decisionCount }} decisions`,
+                            },
+                          )}`}
+                        </span>
+                      ) : null}
                     </button>
                   ) : null}
-                  {item.replies.map((reply) => {
-                    const member = members[reply.member];
-                    const provider = member
-                      ? providers.find((entry) => entry.instanceId === member.instanceId)
-                      : undefined;
-                    return (
-                      <button
-                        key={reply.name}
-                        type="button"
-                        onClick={() =>
-                          onJump({
-                            audience: item.audience,
-                            turn: item.turn,
-                            rowId: reply.name,
-                            kind: "reply",
-                            replyName: reply.name,
-                          })
-                        }
-                        className="flex w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-xs text-foreground/80 transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                      >
-                        <span className="relative inline-flex size-3.5 shrink-0 items-center justify-center">
-                          {provider ? (
-                            <ProviderInstanceIcon
-                              {...provider}
-                              className="size-3.5"
-                              iconClassName="size-3.5 shrink-0"
-                            />
-                          ) : (
-                            <MessagesSquareIcon
-                              className="size-3.5 text-muted-foreground"
-                              aria-hidden
-                            />
-                          )}
-                          {reply.status === "running" ? (
-                            <span
-                              className="absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full bg-info ring-1 ring-card"
-                              aria-hidden="true"
-                            />
-                          ) : null}
-                        </span>
-                        {reply.pass > 0 ? (
-                          <span className="shrink-0 text-2xs text-muted-foreground/75">
-                            <span aria-hidden="true">↳</span>
-                            {reply.replyTo ? (
-                              <span className="sr-only">
-                                {gt`Replying to ${{ name: reply.replyTo }}`}
+                  {isExpanded
+                    ? item.replies.map((reply) => {
+                        const member = members[reply.member];
+                        const provider = member
+                          ? providers.find((entry) => entry.instanceId === member.instanceId)
+                          : undefined;
+                        return (
+                          <button
+                            key={reply.name}
+                            type="button"
+                            onClick={() =>
+                              onJump({
+                                audience: item.audience,
+                                turn: item.turn,
+                                rowId: reply.name,
+                                kind: "reply",
+                                replyName: reply.name,
+                              })
+                            }
+                            className="flex w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-xs text-foreground/80 transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                          >
+                            <span className="relative inline-flex size-3.5 shrink-0 items-center justify-center">
+                              {provider ? (
+                                <ProviderInstanceIcon
+                                  {...provider}
+                                  className="size-3.5"
+                                  iconClassName="size-3.5 shrink-0"
+                                />
+                              ) : (
+                                <MessagesSquareIcon
+                                  className="size-3.5 text-muted-foreground"
+                                  aria-hidden
+                                />
+                              )}
+                              {reply.status === "running" ? (
+                                <span
+                                  className="absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full bg-info ring-1 ring-card"
+                                  aria-hidden="true"
+                                />
+                              ) : null}
+                            </span>
+                            {reply.pass > 0 ? (
+                              <span className="shrink-0 text-2xs text-muted-foreground/75">
+                                <span aria-hidden="true">↳</span>
+                                {reply.replyTo ? (
+                                  <span className="sr-only">
+                                    {gt`Replying to ${{ name: reply.replyTo }}`}
+                                  </span>
+                                ) : null}
                               </span>
                             ) : null}
-                          </span>
-                        ) : null}
-                        <span className="shrink-0 font-medium text-foreground/85">
-                          {reply.memberName}
-                        </span>
-                        <span
-                          className="min-w-0 flex-1 truncate text-2xs text-muted-foreground"
-                          dir="auto"
-                        >
-                          {reply.preview || (reply.status === "running" ? gt`Replying…` : "")}
-                        </span>
-                      </button>
-                    );
-                  })}
+                            <span className="shrink-0 font-medium text-foreground/85">
+                              {reply.memberName}
+                            </span>
+                            <span
+                              className="min-w-0 flex-1 truncate text-2xs text-muted-foreground"
+                              dir="auto"
+                            >
+                              {reply.preview || (reply.status === "running" ? gt`Replying…` : "")}
+                            </span>
+                          </button>
+                        );
+                      })
+                    : null}
                 </div>
               ) : null}
             </li>

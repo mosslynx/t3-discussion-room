@@ -8644,7 +8644,9 @@
   "b80b9f86f2172c46": "Wszystkie projekty",
   "7f1ecb85ce32596b": "Nie udało się skopiować gałęzi",
   "373e4ba119612e4e": "Nie udało się skopiować identyfikatora wątku",
+  "61a91667dac749f3": "Nie udało się zakończyć dyskusji",
   "dc4d89cd58c54576": "Open discussion",
+  "e0412b3b09739c82": "Zakończ dyskusję",
   "fbe473ce58e6472f": "New discussion",
   "98fc8937fe327596": "Tytuł wątku nie może być pusty",
   "44d341907571bd4f": "Nie udało się zmienić nazwy wątku",
@@ -23087,6 +23089,8 @@
   "18600b36873c0a35": "Strona główna T3 Code",
   "44961d41ac4f3082": "Paused",
   "19260ff11f9d169d": "Ended",
+  "cf13d0e1cf6e10e4": "Zakończ dyskusję",
+  "21dba98e78c1594c": "Zakończ",
   "aba2fe3ecdb4e1ed": [
     [
       "count",
@@ -25417,6 +25421,31 @@
   "ad2259a105795a6e": "Otwarte rozbieżności",
   "34e5969cf61a21ca": "Wymaga Twojej decyzji",
   "c860642c09ac24ae": ["Podsumował: ", ["name"]],
+  "b054c18cc35b9d82": "Zwiń",
+  "ea014407cf9b2de7": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Pokaż jeszcze ", ["count"], " wniosek"],
+        "few": ["Pokaż jeszcze ", ["count"], " wnioski"],
+        "many": ["Pokaż jeszcze ", ["count"], " wniosków"],
+        "other": ["Pokaż jeszcze ", ["count"], " wniosku"]
+      }
+    ]
+  ],
+  "fc50637f578badca": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Pokaż jeszcze ", ["count"], " decyzję"],
+        "few": ["Pokaż jeszcze ", ["count"], " decyzje"],
+        "many": ["Pokaż jeszcze ", ["count"], " decyzji"],
+        "other": ["Pokaż jeszcze ", ["count"], " decyzji"]
+      }
+    ]
+  ],
   "9b589458336933ad": "Podsumuj za pomocą",
   "716169708ce840af": "Podsumowywanie tej rundy…",
   "93a2051f64d38694": "Łączenie ustaleń, rozbieżności i otwartych decyzji…",
@@ -25552,14 +25581,7 @@
   "df710099cd971a14": "Pick 1 member for a private chat, or 2+ for a group.",
   "5eb8fa8d9104953c": "Base commit",
   "758112b3630fe46a": "Main room (Public discussion)",
-  "8f1cdb2c08b86ff5": [
-    "No side chats yet. Use ",
-    {
-      "i": 1,
-      "v": "v"
-    },
-    " to start a private or group chat."
-  ],
+  "e63372680161356f": "Brak czatów bocznych",
   "aadef200ee4bf417": "Matches in other views:",
   "a27568d6bdc63be2": "Question only",
   "36d74c277e0d004a": [["_gt_1"], " replies shared publicly"],
