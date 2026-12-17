@@ -220,7 +220,7 @@ export function DiscussionRoundSummaryCard({
             <Button
               size="xs"
               variant="outline"
-              disabled={busy}
+              disabled={busy || audienceMembers.length === 0}
               onClick={() => onSummarize(defaultMemberIndex)}
             >
               <RefreshCwIcon />
@@ -315,25 +315,32 @@ export function DiscussionRoundSummaryCard({
             {copied ? <CheckIcon /> : <CopyIcon />}
             {copied ? gt`Copied` : gt`Copy`}
           </Button>
-          {canSummarize && onSummarize && audienceMembers.length > 0 ? (
-            <Popover open={resummarizeOpen} onOpenChange={setResummarizeOpen}>
-              <PopoverTrigger render={<Button size="xs" variant="ghost-muted" disabled={busy} />}>
+          {canSummarize && onSummarize ? (
+            audienceMembers.length > 0 ? (
+              <Popover open={resummarizeOpen} onOpenChange={setResummarizeOpen}>
+                <PopoverTrigger render={<Button size="xs" variant="ghost-muted" disabled={busy} />}>
+                  <RefreshCwIcon />
+                  <T>Re-summarize</T>
+                </PopoverTrigger>
+                <PopoverPopup side="bottom" align="end" padding="compact">
+                  <DiscussionSummaryMemberList
+                    audienceMembers={audienceMembers}
+                    members={members}
+                    providers={providers}
+                    activeMember={summary.member}
+                    onSelect={(memberIndex) => {
+                      setResummarizeOpen(false);
+                      onSummarize(memberIndex);
+                    }}
+                  />
+                </PopoverPopup>
+              </Popover>
+            ) : (
+              <Button size="xs" variant="ghost-muted" disabled>
                 <RefreshCwIcon />
                 <T>Re-summarize</T>
-              </PopoverTrigger>
-              <PopoverPopup side="bottom" align="end" padding="compact">
-                <DiscussionSummaryMemberList
-                  audienceMembers={audienceMembers}
-                  members={members}
-                  providers={providers}
-                  activeMember={summary.member}
-                  onSelect={(memberIndex) => {
-                    setResummarizeOpen(false);
-                    onSummarize(memberIndex);
-                  }}
-                />
-              </PopoverPopup>
-            </Popover>
+              </Button>
+            )
           ) : null}
         </div>
       </div>

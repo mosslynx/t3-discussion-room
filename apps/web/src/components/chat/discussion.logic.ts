@@ -21,6 +21,7 @@ import {
   discussionReplyStep,
   discussionSummaryStep,
   discussionProjectTag,
+  resolveDiscussionRoster,
   EnvironmentId,
   ProjectId,
   ThreadId,
@@ -77,6 +78,20 @@ export function discussionInput(
         ? participants
         : participants.map(({ name, instanceId, model }) => ({ name, instanceId, model })),
   };
+}
+
+export function nextDiscussionMemberName(
+  existingMembers: ReadonlyArray<{ readonly name: string }>,
+  instanceId: string,
+  names: ReadonlyMap<string, string>,
+): string {
+  const base = names.get(instanceId)?.trim() || instanceId;
+  const used = new Set(existingMembers.map((member) => member.name.trim().toLowerCase()));
+  let candidate = base;
+  for (let n = 2; used.has(candidate.toLowerCase()); n += 1) {
+    candidate = `${base} (${n})`;
+  }
+  return candidate;
 }
 
 export function discussionMembers(
@@ -172,6 +187,7 @@ export function discussionDisplayTitle(title: string, maxChars = 48): string {
 const decodeMessage = Schema.decodeUnknownOption(DiscussionMessage);
 export function discussionTimeline(input: DiscussionInput, steps: ReadonlyArray<WorkflowStep>) {
   if (!input.chat) return [];
+  const roster = resolveDiscussionRoster(input.participants, steps);
   const byName = new Map(steps.map((step) => [step.name, step]));
   const messages: DiscussionMessage[] = [
     {
@@ -195,10 +211,16 @@ export function discussionTimeline(input: DiscussionInput, steps: ReadonlyArray<
     };
     const replies = message.shareOnly ? [] : message.recipients.map((member) => reply(member, 0));
     if (message.automatic) {
+      const turnMemberCount =
+        message.members?.length ?? Math.max(roster.participants.length, message.models.length);
       for (let pass = 1; pass <= (message.followUps ?? DISCUSSION_FOLLOW_UPS); pass++) {
-        const member = input.participants.findIndex((_, index) =>
-          byName.has(discussionReplyStep(turn, pass, index)),
-        );
+        let member = -1;
+        for (let index = 0; index < turnMemberCount; index += 1) {
+          if (byName.has(discussionReplyStep(turn, pass, index))) {
+            member = index;
+            break;
+          }
+        }
         if (member < 0) break;
         const next = reply(member, pass);
         if (typeof next.step?.result !== "string" || next.step.result.trim() !== DISCUSSION_PASS)
@@ -431,8 +453,14 @@ export function discussionProcessCollapseDefault(input: {
 export function discussionDefaultSummaryMember(
   turnItem: DiscussionTimeline[number],
   memberCount: number,
+  removedMembers?: ReadonlySet<number>,
 ): number {
-  const audience = discussionAudienceOf(turnItem.message, memberCount);
+  const turnMemberCount =
+    turnItem.message.members?.length ?? (turnItem.message.models.length || memberCount);
+  const rawAudience = discussionAudienceOf(turnItem.message, turnMemberCount);
+  const audience = removedMembers
+    ? rawAudience.filter((index) => !removedMembers.has(index))
+    : rawAudience;
   for (let index = turnItem.replies.length - 1; index >= 0; index -= 1) {
     const reply = turnItem.replies[index]!;
     if (
@@ -519,7 +547,7 @@ export function discussionViewItems(
   audience: readonly number[] | null,
   members: number,
 ) {
-  const scope = audience === null ? "public" : audience.join(",");
+  const scope = audience === null ? "public" : [...audience].sort((a, b) => a - b).join(",");
   return timeline.filter(({ message }) => {
     if (audience === null)
       return (
@@ -578,10 +606,7 @@ export function discussionBranchSummaries(timeline: DiscussionTimeline, members:
   for (const { message } of timeline) {
     const scope = discussionScope(message, members);
     if (scope === "public") continue;
-    const audience =
-      message.visibility === "single"
-        ? message.recipients
-        : (message.audience ?? Array.from({ length: members }, (_, index) => index));
+    const audience = discussionAudienceOf(message, members);
     const branch = branches.get(scope);
     if (branch) branch.count++;
     else branches.set(scope, { audience: [...audience], count: 1 });
@@ -971,7 +996,7 @@ export function discussionSources(
                 id: name,
                 turn,
                 scope,
-                author: members[member]!.name,
+                author: members[member]?.name ?? "",
                 text: step.result,
                 files: [],
                 context: [],

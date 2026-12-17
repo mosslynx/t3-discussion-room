@@ -9,6 +9,7 @@ import {
   clampManagedRuntimeMode,
   discussionScope,
   PROVIDER_DISPLAY_NAMES,
+  resolveDiscussionRoster,
   ThreadId,
   type ChatAttachment,
   discussionMessageStep,
@@ -19,7 +20,7 @@ import {
   type WorkflowRunDetail,
 } from "@t3tools/contracts";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react";
-import { ArrowUpIcon, CircleAlertIcon, Clock3Icon, XIcon } from "lucide-react";
+import { ArrowUpIcon, CircleAlertIcon, Clock3Icon, RotateCcwIcon, XIcon } from "lucide-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   dedupeProviderSkillsByName,
@@ -85,6 +86,7 @@ import {
   useDiscussionSidebarSlot,
 } from "../sidebar/discussionSidebarSlot";
 import { Button } from "../ui/button";
+import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { useSidebarMobile } from "../ui/sidebar";
 import { toastManager } from "../ui/toast";
 
@@ -132,6 +134,7 @@ import {
   discussionViewItems,
   formatDiscussionQueuedScope,
   formatDiscussionReplyToQuestion,
+  nextDiscussionMemberName,
   type DiscussionActiveMemberSummary,
   type DiscussionJumpTarget,
   type DiscussionMemberSummary,
@@ -175,6 +178,7 @@ export function DiscussionComposer({
   const settings = useEnvironmentSettings(environmentId);
   const managedPolicy = useManagedPolicy(environmentId);
   const input = data?.discussion;
+  const roster = input && data ? resolveDiscussionRoster(input.participants, data.steps) : null;
   const timeline = input && data ? discussionTimeline(input, data.steps) : [];
   const latest = timeline.at(-1)?.message;
   const run = data?.run;
@@ -193,6 +197,7 @@ export function DiscussionComposer({
     reportFailure: false,
   });
   const [busy, setBusy] = useState(false);
+  const [mutatingMembers, setMutatingMembers] = useState(false);
   const [endingDiscussion, setEndingDiscussion] = useState(false);
   const [submitted, setSubmitted] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -256,7 +261,7 @@ export function DiscussionComposer({
   );
   // Instance labels can be account emails. Meeting authors also appear in other providers' prompts.
   const names = new Map(
-    entries.map(
+    providers.map(
       ({ instanceId, displayName, driverKind }) =>
         [
           instanceId,
@@ -266,12 +271,8 @@ export function DiscussionComposer({
         ] as const,
     ),
   );
-  const [selections, setSelections] = useState<ReadonlyArray<ModelSelection>>(() => {
-    if (input)
-      return input.participants.map(({ instanceId }, index) => ({
-        instanceId,
-        ...latest!.models[index]!,
-      }));
+  const [draftSelections, setDraftSelections] = useState<ReadonlyArray<ModelSelection>>(() => {
+    if (input) return [];
     const initial = draft?.multipleModelSelections ?? (draft ? [draft.selectedModelSelection] : []);
     return initial.filter((item) =>
       options
@@ -279,7 +280,47 @@ export function DiscussionComposer({
         ?.some((model) => !model.isUnavailable && model.slug === item.model),
     );
   });
-  const members = input?.participants ?? discussionMembers(selections, names);
+  const [memberSelectionOverrides, setMemberSelectionOverrides] = useState<
+    ReadonlyMap<number, ModelSelection>
+  >(() => new Map());
+  const selections: ReadonlyArray<ModelSelection> = roster
+    ? roster.participants.map((participant, index) => {
+        const override = memberSelectionOverrides.get(index);
+        if (override) {
+          return {
+            instanceId: participant.instanceId,
+            model: override.model,
+            ...(override.options ? { options: override.options } : {}),
+          };
+        }
+        const latestModel = latest?.models[index];
+        if (latestModel) {
+          return {
+            instanceId: participant.instanceId,
+            model: latestModel.model,
+            ...(latestModel.options ? { options: latestModel.options } : {}),
+          };
+        }
+        return {
+          instanceId: participant.instanceId,
+          model: participant.model,
+          ...(participant.options ? { options: participant.options } : {}),
+        };
+      })
+    : draftSelections;
+  const members = roster?.participants ?? discussionMembers(draftSelections, names);
+  const removedMembers = roster?.removedMembers ?? [];
+  const removedMemberSet = new Set(removedMembers);
+  const activeMemberIndices = roster?.activeMembers ?? members.map((_, index) => index);
+  const activeSelections = selections.filter((_, index) => !removedMemberSet.has(index));
+  const eligible = audience ?? activeMemberIndices;
+  const removedInAudience = audience ? audience.filter((index) => removedMemberSet.has(index)) : [];
+  const activeEligible = eligible.filter((index) => !removedMemberSet.has(index));
+  const canUseMultiMemberModes = !input || eligible.length >= 2;
+  const effectiveResponse: ResponseMode =
+    input && eligible.length < 2 && (response === "independent" || response === "free")
+      ? "normal"
+      : response;
   const labels = {
     single: gt`Private chat`,
     independent: gt`Independent answers`,
@@ -289,7 +330,7 @@ export function DiscussionComposer({
   const sources = discussionSources(timeline, members);
   const sharePreview = sources.filter((source) => shares.includes(source.id));
   const mode =
-    response === "independent"
+    effectiveResponse === "independent"
       ? "independent"
       : audience === null
         ? "public"
@@ -301,7 +342,7 @@ export function DiscussionComposer({
     !input && audience
       ? audience.map((i) => selections[i]?.instanceId + "-" + selections[i]?.model).join(",")
       : scope;
-  const draftKey = `meeting-${run?.runId ?? threadKey}-${draftScope}-${response === "independent" ? "independent" : "chat"}${shares.length ? "-share-" + shares.join(",") : ""}`;
+  const draftKey = `meeting-${run?.runId ?? threadKey}-${draftScope}-${effectiveResponse === "independent" ? "independent" : "chat"}${shares.length ? "-share-" + shares.join(",") : ""}`;
   const target = scopeThreadRef(environmentId, ThreadId.make(draftKey));
   const currentDraft = useComposerThreadDraft(target);
   const scopedTimeline = discussionViewItems(timeline, audience, members.length);
@@ -335,7 +376,7 @@ export function DiscussionComposer({
     environmentId,
     draftRuntimeModeLimitsInstance(
       undefined,
-      selections.length ? selections : entries.length ? entries : null,
+      activeSelections.length ? activeSelections : entries.length ? entries : null,
     ),
     gitCwd,
   );
@@ -345,7 +386,7 @@ export function DiscussionComposer({
       runtimeMode,
       draftSupportedRuntimeModes(
         undefined,
-        selections.length ? selections : entries.length ? entries : null,
+        activeSelections.length ? activeSelections : entries.length ? entries : null,
         providers.map((item) => item.snapshot),
       ),
     );
@@ -361,10 +402,10 @@ export function DiscussionComposer({
   const runtimeModeCeilingDenial = runtimeModeDenial(managedPolicy, compatibleRuntimeMode, m);
   const question = currentDraft.prompt;
   const mentioned = discussionMentions(question, members);
-  const eligible = audience ?? members.map((_, index) => index);
-  const speakers = [...new Set([...addressed, ...(mentioned ?? [])])];
-  const recipients = response === "share" || !speakers.length ? eligible : speakers;
-  const automatic = response === "free" && (mode === "public" || mode === "group");
+  const effectiveAddressed = addressed.filter((index) => activeEligible.includes(index));
+  const speakers = [...new Set([...effectiveAddressed, ...(mentioned ?? [])])];
+  const recipients = effectiveResponse === "share" || !speakers.length ? eligible : speakers;
+  const automatic = effectiveResponse === "free" && (mode === "public" || mode === "group");
   const skillLists = members.map(({ instanceId }) => {
     const provider = entries.find((item) => item.instanceId === instanceId);
     return provider ? resolveProviderSkillsForCwd(provider.snapshot, gitCwd) : [];
@@ -380,22 +421,59 @@ export function DiscussionComposer({
         .filter((i) => !skillLists[i]?.some((s) => s.name === skill.name))
         .map((i) => `${members[i]?.name} · ${skill.name}`),
     );
+  const fallbackActiveIndex = activeEligible[0] ?? activeMemberIndices[0] ?? 0;
+  const resolvedActive =
+    active >= 0 && active < selections.length && !removedMemberSet.has(active)
+      ? active
+      : fallbackActiveIndex;
   const oneModel = picker === "model" || mode === "single";
-  const targetIndex = picker !== "model" && oneModel ? (recipients[0] ?? active) : active;
+  const targetIndex =
+    picker !== "model" && oneModel ? (recipients[0] ?? resolvedActive) : resolvedActive;
   const selected = selections[targetIndex];
   const entry = entries.find((item) => item.instanceId === selected?.instanceId);
   const currentId = selected?.instanceId ?? entries[0]?.instanceId;
+  const canManageMembers = !input
+    ? !busy
+    : ready &&
+      !ended &&
+      !busy &&
+      !queuedDiscussion &&
+      canUpdate &&
+      run?.status !== "paused" &&
+      !mutatingMembers;
+  const memberManageDisabledReason = !input
+    ? busy
+      ? gt`Wait for the current round to finish before changing members`
+      : null
+    : canManageMembers
+      ? null
+      : ended
+        ? gt`This discussion has ended`
+        : run?.status === "paused"
+          ? gt`This discussion is paused`
+          : !canUpdate
+            ? gt`You don’t have permission to update this discussion.`
+            : mutatingMembers
+              ? gt`Updating members…`
+              : gt`Wait for the current round to finish before changing members`;
+  const updateMemberSelection = (index: number, next: ModelSelection) => {
+    if (roster) {
+      setMemberSelectionOverrides((previous) => new Map(previous).set(index, next));
+      return;
+    }
+    setDraftSelections((previous) => previous.map((item, i) => (i === index ? next : item)));
+  };
   const toggle = (instanceId: ProviderInstanceId, model: string) => {
     if (input || audience !== null) return;
-    const next = toggleDiscussionModel(selections, { instanceId, model });
-    setSelections(next);
+    const next = toggleDiscussionModel(draftSelections, { instanceId, model });
+    setDraftSelections(next);
     setActive(Math.max(0, next.length - 1));
     setAddressed([]);
     setShares([]);
   };
   const choose = (instanceId: ProviderInstanceId, model: string) => {
     if (!editingMember) {
-      const index = selections.findIndex(
+      const index = draftSelections.findIndex(
         (item) => item.instanceId === instanceId && item.model === model,
       );
       if (index === -1) toggle(instanceId, model);
@@ -403,45 +481,164 @@ export function DiscussionComposer({
       return;
     }
     const match = selections.findIndex(
-      (item) => item.instanceId === instanceId && item.model === model,
+      (item, index) =>
+        !removedMemberSet.has(index) && item.instanceId === instanceId && item.model === model,
     );
     const target =
       !oneModel && match !== -1
         ? match
-        : instanceId === currentId
+        : instanceId === currentId && !removedMemberSet.has(targetIndex)
           ? targetIndex
-          : selections.findIndex((item) => item.instanceId === instanceId);
+          : selections.findIndex(
+              (item, index) => !removedMemberSet.has(index) && item.instanceId === instanceId,
+            );
     if (target < 0) return;
     if (!oneModel) setActive(target);
-    if (model !== selections[target]?.model)
-      setSelections(selections.map((item, i) => (i === target ? { instanceId, model } : item)));
+    if (model !== selections[target]?.model) {
+      updateMemberSelection(target, { instanceId, model });
+    }
   };
   const handleMemberModelChange = (index: number, model: string) => {
-    setSelections((previous) => {
-      const current = previous[index];
-      if (!current || model === current.model) return previous;
-      return previous.map((item, i) =>
-        i === index ? { instanceId: item.instanceId, model } : item,
-      );
-    });
+    const current = selections[index];
+    if (!current || model === current.model) return;
+    updateMemberSelection(index, { instanceId: current.instanceId, model });
   };
   const handleMemberModelOptionsChange = (
     index: number,
     nextOptions: ModelSelection["options"],
   ) => {
-    setSelections((previous) => {
-      if (!previous[index]) return previous;
-      return previous.map((selection, i) =>
-        i === index
-          ? {
-              instanceId: selection.instanceId,
-              model: selection.model,
-              ...(nextOptions ? { options: nextOptions } : {}),
-            }
-          : selection,
-      );
+    const current = selections[index];
+    if (!current) return;
+    updateMemberSelection(index, {
+      instanceId: current.instanceId,
+      model: current.model,
+      ...(nextOptions ? { options: nextOptions } : {}),
     });
   };
+  const handleAddMember = async (instanceId: ProviderInstanceId, model: string) => {
+    if (!input) {
+      if (busy) return;
+      const next = [...draftSelections, { instanceId, model }];
+      setDraftSelections(next);
+      setActive(next.length - 1);
+      setAddressed([]);
+      setShares([]);
+      return;
+    }
+    if (!run || !canManageMembers) return;
+    const name = nextDiscussionMemberName(members, instanceId, names);
+    setMutatingMembers(true);
+    setError(null);
+    const result = await update({
+      environmentId,
+      input: {
+        runId: run.runId,
+        turn,
+        action: { _tag: "addMember", participant: { name, instanceId, model } },
+      },
+    });
+    setMutatingMembers(false);
+    if (result._tag === "Failure") {
+      if (!isAtomCommandInterrupted(result)) {
+        const failureMessage = formatEnvironmentQueryError(result.cause, m);
+        setError(failureMessage);
+        toastManager.add({
+          type: "error",
+          title: gt`Could not add member`,
+          description: failureMessage,
+        });
+      }
+      return;
+    }
+    refresh();
+  };
+  const handleRemoveMember = async (index: number) => {
+    if (!input) {
+      if (busy || index < 0 || index >= draftSelections.length) return;
+      const next = draftSelections.filter((_, i) => i !== index);
+      setDraftSelections(next);
+      setActive((current) =>
+        next.length === 0
+          ? 0
+          : current === index
+            ? Math.max(0, Math.min(index, next.length - 1))
+            : current > index
+              ? current - 1
+              : current,
+      );
+      setAddressed((previous) =>
+        previous.flatMap((i) => (i === index ? [] : [i > index ? i - 1 : i])),
+      );
+      if (audience !== null) {
+        const nextAudience = audience.flatMap((i) => (i === index ? [] : [i > index ? i - 1 : i]));
+        setAudience(
+          nextAudience.length === 0 || nextAudience.length === next.length ? null : nextAudience,
+        );
+      }
+      setShares([]);
+      return;
+    }
+    if (!run || !canManageMembers || activeMemberIndices.length < 2) return;
+    setMutatingMembers(true);
+    setError(null);
+    const result = await update({
+      environmentId,
+      input: {
+        runId: run.runId,
+        turn,
+        action: { _tag: "removeMember", member: index },
+      },
+    });
+    setMutatingMembers(false);
+    if (result._tag === "Failure") {
+      if (!isAtomCommandInterrupted(result)) {
+        const failureMessage = formatEnvironmentQueryError(result.cause, m);
+        setError(failureMessage);
+        toastManager.add({
+          type: "error",
+          title: gt`Could not remove member`,
+          description: failureMessage,
+        });
+      }
+      return;
+    }
+    setAddressed((previous) => previous.filter((i) => i !== index));
+    refresh();
+  };
+  const handleRestoreMembers = async (indices: ReadonlyArray<number>) => {
+    if (!run || !canManageMembers || indices.length === 0) return;
+    setMutatingMembers(true);
+    setError(null);
+    let restoredAny = false;
+    for (const index of indices) {
+      const result = await update({
+        environmentId,
+        input: {
+          runId: run.runId,
+          turn,
+          action: { _tag: "restoreMember", member: index },
+        },
+      });
+      if (result._tag === "Failure") {
+        if (!isAtomCommandInterrupted(result)) {
+          const failureMessage = formatEnvironmentQueryError(result.cause, m);
+          setError(failureMessage);
+          toastManager.add({
+            type: "error",
+            title: gt`Could not restore member`,
+            description: failureMessage,
+          });
+        }
+        break;
+      }
+      restoredAny = true;
+    }
+    setMutatingMembers(false);
+    if (restoredAny) {
+      refresh();
+    }
+  };
+  const handleRestoreMember = (index: number) => handleRestoreMembers([index]);
   const changeAudience = (value: Audience, next: ResponseMode = response) => {
     const resolvedResponse: ResponseMode =
       value?.length === 1 && next !== "share" ? "normal" : next;
@@ -478,10 +675,12 @@ export function DiscussionComposer({
     }));
   };
   const address = (index: number) => {
-    if (!eligible.includes(index)) return;
+    if (!activeEligible.includes(index)) return;
     setActive(index);
     setAddressed(
-      addressed.includes(index) ? addressed.filter((i) => i !== index) : [...addressed, index],
+      effectiveAddressed.includes(index)
+        ? effectiveAddressed.filter((i) => i !== index)
+        : [...effectiveAddressed, index],
     );
   };
   const canStop = !!run && !ended && !ready && !busy && canUpdate && turn > 0;
@@ -526,7 +725,8 @@ export function DiscussionComposer({
     !canStop &&
     !busy &&
     compactingMemberIndices.size === 0;
-  const sideChatCommandAvailable = members.length >= 2 && !discussionHasNonPromptContent;
+  const canStartSideChat = activeMemberIndices.length >= 2;
+  const sideChatCommandAvailable = canStartSideChat && !discussionHasNonPromptContent;
   const localCommandDraft =
     !discussionHasNonPromptContent &&
     ((discussionUsageLimitsCommand !== undefined && isUsageLimitsCommand(question)) ||
@@ -534,12 +734,12 @@ export function DiscussionComposer({
       (privateCompactEnabled && /^\s*\/compact\s*$/i.test(question)));
   const unavailable = selections.some(
     ({ instanceId, model }, i) =>
-      (!input || recipients.includes(i) || (automatic && eligible.includes(i))) &&
+      (!input || recipients.includes(i) || (automatic && activeEligible.includes(i))) &&
       !options.get(instanceId)?.some((item) => item.slug === model && !item.isUnavailable),
   );
-  const blocked = recipients.some((i) => !eligible.includes(i))
+  const blocked = recipients.some((i) => !activeEligible.includes(i))
     ? gt`Choose speakers within the audience.`
-    : unsupported.length && response !== "share"
+    : unsupported.length && effectiveResponse !== "share"
       ? gt`Skill unavailable for ${{ members: unsupported.join(", ") }}`
       : referencedThreadContexts(currentDraft).length || currentDraft.environmentContexts.length
         ? gt`Share selected text instead of linking another thread.`
@@ -841,6 +1041,7 @@ export function DiscussionComposer({
     }
     if (
       busy ||
+      removedInAudience.length > 0 ||
       !(ready || canStop) ||
       blocked ||
       !available ||
@@ -949,7 +1150,7 @@ export function DiscussionComposer({
       })),
     });
     const autoSummarizeMember =
-      recipients.find((index) => eligible.includes(index)) ?? audience?.[0] ?? 0;
+      recipients.find((index) => activeEligible.includes(index)) ?? activeEligible[0] ?? 0;
     const routing = {
       visibility: mode,
       recipients,
@@ -958,7 +1159,7 @@ export function DiscussionComposer({
       quotes: [],
       ...(audience ? { audience } : {}),
       ...(shares.length ? { shares } : {}),
-      ...(response === "share" ? { shareOnly: true } : {}),
+      ...(effectiveResponse === "share" ? { shareOnly: true } : {}),
       ...(automatic ? { followUps } : {}),
       ...(automatic && autoSummarize ? { autoSummarize: autoSummarizeMember } : {}),
       ...(mode === "independent" && effectiveIncludeHistory ? { includeHistory: true } : {}),
@@ -1016,6 +1217,9 @@ export function DiscussionComposer({
     run.status !== "paused" &&
     ready &&
     !busy &&
+    !mutatingMembers &&
+    removedInAudience.length === 0 &&
+    activeEligible.length >= 2 &&
     canUpdate &&
     available !== false &&
     !queuedDiscussion &&
@@ -1059,7 +1263,7 @@ export function DiscussionComposer({
   };
   const continueOpenFloor = async (turnItem: DiscussionTimeline[number]) => {
     if (!canContinue || !run) return;
-    const continueEligible = audience ?? members.map((_, index) => index);
+    const continueEligible = activeEligible;
     if (continueEligible.length < 2) return;
     const continueFollowUps = turnItem.message.followUps ?? followUps;
     const continueMessage: DiscussionMessage = {
@@ -1215,18 +1419,8 @@ export function DiscussionComposer({
           model: selected.model,
           modelOptions: selected.options,
           allowPromptInjectedEffort: false,
-          onModelOptionsChange: (options: ModelSelection["options"]) =>
-            setSelections(
-              selections.map((selection, i) =>
-                i === targetIndex
-                  ? {
-                      instanceId: selection.instanceId,
-                      model: selection.model,
-                      ...(options ? { options } : {}),
-                    }
-                  : selection,
-              ),
-            ),
+          onModelOptionsChange: (nextOptions: ModelSelection["options"]) =>
+            handleMemberModelOptionsChange(targetIndex, nextOptions),
         }
       : null;
 
@@ -1252,11 +1446,9 @@ export function DiscussionComposer({
           }))}
           recipients={recipients}
           disabled={busy}
-          mentioned={!!mentioned?.length || response === "share"}
-          allowed={eligible}
-          onRemove={
-            input || audience ? undefined : ({ instanceId, model }) => toggle(instanceId, model)
-          }
+          mentioned={!!mentioned?.length || effectiveResponse === "share"}
+          allowed={activeEligible}
+          onRemove={input || audience ? undefined : (index) => void handleRemoveMember(index)}
           onAddress={address}
           onModel={(index) => {
             setActive(index);
@@ -1303,23 +1495,28 @@ export function DiscussionComposer({
               ? visibleProviders.filter((item) => item.instanceId === currentId)
               : input || audience
                 ? visibleProviders.filter((item) =>
-                    members.some((member) => member.instanceId === item.instanceId),
+                    activeEligible.some((index) => members[index]?.instanceId === item.instanceId),
                   )
                 : visibleProviders
           }
           modelOptionsByInstance={pickerOptions}
           lockedProvider={null}
-          {...(!oneModel && selections.length > 1
+          {...(!oneModel && activeEligible.length > 1
             ? {
-                selectedModels:
-                  audience && audience.length > 1
-                    ? selections.filter((_, index) => eligible.includes(index))
-                    : selections,
+                selectedModels: selections.filter((_, index) => activeEligible.includes(index)),
               }
             : {})}
           {...(!editingMember ? { onToggleModel: toggle } : {})}
           {...(input && mode !== "single"
-            ? { triggerLabel: gt`${{ count: eligible.length }} models` }
+            ? {
+                triggerLabel: gt`${plural(
+                  { count: activeEligible.length },
+                  {
+                    one: part`${{ count: activeEligible.length }} model`,
+                    other: part`${{ count: activeEligible.length }} models`,
+                  },
+                )}`,
+              }
             : {})}
           open={picker !== null}
           onOpenChange={(open) => setPicker(open ? "members" : null)}
@@ -1416,6 +1613,7 @@ export function DiscussionComposer({
           anchor={sharing}
           sources={sources}
           members={members}
+          activeMemberIndices={activeMemberIndices}
           followUps={followUps}
           onFollowUpsChange={setFollowUps}
           autoSummarize={autoSummarize}
@@ -1424,9 +1622,10 @@ export function DiscussionComposer({
           onConfirm={chooseShare}
         />
       ) : null}
-      {sideChatPickerOpen && members.length >= 2 ? (
+      {sideChatPickerOpen && canStartSideChat ? (
         <DiscussionSideChatDialog
           members={members}
+          activeMemberIndices={activeMemberIndices}
           providers={providers}
           onCancel={() => {
             if (pendingSideChatPrompt.trim().length > 0) {
@@ -1481,7 +1680,7 @@ export function DiscussionComposer({
           onQuote={(ids) => chooseShare(ids, null, "normal")}
           onReply={(index, sourceId) => {
             changeAudience([index], "normal");
-            if (sourceId) setShares([sourceId]);
+            if (sourceId && !removedMemberSet.has(index)) setShares([sourceId]);
           }}
           onSummarize={
             canUpdate && !ended && run?.status !== "paused"
@@ -1491,11 +1690,16 @@ export function DiscussionComposer({
           onContinueOpenFloor={
             canContinue ? (turnItem) => void continueOpenFloor(turnItem) : undefined
           }
-          onUseDecision={!ended && run?.status !== "paused" ? handleUseDecision : undefined}
+          onUseDecision={
+            !ended && run?.status !== "paused" && removedInAudience.length === 0
+              ? handleUseDecision
+              : undefined
+          }
           draftPrompt={currentDraft.prompt}
           canContinue={canContinue}
           summarizingTurns={summarizingTurns}
           audience={audience}
+          removedMembers={removedMembers}
           onViewAudience={(value) => changeAudience(value)}
           findOpen={findOpen && !!run}
           findQuery={findQuery}
@@ -1552,6 +1756,48 @@ export function DiscussionComposer({
             <span role="status">{run?.detail ?? gt`Stopped`}</span>
           </div>
         </div>
+      ) : removedInAudience.length > 0 ? (
+        <div className="chat-composer-lane w-full shrink-0">
+          <div className="mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) flex-wrap items-center justify-between gap-3 py-4 text-sm text-muted-foreground">
+            <span role="status" className="min-w-0 flex-1 truncate">
+              {removedInAudience.length === 1
+                ? gt`${{ name: members[removedInAudience[0]!]?.name ?? "" }} was removed from this discussion`
+                : gt`Removed members in this group: ${{
+                    names: removedInAudience
+                      .map((index) => members[index]?.name)
+                      .filter(Boolean)
+                      .join(", "),
+                  }}`}
+            </span>
+            <SharedTooltipTrigger
+              render={
+                <span className="inline-flex shrink-0">
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={!canManageMembers}
+                    onClick={() => void handleRestoreMembers(removedInAudience)}
+                  >
+                    <RotateCcwIcon aria-hidden />
+                    {removedInAudience.length === 1 ? (
+                      <T>Restore to reply</T>
+                    ) : (
+                      <T>Restore members</T>
+                    )}
+                  </Button>
+                </span>
+              }
+              label={
+                !canManageMembers && memberManageDisabledReason
+                  ? memberManageDisabledReason
+                  : removedInAudience.length === 1
+                    ? gt`Restore ${{ name: members[removedInAudience[0]!]?.name ?? "" }} to discussion`
+                    : gt`Restore removed members to discussion`
+              }
+              side="top"
+            />
+          </div>
+        </div>
       ) : (
         <>
           {/* oxlint-disable-next-line t3code/require-centered-scroll-gutter -- empty composer uses the requested centered, scrollable draft layout */}
@@ -1590,7 +1836,7 @@ export function DiscussionComposer({
               <DiscussionModeBar
                 audience={audience}
                 members={members}
-                response={response}
+                response={effectiveResponse}
                 followUps={followUps}
                 autoSummarize={autoSummarize}
                 includeHistory={includeHistory}
@@ -1598,12 +1844,14 @@ export function DiscussionComposer({
                 sharesCount={shares.length}
                 speakers={speakers}
                 disabled={busy}
+                canUseMultiMemberModes={canUseMultiMemberModes}
                 onSelectGroup={() => {
-                  if (response === "normal" || response === "free") return;
-                  setResponse(lastGroupResponse);
+                  if (effectiveResponse === "normal" || effectiveResponse === "free") return;
+                  setResponse(canUseMultiMemberModes ? lastGroupResponse : "normal");
                   setError(null);
                 }}
                 onSelectIndependent={() => {
+                  if (!canUseMultiMemberModes) return;
                   setResponse("independent");
                   setError(null);
                 }}
@@ -1613,6 +1861,7 @@ export function DiscussionComposer({
                   setError(null);
                 }}
                 onSelectFollowUps={(count) => {
+                  if (!canUseMultiMemberModes) return;
                   setFollowUps(count);
                   setResponse("free");
                   setLastGroupResponse("free");
@@ -1621,7 +1870,7 @@ export function DiscussionComposer({
                 onAutoSummarizeChange={setAutoSummarize}
                 onIncludeHistoryChange={setIncludeHistory}
                 onToggleShareOnly={() => {
-                  setResponse(response === "share" ? "normal" : "share");
+                  setResponse(effectiveResponse === "share" ? "normal" : "share");
                   setError(null);
                 }}
               />
@@ -1745,7 +1994,7 @@ export function DiscussionComposer({
                           void compactMember(privateCompactTarget);
                         }
                       },
-                      sideChatAvailable: members.length >= 2,
+                      sideChatAvailable: canStartSideChat,
                       sideChatDisabledReason: null,
                       onFreshSession: undefined,
                       onUsageLimitsCommand: discussionUsageLimitsCommand,
@@ -1786,7 +2035,7 @@ export function DiscussionComposer({
                             (row) =>
                               discussionScope(row.message, members.length) === scope &&
                               (row.message.visibility === "independent") ===
-                                (response === "independent") &&
+                                (effectiveResponse === "independent") &&
                               !row.message.materials,
                           )
                           .map(({ turn, message }) => ({
@@ -1798,7 +2047,7 @@ export function DiscussionComposer({
                       }),
                       discussion: {
                         controls: controlsBar,
-                        members: eligible.map((index) => ({
+                        members: activeEligible.map((index) => ({
                           index,
                           name: members[index]?.name ?? "",
                         })),
@@ -1808,13 +2057,12 @@ export function DiscussionComposer({
                           setAddressed((previous) => [...new Set([...previous, index])]);
                         },
                         onModel: () => setPicker("members"),
-                        onSideChat:
-                          members.length >= 2
-                            ? () => {
-                                setPendingSideChatPrompt("");
-                                setSideChatPickerOpen(true);
-                              }
-                            : undefined,
+                        onSideChat: canStartSideChat
+                          ? () => {
+                              setPendingSideChatPrompt("");
+                              setSideChatPickerOpen(true);
+                            }
+                          : undefined,
                         hasQueuedMessage: queuedDiscussion !== undefined,
                       },
                     })}
@@ -1847,8 +2095,10 @@ export function DiscussionComposer({
               baseRef={input?.baseRef ?? baseRef}
               workspace={workspaceHost}
               members={members}
+              removedMembers={removedMembers}
               selections={selections}
               providers={providers}
+              visibleProviders={visibleProviders}
               options={options}
               pickerOptions={pickerOptions}
               effortDisplay={settings.effortDisplay}
@@ -1857,11 +2107,17 @@ export function DiscussionComposer({
               activeTurn={activeTurn}
               onJumpToTarget={handleJumpToTarget}
               runActive={!!run && !ended}
-              canEditModels={!ended && !busy && run?.status !== "paused"}
+              isStarted={Boolean(input)}
+              canEditModels={!ended && !busy && !mutatingMembers && run?.status !== "paused"}
+              canManageMembers={canManageMembers}
+              memberManageDisabledReason={memberManageDisabledReason}
               audience={audience}
               onViewAudience={(value) => changeAudience(value)}
               onMemberModelChange={handleMemberModelChange}
               onMemberModelOptionsChange={handleMemberModelOptionsChange}
+              onAddMember={(instanceId, model) => void handleAddMember(instanceId, model)}
+              onRemoveMember={(index) => void handleRemoveMember(index)}
+              onRestoreMember={input ? (index) => void handleRestoreMember(index) : undefined}
               onOpenProviderSetup={onOpenProviderSetup}
               onChooseMembers={!input ? () => setPicker("members") : undefined}
               onCompactMember={

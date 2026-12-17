@@ -11,7 +11,9 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
+  discussionMemberStep,
   discussionProjectTag,
+  resolveDiscussionRoster,
   type DiscussionMessage,
   type ServerProvider,
   type WorkflowRun,
@@ -61,6 +63,7 @@ import {
   interleaveSidebarEntries,
   isDiscussionDecisionInDraft,
   mergeSidebarSearchResults,
+  nextDiscussionMemberName,
   parseDiscussionSearchParam,
   partitionSidebarDiscussions,
   resolveDiscussionCompareLayout,
@@ -2420,5 +2423,176 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
     expect(discussionPendingDecisions(timeline, clearedPublicSteps, input.participants)).toEqual([
       { turn: 1, scope: "0,1", audience: [0, 1], text: "Approve rollout window" },
     ]);
+  });
+
+  it("discovers follow-up replies from mid-discussion added members and handles dynamic roster helpers", () => {
+    const claudeId = ProviderInstanceId.make("claude");
+    const addedParticipant = {
+      name: "Claude",
+      instanceId: claudeId,
+      model: "claude-sonnet-4-6",
+    };
+    const twoMemberInput = discussionInput(
+      "project",
+      sha,
+      "Initial topic",
+      "chat",
+      [codex, agy],
+      names,
+    )!;
+    const expandedParticipants = [...twoMemberInput.participants, addedParticipant];
+    const expandedModels = expandedParticipants.map(({ model }) => ({ model }));
+
+    const steps: WorkflowStep[] = [
+      step("reply-0-0-0", "t0-codex", "Codex initial reply"),
+      step("reply-0-0-1", "t0-agy", "AGY initial reply"),
+      step(discussionMemberStep(0), null, { _tag: "add", participant: addedParticipant }),
+      step("message-1", null, {
+        visibility: "public",
+        recipients: [0, 1, 2],
+        automatic: true,
+        followUps: 3,
+        quotes: [],
+        question: "Open floor with newly added Claude",
+        models: expandedModels,
+        members: expandedParticipants,
+      }),
+      step("reply-1-0-0", "t1-codex", "Codex opens turn 1"),
+      step("reply-1-0-1", "t1-agy", "AGY responds on turn 1"),
+      step("reply-1-0-2", "t1-claude", "Claude joins turn 1"),
+      // Follow-up reply from newly added member index 2 (>= input.participants.length = 2)
+      step("reply-1-1-2", "t1-claude-fu", "Claude follow-up insight"),
+      step(discussionMemberStep(1), null, { _tag: "remove", member: 1 }),
+      step("message-2", null, {
+        visibility: "single",
+        audience: [1],
+        recipients: [1],
+        automatic: false,
+        quotes: [],
+        question: "Earlier private check with AGY",
+        models: expandedModels,
+        members: expandedParticipants,
+      }),
+      step("reply-2-0-1", "t2-agy-priv", "AGY private reply"),
+      step("message-3", null, {
+        visibility: "public",
+        recipients: [0, 2],
+        automatic: false,
+        quotes: [],
+        question: "Public turn after removing AGY",
+        models: expandedModels,
+        members: expandedParticipants,
+        removedMembers: [1],
+      }),
+      step("reply-3-0-0", "t3-codex", "Codex reply after removal"),
+      step("reply-3-0-2", "t3-claude", "Claude reply after removal"),
+    ];
+
+    const roster = resolveDiscussionRoster(twoMemberInput.participants, steps);
+    expect(roster.participants).toHaveLength(3);
+    expect(roster.activeMembers).toEqual([0, 2]);
+    expect(roster.removedMembers).toEqual([1]);
+
+    const timeline = discussionTimeline(
+      {
+        ...twoMemberInput,
+        chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+      },
+      steps,
+    );
+
+    // Follow-up reply from index 2 (Claude) must be discovered on turn 1.
+    expect(timeline[1]?.replies.map((reply) => `${reply.name}:${reply.member}`)).toEqual([
+      "reply-1-0-0:0",
+      "reply-1-0-1:1",
+      "reply-1-0-2:2",
+      "reply-1-1-2:2",
+    ]);
+
+    // Public view includes turn 3 even with removedMembers set; removed member's private branch stays visible.
+    expect(
+      discussionViewItems(timeline, null, roster.participants.length).map((t) => t.turn),
+    ).toEqual([0, 1, 3]);
+    expect(
+      discussionViewItems(timeline, [1], roster.participants.length).map((t) => t.turn),
+    ).toEqual([2]);
+    expect(discussionBranchSummaries(timeline, roster.participants.length)).toEqual([
+      { audience: [1], count: 1 },
+    ]);
+
+    const sources = discussionSources(timeline, roster.participants);
+    expect(sources.find((source) => source.id === "reply-1-1-2")).toMatchObject({
+      author: "Claude",
+      text: "Claude follow-up insight",
+      scope: "public",
+    });
+
+    const outline = discussionOutlineTurns(timeline, steps, roster.participants);
+    expect(outline[1]?.replies.map((reply) => reply.memberName)).toEqual([
+      "Codex",
+      "AGY",
+      "Claude",
+      "Claude",
+    ]);
+
+    const find = discussionFindResult(
+      timeline,
+      sources,
+      null,
+      roster.participants.length,
+      "follow-up insight",
+      steps,
+    );
+    expect(find.matches.map((match) => match.id)).toEqual(["reply-1-1-2"]);
+
+    const envId = EnvironmentId.make("env-1");
+    const summaries = discussionActiveMemberSummaries({
+      allTimeline: timeline,
+      audience: null,
+      participants: roster.participants,
+      selections: expandedParticipants.map(({ instanceId, model }) => ({ instanceId, model })),
+      discussionEnvironmentId: envId,
+      runActive: true,
+    });
+    expect(summaries.map((member) => `${member.index}:${member.name}:${member.status}`)).toEqual([
+      "0:Codex:completed",
+      "1:AGY:completed",
+      "2:Claude:completed",
+    ]);
+
+    // Default summary member skips removed members (e.g. turn 0 last responder AGY=1 is removed -> picks Codex=0).
+    const removedSet = new Set(roster.removedMembers);
+    expect(discussionDefaultSummaryMember(timeline[0]!, roster.participants.length)).toBe(1);
+    expect(
+      discussionDefaultSummaryMember(timeline[0]!, roster.participants.length, removedSet),
+    ).toBe(0);
+    // Turn 1 last responder is active Claude=2 -> picks 2.
+    expect(
+      discussionDefaultSummaryMember(timeline[1]!, roster.participants.length, removedSet),
+    ).toBe(2);
+  });
+
+  it("disambiguates new discussion member names case-insensitively across active and removed participants", () => {
+    const displayNames = new Map<string, string>([
+      [codex.instanceId, "Codex"],
+      [agy.instanceId, "Antigravity"],
+    ]);
+
+    expect(nextDiscussionMemberName([], codex.instanceId, displayNames)).toBe("Codex");
+    expect(nextDiscussionMemberName([{ name: "codex" }], codex.instanceId, displayNames)).toBe(
+      "Codex (2)",
+    );
+    // Still increments past names held by removed participants (caller passes full roster.participants).
+    expect(
+      nextDiscussionMemberName(
+        [{ name: "Codex" }, { name: "CODEX (2)" }, { name: "Antigravity" }],
+        codex.instanceId,
+        displayNames,
+      ),
+    ).toBe("Codex (3)");
+    // Falls back to instanceId when display name map has no entry.
+    expect(nextDiscussionMemberName([{ name: "custom-agent" }], "custom-agent", displayNames)).toBe(
+      "custom-agent (2)",
+    );
   });
 });

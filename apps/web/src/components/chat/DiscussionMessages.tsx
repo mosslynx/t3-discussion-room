@@ -5,6 +5,7 @@ import {
   type DiscussionMessage,
   discussionMessageStep,
   discussionSummaryStep,
+  resolveDiscussionRoster,
   type EnvironmentId,
   type ProviderInstanceId,
   type WorkflowStep,
@@ -196,6 +197,7 @@ export function DiscussionMessages({
   viewTimeline,
   allTimeline,
   audience,
+  removedMembers,
   onViewAudience,
   sources,
   onShare,
@@ -230,6 +232,7 @@ export function DiscussionMessages({
   viewTimeline: DiscussionTimeline;
   allTimeline: DiscussionTimeline;
   audience: Audience;
+  removedMembers?: ReadonlyArray<number> | undefined;
   onViewAudience: (audience: Audience) => void;
   sources: readonly DiscussionSource[];
   onShare: (source: DiscussionSource) => void;
@@ -401,7 +404,10 @@ export function DiscussionMessages({
   };
 
   useImperativeHandle(jumpToEnd, () => () => scrollToEnd(false));
-  const members = data.discussion!.participants;
+  const roster = resolveDiscussionRoster(data.discussion!.participants, data.steps);
+  const members = roster.participants;
+  const removedMemberSet = new Set(removedMembers ?? roster.removedMembers);
+  const activeMemberCount = members.length - removedMemberSet.size;
   const canReply = data.run.endedAt === null && !disabled;
   const latestTurnInView = viewTimeline.at(-1)?.turn ?? -1;
   const latestAllTurn = allTimeline.at(-1)?.turn ?? -1;
@@ -648,10 +654,10 @@ export function DiscussionMessages({
                 </Button>
                 <span className="min-w-0 truncate text-muted-foreground">
                   {gt`${plural(
-                    { count: members.length },
+                    { count: activeMemberCount },
                     {
-                      one: part`${{ count: members.length }} member`,
-                      other: part`${{ count: members.length }} members`,
+                      one: part`${{ count: activeMemberCount }} member`,
+                      other: part`${{ count: activeMemberCount }} members`,
                     },
                   )}`}
                   {roundProgressLabel ? ` · ${roundProgressLabel}` : null}
@@ -828,6 +834,11 @@ export function DiscussionMessages({
                                         <span className="font-medium text-foreground/90">
                                           {author.name}
                                         </span>
+                                        {removedMemberSet.has(member) ? (
+                                          <span className="rounded bg-muted/70 px-1.5 py-0.5 text-3xs font-normal text-muted-foreground">
+                                            <T context="removed discussion member badge">Removed</T>
+                                          </span>
+                                        ) : null}
                                         <span className="text-xs wrap-anywhere text-muted-foreground">
                                           {modelName}
                                         </span>
@@ -967,10 +978,16 @@ export function DiscussionMessages({
                       ),
                     ]
                   : [];
-                const turnAudienceMembers = discussionAudienceOf(message, members.length);
+                const turnMemberCount =
+                  message.members?.length ?? (message.models.length || members.length);
+                const turnFullAudience = discussionAudienceOf(message, turnMemberCount);
+                const turnAudienceMembers = turnFullAudience.filter(
+                  (index) => !removedMemberSet.has(index),
+                );
                 const defaultSummaryMember = discussionDefaultSummaryMember(
                   turnItem,
                   members.length,
+                  removedMemberSet,
                 );
                 const isSummaryBusy = summarizingTurns?.has(turn) ?? false;
                 const canSummarizeTurn =
@@ -1015,11 +1032,13 @@ export function DiscussionMessages({
                     }
                   >
                     {replies.map(({ member, name, step }) => {
-                      const author = members[member]!;
+                      const author = members[member];
+                      if (!author) return null;
+                      const isRemovedMember = removedMemberSet.has(member);
                       const provider = providers.find(
                         (item) => item.instanceId === author.instanceId,
                       );
-                      const model = message.models[member]?.model;
+                      const model = message.models[member]?.model ?? author.model;
                       const modelName =
                         options.get(author.instanceId)?.find((option) => option.slug === model)
                           ?.name ?? model;
@@ -1097,6 +1116,11 @@ export function DiscussionMessages({
                               <span className="shrink-0 font-medium text-foreground/85">
                                 {author.name}
                               </span>
+                              {isRemovedMember ? (
+                                <span className="shrink-0 rounded bg-muted/70 px-1 py-px text-3xs font-normal text-muted-foreground">
+                                  <T context="removed discussion member badge">Removed</T>
+                                </span>
+                              ) : null}
                               {pass > 0 ? (
                                 <span className="inline-flex shrink-0 items-center gap-1 text-muted-foreground/80">
                                   <ReplyIcon className="size-3 shrink-0" aria-hidden />
@@ -1151,6 +1175,11 @@ export function DiscussionMessages({
                               {author.name}
                             </button>
                           )}
+                          {isRemovedMember ? (
+                            <span className="rounded bg-muted/70 px-1.5 py-0.5 text-3xs font-normal text-muted-foreground">
+                              <T context="removed discussion member badge">Removed</T>
+                            </span>
+                          ) : null}
                           <span className="text-xs wrap-anywhere text-muted-foreground">
                             {modelName}
                           </span>
@@ -1477,13 +1506,14 @@ export function DiscussionMessages({
                               </span>
                               {!isOpen
                                 ? replies.slice(0, 4).map(({ member: memberIndex }) => {
-                                    const member = members[memberIndex]!;
+                                    const member = members[memberIndex];
+                                    if (!member) return null;
                                     const provider = providers.find(
                                       (item) => item.instanceId === member.instanceId,
                                     );
                                     return provider ? (
                                       <ProviderInstanceIcon
-                                        key={member.name}
+                                        key={`${memberIndex}:${member.name}`}
                                         {...provider}
                                         className="size-4"
                                         iconClassName="size-4"
@@ -1577,7 +1607,7 @@ export function DiscussionMessages({
                                 {message.shareOnly ? (
                                   <T>Share only</T>
                                 ) : message.recipients.length ===
-                                  (scope?.length ?? members.length) ? null : (
+                                  (scope?.length ?? turnFullAudience.length) ? null : (
                                   " · " +
                                   message.recipients.map((i) => "@" + members[i]?.name).join(", ")
                                 )}
@@ -1781,7 +1811,7 @@ export function DiscussionMessages({
                               <Button
                                 size="xs"
                                 variant="outline"
-                                disabled={isSummaryBusy}
+                                disabled={isSummaryBusy || turnAudienceMembers.length === 0}
                                 onClick={() => onSummarize(turn, defaultSummaryMember)}
                               >
                                 <MergeIcon />

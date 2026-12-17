@@ -33,7 +33,11 @@ import {
   MessageSquarePlusIcon,
   MessagesSquareIcon,
   Minimize2Icon,
+  MoreHorizontalIcon,
   PlusIcon,
+  RotateCcwIcon,
+  UserMinusIcon,
+  XIcon,
 } from "lucide-react";
 import { useRef, useState, type ComponentProps } from "react";
 import { useT3ProjectFileState } from "../../hooks/useT3ProjectFileScripts";
@@ -41,7 +45,7 @@ import { useFormattingLocale } from "../../i18n/I18nProvider";
 import { formatContextWindowTokens } from "../../lib/contextWindow";
 import { cn } from "../../lib/utils";
 import type { AppModelOption } from "../../modelSelection";
-import type { ProviderInstanceEntry } from "../../providerInstances";
+import { isProviderInstancePickerReady, type ProviderInstanceEntry } from "../../providerInstances";
 import { useQuietThreadProjection, useQuietThreadVisibleTurnItems } from "../../state/entities";
 import { useEnvironment } from "../../state/environments";
 import { serverEnvironment } from "../../state/server";
@@ -52,6 +56,8 @@ import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import ProjectScriptsControl, { type ProjectScriptActionResult } from "../ProjectScriptsControl";
 import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
+import { CollapsibleSectionHeader } from "../ui/collapsible-section-header";
+import { Menu, MenuItem, MenuItemLabel, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
@@ -108,8 +114,10 @@ export interface DiscussionRoomSidebarProps {
   readonly baseRef: string | null;
   readonly workspace: DiscussionWorkspaceHostProps | null;
   readonly members: DiscussionInput["participants"];
+  readonly removedMembers?: ReadonlyArray<number> | undefined;
   readonly selections: ReadonlyArray<ModelSelection>;
   readonly providers: ReadonlyArray<ProviderInstanceEntry>;
+  readonly visibleProviders?: ReadonlyArray<ProviderInstanceEntry> | undefined;
   readonly options: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>;
   readonly pickerOptions?:
     | ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>
@@ -120,13 +128,19 @@ export interface DiscussionRoomSidebarProps {
   readonly activeTurn?: number | null | undefined;
   readonly onJumpToTarget?: ((target: DiscussionJumpTarget) => void) | undefined;
   readonly runActive: boolean;
+  readonly isStarted?: boolean | undefined;
   readonly canEditModels: boolean;
+  readonly canManageMembers?: boolean | undefined;
+  readonly memberManageDisabledReason?: string | null | undefined;
   readonly audience: Audience;
   readonly onViewAudience: (audience: Audience) => void;
   readonly onMemberModelChange?: ((index: number, model: string) => void) | undefined;
   readonly onMemberModelOptionsChange?:
     | ((index: number, options: ModelSelection["options"]) => void)
     | undefined;
+  readonly onAddMember?: ((instanceId: ProviderInstanceId, model: string) => void) | undefined;
+  readonly onRemoveMember?: ((index: number) => void) | undefined;
+  readonly onRestoreMember?: ((index: number) => void) | undefined;
   readonly onOpenProviderSetup?: ((instanceId: ProviderInstanceId) => void) | undefined;
   readonly onChooseMembers?: (() => void) | undefined;
   readonly onCompactMember?: ((member: DiscussionMemberSummary) => void) | undefined;
@@ -243,6 +257,95 @@ function CompactAllMembersAction({
   );
 }
 
+function AddMemberAction({
+  environmentId,
+  gitCwd,
+  providers,
+  pickerOptions,
+  open,
+  onOpenChange,
+  disabled,
+  disabledReason,
+  onAddMember,
+  onOpenProviderSetup,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly gitCwd: string | null;
+  readonly providers: ReadonlyArray<ProviderInstanceEntry>;
+  readonly pickerOptions: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>;
+  readonly open: boolean;
+  readonly onOpenChange: (open: boolean) => void;
+  readonly disabled: boolean;
+  readonly disabledReason: string | null;
+  readonly onAddMember: (instanceId: ProviderInstanceId, model: string) => void;
+  readonly onOpenProviderSetup?: ((instanceId: ProviderInstanceId) => void) | undefined;
+}) {
+  const gt = useGT();
+  const firstProvider = providers[0];
+  if (disabled || !firstProvider) {
+    return (
+      <SharedTooltipTrigger
+        render={
+          <span className="inline-flex">
+            <ThreadDetailsControl
+              size="icon-xs"
+              variant="ghost"
+              part="icon"
+              tone="muted"
+              disabled
+              aria-label={gt`Add member`}
+            >
+              <PlusIcon className="size-3.5" aria-hidden />
+            </ThreadDetailsControl>
+          </span>
+        }
+        label={disabledReason ?? gt`Add member`}
+        side="right"
+      />
+    );
+  }
+  return (
+    <ProviderModelPicker
+      environmentId={environmentId}
+      workspaceCwd={gitCwd}
+      activeInstanceId={firstProvider.instanceId}
+      model=""
+      instanceEntries={providers}
+      modelOptionsByInstance={pickerOptions}
+      lockedProvider={null}
+      open={open}
+      onOpenChange={onOpenChange}
+      onInstanceModelChange={onAddMember}
+      {...(onOpenProviderSetup ? { onOpenProviderSetup } : {})}
+      popupSide="right"
+      popupAlign="start"
+      popupSideOffset={8}
+      trigger={
+        <SharedTooltipTrigger
+          render={
+            <PopoverTrigger
+              render={
+                <ThreadDetailsControl
+                  size="icon-xs"
+                  variant="ghost"
+                  part="icon"
+                  tone={open ? "primary" : "muted"}
+                  aria-label={gt`Add member`}
+                />
+              }
+            />
+          }
+          label={gt`Add member`}
+          side="right"
+          disabled={open}
+        >
+          <PlusIcon className="size-3.5" aria-hidden />
+        </SharedTooltipTrigger>
+      }
+    />
+  );
+}
+
 function DiscussionMemberRow({
   environmentId,
   gitCwd,
@@ -253,7 +356,11 @@ function DiscussionMemberRow({
   pickerOptions,
   modelLabel,
   effortDisplay,
+  isStarted,
   canEditModels,
+  canManageMembers,
+  memberManageDisabledReason,
+  activeMemberCount,
   pickerOpen,
   onPickerOpenChange,
   onMemberModelChange,
@@ -265,6 +372,7 @@ function DiscussionMemberRow({
   isCompactingAny,
   onPrivateChat,
   onCompactMember,
+  onRemoveMember,
 }: {
   readonly environmentId: EnvironmentId;
   readonly gitCwd: string | null;
@@ -275,7 +383,11 @@ function DiscussionMemberRow({
   readonly pickerOptions: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>;
   readonly modelLabel: string;
   readonly effortDisplay: EffortDisplay;
+  readonly isStarted: boolean;
   readonly canEditModels: boolean;
+  readonly canManageMembers: boolean;
+  readonly memberManageDisabledReason: string | null;
+  readonly activeMemberCount: number;
   readonly pickerOpen: boolean;
   readonly onPickerOpenChange: (open: boolean) => void;
   readonly onMemberModelChange?: ((model: string) => void) | undefined;
@@ -287,13 +399,15 @@ function DiscussionMemberRow({
   readonly isCompactingAny: boolean;
   readonly onPrivateChat: () => void;
   readonly onCompactMember?: ((member: DiscussionMemberSummary) => void) | undefined;
+  readonly onRemoveMember?: (() => void) | undefined;
 }) {
   const gt = useGT();
   const m = useMessages();
   const locale = useFormattingLocale();
   const rowRef = useRef<HTMLLIElement | null>(null);
   const [tooltipOpen, setTooltipOpen] = useState(false);
-  if (pickerOpen && tooltipOpen) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  if ((pickerOpen || menuOpen) && tooltipOpen) {
     setTooltipOpen(false);
   }
   const scopedRef = member.threadRef
@@ -364,6 +478,16 @@ function DiscussionMemberRow({
     : null;
   const effort = describeComposerEffort(memberTraits, effortDisplay, "xs", m);
   const canEditMember = canEditModels && provider !== undefined;
+  const hasCompactAction = Boolean(scopedRef && supportsCompaction && onCompactMember);
+  const hasMoreMenu = hasCompactAction || scopedRef !== null || onRemoveMember !== undefined;
+  const removeDisabled = !canManageMembers || activeMemberCount < 2;
+  const removeDisabledReason =
+    activeMemberCount < 2
+      ? gt`Keep at least 1 active member`
+      : !canManageMembers
+        ? (memberManageDisabledReason ??
+          gt`Wait for the current round to finish before changing members`)
+        : null;
 
   const statusText =
     member.status === "running"
@@ -401,8 +525,8 @@ function DiscussionMemberRow({
         footer={<ComposerModelTraitsFooter traits={memberTraits} />}
         trigger={
           <Tooltip
-            open={pickerOpen ? false : tooltipOpen}
-            onOpenChange={(next) => setTooltipOpen(pickerOpen ? false : next)}
+            open={pickerOpen || menuOpen ? false : tooltipOpen}
+            onOpenChange={(next) => setTooltipOpen(pickerOpen || menuOpen ? false : next)}
           >
             <TooltipTrigger
               delay={200}
@@ -531,75 +655,142 @@ function DiscussionMemberRow({
       />
 
       <div className="flex shrink-0 items-center gap-0.5 pe-1">
-        <SharedTooltipTrigger
-          render={
-            <ThreadDetailsControl
-              size="icon-xs"
-              variant="ghost"
-              part="icon"
-              tone={isPrivateActive ? "primary" : "muted"}
-              aria-label={gt`Private chat with ${{ name: member.name }}`}
-              aria-pressed={isPrivateActive}
-              onClick={onPrivateChat}
+        {!isStarted ? (
+          onRemoveMember ? (
+            <SharedTooltipTrigger
+              render={
+                <span className="inline-flex">
+                  <ThreadDetailsControl
+                    size="icon-xs"
+                    variant="ghost"
+                    part="icon"
+                    tone="muted"
+                    disabled={!canManageMembers}
+                    aria-label={gt`Remove ${{ name: member.name }}`}
+                    onClick={onRemoveMember}
+                  >
+                    <XIcon className="size-3.5" aria-hidden />
+                  </ThreadDetailsControl>
+                </span>
+              }
+              label={
+                !canManageMembers && memberManageDisabledReason
+                  ? memberManageDisabledReason
+                  : gt`Remove ${{ name: member.name }}`
+              }
+              side="right"
             />
-          }
-          label={gt`Private chat with ${{ name: member.name }}`}
-          side="right"
-        >
-          <LockKeyholeIcon className="size-3.5" aria-hidden />
-        </SharedTooltipTrigger>
-
-        {scopedRef && supportsCompaction && onCompactMember ? (
-          <SharedTooltipTrigger
-            render={
-              <span className="inline-flex">
+          ) : null
+        ) : (
+          <>
+            <SharedTooltipTrigger
+              render={
                 <ThreadDetailsControl
                   size="icon-xs"
                   variant="ghost"
                   part="icon"
-                  tone={isCompacting ? "primary" : "muted"}
-                  disabled={!canOperateMember || threadRunning || isCompacting || isCompactingAny}
-                  aria-busy={isCompacting || undefined}
-                  aria-label={gt`Compact context for ${{ name: member.name }}`}
-                  onClick={() => onCompactMember(member)}
-                >
-                  <Minimize2Icon className="size-3.5" aria-hidden />
-                </ThreadDetailsControl>
-              </span>
-            }
-            label={
-              isCompacting || isCompactingAny
-                ? gt`Compacting context…`
-                : threadRunning
-                  ? gt`Wait for ${{ name: member.name }} to finish before compacting`
-                  : !canOperateMember
-                    ? gt`This connection cannot change threads.`
-                    : gt`Compact context for ${{ name: member.name }}`
-            }
-            side="right"
-          />
-        ) : null}
+                  tone={isPrivateActive ? "primary" : "muted"}
+                  aria-label={gt`Private chat with ${{ name: member.name }}`}
+                  aria-pressed={isPrivateActive}
+                  onClick={onPrivateChat}
+                />
+              }
+              label={gt`Private chat with ${{ name: member.name }}`}
+              side="right"
+            >
+              <LockKeyholeIcon className="size-3.5" aria-hidden />
+            </SharedTooltipTrigger>
 
-        {scopedRef ? (
-          <SharedTooltipTrigger
-            render={
-              <ThreadDetailsControl
-                size="icon-xs"
-                variant="ghost"
-                part="icon"
-                tone="muted"
-                aria-label={gt`Open thread for ${{ name: member.name }}`}
-                render={
-                  <Link to="/$environmentId/$threadId" params={buildThreadRouteParams(scopedRef)} />
-                }
+            {hasMoreMenu ? (
+              <Menu
+                open={menuOpen}
+                onOpenChange={(nextOpen) => {
+                  if (nextOpen) setTooltipOpen(false);
+                  setMenuOpen(nextOpen);
+                }}
               >
-                <ArrowUpRightIcon className="size-3.5" aria-hidden />
-              </ThreadDetailsControl>
-            }
-            label={gt`Open member thread`}
-            side="right"
-          />
-        ) : null}
+                <SharedTooltipTrigger
+                  render={
+                    <MenuTrigger
+                      render={
+                        <ThreadDetailsControl
+                          size="icon-xs"
+                          variant="ghost"
+                          part="icon"
+                          tone={menuOpen ? "primary" : "muted"}
+                          aria-label={gt`More actions for ${{ name: member.name }}`}
+                        />
+                      }
+                    />
+                  }
+                  label={gt`More actions`}
+                  side="right"
+                  disabled={menuOpen}
+                >
+                  <MoreHorizontalIcon className="size-3.5" aria-hidden />
+                </SharedTooltipTrigger>
+                <MenuPopup side="right" align="start">
+                  {hasCompactAction && onCompactMember ? (
+                    <MenuItem
+                      disabled={
+                        !canOperateMember || threadRunning || isCompacting || isCompactingAny
+                      }
+                      onClick={() => onCompactMember(member)}
+                    >
+                      <Minimize2Icon aria-hidden />
+                      <MenuItemLabel>
+                        {isCompacting || isCompactingAny
+                          ? gt`Compacting context…`
+                          : threadRunning
+                            ? gt`Compact context (replying…)`
+                            : !canOperateMember
+                              ? gt`Compact context (read-only)`
+                              : gt`Compact context`}
+                      </MenuItemLabel>
+                    </MenuItem>
+                  ) : null}
+                  {scopedRef ? (
+                    <MenuItem
+                      render={
+                        <Link
+                          to="/$environmentId/$threadId"
+                          params={buildThreadRouteParams(scopedRef)}
+                        />
+                      }
+                    >
+                      <ArrowUpRightIcon aria-hidden />
+                      <MenuItemLabel>
+                        <T>Open member thread</T>
+                      </MenuItemLabel>
+                    </MenuItem>
+                  ) : null}
+                  {onRemoveMember ? (
+                    <>
+                      {hasCompactAction || scopedRef ? <MenuSeparator /> : null}
+                      <MenuItem
+                        variant="destructive"
+                        disabled={removeDisabled}
+                        onClick={onRemoveMember}
+                      >
+                        <UserMinusIcon aria-hidden />
+                        <div className="flex min-w-0 flex-1 flex-col">
+                          <MenuItemLabel>
+                            <T>Remove from discussion</T>
+                          </MenuItemLabel>
+                          {removeDisabledReason ? (
+                            <span className="truncate text-2xs font-normal text-muted-foreground">
+                              {removeDisabledReason}
+                            </span>
+                          ) : null}
+                        </div>
+                      </MenuItem>
+                    </>
+                  ) : null}
+                </MenuPopup>
+              </Menu>
+            ) : null}
+          </>
+        )}
       </div>
     </li>
   );
@@ -607,11 +798,13 @@ function DiscussionMemberRow({
 
 function NewSideChatPopover({
   members,
+  activeMemberIndices,
   providers,
   onSelectAudience,
   onCloseMobile,
 }: {
   readonly members: DiscussionInput["participants"];
+  readonly activeMemberIndices: ReadonlyArray<number>;
   readonly providers: ReadonlyArray<ProviderInstanceEntry>;
   readonly onSelectAudience: (audience: Audience) => void;
   readonly onCloseMobile?: (() => void) | undefined;
@@ -619,6 +812,7 @@ function NewSideChatPopover({
   const gt = useGT();
   const [open, setOpen] = useState(false);
   const [selected, setSelected] = useState<number[]>([]);
+  const effectiveSelected = selected.filter((index) => activeMemberIndices.includes(index));
 
   const toggleIndex = (index: number, checked: boolean) => {
     setSelected((previous) =>
@@ -629,11 +823,11 @@ function NewSideChatPopover({
   };
 
   const confirmLabel =
-    selected.length === 0
+    effectiveSelected.length === 0
       ? gt`Start side chat`
-      : selected.length === 1
+      : effectiveSelected.length === 1
         ? gt`Start private chat`
-        : selected.length === members.length
+        : effectiveSelected.length === activeMemberIndices.length
           ? gt`Open public discussion`
           : gt`Start group discussion`;
 
@@ -674,12 +868,17 @@ function NewSideChatPopover({
             </span>
           </div>
           <div className="grid gap-2 text-sm">
-            {members.map((member, index) => {
+            {activeMemberIndices.map((index) => {
+              const member = members[index];
+              if (!member) return null;
               const provider = providers.find((item) => item.instanceId === member.instanceId);
               return (
-                <label key={member.name} className="flex cursor-pointer items-center gap-2">
+                <label
+                  key={`${index}:${member.name}`}
+                  className="flex cursor-pointer items-center gap-2"
+                >
                   <Checkbox
-                    checked={selected.includes(index)}
+                    checked={effectiveSelected.includes(index)}
                     onCheckedChange={(checked) => toggleIndex(index, checked === true)}
                   />
                   {provider ? (
@@ -698,9 +897,11 @@ function NewSideChatPopover({
           </div>
           <Button
             size="sm"
-            disabled={selected.length === 0}
+            disabled={effectiveSelected.length === 0}
             onClick={() => {
-              onSelectAudience(selected.length === members.length ? null : selected);
+              onSelectAudience(
+                effectiveSelected.length === activeMemberIndices.length ? null : effectiveSelected,
+              );
               setOpen(false);
               onCloseMobile?.();
             }}
@@ -717,12 +918,30 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
   const gt = useGT();
   const [activeTab, setActiveTab] = useState<"channels" | "members">("channels");
   const [openMemberPickerIndex, setOpenMemberPickerIndex] = useState<number | null>(null);
+  const [addMemberPickerOpen, setAddMemberPickerOpen] = useState(false);
+  const [removedExpanded, setRemovedExpanded] = useState(true);
   const [copiedSha, setCopiedSha] = useState(false);
+  const isStarted = props.isStarted ?? (props.timeline.length > 0 || props.runActive);
+  const canManageMembers = props.canManageMembers ?? true;
+  const readyAddMemberProviders = (props.visibleProviders ?? props.providers).filter(
+    isProviderInstancePickerReady,
+  );
+  const addMemberDisabled = !canManageMembers || readyAddMemberProviders.length === 0;
+  const addMemberDisabledReason = !canManageMembers
+    ? (props.memberManageDisabledReason ?? null)
+    : readyAddMemberProviders.length === 0
+      ? gt`No provider available`
+      : null;
   if ((activeTab !== "members" || !props.canEditModels) && openMemberPickerIndex !== null) {
     setOpenMemberPickerIndex(null);
   }
+  if ((activeTab !== "members" || addMemberDisabled) && addMemberPickerOpen) {
+    setAddMemberPickerOpen(false);
+  }
   const activeMemberPickerIndex =
     activeTab === "members" && props.canEditModels ? openMemberPickerIndex : null;
+  const effectiveAddMemberOpen =
+    activeTab === "members" && !addMemberDisabled && addMemberPickerOpen;
   const pickerOptions = props.pickerOptions ?? props.options;
   const effortDisplay = props.effortDisplay ?? "label";
   const environment = useEnvironment(props.environmentId);
@@ -741,9 +960,19 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
     discussionEnvironmentId: props.environmentId,
     runActive: props.runActive,
   });
-  const runningMemberCount = memberSummaries.filter((member) => member.status === "running").length;
+  const removedMemberSet = new Set(props.removedMembers ?? []);
+  const activeMemberSummaries = memberSummaries.filter(
+    (member) => !removedMemberSet.has(member.index),
+  );
+  const removedMemberSummaries = memberSummaries.filter((member) =>
+    removedMemberSet.has(member.index),
+  );
+  const activeMemberIndices = activeMemberSummaries.map((member) => member.index);
+  const runningMemberCount = activeMemberSummaries.filter(
+    (member) => member.status === "running",
+  ).length;
   const isCompactingAny = (props.compactingMemberIndices?.size ?? 0) > 0;
-  const hasAnyMemberThread = memberSummaries.some((member) => member.threadRef !== null);
+  const hasAnyMemberThread = activeMemberSummaries.some((member) => member.threadRef !== null);
   const branches = discussionBranchSummaries(props.timeline, props.members.length);
   const runningScopes = discussionRunningScopes(
     props.timeline,
@@ -814,6 +1043,7 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
             onClick={() => {
               setActiveTab("channels");
               setOpenMemberPickerIndex(null);
+              setAddMemberPickerOpen(false);
             }}
             className={cn(
               "flex min-w-0 cursor-pointer items-center justify-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
@@ -849,8 +1079,8 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
             )}
           >
             <span className="truncate">
-              {props.members.length > 0
-                ? gt`Members (${{ count: props.members.length }})`
+              {activeMemberSummaries.length > 0
+                ? gt`Members (${{ count: activeMemberSummaries.length }})`
                 : gt({ context: "discussion room sidebar members tab" })`Members`}
             </span>
             {runningMemberCount > 0 ? (
@@ -880,9 +1110,10 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                     >
                       <T>Channels</T>
                     </h3>
-                    {props.members.length >= 2 ? (
+                    {activeMemberIndices.length >= 2 ? (
                       <NewSideChatPopover
                         members={props.members}
+                        activeMemberIndices={activeMemberIndices}
                         providers={props.providers}
                         onSelectAudience={props.onViewAudience}
                         onCloseMobile={props.onCloseMobile}
@@ -929,6 +1160,9 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                       const branchScope = branchAudience.join(",");
                       const isActive = activeScope === branchScope;
                       const isRunning = runningScopes.has(branchScope);
+                      const hasRemovedMember = branchAudience.some((index) =>
+                        removedMemberSet.has(index),
+                      );
                       const branchLabel =
                         branchAudience.length === 1
                           ? gt`Private chat with ${{ name: props.members[branchAudience[0]!]?.name ?? "" }}`
@@ -967,9 +1201,19 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                                 />
                               ) : null}
                             </span>
-                            <span className="min-w-0 flex-1 truncate font-medium text-foreground/85">
+                            <span
+                              className={cn(
+                                "min-w-0 flex-1 truncate font-medium",
+                                hasRemovedMember ? "text-muted-foreground" : "text-foreground/85",
+                              )}
+                            >
                               {branchLabel}
                             </span>
+                            {hasRemovedMember ? (
+                              <span className="shrink-0 rounded bg-muted/70 px-1 py-px text-3xs font-normal text-muted-foreground">
+                                <T context="removed discussion member badge">Removed</T>
+                              </span>
+                            ) : null}
                             {count > 0 ? (
                               <span className="shrink-0 text-2xs tabular-nums text-muted-foreground">
                                 {count}
@@ -979,7 +1223,7 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                         </li>
                       );
                     })}
-                    {props.members.length >= 2 &&
+                    {activeMemberIndices.length >= 2 &&
                     props.audience === null &&
                     visibleBranches.length === 0 ? (
                       <li className="px-2.5 py-1 text-2xs text-muted-foreground/80">
@@ -1127,22 +1371,44 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                     ? gt`Members · ${{ count: runningMemberCount }} replying`
                     : gt`Members`}
                 </h3>
-                {props.onCompactAllMembers && hasAnyMemberThread ? (
-                  <CompactAllMembersAction
-                    members={memberSummaries}
-                    providers={props.providers}
-                    isDiscussionRunning={props.isDiscussionRunning === true}
-                    isCompactingAny={isCompactingAny}
-                    onCompactAllMembers={props.onCompactAllMembers}
-                  />
-                ) : null}
+                <div className="flex shrink-0 items-center gap-0.5">
+                  {props.onAddMember ? (
+                    <AddMemberAction
+                      environmentId={props.environmentId}
+                      gitCwd={props.gitCwd}
+                      providers={readyAddMemberProviders}
+                      pickerOptions={pickerOptions}
+                      open={effectiveAddMemberOpen}
+                      onOpenChange={(nextOpen) => {
+                        if (nextOpen) setOpenMemberPickerIndex(null);
+                        setAddMemberPickerOpen(nextOpen);
+                      }}
+                      disabled={addMemberDisabled}
+                      disabledReason={addMemberDisabledReason}
+                      onAddMember={(instanceId, model) => {
+                        setAddMemberPickerOpen(false);
+                        props.onAddMember?.(instanceId, model);
+                      }}
+                      onOpenProviderSetup={props.onOpenProviderSetup}
+                    />
+                  ) : null}
+                  {props.onCompactAllMembers && hasAnyMemberThread ? (
+                    <CompactAllMembersAction
+                      members={activeMemberSummaries}
+                      providers={props.providers}
+                      isDiscussionRunning={props.isDiscussionRunning === true}
+                      isCompactingAny={isCompactingAny}
+                      onCompactAllMembers={props.onCompactAllMembers}
+                    />
+                  ) : null}
+                </div>
               </div>
-              {memberSummaries.length > 0 ? (
+              {activeMemberSummaries.length > 0 ? (
                 <ul
                   aria-label={gt`Discussion members`}
                   className="m-0 flex list-none flex-col gap-0.5 p-0"
                 >
-                  {memberSummaries.map((member) => {
+                  {activeMemberSummaries.map((member) => {
                     const provider = props.providers.find(
                       (item) => item.instanceId === member.instanceId,
                     );
@@ -1167,9 +1433,14 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                         pickerOptions={pickerOptions}
                         modelLabel={modelLabel}
                         effortDisplay={effortDisplay}
+                        isStarted={isStarted}
                         canEditModels={props.canEditModels}
+                        canManageMembers={canManageMembers}
+                        memberManageDisabledReason={props.memberManageDisabledReason ?? null}
+                        activeMemberCount={activeMemberSummaries.length}
                         pickerOpen={activeMemberPickerIndex === member.index}
                         onPickerOpenChange={(nextOpen) => {
+                          if (nextOpen) setAddMemberPickerOpen(false);
                           setOpenMemberPickerIndex((current) =>
                             nextOpen ? member.index : current === member.index ? null : current,
                           );
@@ -1201,6 +1472,11 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                           props.onCloseMobile?.();
                         }}
                         onCompactMember={props.onCompactMember}
+                        onRemoveMember={
+                          props.onRemoveMember
+                            ? () => props.onRemoveMember?.(member.index)
+                            : undefined
+                        }
                       />
                     );
                   })}
@@ -1214,6 +1490,154 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                 </ThreadDetailsControl>
               ) : null}
             </section>
+
+            {removedMemberSummaries.length > 0 ? (
+              <section aria-label={gt`Removed members`} className="space-y-1">
+                <CollapsibleSectionHeader
+                  variant="panel"
+                  tone="muted"
+                  expanded={removedExpanded}
+                  onClick={() => setRemovedExpanded((expanded) => !expanded)}
+                  accessory={
+                    <span className="font-normal tabular-nums">
+                      {removedMemberSummaries.length}
+                    </span>
+                  }
+                >
+                  <T context="discussion removed members section">Removed</T>
+                </CollapsibleSectionHeader>
+                {removedExpanded ? (
+                  <ul
+                    aria-label={gt`Removed members`}
+                    className="m-0 flex list-none flex-col gap-0.5 p-0"
+                  >
+                    {removedMemberSummaries.map((member) => {
+                      const provider = props.providers.find(
+                        (item) => item.instanceId === member.instanceId,
+                      );
+                      const selection = props.selections[member.index] ?? {
+                        instanceId: member.instanceId,
+                        model: member.model,
+                        ...(member.options ? { options: member.options } : {}),
+                      };
+                      const modelLabel =
+                        (
+                          pickerOptions.get(member.instanceId) ??
+                          props.options.get(member.instanceId)
+                        )?.find((option) => option.slug === selection.model)?.name ??
+                        selection.model;
+                      const hasPrivateBranch = branches.some(
+                        (branch) =>
+                          branch.audience.length === 1 && branch.audience[0] === member.index,
+                      );
+                      const isPrivateActive =
+                        props.audience !== null &&
+                        props.audience.length === 1 &&
+                        props.audience[0] === member.index;
+                      const memberInfo = (
+                        <>
+                          <span className="relative inline-flex size-4 shrink-0 items-center justify-center opacity-55">
+                            {provider ? (
+                              <ProviderInstanceIcon
+                                {...provider}
+                                className="size-4"
+                                iconClassName="size-4 shrink-0"
+                              />
+                            ) : (
+                              <MessagesSquareIcon
+                                className={THREAD_DETAILS_PANEL_ICON_CLASS}
+                                aria-hidden
+                              />
+                            )}
+                          </span>
+                          <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
+                            <span className="w-full min-w-0 truncate font-medium leading-4 text-muted-foreground">
+                              {member.name}
+                            </span>
+                            <span className="w-full min-w-0 truncate text-2xs font-normal leading-3.5 text-muted-foreground/80">
+                              {modelLabel}
+                            </span>
+                          </span>
+                        </>
+                      );
+                      return (
+                        <li
+                          key={`${member.index}:${member.name}`}
+                          className="flex min-w-0 items-center gap-0.5 rounded-lg"
+                        >
+                          {hasPrivateBranch ? (
+                            <ThreadDetailsControl
+                              part="row"
+                              multiline
+                              tone={isPrivateActive ? "primary" : "muted"}
+                              className="min-w-0 flex-1"
+                              onClick={() => {
+                                props.onViewAudience([member.index]);
+                                props.onCloseMobile?.();
+                              }}
+                            >
+                              {memberInfo}
+                            </ThreadDetailsControl>
+                          ) : (
+                            <div className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-xs">
+                              {memberInfo}
+                            </div>
+                          )}
+                          <div className="flex shrink-0 items-center gap-0.5 pe-1">
+                            {hasPrivateBranch ? (
+                              <SharedTooltipTrigger
+                                render={
+                                  <ThreadDetailsControl
+                                    size="icon-xs"
+                                    variant="ghost"
+                                    part="icon"
+                                    tone={isPrivateActive ? "primary" : "muted"}
+                                    aria-label={gt`Private chat history with ${{ name: member.name }}`}
+                                    aria-pressed={isPrivateActive}
+                                    onClick={() => {
+                                      props.onViewAudience([member.index]);
+                                      props.onCloseMobile?.();
+                                    }}
+                                  />
+                                }
+                                label={gt`Private chat history with ${{ name: member.name }}`}
+                                side="right"
+                              >
+                                <LockKeyholeIcon className="size-3.5" aria-hidden />
+                              </SharedTooltipTrigger>
+                            ) : null}
+                            {props.onRestoreMember ? (
+                              <SharedTooltipTrigger
+                                render={
+                                  <span className="inline-flex">
+                                    <Button
+                                      size="xs"
+                                      variant="ghost-muted"
+                                      disabled={!canManageMembers}
+                                      aria-label={gt`Restore ${{ name: member.name }}`}
+                                      onClick={() => props.onRestoreMember?.(member.index)}
+                                    >
+                                      <RotateCcwIcon aria-hidden />
+                                      <T context="restore removed discussion member">Restore</T>
+                                    </Button>
+                                  </span>
+                                }
+                                label={
+                                  !canManageMembers && props.memberManageDisabledReason
+                                    ? props.memberManageDisabledReason
+                                    : gt`Restore ${{ name: member.name }} to discussion`
+                                }
+                                side="right"
+                              />
+                            ) : null}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : null}
+              </section>
+            ) : null}
 
             {hasWorkspaceContent ? (
               <section

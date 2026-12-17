@@ -14,7 +14,7 @@ import {
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { useState, type ComponentProps } from "react";
 import { expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
 import type { AppModelOption } from "../../modelSelection";
@@ -1398,11 +1398,13 @@ function DiscussionModeBarHarness({
   sharesCount = 0,
   speakers = [],
   priorDiscussionCount = 2,
+  canUseMultiMemberModes = true,
 }: {
   readonly audience: Audience;
   readonly sharesCount?: number;
   readonly speakers?: readonly number[];
   readonly priorDiscussionCount?: number;
+  readonly canUseMultiMemberModes?: boolean;
 }) {
   const [response, setResponse] = useState<ResponseMode>("normal");
   const [lastGroupResponse, setLastGroupResponse] = useState<"normal" | "free">("normal");
@@ -1422,6 +1424,7 @@ function DiscussionModeBarHarness({
         sharesCount={sharesCount}
         speakers={speakers}
         disabled={false}
+        canUseMultiMemberModes={canUseMultiMemberModes}
         onSelectGroup={() => {
           if (response === "normal" || response === "free") return;
           setResponse(lastGroupResponse);
@@ -1564,4 +1567,331 @@ it("switches main-room segmented modes and auto follow-up popover, and hides mod
   await expect.element(zhScreen.getByRole("button", { name: "群聊讨论" })).not.toBeInTheDocument();
   await expect.element(zhScreen.getByRole("button", { name: "自动接话" })).not.toBeInTheDocument();
   expect(zhScreen.container.textContent).not.toContain("单聊");
+});
+
+it("disables Independent and Auto follow-up in DiscussionModeBar when fewer than 2 active members remain", async () => {
+  await using screen = await render(
+    <SharedTooltipProvider>
+      <DiscussionModeBarHarness audience={null} canUseMultiMemberModes={false} />
+    </SharedTooltipProvider>,
+  );
+
+  await expect.element(screen.getByRole("button", { name: "Group chat" })).toBeEnabled();
+  await expect.element(screen.getByRole("button", { name: "Independent" })).toBeDisabled();
+  await expect.element(screen.getByRole("button", { name: "Auto follow-up" })).toBeDisabled();
+
+  await using zhScreen = await render(
+    <SharedTooltipProvider>
+      <DiscussionModeBarHarness audience={null} canUseMultiMemberModes={false} />
+    </SharedTooltipProvider>,
+    { locale: "zh" },
+  );
+  await expect.element(zhScreen.getByRole("button", { name: "独立盲答" })).toBeDisabled();
+  await expect.element(zhScreen.getByRole("button", { name: "自动接话" })).toBeDisabled();
+  expect(zhScreen.container.textContent).not.toContain("单聊");
+});
+
+it("supports pre-start and mid-discussion member add, remove, restore, menu actions, and active-only side chat picker in DiscussionRoomSidebar", async () => {
+  await page.viewport(1280, 800);
+  const onAddMember = vi.fn();
+  const onRemoveMember = vi.fn();
+  const onRestoreMember = vi.fn();
+  const onCompactMember = vi.fn();
+  const onViewAudience = vi.fn();
+  const claudeInstanceId = ProviderInstanceId.make("claude");
+  const threeProviders: ReadonlyArray<ProviderInstanceEntry> = [
+    ...providers,
+    {
+      instanceId: claudeInstanceId,
+      driverKind: ProviderDriverKind.make("claudeAgent"),
+      displayName: "Claude",
+      enabled: true,
+      installed: true,
+      status: "ready",
+      isDefault: false,
+      isAvailable: true,
+      models: [
+        {
+          slug: "claude-sonnet-4-6",
+          name: "Claude Sonnet 4.6",
+          isCustom: false,
+          capabilities: null,
+        },
+      ],
+      snapshot: {
+        instanceId: claudeInstanceId,
+        driver: ProviderDriverKind.make("claudeAgent"),
+        enabled: true,
+        installed: true,
+        version: null,
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-06-01T10:00:00.000Z",
+        models: [
+          {
+            slug: "claude-sonnet-4-6",
+            name: "Claude Sonnet 4.6",
+            isCustom: false,
+            capabilities: null,
+          },
+        ],
+        slashCommands: [],
+        skills: [],
+      },
+    },
+  ];
+  const threeOptions = new Map<ProviderInstanceId, ReadonlyArray<AppModelOption>>([
+    [agyInstanceId, [{ slug: "gemini-4-neon", name: "Gemini 4 Neon", isCustom: false }]],
+    [codexInstanceId, [{ slug: "gpt-5.4", name: "GPT-5.4", isCustom: false }]],
+    [claudeInstanceId, [{ slug: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", isCustom: false }]],
+  ]);
+  const threeMembers: DiscussionInput["participants"] = [
+    { name: "Antigravity", instanceId: agyInstanceId, model: "gemini-4-neon" },
+    { name: "Codex", instanceId: codexInstanceId, model: "gpt-5.4" },
+    { name: "Claude", instanceId: claudeInstanceId, model: "claude-sonnet-4-6" },
+  ];
+  const threeSelections: ReadonlyArray<ModelSelection> = threeMembers.map(
+    ({ instanceId, model }) => ({ instanceId, model }),
+  );
+  const fixture = makeOpenFloorFixture([
+    completedStep("message-1", null, {
+      visibility: "single",
+      audience: [1],
+      recipients: [1],
+      automatic: false,
+      quotes: [],
+      question: "Private Codex check",
+      models: [{ model: "gemini-4-neon" }, { model: "gpt-5.4" }, { model: "claude-sonnet-4-6" }],
+      members: threeMembers,
+    }),
+    completedStep("reply-1-0-1", "t-codex-priv", "Codex private check done"),
+  ]);
+  const registry = AtomRegistry.make({
+    initialValues: [
+      Atom.initialValue(serverEnvironment.cancelWorkflowRun.permissionAtom(environmentId), true),
+    ],
+  });
+
+  // 1. Pre-start add/remove member flow.
+  await using preStartScreen = await render(
+    <RegistryContext.Provider value={registry}>
+      <SharedTooltipProvider>
+        <div style={{ width: 256 }}>
+          <DiscussionRoomSidebar
+            environmentId={environmentId}
+            gitCwd={null}
+            baseRef={"a".repeat(40)}
+            workspace={null}
+            members={threeMembers.slice(0, 2)}
+            selections={threeSelections.slice(0, 2)}
+            providers={threeProviders}
+            visibleProviders={threeProviders}
+            options={threeOptions}
+            pickerOptions={threeOptions}
+            timeline={[]}
+            runActive={false}
+            isStarted={false}
+            canEditModels={true}
+            canManageMembers={true}
+            audience={null}
+            onViewAudience={onViewAudience}
+            onAddMember={onAddMember}
+            onRemoveMember={onRemoveMember}
+            onBackToAllThreads={vi.fn()}
+          />
+        </div>
+      </SharedTooltipProvider>
+    </RegistryContext.Provider>,
+  );
+
+  await preStartScreen.getByRole("tab", { name: /Members \(2\)/ }).click();
+  // Pre-start shows clean X remove button rather than mid-discussion private chat / overflow menu.
+  await expect
+    .element(preStartScreen.getByRole("button", { name: "Private chat with Codex" }))
+    .not.toBeInTheDocument();
+  await preStartScreen.getByRole("button", { name: "Remove Codex" }).click();
+  expect(onRemoveMember).toHaveBeenCalledWith(1);
+
+  // Clicking + opens anchored right-side ProviderModelPicker with provider rail and adds in 1 click.
+  await preStartScreen.getByRole("button", { name: "Add member" }).click();
+  const addDialog = page.getByRole("dialog");
+  await expect.element(addDialog.getByPlaceholder("Search models...")).toBeVisible();
+  expect(document.querySelector("[data-model-picker-sidebar]")).not.toBeNull();
+  await addDialog.getByRole("option", { name: /Gemini 4 Neon/ }).click();
+  expect(onAddMember).toHaveBeenCalledWith(agyInstanceId, "gemini-4-neon");
+  await expect.element(page.getByPlaceholder("Search models...")).not.toBeInTheDocument();
+
+  // 2. Mid-discussion lifecycle: 3 members with Codex (index 1) removed -> 2 active (0, 2), 1 removed (1).
+  const renderMidSidebar = (overrides: {
+    readonly removedMembers: ReadonlyArray<number>;
+    readonly canManageMembers?: boolean;
+    readonly memberManageDisabledReason?: string | null;
+  }) => (
+    <RegistryContext.Provider value={registry}>
+      <SharedTooltipProvider>
+        <div style={{ width: 256 }}>
+          <DiscussionRoomSidebar
+            environmentId={environmentId}
+            gitCwd={null}
+            baseRef={"a".repeat(40)}
+            workspace={null}
+            members={threeMembers}
+            removedMembers={overrides.removedMembers}
+            selections={threeSelections}
+            providers={threeProviders}
+            visibleProviders={threeProviders}
+            options={threeOptions}
+            pickerOptions={threeOptions}
+            timeline={fixture.allTimeline}
+            steps={fixture.data.steps}
+            runActive={true}
+            isStarted={true}
+            canEditModels={true}
+            canManageMembers={overrides.canManageMembers ?? true}
+            memberManageDisabledReason={overrides.memberManageDisabledReason ?? null}
+            audience={null}
+            onViewAudience={onViewAudience}
+            onAddMember={onAddMember}
+            onRemoveMember={onRemoveMember}
+            onRestoreMember={onRestoreMember}
+            onCompactMember={onCompactMember}
+            onBackToAllThreads={vi.fn()}
+          />
+        </div>
+      </SharedTooltipProvider>
+    </RegistryContext.Provider>
+  );
+
+  await using midScreen = await render(renderMidSidebar({ removedMembers: [1] }));
+
+  // Tab badge counts ONLY active members (2), while Channels keeps removed member's branch with Removed badge.
+  const midMembersTab = midScreen.getByRole("tab", { name: /Members \(2\)/ });
+  await expect.element(midMembersTab).toBeVisible();
+  const removedBranchButton = midScreen.getByRole("button", { name: /Private chat with Codex/ });
+  await expect.element(removedBranchButton).toBeVisible();
+  await expect.element(removedBranchButton.getByText("Removed")).toBeVisible();
+
+  // NewSideChatPopover excludes removed Codex and preserves original index 2 for Claude.
+  await midScreen.getByRole("button", { name: "New side chat" }).click();
+  const sidePopover = page.getByRole("dialog");
+  await expect.element(sidePopover.getByText("Antigravity")).toBeVisible();
+  await expect.element(sidePopover.getByText("Claude")).toBeVisible();
+  await expect.element(sidePopover.getByText("Codex")).not.toBeInTheDocument();
+  await sidePopover.getByText("Claude").click();
+  await sidePopover.getByRole("button", { name: "Start private chat" }).click();
+  expect(onViewAudience).toHaveBeenCalledWith([2]);
+
+  // Switch to Members tab: active rows have Lock + More menu; Removed shelf is expanded by default with Restore.
+  await midMembersTab.click();
+  const removedToggle = midScreen.getByRole("button", { name: /Removed\s*1/ });
+  await expect.element(removedToggle).toBeVisible();
+  await expect.element(removedToggle).toHaveAttribute("aria-expanded", "true");
+  await midScreen.getByRole("button", { name: "Private chat history with Codex" }).click();
+  expect(onViewAudience).toHaveBeenLastCalledWith([1]);
+  await midScreen.getByRole("button", { name: "Restore Codex" }).click();
+  expect(onRestoreMember).toHaveBeenCalledWith(1);
+  // Collapsing and re-expanding the Removed shelf hides and reveals the removed member list.
+  await removedToggle.click();
+  await expect.element(removedToggle).toHaveAttribute("aria-expanded", "false");
+  await expect
+    .element(midScreen.getByRole("button", { name: "Restore Codex" }))
+    .not.toBeInTheDocument();
+  await removedToggle.click();
+  await expect.element(midScreen.getByRole("button", { name: "Restore Codex" })).toBeVisible();
+
+  // Opening More actions menu for Antigravity shows Open member thread & Remove from discussion.
+  await midScreen.getByRole("button", { name: "More actions for Antigravity" }).click();
+  const moreMenu = page.getByRole("menu");
+  await expect
+    .element(moreMenu.getByRole("menuitem", { name: "Open member thread" }))
+    .toBeVisible();
+  const removeItem = moreMenu.getByRole("menuitem", { name: /Remove from discussion/ });
+  await expect.element(removeItem).not.toHaveAttribute("aria-disabled", "true");
+  await removeItem.click();
+  expect(onRemoveMember).toHaveBeenLastCalledWith(0);
+
+  // When only 1 active member remains (indices 1 & 2 removed), Remove from discussion is disabled with clear reason
+  // and Channels hides the + New side chat button.
+  await midScreen.rerender(renderMidSidebar({ removedMembers: [1, 2] }));
+  await expect.element(midScreen.getByRole("tab", { name: /Members \(1\)/ })).toBeVisible();
+  await midScreen.getByRole("button", { name: "More actions for Antigravity" }).click();
+  const singleActiveMenu = page.getByRole("menu");
+  const disabledRemoveItem = singleActiveMenu.getByRole("menuitem", {
+    name: /Remove from discussion.*Keep at least 1 active member/,
+  });
+  await expect.element(disabledRemoveItem).toHaveAttribute("aria-disabled", "true");
+  await userEvent.keyboard("{Escape}");
+  await midScreen.getByRole("tab", { name: /Channels & timeline/ }).click();
+  await expect
+    .element(midScreen.getByRole("button", { name: "New side chat" }))
+    .not.toBeInTheDocument();
+
+  // When canManageMembers is false (round running/queued), Add member and Restore are disabled.
+  await midScreen.rerender(
+    renderMidSidebar({
+      removedMembers: [1],
+      canManageMembers: false,
+      memberManageDisabledReason: "Wait for the current round to finish before changing members",
+    }),
+  );
+  await midScreen.getByRole("tab", { name: /Members \(2\)/ }).click();
+  await expect.element(midScreen.getByRole("button", { name: "Add member" })).toBeDisabled();
+  await expect.element(midScreen.getByRole("button", { name: "Restore Codex" })).toBeDisabled();
+
+  // Verify Chinese labels in sidebar with zero 单聊.
+  await using zhMidScreen = await render(renderMidSidebar({ removedMembers: [1, 2] }), {
+    locale: "zh",
+  });
+  await zhMidScreen.getByRole("tab", { name: /成员 \(1\)/ }).click();
+  await expect.element(zhMidScreen.getByRole("button", { name: "添加成员" })).toBeVisible();
+  await expect.element(zhMidScreen.getByRole("button", { name: /已移出\s*2/ })).toBeVisible();
+  await expect.element(zhMidScreen.getByRole("button", { name: "拉回 Codex" })).toBeVisible();
+  await zhMidScreen.getByRole("button", { name: "Antigravity 的更多操作" }).click();
+  await expect
+    .element(
+      page.getByRole("menu").getByRole("menuitem", { name: /移出讨论.*至少保留 1 位活跃成员/ }),
+    )
+    .toHaveAttribute("aria-disabled", "true");
+  expect(zhMidScreen.container.textContent).not.toContain("单聊");
+});
+
+it("marks removed members on historical replies and excludes removed members from summarize controls in DiscussionMessages", async () => {
+  const onSummarize = vi.fn();
+  const fixture = makeOpenFloorFixture();
+
+  // Codex (index 1) removed -> Codex replies show subtle Removed badge, summarize defaults to active Antigravity (0)
+  // and hides the multi-member chooser since only 1 active member remains.
+  await using screen = await render(
+    renderView(fixture, null, {
+      removedMembers: [1],
+      onSummarize,
+    }),
+  );
+
+  await expect.element(screen.getByText("Removed")).toBeVisible();
+  const summarizeButton = screen.getByRole("button", { name: "Summarize this round" });
+  await expect.element(summarizeButton).toBeEnabled();
+  await expect
+    .element(screen.getByRole("button", { name: "Choose member to summarize" }))
+    .not.toBeInTheDocument();
+  await summarizeButton.click();
+  expect(onSummarize).toHaveBeenCalledWith(0, 0);
+
+  // If all members from that turn's audience are removed, Summarize this round is disabled.
+  await screen.rerender(
+    renderView(fixture, null, {
+      removedMembers: [0, 1],
+      onSummarize,
+    }),
+  );
+  await expect.element(screen.getByRole("button", { name: "Summarize this round" })).toBeDisabled();
+
+  // Independent reply headers also show the subtle Removed badge for removed members.
+  const independentFixture = makeFixture();
+  await using independentScreen = await render(
+    renderView(independentFixture, null, {
+      removedMembers: [1],
+    }),
+  );
+  await expect.element(independentScreen.getByText("Removed").first()).toBeVisible();
 });

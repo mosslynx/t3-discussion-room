@@ -4,7 +4,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { DISCUSSION_WORKFLOW } from "@t3tools/contracts";
+import { DISCUSSION_WORKFLOW, resolveDiscussionRoster } from "@t3tools/contracts";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { T, useGT, useMessages } from "gt-react";
 import { ChevronDownIcon, PlusIcon, ArrowUpRightIcon, SearchIcon } from "lucide-react";
@@ -152,6 +152,9 @@ export default function DiscussionChat(props: DiscussionProps) {
     }
     detail.refresh();
   };
+  const fallbackRoster = data?.discussion
+    ? resolveDiscussionRoster(data.discussion.participants, data.steps)
+    : null;
   const fallbackRoomSidebar =
     discussionSidebarSlot?.slotElement &&
     runId !== null &&
@@ -162,13 +165,17 @@ export default function DiscussionChat(props: DiscussionProps) {
             gitCwd={props.gitCwd ?? null}
             baseRef={data?.discussion?.baseRef ?? props.baseRef}
             workspace={props.workspaceHost}
-            members={data?.discussion?.participants ?? []}
+            members={fallbackRoster?.participants ?? []}
+            removedMembers={fallbackRoster?.removedMembers ?? []}
             selections={[]}
             providers={props.providers}
+            visibleProviders={props.providers}
             options={new Map()}
             timeline={[]}
             runActive={data ? data.run.endedAt === null : false}
+            isStarted={Boolean(data?.discussion)}
             canEditModels={false}
+            canManageMembers={false}
             audience={null}
             onViewAudience={() => {}}
             onBackToAllThreads={() =>

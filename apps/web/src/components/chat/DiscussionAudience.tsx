@@ -27,12 +27,13 @@ export function DiscussionAudience({
   allowed: ReadonlyArray<number>;
   disabled: boolean;
   mentioned: boolean;
-  onRemove: ((selection: ModelSelection) => void) | undefined;
+  onRemove: ((index: number) => void) | undefined;
   onAddress: (index: number) => void;
   onModel: (index: number) => void;
 }) {
   const gt = useGT();
   const [open, setOpen] = useState(false);
+  const visibleIndices = allowed.filter((index) => members[index] !== undefined);
   const names = recipients.map((index) => members[index]?.name).join(", ");
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -50,7 +51,7 @@ export function DiscussionAudience({
       >
         <AtSignIcon />
         <span className="max-w-20 truncate @md/composer-surface:max-w-36 @lg/composer-surface:max-w-44">
-          {recipients.length === members.length && names.length > 28
+          {recipients.length === visibleIndices.length && names.length > 28
             ? gt`Everyone`
             : names || gt`Who should respond?`}
         </span>
@@ -61,48 +62,51 @@ export function DiscussionAudience({
           <span className="px-2 py-1 text-xs text-muted-foreground">
             <T>Who should respond?</T>
           </span>
-          {members.map(({ name, selection, provider, modelLabel }, index) => (
-            <div key={name} className="flex items-center gap-1">
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={mentioned || !allowed.includes(index)}
-                aria-pressed={recipients.includes(index)}
-                onClick={() => onAddress(index)}
-              >
-                <span className="size-4">
-                  {recipients.includes(index) ? <CheckIcon className="size-4" /> : null}
-                </span>
-                {provider ? (
-                  <ProviderInstanceIcon {...provider} className="size-4" iconClassName="size-4" />
-                ) : null}
-                <span className="max-w-32 truncate">{name}</span>
-              </Button>
-              <div className="flex-1" />
-              <Button
-                size="xs"
-                variant="ghost-muted"
-                aria-label={gt`Change model for ${{ name }}`}
-                onClick={() => {
-                  setOpen(false);
-                  onModel(index);
-                }}
-              >
-                <span className="max-w-32 truncate">{modelLabel}</span>
-                <ChevronDownIcon />
-              </Button>
-              {onRemove ? (
+          {visibleIndices.map((index) => {
+            const { name, selection, provider, modelLabel } = members[index]!;
+            return (
+              <div key={`${index}:${name}`} className="flex items-center gap-1">
                 <Button
-                  size="icon-xs"
-                  variant="ghost-muted"
-                  aria-label={gt`Remove ${{ model: selection.model }}`}
-                  onClick={() => onRemove(selection)}
+                  size="sm"
+                  variant="ghost"
+                  disabled={mentioned || !allowed.includes(index)}
+                  aria-pressed={recipients.includes(index)}
+                  onClick={() => onAddress(index)}
                 >
-                  <XIcon />
+                  <span className="size-4">
+                    {recipients.includes(index) ? <CheckIcon className="size-4" /> : null}
+                  </span>
+                  {provider ? (
+                    <ProviderInstanceIcon {...provider} className="size-4" iconClassName="size-4" />
+                  ) : null}
+                  <span className="max-w-32 truncate">{name}</span>
                 </Button>
-              ) : null}
-            </div>
-          ))}
+                <div className="flex-1" />
+                <Button
+                  size="xs"
+                  variant="ghost-muted"
+                  aria-label={gt`Change model for ${{ name }}`}
+                  onClick={() => {
+                    setOpen(false);
+                    onModel(index);
+                  }}
+                >
+                  <span className="max-w-32 truncate">{modelLabel}</span>
+                  <ChevronDownIcon />
+                </Button>
+                {onRemove ? (
+                  <Button
+                    size="icon-xs"
+                    variant="ghost-muted"
+                    aria-label={gt`Remove ${{ model: selection.model }}`}
+                    onClick={() => onRemove(index)}
+                  >
+                    <XIcon />
+                  </Button>
+                ) : null}
+              </div>
+            );
+          })}
         </div>
       </PopoverPopup>
     </Popover>

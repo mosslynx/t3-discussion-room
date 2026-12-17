@@ -21,6 +21,7 @@ import {
   DialogFooter,
 } from "../ui/dialog";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
+import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { shareSelection, type DiscussionSource } from "./discussion.logic";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 
@@ -35,12 +36,17 @@ export function audienceTitle(audience: Audience, members: Members, everyone: st
 function ChooseAudience({
   audience,
   members,
+  activeMemberIndices,
   onChange,
 }: {
   audience: Audience;
   members: Members;
+  activeMemberIndices?: ReadonlyArray<number> | undefined;
   onChange: (value: Audience) => void;
 }) {
+  const selectableIndices = (activeMemberIndices ?? members.map((_, index) => index)).filter(
+    (index) => members[index] !== undefined,
+  );
   return (
     <div className="grid gap-2 text-sm">
       <label className="flex cursor-pointer items-center gap-2">
@@ -50,20 +56,23 @@ function ChooseAudience({
         />
         <T>Everyone</T>
       </label>
-      {members.map(({ name }, i) => (
-        <label key={name} className="flex cursor-pointer items-center gap-2">
-          <Checkbox
-            checked={audience?.includes(i) ?? false}
-            onCheckedChange={(checked) => {
-              const next = checked
-                ? [...(audience ?? []), i].sort((a, b) => a - b)
-                : (audience ?? []).filter((n) => n !== i);
-              onChange(next.length === members.length ? null : next);
-            }}
-          />
-          <span dir="auto">{name}</span>
-        </label>
-      ))}
+      {selectableIndices.map((i) => {
+        const { name } = members[i]!;
+        return (
+          <label key={`${i}:${name}`} className="flex cursor-pointer items-center gap-2">
+            <Checkbox
+              checked={audience?.includes(i) ?? false}
+              onCheckedChange={(checked) => {
+                const next = checked
+                  ? [...new Set([...(audience ?? []), i])].sort((a, b) => a - b)
+                  : (audience ?? []).filter((n) => n !== i);
+                onChange(next.length === selectableIndices.length ? null : next);
+              }}
+            />
+            <span dir="auto">{name}</span>
+          </label>
+        );
+      })}
     </div>
   );
 }
@@ -220,6 +229,7 @@ export function DiscussionModeBar({
   sharesCount,
   speakers,
   disabled,
+  canUseMultiMemberModes = true,
   onSelectGroup,
   onSelectIndependent,
   onDisableAutoFollowUp,
@@ -238,6 +248,7 @@ export function DiscussionModeBar({
   readonly sharesCount: number;
   readonly speakers: readonly number[];
   readonly disabled: boolean;
+  readonly canUseMultiMemberModes?: boolean | undefined;
   readonly onSelectGroup: () => void;
   readonly onSelectIndependent: () => void;
   readonly onDisableAutoFollowUp: () => void;
@@ -248,6 +259,13 @@ export function DiscussionModeBar({
 }) {
   const gt = useGT();
   const [followUpOpen, setFollowUpOpen] = useState(false);
+  const multiMemberDisabled = disabled || !canUseMultiMemberModes;
+  if (multiMemberDisabled && followUpOpen) {
+    setFollowUpOpen(false);
+  }
+  const multiMemberDisabledReason = !canUseMultiMemberModes
+    ? gt`Needs at least 2 active members`
+    : null;
 
   if (audience?.length === 1) {
     const privateMemberName = members[audience[0]!]?.name ?? "";
@@ -300,6 +318,29 @@ export function DiscussionModeBar({
               ? gt`Only selected members can see this`
               : null;
 
+  const autoFollowUpLabel =
+    response === "free"
+      ? autoSummarize
+        ? gt`Auto follow-up · ${{ count: followUps }} · Auto-summarize`
+        : gt`Auto follow-up · ${{ count: followUps }}`
+      : gt`Auto follow-up`;
+  const independentButton = (
+    <button
+      type="button"
+      disabled={multiMemberDisabled}
+      aria-pressed={response === "independent"}
+      onClick={onSelectIndependent}
+      className={cn(
+        "inline-flex h-6 cursor-pointer items-center rounded-md px-2 transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60 sm:h-5",
+        response === "independent"
+          ? "bg-background font-medium text-foreground shadow-xs"
+          : "text-muted-foreground hover:text-foreground",
+      )}
+    >
+      <T context="discussion composer mode option">Independent</T>
+    </button>
+  );
+
   return (
     <div className="mb-1.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-1">
       <div
@@ -321,90 +362,100 @@ export function DiscussionModeBar({
         >
           <T context="discussion composer mode option">Group chat</T>
         </button>
-        <button
-          type="button"
-          disabled={disabled}
-          aria-pressed={response === "independent"}
-          onClick={onSelectIndependent}
-          className={cn(
-            "inline-flex h-6 cursor-pointer items-center rounded-md px-2 transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60 sm:h-5",
-            response === "independent"
-              ? "bg-background font-medium text-foreground shadow-xs"
-              : "text-muted-foreground hover:text-foreground",
-          )}
-        >
-          <T context="discussion composer mode option">Independent</T>
-        </button>
+        {multiMemberDisabledReason ? (
+          <SharedTooltipTrigger
+            render={<span className="inline-flex">{independentButton}</span>}
+            label={multiMemberDisabledReason}
+            side="top"
+          />
+        ) : (
+          independentButton
+        )}
       </div>
 
       {isGroupMode ? (
-        <Popover open={followUpOpen} onOpenChange={setFollowUpOpen}>
-          <PopoverTrigger
+        multiMemberDisabledReason ? (
+          <SharedTooltipTrigger
             render={
-              <Button
-                size="xs"
-                variant={response === "free" ? "secondary" : "ghost-muted"}
-                disabled={disabled}
-              />
+              <span className="inline-flex">
+                <Button
+                  size="xs"
+                  variant={response === "free" ? "secondary" : "ghost-muted"}
+                  disabled
+                >
+                  {autoFollowUpLabel}
+                  <ChevronDownIcon aria-hidden />
+                </Button>
+              </span>
             }
-          >
-            {response === "free"
-              ? autoSummarize
-                ? gt`Auto follow-up · ${{ count: followUps }} · Auto-summarize`
-                : gt`Auto follow-up · ${{ count: followUps }}`
-              : gt`Auto follow-up`}
-            <ChevronDownIcon aria-hidden />
-          </PopoverTrigger>
-          <PopoverPopup side="top" align="start" padding="compact">
-            <div className="grid min-w-48 gap-1">
-              <Button
-                size="sm"
-                variant={response !== "free" ? "secondary" : "ghost"}
-                className="w-full justify-between"
-                disabled={disabled}
-                onClick={() => {
-                  onDisableAutoFollowUp();
-                  setFollowUpOpen(false);
-                }}
-              >
-                <span>
-                  <T>Off (single round)</T>
-                </span>
-                {response !== "free" ? <CheckIcon aria-hidden /> : null}
-              </Button>
-              {[2, 3, 6].map((count) => {
-                const isSelected = response === "free" && followUps === count;
-                return (
-                  <Button
-                    key={count}
-                    size="sm"
-                    variant={isSelected ? "secondary" : "ghost"}
-                    className="w-full justify-between"
-                    disabled={disabled}
-                    onClick={() => onSelectFollowUps(count)}
-                  >
-                    <span>{gt`Up to ${{ count }} follow-ups`}</span>
-                    {isSelected ? <CheckIcon aria-hidden /> : null}
-                  </Button>
-                );
-              })}
-              {response === "free" ? (
-                <div className="mt-1 border-t border-border/60 pt-1.5">
-                  <label className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:text-foreground">
-                    <Checkbox
-                      checked={autoSummarize}
+            label={multiMemberDisabledReason}
+            side="top"
+          />
+        ) : (
+          <Popover open={followUpOpen} onOpenChange={setFollowUpOpen}>
+            <PopoverTrigger
+              render={
+                <Button
+                  size="xs"
+                  variant={response === "free" ? "secondary" : "ghost-muted"}
+                  disabled={disabled}
+                />
+              }
+            >
+              {autoFollowUpLabel}
+              <ChevronDownIcon aria-hidden />
+            </PopoverTrigger>
+            <PopoverPopup side="top" align="start" padding="compact">
+              <div className="grid min-w-48 gap-1">
+                <Button
+                  size="sm"
+                  variant={response !== "free" ? "secondary" : "ghost"}
+                  className="w-full justify-between"
+                  disabled={disabled}
+                  onClick={() => {
+                    onDisableAutoFollowUp();
+                    setFollowUpOpen(false);
+                  }}
+                >
+                  <span>
+                    <T>Off (single round)</T>
+                  </span>
+                  {response !== "free" ? <CheckIcon aria-hidden /> : null}
+                </Button>
+                {[2, 3, 6].map((count) => {
+                  const isSelected = response === "free" && followUps === count;
+                  return (
+                    <Button
+                      key={count}
+                      size="sm"
+                      variant={isSelected ? "secondary" : "ghost"}
+                      className="w-full justify-between"
                       disabled={disabled}
-                      onCheckedChange={(checked) => onAutoSummarizeChange(checked === true)}
-                    />
-                    <span>
-                      <T>Auto-summarize when done</T>
-                    </span>
-                  </label>
-                </div>
-              ) : null}
-            </div>
-          </PopoverPopup>
-        </Popover>
+                      onClick={() => onSelectFollowUps(count)}
+                    >
+                      <span>{gt`Up to ${{ count }} follow-ups`}</span>
+                      {isSelected ? <CheckIcon aria-hidden /> : null}
+                    </Button>
+                  );
+                })}
+                {response === "free" ? (
+                  <div className="mt-1 border-t border-border/60 pt-1.5">
+                    <label className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:text-foreground">
+                      <Checkbox
+                        checked={autoSummarize}
+                        disabled={disabled}
+                        onCheckedChange={(checked) => onAutoSummarizeChange(checked === true)}
+                      />
+                      <span>
+                        <T>Auto-summarize when done</T>
+                      </span>
+                    </label>
+                  </div>
+                ) : null}
+              </div>
+            </PopoverPopup>
+          </Popover>
+        )
       ) : null}
 
       {response === "independent" ? (
@@ -492,6 +543,7 @@ export function DiscussionShare({
   anchor,
   sources,
   members,
+  activeMemberIndices,
   onCancel,
   onConfirm,
   followUps,
@@ -502,6 +554,7 @@ export function DiscussionShare({
   anchor: DiscussionSource;
   sources: readonly DiscussionSource[];
   members: Members;
+  activeMemberIndices?: ReadonlyArray<number> | undefined;
   onCancel: () => void;
   onConfirm: (ids: string[], audience: Audience, mode: ResponseMode) => void;
   followUps: number;
@@ -513,6 +566,10 @@ export function DiscussionShare({
   const [audience, setAudience] = useState<Audience>([]);
   const [mode, setMode] = useState<ResponseMode>("normal");
   const [multi, setMulti] = useState(false);
+  const selectableCount = (activeMemberIndices ?? members.map((_, index) => index)).filter(
+    (index) => members[index] !== undefined,
+  ).length;
+  const singleTarget = audience?.length === 1 || (audience === null && selectableCount < 2);
   const available = sources.filter((s) => s.scope === anchor.scope);
   const selected = available.filter((s) => ids.includes(s.id));
   return (
@@ -593,20 +650,22 @@ export function DiscussionShare({
                 </span>
                 <ChooseAudience
                   members={members}
+                  activeMemberIndices={activeMemberIndices}
                   audience={audience}
                   onChange={(value) => {
                     setAudience(value);
-                    if (value?.length === 1 && mode !== "share") setMode("normal");
+                    const isSingle = value?.length === 1 || (value === null && selectableCount < 2);
+                    if (isSingle && mode !== "share") setMode("normal");
                   }}
                 />
               </div>
               <ResponsePicker
-                single={audience?.length === 1}
+                single={singleTarget}
                 sharing
                 mode={mode}
                 onChange={setMode}
                 disabled={false}
-                {...(audience?.length === 1
+                {...(singleTarget
                   ? {}
                   : {
                       followUps,
@@ -643,17 +702,23 @@ export function DiscussionShare({
 
 export function DiscussionSideChatDialog({
   members,
+  activeMemberIndices,
   providers,
   onCancel,
   onConfirm,
 }: {
   readonly members: ReadonlyArray<{ readonly name: string; readonly instanceId: string }>;
+  readonly activeMemberIndices?: ReadonlyArray<number> | undefined;
   readonly providers: ReadonlyArray<ProviderInstanceEntry>;
   readonly onCancel: () => void;
   readonly onConfirm: (audience: Audience) => void;
 }) {
   const gt = useGT();
   const [selected, setSelected] = useState<number[]>([]);
+  const selectableIndices = (activeMemberIndices ?? members.map((_, index) => index)).filter(
+    (index) => members[index] !== undefined,
+  );
+  const effectiveSelected = selected.filter((index) => selectableIndices.includes(index));
   const toggleIndex = (index: number, checked: boolean) => {
     setSelected((previous) =>
       checked
@@ -662,11 +727,11 @@ export function DiscussionSideChatDialog({
     );
   };
   const confirmLabel =
-    selected.length === 0
+    effectiveSelected.length === 0
       ? gt`Start side chat`
-      : selected.length === 1
+      : effectiveSelected.length === 1
         ? gt`Start private chat`
-        : selected.length === members.length
+        : effectiveSelected.length === selectableIndices.length
           ? gt`Open public discussion`
           : gt`Start group discussion`;
 
@@ -688,12 +753,16 @@ export function DiscussionSideChatDialog({
         </DialogHeader>
         <DialogPanel>
           <div className="grid gap-2 text-sm">
-            {members.map((member, index) => {
+            {selectableIndices.map((index) => {
+              const member = members[index]!;
               const provider = providers.find((item) => item.instanceId === member.instanceId);
               return (
-                <label key={member.name} className="flex cursor-pointer items-center gap-2">
+                <label
+                  key={`${index}:${member.name}`}
+                  className="flex cursor-pointer items-center gap-2"
+                >
                   <Checkbox
-                    checked={selected.includes(index)}
+                    checked={effectiveSelected.includes(index)}
                     onCheckedChange={(checked) => toggleIndex(index, checked === true)}
                   />
                   {provider ? (
@@ -716,8 +785,12 @@ export function DiscussionSideChatDialog({
             <T>Cancel</T>
           </Button>
           <Button
-            disabled={selected.length === 0}
-            onClick={() => onConfirm(selected.length === members.length ? null : selected)}
+            disabled={effectiveSelected.length === 0}
+            onClick={() =>
+              onConfirm(
+                effectiveSelected.length === selectableIndices.length ? null : effectiveSelected,
+              )
+            }
           >
             {confirmLabel}
           </Button>
