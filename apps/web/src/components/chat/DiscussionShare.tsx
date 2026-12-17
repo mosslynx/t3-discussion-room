@@ -1,6 +1,13 @@
 import { useState } from "react";
-import { T, useGT } from "gt-react";
-import { UsersIcon, LockKeyholeIcon, ChevronDownIcon, PaperclipIcon } from "lucide-react";
+import { part, plural, T, useGT } from "gt-react";
+import {
+  CheckIcon,
+  ChevronDownIcon,
+  LockKeyholeIcon,
+  PaperclipIcon,
+  UsersIcon,
+} from "lucide-react";
+import { cn } from "../../lib/utils";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
@@ -199,6 +206,251 @@ export function ResponsePicker({
         </div>
       </PopoverPopup>
     </Popover>
+  );
+}
+
+export function DiscussionModeBar({
+  audience,
+  members,
+  response,
+  followUps,
+  autoSummarize,
+  includeHistory,
+  priorDiscussionCount,
+  sharesCount,
+  speakers,
+  disabled,
+  onSelectGroup,
+  onSelectIndependent,
+  onDisableAutoFollowUp,
+  onSelectFollowUps,
+  onAutoSummarizeChange,
+  onIncludeHistoryChange,
+  onToggleShareOnly,
+}: {
+  readonly audience: Audience;
+  readonly members: Members;
+  readonly response: ResponseMode;
+  readonly followUps: number;
+  readonly autoSummarize: boolean;
+  readonly includeHistory: boolean;
+  readonly priorDiscussionCount: number;
+  readonly sharesCount: number;
+  readonly speakers: readonly number[];
+  readonly disabled: boolean;
+  readonly onSelectGroup: () => void;
+  readonly onSelectIndependent: () => void;
+  readonly onDisableAutoFollowUp: () => void;
+  readonly onSelectFollowUps: (count: number) => void;
+  readonly onAutoSummarizeChange: (value: boolean) => void;
+  readonly onIncludeHistoryChange: (value: boolean) => void;
+  readonly onToggleShareOnly: () => void;
+}) {
+  const gt = useGT();
+  const [followUpOpen, setFollowUpOpen] = useState(false);
+
+  if (audience?.length === 1) {
+    const privateMemberName = members[audience[0]!]?.name ?? "";
+    return (
+      <div className="mb-1.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-1">
+        <span className="flex min-w-0 flex-1 items-center gap-1.5 text-xs text-muted-foreground">
+          <LockKeyholeIcon className="size-3.5 shrink-0" aria-hidden />
+          <span role="status" className="truncate">
+            {gt`Only visible to you and ${{ name: privateMemberName }}, and won’t flow back to the main room`}
+          </span>
+        </span>
+        {sharesCount > 0 ? (
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Button
+              size="xs"
+              variant={response === "share" ? "secondary" : "ghost-muted"}
+              disabled={disabled}
+              aria-pressed={response === "share"}
+              onClick={onToggleShareOnly}
+            >
+              <T>Share only</T>
+            </Button>
+            {response === "share" ? (
+              <span className="text-xs text-muted-foreground">{gt`No immediate reply`}</span>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
+  const isGroupMode = response === "normal" || response === "free";
+  const effectiveIncludeHistory = includeHistory && priorDiscussionCount > 0;
+  const speakerNames = speakers
+    .map((index) => members[index]?.name)
+    .filter(Boolean)
+    .join(", ");
+  const statusText =
+    response === "share"
+      ? gt`No immediate reply`
+      : response === "independent"
+        ? speakers.length > 0
+          ? gt`Only ${{ names: speakerNames }} will reply`
+          : gt`Replies hidden from each other`
+        : speakers.length > 0 && response === "free"
+          ? gt`${{ names: speakerNames }} reply first, others may follow up`
+          : speakers.length > 0
+            ? gt`Only ${{ names: speakerNames }} will reply`
+            : audience && audience.length > 1
+              ? gt`Only selected members can see this`
+              : null;
+
+  return (
+    <div className="mb-1.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-1">
+      <div
+        role="group"
+        aria-label={gt`Response mode`}
+        className="inline-flex shrink-0 items-center rounded-lg bg-muted/40 p-0.5 text-xs"
+      >
+        <button
+          type="button"
+          disabled={disabled}
+          aria-pressed={isGroupMode}
+          onClick={onSelectGroup}
+          className={cn(
+            "inline-flex h-6 cursor-pointer items-center rounded-md px-2 transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60 sm:h-5",
+            isGroupMode
+              ? "bg-background font-medium text-foreground shadow-xs"
+              : "text-muted-foreground hover:text-foreground",
+          )}
+        >
+          <T context="discussion composer mode option">Group chat</T>
+        </button>
+        <button
+          type="button"
+          disabled={disabled}
+          aria-pressed={response === "independent"}
+          onClick={onSelectIndependent}
+          className={cn(
+            "inline-flex h-6 cursor-pointer items-center rounded-md px-2 transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60 sm:h-5",
+            response === "independent"
+              ? "bg-background font-medium text-foreground shadow-xs"
+              : "text-muted-foreground hover:text-foreground",
+          )}
+        >
+          <T context="discussion composer mode option">Independent</T>
+        </button>
+      </div>
+
+      {isGroupMode ? (
+        <Popover open={followUpOpen} onOpenChange={setFollowUpOpen}>
+          <PopoverTrigger
+            render={
+              <Button
+                size="xs"
+                variant={response === "free" ? "secondary" : "ghost-muted"}
+                disabled={disabled}
+              />
+            }
+          >
+            {response === "free"
+              ? autoSummarize
+                ? gt`Auto follow-up · ${{ count: followUps }} · Auto-summarize`
+                : gt`Auto follow-up · ${{ count: followUps }}`
+              : gt`Auto follow-up`}
+            <ChevronDownIcon aria-hidden />
+          </PopoverTrigger>
+          <PopoverPopup side="top" align="start" padding="compact">
+            <div className="grid min-w-48 gap-1">
+              <Button
+                size="sm"
+                variant={response !== "free" ? "secondary" : "ghost"}
+                className="w-full justify-between"
+                disabled={disabled}
+                onClick={() => {
+                  onDisableAutoFollowUp();
+                  setFollowUpOpen(false);
+                }}
+              >
+                <span>
+                  <T>Off (single round)</T>
+                </span>
+                {response !== "free" ? <CheckIcon aria-hidden /> : null}
+              </Button>
+              {[2, 3, 6].map((count) => {
+                const isSelected = response === "free" && followUps === count;
+                return (
+                  <Button
+                    key={count}
+                    size="sm"
+                    variant={isSelected ? "secondary" : "ghost"}
+                    className="w-full justify-between"
+                    disabled={disabled}
+                    onClick={() => onSelectFollowUps(count)}
+                  >
+                    <span>{gt`Up to ${{ count }} follow-ups`}</span>
+                    {isSelected ? <CheckIcon aria-hidden /> : null}
+                  </Button>
+                );
+              })}
+              {response === "free" ? (
+                <div className="mt-1 border-t border-border/60 pt-1.5">
+                  <label className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:text-foreground">
+                    <Checkbox
+                      checked={autoSummarize}
+                      disabled={disabled}
+                      onCheckedChange={(checked) => onAutoSummarizeChange(checked === true)}
+                    />
+                    <span>
+                      <T>Auto-summarize when done</T>
+                    </span>
+                  </label>
+                </div>
+              ) : null}
+            </div>
+          </PopoverPopup>
+        </Popover>
+      ) : null}
+
+      {response === "independent" ? (
+        <label
+          className={cn(
+            "flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground",
+            priorDiscussionCount === 0 ? "cursor-not-allowed opacity-60" : "cursor-pointer",
+          )}
+        >
+          <Checkbox
+            checked={effectiveIncludeHistory}
+            disabled={disabled || priorDiscussionCount === 0}
+            onCheckedChange={(checked) => onIncludeHistoryChange(checked === true)}
+          />
+          <span>
+            {priorDiscussionCount > 0
+              ? gt`${plural(
+                  { count: priorDiscussionCount },
+                  {
+                    one: part`Include prior discussion (${{ count: priorDiscussionCount }} round)`,
+                    other: part`Include prior discussion (${{ count: priorDiscussionCount }} rounds)`,
+                  },
+                )}`
+              : gt`Include prior discussion (none yet)`}
+          </span>
+        </label>
+      ) : null}
+
+      {sharesCount > 0 ? (
+        <Button
+          size="xs"
+          variant={response === "share" ? "secondary" : "ghost-muted"}
+          disabled={disabled}
+          aria-pressed={response === "share"}
+          onClick={onToggleShareOnly}
+        >
+          <T>Share only</T>
+        </Button>
+      ) : null}
+
+      {statusText ? (
+        <span role="status" className="ml-auto min-w-0 truncate text-xs text-muted-foreground">
+          {statusText}
+        </span>
+      ) : null}
+    </div>
   );
 }
 

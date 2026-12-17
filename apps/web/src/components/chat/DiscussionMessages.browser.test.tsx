@@ -10,7 +10,7 @@ import {
   type WorkflowStep,
 } from "@t3tools/contracts";
 import { Atom, AtomRegistry } from "effect/reactivity";
-import type { ComponentProps } from "react";
+import { useState, type ComponentProps } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
@@ -29,7 +29,7 @@ import {
 } from "./discussion.logic";
 import { DiscussionMessages } from "./DiscussionMessages";
 import { DiscussionRoomSidebar } from "./DiscussionRoomSidebar";
-import type { Audience } from "./DiscussionShare";
+import { DiscussionModeBar, type Audience, type ResponseMode } from "./DiscussionShare";
 import { DiscussionTimelineNav } from "./DiscussionTimelineNav";
 
 const environmentId = EnvironmentId.make("env-local");
@@ -427,7 +427,7 @@ it("renders running, structured completed, markdown fallback, and failed round s
           ],
         },
       ],
-      decisions: ["Choose default cache TTL (30s vs 5m)"],
+      decisions: ["Choose default cache TTL (30s vs 5m)", "Confirm mock-* fallback rule"],
     }),
   ]);
 
@@ -451,8 +451,28 @@ it("renders running, structured completed, markdown fallback, and failed round s
   const decisionButton = screen.getByRole("button", {
     name: "Choose default cache TTL (30s vs 5m)",
   });
+  await expect.element(decisionButton).not.toHaveAttribute("data-in-draft");
+  await expect.element(screen.getByText("In draft")).not.toBeInTheDocument();
   await decisionButton.click();
   expect(onUseDecision).toHaveBeenCalledWith("Choose default cache TTL (30s vs 5m)");
+
+  // Matching draftPrompt marks only the matching decision as In draft (including wildcard sanitization).
+  await screen.rerender(
+    renderView(completedFixture, null, {
+      onSummarize,
+      onUseDecision,
+      draftPrompt: 'Regarding "Confirm `mock-*` fallback rule": keep it',
+    }),
+  );
+  const inDraftDecision = screen.getByRole("button", {
+    name: /Confirm mock-\* fallback rule.*In draft/,
+  });
+  await expect.element(inDraftDecision).toHaveAttribute("data-in-draft", "true");
+  await expect
+    .element(screen.getByRole("button", { name: "Choose default cache TTL (30s vs 5m)" }))
+    .not.toHaveAttribute("data-in-draft");
+  await inDraftDecision.click();
+  expect(onUseDecision).toHaveBeenLastCalledWith("Confirm mock-* fallback rule");
 
   await screen.getByRole("button", { name: "Re-summarize" }).click();
   const resummarizeDialog = page.getByRole("dialog");
@@ -489,6 +509,22 @@ it("renders running, structured completed, markdown fallback, and failed round s
   await expect.element(screen.getByText("Rate limit exceeded")).toBeVisible();
   await screen.getByRole("button", { name: "Retry summary" }).click();
   expect(onSummarize).toHaveBeenLastCalledWith(0, 0);
+
+  // Verify Chinese "已在草稿" label renders cleanly with zero 单聊.
+  await using zhSummaryScreen = await render(
+    renderView(completedFixture, null, {
+      onSummarize,
+      onUseDecision,
+      draftPrompt: "关于「Confirm `mock-*` fallback rule」：保留",
+    }),
+    { locale: "zh" },
+  );
+  await expect
+    .element(
+      zhSummaryScreen.getByRole("button", { name: /Confirm mock-\* fallback rule.*已在草稿/ }),
+    )
+    .toHaveAttribute("data-in-draft", "true");
+  expect(zhSummaryScreen.container.textContent).not.toContain("单聊");
 });
 
 it("toggles whole-turn and single-reply collapse and triggers summarize and continue actions", async () => {
@@ -1219,4 +1255,177 @@ it("gates the SidebarDiscussionRow end button by cancelWorkflowRun permission an
   await expect
     .element(deniedScreen.getByRole("button", { name: "End discussion" }))
     .not.toBeInTheDocument();
+});
+
+function DiscussionModeBarHarness({
+  audience,
+  sharesCount = 0,
+  speakers = [],
+  priorDiscussionCount = 2,
+}: {
+  readonly audience: Audience;
+  readonly sharesCount?: number;
+  readonly speakers?: readonly number[];
+  readonly priorDiscussionCount?: number;
+}) {
+  const [response, setResponse] = useState<ResponseMode>("normal");
+  const [lastGroupResponse, setLastGroupResponse] = useState<"normal" | "free">("normal");
+  const [followUps, setFollowUps] = useState(3);
+  const [autoSummarize, setAutoSummarize] = useState(false);
+  const [includeHistory, setIncludeHistory] = useState(false);
+  return (
+    <div style={{ paddingTop: 260 }}>
+      <DiscussionModeBar
+        audience={audience}
+        members={[{ name: "Antigravity" }, { name: "Codex" }]}
+        response={response}
+        followUps={followUps}
+        autoSummarize={autoSummarize}
+        includeHistory={includeHistory}
+        priorDiscussionCount={priorDiscussionCount}
+        sharesCount={sharesCount}
+        speakers={speakers}
+        disabled={false}
+        onSelectGroup={() => {
+          if (response === "normal" || response === "free") return;
+          setResponse(lastGroupResponse);
+        }}
+        onSelectIndependent={() => setResponse("independent")}
+        onDisableAutoFollowUp={() => {
+          setResponse("normal");
+          setLastGroupResponse("normal");
+        }}
+        onSelectFollowUps={(count) => {
+          setFollowUps(count);
+          setResponse("free");
+          setLastGroupResponse("free");
+        }}
+        onAutoSummarizeChange={setAutoSummarize}
+        onIncludeHistoryChange={setIncludeHistory}
+        onToggleShareOnly={() => setResponse(response === "share" ? "normal" : "share")}
+      />
+    </div>
+  );
+}
+
+it("switches main-room segmented modes and auto follow-up popover, and hides mode switches in private chat", async () => {
+  await using screen = await render(<DiscussionModeBarHarness audience={null} />);
+
+  const groupButton = screen.getByRole("button", { name: "Group chat" });
+  const independentButton = screen.getByRole("button", { name: "Independent" });
+  await expect.element(groupButton).toHaveAttribute("aria-pressed", "true");
+  await expect.element(independentButton).toHaveAttribute("aria-pressed", "false");
+  await expect.element(screen.getByRole("button", { name: "Share only" })).not.toBeInTheDocument();
+  await expect.element(screen.getByRole("status")).not.toBeInTheDocument();
+
+  // Open Auto follow-up popover -> Off / 2 / 3 / 6; Auto-summarize appears only once enabled.
+  const autoFollowUpTrigger = screen.getByRole("button", { name: "Auto follow-up" });
+  await autoFollowUpTrigger.click();
+  const popover = page.getByRole("dialog");
+  await expect.element(popover.getByRole("button", { name: "Off (single round)" })).toBeVisible();
+  await expect.element(popover.getByRole("button", { name: "Up to 2 follow-ups" })).toBeVisible();
+  await expect.element(popover.getByRole("button", { name: "Up to 3 follow-ups" })).toBeVisible();
+  await expect.element(popover.getByRole("button", { name: "Up to 6 follow-ups" })).toBeVisible();
+  await expect
+    .element(popover.getByRole("checkbox", { name: "Auto-summarize when done" }))
+    .not.toBeInTheDocument();
+
+  await popover.getByRole("button", { name: "Up to 3 follow-ups" }).click();
+  await expect.element(screen.getByRole("button", { name: "Auto follow-up · 3" })).toBeVisible();
+  const autoSummarizeCheckbox = popover.getByRole("checkbox", {
+    name: "Auto-summarize when done",
+  });
+  await expect.element(autoSummarizeCheckbox).toBeInTheDocument();
+  await expect.element(autoSummarizeCheckbox).not.toBeChecked();
+  await popover.getByText("Auto-summarize when done").click();
+  await expect.element(autoSummarizeCheckbox).toBeChecked();
+  await expect
+    .element(screen.getByRole("button", { name: "Auto follow-up · 3 · Auto-summarize" }))
+    .toBeVisible();
+
+  await popover.getByRole("button", { name: "Up to 6 follow-ups" }).click();
+  await expect
+    .element(screen.getByRole("button", { name: "Auto follow-up · 6 · Auto-summarize" }))
+    .toBeVisible();
+
+  // Switching to Independent hides Auto follow-up, shows prior-discussion toggle and quiet status.
+  await independentButton.click();
+  await expect.element(independentButton).toHaveAttribute("aria-pressed", "true");
+  await expect.element(groupButton).toHaveAttribute("aria-pressed", "false");
+  await expect
+    .element(screen.getByRole("button", { name: /Auto follow-up/ }))
+    .not.toBeInTheDocument();
+  await expect
+    .element(screen.getByRole("checkbox", { name: "Include prior discussion (2 rounds)" }))
+    .toBeInTheDocument();
+  await expect.element(screen.getByText("Include prior discussion (2 rounds)")).toBeVisible();
+  await expect.element(screen.getByText("Replies hidden from each other")).toBeVisible();
+
+  // Switching back to Group chat preserves recent Auto follow-up configuration; Off turns it off.
+  await groupButton.click();
+  const restoredTrigger = screen.getByRole("button", {
+    name: "Auto follow-up · 6 · Auto-summarize",
+  });
+  await expect.element(restoredTrigger).toBeVisible();
+  await restoredTrigger.click();
+  await page.getByRole("dialog").getByRole("button", { name: "Off (single round)" }).click();
+  await expect.element(screen.getByRole("button", { name: "Auto follow-up" })).toBeVisible();
+
+  // Mentioning a speaker shows concise status; Share only appears only when sharesCount > 0.
+  await screen.rerender(
+    <DiscussionModeBarHarness audience={null} sharesCount={1} speakers={[1]} />,
+  );
+  await expect.element(screen.getByText("Only Codex will reply")).toBeVisible();
+  const shareOnlyButton = screen.getByRole("button", { name: "Share only" });
+  await expect.element(shareOnlyButton).toHaveAttribute("aria-pressed", "false");
+  await shareOnlyButton.click();
+  await expect.element(shareOnlyButton).toHaveAttribute("aria-pressed", "true");
+  await expect.element(screen.getByText("No immediate reply")).toBeVisible();
+  await shareOnlyButton.click();
+  await expect.element(shareOnlyButton).toHaveAttribute("aria-pressed", "false");
+
+  // Single-member private chat hides mode switches and auto follow-up, showing only privacy hint.
+  await screen.rerender(<DiscussionModeBarHarness audience={[0]} sharesCount={0} />);
+  await expect.element(screen.getByRole("button", { name: "Group chat" })).not.toBeInTheDocument();
+  await expect.element(screen.getByRole("button", { name: "Independent" })).not.toBeInTheDocument();
+  await expect
+    .element(screen.getByRole("button", { name: /Auto follow-up/ }))
+    .not.toBeInTheDocument();
+  await expect.element(screen.getByRole("button", { name: "Share only" })).not.toBeInTheDocument();
+  await expect
+    .element(
+      screen.getByText("Only visible to you and Antigravity, and won’t flow back to the main room"),
+    )
+    .toBeVisible();
+
+  await screen.rerender(<DiscussionModeBarHarness audience={[0]} sharesCount={1} />);
+  await expect.element(screen.getByRole("button", { name: "Share only" })).toBeVisible();
+
+  // Chinese locale copy for main room + popover + private chat has zero 单聊.
+  await using zhScreen = await render(<DiscussionModeBarHarness audience={null} />, {
+    locale: "zh",
+  });
+  await expect.element(zhScreen.getByRole("button", { name: "群聊讨论" })).toBeVisible();
+  await expect.element(zhScreen.getByRole("button", { name: "独立盲答" })).toBeVisible();
+  await zhScreen.getByRole("button", { name: "自动接话" }).click();
+  const zhPopover = page.getByRole("dialog");
+  await expect.element(zhPopover.getByRole("button", { name: "关闭（仅答本轮）" })).toBeVisible();
+  await expect.element(zhPopover.getByRole("button", { name: "最多 2 次" })).toBeVisible();
+  await expect.element(zhPopover.getByRole("button", { name: "最多 3 次" })).toBeVisible();
+  await expect.element(zhPopover.getByRole("button", { name: "最多 6 次" })).toBeVisible();
+  await zhPopover.getByRole("button", { name: "最多 3 次" }).click();
+  await zhPopover.getByText("结束后自动汇总结论").click();
+  await expect
+    .element(zhPopover.getByRole("checkbox", { name: "结束后自动汇总结论" }))
+    .toBeChecked();
+  await expect
+    .element(zhScreen.getByRole("button", { name: "自动接话 · 3 次 · 自动汇总" }))
+    .toBeVisible();
+  expect(zhScreen.container.textContent).not.toContain("单聊");
+
+  await zhScreen.rerender(<DiscussionModeBarHarness audience={[0]} />);
+  await expect.element(zhScreen.getByText("仅你与 Antigravity 可见，不会回流主会场")).toBeVisible();
+  await expect.element(zhScreen.getByRole("button", { name: "群聊讨论" })).not.toBeInTheDocument();
+  await expect.element(zhScreen.getByRole("button", { name: "自动接话" })).not.toBeInTheDocument();
+  expect(zhScreen.container.textContent).not.toContain("单聊");
 });

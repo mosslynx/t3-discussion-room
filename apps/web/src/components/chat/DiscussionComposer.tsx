@@ -47,10 +47,9 @@ import { composerDraftContentChanged, referencedThreadContexts } from "./compose
 import type { ChatComposerHandle, ChatComposerProps } from "./ChatComposer";
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
 import {
-  AudiencePicker,
+  DiscussionModeBar,
   DiscussionShare,
   DiscussionSideChatDialog,
-  ResponsePicker,
   SourcePreview,
   type Audience,
   type ResponseMode,
@@ -59,7 +58,7 @@ import { useImperativeHandle, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useEnvironmentSettings } from "../../hooks/useSettings";
 
-import { cn, newMessageId, randomUUID } from "../../lib/utils";
+import { newMessageId, randomUUID } from "../../lib/utils";
 import { getAppModelOptionsForInstance } from "../../modelSelection";
 import {
   isProviderInstancePickerReady,
@@ -86,7 +85,6 @@ import {
   useDiscussionSidebarSlot,
 } from "../sidebar/discussionSidebarSlot";
 import { Button } from "../ui/button";
-import { Checkbox } from "../ui/checkbox";
 import { useSidebarMobile } from "../ui/sidebar";
 import { toastManager } from "../ui/toast";
 
@@ -224,6 +222,9 @@ export function DiscussionComposer({
   );
   const [response, setResponse] = useState<ResponseMode>(
     latest?.visibility === "independent" ? "independent" : latest?.automatic ? "free" : "normal",
+  );
+  const [lastGroupResponse, setLastGroupResponse] = useState<"normal" | "free">(
+    latest?.automatic ? "free" : "normal",
   );
   const [followUps, setFollowUps] = useState(latest?.followUps ?? 3);
   const [autoSummarize, setAutoSummarize] = useState(latest?.autoSummarize !== undefined);
@@ -416,10 +417,15 @@ export function DiscussionComposer({
       setSelections(selections.map((item, i) => (i === target ? { instanceId, model } : item)));
   };
   const changeAudience = (value: Audience, next: ResponseMode = response) => {
+    const resolvedResponse: ResponseMode =
+      value?.length === 1 && next !== "share" ? "normal" : next;
     setAudience(value);
     setActive(value?.[0] ?? active);
     setAddressed([]);
-    setResponse(value?.length === 1 && next !== "share" ? "normal" : next);
+    setResponse(resolvedResponse);
+    if (value?.length !== 1 && (resolvedResponse === "normal" || resolvedResponse === "free")) {
+      setLastGroupResponse(resolvedResponse);
+    }
     setError(null);
     setShares([]);
     setShowScrollToBottom(false);
@@ -1376,29 +1382,7 @@ export function DiscussionComposer({
   const clampedFindActiveIndex =
     findMatchCount > 0 ? Math.min(findActiveIndex, findMatchCount - 1) : 0;
   const activeFindMatch = findResult.matches[clampedFindActiveIndex] ?? null;
-  const speakerNames = speakers.map((i) => members[i]?.name).join(", ");
-  const statusText =
-    response === "share"
-      ? gt`No immediate reply`
-      : response === "independent"
-        ? effectiveIncludeHistory
-          ? gt`Replies hidden from each other · Includes prior discussion`
-          : gt`Replies hidden from each other`
-        : audience?.length === 1
-          ? gt`Only you and ${{ name: members[audience[0]!]?.name }} can see this`
-          : audience && audience.length > 1
-            ? gt`Only selected members can see this`
-            : speakers.length && automatic
-              ? autoSummarize
-                ? gt`${{ names: speakerNames }} reply first, others may follow up · Auto-summarize`
-                : gt`${{ names: speakerNames }} reply first, others may follow up`
-              : speakers.length
-                ? gt`Only ${{ names: speakerNames }} will reply`
-                : automatic
-                  ? autoSummarize
-                    ? gt`Up to ${{ count: followUps }} follow-ups · Auto-summarize`
-                    : gt`Up to ${{ count: followUps }} follow-ups`
-                  : gt`All members reply`;
+  const readyMemberNames = members.map((member) => member.name).join(" · ");
   return (
     <>
       {sharing ? (
@@ -1482,6 +1466,7 @@ export function DiscussionComposer({
             canContinue ? (turnItem) => void continueOpenFloor(turnItem) : undefined
           }
           onUseDecision={!ended && run?.status !== "paused" ? handleUseDecision : undefined}
+          draftPrompt={currentDraft.prompt}
           canContinue={canContinue}
           summarizingTurns={summarizingTurns}
           audience={audience}
@@ -1559,69 +1544,61 @@ export function DiscussionComposer({
               }
             >
               {!input ? (
-                <h2 className="mb-6 text-center text-2xl font-medium tracking-tight sm:text-3xl">
-                  <T>What should everyone discuss?</T>
-                </h2>
+                <div className="mb-6 space-y-1.5 text-center">
+                  <h2 className="text-2xl font-medium tracking-tight sm:text-3xl">
+                    <T>What should everyone discuss?</T>
+                  </h2>
+                  <p className="px-4 text-xs text-muted-foreground">
+                    {members.length >= 2
+                      ? gt`${plural(
+                          { count: members.length },
+                          {
+                            one: part`${{ count: members.length }} model ready: ${{ names: readyMemberNames }}`,
+                            other: part`${{ count: members.length }} models ready: ${{ names: readyMemberNames }}`,
+                          },
+                        )}`
+                      : gt`Hold Shift in the model menu at the bottom right to select at least two models`}
+                  </p>
+                </div>
               ) : null}
-              <div className="mb-1.5 flex min-w-0 items-center gap-1.5 px-1">
-                <AudiencePicker
-                  audience={audience}
-                  members={members}
-                  onChange={(value) => changeAudience(value)}
-                  disabled={busy || members.length < 2 || !!shares.length}
-                />
-                <ResponsePicker
-                  mode={response}
-                  disabled={busy}
-                  onChange={(value) => {
-                    setResponse(value);
-                    setError(null);
-                  }}
-                  single={audience?.length === 1}
-                  sharing={shares.length > 0}
-                  {...(audience?.length === 1
-                    ? {}
-                    : {
-                        followUps,
-                        onFollowUpsChange: setFollowUps,
-                        autoSummarize,
-                        onAutoSummarizeChange: setAutoSummarize,
-                      })}
-                />
-                {response === "independent" ? (
-                  <label
-                    className={cn(
-                      "flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground",
-                      priorDiscussionCount === 0
-                        ? "cursor-not-allowed opacity-60"
-                        : "cursor-pointer",
-                    )}
-                  >
-                    <Checkbox
-                      checked={effectiveIncludeHistory}
-                      disabled={busy || priorDiscussionCount === 0}
-                      onCheckedChange={(checked) => setIncludeHistory(checked === true)}
-                    />
-                    <span>
-                      {priorDiscussionCount > 0
-                        ? gt`${plural(
-                            { count: priorDiscussionCount },
-                            {
-                              one: part`Include prior discussion (${{ count: priorDiscussionCount }} round)`,
-                              other: part`Include prior discussion (${{ count: priorDiscussionCount }} rounds)`,
-                            },
-                          )}`
-                        : gt`Include prior discussion (none yet)`}
-                    </span>
-                  </label>
-                ) : null}
-                <span
-                  role="status"
-                  className="min-w-0 flex-1 truncate text-xs text-muted-foreground"
-                >
-                  {statusText}
-                </span>
-              </div>
+              <DiscussionModeBar
+                audience={audience}
+                members={members}
+                response={response}
+                followUps={followUps}
+                autoSummarize={autoSummarize}
+                includeHistory={includeHistory}
+                priorDiscussionCount={priorDiscussionCount}
+                sharesCount={shares.length}
+                speakers={speakers}
+                disabled={busy}
+                onSelectGroup={() => {
+                  if (response === "normal" || response === "free") return;
+                  setResponse(lastGroupResponse);
+                  setError(null);
+                }}
+                onSelectIndependent={() => {
+                  setResponse("independent");
+                  setError(null);
+                }}
+                onDisableAutoFollowUp={() => {
+                  setResponse("normal");
+                  setLastGroupResponse("normal");
+                  setError(null);
+                }}
+                onSelectFollowUps={(count) => {
+                  setFollowUps(count);
+                  setResponse("free");
+                  setLastGroupResponse("free");
+                  setError(null);
+                }}
+                onAutoSummarizeChange={setAutoSummarize}
+                onIncludeHistoryChange={setIncludeHistory}
+                onToggleShareOnly={() => {
+                  setResponse(response === "share" ? "normal" : "share");
+                  setError(null);
+                }}
+              />
               {shares.length ? (
                 <div className="mb-2 max-h-44 overflow-auto rounded-lg border px-3 py-2">
                   <div className="flex items-center justify-between">

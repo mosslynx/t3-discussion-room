@@ -11640,17 +11640,26 @@
   "001e2d35c41b9749": "Impossible de joindre la capture d’écran.",
   "b2fa95657153aa6a": [["count"], " models"],
   "7566f56ca0c89f26": "Cancel queued message",
-  "c449a4be646acbd0": "No immediate reply",
-  "de1c442411f87c96": "Replies hidden from each other · Includes prior discussion",
+  "8d26edbb84be70d3": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " modèle prêt : ", ["names"]],
+        "other": [["count"], " modèles prêts : ", ["names"]]
+      }
+    ]
+  ],
+  "34e46a4c1e0a7f04": "Maintenez Shift dans le menu des modèles en bas à droite pour sélectionner au moins deux modèles",
+  "c449a4be646acbd0": "Pas de réponse immédiate",
   "d0a917d3f25a2f80": "Replies hidden from each other",
-  "5be1a080bdd8945e": ["Only you and ", ["name"], " can see this"],
   "69d42058e28359e5": "Only selected members can see this",
-  "d60e9f9b80d74e90": [["names"], " répond en premier, d'autres peuvent rebondir · Résumé auto"],
+  "bae2830dfc50f5ae": "Mode de réponse",
+  "ad18d74897792c95": ["Relance automatique · ", ["count"], " · Résumé auto"],
+  "85470591de6831dd": ["Relance automatique · ", ["count"]],
   "08fa49239115a35e": [["names"], " reply first, others may follow up"],
   "a1dfa56a3612c44e": ["Only ", ["names"], " will reply"],
-  "1290e5dd4dbade59": ["Jusqu'à ", ["count"], " relances · Résumé auto"],
-  "f8f4f1b0f9980ae1": ["Up to ", ["count"], " follow-ups"],
-  "28a406ff4ea03c7f": "All members reply",
+  "f8f4f1b0f9980ae1": ["Jusqu'à ", ["count"], " relances"],
   "f91f77b068e4b597": [
     [
       "count",
@@ -23883,9 +23892,15 @@
   "64da494cc3251905": "Résumer à nouveau",
   "590315ce8fcdb5b0": "Conclusions clés",
   "a4a4c69e070a8f9a": "Désaccords ouverts",
+  "e711ac6b3ee6b139": "Dans le brouillon",
   "f15ca1e0edf624e9": "Décision attendue",
   "d7b483541f54da18": "Discussion",
   "15660687171dcdf1": "Partager uniquement",
+  "9983952ddadb7f22": [
+    "Visible uniquement par vous et ",
+    ["name"],
+    ", sans retour dans le salon principal"
+  ],
   "0396f74541616c6b": "Visible par",
   "e321d312eb7386a8": "Appliquer",
   "603b033b6a658a29": "Partager des messages",
@@ -23921,6 +23936,9 @@
   "11b08e14fa5e6160": "De quoi souhaitez-vous discuter ?",
   "82d4362685bf1fe5": "Limite de relances",
   "61bdbe6c52623ba2": "Résumer automatiquement à la fin",
+  "b6c1b8ce67a8b0de": "Discussion groupée",
+  "91bbeafdb84a419a": "Indépendant",
+  "63c2fafcf84e577b": "Désactivé (un seul tour)",
   "80086ed7cbcfd30d": "Messages partagés",
   "707c33514f122147": [
     "Chaque modèle consomme votre quota et utilise un arbre de travail distinct à partir du commit",

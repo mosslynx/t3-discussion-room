@@ -208,6 +208,7 @@ export function DiscussionMessages({
   onSummarize,
   onContinueOpenFloor,
   onUseDecision,
+  draftPrompt,
   canContinue,
   summarizingTurns,
   disabled,
@@ -241,6 +242,7 @@ export function DiscussionMessages({
   onSummarize?: ((turn: number, memberIndex: number) => void) | undefined;
   onContinueOpenFloor?: ((turnItem: DiscussionTimeline[number]) => void) | undefined;
   onUseDecision?: ((decisionText: string) => void) | undefined;
+  draftPrompt?: string | undefined;
   canContinue?: boolean | undefined;
   summarizingTurns?: ReadonlySet<number> | undefined;
   disabled: boolean;
@@ -1751,6 +1753,7 @@ export function DiscussionMessages({
                               : undefined
                           }
                           onUseDecision={canReply && onUseDecision ? onUseDecision : undefined}
+                          draftPrompt={draftPrompt}
                         />
                       </div>
                     ) : null}

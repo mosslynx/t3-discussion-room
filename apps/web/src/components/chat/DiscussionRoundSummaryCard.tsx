@@ -23,7 +23,7 @@ import ChatMarkdown from "../ChatMarkdown";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
-import { discussionPlainSummary } from "./discussion.logic";
+import { discussionPlainSummary, isDiscussionDecisionInDraft } from "./discussion.logic";
 
 const DEFAULT_VISIBLE_CONCLUSIONS = 4;
 const DEFAULT_VISIBLE_DECISIONS = 4;
@@ -148,6 +148,7 @@ export function DiscussionRoundSummaryCard({
   canSummarize,
   busy = false,
   findActive = false,
+  draftPrompt = "",
   onSummarize,
   onUseDecision,
 }: {
@@ -162,6 +163,7 @@ export function DiscussionRoundSummaryCard({
   readonly canSummarize: boolean;
   readonly busy?: boolean;
   readonly findActive?: boolean;
+  readonly draftPrompt?: string | undefined;
   readonly onSummarize?: ((memberIndex: number) => void) | undefined;
   readonly onUseDecision?: ((decisionText: string) => void) | undefined;
 }) {
@@ -177,7 +179,7 @@ export function DiscussionRoundSummaryCard({
       <section
         data-timeline-row-id={rowId}
         role="status"
-        className="rounded-xl border border-border/70 bg-card/75 p-4 text-sm transition-shadow duration-300 data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background"
+        className="rounded-xl border border-border/60 bg-card/70 p-4 text-sm transition-shadow duration-300 data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background sm:p-5"
       >
         <div className="flex items-start gap-2.5">
           <MergeIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden />
@@ -200,7 +202,7 @@ export function DiscussionRoundSummaryCard({
       <section
         data-timeline-row-id={rowId}
         role="alert"
-        className="rounded-xl border border-destructive/30 bg-destructive/5 p-4 text-sm transition-shadow duration-300 data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background"
+        className="rounded-xl border border-destructive/30 bg-destructive/5 p-4 text-sm transition-shadow duration-300 data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background sm:p-5"
       >
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="flex min-w-0 flex-1 items-start gap-2.5">
@@ -273,12 +275,19 @@ export function DiscussionRoundSummaryCard({
     });
   };
 
+  const hasBody =
+    showHeadline ||
+    summary.conclusions.length > 0 ||
+    summary.disagreements.length > 0 ||
+    summary.decisions.length > 0 ||
+    markdownFallback !== null;
+
   return (
     <section
       data-timeline-row-id={rowId}
       data-find-active={findActive ? "true" : undefined}
       className={cn(
-        "rounded-xl border border-border/70 bg-card/75 p-4 text-sm transition-shadow duration-300 data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background",
+        "rounded-xl border border-border/60 bg-card/70 p-4 text-sm transition-shadow duration-300 data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background sm:p-5",
         findActive && "ring-2 ring-primary/40 ring-offset-2 ring-offset-background",
       )}
     >
@@ -329,195 +338,224 @@ export function DiscussionRoundSummaryCard({
         </div>
       </div>
 
-      {showHeadline ? (
-        <p
-          data-thread-find-text="true"
-          dir="auto"
-          className="mt-3 font-medium leading-relaxed wrap-anywhere text-foreground"
-        >
-          {summary.headline}
-        </p>
-      ) : null}
-
-      {summary.conclusions.length > 0 ? (
-        <div className="mt-3.5 space-y-2">
-          <h4 className="text-xs font-medium text-muted-foreground">
-            <T>Key conclusions</T>
-          </h4>
-          <ol className="space-y-2">
-            {withUniqueKeys(visibleConclusions, (point) => point.text).map(
-              ({ key, item: point }, index) => (
-                <li key={key} className="flex items-start gap-2.5">
-                  <span className="mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-md bg-muted/60 text-xs font-medium tabular-nums text-muted-foreground">
-                    {index + 1}
-                  </span>
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div data-thread-find-text="true" dir="auto">
-                      <ChatMarkdown
-                        text={point.text}
-                        cwd={undefined}
-                        className="text-sm leading-relaxed [&>p]:my-0"
-                      />
-                    </div>
-                    {point.members && point.members.length > 0 ? (
-                      <div className="flex flex-wrap items-center gap-1">
-                        {withUniqueKeys(point.members, (memberName) => memberName).map(
-                          ({ key: memberKey, item: memberName }) => (
-                            <span
-                              key={memberKey}
-                              data-thread-find-text="true"
-                              className="rounded-md bg-muted/60 px-1.5 py-0.5 text-2xs text-muted-foreground"
-                            >
-                              {memberName}
-                            </span>
-                          ),
-                        )}
-                      </div>
-                    ) : null}
-                  </div>
-                </li>
-              ),
-            )}
-          </ol>
-          {!findActive && summary.conclusions.length > DEFAULT_VISIBLE_CONCLUSIONS ? (
-            <Button
-              size="xs"
-              variant="ghost-muted"
-              aria-expanded={conclusionsExpanded}
-              onClick={() => setConclusionsExpanded((expanded) => !expanded)}
+      {hasBody ? (
+        <div className="mt-4 space-y-4">
+          {showHeadline ? (
+            <p
+              data-thread-find-text="true"
+              dir="auto"
+              className="text-base font-medium leading-relaxed wrap-anywhere text-foreground"
             >
-              <ChevronDownIcon
-                className={cn("transition-transform", conclusionsExpanded && "rotate-180")}
-                aria-hidden
-              />
-              {conclusionsExpanded
-                ? gt({ context: "collapse expanded round summary list" })`Collapse`
-                : gt`${plural(
-                    { count: hiddenConclusionsCount },
-                    {
-                      one: part`Show ${{ count: hiddenConclusionsCount }} more conclusion`,
-                      other: part`Show ${{ count: hiddenConclusionsCount }} more conclusions`,
-                    },
-                  )}`}
-            </Button>
+              {summary.headline}
+            </p>
           ) : null}
-        </div>
-      ) : null}
 
-      {summary.disagreements.length > 0 ? (
-        <div className="mt-3.5 space-y-2">
-          <h4 className="text-xs font-medium text-muted-foreground">
-            <T>Open disagreements</T>
-          </h4>
-          <div className="space-y-2">
-            {withUniqueKeys(summary.disagreements, (entry) => entry.topic).map(
-              ({ key, item: entry }) => (
-                <div key={key} className="space-y-1.5 rounded-lg bg-muted/30 px-3 py-2">
-                  <div
-                    data-thread-find-text="true"
-                    dir="auto"
-                    className="text-xs font-medium wrap-anywhere text-foreground"
-                  >
-                    {entry.topic}
-                  </div>
-                  <div className="space-y-1">
-                    {withUniqueKeys(
-                      entry.positions,
-                      (position) => `${position.member}:${position.stance}`,
-                    ).map(({ key: positionKey, item: position }) => (
+          {summary.conclusions.length > 0 ? (
+            <div className="space-y-2.5">
+              <h4 className="text-xs font-medium text-muted-foreground">
+                <T>Key conclusions</T>
+              </h4>
+              <ol className="space-y-3">
+                {withUniqueKeys(visibleConclusions, (point) => point.text).map(
+                  ({ key, item: point }, index) => (
+                    <li key={key} className="flex items-start gap-2.5">
+                      <span className="mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-muted/70 text-2xs font-medium tabular-nums text-foreground/80">
+                        {index + 1}
+                      </span>
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div data-thread-find-text="true" dir="auto">
+                          <ChatMarkdown
+                            text={point.text}
+                            cwd={undefined}
+                            className="text-sm leading-relaxed [&>p]:my-0"
+                          />
+                        </div>
+                        {point.members && point.members.length > 0 ? (
+                          <div className="flex flex-wrap items-center gap-1">
+                            {withUniqueKeys(point.members, (memberName) => memberName).map(
+                              ({ key: memberKey, item: memberName }) => (
+                                <span
+                                  key={memberKey}
+                                  data-thread-find-text="true"
+                                  className="rounded-md bg-muted/45 px-1.5 py-0.5 text-2xs text-muted-foreground/85"
+                                >
+                                  {memberName}
+                                </span>
+                              ),
+                            )}
+                          </div>
+                        ) : null}
+                      </div>
+                    </li>
+                  ),
+                )}
+              </ol>
+              {!findActive && summary.conclusions.length > DEFAULT_VISIBLE_CONCLUSIONS ? (
+                <Button
+                  size="xs"
+                  variant="ghost-muted"
+                  aria-expanded={conclusionsExpanded}
+                  onClick={() => setConclusionsExpanded((expanded) => !expanded)}
+                >
+                  <ChevronDownIcon
+                    className={cn("transition-transform", conclusionsExpanded && "rotate-180")}
+                    aria-hidden
+                  />
+                  {conclusionsExpanded
+                    ? gt({ context: "collapse expanded round summary list" })`Collapse`
+                    : gt`${plural(
+                        { count: hiddenConclusionsCount },
+                        {
+                          one: part`Show ${{ count: hiddenConclusionsCount }} more conclusion`,
+                          other: part`Show ${{ count: hiddenConclusionsCount }} more conclusions`,
+                        },
+                      )}`}
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+
+          {summary.disagreements.length > 0 ? (
+            <div className="space-y-2.5">
+              <h4 className="text-xs font-medium text-muted-foreground">
+                <T>Open disagreements</T>
+              </h4>
+              <div className="space-y-2">
+                {withUniqueKeys(summary.disagreements, (entry) => entry.topic).map(
+                  ({ key, item: entry }) => (
+                    <div key={key} className="space-y-1.5 rounded-lg bg-muted/30 px-3.5 py-2.5">
                       <div
-                        key={positionKey}
-                        className="flex items-baseline gap-2 text-xs leading-relaxed"
+                        data-thread-find-text="true"
+                        dir="auto"
+                        className="text-xs font-medium wrap-anywhere text-foreground"
                       >
-                        <span
-                          data-thread-find-text="true"
-                          className="shrink-0 rounded-md bg-muted/60 px-1.5 py-0.5 text-2xs font-medium text-foreground/85"
-                        >
-                          {position.member}
-                        </span>
+                        {entry.topic}
+                      </div>
+                      <div className="space-y-1">
+                        {withUniqueKeys(
+                          entry.positions,
+                          (position) => `${position.member}:${position.stance}`,
+                        ).map(({ key: positionKey, item: position }) => (
+                          <div
+                            key={positionKey}
+                            className="flex items-baseline gap-2 text-xs leading-relaxed"
+                          >
+                            <span
+                              data-thread-find-text="true"
+                              className="shrink-0 rounded-md bg-muted/55 px-1.5 py-0.5 text-2xs font-medium text-foreground/80"
+                            >
+                              {position.member}
+                            </span>
+                            <span
+                              data-thread-find-text="true"
+                              dir="auto"
+                              className="min-w-0 flex-1 wrap-anywhere text-muted-foreground"
+                            >
+                              {position.stance}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ),
+                )}
+              </div>
+            </div>
+          ) : null}
+
+          {summary.decisions.length > 0 ? (
+            <div className="space-y-2.5">
+              <h4 className="text-xs font-medium text-muted-foreground">
+                <T>Needs your decision</T>
+              </h4>
+              <div className="space-y-1.5">
+                {withUniqueKeys(visibleDecisions, (decision) => decision).map(
+                  ({ key, item: decision }) => {
+                    const isInDraft = isDiscussionDecisionInDraft({
+                      livePrompt: draftPrompt,
+                      decisionText: decision,
+                    });
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        disabled={!onUseDecision}
+                        data-in-draft={isInDraft ? "true" : undefined}
+                        onClick={() => onUseDecision?.(decision)}
+                        className={cn(
+                          "group/decision flex w-full min-w-0 cursor-pointer items-start gap-2.5 rounded-lg px-3 py-2 text-left text-sm leading-relaxed transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:opacity-70",
+                          isInDraft
+                            ? "bg-accent/55 text-foreground hover:bg-accent/70"
+                            : "bg-muted/35 text-foreground hover:bg-muted/70",
+                        )}
+                      >
+                        {isInDraft ? (
+                          <CheckIcon
+                            className="mt-0.5 size-3.5 shrink-0 text-success"
+                            aria-hidden
+                          />
+                        ) : (
+                          <MessageSquarePlusIcon
+                            className="mt-0.5 size-3.5 shrink-0 text-muted-foreground transition-colors group-hover/decision:text-foreground"
+                            aria-hidden
+                          />
+                        )}
                         <span
                           data-thread-find-text="true"
                           dir="auto"
-                          className="min-w-0 flex-1 wrap-anywhere text-muted-foreground"
+                          className="min-w-0 flex-1 wrap-anywhere"
                         >
-                          {position.stance}
+                          {decision}
                         </span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ),
-            )}
-          </div>
-        </div>
-      ) : null}
-
-      {summary.decisions.length > 0 ? (
-        <div className="mt-3.5 space-y-2">
-          <h4 className="text-xs font-medium text-muted-foreground">
-            <T>Needs your decision</T>
-          </h4>
-          <div className="space-y-1.5">
-            {withUniqueKeys(visibleDecisions, (decision) => decision).map(
-              ({ key, item: decision }) => (
-                <button
-                  key={key}
-                  type="button"
-                  disabled={!onUseDecision}
-                  onClick={() => onUseDecision?.(decision)}
-                  className="group/decision flex w-full min-w-0 cursor-pointer items-start gap-2 rounded-lg bg-muted/35 px-3 py-2 text-left text-sm leading-relaxed text-foreground transition-colors hover:bg-muted/70 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:opacity-70"
+                        {isInDraft ? (
+                          <span className="mt-0.5 shrink-0 rounded-md bg-background/80 px-1.5 py-0.5 text-2xs font-medium text-success">
+                            <T>In draft</T>
+                          </span>
+                        ) : (
+                          <ArrowUpRightIcon
+                            className="mt-0.5 size-3.5 shrink-0 text-muted-foreground/70 transition-colors group-hover/decision:text-foreground"
+                            aria-hidden
+                          />
+                        )}
+                      </button>
+                    );
+                  },
+                )}
+              </div>
+              {!findActive && summary.decisions.length > DEFAULT_VISIBLE_DECISIONS ? (
+                <Button
+                  size="xs"
+                  variant="ghost-muted"
+                  aria-expanded={decisionsExpanded}
+                  onClick={() => setDecisionsExpanded((expanded) => !expanded)}
                 >
-                  <MessageSquarePlusIcon
-                    className="mt-0.5 size-3.5 shrink-0 text-muted-foreground transition-colors group-hover/decision:text-foreground"
+                  <ChevronDownIcon
+                    className={cn("transition-transform", decisionsExpanded && "rotate-180")}
                     aria-hidden
                   />
-                  <span
-                    data-thread-find-text="true"
-                    dir="auto"
-                    className="min-w-0 flex-1 wrap-anywhere"
-                  >
-                    {decision}
-                  </span>
-                  <ArrowUpRightIcon
-                    className="mt-0.5 size-3.5 shrink-0 text-muted-foreground/70 transition-colors group-hover/decision:text-foreground"
-                    aria-hidden
-                  />
-                </button>
-              ),
-            )}
-          </div>
-          {!findActive && summary.decisions.length > DEFAULT_VISIBLE_DECISIONS ? (
-            <Button
-              size="xs"
-              variant="ghost-muted"
-              aria-expanded={decisionsExpanded}
-              onClick={() => setDecisionsExpanded((expanded) => !expanded)}
-            >
-              <ChevronDownIcon
-                className={cn("transition-transform", decisionsExpanded && "rotate-180")}
-                aria-hidden
-              />
-              {decisionsExpanded
-                ? gt({ context: "collapse expanded round summary list" })`Collapse`
-                : gt`${plural(
-                    { count: hiddenDecisionsCount },
-                    {
-                      one: part`Show ${{ count: hiddenDecisionsCount }} more decision`,
-                      other: part`Show ${{ count: hiddenDecisionsCount }} more decisions`,
-                    },
-                  )}`}
-            </Button>
+                  {decisionsExpanded
+                    ? gt({ context: "collapse expanded round summary list" })`Collapse`
+                    : gt`${plural(
+                        { count: hiddenDecisionsCount },
+                        {
+                          one: part`Show ${{ count: hiddenDecisionsCount }} more decision`,
+                          other: part`Show ${{ count: hiddenDecisionsCount }} more decisions`,
+                        },
+                      )}`}
+                </Button>
+              ) : null}
+            </div>
           ) : null}
-        </div>
-      ) : null}
 
-      {markdownFallback ? (
-        <div data-thread-find-text="true" className="mt-2.5">
-          <ChatMarkdown
-            text={markdownFallback}
-            cwd={undefined}
-            className="text-sm leading-relaxed"
-          />
+          {markdownFallback ? (
+            <div data-thread-find-text="true">
+              <ChatMarkdown
+                text={markdownFallback}
+                cwd={undefined}
+                className="text-sm leading-relaxed"
+              />
+            </div>
+          ) : null}
         </div>
       ) : null}
     </section>

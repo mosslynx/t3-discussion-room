@@ -11564,20 +11564,26 @@
   "001e2d35c41b9749": "No se pudo adjuntar la captura de pantalla.",
   "b2fa95657153aa6a": [["count"], " models"],
   "7566f56ca0c89f26": "Cancel queued message",
-  "c449a4be646acbd0": "No immediate reply",
-  "de1c442411f87c96": "Replies hidden from each other · Includes prior discussion",
-  "d0a917d3f25a2f80": "Replies hidden from each other",
-  "5be1a080bdd8945e": ["Only you and ", ["name"], " can see this"],
-  "69d42058e28359e5": "Only selected members can see this",
-  "d60e9f9b80d74e90": [
-    ["names"],
-    " responde primero; otros pueden intervenir · Resumir automáticamente"
+  "8d26edbb84be70d3": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " modelo listo: ", ["names"]],
+        "other": [["count"], " modelos listos: ", ["names"]]
+      }
+    ]
   ],
+  "34e46a4c1e0a7f04": "Mantén pulsada Shift en el menú de modelos abajo a la derecha para elegir al menos dos modelos",
+  "c449a4be646acbd0": "Sin respuesta inmediata",
+  "d0a917d3f25a2f80": "Replies hidden from each other",
+  "69d42058e28359e5": "Only selected members can see this",
+  "bae2830dfc50f5ae": "Modo de respuesta",
+  "ad18d74897792c95": ["Respuestas automáticas · ", ["count"], " · Resumen automático"],
+  "85470591de6831dd": ["Respuestas automáticas · ", ["count"]],
   "08fa49239115a35e": [["names"], " reply first, others may follow up"],
   "a1dfa56a3612c44e": ["Only ", ["names"], " will reply"],
-  "1290e5dd4dbade59": ["Hasta ", ["count"], " intervenciones · Resumir automáticamente"],
-  "f8f4f1b0f9980ae1": ["Up to ", ["count"], " follow-ups"],
-  "28a406ff4ea03c7f": "All members reply",
+  "f8f4f1b0f9980ae1": ["Hasta ", ["count"], " respuestas"],
   "f91f77b068e4b597": [
     [
       "count",
@@ -23778,9 +23784,11 @@
   "64da494cc3251905": "Volver a resumir",
   "590315ce8fcdb5b0": "Conclusiones clave",
   "a4a4c69e070a8f9a": "Desacuerdos abiertos",
+  "e711ac6b3ee6b139": "En borrador",
   "f15ca1e0edf624e9": "Requiere tu decisión",
   "d7b483541f54da18": "Debate",
   "15660687171dcdf1": "Solo compartir",
+  "9983952ddadb7f22": ["Solo visible para ti y ", ["name"], ", no volverá a la sala principal"],
   "0396f74541616c6b": "Visible para",
   "e321d312eb7386a8": "Aplicar",
   "603b033b6a658a29": "Compartir mensajes",
@@ -23816,6 +23824,9 @@
   "11b08e14fa5e6160": "¿Qué quieren debatir?",
   "82d4362685bf1fe5": "Límite de intervenciones",
   "61bdbe6c52623ba2": "Resumir automáticamente al terminar",
+  "b6c1b8ce67a8b0de": "Chat grupal",
+  "91bbeafdb84a419a": "Independiente",
+  "63c2fafcf84e577b": "Desactivado (una ronda)",
   "80086ed7cbcfd30d": "Mensajes compartidos",
   "707c33514f122147": [
     "Cada modelo consume tu cuota y usa un árbol de trabajo propio desde el commit",
