@@ -1,3 +1,4 @@
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import { NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
@@ -20,6 +21,64 @@ const discussionModel = Schema.Struct({
   model: TrimmedNonEmptyString,
   options: Schema.optionalKey(Schema.Array(ProviderOptionSelection)),
 });
+export const DiscussionParticipant = Schema.Struct({
+  name: TrimmedNonEmptyString,
+  instanceId: ProviderInstanceId,
+  ...discussionModel.fields,
+});
+export type DiscussionParticipant = typeof DiscussionParticipant.Type;
+export const DiscussionMemberChange = Schema.Union([
+  Schema.TaggedStruct("add", { participant: DiscussionParticipant }),
+  Schema.TaggedStruct("remove", { member: NonNegativeInt }),
+  Schema.TaggedStruct("restore", { member: NonNegativeInt }),
+]);
+export type DiscussionMemberChange = typeof DiscussionMemberChange.Type;
+export const discussionMemberStep = (seq: number) => `member-${seq}`;
+const decodeMemberChange = Schema.decodeUnknownOption(DiscussionMemberChange);
+
+export function resolveDiscussionRoster(
+  initialParticipants: ReadonlyArray<DiscussionParticipant>,
+  steps: ReadonlyArray<{
+    readonly name: string;
+    readonly status: string;
+    readonly result: unknown;
+  }>,
+): {
+  readonly participants: ReadonlyArray<DiscussionParticipant>;
+  readonly removedMembers: ReadonlyArray<number>;
+  readonly activeMembers: ReadonlyArray<number>;
+  readonly nextStepSeq: number;
+} {
+  const participants = [...initialParticipants];
+  const removed = new Set<number>();
+  const changes: Array<{ seq: number; change: DiscussionMemberChange }> = [];
+  let nextStepSeq = 0;
+  for (const step of steps) {
+    const match = /^member-(\d+)$/.exec(step.name);
+    if (!match) continue;
+    const seq = Number(match[1]);
+    if (!Number.isSafeInteger(seq)) continue;
+    nextStepSeq = Math.max(nextStepSeq, seq + 1);
+    if (step.status !== "completed") continue;
+    const change = decodeMemberChange(step.result);
+    if (Option.isSome(change)) changes.push({ seq, change: change.value });
+  }
+  for (const { change } of changes.sort((a, b) => a.seq - b.seq)) {
+    if (change._tag === "add") participants.push(change.participant);
+    else if (change.member < participants.length) {
+      if (change._tag === "remove") removed.add(change.member);
+      else removed.delete(change.member);
+    }
+  }
+  const indices = participants.map((_, index) => index);
+  return {
+    participants,
+    removedMembers: indices.filter((index) => removed.has(index)),
+    activeMembers: indices.filter((index) => !removed.has(index)),
+    nextStepSeq,
+  };
+}
+
 export const DiscussionMaterials = Schema.Struct({
   attachments: Schema.Array(ChatAttachment).check(Schema.isMaxLength(100)),
   context: Schema.optionalKey(OrchestrationMessageContext),
@@ -45,6 +104,8 @@ export const DiscussionMessage = Schema.Struct({
   ...discussionAudience.fields,
   question,
   models: Schema.Array(discussionModel),
+  members: Schema.optionalKey(Schema.Array(DiscussionParticipant)),
+  removedMembers: Schema.optionalKey(Schema.Array(NonNegativeInt)),
 });
 export type DiscussionMessage = typeof DiscussionMessage.Type;
 export const discussionMessageStep = (turn: number) => `message-${turn}`;
@@ -78,17 +139,27 @@ export const DiscussionRoundSummary = Schema.Struct({
 export type DiscussionRoundSummary = typeof DiscussionRoundSummary.Type;
 
 export function discussionAudienceOf(message: DiscussionMessage, count: number) {
-  return Array.from(
-    message.audience ??
-      (message.visibility === "single"
-        ? message.recipients
-        : Array.from({ length: count }, (_, i) => i)),
-  ).sort((a, b) => a - b);
+  const audience =
+    message.audience ?? (message.visibility === "single" ? message.recipients : undefined);
+  if (audience) return Array.from(audience).sort((a, b) => a - b);
+  const removed = new Set(message.removedMembers);
+  return Array.from({ length: message.members?.length ?? count }, (_, i) => i).filter(
+    (index) => !removed.has(index),
+  );
 }
 
 export function discussionScope(message: DiscussionMessage, count: number) {
+  if (
+    message.visibility === "public" ||
+    (message.visibility === "independent" && message.audience === undefined)
+  )
+    return "public";
   const audience = discussionAudienceOf(message, count);
-  return audience.length === count ? "public" : audience.join(",");
+  return audience.length === (message.members?.length ?? count) &&
+    message.visibility !== "single" &&
+    !message.removedMembers?.length
+    ? "public"
+    : audience.join(",");
 }
 export const DiscussionAction = Schema.Struct({
   runId: TrimmedNonEmptyString,
@@ -102,6 +173,9 @@ export const DiscussionAction = Schema.Struct({
     Schema.TaggedStruct("dequeue", {}),
     Schema.TaggedStruct("stop", {}),
     Schema.TaggedStruct("summarize", { member: NonNegativeInt }),
+    Schema.TaggedStruct("addMember", { participant: DiscussionParticipant }),
+    Schema.TaggedStruct("removeMember", { member: NonNegativeInt }),
+    Schema.TaggedStruct("restoreMember", { member: NonNegativeInt }),
   ]),
 });
 export type DiscussionAction = typeof DiscussionAction.Type;
@@ -113,13 +187,7 @@ export const DiscussionInput = Schema.Struct({
   mode: Schema.Literals(["host", "automatic", "chat"]),
   runtimeMode: Schema.optionalKey(RuntimeMode),
   chat: Schema.optionalKey(discussionAudience),
-  participants: Schema.Array(
-    Schema.Struct({
-      name: TrimmedNonEmptyString,
-      instanceId: ProviderInstanceId,
-      ...discussionModel.fields,
-    }),
-  ).check(Schema.isMinLength(2)),
+  participants: Schema.Array(DiscussionParticipant).check(Schema.isMinLength(2)),
 });
 export type DiscussionInput = typeof DiscussionInput.Type;
 

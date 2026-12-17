@@ -23,12 +23,29 @@ export function discussionTitle(question: string, maxChars = 48): string {
 
 export function discussionMessageProblem(
   message: DiscussionMessage,
-  members: number,
+  membersCount: number,
   canQuote: (name: string) => boolean,
   canShare: (name: string) => boolean = () => false,
+  removedMembers: ReadonlyArray<number> = [],
 ) {
   const { recipients, visibility, automatic, models, quotes, shares = [] } = message;
-  const audience = discussionAudienceOf(message, members);
+  const removed = new Set(removedMembers);
+  const activeMembers = Array.from({ length: membersCount }, (_, i) => i).filter(
+    (index) => !removed.has(index),
+  );
+  if (
+    removed.size !== removedMembers.length ||
+    removedMembers.some(
+      (index) => !Number.isInteger(index) || index < 0 || index >= membersCount,
+    ) ||
+    !activeMembers.length
+  )
+    return "Choose a valid set of active members.";
+  const audience =
+    message.audience === undefined && visibility !== "single"
+      ? activeMembers
+      : discussionAudienceOf(message, membersCount);
+  const audienceSet = new Set(audience);
   const materials = message.materials;
   if (materials) {
     const problem = getProviderAttachmentLimitError(materials.attachments);
@@ -43,12 +60,15 @@ export function discussionMessageProblem(
       return "Select and share the text instead of a link to another conversation.";
   }
   if (
-    new Set(audience).size !== audience.length ||
-    audience.some((index) => index >= members) ||
-    recipients.some((index) => !audience.includes(index)) ||
-    (visibility === "public" && audience.length !== members) ||
+    audienceSet.size !== audience.length ||
+    audience.some((index) => index < 0 || index >= membersCount || removed.has(index)) ||
+    recipients.some((index) => !audienceSet.has(index)) ||
+    (visibility === "public" &&
+      (audience.length !== activeMembers.length ||
+        audience.some((index, i) => index !== activeMembers[i]))) ||
     (visibility === "single" && audience.length !== 1) ||
-    (visibility === "group" && (audience.length < 2 || audience.length >= members))
+    (visibility === "group" && (audience.length < 2 || audience.length >= membersCount)) ||
+    (automatic && audience.length < 2)
   )
     return "Choose a valid audience and speakers within it.";
   if (new Set(shares).size !== shares.length || shares.some((key) => !canShare(key)))
@@ -60,14 +80,10 @@ export function discussionMessageProblem(
   if (message.followUps && !automatic) return "Enable follow-ups first.";
   if (message.autoSummarize !== undefined) {
     if (!automatic) return "Enable follow-ups to automatically summarize a turn.";
-    if (message.autoSummarize >= members || !audience.includes(message.autoSummarize))
+    if (removed.has(message.autoSummarize) || !audienceSet.has(message.autoSummarize))
       return "Choose a member of this turn's audience to summarize it.";
   }
-  if (
-    models.length !== members ||
-    recipients.some((index) => index >= members) ||
-    new Set(recipients).size !== recipients.length
-  ) {
+  if (models.length !== membersCount || new Set(recipients).size !== recipients.length) {
     return "Choose members of this discussion once each.";
   }
   if (visibility === "single" && recipients.length !== 1)

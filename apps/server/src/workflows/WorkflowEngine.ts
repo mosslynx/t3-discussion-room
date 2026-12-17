@@ -36,9 +36,12 @@ import {
   discussionAudienceOf,
   DiscussionInput,
   type DiscussionMaterials,
+  type DiscussionMemberChange,
+  discussionMemberStep,
   DiscussionMessage,
   discussionMessageStep,
   discussionSummaryStep,
+  resolveDiscussionRoster,
   type PullRequestListCursors,
   type WorkflowRunProgress,
   type WorkflowRunsUpdate,
@@ -139,10 +142,22 @@ const CANCEL_WAITS = Duration.seconds(30);
 const decodeTurnWatch = Schema.decodeUnknownEffect(Schema.toCodecJson(TurnWatch));
 const decodeDiscussion = Schema.decodeUnknownOption(DiscussionInput);
 const encodeDiscussion = Schema.encodeSync(Schema.toCodecJson(DiscussionInput));
+const decodeDiscussionSignal = Schema.decodeUnknownOption(DiscussionMessage);
 const decodeDiscussionMessage = Schema.decodeUnknownOption(
   Schema.fromJsonString(DiscussionMessage),
 );
 const encodeDiscussionMessage = Schema.encodeSync(Schema.toCodecJson(DiscussionMessage));
+const discussionRoster = (input: DiscussionInput, steps: ReadonlyArray<WorkflowStore.StepRow>) =>
+  resolveDiscussionRoster(
+    input.participants,
+    steps
+      .filter((step) => step.name.startsWith("member-"))
+      .map(({ name, status, result_json }) => ({
+        name,
+        status,
+        result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
+      })),
+  );
 const encodeTurnEnd = Schema.encodeEffect(Schema.toCodecJson(TurnEnd));
 // Times of day are the server's own, as they are for scheduled tasks.
 const localNow = DateTime.withCurrentZoneLocal(DateTime.nowInCurrentZone);
@@ -1366,16 +1381,6 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       return yield* new WorkflowInputError({ problem: "Buffered signal expired or was removed." });
     }
   });
-  const signal: Workflows["Service"]["signal"] = Effect.fn("Workflows.signal")(
-    function* (address, value, options) {
-      // A step queued for a place goes in when the pool gives it one, never on a signal. Refused
-      // here too, so a signal to a queue step that is done is not kept for nothing.
-      if ("wait" in address && (yield* store.queuesForPlace(address.runId, address.wait))) {
-        return yield* notForQueue(address.wait);
-      }
-      return yield* signalWait(address, value, options);
-    },
-  );
   const waitFor: Workflows["Service"]["waitFor"] = Effect.fn("Workflows.waitFor")(function* (
     runId,
     done,
@@ -1475,16 +1480,25 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   ) {
     const name = discussionSummaryStep(turn);
     const steps = yield* store.steps(runId);
+    const roster = discussionRoster(input, steps);
     const post = steps.find((step) => step.name === discussionMessageStep(turn));
-    const message =
+    const message: DiscussionMessage | undefined =
       turn === 0 && input.chat
         ? { ...input.chat, question: input.question, models: input.participants }
         : post?.status === "completed" && post.result_json
           ? Option.getOrUndefined(decodeDiscussionMessage(post.result_json))
           : undefined;
     if (!message) return yield* new WorkflowInputError({ problem: "This turn does not exist." });
-    const audience = discussionAudienceOf(message, input.participants.length);
-    if (!input.participants[member] || !message.models[member] || !audience.includes(member))
+    const audience = discussionAudienceOf(
+      message,
+      message.members?.length ?? input.participants.length,
+    );
+    if (
+      roster.removedMembers.includes(member) ||
+      !roster.participants[member] ||
+      !message.models[member] ||
+      !audience.includes(member)
+    )
       return yield* new WorkflowInputError({
         problem: "Choose a member of this turn's audience to summarize it.",
       });
@@ -1507,7 +1521,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         continue;
       const match = /^(\d+)-(\d+)$/.exec(step.name.slice(prefix.length));
       if (!match || !audience.includes(Number(match[2]))) continue;
-      const author = input.participants[Number(match[2])]?.name;
+      const author = roster.participants[Number(match[2])]?.name;
       const text = WorkflowStore.jsonValue(step.result_json);
       if (author && isSummaryReply(text)) replies.push({ author, pass: Number(match[1]), text });
     }
@@ -1517,7 +1531,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       });
     const { project, title, brief, model, ...launch } = discussionSummaryAgent(
       input.project,
-      input.participants,
+      roster.participants,
       message,
       member,
       replies,
@@ -1559,22 +1573,143 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       Effect.forkIn(scope, { startImmediately: true }),
     );
   }, Effect.uninterruptible);
+  const sendDiscussion = Effect.fn("Workflows.sendDiscussion")(function* (
+    runId: string,
+    turn: number,
+    first: DiscussionInput,
+    message: DiscussionMessage,
+    options: Parameters<Workflows["Service"]["signal"]>[2],
+    interrupt = false,
+  ) {
+    const address = { runId, wait: discussionMessageStep(turn) };
+    const { id } = options;
+    if (yield* store.signalSeen(id)) return "already_delivered" as const;
+    const pending = yield* store.mailNext([address]);
+    if (pending && !interrupt) {
+      if (pending.signalId === id) return "buffered" as const;
+      return yield* new WorkflowInputError({
+        problem: "A message is already queued for this turn.",
+      });
+    }
+    const steps = yield* store.steps(runId);
+    const roster = discussionRoster(first, steps);
+    // Only the server can pin a turn's membership. Old turns replay against the initial roster.
+    const { members: _members, removedMembers: _removedMembers, ...post } = message;
+    const stamped: DiscussionMessage = {
+      ...post,
+      ...(roster.participants.length > first.participants.length
+        ? { members: roster.participants }
+        : {}),
+      ...(roster.removedMembers.length ? { removedMembers: roster.removedMembers } : {}),
+    };
+    const problem = discussionMessageProblem(
+      stamped,
+      roster.participants.length,
+      (key) => {
+        const match = /^reply-(\d+)-0-\d+$/.exec(key);
+        if (!match || Number(match[1]) >= turn) return false;
+        const reply = steps.find((step) => step.name === key);
+        if (!reply?.result_json || reply.status !== "completed") return false;
+        const text = WorkflowStore.jsonValue(reply.result_json);
+        if (typeof text !== "string" || !text.trim()) return false;
+        if (Number(match[1]) === 0) return first.chat?.visibility === "independent";
+        const source = steps.find((step) => step.name === discussionMessageStep(Number(match[1])));
+        if (!source?.result_json) return false;
+        const decoded = decodeDiscussionMessage(source.result_json);
+        return Option.isSome(decoded) && decoded.value.visibility === "independent";
+      },
+      (key) => {
+        if (key === discussionMessageStep(0)) return turn > 0;
+        const match = /^(?:reply-(\d+)-\d+-\d+|message-(\d+))$/.exec(key);
+        if (!match || Number(match[1] ?? match[2]) >= turn) return false;
+        const step = steps.find((item) => item.name === key);
+        if (!step?.result_json || step.status !== "completed") return false;
+        if (match[2]) return Option.isSome(decodeDiscussionMessage(step.result_json));
+        const value = WorkflowStore.jsonValue(step.result_json);
+        return isSummaryReply(value);
+      },
+      roster.removedMembers,
+    );
+    if (problem) return yield* new WorkflowInputError({ problem });
+    const waiting = yield* store.waitAt(address);
+    if (!waiting && !(yield* store.discussionCanQueue(runId, turn)))
+      return yield* new WorkflowInputError({
+        problem: "The discussion has changed. Check the latest messages.",
+      });
+    if (pending?.signalId === id) {
+      if (!waiting) yield* stopDiscussionTurn(runId, turn - 1);
+      return "buffered" as const;
+    }
+    const retained = stamped.materials?.attachments.length
+      ? { ...stamped, materials: yield* retainMaterials(runId, stamped.materials) }
+      : stamped;
+    if (pending) yield* discardDiscussionMail(runId, pending.signalId);
+    if (!waiting && interrupt) yield* stopDiscussionTurn(runId, turn - 1);
+    // A discussion wait is unique per turn. Its durable mail bridges the last reply and wait opening.
+    const delivered = yield* signalWait(
+      address,
+      encodeDiscussionMessage(retained),
+      options,
+      waiting ? { questionToken: waiting.token } : "signal",
+    );
+    if (delivered === "buffered") {
+      yield* PubSub.publish(store.changes, runId);
+      return delivered;
+    }
+    if (delivered !== "delivered" && !(yield* store.signalSeen(id))) {
+      return yield* new WorkflowInputError({
+        problem: "Another message arrived first. Check the latest messages.",
+      });
+    }
+    return delivered;
+  });
+  const openDiscussion = Effect.fn("Workflows.openDiscussion")(function* (
+    row: WorkflowStore.RunRow,
+  ) {
+    const input =
+      row.workflow === DISCUSSION_WORKFLOW && row.input_json !== null
+        ? decodeDiscussion(WorkflowStore.jsonValue(row.input_json))
+        : Option.none();
+    if (Option.isNone(input) || input.value.mode !== "chat" || row.ended_at !== null) {
+      return yield* new WorkflowInputError({
+        problem: "This discussion is not open for messages.",
+      });
+    }
+    return input.value;
+  });
+  const signal: Workflows["Service"]["signal"] = Effect.fn("Workflows.signal")(
+    function* (address, value, options) {
+      // A step queued for a place goes in when the pool gives it one, never on a signal. Refused
+      // here too, so a signal to a queue step that is done is not kept for nothing.
+      if ("wait" in address && (yield* store.queuesForPlace(address.runId, address.wait))) {
+        return yield* notForQueue(address.wait);
+      }
+      // The CLI and MCP can also address a discussion wait directly.
+      if ("wait" in address && /^message-[1-9]\d*$/.test(address.wait)) {
+        const row = yield* store.run(address.runId);
+        if (row?.workflow === DISCUSSION_WORKFLOW) {
+          if (yield* store.signalSeen(options.id)) return "already_delivered" as const;
+          const input = yield* openDiscussion(row);
+          const turn = Number(address.wait.slice("message-".length));
+          const message = decodeDiscussionSignal(value);
+          if (Option.isNone(message))
+            return yield* new WorkflowInputError({ problem: "Choose a valid discussion message." });
+          return yield* discussionUpdates.withLock(
+            address.runId,
+            sendDiscussion(address.runId, turn, input, message.value, options),
+          );
+        }
+      }
+      return yield* signalWait(address, value, options);
+    },
+  );
   const updateDiscussion: Workflows["Service"]["updateDiscussion"] = Effect.fn(
     "Workflows.updateDiscussion",
   )(
     function* ({ runId, turn, action }) {
       const row = yield* requireRun(runId);
-      const input =
-        row.workflow === DISCUSSION_WORKFLOW && row.input_json !== null
-          ? decodeDiscussion(WorkflowStore.jsonValue(row.input_json))
-          : Option.none();
-      if (Option.isNone(input) || input.value.mode !== "chat" || row.ended_at !== null) {
-        return yield* new WorkflowInputError({
-          problem: "This discussion is not open for messages.",
-        });
-      }
-      if (action._tag === "summarize")
-        return yield* summarize(runId, input.value, turn, action.member);
+      const input = yield* openDiscussion(row);
+      if (action._tag === "summarize") return yield* summarize(runId, input, turn, action.member);
       if (action._tag === "stop" || action._tag === "dequeue") {
         const wait = discussionMessageStep(action._tag === "stop" ? turn + 1 : turn);
         const pending = yield* store.mailNext([{ runId, wait }]);
@@ -1582,79 +1717,60 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         if (action._tag === "stop") yield* stopDiscussionTurn(runId, turn);
         return;
       }
-      const address = { runId, wait: discussionMessageStep(turn) };
-      const id = WorkflowStore.jsonText(["discussion", runId, turn, action.id]);
-      if (yield* store.signalSeen(id)) return;
-      const pending = yield* store.mailNext([address]);
-      if (pending && !action.interrupt) {
-        if (pending.signalId === id) return;
-        return yield* new WorkflowInputError({
-          problem: "A message is already queued for this turn.",
-        });
-      }
-      const steps =
-        action.message.quotes.length || action.message.shares?.length
-          ? yield* store.steps(runId)
-          : [];
-      const first = input.value;
-      const problem = discussionMessageProblem(
-        action.message,
-        first.participants.length,
-        (key) => {
-          const match = /^reply-(\d+)-0-\d+$/.exec(key);
-          if (!match || Number(match[1]) >= turn) return false;
-          const reply = steps.find((step) => step.name === key);
-          if (!reply?.result_json || reply.status !== "completed") return false;
-          const text = WorkflowStore.jsonValue(reply.result_json);
-          if (typeof text !== "string" || !text.trim()) return false;
-          if (Number(match[1]) === 0) return first.chat?.visibility === "independent";
-          const post = steps.find((step) => step.name === discussionMessageStep(Number(match[1])));
-          if (!post?.result_json) return false;
-          const message = decodeDiscussionMessage(post.result_json);
-          return Option.isSome(message) && message.value.visibility === "independent";
-        },
-        (key) => {
-          if (key === discussionMessageStep(0)) return turn > 0;
-          const match = /^(?:reply-(\d+)-\d+-\d+|message-(\d+))$/.exec(key);
-          if (!match || Number(match[1] ?? match[2]) >= turn) return false;
-          const step = steps.find((item) => item.name === key);
-          if (!step?.result_json || step.status !== "completed") return false;
-          if (match[2]) return Option.isSome(decodeDiscussionMessage(step.result_json));
-          const value = WorkflowStore.jsonValue(step.result_json);
-          return isSummaryReply(value);
-        },
-      );
-      if (problem) return yield* new WorkflowInputError({ problem });
-      const waiting = yield* store.waitAt(address);
-      if (!waiting && !(yield* store.discussionCanQueue(runId, turn)))
-        return yield* new WorkflowInputError({
-          problem: "The discussion has changed. Check the latest messages.",
-        });
-      if (pending?.signalId === id) {
-        if (!waiting) yield* stopDiscussionTurn(runId, turn - 1);
+      if (action._tag === "send") {
+        const id = WorkflowStore.jsonText(["discussion", runId, turn, action.id]);
+        yield* sendDiscussion(runId, turn, input, action.message, { id }, action.interrupt);
         return;
       }
-      const message = action.message.materials?.attachments.length
-        ? { ...action.message, materials: yield* retainMaterials(runId, action.message.materials) }
-        : action.message;
-      if (pending) yield* discardDiscussionMail(runId, pending.signalId);
-      if (!waiting && action.interrupt) yield* stopDiscussionTurn(runId, turn - 1);
-      // A discussion wait is unique per turn. Its durable mail bridges the last reply and wait opening.
-      const delivered = yield* signalWait(
-        address,
-        encodeDiscussionMessage(message),
-        { id },
-        waiting ? { questionToken: waiting.token } : "signal",
-      );
-      if (delivered === "buffered") {
-        yield* PubSub.publish(store.changes, runId);
-        return;
-      }
-      if (delivered !== "delivered" && !(yield* store.signalSeen(id))) {
+      const steps = yield* store.steps(runId);
+      const wait = discussionMessageStep(turn);
+      if (
+        row.status !== "waiting" ||
+        row.detail !== wait ||
+        steps.some((step) => step.status === "running" && step.name.startsWith("reply-")) ||
+        (yield* queuedDiscussion(runId, steps)) ||
+        !(yield* store.waitAt({ runId, wait }))
+      )
         return yield* new WorkflowInputError({
-          problem: "Another message arrived first. Check the latest messages.",
+          problem: "Wait for the current round to finish before changing members.",
         });
+      const roster = discussionRoster(input, steps);
+      let change: DiscussionMemberChange;
+      if (action._tag === "addMember") {
+        const name = action.participant.name.trim().toLowerCase();
+        if (roster.participants.some((participant) => participant.name.toLowerCase() === name))
+          return yield* new WorkflowInputError({
+            problem: "Each participant needs a distinct name.",
+          });
+        change = { _tag: "add", participant: action.participant };
+      } else {
+        const { member } = action;
+        if (!roster.participants[member])
+          return yield* new WorkflowInputError({ problem: "Choose a member of this discussion." });
+        const removed = roster.removedMembers.includes(member);
+        if (action._tag === "removeMember") {
+          if (removed)
+            return yield* new WorkflowInputError({ problem: "This member is already removed." });
+          if (roster.activeMembers.length < 2)
+            return yield* new WorkflowInputError({
+              problem: "Keep at least one active member in the discussion.",
+            });
+          change = { _tag: "remove", member };
+        } else {
+          if (!removed)
+            return yield* new WorkflowInputError({ problem: "This member is already active." });
+          change = { _tag: "restore", member };
+        }
       }
+      const name = discussionMemberStep(roster.nextStepSeq);
+      yield* Effect.uninterruptible(
+        store
+          .stepStarted(runId, name, "step", "replace")
+          .pipe(
+            Effect.andThen(store.stepResult(runId, name, change, undefined, true)),
+            Effect.andThen(store.stepEnded(runId, name, "completed", null)),
+          ),
+      );
     },
     (effect, { runId }) => discussionUpdates.withLock(runId, effect),
   );

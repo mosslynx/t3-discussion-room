@@ -210,7 +210,7 @@ function combineMaterials(parts: readonly DiscussionMaterials[]): DiscussionMate
 const conversation = Effect.fn("Discussion.conversation")(function* (
   project: string,
   baseRef: string,
-  members: DiscussionInput["participants"],
+  initialMembers: DiscussionInput["participants"],
   first: DiscussionMessage,
   defaultRuntimeMode?: RuntimeMode,
 ) {
@@ -218,23 +218,27 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
   const threads = new Map<string, DiscussionBranch>();
   const history: { scope: string; entry: Spoken }[] = [];
   const independent = new Set<string>();
-  const independentReplies = members.map(() => new Array<IndependentReply>());
+  const independentReplies = initialMembers.map(() => new Array<IndependentReply>());
   const published = new Set<string>();
   const sources = new Map<string, Spoken>();
   const resources = new Map<Spoken, DiscussionMaterials>();
   let message = first;
   for (let turn = 0; ; turn++) {
+    const turnMembers = message.members ?? initialMembers;
+    const turnRemoved = message.removedMembers ?? [];
+    while (independentReplies.length < turnMembers.length) independentReplies.push([]);
     const problem = discussionMessageProblem(
       message,
-      members.length,
+      turnMembers.length,
       (id) => independent.has(id),
       (id) => sources.has(id),
+      turnRemoved,
     );
     if (problem) return yield* stop(problem);
     const { visibility, question, quotes, models } = message;
     const turnRuntimeMode = message.runtimeMode ?? defaultRuntimeMode ?? "approval-required";
-    const audience = discussionAudienceOf(message, members.length);
-    const scope = discussionScope(message, members.length);
+    const audience = discussionAudienceOf(message, turnMembers.length);
+    const scope = discussionScope(message, turnMembers.length);
     const isolated = visibility === "independent";
     const selections = [...new Set([...quotes, ...(message.shares ?? [])])];
     const messageName = discussionMessageStep(turn);
@@ -388,7 +392,7 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
       const replies = yield* Effect.forEach(
         plans,
         ({ current, name, member, prompt, forkFrom, forkFallback }) => {
-          const participant = members[member]!;
+          const participant = turnMembers[member]!;
           const model = { instanceId: participant.instanceId, ...models[member]! };
           return agent.try(name, {
             ...prompt,
@@ -429,7 +433,7 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
           complete = false;
           continue;
         }
-        const entry = { member, author: members[member]!.name, text: answer.value };
+        const entry = { member, author: turnMembers[member]!.name, text: answer.value };
         if (message.autoSummarize !== undefined && isSummaryReply(entry.text))
           summaryReplies.push({ author: entry.author, pass, text: entry.text });
         if (pass && message.followUps && answer.value.trim() === DISCUSSION_PASS) {
@@ -457,9 +461,9 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
             nextMention = audience.find(
               (index) =>
                 index !== member &&
-                answer.value.trimStart().startsWith("@" + members[index]!.name) &&
+                answer.value.trimStart().startsWith("@" + turnMembers[index]!.name) &&
                 /^[\s,:，：]/.test(
-                  answer.value.trimStart().slice(1 + members[index]!.name.length) || " ",
+                  answer.value.trimStart().slice(1 + turnMembers[index]!.name.length) || " ",
                 ),
             );
         }
@@ -485,7 +489,13 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
         execute: run.store.marked(run.runId, discussionStopKey(turn)),
       });
       if (!skipped) {
-        const options = discussionSummaryAgent(project, members, message, member, summaryReplies);
+        const options = discussionSummaryAgent(
+          project,
+          turnMembers,
+          message,
+          member,
+          summaryReplies,
+        );
         yield* summarizeDiscussion(name, { ...options, timeout: "10 minutes" }, (reply) =>
           parseDiscussionSummaryResult(reply, { member, model: options.model.model }),
         );

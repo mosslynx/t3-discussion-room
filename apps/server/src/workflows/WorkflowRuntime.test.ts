@@ -5,9 +5,13 @@ import {
   DISCUSSION_WORKFLOW,
   ChatAttachmentId,
   DiscussionAction,
+  discussionAudienceOf,
+  discussionMemberStep,
   DiscussionRoundSummary,
+  discussionScope,
   discussionSummaryStep,
   ProviderInstanceId,
+  resolveDiscussionRoster,
   type DiscussionMessage,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -1005,6 +1009,47 @@ const sharedPost = {
   question: "opening",
 } as const;
 
+const newcomer = { name: "Delta", instanceId: ProviderInstanceId.make("delta"), model: "d" };
+
+it("discussion folds completed member changes in numeric order and reserves incomplete steps", () => {
+  const step = (seq: number, result: unknown, status = "completed") => ({
+    name: discussionMemberStep(seq),
+    status,
+    result,
+  });
+  const roster = resolveDiscussionRoster(panel, [
+    step(10, { _tag: "restore", member: 1 }),
+    step(11, { _tag: "remove", member: 3 }),
+    step(9, { _tag: "add", participant: newcomer }),
+    step(2, { _tag: "remove", member: 1 }),
+    step(3, { _tag: "remove", member: 0 }),
+    step(4, { _tag: "remove", member: 0 }),
+    step(5, { _tag: "remove", member: 97 }),
+    step(6, { _tag: "add", participant: {} }),
+    step(12, { _tag: "restore", member: 0 }, "failed"),
+    step(13, { _tag: "add", participant: newcomer }, "running"),
+    { ...step(14, { _tag: "remove", member: 2 }), name: "message-14" },
+  ]);
+  assert.deepStrictEqual(roster, {
+    participants: [...panel, newcomer],
+    activeMembers: [1, 2],
+    removedMembers: [0, 3],
+    nextStepSeq: 14,
+  });
+  const message = { ...sharedPost, members: roster.participants, removedMembers: [0] };
+  assert.deepStrictEqual(discussionAudienceOf(message, panel.length), [1, 2, 3]);
+  assert.equal(discussionScope(message, panel.length), "public");
+  assert.equal(discussionScope({ ...message, visibility: "independent" }, panel.length), "public");
+  assert.equal(
+    discussionScope({ ...message, visibility: "group", audience: [3, 1, 2] }, panel.length),
+    "1,2,3",
+  );
+  for (const removed of [[2, 2], [3], [0, 1, 2]])
+    assert.isString(
+      discussionMessageProblem(sharedPost, panel.length, () => false, undefined, removed),
+    );
+});
+
 it("discussion allows automatic summaries only for a member of the follow-up audience", () => {
   const group = { ...sharedPost, visibility: "group", audience: [0, 1], automatic: true } as const;
   const problem = (message: DiscussionMessage) =>
@@ -1088,23 +1133,310 @@ const openChat = Effect.fn("openChat")(function* (message: DiscussionMessage) {
     { ...discussionInput, question, mode: "chat", chat },
     { idempotencyKey: "chat" },
   );
+  const update = (turn: number, action: DiscussionAction["action"]) =>
+    workflows.updateDiscussion(DiscussionAction.make({ runId, turn, action }));
   return {
     runId,
     ready: (turn: number) => workflows.waitFor(runId, (row) => row.detail === `message-${turn}`),
     send: (turn: number, message: DiscussionMessage, id = String(turn), interrupt = false) =>
-      workflows.updateDiscussion({
-        runId,
-        turn,
-        action: { _tag: "send", id, message, ...(interrupt ? { interrupt } : {}) },
-      }),
-    stop: (turn: number) => workflows.updateDiscussion({ runId, turn, action: { _tag: "stop" } }),
-    summarize: (turn: number, member: number) =>
-      workflows.updateDiscussion(
-        DiscussionAction.make({ runId, turn, action: { _tag: "summarize", member } }),
-      ),
+      update(turn, { _tag: "send", id, message, ...(interrupt ? { interrupt } : {}) }),
+    stop: (turn: number) => update(turn, { _tag: "stop" }),
+    summarize: (turn: number, member: number) => update(turn, { _tag: "summarize", member }),
+    remove: (turn: number, member: number) => update(turn, { _tag: "removeMember", member }),
+    restore: (turn: number, member: number) => update(turn, { _tag: "restoreMember", member }),
+    add: (turn: number, participant = newcomer) => update(turn, { _tag: "addMember", participant }),
     cancel: workflows.cancel(runId),
   };
 });
+
+it.effect(
+  "discussion excludes removed members and restores their public cursor and private thread",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, take, end } = yield* discussionRuntime();
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const { runId, ready, send, remove, restore, add, summarize, cancel } = yield* openChat({
+          ...sharedPost,
+          recipients: [2],
+        });
+        const first = yield* Queue.take(starts);
+        const busy = "Wait for the current round to finish before changing members.";
+        assert.equal((yield* Effect.flip(remove(1, 2))).message, busy);
+        const direct = {
+          ...sharedPost,
+          question: "secret",
+          visibility: "single",
+          recipients: [2],
+        } as const;
+        yield* send(1, { ...direct, members: [newcomer], removedMembers: [2] });
+        assert.deepStrictEqual((yield* workflows.get(runId)).queuedDiscussion?.message, direct);
+        assert.equal((yield* Effect.flip(add(1))).message, busy);
+        yield* end(first, "already answered");
+        const privateThread = yield* Queue.take(starts);
+        yield* end(privateThread, "secret answer");
+        yield* ready(2);
+        assert.equal((yield* Effect.flip(remove(1, 2))).message, busy);
+        const changes = yield* workflows.watch.pipe(
+          Stream.mapEffect(() => workflows.get(runId)),
+          Stream.map(({ steps }) => resolveDiscussionRoster(panel, steps).removedMembers),
+          Stream.changesWith((a, b) => a.join() === b.join()),
+          Stream.toPull,
+        );
+        assert.deepStrictEqual(yield* changes, [[]]);
+        yield* remove(2, 2);
+        assert.deepStrictEqual(yield* changes, [[2]]);
+        yield* Effect.flip(remove(2, 2));
+        yield* Effect.flip(restore(2, 0));
+        yield* Effect.flip(remove(2, 3));
+        yield* Effect.flip(restore(2, 3));
+        assert.equal(
+          (yield* Effect.flip(add(2, { ...newcomer, name: "minimax CODE" }))).message,
+          "Each participant needs a distinct name.",
+        );
+        yield* Effect.flip(summarize(0, 2));
+        yield* Effect.flip(send(2, direct));
+        yield* Effect.flip(
+          workflows.signal(
+            { runId, wait: "message-2" },
+            { ...direct, removedMembers: [] },
+            { id: "direct" },
+          ),
+        );
+        const publicPost = { ...sharedPost, question: "missed public", recipients: [1] };
+        const group = {
+          ...publicPost,
+          question: "subgroup",
+          visibility: "group",
+          audience: [0, 1],
+        } as const;
+        yield* Effect.flip(send(2, { ...group, audience: [1, 2] }));
+        yield* Effect.flip(send(2, { ...publicPost, audience: [1] }));
+        yield* Effect.flip(send(2, { ...publicPost, recipients: [2] }));
+        yield* Effect.flip(send(2, { ...publicPost, automatic: true, autoSummarize: 2 }));
+        yield* send(2, {
+          ...publicPost,
+          automatic: true,
+          followUps: 1,
+          materials: discussionMaterials("news"),
+          removedMembers: [],
+        });
+        assert.equal((yield* Effect.flip(restore(2, 2))).message, busy);
+        const speaker = yield* Queue.take(starts);
+        assert.equal(speaker.origin.step, "reply-2-0-1");
+        yield* end(speaker, "@MiniMax Code please respond");
+        const peer = yield* Queue.take(starts);
+        assert.equal(peer.origin.step, "reply-2-1-0");
+        yield* end(peer, "public follow-up");
+        yield* ready(3);
+        const signal = workflows.signal(
+          { runId, wait: "message-3" },
+          { ...group, removedMembers: [0] },
+          { id: "group" },
+        );
+        assert.equal(yield* signal, "delivered");
+        assert.equal(yield* signal, "already_delivered");
+        yield* end(yield* Queue.take(starts), "group answer");
+        yield* ready(4);
+        const groupStep = (yield* workflows.get(runId)).steps.find(
+          (step) => step.name === "message-3",
+        );
+        assert.deepStrictEqual(groupStep?.result, { ...group, removedMembers: [2] });
+        yield* remove(4, 1);
+        assert.equal(
+          (yield* Effect.flip(remove(4, 0))).message,
+          "Keep at least one active member in the discussion.",
+        );
+        const solo = { ...sharedPost, question: "solo public", recipients: [0] };
+        yield* Effect.flip(send(4, { ...solo, automatic: true }));
+        yield* Effect.flip(send(4, { ...solo, visibility: "independent" }));
+        yield* Effect.flip(send(4, { ...sharedPost, visibility: "independent" }));
+        yield* send(4, solo);
+        yield* end(yield* Queue.take(starts), "solo answer");
+        yield* ready(5);
+        yield* send(5, { ...direct, recipients: [0] });
+        yield* end(yield* Queue.take(starts), "secret for zero");
+        yield* ready(6);
+        yield* restore(6, 2);
+        yield* Effect.flip(summarize(2, 2));
+        yield* send(6, { ...sharedPost, question: "welcome back", recipients: [2] });
+        const back = yield* Queue.take(starts);
+        assert.equal(back.thread, first.origin.step);
+        assert.isUndefined(back.launch?.workspace);
+        assert.deepStrictEqual(
+          back.materials?.attachments.map((file) => file.id),
+          ["retained-news"],
+        );
+        for (const text of ["missed public", "public follow-up", "solo public", "solo answer"])
+          assert.include(back.prompt, text);
+        for (const text of ["opening", "already answered", "secret", "subgroup", "group answer"])
+          assert.notInclude(back.prompt, text);
+        yield* end(back, "returned");
+        yield* ready(7);
+        yield* send(7, direct);
+        const resumed = yield* Queue.take(starts);
+        assert.equal(resumed.thread, privateThread.origin.step);
+        yield* end(resumed, "private again");
+        yield* ready(8);
+        yield* send(8, { ...sharedPost, visibility: "independent", recipients: [0, 2] });
+        const answers = yield* take(2);
+        assert.deepStrictEqual(
+          answers.map((item) => item.origin.step),
+          ["reply-8-0-0", "reply-8-0-2"],
+        );
+        for (const answer of answers) yield* end(answer, "independent again");
+        yield* ready(9);
+        yield* cancel;
+        yield* Effect.flip(restore(9, 1));
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "discussion onboards a new member with only public history and replays the same turns after restart",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, take, end } = yield* discussionRuntime();
+      const opening = { ...sharedPost, recipients: [0], materials: discussionMaterials("public") };
+      const members = [...panel, newcomer];
+      const models = [...sharedPost.models, { model: "chosen" }];
+      const next = { ...sharedPost, members, models, recipients: [3], question: "next public" };
+      const saved = yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const { runId, send, ready, add, remove, restore } = yield* openChat(opening);
+        yield* end(yield* Queue.take(starts), "public answer");
+        yield* ready(1);
+        const privatePost = {
+          ...sharedPost,
+          recipients: [0],
+          materials: discussionMaterials("private"),
+          question: "direct question",
+        };
+        yield* send(1, { ...privatePost, visibility: "single" });
+        yield* end(yield* Queue.take(starts), "direct answer");
+        yield* ready(2);
+        yield* send(2, {
+          ...privatePost,
+          visibility: "group",
+          audience: [0, 1],
+          question: "group question",
+          materials: discussionMaterials("group"),
+        });
+        yield* end(yield* Queue.take(starts), "group answer");
+        yield* ready(3);
+        yield* send(3, {
+          ...sharedPost,
+          visibility: "independent",
+          question: "unpublished question",
+          materials: discussionMaterials("blind"),
+        });
+        for (const answer of yield* take(2)) yield* end(answer, "unpublished answer");
+        yield* ready(4);
+        yield* Effect.all([add(4), remove(4, 1)], { concurrency: 2 });
+        assert.equal(
+          (yield* Effect.flip(add(4, { ...newcomer, name: "DELTA" }))).message,
+          "Each participant needs a distinct name.",
+        );
+        yield* Effect.flip(send(4, sharedPost));
+        const post = {
+          ...sharedPost,
+          question: "join us",
+          models,
+          recipients: [0],
+          automatic: true,
+          followUps: 1,
+          autoSummarize: 3,
+        };
+        yield* send(4, { ...post, members: panel, removedMembers: [3] });
+        yield* end(yield* Queue.take(starts), "@Delta thoughts?");
+        const joined = yield* Queue.take(starts);
+        assert.equal(joined.origin.step, "reply-4-1-3");
+        assert.isUndefined(joined.thread);
+        assert.isUndefined(joined.launch?.forkFrom);
+        assert.deepStrictEqual(joined.launch?.workspace, { type: "worktree", baseRef: "main" });
+        assert.deepStrictEqual(joined.model, { instanceId: "delta", model: "chosen" });
+        assert.deepStrictEqual(
+          joined.materials?.attachments.map((file) => file.id),
+          ["retained-public"],
+        );
+        assert.deepStrictEqual(JSON.parse(joined.prompt.split("\n").at(-1)!), [
+          { author: "user", text: "opening", quotes: [] },
+          { author: "Codex", member: 0, text: "public answer" },
+          { author: "user", text: "join us", quotes: [] },
+          { author: "Codex", member: 0, text: "@Delta thoughts?" },
+        ]);
+        yield* end(joined, "new contribution");
+        const automatic = yield* Queue.take(starts);
+        assert.equal(automatic.origin.step, "summary-4");
+        assert.deepStrictEqual(automatic.model, joined.model);
+        assert.include(automatic.prompt, '"author":"Delta"');
+        yield* end(automatic, "automatic summary");
+        yield* ready(5);
+        yield* restore(5, 1);
+        yield* remove(5, 3);
+        const detail = yield* workflows.get(runId);
+        assert.deepStrictEqual(detail.discussion?.participants, panel);
+        assert.deepStrictEqual(detail.steps.find((step) => step.name === "message-4")?.result, {
+          ...post,
+          members,
+          removedMembers: [1],
+        });
+        return { runId, steps: detail.steps, joined, automatic };
+      }).pipe(Effect.provide(runtime), Effect.scoped);
+
+      // Rebuild the engine over the same SQLite file, with no in-memory branches or cursors.
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const { runId, send, ready, summarize, restore, cancel } = yield* openChat(opening);
+        assert.equal(runId, saved.runId);
+        yield* ready(5);
+        const { steps } = yield* workflows.get(runId);
+        assert.deepStrictEqual(steps, saved.steps);
+        assert.deepStrictEqual(resolveDiscussionRoster(panel, steps), {
+          participants: members,
+          activeMembers: [0, 1, 2],
+          removedMembers: [3],
+          nextStepSeq: 4,
+        });
+        yield* Effect.flip(send(5, next));
+        yield* Effect.flip(summarize(4, 3));
+        yield* restore(5, 3);
+        yield* Effect.flip(summarize(0, 3));
+        yield* summarize(4, 3);
+        const manual = yield* Queue.take(starts);
+        assert.deepStrictEqual(manual.model, saved.automatic.model);
+        assert.equal(manual.prompt, saved.automatic.prompt);
+        yield* end(manual, "manual summary");
+        yield* send(5, { ...next, removedMembers: [3] });
+        const continued = yield* Queue.take(starts);
+        assert.equal(continued.origin.step, "reply-5-0-3");
+        assert.equal(continued.thread, saved.joined.origin.step);
+        assert.isUndefined(continued.materials);
+        assert.deepStrictEqual(JSON.parse(continued.prompt.split("\n").at(-1)!), [
+          { author: "user", text: "next public", quotes: [] },
+        ]);
+        yield* end(continued, "still here");
+        yield* ready(6);
+        const detail = yield* workflows.get(runId);
+        assert.deepStrictEqual(
+          detail.steps.find((step) => step.name === "message-5")?.result,
+          next,
+        );
+        yield* send(6, { ...next, visibility: "independent", recipients: [1, 3] });
+        for (const answer of yield* take(2)) yield* end(answer, "fresh independent reply");
+        yield* ready(7);
+        yield* cancel;
+      }).pipe(Effect.provide(runtime), Effect.scoped);
+    }).pipe(
+      Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      Effect.provide(NodeServices.layer),
+      Effect.scoped,
+    ),
+);
 
 it.effect(
   "discussion journals an isolated automatic summary and continues past a failed summary",
