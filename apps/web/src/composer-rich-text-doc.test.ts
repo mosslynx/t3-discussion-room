@@ -4,6 +4,7 @@ import { TaskList } from "@tiptap/extension-task-list";
 import { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { EditorState, TextSelection } from "@tiptap/pm/state";
 import { describe, expect, it, onTestFinished } from "vite-plus/test";
+import { ignoredBareMentionNames } from "./composer-editor-mentions";
 import { collapseExpandedComposerCursor, pastedPathQueryLength } from "./composer-logic";
 
 import {
@@ -767,5 +768,24 @@ describe("surroundSelectionWithMark", () => {
     expect(formatted.doc.textBetween(formatted.selection.from, formatted.selection.to)).toBe(
       selected,
     );
+  });
+});
+
+describe("ignoredBareMentions", () => {
+  it("keeps discussion member mentions plain text while preserving file chips", () => {
+    const ignoredBareMentions = ignoredBareMentionNames(["Antigravity", "MiniMax Code"]);
+    const value = "@Antigravity @MiniMax Code check [README.md](README.md) and @AGENTS.md ";
+    const doc = ProseMirrorNode.fromJSON(
+      schema,
+      buildDocJson(value, () => null, { ignoredBareMentions }),
+    );
+    const mentionPaths: string[] = [];
+    doc.descendants((node) => {
+      if (node.type.name === "composer-mention") {
+        mentionPaths.push(String(node.attrs.path));
+      }
+    });
+    expect(mentionPaths).toEqual(["README.md", "AGENTS.md"]);
+    expect(serializeEditorDoc(doc).value).toBe(value);
   });
 });

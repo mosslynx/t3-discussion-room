@@ -139,10 +139,11 @@ export function detectComposerSkillTrigger(token: string, tokenStart: number, cu
   };
 }
 
-// File chips also start right after full-width punctuation, as in `请看，@src`, so a later
-// `，@` begins the next mention while full-width marks inside a file name stay in the query.
+// Mentions also start after full-width punctuation or CJK characters (`请看，@src`, `问问@A`),
+// so a later boundary before `@` starts the next mention while non-`@` marks stay in the query.
+const PATH_TRIGGER_BOUNDARY = String.raw`(?:${SCRIPT_PUNCTUATION.source}|\p{Script=Han}|\p{Script=Hiragana}|\p{Script=Katakana})`;
 const PATH_TRIGGER_PATTERN = new RegExp(
-  String.raw`(?:^|(?<=${SCRIPT_PUNCTUATION.source}))@((?:(?!${SCRIPT_PUNCTUATION.source}@)\S)*)$`,
+  String.raw`(?:^|(?<=${PATH_TRIGGER_BOUNDARY}))@((?:(?!${PATH_TRIGGER_BOUNDARY}@)\S)*)$`,
   "u",
 );
 

@@ -18,6 +18,7 @@ import {
 import {
   splitPromptIntoComposerSegments,
   type ComposerPromptSegment,
+  type ComposerPromptTokenOptions,
 } from "./composer-editor-mentions";
 
 import {
@@ -147,10 +148,11 @@ export function expandCollapsedComposerCursor(
   text: string,
   cursorInput: number,
   literalText = false,
+  options?: ComposerPromptTokenOptions,
 ): number {
   if (literalText) return clampCursor(text, cursorInput);
   const collapsedCursor = clampCursor(text, cursorInput);
-  const segments = splitPromptIntoComposerSegments(text);
+  const segments = splitPromptIntoComposerSegments(text, options);
   if (segments.length === 0) {
     return collapsedCursor;
   }
@@ -218,10 +220,11 @@ export function clampCollapsedComposerCursor(
   text: string,
   cursorInput: number,
   literalText = false,
+  options?: ComposerPromptTokenOptions,
 ): number {
   if (literalText) return clampCursor(text, cursorInput);
   return clampCollapsedComposerCursorForSegments(
-    splitPromptIntoComposerSegments(text),
+    splitPromptIntoComposerSegments(text, options),
     cursorInput,
   );
 }
@@ -230,10 +233,11 @@ export function collapseExpandedComposerCursor(
   text: string,
   cursorInput: number,
   literalText = false,
+  options?: ComposerPromptTokenOptions,
 ): number {
   if (literalText) return clampCursor(text, cursorInput);
   const expandedCursor = clampCursor(text, cursorInput);
-  const segments = splitPromptIntoComposerSegments(text);
+  const segments = splitPromptIntoComposerSegments(text, options);
   if (segments.length === 0) {
     return expandedCursor;
   }
@@ -315,16 +319,17 @@ export function pastedPathQueryLength(
 export function composerStateAtPromptEnd(
   text: string,
   literalText = false,
+  options?: ComposerPromptTokenOptions,
 ): {
   cursor: number;
   trigger: ComposerTrigger | null;
 } {
-  const cursor = collapseExpandedComposerCursor(text, text.length, literalText);
+  const cursor = collapseExpandedComposerCursor(text, text.length, literalText, options);
   return {
     cursor,
     trigger: literalText
       ? null
-      : detectComposerTrigger(text, expandCollapsedComposerCursor(text, cursor)),
+      : detectComposerTrigger(text, expandCollapsedComposerCursor(text, cursor, false, options)),
   };
 }
 

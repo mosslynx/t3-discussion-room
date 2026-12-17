@@ -407,6 +407,8 @@ export function DiscussionMessages({
   const roster = resolveDiscussionRoster(data.discussion!.participants, data.steps);
   const members = roster.participants;
   const removedMemberSet = new Set(removedMembers ?? roster.removedMembers);
+  const audienceHasRemovedMember =
+    audience !== null && audience.some((index) => removedMemberSet.has(index));
   const activeMemberCount = members.length - removedMemberSet.size;
   const canReply = data.run.endedAt === null && !disabled;
   const latestTurnInView = viewTimeline.at(-1)?.turn ?? -1;
@@ -670,7 +672,12 @@ export function DiscussionMessages({
         <div data-chat-canvas-top-bar className="shrink-0 border-b border-border/60">
           <div className="chat-composer-lane flex h-9 w-full min-w-0 items-center">
             <div className="mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) items-center gap-1.5 text-xs">
-              <Button size="xs" variant="ghost-muted" onClick={() => onViewAudience(null)}>
+              <Button
+                size="xs"
+                variant="ghost-muted"
+                className="shrink-0"
+                onClick={() => onViewAudience(null)}
+              >
                 ← {gt`Back to discussion`}
                 {otherScopeRunning ? (
                   <span className="size-1.5 rounded-full bg-info" aria-hidden />
@@ -680,11 +687,23 @@ export function DiscussionMessages({
                 ·
               </span>
               <LockKeyholeIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
-              <span className="min-w-0 flex-1 truncate font-medium text-foreground/85">
-                {audience.length === 1
-                  ? gt`Private chat with ${{ name: members[audience[0]!]?.name ?? "" }}`
-                  : gt`Group · ${{ names: audience.map((i) => members[i]?.name).join(", ") }}`}
-              </span>
+              <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                <span
+                  className={cn(
+                    "min-w-0 truncate font-medium",
+                    audienceHasRemovedMember ? "text-muted-foreground" : "text-foreground/85",
+                  )}
+                >
+                  {audience.length === 1
+                    ? gt`Private chat with ${{ name: members[audience[0]!]?.name ?? "" }}`
+                    : gt`Group · ${{ names: audience.map((i) => members[i]?.name).join(", ") }}`}
+                </span>
+                {audienceHasRemovedMember ? (
+                  <span className="shrink-0 rounded bg-muted/70 px-1.5 py-0.5 text-3xs font-normal text-muted-foreground">
+                    <T context="removed discussion member badge">Removed</T>
+                  </span>
+                ) : null}
+              </div>
               {!sidebarVisible ? (
                 <Button
                   size="xs"

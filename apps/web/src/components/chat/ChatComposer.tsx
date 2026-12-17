@@ -111,6 +111,7 @@ import {
   extendReplacementRangeForTrailingSpace,
   replaceTextRange,
 } from "../../composer-logic";
+import type { ComposerPromptTokenOptions } from "../../composer-editor-mentions";
 import { DEFAULT_COMPOSER_PLACEHOLDER } from "../../composerPlaceholder";
 import { deriveComposerSendState, getAntigravitySendBlockReason } from "../ChatView.logic";
 import { threadHasStarted } from "../../lib/chatThreadActions";
@@ -462,7 +463,7 @@ export interface ChatComposerProps {
   discussion?: {
     controls: React.ReactNode;
     members: ReadonlyArray<{ name: string; index: number }>;
-    onMention: (index: number) => void;
+    promptTokenOptions?: ComposerPromptTokenOptions | undefined;
     onModel: () => void;
     onSideChat?: (() => void) | undefined;
     hasQueuedMessage?: boolean;
@@ -633,10 +634,26 @@ const LazyComposerAddProviderDialog = lazy(() =>
 const NO_PROVIDER_SKILLS: ServerProvider["skills"] = [];
 const NO_PROVIDER_SLASH_COMMANDS: ServerProvider["slashCommands"] = [];
 
+function matchDiscussionMembers(
+  members: ReadonlyArray<{ readonly name: string; readonly index: number }>,
+  query: string,
+): Array<{ readonly name: string; readonly index: number }> {
+  const normalized = query.toLowerCase();
+  const startsWith: Array<{ readonly name: string; readonly index: number }> = [];
+  const includes: Array<{ readonly name: string; readonly index: number }> = [];
+  for (const member of members) {
+    const lower = member.name.toLowerCase();
+    if (lower.startsWith(normalized)) startsWith.push(member);
+    else if (lower.includes(normalized)) includes.push(member);
+  }
+  return [...startsWith, ...includes];
+}
+
 // Component-local cursor clamp cache: avoids re-tokenizing unchanged prompts on caret moves
 // and reuses already-bounded selections emitted by the Tiptap editor on edits.
 function createPromptCursorClamper() {
   let cachedPrompt: string | undefined;
+  let cachedIgnoredBareMentions: ReadonlySet<string> | undefined;
   let cachedCollapsedLength = 0;
   let boundedEditorPrompt: string | undefined;
   let boundedEditorCursor = -1;
@@ -645,13 +662,19 @@ function createPromptCursorClamper() {
       boundedEditorPrompt = prompt;
       boundedEditorCursor = cursor;
     },
-    clamp(prompt: string, cursor: number): number {
+    clamp(prompt: string, cursor: number, options?: ComposerPromptTokenOptions): number {
       if (prompt === boundedEditorPrompt && cursor === boundedEditorCursor) {
         return cursor;
       }
-      if (prompt !== cachedPrompt) {
-        cachedCollapsedLength = clampCollapsedComposerCursor(prompt, Number.POSITIVE_INFINITY);
+      if (prompt !== cachedPrompt || options?.ignoredBareMentions !== cachedIgnoredBareMentions) {
+        cachedCollapsedLength = clampCollapsedComposerCursor(
+          prompt,
+          Number.POSITIVE_INFINITY,
+          false,
+          options,
+        );
         cachedPrompt = prompt;
+        cachedIgnoredBareMentions = options?.ignoredBareMentions;
       }
       if (!Number.isFinite(cursor)) return cachedCollapsedLength;
       return Math.max(0, Math.min(cachedCollapsedLength, Math.floor(cursor)));
@@ -1267,9 +1290,20 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     (selectedProviderStatus
       ? resolveProviderSkillsForCwd(selectedProviderStatus, gitCwd)
       : NO_PROVIDER_SKILLS);
-  const selectedProviderSlashCommands = selectedProviderStatus
-    ? resolveProviderSlashCommandsForCwd(selectedProviderStatus, gitCwd)
-    : NO_PROVIDER_SLASH_COMMANDS;
+  const discussionCompactCommand =
+    props.discussion && !compactThreadUnavailable && selectedProviderStatus
+      ? (resolveProviderSlashCommandsForCwd(selectedProviderStatus, gitCwd).find(
+          (command) => command.name === "compact",
+        ) ?? selectedProviderStatus.slashCommands.find((command) => command.name === "compact"))
+      : undefined;
+  const selectedProviderSlashCommands = props.discussion
+    ? [
+        ...(discussionCompactCommand ? [discussionCompactCommand] : []),
+        ...(props.onUsageLimitsCommand ? [USAGE_LIMITS_COMMAND] : []),
+      ]
+    : selectedProviderStatus
+      ? resolveProviderSlashCommandsForCwd(selectedProviderStatus, gitCwd)
+      : NO_PROVIDER_SLASH_COMMANDS;
   const { refresh: refreshWorkspaceSnapshotOnTyping, scanning: workspaceSkillsScanning } =
     useProviderWorkspaceSnapshotRefresh({
       environmentId,
@@ -1306,9 +1340,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       : (normalizeModelSlug(selectedModelForPicker, selectedProvider) ?? selectedModelForPicker);
   })();
 
+  const promptTokenOptions = props.discussion?.promptTokenOptions;
   const [composerCursor, setComposerCursor] = useState(() => {
     const value = isLiteralPendingAnswer ? (activePendingProgress?.customAnswer ?? prompt) : prompt;
-    return collapseExpandedComposerCursor(value, value.length, isLiteralPendingAnswer);
+    return collapseExpandedComposerCursor(
+      value,
+      value.length,
+      isLiteralPendingAnswer,
+      promptTokenOptions,
+    );
   });
   const [promptCursorClamper] = useState(createPromptCursorClamper);
   const {
@@ -1488,19 +1528,21 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const composerMenuItems: ComposerCommandItem[] =
     props.discussion && composerTrigger?.kind === "path"
       ? [
-          ...props.discussion.members
-            .filter(({ name }) =>
-              name.toLowerCase().startsWith(composerTrigger.query.toLowerCase()),
-            )
-            .map(({ name, index }) => ({
+          ...matchDiscussionMembers(props.discussion.members, composerTrigger.query).map(
+            ({ name, index }) => ({
               id: `member:${index}`,
               type: "member" as const,
               index,
               label: name,
               description: gt`Ask to respond`,
-            })),
+            }),
+          ),
           ...nativeMenuItems.filter(
-            (item) => item.type !== "thread" && item.type !== "environment",
+            (item) =>
+              item.type !== "thread" &&
+              item.type !== "environment" &&
+              item.type !== "model" &&
+              !(item.type === "path" && item.id.startsWith("project:")),
           ),
         ]
       : nativeMenuItems;
@@ -1554,7 +1596,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     }
     promptRef.current = nextPrompt;
     setComposerDraftPrompt(composerDraftTarget, nextPrompt);
-    const nextCursor = collapseExpandedComposerCursor(nextPrompt, nextPrompt.length);
+    const nextCursor = collapseExpandedComposerCursor(
+      nextPrompt,
+      nextPrompt.length,
+      false,
+      promptTokenOptions,
+    );
     setComposerCursor(nextCursor);
     setComposerTrigger(detectComposerTrigger(nextPrompt, nextPrompt.length));
     scheduleComposerFocus();
@@ -1780,14 +1827,21 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     // A handoff can fill an empty draft after the composer mounted and took focus; its caret
     // belongs after that text, not at the start where the empty draft left it.
     if (!answeringPendingQuestion && promptRef.current === "" && prompt !== "") {
-      const { cursor, trigger } = composerStateAtPromptEnd(prompt);
+      const { cursor, trigger } = composerStateAtPromptEnd(prompt, false, promptTokenOptions);
       setComposerCursor(cursor);
       resetComposerTrigger(trigger);
     }
     promptRef.current = prompt;
-  }, [answeringPendingQuestion, isLiteralPendingAnswer, prompt, promptRef, resetComposerTrigger]);
+  }, [
+    answeringPendingQuestion,
+    isLiteralPendingAnswer,
+    prompt,
+    promptRef,
+    promptTokenOptions,
+    resetComposerTrigger,
+  ]);
   if (!activePendingProgress) {
-    const boundedCursor = promptCursorClamper.clamp(prompt, composerCursor);
+    const boundedCursor = promptCursorClamper.clamp(prompt, composerCursor, promptTokenOptions);
     if (boundedCursor !== composerCursor) setComposerCursor(boundedCursor);
   }
 
@@ -1860,7 +1914,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     if (typeof nextCustomAnswer !== "string") {
       if (lastSyncedPendingInputRef.current !== null) {
         promptRef.current = prompt;
-        const { cursor, trigger } = composerStateAtPromptEnd(prompt);
+        const { cursor, trigger } = composerStateAtPromptEnd(prompt, false, promptTokenOptions);
         setComposerCursor(cursor);
         resetComposerTrigger(trigger);
       }
@@ -1885,7 +1939,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     }
 
     promptRef.current = nextCustomAnswer;
-    const { cursor, trigger } = composerStateAtPromptEnd(nextCustomAnswer, isLiteralPendingAnswer);
+    const { cursor, trigger } = composerStateAtPromptEnd(
+      nextCustomAnswer,
+      isLiteralPendingAnswer,
+      promptTokenOptions,
+    );
     setComposerCursor(cursor);
     resetComposerTrigger(trigger);
     setComposerHighlightedItemId(null);
@@ -1896,6 +1954,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     activePendingUserInput?.requestId,
     prompt,
     promptRef,
+    promptTokenOptions,
     resetComposerTrigger,
   ]);
 
@@ -1911,6 +1970,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     const { cursor, trigger } = composerStateAtPromptEnd(
       typeof pendingAnswer === "string" ? pendingAnswer : prompt,
       isLiteralPendingAnswer,
+      promptTokenOptions,
     );
     setComposerCursor(cursor);
     resetComposerTrigger(trigger);
@@ -1939,7 +1999,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     let cancelled = false;
     void (async () => {
       if (composerImages.length === 0) {
-        clearComposerDraftPersistedAttachments(attachmentDraftTarget);
+        const existingDraft = getComposerDraft(attachmentDraftTarget);
+        if (
+          existingDraft &&
+          (existingDraft.persistedAttachments.length > 0 ||
+            existingDraft.nonPersistedImageIds.length > 0)
+        ) {
+          clearComposerDraftPersistedAttachments(attachmentDraftTarget);
+        }
         return;
       }
       const getPersistedAttachmentsForThread = () =>
@@ -2184,11 +2251,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       next.text,
       options?.expandedCursorAfterReplace ?? next.cursor,
       isLiteralPendingAnswer,
+      promptTokenOptions,
     );
     const nextExpandedCursor = expandCollapsedComposerCursor(
       next.text,
       nextCursor,
       isLiteralPendingAnswer,
+      promptTokenOptions,
     );
     if (options?.citationComment) {
       composerEditorRef.current?.requestCitationComment({
@@ -2249,6 +2318,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         promptRef.current,
         composerCursor,
         isLiteralPendingAnswer,
+        promptTokenOptions,
       ),
       contextIds: isLiteralPendingAnswer ? [] : collectInlineContextIds(promptRef.current),
     };
@@ -2344,7 +2414,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         focusEditorAfterReplace: false,
       });
       if (!applied) return;
-      const cursor = collapseExpandedComposerCursor(text, selection.start, isLiteralPendingAnswer);
+      const cursor = collapseExpandedComposerCursor(
+        text,
+        selection.start,
+        isLiteralPendingAnswer,
+        promptTokenOptions,
+      );
       setComposerCursor(cursor);
       if (!hiddenThreadRef.current) {
         window.requestAnimationFrame(() => {
@@ -2528,12 +2603,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     if (!trigger) return;
     if (item.type === "member") {
       if (trigger.kind !== "path" || !props.discussion) return;
-      if (
-        applyPromptReplacement(trigger.rangeStart, trigger.rangeEnd, "", {
-          expectedText: snapshot.value.slice(trigger.rangeStart, trigger.rangeEnd),
-        })
-      ) {
-        props.discussion.onMention(item.index);
+      const replacement = `@${item.label} `;
+      const replacementRangeEnd = extendReplacementRangeForTrailingSpace(
+        snapshot.value,
+        trigger.rangeEnd,
+        replacement,
+      );
+      const applied = applyPromptReplacement(trigger.rangeStart, replacementRangeEnd, replacement, {
+        expectedText: snapshot.value.slice(trigger.rangeStart, replacementRangeEnd),
+      });
+      if (applied) {
         setComposerHighlightedItemId(null);
       }
       return;
@@ -3160,6 +3239,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         }),
       promptSuggestion: offeredPromptSuggestion,
       dismissPromptSuggestion,
+      promptTokenOptions,
     })(key, event, isTaskItem);
   };
 
@@ -4301,6 +4381,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           promptForState,
           options?.cursor ?? 0,
           isLiteralPendingAnswer,
+          promptTokenOptions,
         );
         setComposerHighlightedItemId(null);
         setComposerCursor(cursor);
@@ -4308,7 +4389,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           options?.detectTrigger && !isLiteralPendingAnswer
             ? detectComposerTrigger(
                 promptForState,
-                expandCollapsedComposerCursor(promptForState, cursor),
+                expandCollapsedComposerCursor(promptForState, cursor, false, promptTokenOptions),
               )
             : null,
         );
@@ -4340,6 +4421,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         const nextCollapsedCursor = collapseExpandedComposerCursor(
           insertion.prompt,
           insertion.cursor,
+          false,
+          promptTokenOptions,
         );
         const inserted = insertComposerDraftTerminalContext(
           composerDraftTarget,
@@ -4696,6 +4779,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       skills={selectedProviderSkills}
                       contextRecords={composerContextRecords}
                       theme={resolvedTheme}
+                      ignoredBareMentions={promptTokenOptions?.ignoredBareMentions}
                     />
                   ) : showProviderUnavailable ? (
                     gt`Enable a provider in Settings`
@@ -4893,6 +4977,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       buildContextClipboardFragment={buildContextClipboardFragmentStable}
                       importContextFragment={importContextFragmentStable}
                       skills={selectedProviderSkills}
+                      ignoredBareMentions={promptTokenOptions?.ignoredBareMentions}
                       className={cn(showMobilePendingAnswerActions && "max-sm:pb-12")}
                       onChange={onPromptChangeStable}
                       onCommandKeyDown={onComposerCommandKeyStable}

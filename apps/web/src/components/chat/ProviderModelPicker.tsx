@@ -130,6 +130,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
   onAddProvider?: () => void;
   getModelDisabledReason?: (instanceId: ProviderInstanceId, model: string) => string | null;
   onInstanceModelChange: (instanceId: ProviderInstanceId, model: string) => void;
+  onViewedInstanceChange?: (instanceId: ProviderInstanceId | "favorites") => void;
   /** Shown after the model name inside the same trigger, such as the effort level. */
   triggerSuffix?: ReactNode;
   /** Names the suffix for the tooltip and screen readers. */
@@ -183,7 +184,9 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
       options: selectedInstanceOptions,
     }) ??
     retainedModelWhileProviderLocked(activeEntry, props.model) ??
-    (activeEntry?.driverKind === "opencode" || activeEntry?.driverKind === "antigravity"
+    (activeEntry?.driverKind === "opencode" ||
+    activeEntry?.driverKind === "antigravity" ||
+    (props.model === "" && props.selectedModels !== undefined)
       ? undefined
       : selectedInstanceOptions[0]);
   const triggerTitle = selectedModel
@@ -351,6 +354,9 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
           : (props.getModelDisabledReason?.(instanceId, model) ?? null)
       }
       onInstanceModelChange={handleInstanceModelChange}
+      {...(props.onViewedInstanceChange
+        ? { onViewedInstanceChange: props.onViewedInstanceChange }
+        : {})}
       hideProviderSidebar={props.hideProviderSidebar ?? false}
       {...(docked
         ? {
@@ -516,7 +522,12 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
         touchBackdrop
       >
         {props.effortColumn ? (
-          <DockedPickerContext value={{ modelLabel: triggerTitle }}>
+          <DockedPickerContext
+            value={{
+              modelLabel:
+                props.model === "" && props.selectedModels !== undefined ? "" : triggerTitle,
+            }}
+          >
             <div className="flex max-h-(--available-height) flex-col">
               {/* One fixed height, so a model with more options never resizes the popup. Short
                   windows shrink it and keep the footer. */}

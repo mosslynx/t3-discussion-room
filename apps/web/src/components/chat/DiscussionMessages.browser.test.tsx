@@ -696,6 +696,52 @@ it("collapses member replies by default in DiscussionTimelineNav, shows compact 
     rowId: "message-1",
     kind: "turn",
   });
+
+  // Active running round renders its running dot inline without overlapping the scope icon.
+  const runningFixture = makeOpenFloorFixture([
+    {
+      ...completedStep("reply-0-1-1", "t-codex-run", "Working on analysis"),
+      status: "running",
+      endedAt: null,
+    },
+    {
+      ...completedStep("summary-0", "t-sum-run", null),
+      status: "running",
+      endedAt: null,
+    },
+  ]);
+  const runningOutlineTurns = discussionOutlineTurns(
+    runningFixture.allTimeline,
+    runningFixture.data.steps,
+    runningFixture.data.discussion!.participants,
+  );
+  await screen.rerender(
+    <div style={{ width: 240 }}>
+      <DiscussionTimelineNav
+        turns={runningOutlineTurns}
+        members={runningFixture.data.discussion!.participants}
+        providers={providers}
+        activeScope="public"
+        activeTurn={0}
+        onJump={onJump}
+        compact
+      />
+    </div>,
+  );
+  const roundButton = screen.getByRole("button", { name: /How should we structure/ }).element();
+  const roundIcon = roundButton.querySelector("svg")!;
+  const roundDot = roundButton.querySelector("[data-timeline-running-dot]")!;
+  expect(roundDot).not.toBeNull();
+  expect(roundDot.getBoundingClientRect().left).toBeGreaterThanOrEqual(
+    roundIcon.getBoundingClientRect().right,
+  );
+  const summaryButton = screen.getByRole("button", { name: /Summarizing…/ }).element();
+  const summaryIcon = summaryButton.querySelector("svg")!;
+  const summaryDot = summaryButton.querySelector("[data-timeline-running-dot]")!;
+  expect(summaryDot).not.toBeNull();
+  expect(summaryDot.getBoundingClientRect().left).toBeGreaterThanOrEqual(
+    summaryIcon.getBoundingClientRect().right,
+  );
 });
 
 it("renders DiscussionRoomSidebar two-tab navigation, channels, timeline jumps, pending decisions draft state, inline member effort & anchored picker, and end permission gating", async () => {
@@ -1672,8 +1718,11 @@ it("supports pre-start and mid-discussion member add, remove, restore, menu acti
     ],
   });
 
-  // 1. Pre-start add/remove member flow.
-  await using preStartScreen = await render(
+  // 1. Pre-start defaults to Members tab and transitions back to Channels & timeline on start.
+  const renderPreStartSidebar = (overrides: {
+    readonly isStarted: boolean;
+    readonly loading?: boolean;
+  }) => (
     <RegistryContext.Provider value={registry}>
       <SharedTooltipProvider>
         <div style={{ width: 256 }}>
@@ -1688,9 +1737,11 @@ it("supports pre-start and mid-discussion member add, remove, restore, menu acti
             visibleProviders={threeProviders}
             options={threeOptions}
             pickerOptions={threeOptions}
-            timeline={[]}
-            runActive={false}
-            isStarted={false}
+            timeline={overrides.isStarted ? fixture.allTimeline : []}
+            steps={overrides.isStarted ? fixture.data.steps : undefined}
+            runActive={overrides.isStarted}
+            isStarted={overrides.isStarted}
+            loading={overrides.loading}
             canEditModels={true}
             canManageMembers={true}
             audience={null}
@@ -1701,10 +1752,18 @@ it("supports pre-start and mid-discussion member add, remove, restore, menu acti
           />
         </div>
       </SharedTooltipProvider>
-    </RegistryContext.Provider>,
+    </RegistryContext.Provider>
   );
 
-  await preStartScreen.getByRole("tab", { name: /Members \(2\)/ }).click();
+  await using preStartScreen = await render(renderPreStartSidebar({ isStarted: false }));
+
+  // Pre-start opens directly on Members tab so + Add member and member rows are immediately accessible.
+  await expect
+    .element(preStartScreen.getByRole("tab", { name: /Members \(2\)/ }))
+    .toHaveAttribute("aria-selected", "true");
+  await expect
+    .element(preStartScreen.getByRole("tab", { name: /Channels & timeline/ }))
+    .toHaveAttribute("aria-selected", "false");
   // Pre-start shows clean X remove button rather than mid-discussion private chat / overflow menu.
   await expect
     .element(preStartScreen.getByRole("button", { name: "Private chat with Codex" }))
@@ -1720,6 +1779,29 @@ it("supports pre-start and mid-discussion member add, remove, restore, menu acti
   await addDialog.getByRole("option", { name: /Gemini 4 Neon/ }).click();
   expect(onAddMember).toHaveBeenCalledWith(agyInstanceId, "gemini-4-neon");
   await expect.element(page.getByPlaceholder("Search models...")).not.toBeInTheDocument();
+
+  // Transitioning isStarted from false -> true automatically switches back to Channels & timeline,
+  // while allowing the user to switch back to Members afterwards.
+  await preStartScreen.rerender(renderPreStartSidebar({ isStarted: true }));
+  await expect
+    .element(preStartScreen.getByRole("tab", { name: /Channels & timeline/ }))
+    .toHaveAttribute("aria-selected", "true");
+  await expect
+    .element(preStartScreen.getByRole("tab", { name: /Members \(2\)/ }))
+    .toHaveAttribute("aria-selected", "false");
+  await preStartScreen.getByRole("tab", { name: /Members \(2\)/ }).click();
+  await expect
+    .element(preStartScreen.getByRole("tab", { name: /Members \(2\)/ }))
+    .toHaveAttribute("aria-selected", "true");
+
+  // Loading an existing discussion stays on Channels & timeline so the loading status is visible.
+  await using loadingScreen = await render(
+    renderPreStartSidebar({ isStarted: false, loading: true }),
+  );
+  await expect
+    .element(loadingScreen.getByRole("tab", { name: /Channels & timeline/ }))
+    .toHaveAttribute("aria-selected", "true");
+  await expect.element(loadingScreen.getByText("Loading discussion…")).toBeVisible();
 
   // 2. Mid-discussion lifecycle: 3 members with Codex (index 1) removed -> 2 active (0, 2), 1 removed (1).
   const renderMidSidebar = (overrides: {
@@ -1894,4 +1976,43 @@ it("marks removed members on historical replies and excludes removed members fro
     }),
   );
   await expect.element(independentScreen.getByText("Removed").first()).toBeVisible();
+
+  // Top breadcrumb bar shows subtle Removed badge for removed private/group views and omits it for active views.
+  await using removedPrivateScreen = await render(
+    renderView(independentFixture, [1], {
+      removedMembers: [1],
+    }),
+  );
+  const privateTopBar = removedPrivateScreen.container.querySelector("[data-chat-canvas-top-bar]")!;
+  expect(privateTopBar.textContent).toContain("Private chat with Codex");
+  expect(privateTopBar.textContent).toContain("Removed");
+
+  await removedPrivateScreen.rerender(
+    renderView(independentFixture, [0, 1], {
+      removedMembers: [1],
+    }),
+  );
+  const groupTopBar = removedPrivateScreen.container.querySelector("[data-chat-canvas-top-bar]")!;
+  expect(groupTopBar.textContent).toContain("Group · Antigravity, Codex");
+  expect(groupTopBar.textContent).toContain("Removed");
+
+  await removedPrivateScreen.rerender(
+    renderView(independentFixture, [0], {
+      removedMembers: [1],
+    }),
+  );
+  const activePrivateTopBar = removedPrivateScreen.container.querySelector(
+    "[data-chat-canvas-top-bar]",
+  )!;
+  expect(activePrivateTopBar.textContent).toContain("Private chat with Antigravity");
+  expect(activePrivateTopBar.textContent).not.toContain("Removed");
+
+  await using zhRemovedPrivateScreen = await render(
+    renderView(independentFixture, [1], {
+      removedMembers: [1],
+    }),
+    { locale: "zh" },
+  );
+  const zhTopBar = zhRemovedPrivateScreen.container.querySelector("[data-chat-canvas-top-bar]")!;
+  expect(zhTopBar.textContent).toContain("已移出");
 });

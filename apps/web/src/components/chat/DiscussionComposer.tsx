@@ -8,6 +8,7 @@ import {
   AuthOrchestrationOperateScope,
   clampManagedRuntimeMode,
   discussionScope,
+  type EnvironmentId,
   PROVIDER_DISPLAY_NAMES,
   resolveDiscussionRoster,
   ThreadId,
@@ -29,6 +30,10 @@ import {
 import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
 import { parseSideChatCommand } from "@t3tools/shared/composerTrigger";
 import { isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
+import {
+  ignoredBareMentionNames,
+  type ComposerPromptTokenOptions,
+} from "../../composer-editor-mentions";
 import { useComposerDraftStore, useComposerThreadDraft } from "../../composerDraftStore";
 import { buildMessageContext } from "../../lib/composerContextRecords";
 import {
@@ -98,7 +103,7 @@ import { DiscussionRoomSidebar } from "./DiscussionRoomSidebar";
 import { ComposerFooterModeControls } from "./ComposerFooterControls";
 import {
   ComposerEffortColumn,
-  ComposerPickerFooter,
+  ComposerModelTraitsFooter,
   describeComposerEffort,
 } from "./ComposerModelEffort";
 import { ComposerSurface } from "./ComposerSurface";
@@ -145,6 +150,71 @@ import {
 } from "./discussion.logic";
 import { ProviderModelPicker } from "./ProviderModelPicker";
 import { stepThreadFindIndex } from "./threadFind";
+
+function discussionDraftKey(ownerKey: string, scope: string): string {
+  return `meeting-${ownerKey}-${scope}-chat`;
+}
+
+function useStableScopedThreadRef(environmentId: EnvironmentId, threadId: string) {
+  const [ref, setRef] = useState(() => scopeThreadRef(environmentId, ThreadId.make(threadId)));
+  if (ref.environmentId !== environmentId || ref.threadId !== threadId) {
+    const next = scopeThreadRef(environmentId, ThreadId.make(threadId));
+    setRef(next);
+    return next;
+  }
+  return ref;
+}
+
+function useStablePromptTokenOptions(
+  members: ReadonlyArray<{ readonly name: string }>,
+): ComposerPromptTokenOptions | undefined {
+  const signature = members.map((member) => member.name).join("\0");
+  const [state, setState] = useState<{
+    readonly signature: string;
+    readonly options: ComposerPromptTokenOptions | undefined;
+  }>(() => {
+    const ignoredBareMentions = ignoredBareMentionNames(members.map((member) => member.name));
+    return { signature, options: ignoredBareMentions ? { ignoredBareMentions } : undefined };
+  });
+  if (state.signature !== signature) {
+    const ignoredBareMentions = ignoredBareMentionNames(members.map((member) => member.name));
+    const next = {
+      signature,
+      options: ignoredBareMentions ? { ignoredBareMentions } : undefined,
+    };
+    setState(next);
+    return next.options;
+  }
+  return state.options;
+}
+
+function isTypingLeadingDiscussionMention(
+  question: string,
+  members: ReadonlyArray<{ readonly name: string }>,
+  activeEligible: ReadonlyArray<number>,
+): boolean {
+  const names = members
+    .map(({ name }) => name)
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  let rest = question.trimStart();
+  while (rest.startsWith("@")) {
+    const match = names.find(
+      (name) =>
+        rest.slice(1, name.length + 1).toLowerCase() === name.toLowerCase() &&
+        (!rest[name.length + 1] || /[\s,:，：]/.test(rest[name.length + 1]!)),
+    );
+    if (!match) break;
+    rest = rest.slice(match.length + 1).replace(/^[\s,:，：]+/, "");
+  }
+  const incomplete = /^@(\S*)$/.exec(rest);
+  if (!incomplete) return false;
+  const query = (incomplete[1] ?? "").toLowerCase();
+  return (
+    query === "" ||
+    activeEligible.some((index) => (members[index]?.name ?? "").toLowerCase().includes(query))
+  );
+}
 
 export function DiscussionComposer({
   renderComposer,
@@ -309,6 +379,7 @@ export function DiscussionComposer({
       })
     : draftSelections;
   const members = roster?.participants ?? discussionMembers(draftSelections, names);
+  const promptTokenOptions = useStablePromptTokenOptions(members);
   const removedMembers = roster?.removedMembers ?? [];
   const removedMemberSet = new Set(removedMembers);
   const activeMemberIndices = roster?.activeMembers ?? members.map((_, index) => index);
@@ -338,12 +409,8 @@ export function DiscussionComposer({
           ? "single"
           : "group";
   const scope = audience?.join(",") ?? "public";
-  const draftScope =
-    !input && audience
-      ? audience.map((i) => selections[i]?.instanceId + "-" + selections[i]?.model).join(",")
-      : scope;
-  const draftKey = `meeting-${run?.runId ?? threadKey}-${draftScope}-${effectiveResponse === "independent" ? "independent" : "chat"}${shares.length ? "-share-" + shares.join(",") : ""}`;
-  const target = scopeThreadRef(environmentId, ThreadId.make(draftKey));
+  const draftKey = discussionDraftKey(run?.runId ?? threadKey, scope);
+  const target = useStableScopedThreadRef(environmentId, draftKey);
   const currentDraft = useComposerThreadDraft(target);
   const scopedTimeline = discussionViewItems(timeline, audience, members.length);
   const priorDiscussionCount = discussionIndependentPriorRoundCount(timeline);
@@ -737,6 +804,7 @@ export function DiscussionComposer({
       (!input || recipients.includes(i) || (automatic && activeEligible.includes(i))) &&
       !options.get(instanceId)?.some((item) => item.slug === model && !item.isUnavailable),
   );
+  const invalidMentionError = mentioned === null ? gt`Check the name after @.` : null;
   const blocked = recipients.some((i) => !activeEligible.includes(i))
     ? gt`Choose speakers within the audience.`
     : unsupported.length && effectiveResponse !== "share"
@@ -760,8 +828,8 @@ export function DiscussionComposer({
                   ? gt`Choose available models.`
                   : runtimeModeCeilingDenial
                     ? runtimeModeCeilingDenial
-                    : mentioned === null
-                      ? gt`Check the name after @.`
+                    : invalidMentionError !== null
+                      ? invalidMentionError
                       : selections.length < 2
                         ? null
                         : mode === "single" && recipients.length !== 1
@@ -1335,13 +1403,7 @@ export function DiscussionComposer({
     const nextResponse: ResponseMode =
       normalizedAudience?.length === 1 && response !== "share" ? "normal" : response;
     changeAudience(normalizedAudience, nextResponse);
-    const nextDraftScope =
-      !input && normalizedAudience
-        ? normalizedAudience
-            .map((i) => selections[i]?.instanceId + "-" + selections[i]?.model)
-            .join(",")
-        : targetScope;
-    const nextDraftKey = `meeting-${run?.runId ?? threadKey}-${nextDraftScope}-${nextResponse === "independent" ? "independent" : "chat"}`;
+    const nextDraftKey = discussionDraftKey(run?.runId ?? threadKey, targetScope);
     const nextTarget = scopeThreadRef(environmentId, ThreadId.make(nextDraftKey));
     const store = useComposerDraftStore.getState();
     const livePrompt = store.getComposerDraft(nextTarget)?.prompt ?? "";
@@ -1431,7 +1493,11 @@ export function DiscussionComposer({
     ? providers.find((item) => hasProviderSetup(item.snapshot))?.instanceId
     : undefined;
 
-  const problem = blocked ?? error;
+  const suppressMentionAlert =
+    invalidMentionError !== null &&
+    blocked === invalidMentionError &&
+    isTypingLeadingDiscussionMention(question, members, activeEligible);
+  const problem = (suppressMentionAlert ? null : blocked) ?? error;
   const controlsBar = (
     <RuntimeModeLimitsTargetContext value={runtimeModeLimitsFor}>
       {members.length > 0 && (input || members.length > 1) ? (
@@ -1501,7 +1567,7 @@ export function DiscussionComposer({
           }
           modelOptionsByInstance={pickerOptions}
           lockedProvider={null}
-          {...(!oneModel && activeEligible.length > 1
+          {...(!oneModel && (activeEligible.length > 1 || (!input && draftSelections.length === 0))
             ? {
                 selectedModels: selections.filter((_, index) => activeEligible.includes(index)),
               }
@@ -1517,23 +1583,30 @@ export function DiscussionComposer({
                   },
                 )}`,
               }
-            : {})}
+            : !input && draftSelections.length === 0
+              ? { triggerLabel: gt`Choose models` }
+              : {})}
           open={picker !== null}
           onOpenChange={(open) => setPicker(open ? "members" : null)}
           disabled={busy}
           onInstanceModelChange={choose}
+          {...(!oneModel
+            ? {
+                onViewedInstanceChange: (instanceId: ProviderInstanceId | "favorites") => {
+                  if (instanceId === "favorites") return;
+                  if (selections[resolvedActive]?.instanceId === instanceId) return;
+                  const nextMember = activeEligible.find(
+                    (index) => members[index]?.instanceId === instanceId,
+                  );
+                  if (nextMember !== undefined) setActive(nextMember);
+                },
+              }
+            : {})}
           onOpenProviderSetup={onOpenProviderSetup}
           {...(onAddProvider ? { onAddProvider } : {})}
           popupAlign="end"
           effortColumn={<ComposerEffortColumn traits={traits} />}
-          footer={
-            <ComposerPickerFooter
-              traits={traits}
-              runtimeMode={compatibleRuntimeMode}
-              runtimeModeOptions={compatibleRuntimeModeOptions}
-              onRuntimeModeChange={setRuntimeMode}
-            />
-          }
+          footer={<ComposerModelTraitsFooter traits={traits} />}
         />
       ) : (
         <ComposerControl
@@ -1646,13 +1719,7 @@ export function DiscussionComposer({
             setSideChatPickerOpen(false);
             if (carriedPrompt.trim().length > 0) {
               const nextScope = nextAudience?.join(",") ?? "public";
-              const nextDraftScope =
-                !input && nextAudience
-                  ? nextAudience
-                      .map((i) => selections[i]?.instanceId + "-" + selections[i]?.model)
-                      .join(",")
-                  : nextScope;
-              const nextDraftKey = `meeting-${run?.runId ?? threadKey}-${nextDraftScope}-${nextResponse === "independent" ? "independent" : "chat"}`;
+              const nextDraftKey = discussionDraftKey(run?.runId ?? threadKey, nextScope);
               const nextTarget = scopeThreadRef(environmentId, ThreadId.make(nextDraftKey));
               const store = useComposerDraftStore.getState();
               if (!store.getComposerDraft(nextTarget)?.prompt.trim()) {
@@ -1829,7 +1896,7 @@ export function DiscussionComposer({
                             other: part`${{ count: members.length }} models ready: ${{ names: readyMemberNames }}`,
                           },
                         )}`
-                      : gt`Hold Shift in the model menu at the bottom right to select at least two models`}
+                      : gt`Add at least two models from Members or the model menu below`}
                   </p>
                 </div>
               ) : null}
@@ -2042,20 +2109,19 @@ export function DiscussionComposer({
                             id: String(turn),
                             prompt: message.question,
                             mentions: { threadContexts: [], environmentContexts: [] },
-                          }))
-                          .reverse(),
+                          })),
                       }),
                       discussion: {
                         controls: controlsBar,
-                        members: activeEligible.map((index) => ({
-                          index,
-                          name: members[index]?.name ?? "",
-                        })),
+                        members:
+                          mode === "single" || mode === "independent"
+                            ? []
+                            : activeEligible.map((index) => ({
+                                index,
+                                name: members[index]?.name ?? "",
+                              })),
+                        promptTokenOptions,
                         skills,
-                        onMention: (index) => {
-                          setActive(index);
-                          setAddressed((previous) => [...new Set([...previous, index])]);
-                        },
                         onModel: () => setPicker("members"),
                         onSideChat: canStartSideChat
                           ? () => {

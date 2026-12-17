@@ -120,7 +120,7 @@ function step(name: string, threadId: string | null, result: WorkflowStep["resul
 }
 
 describe("multi-agent discussion", () => {
-  it("removes discussion worktree names from activity labels while keeping file paths", () => {
+  it("removes discussion worktree names and absolute worktree paths from activity labels while keeping file paths", () => {
     const path = "C:\\work\\discussion-ad4c137707d1-7b13a4aa0705da14\\";
     const name = "discussion-ad4c137707d1-7b13a4aa0705da14";
     expect(discussionWorkLabel(`Read ${name}/src/a.ts and ${name}\\src\\b.ts`, path)).toBe(
@@ -131,6 +131,65 @@ describe("multi-agent discussion", () => {
     expect(discussionWorkLabel(`Read ${name.toUpperCase()}/src/a.ts`, path)).toBe("Read src/a.ts");
     expect(discussionWorkLabel(`Read ${name}`, path)).toBe(`Read ${name}`);
     expect(discussionWorkLabel("Read src/a.ts", undefined)).toBe("Read src/a.ts");
+
+    // Full own Windows & POSIX worktree paths (mixed slashes and spaces).
+    const ownWindowsPath =
+      "C:\\Users\\yz\\T3DiscussionProxy\\profile\\worktrees\\game\\discussion-child-1111";
+    const parentWindowsPrefix =
+      "C:/Users/yz/T3DiscussionProxy/profile/worktrees/game/discussion-79b8c134eab6-3da97821f2231695";
+    expect(
+      discussionWorkLabel(
+        `Read C:/Users/yz/T3DiscussionProxy/profile/worktrees/game/discussion-child-1111/src/ui/Panel.tsx`,
+        ownWindowsPath,
+      ),
+    ).toBe("Read src/ui/Panel.tsx");
+    expect(
+      discussionWorkLabel(
+        `Read ${parentWindowsPrefix}/src/ui/HostControlPanel.tsx`,
+        ownWindowsPath,
+      ),
+    ).toBe("Read src/ui/HostControlPanel.tsx");
+    expect(
+      discussionWorkLabel(
+        `Read ${parentWindowsPrefix.replaceAll("/", "\\")}\\src\\ui\\HostControlPanel.tsx`,
+        ownWindowsPath,
+      ),
+    ).toBe("Read src\\ui\\HostControlPanel.tsx");
+    expect(
+      discussionWorkLabel(
+        `Read ${parentWindowsPrefix.toUpperCase()}/src/ui/HostControlPanel.tsx`,
+        undefined,
+      ),
+    ).toBe("Read src/ui/HostControlPanel.tsx");
+    expect(
+      discussionWorkLabel(
+        "Read C:/Users/John Doe/worktrees/game/discussion-parent-2222/src/app.ts",
+        "C:\\Users\\John Doe\\worktrees\\game\\discussion-child-1111",
+      ),
+    ).toBe("Read src/app.ts");
+
+    // POSIX absolute and relative worktree paths, multiple paths in one label, and bare directory guard.
+    expect(
+      discussionWorkLabel(
+        "Read /Users/yz/.t3/worktrees/game/discussion-79b8c134eab6/src/main.ts and /Users/yz/.t3/worktrees/game/discussion-other/src/util.ts",
+        "/Users/yz/.t3/worktrees/game/discussion-fork",
+      ),
+    ).toBe("Read src/main.ts and src/util.ts");
+    expect(
+      discussionWorkLabel(
+        "Read profile/worktrees/game/discussion-79b8c134eab6/src/main.ts",
+        undefined,
+      ),
+    ).toBe("Read src/main.ts");
+    expect(
+      discussionWorkLabel("Read worktrees/game/discussion-79b8c134eab6/src/main.ts", undefined),
+    ).toBe("Read src/main.ts");
+    expect(discussionWorkLabel(`Read ${parentWindowsPrefix}`, ownWindowsPath)).toBe(
+      `Read ${parentWindowsPrefix}`,
+    );
+    expect(discussionWorkLabel(`Read ${parentWindowsPrefix}/`, ownWindowsPath)).toBe(
+      `Read ${parentWindowsPrefix}/`,
+    );
   });
 
   it("keeps discussion titles concise and preserves short questions", () => {
@@ -144,6 +203,21 @@ describe("multi-agent discussion", () => {
     expect(discussionDisplayTitle("@Codex @AGY: Compare the available approaches carefully")).toBe(
       "Compare the available approaches carefully",
     );
+    expect(discussionDisplayTitle("@Codex Compare approaches")).toBe("Compare approaches");
+    expect(discussionDisplayTitle("@Codex (2) Compare approaches")).toBe("Compare approaches");
+    expect(discussionDisplayTitle("@MiniMax Code (2) 看看方案")).toBe("看看方案");
+    expect(
+      discussionDisplayTitle("@MiniMax Code @Codex (2): Compare approaches", 48, [
+        { name: "MiniMax Code" },
+        { name: "Codex (2)" },
+      ]),
+    ).toBe("Compare approaches");
+    expect(
+      discussionDisplayTitle("@MiniMax Code 看看方案", 48, [
+        { name: "MiniMax Code" },
+        { name: "Codex" },
+      ]),
+    ).toBe("看看方案");
     expect(
       discussionDisplayTitle("A very long question with no punctuation before the cutoff", 24),
     ).toBe("A very long question…");

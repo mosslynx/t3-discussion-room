@@ -916,12 +916,18 @@ function NewSideChatPopover({
 
 export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
   const gt = useGT();
-  const [activeTab, setActiveTab] = useState<"channels" | "members">("channels");
+  const isStarted = props.isStarted ?? (props.timeline.length > 0 || props.runActive);
+  const defaultTab: "channels" | "members" = !isStarted && !props.loading ? "members" : "channels";
+  const [activeTab, setActiveTab] = useState<"channels" | "members">(defaultTab);
+  const [prevIsStarted, setPrevIsStarted] = useState(isStarted);
   const [openMemberPickerIndex, setOpenMemberPickerIndex] = useState<number | null>(null);
   const [addMemberPickerOpen, setAddMemberPickerOpen] = useState(false);
   const [removedExpanded, setRemovedExpanded] = useState(true);
   const [copiedSha, setCopiedSha] = useState(false);
-  const isStarted = props.isStarted ?? (props.timeline.length > 0 || props.runActive);
+  if (isStarted !== prevIsStarted) {
+    setPrevIsStarted(isStarted);
+    setActiveTab(isStarted || props.loading ? "channels" : "members");
+  }
   const canManageMembers = props.canManageMembers ?? true;
   const readyAddMemberProviders = (props.visibleProviders ?? props.providers).filter(
     isProviderInstancePickerReady,

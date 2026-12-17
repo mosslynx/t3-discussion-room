@@ -15,6 +15,7 @@ import {
   detectComposerTrigger,
   expandCollapsedComposerCursor,
 } from "./composer-logic";
+import { ignoredBareMentionNames } from "./composer-editor-mentions";
 import { carryDisplacedCustomAnswerIntoPrompt } from "./pendingUserInput";
 import { formatTerminalContextReference } from "./lib/terminalContext";
 
@@ -375,5 +376,33 @@ describe("assistant citation cursor offsets", () => {
       ).toBe(cursor);
     }
     expect(clampCollapsedComposerCursor(text, Number.POSITIVE_INFINITY)).toBe(collapsedLength);
+  });
+
+  it("keeps exact plain-text cursor offsets for ignored bare discussion member mentions", () => {
+    const options = {
+      ignoredBareMentions: ignoredBareMentionNames(["Antigravity", "MiniMax Code"]),
+    };
+    const text = "@Antigravity @MiniMax Code [README.md](README.md) ok";
+    const expectedCollapsedLength = "@Antigravity @MiniMax Code □ ok".length;
+
+    expect(clampCollapsedComposerCursor(text, Number.POSITIVE_INFINITY, false, options)).toBe(
+      expectedCollapsedLength,
+    );
+    for (let cursor = 0; cursor <= expectedCollapsedLength; cursor += 1) {
+      expect(
+        collapseExpandedComposerCursor(
+          text,
+          expandCollapsedComposerCursor(text, cursor, false, options),
+          false,
+          options,
+        ),
+      ).toBe(cursor);
+    }
+    expect(expandCollapsedComposerCursor(text, "@Antigravity ".length, false, options)).toBe(
+      "@Antigravity ".length,
+    );
+    expect(expandCollapsedComposerCursor(text, expectedCollapsedLength, false, options)).toBe(
+      text.length,
+    );
   });
 });

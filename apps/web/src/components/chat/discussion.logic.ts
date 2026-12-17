@@ -161,18 +161,100 @@ export function discussionPlainSummary(text: string): string {
   return markdownPlainText(text, { singleTilde: false });
 }
 
-export function discussionWorkLabel(label: string, worktreePath: string | undefined): string {
-  const worktreeName = worktreePath?.split(/[\\/]/).filter(Boolean).at(-1);
-  if (!worktreeName) return label;
-  const escapedName = worktreeName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return label.replace(new RegExp(`${escapedName}[\\\\/](?=.)`, "gi"), "");
+const DISCUSSION_WORKTREE_WINDOWS_PREFIX =
+  /(?<![A-Za-z0-9_])[A-Za-z]:[\\/](?:[^\s"'`]*?[\\/])?worktrees[\\/][^\\/\s"'`]+[\\/]discussion-[^\\/\s"'`]+[\\/]+(?=[^\s"'`)])/gi;
+const DISCUSSION_WORKTREE_POSIX_OR_RELATIVE_PREFIX =
+  /(?<=^|[\s"'`([,;=：])(?:[\\/]|[^\s"'`]*?[\\/])?worktrees[\\/][^\\/\s"'`]+[\\/]discussion-[^\\/\s"'`]+[\\/]+(?=[^\s"'`)])/gi;
+
+function escapeRegexLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-export function discussionDisplayTitle(title: string, maxChars = 48): string {
+export function discussionWorkLabel(label: string, worktreePath: string | undefined): string {
+  let result = label;
+  const trimmedWorktree = worktreePath?.trim().replace(/[\\/]+$/, "");
+  const segments = trimmedWorktree ? trimmedWorktree.split(/[\\/]+/) : [];
+  const nonEmptySegments = segments.filter(Boolean);
+  const rawName = nonEmptySegments.at(-1);
+  const worktreeName = rawName && !/^[A-Za-z]:$/.test(rawName) ? rawName : undefined;
+
+  if (worktreeName && trimmedWorktree) {
+    const isWindowsDrive = /^[A-Za-z]:[\\/]/.test(trimmedWorktree);
+    const hasRootPrefix = /^[\\/]/.test(trimmedWorktree);
+    if (nonEmptySegments.length > 1 || hasRootPrefix) {
+      const boundary = isWindowsDrive ? "(?<![A-Za-z0-9_])" : "(?<=^|[\\s\"'`([,;=：])";
+      const fullPattern = segments.map(escapeRegexLiteral).join("[\\\\/]+");
+      result = result.replace(
+        new RegExp(`${boundary}${fullPattern}[\\\\/]+(?=[^\\s"'\`)])`, "gi"),
+        "",
+      );
+      if (/^discussion-/i.test(worktreeName)) {
+        const parentSegments = segments.slice(0, -1);
+        if (parentSegments.some(Boolean) || hasRootPrefix) {
+          const parentPattern = parentSegments.map(escapeRegexLiteral).join("[\\\\/]+");
+          result = result.replace(
+            new RegExp(
+              `${boundary}${parentPattern}[\\\\/]+discussion-[^\\\\/\\s"'\`]+[\\\\/]+(?=[^\\s"'\`)])`,
+              "gi",
+            ),
+            "",
+          );
+        }
+      }
+    }
+  }
+
+  result = result
+    .replace(DISCUSSION_WORKTREE_WINDOWS_PREFIX, "")
+    .replace(DISCUSSION_WORKTREE_POSIX_OR_RELATIVE_PREFIX, "");
+
+  if (worktreeName) {
+    const escapedName = escapeRegexLiteral(worktreeName);
+    result = result.replace(new RegExp(`${escapedName}[\\\\/]+(?=[^\\s"'\`)])`, "gi"), "");
+  }
+
+  return result;
+}
+
+function stripLeadingDiscussionMentions(
+  text: string,
+  participants?: ReadonlyArray<{ readonly name: string }>,
+): string {
+  const names = participants
+    ? participants
+        .map(({ name }) => name.trim())
+        .filter(Boolean)
+        .sort((a, b) => b.length - a.length)
+    : [];
+  let rest = text;
+  while (rest.startsWith("@")) {
+    const matchedName = names.find(
+      (name) =>
+        rest.slice(1, name.length + 1).toLowerCase() === name.toLowerCase() &&
+        (!rest[name.length + 1] || /[\s,:，：]/.test(rest[name.length + 1]!)),
+    );
+    if (matchedName) {
+      rest = rest.slice(matchedName.length + 1).replace(/^[\s,:，：]+/, "");
+      continue;
+    }
+    const genericMatch = rest.match(
+      /^@[\p{L}\p{N}_.-]+(?:(?:\s+[\p{L}\p{N}_.-]+)?\s*\(\d+\))?[\s,:，：]*/u,
+    );
+    if (!genericMatch) break;
+    rest = rest.slice(genericMatch[0].length);
+  }
+  return rest.trim();
+}
+
+export function discussionDisplayTitle(
+  title: string,
+  maxChars = 48,
+  participants?: ReadonlyArray<{ readonly name: string }>,
+): string {
   const plain = replaceComposerContextReferences(title, (entry) => entry.label);
   const firstLine = plain.split(/\r?\n/).find((line) => line.trim()) ?? "";
   const normalized = firstLine.replace(/\s+/g, " ").trim();
-  const body = normalized.replace(/^(?:@[\p{L}\p{N}_.-]+[\s,:，：]*)+/u, "").trim() || normalized;
+  const body = stripLeadingDiscussionMentions(normalized, participants) || normalized;
   if (Array.from(body).length <= maxChars) return body;
   const chars = Array.from(body);
   const sentenceEnd = chars.findIndex((char) => /[。？！?!]/.test(char));
@@ -356,7 +438,7 @@ export function discussionOutlineTurns(
       audience,
       visibility: message.visibility,
       automatic: message.automatic,
-      title: discussionDisplayTitle(message.question, 36),
+      title: discussionDisplayTitle(message.question, 36, participants),
       rowId: discussionMessageStep(turn),
       replies: outlineReplies,
       summary,

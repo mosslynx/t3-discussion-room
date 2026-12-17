@@ -139,6 +139,31 @@ describe("detectComposerTrigger", () => {
     expect(detectComposerTrigger(named, named.length)).toMatchObject({ query: "docs/说明，草稿" });
   });
 
+  it("detects an @ trigger right after CJK characters without matching emails", () => {
+    expect(detectComposerTrigger("问问@A", "问问@A".length)).toEqual({
+      kind: "path",
+      query: "A",
+      rangeStart: "问问".length,
+      rangeEnd: "问问@A".length,
+    });
+    expect(detectComposerTrigger("请@Codex", "请@Codex".length)).toEqual({
+      kind: "path",
+      query: "Codex",
+      rangeStart: "请".length,
+      rangeEnd: "请@Codex".length,
+    });
+    expect(detectComposerTrigger("请@Codex和@A", "请@Codex和@A".length)).toEqual({
+      kind: "path",
+      query: "A",
+      rangeStart: "请@Codex和".length,
+      rangeEnd: "请@Codex和@A".length,
+    });
+    expect(detectComposerTrigger("foo@bar.com", "foo@bar.com".length)).toBeNull();
+    expect(
+      detectComposerTrigger("请发邮件给foo@bar.com", "请发邮件给foo@bar.com".length),
+    ).toBeNull();
+  });
+
   it.each([
     "budget $9.99",
     "*about $20/month*",

@@ -139,15 +139,7 @@ export function DiscussionTimelineNav({
                   <span className="shrink-0 text-2xs font-medium tabular-nums text-muted-foreground">
                     {item.turn + 1}
                   </span>
-                  <span className="relative inline-flex size-3.5 shrink-0 items-center justify-center text-muted-foreground">
-                    <ModeIcon className="size-3.5" aria-hidden />
-                    {item.isRunning ? (
-                      <span
-                        className="absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full bg-info ring-1 ring-card"
-                        aria-hidden="true"
-                      />
-                    ) : null}
-                  </span>
+                  <ModeIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
                   <span className="min-w-0 flex-1 truncate font-medium" dir="auto">
                     {item.title}
                   </span>
@@ -159,6 +151,13 @@ export function DiscussionTimelineNav({
                     <span className="shrink-0 rounded bg-muted/60 px-1 py-px text-3xs font-normal text-muted-foreground">
                       {gt({ context: "discussion timeline open floor short badge" })`Open`}
                     </span>
+                  ) : null}
+                  {item.isRunning ? (
+                    <span
+                      data-timeline-running-dot=""
+                      className="size-1.5 shrink-0 rounded-full bg-info"
+                      aria-hidden="true"
+                    />
                   ) : null}
                   {item.replies.length > 0 ? (
                     <span className="shrink-0 text-2xs font-normal tabular-nums text-muted-foreground">
@@ -182,15 +181,7 @@ export function DiscussionTimelineNav({
                       }
                       className="flex w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-xs text-foreground/85 transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                     >
-                      <span className="relative inline-flex size-3.5 shrink-0 items-center justify-center text-muted-foreground">
-                        <MergeIcon className="size-3.5" aria-hidden />
-                        {item.summary.status === "running" ? (
-                          <span
-                            className="absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full bg-info ring-1 ring-card"
-                            aria-hidden="true"
-                          />
-                        ) : null}
-                      </span>
+                      <MergeIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
                       <span className="min-w-0 flex-1 truncate font-medium text-foreground">
                         {item.summary.status === "running" ? (
                           gt`Summarizing…`
@@ -198,6 +189,13 @@ export function DiscussionTimelineNav({
                           <T>Round summary</T>
                         )}
                       </span>
+                      {item.summary.status === "running" ? (
+                        <span
+                          data-timeline-running-dot=""
+                          className="size-1.5 shrink-0 rounded-full bg-info"
+                          aria-hidden="true"
+                        />
+                      ) : null}
                       {item.summary.status === "completed" && item.summary.decisionCount > 0 ? (
                         <span className="shrink-0 whitespace-nowrap rounded bg-muted/75 px-1 py-px text-3xs font-medium tabular-nums text-foreground/80">
                           {gt`${plural(
@@ -232,7 +230,7 @@ export function DiscussionTimelineNav({
                             }
                             className="flex w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-xs text-foreground/80 transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                           >
-                            <span className="relative inline-flex size-3.5 shrink-0 items-center justify-center">
+                            <span className="inline-flex size-3.5 shrink-0 items-center justify-center">
                               {provider ? (
                                 <ProviderInstanceIcon
                                   {...provider}
@@ -245,12 +243,6 @@ export function DiscussionTimelineNav({
                                   aria-hidden
                                 />
                               )}
-                              {reply.status === "running" ? (
-                                <span
-                                  className="absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full bg-info ring-1 ring-card"
-                                  aria-hidden="true"
-                                />
-                              ) : null}
                             </span>
                             {reply.pass > 0 ? (
                               <span className="shrink-0 text-2xs text-muted-foreground/75">
@@ -271,6 +263,13 @@ export function DiscussionTimelineNav({
                             >
                               {reply.preview || (reply.status === "running" ? gt`Replying…` : "")}
                             </span>
+                            {reply.status === "running" ? (
+                              <span
+                                data-timeline-running-dot=""
+                                className="size-1.5 shrink-0 rounded-full bg-info"
+                                aria-hidden="true"
+                              />
+                            ) : null}
                           </button>
                         );
                       })

@@ -17,6 +17,7 @@ import {
   collapseExpandedComposerCursor,
   composerSubmissionIntentForKey,
 } from "../../composer-logic";
+import type { ComposerPromptTokenOptions } from "../../composer-editor-mentions";
 import { promptSuggestionToAccept } from "./usePromptSuggestion";
 import { type EnvironmentContextRecord, type ThreadContextRecord } from "@t3tools/contracts";
 import { composerTargetKey } from "../../composerDraftStore";
@@ -93,6 +94,7 @@ export function composerCommandKeyHandler(input: {
   /** Predicted next prompt that Tab or ArrowRight fills into an empty composer; Escape dismisses it. */
   readonly promptSuggestion: string | null;
   readonly dismissPromptSuggestion: () => void;
+  readonly promptTokenOptions?: ComposerPromptTokenOptions | undefined;
 }) {
   const {
     keybindings,
@@ -129,6 +131,7 @@ export function composerCommandKeyHandler(input: {
     submitComposer,
     promptSuggestion,
     dismissPromptSuggestion,
+    promptTokenOptions,
   } = input;
 
   // The composer persists across threads. A recall from thread A must not
@@ -144,7 +147,9 @@ export function composerCommandKeyHandler(input: {
     setComposerDraftPrompt(composerDraftTarget, nextPrompt);
     setComposerDraftThreadContexts(composerDraftTarget, mentions.threadContexts);
     setComposerDraftEnvironmentContexts(composerDraftTarget, mentions.environmentContexts);
-    setComposerCursor(collapseExpandedComposerCursor(nextPrompt, nextPrompt.length));
+    setComposerCursor(
+      collapseExpandedComposerCursor(nextPrompt, nextPrompt.length, false, promptTokenOptions),
+    );
     setComposerTrigger(null);
     setComposerHighlightedItemId(null);
   };

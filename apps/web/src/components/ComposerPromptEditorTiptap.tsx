@@ -219,6 +219,7 @@ export interface ComposerPromptEditorProps {
     | ((fragment: ComposerContextClipboardFragment) => ReadonlyMap<string, string>)
     | undefined;
   skills: ReadonlyArray<ServerProviderSkill>;
+  ignoredBareMentions?: ReadonlySet<string> | undefined;
   disabled: boolean;
   workspaceUnavailable?: boolean;
   placeholder: string;
@@ -1137,9 +1138,14 @@ function replaceSkillChips(
   editor.view.dispatch(transaction);
 }
 
+function promptTokenOptions(ignoredBareMentions: ReadonlySet<string> | undefined) {
+  return ignoredBareMentions ? { ignoredBareMentions } : undefined;
+}
+
 export function ComposerPromptEditorTiptap(props: ComposerPromptEditorProps) {
   const restoreFocusRef = useRef(false);
-  const { onChange: onPromptChange, literalText = false } = props;
+  const { onChange: onPromptChange, literalText = false, ignoredBareMentions } = props;
+  const tokenOptions = promptTokenOptions(ignoredBareMentions);
   const [selection, setSelection] = useState<{
     value: string;
     cursor: number;
@@ -1172,12 +1178,12 @@ export function ComposerPromptEditorTiptap(props: ComposerPromptEditorProps) {
       cursor={
         echoedSelection
           ? echoedSelection.cursor
-          : clampCollapsedComposerCursor(props.value, props.cursor, literalText)
+          : clampCollapsedComposerCursor(props.value, props.cursor, literalText, tokenOptions)
       }
       initialExpandedCursor={
         echoedSelection
           ? echoedSelection.expandedCursor
-          : expandCollapsedComposerCursor(props.value, props.cursor, literalText)
+          : expandCollapsedComposerCursor(props.value, props.cursor, literalText, tokenOptions)
       }
       onChange={onChange}
     />
@@ -1333,6 +1339,7 @@ function ComposerPromptEditorTiptapInner(
     buildContextClipboardFragment,
     importContextFragment,
     skills,
+    ignoredBareMentions,
     disabled,
     workspaceUnavailable = false,
     placeholder,
@@ -1359,8 +1366,17 @@ function ComposerPromptEditorTiptapInner(
   } = props;
   const richText = !literalText && (richTextEnabled ?? false);
   const editorMode: ComposerEditorMode = literalText ? "literal" : richText ? "rich" : "plain";
-  const expandEditorCursor = (text: string, position: number) =>
-    literalText ? position : expandCollapsedComposerCursor(text, position);
+  const readIgnoredBareMentions = useStableCallback(() => ignoredBareMentions);
+  const expandEditorCursor = useStableCallback((text: string, position: number) =>
+    literalText
+      ? position
+      : expandCollapsedComposerCursor(
+          text,
+          position,
+          false,
+          promptTokenOptions(ignoredBareMentions),
+        ),
+  );
 
   const latestValueRef = useRef(value);
   // The editor config is built once, so its handlers reach the current callbacks through here.
@@ -1472,7 +1488,12 @@ function ComposerPromptEditorTiptapInner(
       return;
     }
     // Tiptap fires both onUpdate and onSelectionUpdate for one edit; collapse after deduping.
-    const nextCursor = collapseExpandedComposerCursor(nextValue, nextExpandedCursor, literalText);
+    const nextCursor = collapseExpandedComposerCursor(
+      nextValue,
+      nextExpandedCursor,
+      literalText,
+      promptTokenOptions(readIgnoredBareMentions()),
+    );
     snapshotRef.current = {
       value: nextValue,
       cursor: nextCursor,
@@ -1550,12 +1571,14 @@ function ComposerPromptEditorTiptapInner(
     // Shown Markdown source is parsed when the caret leaves, so paste one line into it as text.
     const sourceType = view.state.schema.marks[MARKDOWN_SOURCE_MARK];
     const { from: pasteFrom, to: pasteTo, $from: $pasteFrom } = view.state.selection;
+    const currentIgnoredBareMentions = readIgnoredBareMentions();
+    const currentTokenOptions = promptTokenOptions(currentIgnoredBareMentions);
     if (
       !onNewLine &&
       sourceType?.isInSet($pasteFrom.marks()) &&
       !paste.context?.records.length &&
       !pastedText.includes("\n") &&
-      collectComposerPromptInlineTokens(`${pastedText}\n`).length === 0
+      collectComposerPromptInlineTokens(`${pastedText}\n`, currentTokenOptions).length === 0
     ) {
       view.dispatch(
         markAsClipboardEdit(
@@ -1566,7 +1589,9 @@ function ComposerPromptEditorTiptapInner(
       return true;
     }
     let text = importPastedComposerText(paste, readCallbacks().importContextFragment);
-    const tokens = literalText ? [] : collectComposerPromptInlineTokens(`${text}\n`);
+    const tokens = literalText
+      ? []
+      : collectComposerPromptInlineTokens(`${text}\n`, currentTokenOptions);
     const isChip = (token: (typeof tokens)[number] | undefined) =>
       token?.type === "mention" ||
       (token?.type === "skill" && skillLabelFor(token.value) !== null) ||
@@ -1593,7 +1618,13 @@ function ComposerPromptEditorTiptapInner(
       const nested = ["listItem", "taskItem", "blockquote"].some((name) =>
         hasAncestor($paste, name),
       );
-      const options = { styling: richText, literalText, literalLength, isKnownModel };
+      const options = {
+        styling: richText,
+        literalText,
+        literalLength,
+        isKnownModel,
+        ignoredBareMentions: currentIgnoredBareMentions,
+      };
       const pastedList =
         !onNewLine &&
         $paste.parentOffset === 0 &&
@@ -1608,7 +1639,14 @@ function ComposerPromptEditorTiptapInner(
       insertMarkdownParagraphs(
         text,
         skillLabelFor,
-        { styling: richText, blocks: !nested, literalText, literalLength, isKnownModel },
+        {
+          styling: richText,
+          blocks: !nested,
+          literalText,
+          literalLength,
+          isKnownModel,
+          ignoredBareMentions: currentIgnoredBareMentions,
+        },
         (content) => {
           editorInstance
             .chain()
@@ -2066,6 +2104,7 @@ function ComposerPromptEditorTiptapInner(
             updated.state.doc,
             skillLabelFor,
             isKnownModel,
+            readIgnoredBareMentions(),
           ).filter(({ node }) => node.isText);
           if (stale.length > 0) {
             replaceSkillChips(updated, stale);
@@ -2143,7 +2182,12 @@ function ComposerPromptEditorTiptapInner(
     const expandedCursor = Math.max(0, Math.min(map.value.length, flatToMarkdown(map, fromFlat)));
     const next: typeof snapshot = {
       value: map.value,
-      cursor: collapseExpandedComposerCursor(map.value, expandedCursor, literalText),
+      cursor: collapseExpandedComposerCursor(
+        map.value,
+        expandedCursor,
+        literalText,
+        promptTokenOptions(readIgnoredBareMentions()),
+      ),
       expandedCursor,
       contextIds: literalText ? [] : [...map.contextIds],
     };
@@ -2255,11 +2299,17 @@ function ComposerPromptEditorTiptapInner(
       return null;
     };
 
+    const currentIgnoredBareMentions = readIgnoredBareMentions();
     const applyRestoredHistoryState = (restoredState: EditorState) => {
       editor.view.updateState(restoredState);
       // Edits from another draft or answer were grouped last, so the next edit starts its own step.
       editor.view.dispatch(closeHistory(editor.state.tr));
-      const replacements = skillChipReplacements(editor.state.doc, skillLabelFor, isKnownModel);
+      const replacements = skillChipReplacements(
+        editor.state.doc,
+        skillLabelFor,
+        isKnownModel,
+        currentIgnoredBareMentions,
+      );
       if (replacements.length > 0) replaceSkillChips(editor, replacements);
     };
 
@@ -2296,6 +2346,7 @@ function ComposerPromptEditorTiptapInner(
                 styling: richText,
                 literalText,
                 isKnownModel,
+                ignoredBareMentions: currentIgnoredBareMentions,
               }),
             ),
             plugins: editor.state.plugins,
@@ -2315,6 +2366,7 @@ function ComposerPromptEditorTiptapInner(
                 styling: richText,
                 literalText,
                 isKnownModel,
+                ignoredBareMentions: currentIgnoredBareMentions,
               }),
             ),
             plugins: editor.state.plugins,
@@ -2324,7 +2376,12 @@ function ComposerPromptEditorTiptapInner(
     } else if (previousSnapshot.value !== value) {
       saveCitationDraft(editor, previousSnapshot.value, draftKey);
       editor.commands.setContent(
-        buildDocJson(value, skillLabelFor, { styling: richText, literalText, isKnownModel }),
+        buildDocJson(value, skillLabelFor, {
+          styling: richText,
+          literalText,
+          isKnownModel,
+          ignoredBareMentions: currentIgnoredBareMentions,
+        }),
         {
           emitUpdate: false,
         },
@@ -2375,6 +2432,7 @@ function ComposerPromptEditorTiptapInner(
     richText,
     skillLabelFor,
     isKnownModel,
+    readIgnoredBareMentions,
     value,
   ]);
 
@@ -2425,9 +2483,10 @@ function ComposerPromptEditorTiptapInner(
       editor.state.doc,
       (name) => composerSkillMeta(skills, name),
       (instanceId, model) => modelKeys.has(modelMentionKey(instanceId, model)),
+      ignoredBareMentions,
     );
     if (replacements.length > 0) replaceSkillChips(editor, replacements);
-  }, [editor, literalText, modelKeys, skills]);
+  }, [editor, ignoredBareMentions, literalText, modelKeys, skills]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the mounted editor's visible text anchored while its DOM width changes
   useLayoutEffect(() => {
@@ -2457,6 +2516,7 @@ function ComposerPromptEditorTiptapInner(
       snapshotRef.current.value,
       nextCursor,
       literalText,
+      promptTokenOptions(readIgnoredBareMentions()),
     );
     const expandedCursor =
       exactExpandedCursor ?? expandEditorCursor(snapshotRef.current.value, boundedCursor);
@@ -2499,6 +2559,8 @@ function ComposerPromptEditorTiptapInner(
             : collapseExpandedComposerCursor(
                 snapshotRef.current.value,
                 snapshotRef.current.value.length,
+                false,
+                promptTokenOptions(readIgnoredBareMentions()),
               ),
         );
       },
@@ -2672,6 +2734,7 @@ function insertMarkdownParagraphs(
     literalText?: boolean;
     literalLength?: number;
     isKnownModel?: IsKnownModel;
+    ignoredBareMentions?: ReadonlySet<string> | undefined;
   },
   insertContent: (content: JSONContent[] | JSONContent) => void,
 ): void {

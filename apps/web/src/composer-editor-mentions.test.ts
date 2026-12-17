@@ -4,6 +4,7 @@ import { composerMathRanges } from "@t3tools/shared/composerInlineTokens";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  ignoredBareMentionNames,
   selectionTouchesMentionBoundary,
   splitPromptIntoComposerSegments,
 } from "./composer-editor-mentions";
@@ -112,6 +113,26 @@ describe("splitPromptIntoComposerSegments", () => {
         .map((segment) => segment.type)
         .filter((type) => type !== "text"),
     ).toEqual(chips);
+  });
+
+  it("keeps bare discussion member mentions as plain text while chipping files", () => {
+    const ignoredBareMentions = ignoredBareMentionNames(["Antigravity", "Codex", "MiniMax Code"]);
+    expect(
+      splitPromptIntoComposerSegments(
+        "@Antigravity @MiniMax Code check [Antigravity.ts](src/Antigravity.ts) and @AGENTS.md please",
+        { ignoredBareMentions },
+      ),
+    ).toEqual([
+      { type: "text", text: "@Antigravity @MiniMax Code check " },
+      {
+        type: "mention",
+        path: "src/Antigravity.ts",
+        source: "[Antigravity.ts](src/Antigravity.ts)",
+      },
+      { type: "text", text: " and " },
+      { type: "mention", path: "AGENTS.md", source: "@AGENTS.md" },
+      { type: "text", text: " please" },
+    ]);
   });
 });
 

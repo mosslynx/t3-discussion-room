@@ -65,6 +65,7 @@ export function CollapsedComposerPromptPreview(props: {
   skills: ReadonlyArray<ServerProviderSkill>;
   contextRecords: ComposerDraftContextRecords;
   theme: Theme;
+  ignoredBareMentions?: ReadonlySet<string> | undefined;
 }) {
   return renderSegments(props, useMessages());
 }
@@ -74,7 +75,10 @@ function renderSegments(
   m: ReturnType<typeof useMessages>,
 ): ReactNode[] {
   let offset = 0;
-  return splitPromptIntoComposerSegments(props.prompt).map((segment) => {
+  const tokenOptions = props.ignoredBareMentions
+    ? { ignoredBareMentions: props.ignoredBareMentions }
+    : undefined;
+  return splitPromptIntoComposerSegments(props.prompt, tokenOptions).map((segment) => {
     const key = offset;
     offset += segment.type === "text" ? segment.text.length : segment.source.length;
     switch (segment.type) {

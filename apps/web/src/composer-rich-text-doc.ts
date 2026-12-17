@@ -62,6 +62,7 @@ export type IsKnownModel = (instanceId: string, model: string) => boolean;
 interface ChipResolver {
   skill: (name: string) => SkillMeta | null;
   model: IsKnownModel;
+  ignoredBareMentions?: ReadonlySet<string> | undefined;
 }
 
 const NO_MODELS: IsKnownModel = () => false;
@@ -929,9 +930,17 @@ export function buildTiptapContent(
     literalText?: boolean;
     literalLength?: number;
     isKnownModel?: IsKnownModel;
+    ignoredBareMentions?: ReadonlySet<string> | undefined;
   },
 ): Record<string, unknown>[] {
-  const chips = { skill: skillLabelFor, model: options?.isKnownModel ?? NO_MODELS };
+  const chips = {
+    skill: skillLabelFor,
+    model: options?.isKnownModel ?? NO_MODELS,
+    ignoredBareMentions: options?.ignoredBareMentions,
+  };
+  const tokenOptions = options?.ignoredBareMentions
+    ? { ignoredBareMentions: options.ignoredBareMentions }
+    : undefined;
   if (options?.literalText) {
     return value.split("\n").map((line) => ({
       type: "paragraph",
@@ -971,7 +980,7 @@ export function buildTiptapContent(
         atomSources.push(chunk.source);
         return sentinel;
       }
-      return splitPromptIntoComposerSegments(chunk.text)
+      return splitPromptIntoComposerSegments(chunk.text, tokenOptions)
         .map((segment) => {
           if (segment.type === "text") return segment.text;
           const atom = atomJsonForSegment(segment, chips);
@@ -1203,7 +1212,12 @@ export function buildTiptapContent(
 export function buildDocJson(
   value: string,
   skillLabelFor: (name: string) => SkillMeta | null,
-  options?: { styling?: boolean; literalText?: boolean; isKnownModel?: IsKnownModel },
+  options?: {
+    styling?: boolean;
+    literalText?: boolean;
+    isKnownModel?: IsKnownModel;
+    ignoredBareMentions?: ReadonlySet<string> | undefined;
+  },
 ) {
   const content = buildTiptapContent(value, skillLabelFor, options);
   if (content.at(-1)?.type === "horizontalRule") content.push({ type: "paragraph" });
@@ -1916,11 +1930,21 @@ export interface SkillChipReplacement {
 }
 
 function isStaleChip(node: ProseMirrorNode, chips: ChipResolver): boolean {
-  const { skillName, instanceId, model } = node.attrs as Record<string, unknown>;
+  const { skillName, instanceId, model, path, source } = node.attrs as Record<string, unknown>;
   if (node.type.name === "composer-skill") {
     return typeof skillName === "string" && skillName !== "" && !chips.skill(skillName);
   }
   if (node.type.name === "composer-model") return !chips.model(String(instanceId), String(model));
+  if (
+    node.type.name === "composer-mention" &&
+    chips.ignoredBareMentions &&
+    typeof source === "string" &&
+    source.startsWith("@") &&
+    typeof path === "string" &&
+    chips.ignoredBareMentions.has(path.toLowerCase())
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -1932,8 +1956,10 @@ export function skillChipReplacements(
   doc: ProseMirrorNode,
   skillLabelFor: (name: string) => SkillMeta | null,
   isKnownModel: IsKnownModel = NO_MODELS,
+  ignoredBareMentions?: ReadonlySet<string> | undefined,
 ): SkillChipReplacement[] {
-  const chips = { skill: skillLabelFor, model: isKnownModel };
+  const chips = { skill: skillLabelFor, model: isKnownModel, ignoredBareMentions };
+  const tokenOptions = ignoredBareMentions ? { ignoredBareMentions } : undefined;
   const schema = doc.type.schema;
   const replacements: SkillChipReplacement[] = [];
   doc.descendants((node, pos) => {
@@ -1946,7 +1972,7 @@ export function skillChipReplacements(
   });
   const map = serializeEditorDoc(doc);
   let end = 0;
-  for (const segment of splitPromptIntoComposerSegments(map.value)) {
+  for (const segment of splitPromptIntoComposerSegments(map.value, tokenOptions)) {
     const start = end;
     end += segment.type === "text" ? segment.text.length : segment.source.length;
     if (segment.type !== "skill" && segment.type !== "model") continue;

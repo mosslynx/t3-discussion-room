@@ -9,6 +9,25 @@ import {
 } from "@t3tools/shared/composerInlineTokens";
 import { markdownMathRanges } from "~/markdown/wordsHast";
 
+export interface ComposerPromptTokenOptions {
+  readonly ignoredBareMentions?: ReadonlySet<string> | undefined;
+}
+
+export function ignoredBareMentionNames(
+  memberNames: ReadonlyArray<string> | undefined,
+): ReadonlySet<string> | undefined {
+  if (!memberNames || memberNames.length === 0) return undefined;
+  const names = new Set<string>();
+  for (const raw of memberNames) {
+    const trimmed = raw.trim().toLowerCase();
+    if (!trimmed) continue;
+    names.add(trimmed);
+    const firstWord = trimmed.split(/\s+/)[0];
+    if (firstWord) names.add(firstWord);
+  }
+  return names.size > 0 ? names : undefined;
+}
+
 export type ComposerPromptSegment =
   | {
       type: "text";
@@ -98,8 +117,23 @@ function collectModelTokens(text: string, inlineTokens: ReadonlyArray<ComposerIn
     .map((mention) => ({ ...mention, type: "model" as const }));
 }
 
-export function collectComposerPromptInlineTokens(text: string) {
-  const inlineTokens = collectComposerInlineTokens(text, { findMath: markdownMathRanges });
+export function collectComposerPromptInlineTokens(
+  text: string,
+  options?: ComposerPromptTokenOptions,
+) {
+  const rawInlineTokens = collectComposerInlineTokens(text, { findMath: markdownMathRanges });
+  const ignoredBareMentions = options?.ignoredBareMentions;
+  const inlineTokens =
+    ignoredBareMentions && ignoredBareMentions.size > 0
+      ? rawInlineTokens.filter(
+          (token) =>
+            !(
+              token.type === "mention" &&
+              token.source.startsWith("@") &&
+              ignoredBareMentions.has(token.value.toLowerCase())
+            ),
+        )
+      : rawInlineTokens;
   const models = collectModelTokens(text, inlineTokens);
   const tokens =
     models.length === 0
@@ -122,13 +156,16 @@ export function collectComposerPromptInlineTokens(text: string) {
   ].sort((left, right) => left.start - right.start);
 }
 
-function splitPromptTextIntoComposerSegments(text: string): ComposerPromptSegment[] {
+function splitPromptTextIntoComposerSegments(
+  text: string,
+  options?: ComposerPromptTokenOptions,
+): ComposerPromptSegment[] {
   const segments: ComposerPromptSegment[] = [];
   if (!text) {
     return segments;
   }
 
-  const tokenMatches = collectComposerPromptInlineTokens(text);
+  const tokenMatches = collectComposerPromptInlineTokens(text, options);
   let cursor = 0;
   for (const match of tokenMatches) {
     if (match.start < cursor) {
@@ -210,6 +247,9 @@ export function selectionTouchesMentionBoundary(
   });
 }
 
-export function splitPromptIntoComposerSegments(prompt: string): ComposerPromptSegment[] {
-  return splitPromptTextIntoComposerSegments(prompt);
+export function splitPromptIntoComposerSegments(
+  prompt: string,
+  options?: ComposerPromptTokenOptions,
+): ComposerPromptSegment[] {
+  return splitPromptTextIntoComposerSegments(prompt, options);
 }
