@@ -100,7 +100,8 @@ export function workflowRunRefreshKey(
   runId: string,
 ): unknown {
   const run = snapshot?.runs.find((candidate) => candidate.runId === runId);
-  return run === undefined || run.endedAt === null ? snapshot : run.updatedAt;
+  if (run === undefined || run.endedAt === null) return snapshot;
+  return JSON.stringify([run.updatedAt, run.title, run.tags ?? null]);
 }
 
 /**

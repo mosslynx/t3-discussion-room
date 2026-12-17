@@ -11,7 +11,7 @@ import {
 } from "./chat/threadContextDrag";
 import { discardComposerDraft } from "../lib/discardComposerDraft";
 import { requestCustomSnooze } from "./customSnoozeDialogStore";
-import { useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
 import * as Schema from "effect/Schema";
@@ -75,7 +75,10 @@ import {
 } from "@t3tools/client-runtime/environment";
 import {
   AuthOrchestrationOperateScope,
+  isDiscussionArchived,
+  isDiscussionPinned,
   type ContextMenuSource,
+  type DiscussionAction,
   type ScopedThreadRef,
   type ThreadGroup,
   type ThreadId,
@@ -85,6 +88,7 @@ import { resolveListedAncestorThreadRef } from "@t3tools/client-runtime/state/th
 import { ChevronDownIcon, MessagesSquareIcon, PlusIcon } from "lucide-react";
 import {
   memo,
+  useContext,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -309,16 +313,20 @@ import {
   SidebarSectionPlaceholder,
 } from "./sidebar/SidebarListMarkers";
 import {
-  discussionSidebarStatus,
+  discussionDisplayTitle,
   groupSidebarProjectEntries,
   mergeSidebarSearchResults,
   parseDiscussionSearchParam,
-  partitionSidebarDiscussions,
   searchSidebarDiscussions,
   selectDiscussionSearchParam,
   sidebarDiscussionKey,
   type SidebarDiscussionItem,
 } from "./chat/discussion.logic";
+import {
+  buildSidebarDiscussionMenuItems,
+  discussionLifecycleStatus,
+  partitionSidebarDiscussionGroups,
+} from "./sidebar/sidebarDiscussions.logic";
 import {
   isDraftRoutePathname,
   openProjectDiscussion,
@@ -1204,11 +1212,24 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     keys: ReadonlySet<string>;
   } | null>(null);
   const snoozingThreadKeysRef = useRef(new Set<string>());
-  const endingDiscussionKeysRef = useRef(new Set<string>());
-  const [endingDiscussionKeys, setEndingDiscussionKeys] = useState<ReadonlySet<string>>(
+  const registry = useContext(RegistryContext);
+  const [renamingDiscussion, setRenamingDiscussion] = useState<SidebarDiscussionItem | null>(null);
+  const canUpdateRenamingDiscussion = useAtomValue(
+    serverEnvironment.updateDiscussion.permissionAtom(renamingDiscussion?.environmentId ?? null),
+  );
+  if (renamingDiscussion !== null && !canUpdateRenamingDiscussion) setRenamingDiscussion(null);
+  const renamingDiscussionKey =
+    renamingDiscussion !== null && canUpdateRenamingDiscussion
+      ? sidebarDiscussionKey(renamingDiscussion.environmentId, renamingDiscussion.run.runId)
+      : null;
+  const [renamingDiscussionTitle, setRenamingDiscussionTitle] = useState("");
+  const renamingDiscussionTitleRef = useRef("");
+  const renamingDiscussionOriginalTitleRef = useRef("");
+  const mutatingDiscussionKeysRef = useRef(new Set<string>());
+  const [mutatingDiscussionKeys, setMutatingDiscussionKeys] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
-  const cancelWorkflowRun = useAtomCommand(serverEnvironment.cancelWorkflowRun, {
+  const updateDiscussion = useAtomCommand(serverEnvironment.updateDiscussion, {
     reportFailure: false,
   });
   const removeFromSelection = useThreadSelectionStore((s) => s.removeFromSelection);
@@ -1362,11 +1383,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       : knownDiscussions.filter((discussion) =>
           scopedProjectKeys.has(`${discussion.environmentId}:${discussion.projectId}`),
         );
-  const { active: activeDiscussions, ended: endedDiscussions } =
-    partitionSidebarDiscussions(visibleDiscussions);
-  const hasRunningDiscussion = activeDiscussions.some(
-    (discussion) => discussionSidebarStatus(discussion.run) === "running",
-  );
+  const {
+    pinned: pinnedDiscussions,
+    active: activeDiscussions,
+    archived: archivedDiscussions,
+  } = partitionSidebarDiscussionGroups(visibleDiscussions);
+  const openDiscussionCount = pinnedDiscussions.length + activeDiscussions.length;
+  const hasRunningDiscussion =
+    pinnedDiscussions.some(
+      (discussion) => discussionLifecycleStatus(discussion.run) === "running",
+    ) ||
+    activeDiscussions.some((discussion) => discussionLifecycleStatus(discussion.run) === "running");
   const preferredDiscussionProjectRef = resolveThreadActionProjectRef({
     ...newThreadContext,
     activeThread: newThreadContext.activeThread ?? undefined,
@@ -1511,36 +1538,170 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     const target = resolveFolderDiscussionTarget(group);
     if (target) openDiscussionInProject(target, null);
   });
-  const endDiscussion = useStableCallback((discussion: SidebarDiscussionItem) => {
-    if (discussion.run.endedAt !== null) return;
+  const runDiscussionMutation = async (
+    discussion: SidebarDiscussionItem,
+    action: DiscussionAction["action"],
+    errorTitle: string,
+  ): Promise<boolean> => {
     if (
-      !appAtomRegistry.get(
-        serverEnvironment.cancelWorkflowRun.permissionAtom(discussion.environmentId),
-      )
+      !registry.get(serverEnvironment.updateDiscussion.permissionAtom(discussion.environmentId))
+    ) {
+      return false;
+    }
+    const key = sidebarDiscussionKey(discussion.environmentId, discussion.run.runId);
+    if (mutatingDiscussionKeysRef.current.has(key)) return false;
+    mutatingDiscussionKeysRef.current.add(key);
+    setMutatingDiscussionKeys((previous) => new Set(previous).add(key));
+    const result = await updateDiscussion({
+      environmentId: discussion.environmentId,
+      input: { runId: discussion.run.runId, turn: 0, action },
+    });
+    mutatingDiscussionKeysRef.current.delete(key);
+    setMutatingDiscussionKeys((previous) => {
+      if (!previous.has(key)) return previous;
+      const next = new Set(previous);
+      next.delete(key);
+      return next;
+    });
+    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+      toastManager.add({
+        type: "error",
+        title: errorTitle,
+        description: thrownErrorMessage(squashAtomCommandFailure(result), messages),
+      });
+      return false;
+    }
+    return result._tag === "Success";
+  };
+  const archiveDiscussion = useStableCallback((discussion: SidebarDiscussionItem) => {
+    if (discussion.run.endedAt !== null || isDiscussionArchived(discussion.run)) return;
+    void runDiscussionMutation(discussion, { _tag: "archive" }, gt`Could not archive discussion`);
+  });
+  const unarchiveDiscussion = useStableCallback((discussion: SidebarDiscussionItem) => {
+    if (discussion.run.endedAt !== null || !isDiscussionArchived(discussion.run)) return;
+    void runDiscussionMutation(
+      discussion,
+      { _tag: "unarchive" },
+      gt`Could not unarchive discussion`,
+    );
+  });
+  const reopenDiscussion = useStableCallback((discussion: SidebarDiscussionItem) => {
+    if (discussion.run.endedAt === null) return;
+    void runDiscussionMutation(discussion, { _tag: "reopen" }, gt`Could not reopen discussion`);
+  });
+  const pinDiscussion = useStableCallback((discussion: SidebarDiscussionItem) => {
+    if (
+      discussion.run.endedAt !== null ||
+      (!isDiscussionArchived(discussion.run) && isDiscussionPinned(discussion.run))
+    ) {
+      return;
+    }
+    void runDiscussionMutation(discussion, { _tag: "pin" }, gt`Could not update pin state`);
+  });
+  const unpinDiscussion = useStableCallback((discussion: SidebarDiscussionItem) => {
+    if (discussion.run.endedAt !== null || !isDiscussionPinned(discussion.run)) return;
+    void runDiscussionMutation(discussion, { _tag: "unpin" }, gt`Could not update pin state`);
+  });
+  const startDiscussionRename = useStableCallback((discussion: SidebarDiscussionItem) => {
+    if (
+      !registry.get(serverEnvironment.updateDiscussion.permissionAtom(discussion.environmentId))
+    ) {
+      return;
+    }
+    setRenamingDiscussion(discussion);
+    setRenamingDiscussionTitle(discussion.run.title);
+    renamingDiscussionTitleRef.current = discussion.run.title;
+    renamingDiscussionOriginalTitleRef.current = discussion.run.title;
+  });
+  const handleDiscussionRenameTitleChange = useStableCallback((value: string) => {
+    renamingDiscussionTitleRef.current = value;
+    setRenamingDiscussionTitle(value);
+  });
+  const cancelDiscussionRename = useStableCallback(() => setRenamingDiscussion(null));
+  const commitDiscussionRename = useStableCallback(() => {
+    const target = renamingDiscussion;
+    const draftTitle = renamingDiscussionTitleRef.current;
+    const originalTitle = renamingDiscussionOriginalTitleRef.current;
+    setRenamingDiscussion(null);
+    if (!target) return;
+    if (!registry.get(serverEnvironment.updateDiscussion.permissionAtom(target.environmentId))) {
+      return;
+    }
+    const trimmed = draftTitle.trim();
+    if (trimmed.length === 0) {
+      toastManager.add({ type: "warning", title: gt`Discussion title cannot be empty` });
+      return;
+    }
+    if (trimmed === originalTitle) return;
+    void runDiscussionMutation(
+      target,
+      { _tag: "rename", title: trimmed },
+      gt`Could not rename discussion`,
+    );
+  });
+  const deleteDiscussion = useStableCallback((discussion: SidebarDiscussionItem) => {
+    if (
+      !registry.get(serverEnvironment.updateDiscussion.permissionAtom(discussion.environmentId))
     ) {
       return;
     }
     const key = sidebarDiscussionKey(discussion.environmentId, discussion.run.runId);
-    if (endingDiscussionKeysRef.current.has(key)) return;
-    endingDiscussionKeysRef.current.add(key);
-    setEndingDiscussionKeys((previous) => new Set(previous).add(key));
+    if (mutatingDiscussionKeysRef.current.has(key)) return;
     void (async () => {
-      const result = await cancelWorkflowRun({
-        environmentId: discussion.environmentId,
-        input: { runId: discussion.run.runId },
-      });
-      endingDiscussionKeysRef.current.delete(key);
-      setEndingDiscussionKeys((previous) => {
-        if (!previous.has(key)) return previous;
-        const next = new Set(previous);
-        next.delete(key);
-        return next;
-      });
-      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-        toastManager.add({
-          type: "error",
-          title: gt`Could not end discussion`,
-          description: thrownErrorMessage(squashAtomCommandFailure(result), messages),
+      const api = readLocalApi();
+      if (confirmThreadDelete && api) {
+        const title = discussionDisplayTitle(discussion.run.title) || gt`Multi-agent discussion`;
+        const confirmed = await settlePromise(() =>
+          api.dialogs.confirm(
+            [
+              gt`Delete discussion "${{ title }}"?`,
+              gt`This permanently removes this discussion and its transcript.`,
+            ].join("\n"),
+            { variant: "destructive" },
+          ),
+        );
+        if (confirmed._tag === "Failure" || !confirmed.value) return;
+      }
+      if (renamingDiscussionKey === key) setRenamingDiscussion(null);
+      const deleted = await runDiscussionMutation(
+        discussion,
+        { _tag: "delete" },
+        gt`Could not delete discussion`,
+      );
+      if (!deleted) return;
+      const slotKey = formatDiscussionSidebarKey(discussion.environmentId, discussion.run.runId);
+      if (peekedDiscussionKey === slotKey) {
+        setPeekedDiscussionKey?.(null);
+      }
+      const liveRunId = selectDiscussionSearchParam(router.state.location);
+      const currentTarget = resolveThreadRouteTarget(router.state.matches.at(-1)?.params ?? {});
+      const currentEnvId =
+        currentTarget?.kind === "server"
+          ? currentTarget.threadRef.environmentId
+          : currentTarget?.kind === "draft"
+            ? (useComposerDraftStore.getState().getDraftSession(currentTarget.draftId)
+                ?.environmentId ?? null)
+            : shownEnvironmentId;
+      const isDeletedOpen =
+        activeDiscussionKey === key ||
+        (liveRunId === discussion.run.runId &&
+          (currentEnvId === null || currentEnvId === discussion.environmentId));
+      if (!isDeletedOpen) return;
+      setPeekedDiscussionKey?.(null);
+      const destination = currentTarget ?? routeTarget;
+      if (destination?.kind === "server") {
+        await router.navigate({
+          to: "/$environmentId/$threadId",
+          params: buildThreadRouteParams(destination.threadRef),
+          search: {},
+          replace: true,
+        });
+      } else if (destination?.kind === "draft") {
+        await router.navigate({
+          to: "/draft/$draftId",
+          params: { draftId: destination.draftId },
+          search: {},
+          replace: true,
         });
       }
     })();
@@ -1550,26 +1711,27 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       discussion: SidebarDiscussionItem,
       position: { x: number; y: number },
       source: ContextMenuSource,
+      fromSearch: boolean = false,
     ) => {
       const api = readLocalApi();
       if (!api) return;
-      const canEnd =
-        discussion.run.endedAt === null &&
-        appAtomRegistry.get(
-          serverEnvironment.cancelWorkflowRun.permissionAtom(discussion.environmentId),
-        );
+      const canUpdate = registry.get(
+        serverEnvironment.updateDiscussion.permissionAtom(discussion.environmentId),
+      );
+      const status = discussionLifecycleStatus(discussion.run);
+      const items = buildSidebarDiscussionMenuItems(
+        {
+          status,
+          isPinned:
+            status !== "archived" && status !== "ended" && isDiscussionPinned(discussion.run),
+          canUpdate,
+          confirmsDelete: confirmThreadDelete,
+          fromSearch,
+        },
+        messages,
+      );
       void (async () => {
-        const clicked = await settlePromise(() =>
-          api.contextMenu.show(
-            [
-              { id: "open-discussion", label: gt`Open discussion` },
-              { id: "open-run", label: gt`Open run` },
-              ...(canEnd ? [{ id: "end-discussion", label: gt`End discussion` }] : []),
-            ],
-            position,
-            source,
-          ),
-        );
+        const clicked = await settlePromise(() => api.contextMenu.show(items, position, source));
         if (clicked._tag === "Failure") return;
         switch (clicked.value) {
           case "open-discussion":
@@ -1582,12 +1744,37 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               search: { env: discussion.environmentId, run: discussion.run.runId },
             });
             return;
-          case "end-discussion":
-            endDiscussion(discussion);
+          case "pin":
+            pinDiscussion(discussion);
+            return;
+          case "unpin":
+            unpinDiscussion(discussion);
+            return;
+          case "rename":
+            startDiscussionRename(discussion);
+            return;
+          case "archive":
+            archiveDiscussion(discussion);
+            return;
+          case "unarchive":
+            unarchiveDiscussion(discussion);
+            return;
+          case "reopen":
+            reopenDiscussion(discussion);
+            return;
+          case "delete":
+            deleteDiscussion(discussion);
             return;
         }
       })();
     },
+  );
+  const handleDiscussionSearchResultContextMenu = useStableCallback(
+    (
+      discussion: SidebarDiscussionItem,
+      position: { x: number; y: number },
+      source: ContextMenuSource,
+    ) => handleDiscussionContextMenu(discussion, position, source, true),
   );
   const startThreadInProjectFolder = useStableCallback((group: SidebarProjectSnapshot) => {
     if (isMobile) setOpenMobile(false);
@@ -4058,12 +4245,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                     <span className="truncate">
                       <T context="sidebar view tab">Discussions</T>
                     </span>
-                    {activeDiscussions.length > 0 ? (
+                    {openDiscussionCount > 0 ? (
                       <span
                         data-testid="sidebar-discussions-active-count"
                         className="shrink-0 rounded bg-muted/80 px-1 py-px text-3xs font-medium tabular-nums text-foreground/80"
                       >
-                        {activeDiscussions.length}
+                        {openDiscussionCount}
                       </span>
                     ) : null}
                     {hasRunningDiscussion ? (
@@ -4141,7 +4328,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               setActiveSearchResultIndex(index);
                             }}
                             onSelect={() => selectDiscussionSearchResult(discussion)}
-                            onContextMenu={handleDiscussionContextMenu}
+                            onContextMenu={handleDiscussionSearchResultContextMenu}
                           />
                         );
                       }
@@ -4253,11 +4440,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             ) : null}
             {!isSearchingThreads && effectiveSidebarViewTab === "discussions" ? (
               <SidebarDiscussionsPanel
+                pinnedDiscussions={pinnedDiscussions}
                 activeDiscussions={activeDiscussions}
-                endedDiscussions={endedDiscussions}
+                archivedDiscussions={archivedDiscussions}
                 unfilteredDiscussionCount={knownDiscussions.length}
                 activeDiscussionKey={activeDiscussionKey}
-                endingDiscussionKeys={endingDiscussionKeys}
+                mutatingDiscussionKeys={mutatingDiscussionKeys}
+                renamingDiscussionKey={renamingDiscussionKey}
+                renamingDiscussionTitle={renamingDiscussionTitle}
                 eligibleProjects={eligibleDiscussionProjects}
                 showEnvironmentLabels={showProjectEnvironments || environmentLabelById.size > 1}
                 scopedProjectGroups={scopedProjectGroups}
@@ -4279,7 +4469,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 onProjectFolderContextMenu={handleProjectFolderContextMenu}
                 onNewDiscussion={(projectRef) => openDiscussionInProject(projectRef, null)}
                 onOpenDiscussion={openDiscussionItem}
-                onEndDiscussion={endDiscussion}
+                onArchiveDiscussion={archiveDiscussion}
+                onUnarchiveDiscussion={unarchiveDiscussion}
+                onReopenDiscussion={reopenDiscussion}
+                onUnpinDiscussion={unpinDiscussion}
+                onStartRenameDiscussion={startDiscussionRename}
+                onRenameDiscussionTitleChange={handleDiscussionRenameTitleChange}
+                onCommitRenameDiscussion={commitDiscussionRename}
+                onCancelRenameDiscussion={cancelDiscussionRename}
                 onDiscussionContextMenu={handleDiscussionContextMenu}
                 onShowAllProjects={() => setProjectScopeKeys([])}
               />

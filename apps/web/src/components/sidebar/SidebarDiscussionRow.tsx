@@ -1,11 +1,23 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import type { ContextMenuSource, EnvironmentMachineKind } from "@t3tools/contracts";
+import {
+  isDiscussionPinned,
+  type ContextMenuSource,
+  type EnvironmentMachineKind,
+} from "@t3tools/contracts";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { T, useGT } from "gt-react";
-import { CheckIcon, MessagesSquareIcon } from "lucide-react";
+import {
+  ArchiveIcon,
+  ArchiveRestoreIcon,
+  MessagesSquareIcon,
+  PinIcon,
+  PinOffIcon,
+  RotateCcwIcon,
+} from "lucide-react";
 import {
   memo,
+  useRef,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from "react";
@@ -21,20 +33,22 @@ import { ThreadHoverCard, ThreadHoverCardTrigger } from "../ThreadHoverCard";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import {
   discussionDisplayTitle,
-  discussionSidebarStatus,
   sidebarDiscussionKey,
   type SidebarDiscussionItem,
-  type SidebarDiscussionStatus,
 } from "../chat/discussion.logic";
+import {
+  discussionLifecycleStatus,
+  type SidebarDiscussionLifecycleStatus,
+} from "./sidebarDiscussions.logic";
 import { RelativeTimeLabel } from "./SidebarThreadRow";
 
-const STATUS_DOT_CLASS_NAME: Partial<Record<SidebarDiscussionStatus, string>> = {
+const STATUS_DOT_CLASS_NAME: Partial<Record<SidebarDiscussionLifecycleStatus, string>> = {
   running: "bg-info",
   paused: "bg-warning",
 };
 
 function discussionStatusLabel(
-  status: SidebarDiscussionStatus,
+  status: SidebarDiscussionLifecycleStatus,
   gt: ReturnType<typeof useGT>,
 ): string | null {
   switch (status) {
@@ -43,7 +57,7 @@ function discussionStatusLabel(
     case "paused":
       return gt({ context: "discussion status" })`Paused`;
     case "waiting":
-      return null;
+    case "archived":
     case "ended":
       return null;
   }
@@ -64,7 +78,7 @@ function DiscussionHoverCard({
   readonly projectDisplayName: string | null;
   readonly environmentLabel: string | null;
   readonly environmentMachine: EnvironmentMachineKind;
-  readonly status: SidebarDiscussionStatus;
+  readonly status: SidebarDiscussionLifecycleStatus;
 }) {
   const gt = useGT();
   const statusText =
@@ -72,9 +86,11 @@ function DiscussionHoverCard({
       ? gt({ context: "thread status" })`Working`
       : status === "paused"
         ? gt({ context: "discussion status" })`Paused`
-        : status === "ended"
-          ? gt({ context: "discussion status" })`Ended`
-          : gt`Multi-agent discussion`;
+        : status === "archived"
+          ? gt({ context: "discussion status" })`Archived`
+          : status === "ended"
+            ? gt({ context: "discussion status" })`Ended`
+            : gt`Multi-agent discussion`;
   const dotClassName = STATUS_DOT_CLASS_NAME[status];
   return (
     <ThreadHoverCard title={fullTitle}>
@@ -122,14 +138,66 @@ function DiscussionHoverCard({
   );
 }
 
+// Mounted only while renaming, so each rename starts uncommitted.
+function DiscussionRenameInput(props: {
+  readonly title: string;
+  readonly onTitleChange: (title: string) => void;
+  readonly onCommit: () => void;
+  readonly onCancel: () => void;
+  readonly className?: string | undefined;
+}) {
+  // Enter and Escape blur the input as it unmounts; that blur must not commit again.
+  const settledRef = useRef(false);
+  const gt = useGT();
+  const handleKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+    event.stopPropagation();
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.key === "Enter") {
+      event.preventDefault();
+      settledRef.current = true;
+      props.onCommit();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      settledRef.current = true;
+      props.onCancel();
+    }
+  };
+  return (
+    <input
+      autoFocus
+      value={props.title}
+      dir="auto"
+      aria-label={gt`Discussion title`}
+      onChange={(event) => props.onTitleChange(event.target.value)}
+      onFocus={(event) => event.currentTarget.select()}
+      onKeyDown={handleKeyDown}
+      onBlur={() => {
+        if (!settledRef.current) props.onCommit();
+      }}
+      onClick={(event) => event.stopPropagation()}
+      onDoubleClick={(event) => event.stopPropagation()}
+      className={cn(
+        "min-w-0 flex-1 rounded-sm bg-card px-1 text-sm font-medium text-card-foreground outline-none ring-1 ring-inset ring-input focus:ring-foreground",
+        props.className,
+      )}
+    />
+  );
+}
+
 const EMPTY_FALLBACK_PROJECTS: ReadonlyArray<EnvironmentProject> = [];
+const DOUBLE_CLICK_OPEN_DELAY_MS = 220;
+
+type DiscussionHoverAction = "archive" | "unarchive" | "reopen";
 
 export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
   readonly discussion: SidebarDiscussionItem;
   readonly variant: "card" | "slim" | "folder" | "folder-multiline";
   readonly navigationParent?: string | undefined;
   readonly isActive: boolean;
-  readonly isEnding?: boolean | undefined;
+  readonly isPinned?: boolean | undefined;
+  readonly isMutating?: boolean | undefined;
+  readonly isRenaming?: boolean | undefined;
+  readonly renamingTitle?: string | undefined;
   readonly revealRef?: ((row: HTMLElement, rowKey: string) => (() => void) | undefined) | undefined;
   readonly project: EnvironmentProject | null;
   readonly projectIconFallbacks?: ReadonlyArray<EnvironmentProject> | undefined;
@@ -137,7 +205,14 @@ export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
   readonly environmentLabel: string | null;
   readonly environmentMachine: EnvironmentMachineKind;
   readonly onOpen: (discussion: SidebarDiscussionItem) => void;
-  readonly onEnd?: ((discussion: SidebarDiscussionItem) => void) | undefined;
+  readonly onArchive?: ((discussion: SidebarDiscussionItem) => void) | undefined;
+  readonly onUnarchive?: ((discussion: SidebarDiscussionItem) => void) | undefined;
+  readonly onReopen?: ((discussion: SidebarDiscussionItem) => void) | undefined;
+  readonly onUnpin?: ((discussion: SidebarDiscussionItem) => void) | undefined;
+  readonly onStartRename?: ((discussion: SidebarDiscussionItem) => void) | undefined;
+  readonly onRenameTitleChange?: ((value: string) => void) | undefined;
+  readonly onCommitRename?: (() => void) | undefined;
+  readonly onCancelRename?: (() => void) | undefined;
   readonly onContextMenu?:
     | ((
         discussion: SidebarDiscussionItem,
@@ -147,45 +222,160 @@ export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
     | undefined;
 }) {
   const gt = useGT();
-  const { discussion, variant, isActive, onOpen, onEnd, onContextMenu, revealRef } = props;
+  const {
+    discussion,
+    variant,
+    isActive,
+    onOpen,
+    onArchive,
+    onUnarchive,
+    onReopen,
+    onUnpin,
+    onStartRename,
+    onRenameTitleChange,
+    onCommitRename,
+    onCancelRename,
+    onContextMenu,
+    revealRef,
+  } = props;
   const rowId = sidebarDiscussionKey(discussion.environmentId, discussion.run.runId);
-  const status = discussionSidebarStatus(discussion.run);
+  const status = discussionLifecycleStatus(discussion.run);
+  const isArchived = status === "archived";
+  const isEnded = status === "ended";
+  const isReceded = isArchived || isEnded;
+  const isPinned = props.isPinned ?? (!isReceded && isDiscussionPinned(discussion.run));
+  const isMutating = props.isMutating ?? false;
+  const isRenaming = props.isRenaming === true;
   const statusLabel = discussionStatusLabel(status, gt);
   const statusDotClassName = STATUS_DOT_CLASS_NAME[status];
   const fullTitle =
     replaceComposerContextReferences(discussion.run.title, (entry) => entry.label).trim() ||
     gt`Multi-agent discussion`;
   const displayTitle = discussionDisplayTitle(discussion.run.title) || gt`Multi-agent discussion`;
+  const accessibilityStatusLabel =
+    statusLabel ??
+    (isArchived
+      ? gt({ context: "discussion status" })`Archived`
+      : isEnded
+        ? gt({ context: "discussion status" })`Ended`
+        : gt`Multi-agent discussion`);
   const accessibility = resolveSidebarRowAccessibility({
     title: displayTitle,
-    statusLabel: statusLabel ?? gt`Multi-agent discussion`,
+    statusLabel: accessibilityStatusLabel,
     projectDisplayName: props.projectDisplayName,
     isActive,
   });
   const projectIconFallbacks = props.projectIconFallbacks ?? EMPTY_FALLBACK_PROJECTS;
-  const hasEndPermission = useAtomValue(
-    serverEnvironment.cancelWorkflowRun.permissionAtom(discussion.environmentId),
+  const hasUpdatePermission = useAtomValue(
+    serverEnvironment.updateDiscussion.permissionAtom(discussion.environmentId),
   );
-  const rowRef = (row: HTMLElement | null) => (row === null ? undefined : revealRef?.(row, rowId));
-  const handleActivate = () => onOpen(discussion);
-  const handleKeyDown = (event: ReactKeyboardEvent) => {
-    if (event.target !== event.currentTarget) return;
-    if (event.key !== "Enter" && event.key !== " ") return;
-    event.preventDefault();
+  const canStartRename = !isRenaming && onStartRename !== undefined && hasUpdatePermission;
+  const hoverAction: DiscussionHoverAction | null = isEnded
+    ? onReopen !== undefined && hasUpdatePermission
+      ? "reopen"
+      : null
+    : isArchived
+      ? onUnarchive !== undefined && hasUpdatePermission
+        ? "unarchive"
+        : null
+      : onArchive !== undefined && hasUpdatePermission
+        ? "archive"
+        : null;
+  const pendingOpenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearPendingOpen = () => {
+    if (pendingOpenTimerRef.current !== null) {
+      globalThis.clearTimeout(pendingOpenTimerRef.current);
+      pendingOpenTimerRef.current = null;
+    }
+  };
+  const rowRef = (row: HTMLElement | null) => {
+    if (row === null) {
+      clearPendingOpen();
+      return undefined;
+    }
+    const disposeReveal = revealRef?.(row, rowId);
+    return () => {
+      clearPendingOpen();
+      disposeReveal?.();
+    };
+  };
+  const handleActivate = (event: ReactMouseEvent) => {
+    if (isRenaming) return;
+    if (event.detail >= 2) {
+      clearPendingOpen();
+      return;
+    }
+    if (
+      canStartRename &&
+      event.detail === 1 &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      !event.altKey
+    ) {
+      clearPendingOpen();
+      // Opening swaps the left sidebar to the room view, so defer single-click briefly to let dblclick rename win.
+      pendingOpenTimerRef.current = globalThis.setTimeout(() => {
+        pendingOpenTimerRef.current = null;
+        onOpen(discussion);
+      }, DOUBLE_CLICK_OPEN_DELAY_MS);
+      return;
+    }
+    clearPendingOpen();
     onOpen(discussion);
   };
+  const handleDoubleClick = (event: ReactMouseEvent) => {
+    if (!canStartRename || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+      return;
+    }
+    if ((event.target as HTMLElement).closest("button, a, input")) return;
+    clearPendingOpen();
+    event.preventDefault();
+    onStartRename(discussion);
+  };
+  const handleKeyDown = (event: ReactKeyboardEvent) => {
+    if (event.target !== event.currentTarget) return;
+    if (event.key === "F2" && canStartRename) {
+      clearPendingOpen();
+      event.preventDefault();
+      onStartRename(discussion);
+      return;
+    }
+    if (event.key !== "Enter" && event.key !== " ") return;
+    clearPendingOpen();
+    event.preventDefault();
+    if (!isRenaming) onOpen(discussion);
+  };
   const handleContextMenu = (event: ReactMouseEvent) => {
+    clearPendingOpen();
     if (!onContextMenu) return;
     event.preventDefault();
     onContextMenu(discussion, { x: event.clientX, y: event.clientY }, contextMenuSourceOf(event));
   };
-  const handleEndClick = (event: ReactMouseEvent) => {
+  const handleHoverActionClick = (event: ReactMouseEvent) => {
+    clearPendingOpen();
     event.preventDefault();
     event.stopPropagation();
-    onEnd?.(discussion);
+    switch (hoverAction) {
+      case "archive":
+        onArchive?.(discussion);
+        return;
+      case "unarchive":
+        onUnarchive?.(discussion);
+        return;
+      case "reopen":
+        onReopen?.(discussion);
+        return;
+      case null:
+        return;
+    }
   };
-  const isEnded = status === "ended";
-  const canEndDiscussion = !isEnded && onEnd !== undefined && hasEndPermission;
+  const handleUnpinClick = (event: ReactMouseEvent) => {
+    clearPendingOpen();
+    event.preventDefault();
+    event.stopPropagation();
+    onUnpin?.(discussion);
+  };
   const timeTimestamp = isEnded
     ? (discussion.run.endedAt ?? discussion.run.updatedAt)
     : discussion.run.updatedAt;
@@ -193,7 +383,7 @@ export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
     "group/sidebar-row relative w-full cursor-pointer overflow-hidden rounded-md text-left outline-none select-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
     isActive
       ? "bg-sidebar-row-active text-sidebar-foreground light:ring-1 light:ring-inset light:ring-sidebar-border/70 forced-colors:outline-2 forced-colors:outline-solid forced-colors:-outline-offset-2"
-      : isEnded
+      : isReceded
         ? "text-sidebar-muted-foreground/75 hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
         : "bg-transparent text-sidebar-foreground hover:bg-sidebar-row-hover",
   );
@@ -208,6 +398,66 @@ export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
       status={status}
     />
   );
+  const pinIndicator = isPinned ? (
+    onUnpin !== undefined && hasUpdatePermission ? (
+      <SharedTooltipTrigger
+        render={
+          <button
+            type="button"
+            aria-label={gt`Unpin discussion`}
+            disabled={isMutating}
+            onClick={handleUnpinClick}
+            onDoubleClick={(event) => event.stopPropagation()}
+            className="group/unpin inline-flex cursor-pointer items-center rounded-sm text-muted-foreground/65 outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:opacity-50"
+          />
+        }
+        label={
+          <>
+            <T>Unpin discussion</T>
+          </>
+        }
+      >
+        <PinIcon
+          aria-hidden
+          className="size-3 shrink-0 group-hover/unpin:hidden group-focus-visible/unpin:hidden"
+        />
+        <PinOffIcon
+          aria-hidden
+          className="hidden size-3 shrink-0 group-hover/unpin:block group-focus-visible/unpin:block"
+        />
+      </SharedTooltipTrigger>
+    ) : (
+      <PinIcon
+        aria-label={gt`Pinned`}
+        role="img"
+        className="size-3 shrink-0 text-muted-foreground/65"
+      />
+    )
+  ) : null;
+  const hoverActionAriaLabel =
+    hoverAction === "archive"
+      ? gt`Archive discussion`
+      : hoverAction === "unarchive"
+        ? gt`Unarchive discussion`
+        : hoverAction === "reopen"
+          ? gt`Reopen discussion`
+          : "";
+  const hoverActionTooltipLabel =
+    hoverAction === "archive" ? (
+      <T>Archive discussion</T>
+    ) : hoverAction === "unarchive" ? (
+      <T>Unarchive discussion</T>
+    ) : (
+      <T>Reopen discussion</T>
+    );
+  const hoverActionCardText =
+    hoverAction === "archive" ? (
+      <T context="verb, archives a sidebar discussion">Archive</T>
+    ) : hoverAction === "unarchive" ? (
+      <T context="verb, unarchives a discussion">Unarchive</T>
+    ) : (
+      <T context="verb, reopens an ended discussion">Reopen</T>
+    );
 
   if (variant !== "card") {
     const isSlim = variant === "slim";
@@ -224,6 +474,7 @@ export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
       >
         <ThreadHoverCardTrigger
           card={hoverCard}
+          disabled={isRenaming}
           render={
             <div
               ref={rowRef}
@@ -243,6 +494,7 @@ export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
                     : "flex h-9 items-center gap-2 px-2.5 ps-9",
               )}
               onClick={handleActivate}
+              onDoubleClick={handleDoubleClick}
               onKeyDown={handleKeyDown}
               onContextMenu={handleContextMenu}
             />
@@ -256,24 +508,35 @@ export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
                 isActive ? "text-sidebar-foreground" : "text-sidebar-muted-foreground",
               )}
             />
-            <span
-              className={cn(
-                "min-w-0 flex-1 truncate text-start text-sm",
-                isEnded && !isActive
-                  ? isSlim
-                    ? "font-normal text-secondary-label group-hover/sidebar-row:text-foreground group-focus-within/sidebar-row:text-foreground"
-                    : "font-normal text-sidebar-foreground/75 group-hover/sidebar-row:text-sidebar-foreground group-focus-visible/sidebar-row:text-sidebar-foreground"
-                  : "font-medium text-sidebar-foreground",
-              )}
-              dir={textDirection(displayTitle)}
-            >
-              {displayTitle}
-            </span>
+            {isRenaming ? (
+              <DiscussionRenameInput
+                title={props.renamingTitle ?? displayTitle}
+                onTitleChange={(value) => onRenameTitleChange?.(value)}
+                onCommit={() => onCommitRename?.()}
+                onCancel={() => onCancelRename?.()}
+                className="-mx-1"
+              />
+            ) : (
+              <span
+                className={cn(
+                  "min-w-0 flex-1 truncate text-start text-sm",
+                  isReceded && !isActive
+                    ? isSlim
+                      ? "font-normal text-secondary-label group-hover/sidebar-row:text-foreground group-focus-within/sidebar-row:text-foreground"
+                      : "font-normal text-sidebar-foreground/75 group-hover/sidebar-row:text-sidebar-foreground group-focus-visible/sidebar-row:text-sidebar-foreground"
+                    : "font-medium text-sidebar-foreground",
+                )}
+                dir={textDirection(displayTitle)}
+              >
+                {displayTitle}
+              </span>
+            )}
+            {pinIndicator}
             <span className="group/sidebar-status-slot relative ml-auto flex h-6 min-w-8 shrink-0 items-center justify-end">
               <span
                 className={cn(
                   "inline-flex items-center justify-end gap-1.5 text-xs tabular-nums text-secondary-label transition-opacity",
-                  canEndDiscussion &&
+                  hoverAction !== null &&
                     "group-any-hover/sidebar-row:opacity-0 group-has-[:focus-visible]/sidebar-status-slot:opacity-0",
                 )}
               >
@@ -286,26 +549,28 @@ export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
                 {statusLabel ? <span className="sr-only">{statusLabel}</span> : null}
                 <RelativeTimeLabel timestamp={timeTimestamp} />
               </span>
-              {canEndDiscussion ? (
+              {hoverAction !== null ? (
                 <SharedTooltipTrigger
                   side="right"
                   render={
                     <button
                       type="button"
-                      aria-label={gt`End discussion`}
-                      disabled={props.isEnding}
-                      onClick={handleEndClick}
+                      aria-label={hoverActionAriaLabel}
+                      disabled={isMutating}
+                      onClick={handleHoverActionClick}
                       onDoubleClick={(event) => event.stopPropagation()}
                       className="pointer-events-none absolute inset-y-0 right-0 -mr-1 inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:pointer-events-auto focus-visible:opacity-100 group-any-hover/sidebar-row:pointer-events-auto group-any-hover/sidebar-row:opacity-100 disabled:cursor-default disabled:opacity-50"
                     />
                   }
-                  label={
-                    <>
-                      <T>End discussion</T>
-                    </>
-                  }
+                  label={hoverActionTooltipLabel}
                 >
-                  <CheckIcon className="size-3" aria-hidden />
+                  {hoverAction === "archive" ? (
+                    <ArchiveIcon className="size-3" aria-hidden />
+                  ) : hoverAction === "unarchive" ? (
+                    <ArchiveRestoreIcon className="size-3" aria-hidden />
+                  ) : (
+                    <RotateCcwIcon className="size-3" aria-hidden />
+                  )}
                 </SharedTooltipTrigger>
               ) : null}
             </span>
@@ -327,6 +592,7 @@ export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
     >
       <ThreadHoverCardTrigger
         card={hoverCard}
+        disabled={isRenaming}
         render={
           <div
             ref={rowRef}
@@ -339,6 +605,7 @@ export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
             data-testid="sidebar-discussion-row"
             className={rowSurfaceClassName}
             onClick={handleActivate}
+            onDoubleClick={handleDoubleClick}
             onKeyDown={handleKeyDown}
             onContextMenu={handleContextMenu}
           />
@@ -353,6 +620,7 @@ export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
                 className="size-4 shrink-0"
               />
             ) : null}
+            {pinIndicator}
             {props.projectDisplayName ? (
               <span
                 className="min-w-0 flex-1 truncate text-xs font-medium text-secondary-label"
@@ -367,7 +635,7 @@ export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
               <span
                 className={cn(
                   "flex items-center self-center justify-self-end gap-1.5 tabular-nums text-secondary-label",
-                  canEndDiscussion &&
+                  hoverAction !== null &&
                     "pointer-events-none group-has-[:focus-visible]/sidebar-status-slot:absolute group-has-[:focus-visible]/sidebar-status-slot:right-0 group-has-[:focus-visible]/sidebar-status-slot:opacity-0 group-any-hover/sidebar-row:absolute group-any-hover/sidebar-row:right-0 group-any-hover/sidebar-row:opacity-0",
                 )}
               >
@@ -387,28 +655,30 @@ export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
                 ) : null}
                 <RelativeTimeLabel timestamp={timeTimestamp} />
               </span>
-              {canEndDiscussion ? (
+              {hoverAction !== null ? (
                 <span className="pointer-events-none absolute inset-y-0 right-0 flex items-stretch opacity-0 has-[:focus-visible]:pointer-events-auto has-[:focus-visible]:static has-[:focus-visible]:opacity-100 group-any-hover/sidebar-row:pointer-events-auto group-any-hover/sidebar-row:static group-any-hover/sidebar-row:opacity-100">
                   <SharedTooltipTrigger
                     side="right"
                     render={
                       <button
                         type="button"
-                        aria-label={gt`End discussion`}
-                        disabled={props.isEnding}
-                        onClick={handleEndClick}
+                        aria-label={hoverActionAriaLabel}
+                        disabled={isMutating}
+                        onClick={handleHoverActionClick}
                         onDoubleClick={(event) => event.stopPropagation()}
                         className="-mr-1 inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground hover:text-foreground disabled:cursor-default disabled:opacity-50"
                       />
                     }
-                    label={
-                      <>
-                        <T>End discussion</T>
-                      </>
-                    }
+                    label={hoverActionTooltipLabel}
                   >
-                    <CheckIcon className="size-3.5" aria-hidden />
-                    <T context="verb, ends a sidebar discussion">End</T>
+                    {hoverAction === "archive" ? (
+                      <ArchiveIcon className="size-3.5" aria-hidden />
+                    ) : hoverAction === "unarchive" ? (
+                      <ArchiveRestoreIcon className="size-3.5" aria-hidden />
+                    ) : (
+                      <RotateCcwIcon className="size-3.5" aria-hidden />
+                    )}
+                    {hoverActionCardText}
                   </SharedTooltipTrigger>
                 </span>
               ) : null}
@@ -422,17 +692,26 @@ export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
                 isActive ? "text-sidebar-foreground" : "text-sidebar-muted-foreground",
               )}
             />
-            <span
-              className={cn(
-                "min-w-0 flex-1 truncate text-start text-sm",
-                isEnded && !isActive
-                  ? "font-normal text-sidebar-foreground/75 group-hover/sidebar-row:text-sidebar-foreground group-focus-visible/sidebar-row:text-sidebar-foreground"
-                  : "font-medium text-sidebar-foreground",
-              )}
-              dir={textDirection(displayTitle)}
-            >
-              {displayTitle}
-            </span>
+            {isRenaming ? (
+              <DiscussionRenameInput
+                title={props.renamingTitle ?? displayTitle}
+                onTitleChange={(value) => onRenameTitleChange?.(value)}
+                onCommit={() => onCommitRename?.()}
+                onCancel={() => onCancelRename?.()}
+              />
+            ) : (
+              <span
+                className={cn(
+                  "min-w-0 flex-1 truncate text-start text-sm",
+                  isReceded && !isActive
+                    ? "font-normal text-sidebar-foreground/75 group-hover/sidebar-row:text-sidebar-foreground group-focus-visible/sidebar-row:text-sidebar-foreground"
+                    : "font-medium text-sidebar-foreground",
+                )}
+                dir={textDirection(displayTitle)}
+              >
+                {displayTitle}
+              </span>
+            )}
           </div>
         </div>
       </ThreadHoverCardTrigger>
@@ -468,16 +747,24 @@ export const SidebarDiscussionSearchResultRow = memo(
   }) {
     const gt = useGT();
     const { discussion, isHighlighted, isRouteActive, onContextMenu } = props;
-    const status = discussionSidebarStatus(discussion.run);
+    const status = discussionLifecycleStatus(discussion.run);
+    const isReceded = status === "archived" || status === "ended";
     const statusLabel = discussionStatusLabel(status, gt);
     const statusDotClassName = STATUS_DOT_CLASS_NAME[status];
     const fullTitle =
       replaceComposerContextReferences(discussion.run.title, (entry) => entry.label).trim() ||
       gt`Multi-agent discussion`;
     const displayTitle = discussionDisplayTitle(discussion.run.title) || gt`Multi-agent discussion`;
+    const accessibilityStatusLabel =
+      statusLabel ??
+      (status === "archived"
+        ? gt({ context: "discussion status" })`Archived`
+        : status === "ended"
+          ? gt({ context: "discussion status" })`Ended`
+          : gt`Multi-agent discussion`);
     const accessibility = resolveSidebarRowAccessibility({
       title: displayTitle,
-      statusLabel: statusLabel ?? gt`Multi-agent discussion`,
+      statusLabel: accessibilityStatusLabel,
       projectDisplayName: props.projectDisplayName,
       isActive: isRouteActive,
     });
@@ -549,8 +836,8 @@ export const SidebarDiscussionSearchResultRow = memo(
               <span
                 className={cn(
                   "min-w-0 flex-1 truncate",
-                  status === "ended" ? "font-normal" : "font-medium",
-                  status === "ended" && !isHighlighted && !isRouteActive
+                  isReceded ? "font-normal" : "font-medium",
+                  isReceded && !isHighlighted && !isRouteActive
                     ? "text-secondary-label/70 group-hover/sidebar-row:text-foreground"
                     : "text-foreground",
                 )}

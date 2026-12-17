@@ -24,12 +24,15 @@ import { Link } from "@tanstack/react-router";
 import { Atom } from "effect/reactivity";
 import { part, plural, T, useGT, useMessages } from "gt-react";
 import {
+  ArchiveIcon,
+  ArchiveRestoreIcon,
   ArrowLeftIcon,
   ArrowUpRightIcon,
   CheckIcon,
   GitBranchIcon,
   GitCommitHorizontalIcon,
   LockKeyholeIcon,
+  MergeIcon,
   MessageSquarePlusIcon,
   MessagesSquareIcon,
   Minimize2Icon,
@@ -132,8 +135,13 @@ export interface DiscussionRoomSidebarProps {
   readonly canEditModels: boolean;
   readonly canManageMembers?: boolean | undefined;
   readonly memberManageDisabledReason?: string | null | undefined;
+  readonly summaryModel?: ModelSelection | null | undefined;
+  readonly canEditSummaryModel?: boolean | undefined;
+  readonly summaryModelDisabledReason?: string | null | undefined;
+  readonly updatingSummaryModel?: boolean | undefined;
   readonly audience: Audience;
   readonly onViewAudience: (audience: Audience) => void;
+  readonly onSummaryModelChange?: ((next: ModelSelection | null) => void) | undefined;
   readonly onMemberModelChange?: ((index: number, model: string) => void) | undefined;
   readonly onMemberModelOptionsChange?:
     | ((index: number, options: ModelSelection["options"]) => void)
@@ -152,8 +160,12 @@ export interface DiscussionRoomSidebarProps {
   readonly draftPrompt?: string | undefined;
   readonly onUseDecision?: ((decision: DiscussionPendingDecision) => void) | undefined;
   readonly onBackToAllThreads: () => void;
-  readonly onEndDiscussion?: (() => void) | undefined;
-  readonly endingDiscussion?: boolean | undefined;
+  readonly isArchived?: boolean | undefined;
+  readonly isEnded?: boolean | undefined;
+  readonly mutatingLifecycle?: boolean | undefined;
+  readonly onArchiveDiscussion?: (() => void) | undefined;
+  readonly onUnarchiveDiscussion?: (() => void) | undefined;
+  readonly onReopenDiscussion?: (() => void) | undefined;
   readonly onCloseMobile?: (() => void) | undefined;
   readonly loading?: boolean | undefined;
 }
@@ -796,6 +808,298 @@ function DiscussionMemberRow({
   );
 }
 
+function DiscussionSummaryModelRow({
+  environmentId,
+  gitCwd,
+  summaryModel,
+  providers,
+  pickerProviders,
+  options,
+  pickerOptions,
+  effortDisplay,
+  canEdit,
+  disabledReason,
+  updating,
+  pickerOpen,
+  onPickerOpenChange,
+  onSummaryModelChange,
+  onOpenProviderSetup,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly gitCwd: string | null;
+  readonly summaryModel: ModelSelection | null;
+  readonly providers: ReadonlyArray<ProviderInstanceEntry>;
+  readonly pickerProviders: ReadonlyArray<ProviderInstanceEntry>;
+  readonly options: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>;
+  readonly pickerOptions: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>;
+  readonly effortDisplay: EffortDisplay;
+  readonly canEdit: boolean;
+  readonly disabledReason: string | null;
+  readonly updating: boolean;
+  readonly pickerOpen: boolean;
+  readonly onPickerOpenChange: (open: boolean) => void;
+  readonly onSummaryModelChange?: ((next: ModelSelection | null) => void) | undefined;
+  readonly onOpenProviderSetup?: ((instanceId: ProviderInstanceId) => void) | undefined;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const rowRef = useRef<HTMLDivElement | null>(null);
+  const [tooltipOpen, setTooltipOpen] = useState(false);
+  if (pickerOpen && tooltipOpen) {
+    setTooltipOpen(false);
+  }
+  const summaryProvider = summaryModel
+    ? providers.find((item) => item.instanceId === summaryModel.instanceId)
+    : undefined;
+  const summaryModelLabel = summaryModel
+    ? ((pickerOptions.get(summaryModel.instanceId) ?? options.get(summaryModel.instanceId))?.find(
+        (option) => option.slug === summaryModel.model,
+      )?.name ??
+      summaryProvider?.models.find((option) => option.slug === summaryModel.model)?.name ??
+      summaryProvider?.snapshot.models.find((option) => option.slug === summaryModel.model)?.name ??
+      summaryModel.model)
+    : null;
+  const summaryTraits: TraitsSelectionInput | null =
+    summaryModel && summaryProvider
+      ? {
+          provider: summaryProvider.driverKind,
+          instanceId: summaryProvider.instanceId,
+          models: summaryProvider.snapshot.models,
+          model: summaryModel.model,
+          modelOptions: summaryModel.options,
+          allowPromptInjectedEffort: false,
+          onModelOptionsChange: (nextOptions) => {
+            if (!canEdit || updating) return;
+            onSummaryModelChange?.({
+              instanceId: summaryModel.instanceId,
+              model: summaryModel.model,
+              ...(nextOptions && nextOptions.length > 0 ? { options: nextOptions } : {}),
+            });
+          },
+        }
+      : null;
+  const effort = describeComposerEffort(summaryTraits, effortDisplay, "xs", m);
+  const firstSummaryProvider = pickerProviders[0];
+  const canOpenPicker =
+    canEdit && onSummaryModelChange !== undefined && firstSummaryProvider !== undefined;
+
+  const rowContent = (
+    <>
+      <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
+        {summaryModel && summaryProvider ? (
+          <ProviderInstanceIcon
+            {...summaryProvider}
+            className="size-4"
+            iconClassName="size-4 shrink-0"
+          />
+        ) : (
+          <MergeIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
+        )}
+      </span>
+      <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
+        <span className="w-full min-w-0 truncate font-medium leading-4 text-foreground/85">
+          {summaryModel
+            ? (summaryProvider?.displayName ?? gt`Summary model`)
+            : gt`Auto (last speaker)`}
+        </span>
+        <span className="flex w-full min-w-0 items-center gap-1 text-2xs font-normal leading-3.5 text-muted-foreground">
+          {summaryModel ? (
+            <>
+              <span className="min-w-0 truncate">{summaryModelLabel}</span>
+              {effort.suffix ? (
+                <span
+                  data-summary-model-effort=""
+                  className="inline-flex shrink-0 items-center gap-1 text-2xs [&_[data-composer-secondary-trait]]:text-2xs"
+                >
+                  <span aria-hidden>·</span>
+                  {effort.suffix}
+                </span>
+              ) : null}
+            </>
+          ) : (
+            <span className="min-w-0 truncate">
+              <T>Uses the last active member</T>
+            </span>
+          )}
+        </span>
+      </span>
+    </>
+  );
+
+  const tooltipBody = (
+    <div className="flex max-w-60 flex-col gap-0.5 text-xs">
+      <span className="font-medium text-foreground">
+        {summaryModel
+          ? (summaryProvider?.displayName ?? gt`Summary model`)
+          : gt`Auto (last speaker)`}
+      </span>
+      <span className="text-muted-foreground">
+        {summaryModel
+          ? [summaryModelLabel, effort.detail].filter(Boolean).join(" · ")
+          : gt`Uses the last active member`}
+      </span>
+      {updating ? (
+        <span className="text-muted-foreground">
+          <T>Updating summary model…</T>
+        </span>
+      ) : !canEdit && disabledReason ? (
+        <span className="text-muted-foreground">{disabledReason}</span>
+      ) : canOpenPicker ? (
+        <span className="text-muted-foreground">
+          <T>Click to change model</T>
+        </span>
+      ) : disabledReason ? (
+        <span className="text-muted-foreground">{disabledReason}</span>
+      ) : null}
+    </div>
+  );
+
+  return (
+    <div ref={rowRef} className="group/summary-row flex min-w-0 items-center gap-0.5 rounded-lg">
+      {firstSummaryProvider ? (
+        <ProviderModelPicker
+          environmentId={environmentId}
+          workspaceCwd={gitCwd}
+          activeInstanceId={summaryModel?.instanceId ?? firstSummaryProvider.instanceId}
+          model={summaryModel?.model ?? ""}
+          {...(summaryModel === null ? { selectedModels: [] } : {})}
+          instanceEntries={pickerProviders}
+          modelOptionsByInstance={pickerOptions}
+          lockedProvider={null}
+          open={pickerOpen}
+          onOpenChange={(nextOpen) => {
+            if (nextOpen) setTooltipOpen(false);
+            onPickerOpenChange(nextOpen);
+          }}
+          disabled={!canOpenPicker || updating}
+          onInstanceModelChange={(instanceId, nextModel) => {
+            if (!canEdit || updating) return;
+            if (
+              summaryModel &&
+              summaryModel.instanceId === instanceId &&
+              summaryModel.model === nextModel
+            ) {
+              return;
+            }
+            onSummaryModelChange?.({ instanceId, model: nextModel });
+          }}
+          {...(onOpenProviderSetup ? { onOpenProviderSetup } : {})}
+          popupSide="right"
+          popupAlign="start"
+          popupSideOffset={8}
+          popupAnchor={rowRef}
+          effortColumn={<ComposerEffortColumn traits={summaryTraits} />}
+          footer={
+            <>
+              <ComposerModelTraitsFooter traits={summaryTraits} />
+              <div className="flex items-center justify-between gap-2 border-t border-border/70 bg-muted/40 px-3 py-2">
+                <Button
+                  size="xs"
+                  variant={summaryModel === null ? "secondary" : "ghost-muted"}
+                  disabled={!canEdit || updating || summaryModel === null}
+                  onClick={() => {
+                    onPickerOpenChange(false);
+                    onSummaryModelChange?.(null);
+                  }}
+                >
+                  {summaryModel === null ? <CheckIcon aria-hidden /> : <MergeIcon aria-hidden />}
+                  {summaryModel === null ? (
+                    <T>Auto (last speaker)</T>
+                  ) : (
+                    <T>Use Auto (last speaker)</T>
+                  )}
+                </Button>
+                <span className="truncate text-2xs text-muted-foreground">
+                  <T>Uses the last active member</T>
+                </span>
+              </div>
+            </>
+          }
+          trigger={
+            <Tooltip
+              open={pickerOpen ? false : tooltipOpen}
+              onOpenChange={(next) => setTooltipOpen(pickerOpen ? false : next)}
+            >
+              <TooltipTrigger
+                delay={200}
+                render={
+                  <PopoverTrigger
+                    render={
+                      <ThreadDetailsControl
+                        part="row"
+                        multiline
+                        tone={pickerOpen ? "primary" : "default"}
+                        disabled={!canOpenPicker || updating}
+                        aria-label={gt`Change summary model`}
+                        className="min-w-0 flex-1"
+                      />
+                    }
+                  />
+                }
+              >
+                {rowContent}
+              </TooltipTrigger>
+              <TooltipPopup anchor={rowRef} side="right" sideOffset={8}>
+                {tooltipBody}
+              </TooltipPopup>
+            </Tooltip>
+          }
+        />
+      ) : (
+        <Tooltip open={tooltipOpen} onOpenChange={setTooltipOpen}>
+          <TooltipTrigger
+            delay={200}
+            render={
+              <ThreadDetailsControl
+                part="row"
+                multiline
+                tone="default"
+                disabled
+                aria-label={gt`Change summary model`}
+                className="min-w-0 flex-1"
+              />
+            }
+          >
+            {rowContent}
+          </TooltipTrigger>
+          <TooltipPopup anchor={rowRef} side="right" sideOffset={8}>
+            {tooltipBody}
+          </TooltipPopup>
+        </Tooltip>
+      )}
+      {summaryModel !== null && onSummaryModelChange ? (
+        <div className="flex shrink-0 items-center gap-0.5 pe-1 transition-opacity pointer-fine:opacity-0 pointer-fine:group-focus-within/summary-row:opacity-100 pointer-fine:group-hover/summary-row:opacity-100">
+          <SharedTooltipTrigger
+            render={
+              <span className="inline-flex">
+                <ThreadDetailsControl
+                  size="icon-xs"
+                  variant="ghost"
+                  part="icon"
+                  tone="muted"
+                  disabled={!canEdit || updating}
+                  aria-label={gt`Reset summary model to Auto`}
+                  onClick={() => onSummaryModelChange(null)}
+                >
+                  <RotateCcwIcon className="size-3.5" aria-hidden />
+                </ThreadDetailsControl>
+              </span>
+            }
+            label={
+              updating
+                ? gt`Updating summary model…`
+                : !canEdit && disabledReason
+                  ? disabledReason
+                  : gt`Reset summary model to Auto`
+            }
+            side="right"
+          />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function NewSideChatPopover({
   members,
   activeMemberIndices,
@@ -922,6 +1226,7 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
   const [prevIsStarted, setPrevIsStarted] = useState(isStarted);
   const [openMemberPickerIndex, setOpenMemberPickerIndex] = useState<number | null>(null);
   const [addMemberPickerOpen, setAddMemberPickerOpen] = useState(false);
+  const [summaryPickerOpen, setSummaryPickerOpen] = useState(false);
   const [removedExpanded, setRemovedExpanded] = useState(true);
   const [copiedSha, setCopiedSha] = useState(false);
   if (isStarted !== prevIsStarted) {
@@ -938,21 +1243,51 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
     : readyAddMemberProviders.length === 0
       ? gt`No provider available`
       : null;
+  const showSummaryModelSection =
+    !props.loading &&
+    (props.onSummaryModelChange !== undefined || props.summaryModel !== undefined);
+  const summaryModel = props.summaryModel ?? null;
+  const canEditSummaryModel = props.canEditSummaryModel ?? props.onSummaryModelChange !== undefined;
+  const updatingSummaryModel = props.updatingSummaryModel === true;
+  const summaryProvider = summaryModel
+    ? props.providers.find((item) => item.instanceId === summaryModel.instanceId)
+    : undefined;
+  const summaryPickerProviders =
+    summaryProvider &&
+    !readyAddMemberProviders.some((item) => item.instanceId === summaryProvider.instanceId)
+      ? [summaryProvider, ...readyAddMemberProviders]
+      : readyAddMemberProviders;
+  const summaryModelDisabled =
+    !canEditSummaryModel ||
+    props.onSummaryModelChange === undefined ||
+    summaryPickerProviders.length === 0;
+  const summaryModelDisabledReason = !canEditSummaryModel
+    ? (props.summaryModelDisabledReason ?? null)
+    : summaryPickerProviders.length === 0
+      ? gt`No provider available`
+      : updatingSummaryModel
+        ? gt`Updating summary model…`
+        : null;
   if ((activeTab !== "members" || !props.canEditModels) && openMemberPickerIndex !== null) {
     setOpenMemberPickerIndex(null);
   }
   if ((activeTab !== "members" || addMemberDisabled) && addMemberPickerOpen) {
     setAddMemberPickerOpen(false);
   }
+  if ((activeTab !== "members" || summaryModelDisabled) && summaryPickerOpen) {
+    setSummaryPickerOpen(false);
+  }
   const activeMemberPickerIndex =
     activeTab === "members" && props.canEditModels ? openMemberPickerIndex : null;
   const effectiveAddMemberOpen =
     activeTab === "members" && !addMemberDisabled && addMemberPickerOpen;
+  const effectiveSummaryPickerOpen =
+    activeTab === "members" && !summaryModelDisabled && summaryPickerOpen;
   const pickerOptions = props.pickerOptions ?? props.options;
   const effortDisplay = props.effortDisplay ?? "label";
   const environment = useEnvironment(props.environmentId);
-  const canEndDiscussion = useAtomValue(
-    serverEnvironment.cancelWorkflowRun.permissionAtom(props.environmentId),
+  const canUpdateDiscussion = useAtomValue(
+    serverEnvironment.updateDiscussion.permissionAtom(props.environmentId),
   );
   const t3File = useT3ProjectFileState(
     props.environmentId,
@@ -1008,7 +1343,19 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
     (shortSha && props.baseRef) ||
     props.workspace?.activeProjectScripts !== undefined,
   );
-  const showEndButton = props.runActive && props.onEndDiscussion !== undefined && canEndDiscussion;
+  const showReopenButton =
+    canUpdateDiscussion && props.isEnded === true && props.onReopenDiscussion !== undefined;
+  const showUnarchiveButton =
+    canUpdateDiscussion &&
+    !showReopenButton &&
+    props.isArchived === true &&
+    props.onUnarchiveDiscussion !== undefined;
+  const showArchiveButton =
+    canUpdateDiscussion &&
+    !showReopenButton &&
+    !showUnarchiveButton &&
+    props.runActive &&
+    props.onArchiveDiscussion !== undefined;
 
   return (
     <TooltipProvider>
@@ -1020,16 +1367,43 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
               <T>All threads</T>
             </span>
           </Button>
-          {showEndButton ? (
+          {showReopenButton ? (
             <Button
               size="xs"
               variant="ghost-muted"
-              disabled={props.endingDiscussion}
-              onClick={props.onEndDiscussion}
+              disabled={props.mutatingLifecycle}
+              aria-label={gt`Reopen discussion`}
+              onClick={props.onReopenDiscussion}
             >
-              <CheckIcon aria-hidden />
+              <RotateCcwIcon aria-hidden />
               <span className="truncate">
-                <T>End discussion</T>
+                <T context="verb, reopens an ended discussion">Reopen</T>
+              </span>
+            </Button>
+          ) : showUnarchiveButton ? (
+            <Button
+              size="xs"
+              variant="ghost-muted"
+              disabled={props.mutatingLifecycle}
+              aria-label={gt`Unarchive discussion`}
+              onClick={props.onUnarchiveDiscussion}
+            >
+              <ArchiveRestoreIcon aria-hidden />
+              <span className="truncate">
+                <T context="verb, unarchives a discussion">Unarchive</T>
+              </span>
+            </Button>
+          ) : showArchiveButton ? (
+            <Button
+              size="xs"
+              variant="ghost-muted"
+              disabled={props.mutatingLifecycle}
+              aria-label={gt`Archive discussion`}
+              onClick={props.onArchiveDiscussion}
+            >
+              <ArchiveIcon aria-hidden />
+              <span className="truncate">
+                <T context="verb, archives a sidebar discussion">Archive</T>
               </span>
             </Button>
           ) : null}
@@ -1050,6 +1424,7 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
               setActiveTab("channels");
               setOpenMemberPickerIndex(null);
               setAddMemberPickerOpen(false);
+              setSummaryPickerOpen(false);
             }}
             className={cn(
               "flex min-w-0 cursor-pointer items-center justify-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
@@ -1386,7 +1761,10 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                       pickerOptions={pickerOptions}
                       open={effectiveAddMemberOpen}
                       onOpenChange={(nextOpen) => {
-                        if (nextOpen) setOpenMemberPickerIndex(null);
+                        if (nextOpen) {
+                          setOpenMemberPickerIndex(null);
+                          setSummaryPickerOpen(false);
+                        }
                         setAddMemberPickerOpen(nextOpen);
                       }}
                       disabled={addMemberDisabled}
@@ -1446,7 +1824,10 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                         activeMemberCount={activeMemberSummaries.length}
                         pickerOpen={activeMemberPickerIndex === member.index}
                         onPickerOpenChange={(nextOpen) => {
-                          if (nextOpen) setAddMemberPickerOpen(false);
+                          if (nextOpen) {
+                            setAddMemberPickerOpen(false);
+                            setSummaryPickerOpen(false);
+                          }
                           setOpenMemberPickerIndex((current) =>
                             nextOpen ? member.index : current === member.index ? null : current,
                           );
@@ -1642,6 +2023,45 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                     })}
                   </ul>
                 ) : null}
+              </section>
+            ) : null}
+
+            {showSummaryModelSection ? (
+              <section
+                aria-labelledby="discussion-room-summary-model-heading"
+                className="space-y-1 border-t border-border/60 pt-3"
+              >
+                <div className="flex min-h-6 items-center justify-between gap-2 px-1.5">
+                  <h3
+                    id="discussion-room-summary-model-heading"
+                    className="min-w-0 truncate text-2xs font-medium text-muted-foreground select-none"
+                  >
+                    <T>Summary model</T>
+                  </h3>
+                </div>
+                <DiscussionSummaryModelRow
+                  environmentId={props.environmentId}
+                  gitCwd={props.gitCwd}
+                  summaryModel={summaryModel}
+                  providers={props.providers}
+                  pickerProviders={summaryPickerProviders}
+                  options={props.options}
+                  pickerOptions={pickerOptions}
+                  effortDisplay={effortDisplay}
+                  canEdit={canEditSummaryModel}
+                  disabledReason={summaryModelDisabledReason}
+                  updating={updatingSummaryModel}
+                  pickerOpen={effectiveSummaryPickerOpen}
+                  onPickerOpenChange={(nextOpen) => {
+                    if (nextOpen) {
+                      setOpenMemberPickerIndex(null);
+                      setAddMemberPickerOpen(false);
+                    }
+                    setSummaryPickerOpen(nextOpen);
+                  }}
+                  onSummaryModelChange={props.onSummaryModelChange}
+                  onOpenProviderSetup={props.onOpenProviderSetup}
+                />
               </section>
             ) : null}
 

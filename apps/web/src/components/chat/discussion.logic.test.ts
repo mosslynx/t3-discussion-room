@@ -49,7 +49,6 @@ import {
   discussionRunProjectId,
   discussionSearchParamValue,
   discussionSendActionMode,
-  discussionSidebarStatus,
   discussionTimeline,
   discussionTurnItems,
   discussionTurnSummary,
@@ -65,15 +64,14 @@ import {
   mergeSidebarSearchResults,
   nextDiscussionMemberName,
   parseDiscussionSearchParam,
-  partitionSidebarDiscussions,
   resolveDiscussionCompareLayout,
+  resolveDiscussionSummaryAttribution,
   sanitizeDiscussionDecisionForComposer,
   searchSidebarDiscussions,
   selectDiscussionSearchParam,
   shareSelection,
   shouldShowDiscussionScrollToBottom,
   sidebarDiscussionKey,
-  visibleEndedSidebarDiscussions,
   discussionRounds,
   toggleDiscussionModel,
   discussionViewItems,
@@ -102,6 +100,7 @@ const question = "  第一行\n  What do you think?  ";
 const sha = "a".repeat(40);
 const participants = [codex, agy, other];
 const input = discussionInput("project", sha, question, "host", participants, names)!;
+const decodeDiscussionStartInput = Schema.decodeSync(DiscussionStartInput);
 
 function step(name: string, threadId: string | null, result: WorkflowStep["result"]): WorkflowStep {
   return {
@@ -1022,25 +1021,6 @@ describe("sidebar discussion integration logic", () => {
       discussionRunProjectId(makeWorkflowRun({ runId: "r0", tags: ["foo", "project/proj-a"] })),
     ).toBe(projA);
 
-    expect(
-      discussionSidebarStatus(makeWorkflowRun({ runId: "s1", status: "running", endedAt: null })),
-    ).toBe("running");
-    expect(
-      discussionSidebarStatus(makeWorkflowRun({ runId: "s2", status: "paused", endedAt: null })),
-    ).toBe("paused");
-    expect(
-      discussionSidebarStatus(makeWorkflowRun({ runId: "s3", status: "waiting", endedAt: null })),
-    ).toBe("waiting");
-    expect(
-      discussionSidebarStatus(
-        makeWorkflowRun({
-          runId: "s4",
-          status: "running",
-          endedAt: "2026-06-01T11:00:00.000Z",
-        }),
-      ),
-    ).toBe("ended");
-
     const runsLocal = [
       makeWorkflowRun({
         runId: "old",
@@ -1228,7 +1208,7 @@ describe("sidebar discussion integration logic", () => {
     ]);
   });
 
-  it("partitions active and ended sidebar discussions and keeps only the viewed ended discussion visible while Settled is collapsed", () => {
+  it("searches sidebar discussions across active and legacy ended runs", () => {
     const activeRun = {
       environmentId: envLocal,
       projectId: projA,
@@ -1238,17 +1218,6 @@ describe("sidebar discussion integration logic", () => {
         status: "waiting",
         endedAt: null,
         updatedAt: "2026-06-01T12:00:00.000Z",
-      }),
-    };
-    const endedRecent = {
-      environmentId: envLocal,
-      projectId: projA,
-      run: makeWorkflowRun({
-        runId: "d-ended-recent",
-        title: "Old finished review",
-        status: "cancelled",
-        endedAt: "2026-06-01T11:00:00.000Z",
-        updatedAt: "2026-06-01T11:00:00.000Z",
       }),
     };
     const endedOlder = {
@@ -1264,41 +1233,11 @@ describe("sidebar discussion integration logic", () => {
       }),
     };
 
-    const all = [activeRun, endedRecent, endedOlder];
-    const partitioned = partitionSidebarDiscussions(all);
-    expect(partitioned.active.map((item) => item.run.runId)).toEqual(["d-active"]);
-    expect(partitioned.ended.map((item) => item.run.runId)).toEqual([
-      "d-ended-recent",
-      "d-ended-older",
-    ]);
-
     expect(
-      visibleEndedSidebarDiscussions({
-        endedDiscussions: partitioned.ended,
-        activeDiscussionKey: null,
-        settledShelfExpanded: false,
-      }),
-    ).toEqual([]);
-
-    expect(
-      visibleEndedSidebarDiscussions({
-        endedDiscussions: partitioned.ended,
-        activeDiscussionKey: sidebarDiscussionKey(envLocal, "d-ended-older"),
-        settledShelfExpanded: false,
-      }).map((item) => item.run.runId),
+      searchSidebarDiscussions([activeRun, endedOlder], "Legacy").map(
+        (hit) => hit.discussion.run.runId,
+      ),
     ).toEqual(["d-ended-older"]);
-
-    expect(
-      visibleEndedSidebarDiscussions({
-        endedDiscussions: partitioned.ended,
-        activeDiscussionKey: null,
-        settledShelfExpanded: true,
-      }).map((item) => item.run.runId),
-    ).toEqual(["d-ended-recent", "d-ended-older"]);
-
-    expect(searchSidebarDiscussions(all, "Legacy").map((hit) => hit.discussion.run.runId)).toEqual([
-      "d-ended-older",
-    ]);
   });
 });
 
@@ -2668,5 +2607,216 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
     expect(nextDiscussionMemberName([{ name: "custom-agent" }], "custom-agent", displayNames)).toBe(
       "custom-agent (2)",
     );
+  });
+
+  it("includes optional summaryModel on discussionInput, resolves dedicated summary attribution, and indexes dedicated summaries in find", () => {
+    const claudeInstanceId = ProviderInstanceId.make("claude-judge");
+    const withSummary = discussionInput(
+      "project",
+      sha,
+      question,
+      "chat",
+      participants,
+      names,
+      "full-access",
+      {
+        instanceId: claudeInstanceId,
+        model: " claude-sonnet-4-6 ",
+        options: [{ id: "reasoningEffort", value: "high" }],
+      },
+    )!;
+    expect(withSummary.summaryModel).toEqual({
+      instanceId: claudeInstanceId,
+      model: "claude-sonnet-4-6",
+      options: [{ id: "reasoningEffort", value: "high" }],
+    });
+    expect(
+      decodeDiscussionStartInput({
+        idempotencyKey: "summary-model-key",
+        discussion: withSummary,
+      }).discussion.summaryModel,
+    ).toEqual({
+      instanceId: claudeInstanceId,
+      model: "claude-sonnet-4-6",
+      options: [{ id: "reasoningEffort", value: "high" }],
+    });
+
+    const withoutSummary = discussionInput(
+      "project",
+      sha,
+      question,
+      "chat",
+      participants,
+      names,
+      "full-access",
+      null,
+    )!;
+    expect("summaryModel" in withoutSummary).toBe(false);
+
+    const emptyOptionsSummary = discussionInput(
+      "project",
+      sha,
+      question,
+      "chat",
+      participants,
+      names,
+      "full-access",
+      {
+        instanceId: claudeInstanceId,
+        model: "claude-sonnet-4-6",
+        options: [],
+      },
+    )!;
+    expect(emptyOptionsSummary.summaryModel).toEqual({
+      instanceId: claudeInstanceId,
+      model: "claude-sonnet-4-6",
+    });
+
+    const serverProviders: ServerProvider[] = [
+      {
+        instanceId: codex.instanceId,
+        driver: ProviderDriverKind.make("codex"),
+        enabled: true,
+        installed: true,
+        version: null,
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-06-01T10:00:00.000Z",
+        models: [{ slug: "a", name: "GPT-5.4", isCustom: false, capabilities: null }],
+        slashCommands: [],
+        skills: [],
+      },
+      {
+        instanceId: agy.instanceId,
+        driver: ProviderDriverKind.make("antigravity"),
+        enabled: true,
+        installed: true,
+        version: null,
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-06-01T10:00:00.000Z",
+        models: [{ slug: "b", name: "Gemini 4 Neon", isCustom: false, capabilities: null }],
+        slashCommands: [],
+        skills: [],
+      },
+      {
+        instanceId: claudeInstanceId,
+        driver: ProviderDriverKind.make("claudeAgent"),
+        enabled: true,
+        installed: true,
+        version: null,
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-06-01T10:00:00.000Z",
+        models: [
+          {
+            slug: "claude-sonnet-4-6",
+            name: "Claude Sonnet 4.6",
+            isCustom: false,
+            capabilities: null,
+          },
+        ],
+        slashCommands: [],
+        skills: [],
+      },
+    ];
+    const providerEntries = deriveProviderInstanceEntries(serverProviders);
+    const modelOptions = new Map<ProviderInstanceId, ReadonlyArray<{ slug: string; name: string }>>(
+      [[claudeInstanceId, [{ slug: "claude-sonnet-4-6", name: "Claude Sonnet 4.6 (Custom)" }]]],
+    );
+
+    const participantAttr = resolveDiscussionSummaryAttribution(
+      { member: 1, model: "b" },
+      input.participants,
+      providerEntries,
+      modelOptions,
+    );
+    expect(participantAttr.label).toBe("AGY");
+    expect(participantAttr.provider?.instanceId).toBe(agy.instanceId);
+    expect(participantAttr.isDedicated).toBe(false);
+
+    const dedicatedFromOptions = resolveDiscussionSummaryAttribution(
+      {
+        instanceId: claudeInstanceId,
+        author: "claude-sonnet-4-6",
+        model: "claude-sonnet-4-6",
+      },
+      input.participants,
+      providerEntries,
+      modelOptions,
+    );
+    expect(dedicatedFromOptions.label).toBe("Claude Sonnet 4.6 (Custom)");
+    expect(dedicatedFromOptions.provider?.instanceId).toBe(claudeInstanceId);
+    expect(dedicatedFromOptions.isDedicated).toBe(true);
+
+    const dedicatedFromProviderModels = resolveDiscussionSummaryAttribution(
+      {
+        instanceId: claudeInstanceId,
+        model: "claude-sonnet-4-6",
+      },
+      input.participants,
+      providerEntries,
+    );
+    expect(dedicatedFromProviderModels.label).toBe("Claude Sonnet 4.6");
+    expect(dedicatedFromProviderModels.provider?.instanceId).toBe(claudeInstanceId);
+    expect(dedicatedFromProviderModels.isDedicated).toBe(true);
+
+    const dedicatedWithCustomAuthor = resolveDiscussionSummaryAttribution(
+      {
+        instanceId: claudeInstanceId,
+        author: "Independent Referee",
+        model: "claude-sonnet-4-6",
+      },
+      input.participants,
+      providerEntries,
+      modelOptions,
+    );
+    expect(dedicatedWithCustomAuthor.label).toBe("Independent Referee");
+    expect(dedicatedWithCustomAuthor.isDedicated).toBe(true);
+
+    const dedicatedUnknown = resolveDiscussionSummaryAttribution(
+      { model: "unlisted-judge-v1" },
+      input.participants,
+      providerEntries,
+    );
+    expect(dedicatedUnknown).toEqual({
+      label: "unlisted-judge-v1",
+      provider: undefined,
+      isDedicated: true,
+    });
+
+    const dedicatedSteps: WorkflowStep[] = [
+      step("reply-0-0-0", "t0", "Codex proposal"),
+      step("reply-0-0-1", "t1", "AGY proposal"),
+      step("summary-0", "sum-0", {
+        instanceId: claudeInstanceId,
+        author: "claude-sonnet-4-6",
+        model: "claude-sonnet-4-6",
+        headline: "Dedicated arbiter recommends phased rollout",
+        conclusions: [{ text: "Roll out behind a feature flag", members: ["Codex", "AGY"] }],
+        disagreements: [],
+        decisions: ["Approve canary percentage"],
+      }),
+    ];
+    const timeline = discussionTimeline(
+      {
+        ...input,
+        mode: "chat",
+        chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+      },
+      dedicatedSteps,
+    );
+    const sources = discussionSources(timeline, input.participants);
+    const findHit = discussionFindResult(
+      timeline,
+      sources,
+      null,
+      3,
+      "phased rollout",
+      dedicatedSteps,
+    );
+    expect(findHit.matches).toEqual([
+      expect.objectContaining({ id: "summary-0", turn: 0, kind: "summary", member: null }),
+    ]);
   });
 });

@@ -8,9 +8,11 @@ import {
   AuthOrchestrationOperateScope,
   clampManagedRuntimeMode,
   discussionScope,
+  isDiscussionArchived,
   type EnvironmentId,
   PROVIDER_DISPLAY_NAMES,
   resolveDiscussionRoster,
+  resolveDiscussionSummaryModel,
   ThreadId,
   type ChatAttachment,
   discussionMessageStep,
@@ -21,7 +23,15 @@ import {
   type WorkflowRunDetail,
 } from "@t3tools/contracts";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react";
-import { ArrowUpIcon, CircleAlertIcon, Clock3Icon, RotateCcwIcon, XIcon } from "lucide-react";
+import {
+  ArchiveIcon,
+  ArchiveRestoreIcon,
+  ArrowUpIcon,
+  CircleAlertIcon,
+  Clock3Icon,
+  RotateCcwIcon,
+  XIcon,
+} from "lucide-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   dedupeProviderSkillsByName,
@@ -256,19 +266,18 @@ export function DiscussionComposer({
   const turn = timeline.length;
   const ready = !run || (run.status === "waiting" && run.detail === discussionMessageStep(turn));
   const ended = !!run && run.endedAt !== null;
+  const archived = !!run && !ended && isDiscussionArchived(run);
   const canStart = useAtomValue(serverEnvironment.startDiscussion.permissionAtom(environmentId));
   const canUpdate = useAtomValue(serverEnvironment.updateDiscussion.permissionAtom(environmentId));
   const start = useAtomCommand(serverEnvironment.startDiscussion, { reportFailure: false });
   const update = useAtomCommand(serverEnvironment.updateDiscussion, { reportFailure: false });
-  const cancelWorkflowRun = useAtomCommand(serverEnvironment.cancelWorkflowRun, {
-    reportFailure: false,
-  });
   const startThreadTurn = useOrchestrationCommand(threadEnvironment.startTurn, {
     reportFailure: false,
   });
   const [busy, setBusy] = useState(false);
   const [mutatingMembers, setMutatingMembers] = useState(false);
-  const [endingDiscussion, setEndingDiscussion] = useState(false);
+  const [updatingSummaryModel, setUpdatingSummaryModel] = useState(false);
+  const [mutatingLifecycle, setMutatingLifecycle] = useState(false);
   const [submitted, setSubmitted] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
@@ -302,7 +311,9 @@ export function DiscussionComposer({
     latest?.automatic ? "free" : "normal",
   );
   const [followUps, setFollowUps] = useState(latest?.followUps ?? 3);
-  const [autoSummarize, setAutoSummarize] = useState(latest?.autoSummarize !== undefined);
+  const [autoSummarize, setAutoSummarize] = useState(
+    latest?.autoSummarize === true || typeof latest?.autoSummarize === "number",
+  );
   const [includeHistory, setIncludeHistory] = useState(latest?.includeHistory ?? false);
   const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>(
     latest?.runtimeMode ?? input?.runtimeMode ?? "approval-required",
@@ -350,6 +361,11 @@ export function DiscussionComposer({
         ?.some((model) => !model.isUnavailable && model.slug === item.model),
     );
   });
+  const [draftSummaryModel, setDraftSummaryModel] = useState<ModelSelection | null>(null);
+  const resolvedSummaryModel: ModelSelection | null =
+    input && data
+      ? resolveDiscussionSummaryModel(input.summaryModel, data.steps).summaryModel
+      : draftSummaryModel;
   const [memberSelectionOverrides, setMemberSelectionOverrides] = useState<
     ReadonlyMap<number, ModelSelection>
   >(() => new Map());
@@ -523,6 +539,61 @@ export function DiscussionComposer({
             : mutatingMembers
               ? gt`Updating members…`
               : gt`Wait for the current round to finish before changing members`;
+  const canEditSummaryModel = !input ? !busy : !ended && run?.status !== "paused" && canUpdate;
+  const summaryModelDisabledReason = !input
+    ? busy
+      ? gt`Updating summary model…`
+      : null
+    : canEditSummaryModel
+      ? updatingSummaryModel
+        ? gt`Updating summary model…`
+        : null
+      : ended
+        ? gt`This discussion has ended`
+        : run?.status === "paused"
+          ? gt`This discussion is paused`
+          : !canUpdate
+            ? gt`You don’t have permission to update this discussion.`
+            : null;
+  const handleSummaryModelChange = async (next: ModelSelection | null) => {
+    const normalizedNext = next
+      ? {
+          instanceId: next.instanceId,
+          model: next.model,
+          ...(next.options?.length ? { options: next.options } : {}),
+        }
+      : null;
+    if (!input) {
+      if (busy) return;
+      setDraftSummaryModel(normalizedNext);
+      return;
+    }
+    if (!run || !canEditSummaryModel || updatingSummaryModel) return;
+    setUpdatingSummaryModel(true);
+    setError(null);
+    const result = await update({
+      environmentId,
+      input: {
+        runId: run.runId,
+        turn: 0,
+        action: { _tag: "setSummaryModel", summaryModel: normalizedNext },
+      },
+    });
+    setUpdatingSummaryModel(false);
+    if (result._tag === "Failure") {
+      if (!isAtomCommandInterrupted(result)) {
+        const failureMessage = formatEnvironmentQueryError(result.cause, m);
+        setError(failureMessage);
+        toastManager.add({
+          type: "error",
+          title: gt`Could not update summary model`,
+          description: failureMessage,
+        });
+      }
+      return;
+    }
+    refresh();
+  };
   const updateMemberSelection = (index: number, next: ModelSelection) => {
     if (roster) {
       setMemberSelectionOverrides((previous) => new Map(previous).set(index, next));
@@ -1217,8 +1288,6 @@ export function DiscussionComposer({
         attachmentId: ids[index]!,
       })),
     });
-    const autoSummarizeMember =
-      recipients.find((index) => activeEligible.includes(index)) ?? activeEligible[0] ?? 0;
     const routing = {
       visibility: mode,
       recipients,
@@ -1229,7 +1298,7 @@ export function DiscussionComposer({
       ...(shares.length ? { shares } : {}),
       ...(effectiveResponse === "share" ? { shareOnly: true } : {}),
       ...(automatic ? { followUps } : {}),
-      ...(automatic && autoSummarize ? { autoSummarize: autoSummarizeMember } : {}),
+      ...(automatic && autoSummarize ? { autoSummarize: true as const } : {}),
       ...(mode === "independent" && effectiveIncludeHistory ? { includeHistory: true } : {}),
       ...(context || attachments.length
         ? { materials: { attachments, ...(context ? { context } : {}) } }
@@ -1242,7 +1311,16 @@ export function DiscussionComposer({
     const message: DiscussionMessage = { ...routing, question: text, models };
     const initial = run
       ? null
-      : discussionInput(project, baseRef, text, "chat", selections, names, compatibleRuntimeMode);
+      : discussionInput(
+          project,
+          baseRef,
+          text,
+          "chat",
+          selections,
+          names,
+          compatibleRuntimeMode,
+          draftSummaryModel,
+        );
     if (!run && !initial) return;
     const payload = JSON.stringify([turn, interrupt, message, initial]);
     const id = attempt.current?.payload === payload ? attempt.current.id : randomUUID();
@@ -1295,7 +1373,7 @@ export function DiscussionComposer({
     !unavailable &&
     !runtimeModeCeilingDenial &&
     submitted !== turn;
-  const summarizeTurn = async (targetTurn: number, memberIndex: number) => {
+  const summarizeTurn = async (targetTurn: number, memberIndex?: number) => {
     if (
       !run ||
       ended ||
@@ -1312,7 +1390,10 @@ export function DiscussionComposer({
       input: {
         runId: run.runId,
         turn: targetTurn,
-        action: { _tag: "summarize", member: memberIndex },
+        action: {
+          _tag: "summarize",
+          ...(memberIndex !== undefined ? { member: memberIndex } : {}),
+        },
       },
     });
     setSummarizingTurns((previous) => {
@@ -1340,7 +1421,7 @@ export function DiscussionComposer({
       recipients: continueEligible,
       automatic: true,
       followUps: continueFollowUps,
-      ...(autoSummarize ? { autoSummarize: continueEligible[0] ?? 0 } : {}),
+      ...(autoSummarize ? { autoSummarize: true } : {}),
       runtimeMode: compatibleRuntimeMode,
       quotes: [],
       question: gt`Please continue the discussion and address any remaining open points.`,
@@ -1418,28 +1499,46 @@ export function DiscussionComposer({
     }
     requestAnimationFrame(() => composerRef.current?.focusAtEnd());
   };
-  const endDiscussion = async () => {
-    if (!run || ended || endingDiscussion) return;
-    setEndingDiscussion(true);
+  const runLifecycleAction = async (
+    action:
+      | { readonly _tag: "archive" }
+      | { readonly _tag: "unarchive" }
+      | { readonly _tag: "reopen" },
+    errorTitle: string,
+  ) => {
+    if (!run || !canUpdate || mutatingLifecycle) return;
+    setMutatingLifecycle(true);
     setError(null);
-    const result = await cancelWorkflowRun({
+    const result = await update({
       environmentId,
-      input: { runId: run.runId },
+      input: { runId: run.runId, turn: 0, action },
     });
-    setEndingDiscussion(false);
+    setMutatingLifecycle(false);
     if (result._tag === "Failure") {
       if (!isAtomCommandInterrupted(result)) {
-        const message = thrownErrorMessage(squashAtomCommandFailure(result), m);
-        setError(message);
+        const failureMessage = formatEnvironmentQueryError(result.cause, m);
+        setError(failureMessage);
         toastManager.add({
           type: "error",
-          title: gt`Could not end discussion`,
-          description: message,
+          title: errorTitle,
+          description: failureMessage,
         });
       }
       return;
     }
     refresh();
+  };
+  const archiveDiscussion = () => {
+    if (!run || ended || archived) return;
+    void runLifecycleAction({ _tag: "archive" }, gt`Could not archive discussion`);
+  };
+  const unarchiveDiscussion = () => {
+    if (!run || ended || !archived) return;
+    void runLifecycleAction({ _tag: "unarchive" }, gt`Could not unarchive discussion`);
+  };
+  const reopenDiscussion = () => {
+    if (!run || !ended) return;
+    void runLifecycleAction({ _tag: "reopen" }, gt`Could not reopen discussion`);
   };
   const currentDiscussionKey = formatDiscussionSidebarKey(
     environmentId,
@@ -1666,8 +1765,36 @@ export function DiscussionComposer({
           },
         ]
       : [];
+  const archivedBannerItems: readonly ComposerBannerStackItem[] =
+    run && archived && run.status !== "paused"
+      ? [
+          {
+            id: `discussion-archived:${run.runId}`,
+            variant: "default",
+            icon: <ArchiveIcon />,
+            title: gt`This discussion is archived`,
+            description: gt`Send a message to unarchive and continue, or unarchive now.`,
+            ...(canUpdate
+              ? {
+                  actions: (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={mutatingLifecycle}
+                      onClick={unarchiveDiscussion}
+                    >
+                      <ArchiveRestoreIcon />
+                      <T context="verb, unarchives a discussion">Unarchive</T>
+                    </Button>
+                  ),
+                }
+              : {}),
+          },
+        ]
+      : [];
   const discussionBannerItems: readonly ComposerBannerStackItem[] = [
     ...(usageLimitsBanner ? [usageLimitsBanner] : []),
+    ...archivedBannerItems,
     ...queuedBannerItems,
   ];
   const findResult =
@@ -1749,6 +1876,7 @@ export function DiscussionComposer({
             changeAudience([index], "normal");
             if (sourceId && !removedMemberSet.has(index)) setShares([sourceId]);
           }}
+          summaryModel={resolvedSummaryModel}
           onSummarize={
             canUpdate && !ended && run?.status !== "paused"
               ? (targetTurn, memberIndex) => void summarizeTurn(targetTurn, memberIndex)
@@ -1819,8 +1947,21 @@ export function DiscussionComposer({
       ) : null}
       {ended || run?.status === "paused" ? (
         <div className="chat-composer-lane w-full shrink-0">
-          <div className="mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) items-center justify-between py-4 text-sm text-muted-foreground">
-            <span role="status">{run?.detail ?? gt`Stopped`}</span>
+          <div className="mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) flex-wrap items-center justify-between gap-3 py-4 text-sm text-muted-foreground">
+            <span role="status" className="min-w-0 flex-1 truncate">
+              {run?.detail ?? (ended ? gt`This discussion has ended` : gt`Stopped`)}
+            </span>
+            {ended && canUpdate ? (
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={mutatingLifecycle}
+                onClick={reopenDiscussion}
+              >
+                <RotateCcwIcon aria-hidden />
+                <T>Reopen discussion</T>
+              </Button>
+            ) : null}
           </div>
         </div>
       ) : removedInAudience.length > 0 ? (
@@ -2177,8 +2318,13 @@ export function DiscussionComposer({
               canEditModels={!ended && !busy && !mutatingMembers && run?.status !== "paused"}
               canManageMembers={canManageMembers}
               memberManageDisabledReason={memberManageDisabledReason}
+              summaryModel={resolvedSummaryModel}
+              canEditSummaryModel={canEditSummaryModel}
+              summaryModelDisabledReason={summaryModelDisabledReason}
+              updatingSummaryModel={updatingSummaryModel}
               audience={audience}
               onViewAudience={(value) => changeAudience(value)}
+              onSummaryModelChange={(next) => void handleSummaryModelChange(next)}
               onMemberModelChange={handleMemberModelChange}
               onMemberModelOptionsChange={handleMemberModelOptionsChange}
               onAddMember={(instanceId, model) => void handleAddMember(instanceId, model)}
@@ -2205,8 +2351,12 @@ export function DiscussionComposer({
               onBackToAllThreads={() =>
                 discussionSidebarSlot.setPeekedDiscussionKey(currentDiscussionKey)
               }
-              onEndDiscussion={run && !ended ? () => void endDiscussion() : undefined}
-              endingDiscussion={endingDiscussion}
+              isArchived={archived}
+              isEnded={ended}
+              mutatingLifecycle={mutatingLifecycle}
+              onArchiveDiscussion={run && !ended && !archived ? archiveDiscussion : undefined}
+              onUnarchiveDiscussion={run && !ended && archived ? unarchiveDiscussion : undefined}
+              onReopenDiscussion={run && ended ? reopenDiscussion : undefined}
               onCloseMobile={isMobile ? () => setOpenMobile(false) : undefined}
             />,
             discussionSidebarSlot.slotElement,

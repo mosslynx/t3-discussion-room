@@ -1,3 +1,4 @@
+import { RegistryContext } from "@effect/atom-react";
 import appCss from "../index.css?inline";
 import {
   createMemoryHistory,
@@ -18,6 +19,8 @@ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell
 import {
   DEFAULT_CLIENT_SETTINGS,
   DEFAULT_SERVER_SETTINGS,
+  DISCUSSION_ARCHIVED_TAG,
+  DISCUSSION_PINNED_TAG,
   DISCUSSION_WORKFLOW,
   discussionProjectTag,
   EnvironmentId,
@@ -31,7 +34,8 @@ import {
 } from "@t3tools/contracts";
 import { resolveSidebarRowLayout } from "./sidebar/sidebarRowLayout";
 import { isMacPlatform } from "@t3tools/shared/keybindings";
-import { AsyncResult } from "effect/reactivity";
+import * as Effect from "effect/Effect";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import { useState } from "react";
@@ -45,6 +49,8 @@ import { useNowMinute } from "../hooks/useNowMinute";
 import { __setClientSettingsForTests, getClientSettings } from "../hooks/useSettings";
 import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
 import { I18nProvider } from "../i18n/I18nProvider";
+import { readLocalApi } from "../localApi";
+import { serverEnvironment } from "../state/server";
 import {
   readEnvironmentServerConfigLoaded,
   readProjects,
@@ -1653,7 +1659,7 @@ describe("sidebar discussions tab and cross-project navigation", () => {
     // Settled shelf badge counts only settled threads (1), excluding ended discussions.
     await expect.element(screen.getByRole("button", { name: /^Settled\s*1$/ })).toBeVisible();
 
-    // Switch to Discussions tab: active discussion card, collapsed Ended shelf, multi-project + New discussion menu.
+    // Switch to Discussions tab: active discussion card, collapsed Archived shelf, multi-project + New discussion menu.
     await userEvent.click(discussionsTab);
     await expect.element(discussionsTab).toHaveAttribute("aria-selected", "true");
     await expect.element(screen.getByTestId("sidebar-discussions-panel")).toBeVisible();
@@ -1661,11 +1667,11 @@ describe("sidebar discussions tab and cross-project navigation", () => {
     await expect.element(screen.getByText("Architecture review for game engine")).toBeVisible();
     await expect.element(screen.getByText("Ended shader brainstorm")).not.toBeInTheDocument();
 
-    const endedToggle = screen.getByTestId("sidebar-ended-discussions-toggle");
-    await expect.element(endedToggle).toHaveAttribute("aria-expanded", "false");
-    await expect.element(screen.getByRole("button", { name: /^Ended\s*1$/ })).toBeVisible();
-    await userEvent.click(endedToggle);
-    await expect.element(endedToggle).toHaveAttribute("aria-expanded", "true");
+    const archivedToggle = screen.getByTestId("sidebar-archived-discussions-toggle");
+    await expect.element(archivedToggle).toHaveAttribute("aria-expanded", "false");
+    await expect.element(screen.getByRole("button", { name: /^Archived\s*1$/ })).toBeVisible();
+    await userEvent.click(archivedToggle);
+    await expect.element(archivedToggle).toHaveAttribute("aria-expanded", "true");
     await expect.element(screen.getByText("Ended shader brainstorm")).toBeVisible();
 
     // Multi-project + New discussion opens a menu sorted with currently viewed project first (excluding scratch & archived).
@@ -2092,12 +2098,12 @@ describe("sidebar discussions tab and cross-project navigation", () => {
       });
     });
 
-    // Ended shelf stays docked and collapsible.
-    const endedToggle = screen.getByTestId("sidebar-ended-discussions-toggle");
-    await expect.element(endedToggle).toHaveAttribute("aria-expanded", "false");
+    // Archived shelf stays docked and collapsible.
+    const archivedToggle = screen.getByTestId("sidebar-archived-discussions-toggle");
+    await expect.element(archivedToggle).toHaveAttribute("aria-expanded", "false");
     await expect.element(screen.getByText("Ended game brainstorm")).not.toBeInTheDocument();
-    await userEvent.click(endedToggle);
-    await expect.element(endedToggle).toHaveAttribute("aria-expanded", "true");
+    await userEvent.click(archivedToggle);
+    await expect.element(archivedToggle).toHaveAttribute("aria-expanded", "true");
     await expect.element(screen.getByText("Ended game brainstorm")).toBeVisible();
 
     // Sessions tab folder headers remain unchanged (both New thread and New discussion).
@@ -2278,5 +2284,445 @@ describe("sidebar discussions tab and cross-project navigation", () => {
       ),
     ).map((node) => node.textContent?.trim());
     expect(optionTexts).toEqual(["server", "game"]);
+  });
+
+  it("renders Pinned and Archived sections and dispatches unpin, archive, unarchive, and reopen actions", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+
+    const envId = EnvironmentId.make("local");
+    const gameProject = project("game");
+    const pinnedDiscussion = discussionItem(gameProject.id, {
+      runId: "run-pinned",
+      title: "Pinned roadmap sync",
+      status: "running",
+      tags: [discussionProjectTag(gameProject.id), DISCUSSION_PINNED_TAG],
+      updatedAt: "2026-06-01T12:30:00.000Z",
+    });
+    const activeDiscussion = discussionItem(gameProject.id, {
+      runId: "run-active",
+      title: "Active shader discussion",
+      status: "waiting",
+      updatedAt: "2026-06-01T12:00:00.000Z",
+    });
+    const archivedDiscussion = discussionItem(gameProject.id, {
+      runId: "run-archived",
+      title: "Archived lighting notes",
+      status: "waiting",
+      tags: [discussionProjectTag(gameProject.id), DISCUSSION_ARCHIVED_TAG],
+      updatedAt: "2026-06-01T11:00:00.000Z",
+    });
+    const legacyEndedDiscussion = discussionItem(gameProject.id, {
+      runId: "run-ended",
+      title: "Legacy ended review",
+      status: "cancelled",
+      updatedAt: "2026-06-01T10:00:00.000Z",
+      endedAt: "2026-06-01T10:00:00.000Z",
+    });
+
+    vi.mocked(useProjects).mockReturnValue([gameProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([]);
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([envId]);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([[envId, workflowsServerConfig(envId, true)]]),
+    );
+    vi.mocked(useSidebarDiscussions).mockReturnValue([
+      pinnedDiscussion,
+      activeDiscussion,
+      archivedDiscussion,
+      legacyEndedDiscussion,
+    ]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: scopeProjectRef(envId, gameProject.id),
+      defaultProjectFallbackReady: true,
+      handleNewThread: vi.fn().mockResolvedValue(null),
+      routeDraftId: null,
+      routeThreadRef: null,
+    });
+    stack.defer(() => {
+      vi.mocked(useConnectedEnvironmentIds).mockRestore();
+      vi.mocked(useServerConfigs).mockRestore();
+      vi.mocked(useSidebarDiscussions).mockRestore();
+    });
+
+    const updateSpy = vi
+      .spyOn(serverEnvironment.updateDiscussion, "run")
+      .mockImplementation(() => Effect.void);
+    stack.defer(() => updateSpy.mockRestore());
+
+    const canUpdateAtom = Atom.make(true);
+    const deniedAtom = Atom.make(false);
+    const permissionSpy = vi
+      .spyOn(serverEnvironment.updateDiscussion, "permissionAtom")
+      .mockImplementation((id) => (id === envId ? canUpdateAtom : deniedAtom));
+    stack.defer(() => permissionSpy.mockRestore());
+
+    const registry = AtomRegistry.make();
+
+    await using screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <SharedTooltipProvider>
+          <SidebarProvider>
+            <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+          </SidebarProvider>
+        </SharedTooltipProvider>
+      </RegistryContext.Provider>,
+    );
+
+    // Tab badge counts pinned + active (2), and running dot reflects pinned running discussion.
+    await expect
+      .element(screen.getByTestId("sidebar-discussions-active-count"))
+      .toHaveTextContent("2");
+    await expect.element(screen.getByTestId("sidebar-discussions-running-dot")).toBeVisible();
+
+    await userEvent.click(screen.getByTestId("sidebar-tab-discussions"));
+    await expect.element(screen.getByTestId("sidebar-pinned-discussions-header")).toBeVisible();
+
+    const visibleRows = Array.from(
+      screen.container.querySelectorAll<HTMLElement>('[data-testid="sidebar-discussion-row"]'),
+    );
+    expect(visibleRows.map((row) => row.textContent)).toEqual([
+      expect.stringContaining("Pinned roadmap sync"),
+      expect.stringContaining("Active shader discussion"),
+    ]);
+
+    // Unpin button on pinned row dispatches unpin.
+    const unpinButton = screen.getByRole("button", { name: "Unpin discussion" });
+    await unpinButton.click();
+    await vi.waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith(registry, {
+        environmentId: envId,
+        input: { runId: "run-pinned", turn: 0, action: { _tag: "unpin" } },
+      });
+    });
+
+    // Archive button on active row dispatches archive.
+    const activeRow = visibleRows[1]!;
+    const archiveButton = activeRow.querySelector<HTMLButtonElement>(
+      'button[aria-label="Archive discussion"]',
+    )!;
+    expect(archiveButton).not.toBeNull();
+    await act(() => archiveButton.click());
+    await vi.waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith(registry, {
+        environmentId: envId,
+        input: { runId: "run-active", turn: 0, action: { _tag: "archive" } },
+      });
+    });
+
+    // Expand Archived shelf: both archived and legacy ended rows appear with Unarchive and Reopen buttons.
+    const archivedToggle = screen.getByTestId("sidebar-archived-discussions-toggle");
+    await expect.element(screen.getByRole("button", { name: /^Archived\s*2$/ })).toBeVisible();
+    await userEvent.click(archivedToggle);
+    await expect.element(screen.getByText("Archived lighting notes")).toBeVisible();
+    await expect.element(screen.getByText("Legacy ended review")).toBeVisible();
+
+    const unarchiveButton = screen.container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Unarchive discussion"]',
+    )!;
+    expect(unarchiveButton).not.toBeNull();
+    await act(() => unarchiveButton.click());
+    await vi.waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith(registry, {
+        environmentId: envId,
+        input: { runId: "run-archived", turn: 0, action: { _tag: "unarchive" } },
+      });
+    });
+
+    const reopenButton = screen.container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Reopen discussion"]',
+    )!;
+    expect(reopenButton).not.toBeNull();
+    await act(() => reopenButton.click());
+    await vi.waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith(registry, {
+        environmentId: envId,
+        input: { runId: "run-ended", turn: 0, action: { _tag: "reopen" } },
+      });
+    });
+
+    // Revoking updateDiscussion permission hides lifecycle hover buttons while keeping the static pin icon.
+    await act(() => {
+      registry.set(canUpdateAtom, false);
+    });
+    expect(screen.container.querySelector('button[aria-label="Archive discussion"]')).toBeNull();
+    expect(screen.container.querySelector('button[aria-label="Unarchive discussion"]')).toBeNull();
+    expect(screen.container.querySelector('button[aria-label="Reopen discussion"]')).toBeNull();
+    expect(screen.container.querySelector('button[aria-label="Unpin discussion"]')).toBeNull();
+    await expect.element(screen.getByRole("img", { name: "Pinned" })).toBeVisible();
+  });
+
+  it("supports inline discussion rename with Enter to commit and Escape to cancel", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+
+    const envId = EnvironmentId.make("local");
+    const gameProject = project("game");
+    const discussion = discussionItem(gameProject.id, {
+      runId: "run-rename",
+      title: "Original discussion title",
+      status: "waiting",
+      updatedAt: "2026-06-01T12:00:00.000Z",
+    });
+
+    vi.mocked(useProjects).mockReturnValue([gameProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([]);
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([envId]);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([[envId, workflowsServerConfig(envId, true)]]),
+    );
+    vi.mocked(useSidebarDiscussions).mockReturnValue([discussion]);
+    const startThread = vi.fn().mockResolvedValue(null);
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: scopeProjectRef(envId, gameProject.id),
+      defaultProjectFallbackReady: true,
+      handleNewThread: startThread,
+      routeDraftId: null,
+      routeThreadRef: null,
+    });
+    stack.defer(() => {
+      vi.mocked(useConnectedEnvironmentIds).mockRestore();
+      vi.mocked(useServerConfigs).mockRestore();
+      vi.mocked(useSidebarDiscussions).mockRestore();
+    });
+
+    const updateSpy = vi
+      .spyOn(serverEnvironment.updateDiscussion, "run")
+      .mockImplementation(() => Effect.void);
+    stack.defer(() => updateSpy.mockRestore());
+
+    const canUpdateAtom = Atom.make(true);
+    const deniedAtom = Atom.make(false);
+    const permissionSpy = vi
+      .spyOn(serverEnvironment.updateDiscussion, "permissionAtom")
+      .mockImplementation((id) => (id === envId ? canUpdateAtom : deniedAtom));
+    stack.defer(() => permissionSpy.mockRestore());
+
+    const registry = AtomRegistry.make();
+
+    await using screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <SharedTooltipProvider>
+          <SidebarProvider>
+            <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+          </SidebarProvider>
+        </SharedTooltipProvider>
+      </RegistryContext.Provider>,
+    );
+
+    await userEvent.click(screen.getByTestId("sidebar-tab-discussions"));
+    const row = screen.getByTestId("sidebar-discussion-row");
+
+    // Double-click -> Escape cancels without dispatching rename or navigating away on click #1.
+    await userEvent.dblClick(row);
+    const cancelInput = screen.getByRole("textbox", { name: "Discussion title" });
+    await expect.element(cancelInput).toHaveValue("Original discussion title");
+    expect(startThread).not.toHaveBeenCalled();
+    await userEvent.fill(cancelInput, "Discarded edit");
+    await userEvent.keyboard("{Escape}");
+    await expect
+      .element(screen.getByRole("textbox", { name: "Discussion title" }))
+      .not.toBeInTheDocument();
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(startThread).not.toHaveBeenCalled();
+
+    // Double-click -> Enter commits trimmed title without opening the discussion.
+    await userEvent.dblClick(row);
+    const commitInput = screen.getByRole("textbox", { name: "Discussion title" });
+    await userEvent.fill(commitInput, "  Renamed architecture plan  ");
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledExactlyOnceWith(registry, {
+        environmentId: envId,
+        input: {
+          runId: "run-rename",
+          turn: 0,
+          action: { _tag: "rename", title: "Renamed architecture plan" },
+        },
+      });
+    });
+    expect(startThread).not.toHaveBeenCalled();
+
+    // Single click still opens the discussion after the brief dblclick disambiguation window.
+    await userEvent.click(row);
+    await vi.waitFor(() => {
+      expect(startThread).toHaveBeenCalledExactlyOnceWith(scopeProjectRef(envId, gameProject.id), {
+        search: { discussion: "run-rename" },
+      });
+    });
+  });
+
+  it("wires context menu lifecycle actions, destructive delete confirmation, and navigates away when deleting the active discussion", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, confirmThreadDelete: true });
+
+    const envId = EnvironmentId.make("local");
+    const gameProject = project("game");
+    const hostThread = makeThreadFixture({
+      environmentId: envId,
+      id: ThreadId.make("thread-host"),
+      projectId: gameProject.id,
+      title: "Host thread",
+    });
+    const hostThreadRef = scopeThreadRef(envId, hostThread.id);
+    const openDiscussion = discussionItem(gameProject.id, {
+      runId: "run-open",
+      title: "Open discussion to delete",
+      status: "waiting",
+      updatedAt: "2026-06-01T12:00:00.000Z",
+    });
+
+    vi.mocked(useProjects).mockReturnValue([gameProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([hostThread]);
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([envId]);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([[envId, workflowsServerConfig(envId, true)]]),
+    );
+    vi.mocked(useSidebarDiscussions).mockReturnValue([openDiscussion]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef: hostThreadRef });
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: hostThread,
+      defaultProjectRef: scopeProjectRef(envId, gameProject.id),
+      defaultProjectFallbackReady: true,
+      handleNewThread: vi.fn().mockResolvedValue(null),
+      routeDraftId: null,
+      routeThreadRef: hostThreadRef,
+    });
+    stack.defer(() => {
+      vi.mocked(useConnectedEnvironmentIds).mockRestore();
+      vi.mocked(useServerConfigs).mockRestore();
+      vi.mocked(useSidebarDiscussions).mockRestore();
+    });
+
+    const showContextMenu = vi.fn<(...args: unknown[]) => Promise<string | null>>();
+    const confirmDialog = vi.fn<(...args: unknown[]) => Promise<boolean>>();
+    vi.mocked(readLocalApi).mockReturnValue({
+      contextMenu: { show: showContextMenu },
+      dialogs: { confirm: confirmDialog },
+    } as unknown as ReturnType<typeof readLocalApi>);
+    stack.defer(() => vi.mocked(readLocalApi).mockRestore());
+
+    const updateSpy = vi
+      .spyOn(serverEnvironment.updateDiscussion, "run")
+      .mockImplementation(() => Effect.void);
+    stack.defer(() => updateSpy.mockRestore());
+
+    const canUpdateAtom = Atom.make(true);
+    const deniedAtom = Atom.make(false);
+    const permissionSpy = vi
+      .spyOn(serverEnvironment.updateDiscussion, "permissionAtom")
+      .mockImplementation((id) => (id === envId ? canUpdateAtom : deniedAtom));
+    stack.defer(() => permissionSpy.mockRestore());
+
+    const registry = AtomRegistry.make();
+
+    const root = createRootRoute({
+      component: () => (
+        <RegistryContext.Provider value={registry}>
+          <SharedTooltipProvider>
+            <SidebarProvider>
+              <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+            </SidebarProvider>
+          </SharedTooltipProvider>
+        </RegistryContext.Provider>
+      ),
+    });
+    const router = createRouter({
+      routeTree: root.addChildren([
+        createRoute({ getParentRoute: () => root, path: "/" }),
+        createRoute({
+          getParentRoute: () => root,
+          path: "/$environmentId/$threadId",
+          validateSearch: validateChatDiscussionSearch,
+        }),
+      ]),
+      history: createMemoryHistory({
+        initialEntries: [`/${envId}/${hostThread.id}?discussion=run-open`],
+      }),
+      disableGlobalCatchBoundary: true,
+    });
+
+    await using screen = await render(
+      <I18nProvider>
+        <RouterProvider router={router} />
+      </I18nProvider>,
+      { router: false, locale: false },
+    );
+
+    // Search result context menu omits inline rename.
+    const searchInput = screen.getByRole("combobox", { name: "Search threads" });
+    await userEvent.fill(searchInput, "Open discussion");
+    showContextMenu.mockResolvedValueOnce(null);
+    const searchRow = screen.getByTestId("sidebar-discussion-search-result");
+    await act(() => {
+      searchRow
+        .element()
+        .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    });
+    await vi.waitFor(() => expect(showContextMenu).toHaveBeenCalledTimes(1));
+    const searchMenuItems = showContextMenu.mock.calls[0]![0] as ReadonlyArray<{ id: string }>;
+    expect(searchMenuItems.map((item) => item.id)).toEqual([
+      "open-discussion",
+      "open-run",
+      "pin",
+      "archive",
+      "delete",
+    ]);
+    await userEvent.keyboard("{Escape}");
+
+    await userEvent.click(screen.getByTestId("sidebar-tab-discussions"));
+    const row = screen.getByTestId("sidebar-discussion-row");
+
+    // Context menu -> Delete cancelled in confirm dialog does not mutate or navigate.
+    showContextMenu.mockResolvedValueOnce("delete");
+    confirmDialog.mockResolvedValueOnce(false);
+    await act(() => {
+      row
+        .element()
+        .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    });
+    await vi.waitFor(() => expect(confirmDialog).toHaveBeenCalledTimes(1));
+    expect(confirmDialog).toHaveBeenCalledWith(
+      'Delete discussion "Open discussion to delete"?\nThis permanently removes this discussion and its transcript.',
+      { variant: "destructive" },
+    );
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(router.state.location.search).toEqual({ discussion: "run-open" });
+
+    // Context menu -> Delete confirmed mutates and strips ?discussion from the active route.
+    showContextMenu.mockResolvedValueOnce("delete");
+    confirmDialog.mockResolvedValueOnce(true);
+    await act(() => {
+      row
+        .element()
+        .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    });
+    await vi.waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledExactlyOnceWith(registry, {
+        environmentId: envId,
+        input: { runId: "run-open", turn: 0, action: { _tag: "delete" } },
+      });
+    });
+    await vi.waitFor(() => {
+      expect(router.state.location.pathname).toBe(`/${envId}/${hostThread.id}`);
+      expect(router.state.location.search).toEqual({});
+    });
   });
 });

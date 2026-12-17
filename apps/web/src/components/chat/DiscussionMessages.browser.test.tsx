@@ -1,5 +1,7 @@
 import { RegistryContext } from "@effect/atom-react";
 import {
+  DISCUSSION_ARCHIVED_TAG,
+  DISCUSSION_PINNED_TAG,
   DISCUSSION_WORKFLOW,
   EnvironmentId,
   ProjectId,
@@ -591,7 +593,7 @@ it("toggles whole-turn and single-reply collapse and triggers summarize and cont
   await screen.getByRole("button", { name: "Summarize this round" }).last().click();
   expect(onSummarize).toHaveBeenCalledWith(1, 1);
 
-  await screen.getByRole("button", { name: "Choose member to summarize" }).last().click();
+  await screen.getByRole("button", { name: "Choose model to summarize" }).last().click();
   const memberPickerDialog = page.getByRole("dialog");
   await expect.element(memberPickerDialog.getByText("Summarize with")).toBeVisible();
   await memberPickerDialog.getByRole("button", { name: "Antigravity" }).click();
@@ -744,10 +746,12 @@ it("collapses member replies by default in DiscussionTimelineNav, shows compact 
   );
 });
 
-it("renders DiscussionRoomSidebar two-tab navigation, channels, timeline jumps, pending decisions draft state, inline member effort & anchored picker, and end permission gating", async () => {
+it("renders DiscussionRoomSidebar two-tab navigation, channels, timeline jumps, pending decisions draft state, inline member effort & anchored picker, and lifecycle permission gating", async () => {
   await page.viewport(1280, 800);
   const onBackToAllThreads = vi.fn();
-  const onEndDiscussion = vi.fn();
+  const onArchiveDiscussion = vi.fn();
+  const onUnarchiveDiscussion = vi.fn();
+  const onReopenDiscussion = vi.fn();
   const onViewAudience = vi.fn();
   const onJumpToTarget = vi.fn();
   const onUseDecision = vi.fn();
@@ -850,7 +854,7 @@ it("renders DiscussionRoomSidebar two-tab navigation, channels, timeline jumps, 
 
   const allowedRegistry = AtomRegistry.make({
     initialValues: [
-      Atom.initialValue(serverEnvironment.cancelWorkflowRun.permissionAtom(environmentId), true),
+      Atom.initialValue(serverEnvironment.updateDiscussion.permissionAtom(environmentId), true),
     ],
   });
 
@@ -859,8 +863,12 @@ it("renders DiscussionRoomSidebar two-tab navigation, channels, timeline jumps, 
       readonly registry?: AtomRegistry.AtomRegistry;
       readonly draftPrompt?: string;
       readonly runActive?: boolean;
+      readonly isArchived?: boolean;
+      readonly isEnded?: boolean;
+      readonly mutatingLifecycle?: boolean;
       readonly canEditModels?: boolean;
       readonly selections?: ReadonlyArray<ModelSelection>;
+      readonly showSummaryModel?: boolean;
     } = {},
   ) => (
     <RegistryContext.Provider value={overrides.registry ?? allowedRegistry}>
@@ -882,6 +890,9 @@ it("renders DiscussionRoomSidebar two-tab navigation, channels, timeline jumps, 
             activeTurn={0}
             onJumpToTarget={onJumpToTarget}
             runActive={overrides.runActive ?? true}
+            isArchived={overrides.isArchived ?? false}
+            isEnded={overrides.isEnded ?? false}
+            mutatingLifecycle={overrides.mutatingLifecycle ?? false}
             canEditModels={overrides.canEditModels ?? true}
             audience={null}
             onViewAudience={onViewAudience}
@@ -890,7 +901,16 @@ it("renders DiscussionRoomSidebar two-tab navigation, channels, timeline jumps, 
             draftPrompt={overrides.draftPrompt ?? ""}
             onUseDecision={onUseDecision}
             onBackToAllThreads={onBackToAllThreads}
-            onEndDiscussion={onEndDiscussion}
+            onArchiveDiscussion={onArchiveDiscussion}
+            onUnarchiveDiscussion={onUnarchiveDiscussion}
+            onReopenDiscussion={onReopenDiscussion}
+            {...(overrides.showSummaryModel
+              ? {
+                  summaryModel: null,
+                  canEditSummaryModel: true,
+                  onSummaryModelChange: vi.fn(),
+                }
+              : {})}
           />
         </div>
       </SharedTooltipProvider>
@@ -902,12 +922,27 @@ it("renders DiscussionRoomSidebar two-tab navigation, channels, timeline jumps, 
   // No floating right-hand ThreadDetailsCard exists in the discussion room sidebar.
   expect(screen.container.querySelector("[data-thread-details-card]")).toBeNull();
 
-  // Top action row: "All threads" and permission-gated "End discussion".
+  // Top action row: "All threads" and permission-gated Archive / Unarchive / Reopen lifecycle actions.
   await screen.getByRole("button", { name: "All threads" }).click();
   expect(onBackToAllThreads).toHaveBeenCalledTimes(1);
 
-  await screen.getByRole("button", { name: "End discussion" }).click();
-  expect(onEndDiscussion).toHaveBeenCalledTimes(1);
+  await screen.getByRole("button", { name: "Archive discussion" }).click();
+  expect(onArchiveDiscussion).toHaveBeenCalledTimes(1);
+
+  await screen.rerender(renderSidebar({ isArchived: true }));
+  await screen.getByRole("button", { name: "Unarchive discussion" }).click();
+  expect(onUnarchiveDiscussion).toHaveBeenCalledTimes(1);
+
+  await screen.rerender(renderSidebar({ runActive: false, isEnded: true }));
+  await screen.getByRole("button", { name: "Reopen discussion" }).click();
+  expect(onReopenDiscussion).toHaveBeenCalledTimes(1);
+
+  await screen.rerender(
+    renderSidebar({ runActive: false, isEnded: true, mutatingLifecycle: true }),
+  );
+  await expect.element(screen.getByRole("button", { name: "Reopen discussion" })).toBeDisabled();
+
+  await screen.rerender(renderSidebar());
 
   // Default Tab 1 ("Channels & timeline") shows Channels, Timeline, and Needs your decision — never Workspace.
   const channelsTab = screen.getByRole("tab", { name: /Channels & timeline/ });
@@ -1039,26 +1074,39 @@ it("renders DiscussionRoomSidebar two-tab navigation, channels, timeline jumps, 
   await screen.getByRole("button", { name: "Private chat with Codex" }).click();
   expect(onViewAudience).toHaveBeenCalledWith([1]);
 
-  // End discussion button hides when cancelWorkflowRun permission is denied.
+  // Archive / Unarchive / Reopen top-bar buttons hide when updateDiscussion permission is denied.
   const deniedRegistry = AtomRegistry.make({
     initialValues: [
-      Atom.initialValue(serverEnvironment.cancelWorkflowRun.permissionAtom(environmentId), false),
+      Atom.initialValue(serverEnvironment.updateDiscussion.permissionAtom(environmentId), false),
     ],
   });
   await screen.rerender(renderSidebar({ registry: deniedRegistry }));
   await expect
-    .element(screen.getByRole("button", { name: "End discussion" }))
+    .element(screen.getByRole("button", { name: "Archive discussion" }))
+    .not.toBeInTheDocument();
+  await screen.rerender(renderSidebar({ registry: deniedRegistry, isArchived: true }));
+  await expect
+    .element(screen.getByRole("button", { name: "Unarchive discussion" }))
+    .not.toBeInTheDocument();
+  await screen.rerender(
+    renderSidebar({ registry: deniedRegistry, runActive: false, isEnded: true }),
+  );
+  await expect
+    .element(screen.getByRole("button", { name: "Reopen discussion" }))
     .not.toBeInTheDocument();
 
   // Verify Chinese locale labels cleanly and contain zero 单聊.
-  const zhRegistry = AtomRegistry.make({
-    initialValues: [
-      Atom.initialValue(serverEnvironment.cancelWorkflowRun.permissionAtom(environmentId), true),
-    ],
-  });
-  await using zhScreen = await render(renderSidebar({ registry: zhRegistry }), { locale: "zh" });
+  const zhPermissionAtom = Atom.make(true);
+  using _zhPermissionSpy = vi
+    .spyOn(serverEnvironment.updateDiscussion, "permissionAtom")
+    .mockReturnValue(zhPermissionAtom);
+  const zhRegistry = AtomRegistry.make();
+  await using zhScreen = await render(
+    renderSidebar({ registry: zhRegistry, showSummaryModel: true }),
+    { locale: "zh" },
+  );
   await expect.element(zhScreen.getByRole("button", { name: "所有会话" })).toBeVisible();
-  await expect.element(zhScreen.getByRole("button", { name: "结束讨论" })).toBeVisible();
+  await expect.element(zhScreen.getByRole("button", { name: "归档讨论" })).toBeVisible();
   await expect.element(zhScreen.getByRole("tab", { name: /频道与脉络/ })).toBeVisible();
   await expect.element(zhScreen.getByRole("tab", { name: /成员 \(2\)/ })).toBeVisible();
   await expect.element(zhScreen.getByText("主会场")).toBeVisible();
@@ -1066,6 +1114,8 @@ it("renders DiscussionRoomSidebar two-tab navigation, channels, timeline jumps, 
   await expect.element(zhScreen.getByText("待你拍板")).toBeVisible();
   expect(zhScreen.container.textContent).not.toContain("单聊");
   await zhScreen.getByRole("tab", { name: /成员 \(2\)/ }).click();
+  await expect.element(zhScreen.getByText("结论汇总")).toBeVisible();
+  await expect.element(zhScreen.getByText("自动（最后发言成员）")).toBeVisible();
   await expect.element(zhScreen.getByText("工作区")).toBeVisible();
   expect(zhScreen.container.textContent).not.toContain("单聊");
 });
@@ -1328,9 +1378,16 @@ it("folds long round summary conclusions and decisions beyond 4 items and auto-e
   await expect.element(zhScreen.getByRole("button", { name: "收起" })).toBeVisible();
 });
 
-it("gates the SidebarDiscussionRow end button by cancelWorkflowRun permission and run state", async () => {
+it("gates SidebarDiscussionRow lifecycle buttons, pin unpin, and inline rename by updateDiscussion permission and run state", async () => {
   const onOpen = vi.fn();
-  const onEnd = vi.fn();
+  const onArchive = vi.fn();
+  const onUnarchive = vi.fn();
+  const onReopen = vi.fn();
+  const onUnpin = vi.fn();
+  const onStartRename = vi.fn();
+  const onRenameTitleChange = vi.fn();
+  const onCommitRename = vi.fn();
+  const onCancelRename = vi.fn();
   const activeDiscussion = {
     environmentId,
     projectId: ProjectId.make("project-1"),
@@ -1353,6 +1410,24 @@ it("gates the SidebarDiscussionRow end button by cancelWorkflowRun permission an
       endedAt: null,
     },
   };
+  const pinnedDiscussion = {
+    ...activeDiscussion,
+    run: {
+      ...activeDiscussion.run,
+      runId: "run-pinned",
+      title: "Pinned sidebar discussion",
+      tags: ["project/project-1", DISCUSSION_PINNED_TAG],
+    },
+  };
+  const archivedDiscussion = {
+    ...activeDiscussion,
+    run: {
+      ...activeDiscussion.run,
+      runId: "run-archived",
+      title: "Archived sidebar discussion",
+      tags: ["project/project-1", DISCUSSION_ARCHIVED_TAG],
+    },
+  };
   const endedDiscussion = {
     ...activeDiscussion,
     run: {
@@ -1366,13 +1441,27 @@ it("gates the SidebarDiscussionRow end button by cancelWorkflowRun permission an
 
   const allowedRegistry = AtomRegistry.make({
     initialValues: [
-      Atom.initialValue(serverEnvironment.cancelWorkflowRun.permissionAtom(environmentId), true),
+      Atom.initialValue(serverEnvironment.updateDiscussion.permissionAtom(environmentId), true),
     ],
   });
   await using allowedScreen = await render(
     <RegistryContext.Provider value={allowedRegistry}>
       <SharedTooltipProvider>
         <ul>
+          <SidebarDiscussionRow
+            discussion={pinnedDiscussion}
+            variant="card"
+            isActive={false}
+            isPinned
+            project={null}
+            projectDisplayName="T3 Code"
+            environmentLabel={null}
+            environmentMachine="server"
+            onOpen={onOpen}
+            onArchive={onArchive}
+            onUnpin={onUnpin}
+            onStartRename={onStartRename}
+          />
           <SidebarDiscussionRow
             discussion={activeDiscussion}
             variant="card"
@@ -1382,7 +1471,19 @@ it("gates the SidebarDiscussionRow end button by cancelWorkflowRun permission an
             environmentLabel={null}
             environmentMachine="server"
             onOpen={onOpen}
-            onEnd={onEnd}
+            onArchive={onArchive}
+            onStartRename={onStartRename}
+          />
+          <SidebarDiscussionRow
+            discussion={archivedDiscussion}
+            variant="slim"
+            isActive={false}
+            project={null}
+            projectDisplayName="T3 Code"
+            environmentLabel={null}
+            environmentMachine="server"
+            onOpen={onOpen}
+            onUnarchive={onUnarchive}
           />
           <SidebarDiscussionRow
             discussion={endedDiscussion}
@@ -1393,25 +1494,99 @@ it("gates the SidebarDiscussionRow end button by cancelWorkflowRun permission an
             environmentLabel={null}
             environmentMachine="server"
             onOpen={onOpen}
-            onEnd={onEnd}
+            onReopen={onReopen}
           />
         </ul>
       </SharedTooltipProvider>
     </RegistryContext.Provider>,
   );
 
-  const endButton = allowedScreen.getByRole("button", { name: "End discussion" });
-  expect(
-    allowedScreen.container.querySelectorAll('button[aria-label="End discussion"]').length,
-  ).toBe(1);
-  await endButton.click();
-  expect(onEnd).toHaveBeenCalledTimes(1);
-  expect(onEnd).toHaveBeenCalledWith(activeDiscussion);
+  await allowedScreen.getByRole("button", { name: "Unpin discussion" }).click();
+  expect(onUnpin).toHaveBeenCalledExactlyOnceWith(pinnedDiscussion);
+
+  const archiveButtons = allowedScreen.container.querySelectorAll<HTMLButtonElement>(
+    'button[aria-label="Archive discussion"]',
+  );
+  expect(archiveButtons.length).toBe(2);
+  archiveButtons[1]!.click();
+  expect(onArchive).toHaveBeenCalledExactlyOnceWith(activeDiscussion);
+
+  await allowedScreen.getByRole("button", { name: "Unarchive discussion" }).click();
+  expect(onUnarchive).toHaveBeenCalledExactlyOnceWith(archivedDiscussion);
+
+  await allowedScreen.getByRole("button", { name: "Reopen discussion" }).click();
+  expect(onReopen).toHaveBeenCalledExactlyOnceWith(endedDiscussion);
   expect(onOpen).not.toHaveBeenCalled();
+
+  const rows = allowedScreen.container.querySelectorAll<HTMLElement>(
+    '[data-testid="sidebar-discussion-row"]',
+  );
+  await userEvent.dblClick(rows[1]!);
+  expect(onStartRename).toHaveBeenCalledExactlyOnceWith(activeDiscussion);
+
+  // Inline rename input commits on Enter and cancels on Escape without double-committing on blur.
+  await allowedScreen.rerender(
+    <RegistryContext.Provider value={allowedRegistry}>
+      <SharedTooltipProvider>
+        <ul>
+          <SidebarDiscussionRow
+            discussion={activeDiscussion}
+            variant="card"
+            isActive={false}
+            isRenaming
+            renamingTitle="Updated sidebar title"
+            project={null}
+            projectDisplayName="T3 Code"
+            environmentLabel={null}
+            environmentMachine="server"
+            onOpen={onOpen}
+            onArchive={onArchive}
+            onRenameTitleChange={onRenameTitleChange}
+            onCommitRename={onCommitRename}
+            onCancelRename={onCancelRename}
+          />
+        </ul>
+      </SharedTooltipProvider>
+    </RegistryContext.Provider>,
+  );
+  const renameInput = allowedScreen.getByRole("textbox", { name: "Discussion title" });
+  await expect.element(renameInput).toHaveValue("Updated sidebar title");
+  await userEvent.keyboard("{Enter}");
+  expect(onCommitRename).toHaveBeenCalledTimes(1);
+  expect(onCancelRename).not.toHaveBeenCalled();
+
+  await allowedScreen.rerender(
+    <RegistryContext.Provider value={allowedRegistry}>
+      <SharedTooltipProvider>
+        <ul>
+          <SidebarDiscussionRow
+            discussion={pinnedDiscussion}
+            variant="card"
+            isActive={false}
+            isRenaming
+            renamingTitle="Cancel me"
+            project={null}
+            projectDisplayName="T3 Code"
+            environmentLabel={null}
+            environmentMachine="server"
+            onOpen={onOpen}
+            onArchive={onArchive}
+            onRenameTitleChange={onRenameTitleChange}
+            onCommitRename={onCommitRename}
+            onCancelRename={onCancelRename}
+          />
+        </ul>
+      </SharedTooltipProvider>
+    </RegistryContext.Provider>,
+  );
+  const cancelInput = allowedScreen.getByRole("textbox", { name: "Discussion title" });
+  await expect.element(cancelInput).toHaveValue("Cancel me");
+  await userEvent.keyboard("{Escape}");
+  expect(onCancelRename).toHaveBeenCalledTimes(1);
 
   const deniedRegistry = AtomRegistry.make({
     initialValues: [
-      Atom.initialValue(serverEnvironment.cancelWorkflowRun.permissionAtom(environmentId), false),
+      Atom.initialValue(serverEnvironment.updateDiscussion.permissionAtom(environmentId), false),
     ],
   });
   await using deniedScreen = await render(
@@ -1419,15 +1594,40 @@ it("gates the SidebarDiscussionRow end button by cancelWorkflowRun permission an
       <SharedTooltipProvider>
         <ul>
           <SidebarDiscussionRow
-            discussion={activeDiscussion}
+            discussion={pinnedDiscussion}
             variant="card"
+            isActive={false}
+            isPinned
+            project={null}
+            projectDisplayName="T3 Code"
+            environmentLabel={null}
+            environmentMachine="server"
+            onOpen={onOpen}
+            onArchive={onArchive}
+            onUnpin={onUnpin}
+            onStartRename={onStartRename}
+          />
+          <SidebarDiscussionRow
+            discussion={archivedDiscussion}
+            variant="slim"
             isActive={false}
             project={null}
             projectDisplayName="T3 Code"
             environmentLabel={null}
             environmentMachine="server"
             onOpen={onOpen}
-            onEnd={onEnd}
+            onUnarchive={onUnarchive}
+          />
+          <SidebarDiscussionRow
+            discussion={endedDiscussion}
+            variant="slim"
+            isActive={false}
+            project={null}
+            projectDisplayName="T3 Code"
+            environmentLabel={null}
+            environmentMachine="server"
+            onOpen={onOpen}
+            onReopen={onReopen}
           />
         </ul>
       </SharedTooltipProvider>
@@ -1435,8 +1635,18 @@ it("gates the SidebarDiscussionRow end button by cancelWorkflowRun permission an
   );
 
   await expect
-    .element(deniedScreen.getByRole("button", { name: "End discussion" }))
+    .element(deniedScreen.getByRole("button", { name: "Archive discussion" }))
     .not.toBeInTheDocument();
+  await expect
+    .element(deniedScreen.getByRole("button", { name: "Unarchive discussion" }))
+    .not.toBeInTheDocument();
+  await expect
+    .element(deniedScreen.getByRole("button", { name: "Reopen discussion" }))
+    .not.toBeInTheDocument();
+  await expect
+    .element(deniedScreen.getByRole("button", { name: "Unpin discussion" }))
+    .not.toBeInTheDocument();
+  await expect.element(deniedScreen.getByRole("img", { name: "Pinned" })).toBeVisible();
 });
 
 function DiscussionModeBarHarness({
@@ -1714,7 +1924,7 @@ it("supports pre-start and mid-discussion member add, remove, restore, menu acti
   ]);
   const registry = AtomRegistry.make({
     initialValues: [
-      Atom.initialValue(serverEnvironment.cancelWorkflowRun.permissionAtom(environmentId), true),
+      Atom.initialValue(serverEnvironment.updateDiscussion.permissionAtom(environmentId), true),
     ],
   });
 
@@ -1954,7 +2164,7 @@ it("marks removed members on historical replies and excludes removed members fro
   const summarizeButton = screen.getByRole("button", { name: "Summarize this round" });
   await expect.element(summarizeButton).toBeEnabled();
   await expect
-    .element(screen.getByRole("button", { name: "Choose member to summarize" }))
+    .element(screen.getByRole("button", { name: "Choose model to summarize" }))
     .not.toBeInTheDocument();
   await summarizeButton.click();
   expect(onSummarize).toHaveBeenCalledWith(0, 0);
@@ -2015,4 +2225,335 @@ it("marks removed members on historical replies and excludes removed members fro
   );
   const zhTopBar = zhRemovedPrivateScreen.container.querySelector("[data-chat-canvas-top-bar]")!;
   expect(zhTopBar.textContent).toContain("已移出");
+});
+
+it("supports dedicated summary models in DiscussionMessages summary cards, dropdowns, retry, and removed-member fallback", async () => {
+  const onSummarize = vi.fn();
+  const claudeInstanceId = ProviderInstanceId.make("claude-summary");
+  const summaryModel: ModelSelection = {
+    instanceId: claudeInstanceId,
+    model: "claude-sonnet-4-6",
+  };
+  const providersWithClaude: ReadonlyArray<ProviderInstanceEntry> = [
+    ...providers,
+    {
+      instanceId: claudeInstanceId,
+      driverKind: ProviderDriverKind.make("claudeAgent"),
+      displayName: "Claude",
+      enabled: true,
+      installed: true,
+      status: "ready",
+      isDefault: false,
+      isAvailable: true,
+      models: [
+        {
+          slug: "claude-sonnet-4-6",
+          name: "Claude Sonnet 4.6",
+          isCustom: false,
+          capabilities: null,
+        },
+      ],
+      snapshot: {
+        instanceId: claudeInstanceId,
+        driver: ProviderDriverKind.make("claudeAgent"),
+        enabled: true,
+        installed: true,
+        version: null,
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-06-01T10:00:00.000Z",
+        models: [
+          {
+            slug: "claude-sonnet-4-6",
+            name: "Claude Sonnet 4.6",
+            isCustom: false,
+            capabilities: null,
+          },
+        ],
+        slashCommands: [],
+        skills: [],
+      },
+    },
+  ];
+  const optionsWithClaude = new Map<ProviderInstanceId, ReadonlyArray<AppModelOption>>([
+    ...options,
+    [claudeInstanceId, [{ slug: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", isCustom: false }]],
+  ]);
+
+  // Wrap-up bar with dedicated summary model: primary button calls onSummarize(0, undefined),
+  // and dropdown shows the configured summary model at top with Default badge + active members.
+  const openFloorFixture = makeOpenFloorFixture();
+  await using screen = await render(
+    renderView(openFloorFixture, null, {
+      providers: providersWithClaude,
+      options: optionsWithClaude,
+      summaryModel,
+      removedMembers: [1],
+      onSummarize,
+    }),
+  );
+
+  const summarizeButton = screen.getByRole("button", { name: "Summarize this round" });
+  await expect.element(summarizeButton).toBeEnabled();
+  await summarizeButton.click();
+  expect(onSummarize).toHaveBeenCalledWith(0, undefined);
+
+  // Even with only 1 active member remaining, dedicated summaryModel makes 2 choices -> dropdown visible.
+  await screen.getByRole("button", { name: "Choose model to summarize" }).click();
+  const summarizeDialog = page.getByRole("dialog");
+  await expect
+    .element(summarizeDialog.getByRole("button", { name: /Claude Sonnet 4\.6.*Default/ }))
+    .toBeVisible();
+  await summarizeDialog.getByRole("button", { name: /Claude Sonnet 4\.6.*Default/ }).click();
+  expect(onSummarize).toHaveBeenLastCalledWith(0, undefined);
+
+  await screen.getByRole("button", { name: "Choose model to summarize" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Antigravity" }).click();
+  expect(onSummarize).toHaveBeenLastCalledWith(0, 0);
+
+  // Even when all turn members are removed, dedicated summary model keeps Summarize enabled and hides dropdown.
+  await screen.rerender(
+    renderView(openFloorFixture, null, {
+      providers: providersWithClaude,
+      options: optionsWithClaude,
+      summaryModel,
+      removedMembers: [0, 1],
+      onSummarize,
+    }),
+  );
+  await expect.element(screen.getByRole("button", { name: "Summarize this round" })).toBeEnabled();
+  await expect
+    .element(screen.getByRole("button", { name: "Choose model to summarize" }))
+    .not.toBeInTheDocument();
+  await screen.getByRole("button", { name: "Summarize this round" }).click();
+  expect(onSummarize).toHaveBeenLastCalledWith(0, undefined);
+
+  // Completed dedicated summary card shows non-participant provider attribution and Re-summarize option.
+  const dedicatedSummaryFixture = makeOpenFloorFixture([
+    completedStep("summary-0", "t-sum-0", {
+      instanceId: claudeInstanceId,
+      author: "claude-sonnet-4-6",
+      model: "claude-sonnet-4-6",
+      headline: "Neutral synthesis recommends hybrid LRU cache",
+      conclusions: [{ text: "Keep hot entries in memory", members: ["Antigravity", "Codex"] }],
+      disagreements: [],
+      decisions: ["Pick cache size cap"],
+    }),
+  ]);
+  await screen.rerender(
+    renderView(dedicatedSummaryFixture, null, {
+      providers: providersWithClaude,
+      options: optionsWithClaude,
+      summaryModel,
+      removedMembers: [0, 1],
+      onSummarize,
+    }),
+  );
+  await expect.element(screen.getByText("Summarized by Claude Sonnet 4.6")).toBeVisible();
+  await screen.getByRole("button", { name: "Re-summarize" }).click();
+  const resummarizeDialog = page.getByRole("dialog");
+  await expect
+    .element(resummarizeDialog.getByRole("button", { name: /Claude Sonnet 4\.6.*Default/ }))
+    .toBeVisible();
+  await resummarizeDialog.getByRole("button", { name: /Claude Sonnet 4\.6.*Default/ }).click();
+  expect(onSummarize).toHaveBeenLastCalledWith(0, undefined);
+
+  // Failed summary card keeps Retry enabled with dedicated summaryModel even if all members are removed.
+  const failedSummaryFixture = makeOpenFloorFixture([
+    {
+      ...completedStep("summary-0", "t-sum-0", null),
+      status: "failed",
+      detail: "Upstream timeout",
+    },
+  ]);
+  await screen.rerender(
+    renderView(failedSummaryFixture, null, {
+      providers: providersWithClaude,
+      options: optionsWithClaude,
+      summaryModel,
+      removedMembers: [0, 1],
+      onSummarize,
+    }),
+  );
+  const retryButton = screen.getByRole("button", { name: "Retry summary" });
+  await expect.element(retryButton).toBeEnabled();
+  await retryButton.click();
+  expect(onSummarize).toHaveBeenLastCalledWith(0, undefined);
+});
+
+it("renders DiscussionRoomSidebar Summary model row, opens multi-provider picker outside participants, updates effort, and resets to Auto", async () => {
+  await page.viewport(1280, 800);
+  const claudeInstanceId = ProviderInstanceId.make("claude-summary-sidebar");
+  const claudeCapabilities: ServerProviderModel["capabilities"] = {
+    optionDescriptors: [
+      {
+        id: "reasoningEffort",
+        label: "Reasoning effort",
+        type: "select",
+        currentValue: "high",
+        options: [
+          { id: "medium", label: "Medium" },
+          { id: "high", label: "High", isDefault: true },
+          { id: "max", label: "Max" },
+        ],
+      },
+    ],
+  };
+  const claudeModels: ReadonlyArray<ServerProviderModel> = [
+    {
+      slug: "claude-sonnet-4-6",
+      name: "Claude Sonnet 4.6",
+      isCustom: false,
+      capabilities: claudeCapabilities,
+    },
+  ];
+  const sidebarProviders: ReadonlyArray<ProviderInstanceEntry> = [
+    ...providers,
+    {
+      instanceId: claudeInstanceId,
+      driverKind: ProviderDriverKind.make("claudeAgent"),
+      displayName: "Claude",
+      enabled: true,
+      installed: true,
+      status: "ready",
+      isDefault: false,
+      isAvailable: true,
+      models: claudeModels,
+      snapshot: {
+        instanceId: claudeInstanceId,
+        driver: ProviderDriverKind.make("claudeAgent"),
+        enabled: true,
+        installed: true,
+        version: null,
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-06-01T10:00:00.000Z",
+        models: claudeModels,
+        slashCommands: [],
+        skills: [],
+      },
+    },
+  ];
+  const sidebarOptions = new Map<ProviderInstanceId, ReadonlyArray<AppModelOption>>([
+    ...options,
+    [claudeInstanceId, [{ slug: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", isCustom: false }]],
+  ]);
+  const fixture = makeOpenFloorFixture();
+  const onSummaryModelChange = vi.fn();
+  const registry = AtomRegistry.make({
+    initialValues: [
+      Atom.initialValue(serverEnvironment.updateDiscussion.permissionAtom(environmentId), true),
+    ],
+  });
+
+  const renderSummarySidebar = (
+    overrides: {
+      readonly summaryModel?: ModelSelection | null;
+      readonly canEditSummaryModel?: boolean;
+      readonly updatingSummaryModel?: boolean;
+    } = {},
+  ) => (
+    <RegistryContext.Provider value={registry}>
+      <SharedTooltipProvider>
+        <div style={{ width: 256 }}>
+          <DiscussionRoomSidebar
+            environmentId={environmentId}
+            gitCwd={null}
+            baseRef={"a".repeat(40)}
+            workspace={null}
+            members={fixture.data.discussion!.participants}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={sidebarProviders}
+            visibleProviders={sidebarProviders}
+            options={sidebarOptions}
+            pickerOptions={sidebarOptions}
+            effortDisplay="label"
+            timeline={fixture.allTimeline}
+            steps={fixture.data.steps}
+            runActive={true}
+            isStarted={true}
+            canEditModels={true}
+            summaryModel={overrides.summaryModel ?? null}
+            canEditSummaryModel={overrides.canEditSummaryModel ?? true}
+            updatingSummaryModel={overrides.updatingSummaryModel ?? false}
+            audience={null}
+            onViewAudience={vi.fn()}
+            onSummaryModelChange={onSummaryModelChange}
+            onBackToAllThreads={vi.fn()}
+          />
+        </div>
+      </SharedTooltipProvider>
+    </RegistryContext.Provider>
+  );
+
+  await using screen = await render(renderSummarySidebar());
+  const membersTab = screen.getByRole("tab", { name: /Members \(2\)/ });
+  await membersTab.click();
+
+  // Auto state shows Auto (last speaker) + secondary helper copy and no reset button.
+  await expect.element(screen.getByText("Summary model")).toBeVisible();
+  await expect.element(screen.getByText("Auto (last speaker)")).toBeVisible();
+  await expect.element(screen.getByText("Uses the last active member")).toBeVisible();
+  await expect
+    .element(screen.getByRole("button", { name: "Reset summary model to Auto" }))
+    .not.toBeInTheDocument();
+
+  // Opening picker shows full provider sidebar (non-participant Claude is selectable) with 0 rows pre-selected.
+  const summaryRowButton = screen.getByRole("button", { name: "Change summary model" });
+  await summaryRowButton.click();
+  const dialog = page.getByRole("dialog");
+  await expect.element(dialog.getByPlaceholder("Search models...")).toBeVisible();
+  expect(document.querySelector("[data-model-picker-sidebar]")).not.toBeNull();
+  expect(dialog.element().querySelector('[role="option"][aria-selected="true"]')).toBeNull();
+
+  // Pick Claude (not a discussion member!) -> Claude Sonnet 4.6.
+  await dialog.getByRole("button", { name: "Claude" }).click();
+  await dialog.getByRole("option", { name: /Claude Sonnet 4\.6/ }).click();
+  expect(onSummaryModelChange).toHaveBeenCalledWith({
+    instanceId: claudeInstanceId,
+    model: "claude-sonnet-4-6",
+  });
+
+  // Rerender with custom summary model + effort; effort updates work in docked column and footer resets to Auto.
+  const customSelection: ModelSelection = {
+    instanceId: claudeInstanceId,
+    model: "claude-sonnet-4-6",
+    options: [{ id: "reasoningEffort", value: "high" }],
+  };
+  await screen.rerender(renderSummarySidebar({ summaryModel: customSelection }));
+  await expect.element(screen.getByText("Claude Sonnet 4.6")).toBeVisible();
+  await expect.element(dialog.getByRole("radio", { name: "Max" })).toBeVisible();
+  await dialog.getByRole("radio", { name: "Max" }).click();
+  expect(onSummaryModelChange).toHaveBeenLastCalledWith({
+    instanceId: claudeInstanceId,
+    model: "claude-sonnet-4-6",
+    options: [{ id: "reasoningEffort", value: "max" }],
+  });
+
+  // Footer "Use Auto (last speaker)" resets to null and closes picker.
+  await dialog.getByRole("button", { name: "Use Auto (last speaker)" }).click();
+  expect(onSummaryModelChange).toHaveBeenLastCalledWith(null);
+  await expect.element(page.getByPlaceholder("Search models...")).not.toBeInTheDocument();
+
+  // One-click reset button appears on hover/focus when custom model is active and calls onSummaryModelChange(null).
+  await summaryRowButton.hover();
+  const resetButton = screen.getByRole("button", { name: "Reset summary model to Auto" });
+  await expect.element(resetButton).toBeVisible();
+  await resetButton.click();
+  expect(onSummaryModelChange).toHaveBeenLastCalledWith(null);
+
+  // Disabling canEditSummaryModel closes an open picker immediately and disables trigger/reset.
+  await summaryRowButton.click();
+  await expect.element(page.getByPlaceholder("Search models...")).toBeVisible();
+  await screen.rerender(
+    renderSummarySidebar({ summaryModel: customSelection, canEditSummaryModel: false }),
+  );
+  await expect.element(page.getByPlaceholder("Search models...")).not.toBeInTheDocument();
+  await expect.element(screen.getByRole("button", { name: "Change summary model" })).toBeDisabled();
+  await expect
+    .element(screen.getByRole("button", { name: "Reset summary model to Auto" }))
+    .toBeDisabled();
 });

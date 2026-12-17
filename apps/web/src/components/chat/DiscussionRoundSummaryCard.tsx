@@ -2,6 +2,8 @@ import {
   type DiscussionInput,
   type DiscussionRoundSummary,
   discussionSummaryStep,
+  type ModelSelection,
+  type ProviderInstanceId,
   type WorkflowStep,
 } from "@t3tools/contracts";
 import { part, plural, T, useGT } from "gt-react";
@@ -18,12 +20,17 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import { cn } from "../../lib/utils";
+import type { AppModelOption } from "../../modelSelection";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import ChatMarkdown from "../ChatMarkdown";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
-import { discussionPlainSummary, isDiscussionDecisionInDraft } from "./discussion.logic";
+import {
+  discussionPlainSummary,
+  isDiscussionDecisionInDraft,
+  resolveDiscussionSummaryAttribution,
+} from "./discussion.logic";
 
 const DEFAULT_VISIBLE_CONCLUSIONS = 4;
 const DEFAULT_VISIBLE_DECISIONS = 4;
@@ -91,20 +98,66 @@ export function DiscussionSummaryMemberList({
   audienceMembers,
   members,
   providers,
+  options,
+  summaryModel,
   activeMember,
+  isConfiguredActive = false,
   onSelect,
 }: {
   readonly audienceMembers: readonly number[];
   readonly members: DiscussionInput["participants"];
   readonly providers: ReadonlyArray<ProviderInstanceEntry>;
+  readonly options?: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>> | undefined;
+  readonly summaryModel?: ModelSelection | null | undefined;
   readonly activeMember?: number | undefined;
-  readonly onSelect: (memberIndex: number) => void;
+  readonly isConfiguredActive?: boolean | undefined;
+  readonly onSelect: (memberIndex: number | undefined) => void;
 }) {
+  const summaryProvider = summaryModel
+    ? providers.find((item) => item.instanceId === summaryModel.instanceId)
+    : undefined;
+  const summaryModelLabel = summaryModel
+    ? (options?.get(summaryModel.instanceId)?.find((option) => option.slug === summaryModel.model)
+        ?.name ??
+      summaryProvider?.models.find((option) => option.slug === summaryModel.model)?.name ??
+      summaryProvider?.snapshot.models.find((option) => option.slug === summaryModel.model)?.name ??
+      summaryModel.model)
+    : null;
+
   return (
     <div className="grid min-w-44 gap-1">
       <span className="px-2 py-1 text-xs text-muted-foreground">
         <T>Summarize with</T>
       </span>
+      {summaryModel ? (
+        <>
+          <Button
+            size="sm"
+            variant={isConfiguredActive ? "secondary" : "ghost"}
+            className="w-full justify-start"
+            onClick={() => onSelect(undefined)}
+          >
+            {summaryProvider ? (
+              <ProviderInstanceIcon
+                {...summaryProvider}
+                className="size-3.5 shrink-0"
+                iconClassName="size-3.5"
+              />
+            ) : (
+              <MergeIcon className="size-3.5 shrink-0" aria-hidden />
+            )}
+            <span className="min-w-0 flex-1 truncate text-left" dir="auto">
+              {summaryModelLabel}
+            </span>
+            <span className="shrink-0 text-2xs font-normal text-muted-foreground">
+              <T context="marks the default option">Default</T>
+            </span>
+          </Button>
+          {audienceMembers.length > 0 ? (
+            <div className="my-0.5 h-px bg-border/60" role="separator" />
+          ) : null}
+        </>
+      ) : null}
       {audienceMembers.map((memberIndex) => {
         const member = members[memberIndex];
         if (!member) return null;
@@ -113,7 +166,7 @@ export function DiscussionSummaryMemberList({
           <Button
             key={`${memberIndex}-${member.name}`}
             size="sm"
-            variant={activeMember === memberIndex ? "secondary" : "ghost"}
+            variant={!isConfiguredActive && activeMember === memberIndex ? "secondary" : "ghost"}
             className="w-full justify-start"
             onClick={() => onSelect(memberIndex)}
           >
@@ -145,6 +198,8 @@ export function DiscussionRoundSummaryCard({
   audienceMembers,
   defaultMemberIndex,
   providers,
+  options,
+  summaryModel,
   canSummarize,
   busy = false,
   findActive = false,
@@ -160,11 +215,13 @@ export function DiscussionRoundSummaryCard({
   readonly audienceMembers: readonly number[];
   readonly defaultMemberIndex: number;
   readonly providers: ReadonlyArray<ProviderInstanceEntry>;
+  readonly options?: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>> | undefined;
+  readonly summaryModel?: ModelSelection | null | undefined;
   readonly canSummarize: boolean;
   readonly busy?: boolean;
   readonly findActive?: boolean;
   readonly draftPrompt?: string | undefined;
-  readonly onSummarize?: ((memberIndex: number) => void) | undefined;
+  readonly onSummarize?: ((memberIndex?: number) => void) | undefined;
   readonly onUseDecision?: ((decisionText: string) => void) | undefined;
 }) {
   const gt = useGT();
@@ -220,8 +277,8 @@ export function DiscussionRoundSummaryCard({
             <Button
               size="xs"
               variant="outline"
-              disabled={busy || audienceMembers.length === 0}
-              onClick={() => onSummarize(defaultMemberIndex)}
+              disabled={busy || (!summaryModel && audienceMembers.length === 0)}
+              onClick={() => onSummarize(summaryModel ? undefined : defaultMemberIndex)}
             >
               <RefreshCwIcon />
               <T>Retry summary</T>
@@ -232,10 +289,13 @@ export function DiscussionRoundSummaryCard({
     );
   }
 
-  const summarizer = members[summary.member];
-  const summarizerProvider = summarizer
-    ? providers.find((item) => item.instanceId === summarizer.instanceId)
-    : undefined;
+  const attribution = resolveDiscussionSummaryAttribution(summary, members, providers, options);
+  const hasSummarizeTarget = summaryModel != null || audienceMembers.length > 0;
+  const isConfiguredSummaryActive =
+    summary.member === undefined &&
+    summaryModel != null &&
+    (summary.instanceId === undefined || summary.instanceId === summaryModel.instanceId) &&
+    summary.model === summaryModel.model;
   const hasStructured =
     summary.conclusions.length > 0 ||
     summary.disagreements.length > 0 ||
@@ -297,16 +357,16 @@ export function DiscussionRoundSummaryCard({
           <span className="font-medium text-foreground">
             <T>Round summary</T>
           </span>
-          {summarizer ? (
+          {attribution.label ? (
             <span className="inline-flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
-              {summarizerProvider ? (
+              {attribution.provider ? (
                 <ProviderInstanceIcon
-                  {...summarizerProvider}
+                  {...attribution.provider}
                   className="size-3.5 shrink-0"
                   iconClassName="size-3.5"
                 />
               ) : null}
-              <span className="truncate">{gt`Summarized by ${{ name: summarizer.name }}`}</span>
+              <span className="truncate">{gt`Summarized by ${{ name: attribution.label }}`}</span>
             </span>
           ) : null}
         </div>
@@ -316,7 +376,7 @@ export function DiscussionRoundSummaryCard({
             {copied ? gt`Copied` : gt`Copy`}
           </Button>
           {canSummarize && onSummarize ? (
-            audienceMembers.length > 0 ? (
+            hasSummarizeTarget ? (
               <Popover open={resummarizeOpen} onOpenChange={setResummarizeOpen}>
                 <PopoverTrigger render={<Button size="xs" variant="ghost-muted" disabled={busy} />}>
                   <RefreshCwIcon />
@@ -327,7 +387,10 @@ export function DiscussionRoundSummaryCard({
                     audienceMembers={audienceMembers}
                     members={members}
                     providers={providers}
+                    options={options}
+                    summaryModel={summaryModel}
                     activeMember={summary.member}
+                    isConfiguredActive={isConfiguredSummaryActive}
                     onSelect={(memberIndex) => {
                       setResummarizeOpen(false);
                       onSummarize(memberIndex);

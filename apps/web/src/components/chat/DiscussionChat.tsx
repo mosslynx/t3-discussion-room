@@ -1,19 +1,40 @@
-import { Link } from "@tanstack/react-router";
+import { useAtomValue } from "@effect/atom-react";
+import { Link, useRouter } from "@tanstack/react-router";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { DISCUSSION_WORKFLOW, resolveDiscussionRoster } from "@t3tools/contracts";
+import {
+  DISCUSSION_WORKFLOW,
+  isDiscussionArchived,
+  isDiscussionPinned,
+  resolveDiscussionRoster,
+  type DiscussionAction,
+} from "@t3tools/contracts";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { T, useGT, useMessages } from "gt-react";
-import { ChevronDownIcon, PlusIcon, ArrowUpRightIcon, SearchIcon } from "lucide-react";
+import {
+  ArchiveIcon,
+  ArchiveRestoreIcon,
+  ArrowUpRightIcon,
+  ChevronDownIcon,
+  PinIcon,
+  PinOffIcon,
+  PlusIcon,
+  RotateCcwIcon,
+  SearchIcon,
+  Trash2Icon,
+} from "lucide-react";
 import { useState } from "react";
 import { createPortal } from "react-dom";
 
+import { useClientSettings } from "../../hooks/useSettings";
+import { readLocalApi } from "../../localApi";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { buildThreadRouteParams, resolveThreadRouteTarget } from "../../threadRoutes";
 
 import {
   formatDiscussionSidebarKey,
@@ -46,9 +67,112 @@ export function DiscussionTitle({
   findShortcutLabel?: string | null | undefined;
 }) {
   const gt = useGT();
+  const m = useMessages();
+  const router = useRouter();
+  const discussionSidebarSlot = useDiscussionSidebarSlot();
+  const confirmThreadDelete = useClientSettings((s) => s.confirmThreadDelete);
+  const canUpdate = useAtomValue(serverEnvironment.updateDiscussion.permissionAtom(environmentId));
+  const updateDiscussion = useAtomCommand(serverEnvironment.updateDiscussion, {
+    reportFailure: false,
+  });
+  const [mutating, setMutating] = useState(false);
   const live = useEnvironmentQuery(serverEnvironment.workflowsLive({ environmentId, input: {} }));
   const recent = recentDiscussions(live.data?.runs ?? [], project);
-  const title = recent.find((run) => run.runId === runId)?.title ?? gt`Multi-agent discussion`;
+  const activeRun = runId
+    ? (recent.find((run) => run.runId === runId) ??
+      live.data?.runs.find((run) => run.runId === runId) ??
+      null)
+    : null;
+  const title = activeRun?.title ?? gt`Multi-agent discussion`;
+  const isEnded = activeRun !== null && activeRun.endedAt !== null;
+  const isArchived = activeRun !== null && !isEnded && isDiscussionArchived(activeRun);
+  const isPinned = activeRun !== null && !isEnded && !isArchived && isDiscussionPinned(activeRun);
+
+  const runAction = async (
+    action: DiscussionAction["action"],
+    errorTitle: string,
+  ): Promise<boolean> => {
+    if (!activeRun || !canUpdate || mutating) return false;
+    setMutating(true);
+    const result = await updateDiscussion({
+      environmentId,
+      input: { runId: activeRun.runId, turn: 0, action },
+    });
+    setMutating(false);
+    if (result._tag === "Failure") {
+      if (!isAtomCommandInterrupted(result)) {
+        toastManager.add({
+          type: "error",
+          title: errorTitle,
+          description: thrownErrorMessage(squashAtomCommandFailure(result), m),
+        });
+      }
+      return false;
+    }
+    live.refresh();
+    return true;
+  };
+
+  const handleTogglePin = async () => {
+    if (!activeRun || isEnded) return;
+    await runAction({ _tag: isPinned ? "unpin" : "pin" }, gt`Could not update pin state`);
+  };
+
+  const handleArchive = async () => {
+    if (!activeRun || isEnded || isArchived) return;
+    await runAction({ _tag: "archive" }, gt`Could not archive discussion`);
+  };
+
+  const handleUnarchive = async () => {
+    if (!activeRun || isEnded || !isArchived) return;
+    await runAction({ _tag: "unarchive" }, gt`Could not unarchive discussion`);
+  };
+
+  const handleReopen = async () => {
+    if (!activeRun || !isEnded) return;
+    await runAction({ _tag: "reopen" }, gt`Could not reopen discussion`);
+  };
+
+  const handleDelete = async () => {
+    if (!activeRun || !canUpdate || mutating) return;
+    const api = readLocalApi();
+    if (confirmThreadDelete && api) {
+      const displayTitle = discussionDisplayTitle(activeRun.title) || gt`Multi-agent discussion`;
+      const confirmed = await api.dialogs
+        .confirm(
+          [
+            gt`Delete discussion "${{ title: displayTitle }}"?`,
+            gt`This permanently removes this discussion and its transcript.`,
+          ].join("\n"),
+          { variant: "destructive" },
+        )
+        .then(
+          (ok) => ok,
+          () => false,
+        );
+      if (!confirmed) return;
+    }
+    const deleted = await runAction({ _tag: "delete" }, gt`Could not delete discussion`);
+    if (!deleted) return;
+    discussionSidebarSlot?.setPeekedDiscussionKey(null);
+    const currentTarget = resolveThreadRouteTarget(router.state.matches.at(-1)?.params ?? {});
+    if (currentTarget?.kind === "server") {
+      void router.navigate({
+        to: "/$environmentId/$threadId",
+        params: buildThreadRouteParams(currentTarget.threadRef),
+        search: {},
+        replace: true,
+      });
+    } else if (currentTarget?.kind === "draft") {
+      void router.navigate({
+        to: "/draft/$draftId",
+        params: { draftId: currentTarget.draftId },
+        search: {},
+        replace: true,
+      });
+    }
+  };
+
   return (
     <Menu>
       <Tooltip>
@@ -92,6 +216,45 @@ export function DiscussionTitle({
             <T>Open run</T>
           </MenuItem>
         ) : null}
+        {canUpdate && activeRun ? (
+          <>
+            <MenuSeparator />
+            {!isEnded ? (
+              <MenuItem disabled={mutating} onClick={() => void handleTogglePin()}>
+                {isPinned ? <PinOffIcon /> : <PinIcon />}
+                {isPinned ? (
+                  <T context="verb, unpin the discussion">Unpin</T>
+                ) : (
+                  <T context="verb, pin the discussion">Pin</T>
+                )}
+              </MenuItem>
+            ) : null}
+            {isEnded ? (
+              <MenuItem disabled={mutating} onClick={() => void handleReopen()}>
+                <RotateCcwIcon />
+                <T context="verb, reopens an ended discussion">Reopen</T>
+              </MenuItem>
+            ) : isArchived ? (
+              <MenuItem disabled={mutating} onClick={() => void handleUnarchive()}>
+                <ArchiveRestoreIcon />
+                <T context="verb, unarchives a discussion">Unarchive</T>
+              </MenuItem>
+            ) : (
+              <MenuItem disabled={mutating} onClick={() => void handleArchive()}>
+                <ArchiveIcon />
+                <T context="verb, archives a sidebar discussion">Archive</T>
+              </MenuItem>
+            )}
+            <MenuItem variant="destructive" disabled={mutating} onClick={() => void handleDelete()}>
+              <Trash2Icon />
+              {confirmThreadDelete ? (
+                <T context="verb, delete the discussion">Delete…</T>
+              ) : (
+                <T context="verb, delete the discussion">Delete</T>
+              )}
+            </MenuItem>
+          </>
+        ) : null}
         {recent.length ? <MenuSeparator /> : null}
         {recent.map((run) => (
           <MenuItem key={run.runId} onClick={() => onRunChange(run.runId)}>
@@ -116,10 +279,10 @@ export default function DiscussionChat(props: DiscussionProps) {
   } = props;
   const discussionSidebarSlot = useDiscussionSidebarSlot();
   const { isMobile, setOpenMobile } = useSidebarMobile();
-  const cancelWorkflowRun = useAtomCommand(serverEnvironment.cancelWorkflowRun, {
+  const updateDiscussion = useAtomCommand(serverEnvironment.updateDiscussion, {
     reportFailure: false,
   });
-  const [endingDiscussion, setEndingDiscussion] = useState(false);
+  const [mutatingLifecycle, setMutatingLifecycle] = useState(false);
   const live = useEnvironmentQuery(serverEnvironment.workflowsLive({ environmentId, input: {} }));
   const detail = useEnvironmentQuery(
     runId === null ? null : serverEnvironment.workflowRun({ environmentId, input: { runId } }),
@@ -132,19 +295,27 @@ export default function DiscussionChat(props: DiscussionProps) {
     environmentId,
     discussionSearchParamValue(runId),
   );
-  const endFallbackDiscussion = async () => {
-    if (!data || data.run.endedAt !== null || endingDiscussion) return;
-    setEndingDiscussion(true);
-    const result = await cancelWorkflowRun({
+  const fallbackEnded = data ? data.run.endedAt !== null : false;
+  const fallbackArchived = data ? !fallbackEnded && isDiscussionArchived(data.run) : false;
+  const runFallbackLifecycleAction = async (
+    action:
+      | { readonly _tag: "archive" }
+      | { readonly _tag: "unarchive" }
+      | { readonly _tag: "reopen" },
+    errorTitle: string,
+  ) => {
+    if (!data || mutatingLifecycle) return;
+    setMutatingLifecycle(true);
+    const result = await updateDiscussion({
       environmentId,
-      input: { runId: data.run.runId },
+      input: { runId: data.run.runId, turn: 0, action },
     });
-    setEndingDiscussion(false);
+    setMutatingLifecycle(false);
     if (result._tag === "Failure") {
       if (!isAtomCommandInterrupted(result)) {
         toastManager.add({
           type: "error",
-          title: gt`Could not end discussion`,
+          title: errorTitle,
           description: thrownErrorMessage(squashAtomCommandFailure(result), m),
         });
       }
@@ -181,10 +352,36 @@ export default function DiscussionChat(props: DiscussionProps) {
             onBackToAllThreads={() =>
               discussionSidebarSlot.setPeekedDiscussionKey(currentDiscussionKey)
             }
-            onEndDiscussion={
-              data && data.run.endedAt === null ? () => void endFallbackDiscussion() : undefined
+            isArchived={fallbackArchived}
+            isEnded={fallbackEnded}
+            mutatingLifecycle={mutatingLifecycle}
+            onArchiveDiscussion={
+              data && !fallbackEnded && !fallbackArchived
+                ? () =>
+                    void runFallbackLifecycleAction(
+                      { _tag: "archive" },
+                      gt`Could not archive discussion`,
+                    )
+                : undefined
             }
-            endingDiscussion={endingDiscussion}
+            onUnarchiveDiscussion={
+              data && !fallbackEnded && fallbackArchived
+                ? () =>
+                    void runFallbackLifecycleAction(
+                      { _tag: "unarchive" },
+                      gt`Could not unarchive discussion`,
+                    )
+                : undefined
+            }
+            onReopenDiscussion={
+              data && fallbackEnded && data.discussion?.mode === "chat"
+                ? () =>
+                    void runFallbackLifecycleAction(
+                      { _tag: "reopen" },
+                      gt`Could not reopen discussion`,
+                    )
+                : undefined
+            }
             onCloseMobile={isMobile ? () => setOpenMobile(false) : undefined}
             loading={!data && !detail.error}
           />,

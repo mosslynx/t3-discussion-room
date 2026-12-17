@@ -23,10 +23,8 @@ import { resolveProjectExpanded } from "../../uiStateStore";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { sidebarFolderExpansionKeys } from "../Sidebar.logic";
 import {
-  discussionSidebarStatus,
   groupSidebarProjectEntries,
   sidebarDiscussionKey,
-  visibleEndedSidebarDiscussions,
   type SidebarDiscussionItem,
 } from "../chat/discussion.logic";
 import { Button } from "../ui/button";
@@ -38,6 +36,10 @@ import {
   SidebarProjectFolderHeader,
   sidebarFolderRowId,
 } from "./SidebarProjectFolderHeader";
+import {
+  discussionLifecycleStatus,
+  visibleArchivedSidebarDiscussions,
+} from "./sidebarDiscussions.logic";
 
 const EMPTY_FALLBACK_PROJECTS: ReadonlyArray<EnvironmentProject> = [];
 const EMPTY_THREADS: ReadonlyArray<EnvironmentThreadShell> = [];
@@ -132,11 +134,14 @@ export function resolveNewDiscussionProjects(input: {
 }
 
 export interface SidebarDiscussionsPanelProps {
+  readonly pinnedDiscussions: ReadonlyArray<SidebarDiscussionItem>;
   readonly activeDiscussions: ReadonlyArray<SidebarDiscussionItem>;
-  readonly endedDiscussions: ReadonlyArray<SidebarDiscussionItem>;
+  readonly archivedDiscussions: ReadonlyArray<SidebarDiscussionItem>;
   readonly unfilteredDiscussionCount: number;
   readonly activeDiscussionKey: string | null;
-  readonly endingDiscussionKeys: ReadonlySet<string>;
+  readonly mutatingDiscussionKeys: ReadonlySet<string>;
+  readonly renamingDiscussionKey: string | null;
+  readonly renamingDiscussionTitle: string;
   readonly eligibleProjects: ReadonlyArray<NewDiscussionProjectOption>;
   readonly showEnvironmentLabels: boolean;
   readonly scopedProjectGroups: ReadonlyArray<SidebarProjectSnapshot>;
@@ -162,7 +167,14 @@ export interface SidebarDiscussionsPanelProps {
   ) => void;
   readonly onNewDiscussion: (projectRef: ScopedProjectRef) => void;
   readonly onOpenDiscussion: (discussion: SidebarDiscussionItem) => void;
-  readonly onEndDiscussion: (discussion: SidebarDiscussionItem) => void;
+  readonly onArchiveDiscussion: (discussion: SidebarDiscussionItem) => void;
+  readonly onUnarchiveDiscussion: (discussion: SidebarDiscussionItem) => void;
+  readonly onReopenDiscussion: (discussion: SidebarDiscussionItem) => void;
+  readonly onUnpinDiscussion: (discussion: SidebarDiscussionItem) => void;
+  readonly onStartRenameDiscussion: (discussion: SidebarDiscussionItem) => void;
+  readonly onRenameDiscussionTitleChange: (value: string) => void;
+  readonly onCommitRenameDiscussion: () => void;
+  readonly onCancelRenameDiscussion: () => void;
   readonly onDiscussionContextMenu: (
     discussion: SidebarDiscussionItem,
     position: { x: number; y: number },
@@ -172,11 +184,14 @@ export interface SidebarDiscussionsPanelProps {
 }
 
 export function SidebarDiscussionsPanel({
+  pinnedDiscussions,
   activeDiscussions,
-  endedDiscussions,
+  archivedDiscussions,
   unfilteredDiscussionCount,
   activeDiscussionKey,
-  endingDiscussionKeys,
+  mutatingDiscussionKeys,
+  renamingDiscussionKey,
+  renamingDiscussionTitle,
   eligibleProjects,
   showEnvironmentLabels,
   scopedProjectGroups,
@@ -198,12 +213,19 @@ export function SidebarDiscussionsPanel({
   onProjectFolderContextMenu,
   onNewDiscussion,
   onOpenDiscussion,
-  onEndDiscussion,
+  onArchiveDiscussion,
+  onUnarchiveDiscussion,
+  onReopenDiscussion,
+  onUnpinDiscussion,
+  onStartRenameDiscussion,
+  onRenameDiscussionTitleChange,
+  onCommitRenameDiscussion,
+  onCancelRenameDiscussion,
   onDiscussionContextMenu,
   onShowAllProjects,
 }: SidebarDiscussionsPanelProps) {
   const gt = useGT();
-  const [endedExpanded, setEndedExpanded] = useState(false);
+  const [archivedExpanded, setArchivedExpanded] = useState(false);
   const [showAllFolderKeys, setShowAllFolderKeys] = useState<ReadonlySet<string>>(() => new Set());
   const toggleFolderShowAll = (projectKey: string) =>
     setShowAllFolderKeys((current) => {
@@ -211,10 +233,11 @@ export function SidebarDiscussionsPanel({
       if (!next.delete(projectKey)) next.add(projectKey);
       return next;
     });
-  const renderedEndedDiscussions = visibleEndedSidebarDiscussions({
-    endedDiscussions,
+  const hasOpenDiscussions = pinnedDiscussions.length > 0 || activeDiscussions.length > 0;
+  const renderedArchivedDiscussions = visibleArchivedSidebarDiscussions({
+    archivedDiscussions,
     activeDiscussionKey,
-    settledShelfExpanded: endedExpanded,
+    archivedShelfExpanded: archivedExpanded,
   });
   const discussionFolders =
     folderGroups === null
@@ -253,7 +276,7 @@ export function SidebarDiscussionsPanel({
             hasHiddenRunningDiscussion:
               !listsAll &&
               hiddenDiscussions.some(
-                (discussion) => discussionSidebarStatus(discussion.run) === "running",
+                (discussion) => discussionLifecycleStatus(discussion.run) === "running",
               ),
             canShowLess: showAll && hiddenDiscussions.length > 0,
           };
@@ -263,10 +286,12 @@ export function SidebarDiscussionsPanel({
     discussion: SidebarDiscussionItem,
     variant: "card" | "slim" | "folder" | "folder-multiline",
     navigationParent?: string,
+    isPinned = false,
   ) => {
     const discussionKey = sidebarDiscussionKey(discussion.environmentId, discussion.run.runId);
     const projectKey = `${discussion.environmentId}:${discussion.projectId}` as const;
     const isActive = activeDiscussionKey === discussionKey;
+    const isRenaming = renamingDiscussionKey === discussionKey;
     return (
       <SidebarDiscussionRow
         key={discussionKey}
@@ -274,7 +299,10 @@ export function SidebarDiscussionsPanel({
         variant={variant}
         navigationParent={navigationParent}
         isActive={isActive}
-        isEnding={endingDiscussionKeys.has(discussionKey)}
+        isPinned={isPinned}
+        isMutating={mutatingDiscussionKeys.has(discussionKey)}
+        isRenaming={isRenaming}
+        renamingTitle={isRenaming ? renamingDiscussionTitle : ""}
         revealRef={isActive ? revealActiveRow : undefined}
         project={projectByKey.get(projectKey) ?? null}
         projectIconFallbacks={projectIconFallbacksByKey.get(projectKey)}
@@ -282,7 +310,14 @@ export function SidebarDiscussionsPanel({
         environmentLabel={environmentLabelById.get(discussion.environmentId) ?? null}
         environmentMachine={environmentMachineById.get(discussion.environmentId) ?? "server"}
         onOpen={onOpenDiscussion}
-        onEnd={onEndDiscussion}
+        onArchive={onArchiveDiscussion}
+        onUnarchive={onUnarchiveDiscussion}
+        onReopen={onReopenDiscussion}
+        onUnpin={onUnpinDiscussion}
+        onStartRename={onStartRenameDiscussion}
+        onRenameTitleChange={onRenameDiscussionTitleChange}
+        onCommitRename={onCommitRenameDiscussion}
+        onCancelRename={onCancelRenameDiscussion}
         onContextMenu={onDiscussionContextMenu}
       />
     );
@@ -367,11 +402,11 @@ export function SidebarDiscussionsPanel({
         )}
       </div>
 
-      {activeDiscussions.length === 0 ? (
+      {!hasOpenDiscussions ? (
         <div className="flex flex-col items-center gap-2 px-2 py-6 text-center text-xs text-muted-foreground/60">
           <span>
             {scopedProjectGroups.length > 0 ? (
-              endedDiscussions.length > 0 ? (
+              archivedDiscussions.length > 0 ? (
                 scopedProjectGroups.length > 1 ? (
                   gt`No active discussions in these projects`
                 ) : (
@@ -398,8 +433,30 @@ export function SidebarDiscussionsPanel({
         </div>
       ) : null}
 
-      {activeDiscussions.length > 0 || endedDiscussions.length > 0 ? (
+      {hasOpenDiscussions || archivedDiscussions.length > 0 ? (
         <ul ref={attachSidebarTree} role="presentation" className="flex flex-1 flex-col gap-px">
+          {pinnedDiscussions.length > 0 ? (
+            <li
+              key="pinned-discussions-header"
+              data-testid="sidebar-pinned-discussions-header"
+              className="mx-0.5 flex h-6 list-none items-center gap-2 px-2"
+            >
+              <span className="shrink-0 text-xs font-medium text-sidebar-muted-foreground">
+                {gt({ context: "sidebar section" })`Pinned`}
+              </span>
+              <span aria-hidden className="h-px flex-1 bg-sidebar-border/50" />
+            </li>
+          ) : null}
+          {pinnedDiscussions.map((discussion) =>
+            renderDiscussionRow(discussion, "card", undefined, true),
+          )}
+          {pinnedDiscussions.length > 0 && activeDiscussions.length > 0 ? (
+            <li
+              key="pinned-discussions-divider"
+              aria-hidden
+              className="mx-2 my-1 h-px list-none bg-sidebar-border/50"
+            />
+          ) : null}
           {discussionFolders !== null
             ? discussionFolders.flatMap((folder) => {
                 const folderRow = sidebarFolderRowId(folder.group.projectKey);
@@ -426,6 +483,7 @@ export function SidebarDiscussionsPanel({
                       discussion,
                       folderRowsMultiline ? "folder-multiline" : "folder",
                       folderRow,
+                      false,
                     ),
                   ),
                 ];
@@ -461,25 +519,27 @@ export function SidebarDiscussionsPanel({
                 }
                 return folderItems;
               })
-            : activeDiscussions.map((discussion) => renderDiscussionRow(discussion, "card"))}
-          {endedDiscussions.length > 0 ? (
+            : activeDiscussions.map((discussion) =>
+                renderDiscussionRow(discussion, "card", undefined, false),
+              )}
+          {archivedDiscussions.length > 0 ? (
             <li className="relative mx-0.5 mt-auto h-8 list-none">
               <CollapsibleSectionHeader
-                data-sidebar-row="shelf:ended"
-                data-testid="sidebar-ended-discussions-toggle"
-                expanded={endedExpanded}
+                data-sidebar-row="shelf:archived"
+                data-testid="sidebar-archived-discussions-toggle"
+                expanded={archivedExpanded}
                 tone="muted"
-                onClick={() => setEndedExpanded((expanded) => !expanded)}
+                onClick={() => setArchivedExpanded((expanded) => !expanded)}
                 accessory={
-                  <span className="font-normal tabular-nums">{endedDiscussions.length}</span>
+                  <span className="font-normal tabular-nums">{archivedDiscussions.length}</span>
                 }
               >
-                {gt({ context: "sidebar section" })`Ended`}
+                {gt({ context: "sidebar section" })`Archived`}
               </CollapsibleSectionHeader>
             </li>
           ) : null}
-          {renderedEndedDiscussions.map((discussion) =>
-            renderDiscussionRow(discussion, "slim", "shelf:ended"),
+          {renderedArchivedDiscussions.map((discussion) =>
+            renderDiscussionRow(discussion, "slim", "shelf:archived", false),
           )}
         </ul>
       ) : null}

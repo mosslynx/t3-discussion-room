@@ -10,6 +10,20 @@ import { collectSidebarDiscussions, type SidebarDiscussionItem } from "../chat/d
 
 const EMPTY_DISCUSSIONS: ReadonlyArray<SidebarDiscussionItem> = [];
 
+function sameTags(
+  left: ReadonlyArray<string> | undefined,
+  right: ReadonlyArray<string> | undefined,
+): boolean {
+  if (left === right) return true;
+  const leftLength = left?.length ?? 0;
+  const rightLength = right?.length ?? 0;
+  if (leftLength !== rightLength) return false;
+  for (let index = 0; index < leftLength; index += 1) {
+    if (left![index] !== right![index]) return false;
+  }
+  return true;
+}
+
 function sameSidebarDiscussions(
   left: ReadonlyArray<SidebarDiscussionItem>,
   right: ReadonlyArray<SidebarDiscussionItem>,
@@ -27,7 +41,8 @@ function sameSidebarDiscussions(
       a.run.updatedAt !== b.run.updatedAt ||
       a.run.startedAt !== b.run.startedAt ||
       a.run.endedAt !== b.run.endedAt ||
-      a.run.detail !== b.run.detail
+      a.run.detail !== b.run.detail ||
+      !sameTags(a.run.tags, b.run.tags)
     ) {
       return false;
     }

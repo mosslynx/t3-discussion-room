@@ -7,6 +7,7 @@ import {
   discussionSummaryStep,
   resolveDiscussionRoster,
   type EnvironmentId,
+  type ModelSelection,
   type ProviderInstanceId,
   type WorkflowStep,
   type WorkflowRunDetail,
@@ -207,6 +208,7 @@ export function DiscussionMessages({
   options,
   onQuote,
   onReply,
+  summaryModel,
   onSummarize,
   onContinueOpenFloor,
   onUseDecision,
@@ -242,7 +244,8 @@ export function DiscussionMessages({
   options: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>;
   onQuote: (ids: string[]) => void;
   onReply: (index: number, sourceId?: string) => void;
-  onSummarize?: ((turn: number, memberIndex: number) => void) | undefined;
+  summaryModel?: ModelSelection | null | undefined;
+  onSummarize?: ((turn: number, memberIndex?: number) => void) | undefined;
   onContinueOpenFloor?: ((turnItem: DiscussionTimeline[number]) => void) | undefined;
   onUseDecision?: ((decisionText: string) => void) | undefined;
   draftPrompt?: string | undefined;
@@ -1008,6 +1011,7 @@ export function DiscussionMessages({
                   members.length,
                   removedMemberSet,
                 );
+                const summaryOptionCount = (summaryModel ? 1 : 0) + turnAudienceMembers.length;
                 const isSummaryBusy = summarizingTurns?.has(turn) ?? false;
                 const canSummarizeTurn =
                   canReply &&
@@ -1793,6 +1797,8 @@ export function DiscussionMessages({
                           audienceMembers={turnAudienceMembers}
                           defaultMemberIndex={defaultSummaryMember}
                           providers={providers}
+                          options={options}
+                          summaryModel={summaryModel}
                           canSummarize={canSummarizeTurn}
                           busy={isSummaryBusy}
                           findActive={isSummaryFindActive}
@@ -1830,13 +1836,15 @@ export function DiscussionMessages({
                               <Button
                                 size="xs"
                                 variant="outline"
-                                disabled={isSummaryBusy || turnAudienceMembers.length === 0}
-                                onClick={() => onSummarize(turn, defaultSummaryMember)}
+                                disabled={isSummaryBusy || summaryOptionCount === 0}
+                                onClick={() =>
+                                  onSummarize(turn, summaryModel ? undefined : defaultSummaryMember)
+                                }
                               >
                                 <MergeIcon />
                                 <T>Summarize this round</T>
                               </Button>
-                              {turnAudienceMembers.length > 1 ? (
+                              {summaryOptionCount > 1 ? (
                                 <>
                                   <GroupSeparator />
                                   <Popover
@@ -1851,7 +1859,7 @@ export function DiscussionMessages({
                                           size="icon-xs"
                                           variant="outline"
                                           disabled={isSummaryBusy}
-                                          aria-label={gt`Choose member to summarize`}
+                                          aria-label={gt`Choose model to summarize`}
                                         />
                                       }
                                     >
@@ -1862,7 +1870,12 @@ export function DiscussionMessages({
                                         audienceMembers={turnAudienceMembers}
                                         members={members}
                                         providers={providers}
-                                        activeMember={defaultSummaryMember}
+                                        options={options}
+                                        summaryModel={summaryModel}
+                                        activeMember={
+                                          summaryModel ? undefined : defaultSummaryMember
+                                        }
+                                        isConfiguredActive={summaryModel != null}
                                         onSelect={(memberIndex) => {
                                           setSummaryPickerTurn(null);
                                           onSummarize(turn, memberIndex);

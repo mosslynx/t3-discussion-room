@@ -63,16 +63,26 @@ export function discussionInput(
   selections: ReadonlyArray<ModelSelection>,
   names: ReadonlyMap<string, string>,
   runtimeMode?: RuntimeMode,
+  summaryModel?: ModelSelection | null,
 ): DiscussionInput | null {
   if (!baseRef || !question.trim() || selections.length < 2) return null;
   const participants = discussionMembers(selections, names);
   if (participants.length !== selections.length) return null;
+  const normalizedSummaryModel =
+    summaryModel && summaryModel.model.trim()
+      ? {
+          instanceId: summaryModel.instanceId,
+          model: summaryModel.model.trim(),
+          ...(summaryModel.options?.length ? { options: summaryModel.options } : {}),
+        }
+      : undefined;
   return {
     project,
     baseRef,
     question,
     mode,
     ...(runtimeMode !== undefined ? { runtimeMode } : {}),
+    ...(normalizedSummaryModel ? { summaryModel: normalizedSummaryModel } : {}),
     participants:
       mode === "chat"
         ? participants
@@ -337,6 +347,50 @@ export function discussionTurnSummary(
     step,
     status: step.status,
     summary: parsed,
+  };
+}
+
+export interface DiscussionSummaryAttribution {
+  readonly label: string | null;
+  readonly provider: ProviderInstanceEntry | undefined;
+  readonly isDedicated: boolean;
+}
+
+export function resolveDiscussionSummaryAttribution(
+  summary: Pick<DiscussionRoundSummary, "member" | "instanceId" | "author" | "model">,
+  members: DiscussionInput["participants"],
+  providers: ReadonlyArray<ProviderInstanceEntry>,
+  options?: ReadonlyMap<
+    ProviderInstanceId,
+    ReadonlyArray<{ readonly slug: string; readonly name: string }>
+  >,
+): DiscussionSummaryAttribution {
+  const participant = summary.member !== undefined ? members[summary.member] : undefined;
+  const instanceId = participant?.instanceId ?? summary.instanceId;
+  const provider = instanceId
+    ? providers.find((item) => item.instanceId === instanceId)
+    : undefined;
+  const modelDisplayName = instanceId
+    ? (options?.get(instanceId)?.find((option) => option.slug === summary.model)?.name ??
+      provider?.models.find((option) => option.slug === summary.model)?.name ??
+      provider?.snapshot.models.find((option) => option.slug === summary.model)?.name)
+    : undefined;
+  const trimmedAuthor = summary.author?.trim() || undefined;
+  const trimmedModel = summary.model.trim() || undefined;
+
+  if (summary.member !== undefined) {
+    return {
+      label: participant?.name ?? trimmedAuthor ?? modelDisplayName ?? trimmedModel ?? null,
+      provider,
+      isDedicated: false,
+    };
+  }
+
+  const customAuthor = trimmedAuthor && trimmedAuthor !== trimmedModel ? trimmedAuthor : undefined;
+  return {
+    label: customAuthor ?? modelDisplayName ?? trimmedAuthor ?? trimmedModel ?? null,
+    provider,
+    isDedicated: true,
   };
 }
 
@@ -813,7 +867,7 @@ export function discussionFindResult(
             id: discussionSummaryStep(turn),
             turn,
             kind: "summary",
-            member: summary.member,
+            member: summary.member ?? null,
             replyName: null,
             isIndependent,
             scope,
@@ -1156,8 +1210,6 @@ export interface SidebarDiscussionItem {
   readonly run: WorkflowRun;
 }
 
-export type SidebarDiscussionStatus = "running" | "paused" | "waiting" | "ended";
-
 export function sidebarDiscussionKey(environmentId: EnvironmentId, runId: string): string {
   return `discussion:${environmentId}:${runId}`;
 }
@@ -1178,16 +1230,6 @@ export function discussionSortTimestampMs(
   if (Number.isFinite(updated)) return updated;
   const started = Date.parse(run.startedAt);
   return Number.isFinite(started) ? started : 0;
-}
-
-export function discussionSidebarStatus(
-  run: Pick<WorkflowRun, "status" | "endedAt">,
-): SidebarDiscussionStatus {
-  if (run.endedAt !== null) return "ended";
-  if (run.status === "running") return "running";
-  if (run.status === "paused") return "paused";
-  if (run.status === "waiting") return "waiting";
-  return "ended";
 }
 
 export function sortSidebarDiscussions(
@@ -1225,33 +1267,6 @@ export function collectSidebarDiscussions(input: {
     }
   }
   return sortSidebarDiscussions(collected);
-}
-
-export function partitionSidebarDiscussions(discussions: ReadonlyArray<SidebarDiscussionItem>): {
-  readonly active: SidebarDiscussionItem[];
-  readonly ended: SidebarDiscussionItem[];
-} {
-  const active: SidebarDiscussionItem[] = [];
-  const ended: SidebarDiscussionItem[] = [];
-  for (const discussion of discussions) {
-    if (discussion.run.endedAt === null) active.push(discussion);
-    else ended.push(discussion);
-  }
-  return { active, ended };
-}
-
-export function visibleEndedSidebarDiscussions(input: {
-  readonly endedDiscussions: ReadonlyArray<SidebarDiscussionItem>;
-  readonly activeDiscussionKey: string | null;
-  readonly settledShelfExpanded: boolean;
-}): SidebarDiscussionItem[] {
-  if (input.settledShelfExpanded) return [...input.endedDiscussions];
-  if (input.activeDiscussionKey === null) return [];
-  return input.endedDiscussions.filter(
-    (discussion) =>
-      sidebarDiscussionKey(discussion.environmentId, discussion.run.runId) ===
-      input.activeDiscussionKey,
-  );
 }
 
 export type SidebarMixedEntry<TThread, TDiscussion = SidebarDiscussionItem> =
