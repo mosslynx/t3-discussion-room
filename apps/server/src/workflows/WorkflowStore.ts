@@ -1,7 +1,9 @@
 import {
   DISCUSSION_WORKFLOW,
+  type DiscussionSummaryModel,
   type MilestoneEvent,
   discussionMessageStep,
+  resolveDiscussionSummaryModel,
   MilestoneId,
   type WorkflowCounts,
   type WorkflowRunProgress,
@@ -78,6 +80,7 @@ export interface RunRow extends RunSummaryRow {
   readonly input_json: string | null;
 }
 const CANCEL_STOP_PASS = "engine/cancel-stop-pass";
+const DISCUSSION_REOPEN = "discussion/reopen/";
 
 interface RunningThread {
   readonly name: string;
@@ -305,6 +308,23 @@ export class WorkflowStore extends Context.Service<
     readonly runTitle: (runId: string, title: string) => Effect.Effect<void>;
     /** The run's tags from now on, in place of any it had. */
     readonly runTags: (runId: string, tags: ReadonlyArray<string>) => Effect.Effect<void>;
+    readonly discussionStarted: (
+      runId: string,
+      title: string,
+      projectTag: string,
+    ) => Effect.Effect<number>;
+    readonly discussionSummaryConfig: (
+      runId: string,
+      initial: DiscussionSummaryModel | undefined,
+    ) => Effect.Effect<ReturnType<typeof resolveDiscussionSummaryModel>>;
+    readonly reopenDiscussion: (
+      runId: string,
+      nextTurn: number,
+      executionId: string,
+      tags: ReadonlyArray<string>,
+    ) => Effect.Effect<void>;
+    readonly discussionExecutionId: (runId: string) => Effect.Effect<string>;
+    readonly deleteDiscussion: (runId: string) => Effect.Effect<void>;
     /** What the run is about from now on, in place of anything it said before. */
     readonly runSubject: (runId: string, subject: ReferenceInput) => Effect.Effect<void>;
     /** Marks the step running and returns how many times it has now been started. */
@@ -596,6 +616,15 @@ export const make = Effect.gen(function* () {
   // healthy run, so a database that cannot take it is a defect of the process instead.
   const write = <A, E>(runId: string, effect: Effect.Effect<A, E>) =>
     effect.pipe(Effect.orDie, Effect.andThen(PubSub.publish(changes, runId)), Effect.asVoid);
+  const clearDiscussionWaits = Effect.fn("WorkflowStore.clearDiscussionWaits")(function* (
+    runId: string,
+  ) {
+    yield* sql`DELETE FROM workflow_waits WHERE run_id = ${runId}`;
+    yield* sql`DELETE FROM workflow_pool_places WHERE run_id = ${runId}`;
+    yield* sql`DELETE FROM workflow_run_result_previews WHERE run_id = ${runId}`;
+    const prefix = jsonText(["run", runId]).slice(0, -1) + ",";
+    yield* sql`DELETE FROM workflow_mail WHERE address >= ${prefix} AND address < ${prefixUpperBound(prefix)}`;
+  });
   const waitColumns = sql`run_id, name, token, schema_json, request_json, watch_json, deadline, opened_at, woke_json`;
   // A run is also about each issue and pull request it touched, such as one it opened.
   const touchedKinds = [WorkflowReferenceKind.issue, WorkflowReferenceKind.pullRequest];
@@ -1076,12 +1105,102 @@ export const make = Effect.gen(function* () {
     }),
     runTitle: Effect.fn("WorkflowStore.runTitle")(function* (runId, title) {
       const kept = cutGraphemes(title, 200);
-      yield* write(runId, sql`UPDATE workflow_runs SET title = ${kept} WHERE run_id = ${runId}`);
+      yield* write(
+        runId,
+        sql`UPDATE workflow_runs SET title = ${kept}, updated_at = ${yield* now} WHERE run_id = ${runId}`,
+      );
     }),
     runTags: Effect.fn("WorkflowStore.runTags")(function* (runId, tags) {
       yield* write(
         runId,
-        sql`UPDATE workflow_runs SET tags_json = ${jsonText([...tags])} WHERE run_id = ${runId}`,
+        sql`UPDATE workflow_runs SET tags_json = ${jsonText([...tags])}, updated_at = ${yield* now} WHERE run_id = ${runId}`,
+      );
+    }),
+    discussionStarted: Effect.fn("WorkflowStore.discussionStarted")(
+      function* (runId, title, projectTag) {
+        const rows = yield* sql<{ count: number | bigint }>`
+          SELECT count FROM workflow_marks WHERE run_id = ${runId} AND name GLOB ${DISCUSSION_REOPEN + "*"}
+        `.pipe(Effect.orDie);
+        if (rows[0]) return Number(rows[0].count);
+        // A rename or pin can arrive before the workflow's first activity.
+        yield* write(
+          runId,
+          sql`
+            UPDATE workflow_runs SET
+              title = CASE WHEN title = workflow || ' ' || idempotency_key THEN ${title} ELSE title END,
+              tags_json = CASE WHEN EXISTS (SELECT 1 FROM json_each(tags_json) WHERE value = ${projectTag})
+                THEN tags_json ELSE json_insert(tags_json, '$[#]', ${projectTag}) END
+            WHERE run_id = ${runId}
+          `,
+        );
+        return 0;
+      },
+    ),
+    discussionSummaryConfig: Effect.fn("WorkflowStore.discussionSummaryConfig")(
+      function* (runId, initial) {
+        const rows = yield* sql<Pick<StepRow, "name" | "status" | "result_json">>`
+          SELECT name, status, result_json FROM workflow_steps
+          WHERE run_id = ${runId} AND name GLOB 'summary-model-*'
+        `.pipe(Effect.orDie);
+        return resolveDiscussionSummaryModel(
+          initial,
+          rows.map(({ name, status, result_json }) => ({
+            name,
+            status,
+            result: result_json === null ? null : jsonValue(result_json),
+          })),
+        );
+      },
+    ),
+    discussionExecutionId: Effect.fn("WorkflowStore.discussionExecutionId")(function* (runId) {
+      const [mark] = yield* sql<{ name: string }>`
+        SELECT name FROM workflow_marks WHERE run_id = ${runId} AND name GLOB ${DISCUSSION_REOPEN + "*"}
+      `.pipe(Effect.orDie);
+      return mark ? mark.name.slice(DISCUSSION_REOPEN.length) : runId;
+    }),
+    reopenDiscussion: Effect.fn("WorkflowStore.reopenDiscussion")(
+      function* (runId, nextTurn, executionId, tags) {
+        const at = yield* now;
+        yield* write(
+          runId,
+          sql.withTransaction(
+            Effect.gen(function* () {
+              yield* clearDiscussionWaits(runId);
+              yield* sql`DELETE FROM workflow_steps WHERE run_id = ${runId} AND name = ${discussionMessageStep(nextTurn)}`;
+              yield* sql`DELETE FROM workflow_marks WHERE run_id = ${runId}
+                AND (name = ${CANCEL_STOP_PASS} OR name GLOB ${DISCUSSION_REOPEN + "*"})`;
+              yield* sql`
+                INSERT INTO workflow_marks (run_id, name, count)
+                VALUES (${runId}, ${DISCUSSION_REOPEN + executionId}, ${nextTurn})
+              `;
+              yield* sql`
+                UPDATE workflow_runs SET status = 'running', detail = NULL, result_json = NULL, ended_at = NULL,
+                  pauses = 0, held = 0, engine_pruned_at = NULL, tags_json = ${jsonText([...tags])}, updated_at = ${at}
+                WHERE run_id = ${runId} AND workflow = ${DISCUSSION_WORKFLOW} AND ended_at IS NOT NULL
+              `;
+            }),
+          ),
+        );
+      },
+    ),
+    deleteDiscussion: Effect.fn("WorkflowStore.deleteDiscussion")(function* (runId) {
+      yield* write(
+        runId,
+        sql.withTransaction(
+          Effect.gen(function* () {
+            yield* clearDiscussionWaits(runId);
+            yield* sql`DELETE FROM workflow_steps WHERE run_id = ${runId}`;
+            yield* sql`DELETE FROM workflow_marks WHERE run_id = ${runId}`;
+            yield* sql`DELETE FROM workflow_run_references WHERE run_id = ${runId}`;
+            const prefix = jsonText(["discussion", runId]).slice(0, -1) + ",";
+            yield* sql`DELETE FROM workflow_signals WHERE signal_id >= ${prefix} AND signal_id < ${prefixUpperBound(prefix)}`;
+            yield* sql`
+              DELETE FROM workflow_opened_run_receipts WHERE workflow = ${DISCUSSION_WORKFLOW}
+              AND idempotency_key = (SELECT idempotency_key FROM workflow_runs WHERE run_id = ${runId})
+            `;
+            yield* sql`DELETE FROM workflow_runs WHERE run_id = ${runId} AND workflow = ${DISCUSSION_WORKFLOW}`;
+          }),
+        ),
       );
     }),
     runSubject: Effect.fn("WorkflowStore.runSubject")(function* (runId, subject) {

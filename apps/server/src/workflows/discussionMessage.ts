@@ -80,7 +80,7 @@ export function discussionMessageProblem(
   if (message.followUps && !automatic) return "Enable follow-ups first.";
   if (message.autoSummarize !== undefined) {
     if (!automatic) return "Enable follow-ups to automatically summarize a turn.";
-    if (removed.has(message.autoSummarize) || !audienceSet.has(message.autoSummarize))
+    if (typeof message.autoSummarize === "number" && !audienceSet.has(message.autoSummarize))
       return "Choose a member of this turn's audience to summarize it.";
   }
   if (models.length !== membersCount || new Set(recipients).size !== recipients.length) {

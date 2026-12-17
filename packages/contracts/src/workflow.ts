@@ -12,6 +12,12 @@ import { PullRequestRef } from "./pullRequest.ts";
 
 export const DISCUSSION_WORKFLOW = "t3.discussion";
 export const discussionProjectTag = (project: string) => `project/${project}`;
+export const DISCUSSION_ARCHIVED_TAG = "discussion/archived";
+export const DISCUSSION_PINNED_TAG = "discussion/pinned";
+export const isDiscussionArchived = (run: Pick<WorkflowRun, "tags">): boolean =>
+  run.tags?.includes(DISCUSSION_ARCHIVED_TAG) ?? false;
+export const isDiscussionPinned = (run: Pick<WorkflowRun, "tags">): boolean =>
+  run.tags?.includes(DISCUSSION_PINNED_TAG) ?? false;
 
 const question = Schema.String.check(
   Schema.isPattern(/\S/),
@@ -21,10 +27,51 @@ const discussionModel = Schema.Struct({
   model: TrimmedNonEmptyString,
   options: Schema.optionalKey(Schema.Array(ProviderOptionSelection)),
 });
-export const DiscussionParticipant = Schema.Struct({
-  name: TrimmedNonEmptyString,
+export const DiscussionSummaryModel = Schema.Struct({
   instanceId: ProviderInstanceId,
   ...discussionModel.fields,
+});
+export type DiscussionSummaryModel = typeof DiscussionSummaryModel.Type;
+export const DiscussionSummaryConfigChange = Schema.Struct({
+  summaryModel: Schema.NullOr(DiscussionSummaryModel),
+});
+export type DiscussionSummaryConfigChange = typeof DiscussionSummaryConfigChange.Type;
+export const discussionSummaryConfigStep = (seq: number) => `summary-model-${seq}`;
+const decodeSummaryChange = Schema.decodeUnknownOption(DiscussionSummaryConfigChange);
+
+interface DiscussionStep {
+  readonly name: string;
+  readonly status: string;
+  readonly result: unknown;
+}
+
+export function resolveDiscussionSummaryModel(
+  initialSummaryModel: DiscussionSummaryModel | null | undefined,
+  steps: ReadonlyArray<DiscussionStep>,
+) {
+  let summaryModel = initialSummaryModel ?? null;
+  let nextStepSeq = 0;
+  let applied = -1;
+  // Each change replaces the whole setting. Only the last valid completed write wins.
+  for (const step of steps) {
+    const match = /^summary-model-(\d+)$/.exec(step.name);
+    if (!match) continue;
+    const seq = Number(match[1]);
+    if (!Number.isSafeInteger(seq)) continue;
+    nextStepSeq = Math.max(nextStepSeq, seq + 1);
+    if (step.status !== "completed" || seq < applied) continue;
+    const change = decodeSummaryChange(step.result);
+    if (Option.isSome(change)) {
+      summaryModel = change.value.summaryModel;
+      applied = seq;
+    }
+  }
+  return { summaryModel, nextStepSeq };
+}
+
+export const DiscussionParticipant = Schema.Struct({
+  name: TrimmedNonEmptyString,
+  ...DiscussionSummaryModel.fields,
 });
 export type DiscussionParticipant = typeof DiscussionParticipant.Type;
 export const DiscussionMemberChange = Schema.Union([
@@ -38,11 +85,7 @@ const decodeMemberChange = Schema.decodeUnknownOption(DiscussionMemberChange);
 
 export function resolveDiscussionRoster(
   initialParticipants: ReadonlyArray<DiscussionParticipant>,
-  steps: ReadonlyArray<{
-    readonly name: string;
-    readonly status: string;
-    readonly result: unknown;
-  }>,
+  steps: ReadonlyArray<DiscussionStep>,
 ): {
   readonly participants: ReadonlyArray<DiscussionParticipant>;
   readonly removedMembers: ReadonlyArray<number>;
@@ -96,7 +139,7 @@ const discussionAudience = Schema.Struct({
   ),
   recipients: Schema.Array(NonNegativeInt).check(Schema.isMinLength(1)),
   automatic: Schema.Boolean,
-  autoSummarize: Schema.optionalKey(NonNegativeInt),
+  autoSummarize: Schema.optionalKey(Schema.Union([Schema.Literal(true), NonNegativeInt])),
   runtimeMode: Schema.optionalKey(RuntimeMode),
   quotes: Schema.Array(TrimmedNonEmptyString),
 });
@@ -128,7 +171,9 @@ export const DiscussionSummaryDisagreement = Schema.Struct({
 });
 export type DiscussionSummaryDisagreement = typeof DiscussionSummaryDisagreement.Type;
 export const DiscussionRoundSummary = Schema.Struct({
-  member: NonNegativeInt,
+  member: Schema.optionalKey(NonNegativeInt),
+  instanceId: Schema.optionalKey(ProviderInstanceId),
+  author: Schema.optionalKey(TrimmedNonEmptyString),
   model: TrimmedNonEmptyString,
   headline: TrimmedNonEmptyString,
   conclusions: Schema.Array(DiscussionSummaryPoint),
@@ -172,7 +217,18 @@ export const DiscussionAction = Schema.Struct({
     }),
     Schema.TaggedStruct("dequeue", {}),
     Schema.TaggedStruct("stop", {}),
-    Schema.TaggedStruct("summarize", { member: NonNegativeInt }),
+    Schema.TaggedStruct("summarize", {
+      member: Schema.optionalKey(NonNegativeInt),
+      summaryModel: Schema.optionalKey(DiscussionSummaryModel),
+    }),
+    Schema.TaggedStruct("setSummaryModel", DiscussionSummaryConfigChange.fields),
+    Schema.TaggedStruct("archive", {}),
+    Schema.TaggedStruct("unarchive", {}),
+    Schema.TaggedStruct("reopen", {}),
+    Schema.TaggedStruct("rename", { title: TrimmedNonEmptyString }),
+    Schema.TaggedStruct("pin", {}),
+    Schema.TaggedStruct("unpin", {}),
+    Schema.TaggedStruct("delete", {}),
     Schema.TaggedStruct("addMember", { participant: DiscussionParticipant }),
     Schema.TaggedStruct("removeMember", { member: NonNegativeInt }),
     Schema.TaggedStruct("restoreMember", { member: NonNegativeInt }),
@@ -187,6 +243,7 @@ export const DiscussionInput = Schema.Struct({
   mode: Schema.Literals(["host", "automatic", "chat"]),
   runtimeMode: Schema.optionalKey(RuntimeMode),
   chat: Schema.optionalKey(discussionAudience),
+  summaryModel: Schema.optionalKey(DiscussionSummaryModel),
   participants: Schema.Array(DiscussionParticipant).check(Schema.isMinLength(2)),
 });
 export type DiscussionInput = typeof DiscussionInput.Type;

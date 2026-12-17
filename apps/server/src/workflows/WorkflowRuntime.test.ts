@@ -9,9 +9,14 @@ import {
   discussionMemberStep,
   DiscussionRoundSummary,
   discussionScope,
+  discussionSummaryConfigStep,
   discussionSummaryStep,
+  isDiscussionArchived,
+  isDiscussionPinned,
   ProviderInstanceId,
   resolveDiscussionRoster,
+  resolveDiscussionSummaryModel,
+  type DiscussionSummaryModel,
   type DiscussionMessage,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -28,6 +33,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
@@ -126,7 +132,7 @@ const setup = Effect.fn("setup")(function* (
       options.wrap ? options.wrap(fileSystem) : fileSystem,
     ),
   );
-  return { fileSystem, at, directory, made, runtime: Layer.effectContext(made) };
+  return { fileSystem, at, directory, made, runtime: Layer.effectContext(made), database };
 });
 
 it.effect(
@@ -628,7 +634,7 @@ const discussionRuntime = Effect.fn("discussionRuntime")(function* (
       }),
     ),
   );
-  const { fileSystem, at, runtime } = yield* setup({
+  const { fileSystem, at, runtime, database } = yield* setup({
     store,
     agents: {
       retainMaterials: (_, materials) =>
@@ -692,7 +698,9 @@ const discussionRuntime = Effect.fn("discussionRuntime")(function* (
     );
   const end = (input: Started, reply: string, ending: AgentResult["ending"] = "completed") =>
     Deferred.succeed(turns.get(input.key)!, { ending, reply, detail: ending });
-  return { runtime, starts, settled, take, end, stopImmediately, interrupted };
+  const db = <A, E>(query: (sql: SqlClient.SqlClient) => Effect.Effect<A, E>) =>
+    Effect.flatMap(SqlClient.SqlClient, query).pipe(Effect.provide(database));
+  return { runtime, starts, settled, take, end, stopImmediately, interrupted, db };
 });
 
 it.effect(
@@ -1050,11 +1058,12 @@ it("discussion folds completed member changes in numeric order and reserves inco
     );
 });
 
-it("discussion allows automatic summaries only for a member of the follow-up audience", () => {
+it("discussion accepts automatic selection and validates explicit summary members against the audience", () => {
   const group = { ...sharedPost, visibility: "group", audience: [0, 1], automatic: true } as const;
   const problem = (message: DiscussionMessage) =>
     discussionMessageProblem(message, panel.length, () => false);
   assert.isNull(problem({ ...group, autoSummarize: 0 }));
+  assert.isNull(problem({ ...group, autoSummarize: true }));
   assert.isString(problem({ ...sharedPost, autoSummarize: 0 }));
   assert.isString(problem({ ...group, autoSummarize: 2 }));
   assert.isString(problem({ ...group, autoSummarize: panel.length }));
@@ -1125,18 +1134,23 @@ const discussionMaterials = (id: string) =>
     ],
   }) as const;
 
-const openChat = Effect.fn("openChat")(function* (message: DiscussionMessage) {
+const openChat = Effect.fn("openChat")(function* (
+  message: DiscussionMessage,
+  summaryModel?: DiscussionSummaryModel,
+  idempotencyKey = "chat",
+) {
   const workflows = yield* Workflows.Workflows;
   const { question, models: _, ...chat } = message;
   const { runId } = yield* workflows.start(
     DISCUSSION_WORKFLOW,
-    { ...discussionInput, question, mode: "chat", chat },
-    { idempotencyKey: "chat" },
+    { ...discussionInput, question, mode: "chat", chat, ...(summaryModel ? { summaryModel } : {}) },
+    { idempotencyKey },
   );
   const update = (turn: number, action: DiscussionAction["action"]) =>
     workflows.updateDiscussion(DiscussionAction.make({ runId, turn, action }));
   return {
     runId,
+    update,
     ready: (turn: number) => workflows.waitFor(runId, (row) => row.detail === `message-${turn}`),
     send: (turn: number, message: DiscussionMessage, id = String(turn), interrupt = false) =>
       update(turn, { _tag: "send", id, message, ...(interrupt ? { interrupt } : {}) }),
@@ -1148,6 +1162,349 @@ const openChat = Effect.fn("openChat")(function* (message: DiscussionMessage) {
     cancel: workflows.cancel(runId),
   };
 });
+
+const summaryModel = {
+  instanceId: ProviderInstanceId.make("editor"),
+  model: "merge",
+  options: [{ id: "reasoning", value: "medium" }],
+};
+
+it("discussion replays only completed summary configuration and reserves unfinished sequence numbers", () => {
+  const change = (seq: number, result: unknown, status = "completed") => ({
+    name: discussionSummaryConfigStep(seq),
+    result,
+    status,
+  });
+  assert.deepStrictEqual(
+    resolveDiscussionSummaryModel(summaryModel, [
+      change(10, { summaryModel: null }),
+      change(2, { summaryModel }),
+      change(11, {}),
+      change(13, { summaryModel }, "running"),
+    ]),
+    { summaryModel: null, nextStepSeq: 14 },
+  );
+});
+
+it.effect(
+  "discussion switches summary models during replies, snapshots automatic turns and clears back to active speakers after restart",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, end } = yield* discussionRuntime();
+      const post = {
+        ...sharedPost,
+        automatic: true,
+        recipients: [0],
+        followUps: 1,
+        autoSummarize: true,
+      } as const;
+      const second = { ...summaryModel, model: "review" };
+      const saved = yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const { runId, update, send, ready } = yield* openChat(post, summaryModel);
+        yield* end(yield* Queue.take(starts), "one");
+        yield* end(yield* Queue.take(starts), "two");
+        const first = yield* Queue.take(starts);
+        assert.deepStrictEqual(first.model, summaryModel);
+        assert.isUndefined(first.launch?.workspace);
+        assert.equal(first.launch?.runtimeMode, "approval-required");
+        yield* end(first, "initial summary");
+        yield* ready(1);
+        yield* send(1, { ...post, question: "change while running" });
+        const speaker = yield* Queue.take(starts);
+        yield* update(1, { _tag: "setSummaryModel", summaryModel: second });
+        yield* end(speaker, "third");
+        yield* end(yield* Queue.take(starts), "fourth");
+        const changed = yield* Queue.take(starts);
+        assert.deepStrictEqual(changed.model, second);
+        yield* update(1, { _tag: "setSummaryModel", summaryModel });
+        yield* end(changed, "changed summary");
+        yield* ready(2);
+        const { steps } = yield* workflows.get(runId);
+        const card = yield* decodeSummary(steps.find((step) => step.name === "summary-1")?.result);
+        assert.isUndefined(card.member);
+        assert.equal(card.instanceId, second.instanceId);
+        assert.equal(card.author, second.model);
+        assert.equal(card.model, second.model);
+        return steps;
+      }).pipe(Effect.provide(runtime), Effect.scoped);
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const { runId, update, ready, send, remove, cancel } = yield* openChat(post, summaryModel);
+        yield* ready(2);
+        assert.deepStrictEqual((yield* workflows.get(runId)).steps, saved);
+        const checkManual = Effect.fn("checkManual")(function* (
+          action: Extract<DiscussionAction["action"], { _tag: "summarize" }>,
+          expected: DiscussionSummaryModel,
+        ) {
+          yield* update(0, action);
+          const summary = yield* Queue.take(starts);
+          assert.equal(summary.origin.step, "summary-0");
+          assert.deepStrictEqual(summary.model, expected);
+          yield* end(summary, "manual");
+          yield* workflows.watch.pipe(
+            Stream.mapEffect(() => workflows.get(runId)),
+            Stream.filter(({ steps }) =>
+              steps.some((step) => step.name === "summary-0" && step.status === "completed"),
+            ),
+            Stream.runHead,
+          );
+        });
+        yield* checkManual({ _tag: "summarize" }, summaryModel);
+        yield* checkManual({ _tag: "summarize", summaryModel: second, member: 0 }, second);
+        yield* checkManual(
+          { _tag: "summarize", member: 2 },
+          { instanceId: panel[2]!.instanceId, model: "c" },
+        );
+        yield* update(2, { _tag: "setSummaryModel", summaryModel: null });
+        yield* checkManual({ _tag: "summarize" }, { instanceId: panel[1]!.instanceId, model: "b" });
+        yield* remove(2, 1);
+        yield* checkManual({ _tag: "summarize" }, { instanceId: panel[0]!.instanceId, model: "a" });
+        yield* send(2, { ...post, question: "fallback" });
+        yield* end(yield* Queue.take(starts), "last real speaker");
+        yield* end(yield* Queue.take(starts), " [[PASS]] ");
+        const fallback = yield* Queue.take(starts);
+        assert.deepStrictEqual(fallback.model, { instanceId: "codex", model: "a" });
+        yield* end(fallback, "host notes");
+        yield* ready(3);
+        const { steps } = yield* workflows.get(runId);
+        assert.deepStrictEqual(resolveDiscussionSummaryModel(summaryModel, steps), {
+          summaryModel: null,
+          nextStepSeq: 3,
+        });
+        assert.equal(
+          (yield* decodeSummary(steps.find((step) => step.name === "summary-2")?.result)).member,
+          0,
+        );
+        yield* cancel;
+      }).pipe(Effect.provide(runtime), Effect.scoped);
+    }).pipe(
+      Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      Effect.provide(NodeServices.layer),
+      Effect.scoped,
+    ),
+);
+
+it.effect(
+  "discussion archives the running turn and queued mail, unarchives on send and preserves title and pin across restart",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, end, interrupted, stopImmediately } = yield* discussionRuntime();
+      const post = { ...sharedPost, recipients: [0] };
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const { runId, update, ready, send } = yield* openChat(post);
+        const running = yield* Queue.take(starts);
+        stopImmediately.add(running.key);
+        yield* update(0, { _tag: "pin" });
+        yield* send(1, { ...post, question: "queued" });
+        yield* update(99, { _tag: "archive" });
+        yield* update(99, { _tag: "archive" });
+        yield* ready(1);
+        const archived = yield* workflows.get(runId);
+        assert.isTrue(interrupted.has(running.key));
+        assert.isNull(archived.run.endedAt);
+        assert.isTrue(isDiscussionArchived(archived.run));
+        assert.isFalse(isDiscussionPinned(archived.run));
+        assert.isUndefined(archived.queuedDiscussion);
+        yield* update(0, { _tag: "rename", title: "  Saved room  " });
+        yield* update(0, { _tag: "unarchive" });
+        assert.isFalse(isDiscussionArchived((yield* workflows.get(runId)).run));
+        yield* update(0, { _tag: "archive" });
+        yield* send(1, { ...post, question: "new message" }, "new");
+        const next = yield* Queue.take(starts);
+        assert.include(next.prompt, "new message");
+        assert.notInclude(next.prompt, "queued");
+        yield* end(next, "ok");
+        assert.isFalse(isDiscussionArchived(yield* ready(2)));
+        yield* update(0, { _tag: "archive" });
+        yield* update(0, { _tag: "pin" });
+      }).pipe(Effect.provide(runtime), Effect.scoped);
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const { runId, update, ready, cancel } = yield* openChat(post);
+        const saved = yield* ready(2);
+        assert.isTrue(isDiscussionPinned(saved));
+        assert.isFalse(isDiscussionArchived(saved));
+        assert.equal(saved.title, "Saved room");
+        yield* update(0, { _tag: "unpin" });
+        assert.deepStrictEqual((yield* workflows.get(runId)).run.tags, ["project/project"]);
+        yield* cancel;
+      }).pipe(Effect.provide(runtime), Effect.scoped);
+    }).pipe(
+      Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      Effect.provide(NodeServices.layer),
+      Effect.scoped,
+    ),
+);
+
+it.effect(
+  "discussion reopens cancelled chat at the next wait without relaunching old replies or losing history",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, end } = yield* discussionRuntime();
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const { runId, ready, send, update, add, cancel } = yield* openChat({
+          ...sharedPost,
+          recipients: [0],
+        });
+        yield* end(yield* Queue.take(starts), "original answer");
+        yield* ready(1);
+        yield* add(1);
+        const post = {
+          ...sharedPost,
+          models: [...sharedPost.models, { model: "d" }],
+          recipients: [3],
+        };
+        yield* send(1, { ...post, question: "second" });
+        const joined = yield* Queue.take(starts);
+        yield* end(joined, "new member");
+        yield* ready(2);
+        yield* update(2, { _tag: "setSummaryModel", summaryModel });
+        yield* update(2, { _tag: "pin" });
+        yield* cancel;
+        yield* update(0, { _tag: "rename", title: "Reopen me" });
+        yield* update(0, { _tag: "reopen" });
+        const run = yield* ready(2);
+        assert.isNull(run.endedAt);
+        assert.equal(run.title, "Reopen me");
+        assert.isTrue(isDiscussionPinned(run));
+        assert.equal(run.status, "waiting");
+        const { steps } = yield* workflows.get(runId);
+        assert.equal(
+          resolveDiscussionSummaryModel(undefined, steps).summaryModel?.model,
+          summaryModel.model,
+        );
+        assert.equal(resolveDiscussionRoster(panel, steps).participants.length, 4);
+        yield* send(2, { ...post, question: "after reopen" });
+        const current = yield* Queue.take(starts);
+        assert.equal(current.origin.step, "reply-2-0-3");
+        assert.equal(current.thread, joined.origin.step);
+        assert.include(current.prompt, "after reopen");
+        assert.notInclude(current.prompt, "original answer");
+        yield* end(current, "still here");
+        yield* ready(3);
+        yield* update(0, { _tag: "archive" });
+        yield* cancel;
+        yield* update(0, { _tag: "reopen" });
+        assert.isFalse(isDiscussionArchived(yield* ready(3)));
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "discussion survives journal pruning, reopening an interrupted turn and another server restart",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, end, db } = yield* discussionRuntime();
+      const post = { ...sharedPost, recipients: [0] };
+      const runId = yield* Effect.gen(function* () {
+        const { runId, send, ready, cancel } = yield* openChat(post);
+        yield* end(yield* Queue.take(starts), "keep this");
+        yield* ready(1);
+        yield* send(1, { ...post, question: "interrupted" });
+        yield* Queue.take(starts);
+        yield* send(2, { ...post, question: "discard this" });
+        yield* cancel;
+        return runId;
+      }).pipe(Effect.provide(runtime), Effect.scoped);
+      yield* db(
+        (sql) => sql`UPDATE workflow_runs SET ended_at = '1969-01-01' WHERE run_id = ${runId}`,
+      );
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        yield* workflows.sweep;
+        assert.isEmpty(
+          yield* db((sql) => sql`SELECT 1 FROM cluster_messages WHERE entity_id = ${runId}`),
+        );
+        const { update, ready } = yield* openChat(post);
+        yield* update(0, { _tag: "reopen" });
+        yield* ready(2);
+      }).pipe(Effect.provide(runtime), Effect.scoped);
+      yield* Effect.gen(function* () {
+        const { send, ready, update } = yield* openChat(post);
+        yield* send(2, { ...post, recipients: [1], question: "fresh" }, "fresh");
+        const reply = yield* Queue.take(starts);
+        assert.equal(reply.origin.step, "reply-2-0-1");
+        assert.include(reply.prompt, "keep this");
+        assert.notInclude(reply.prompt, "discard this");
+        yield* end(reply, "done");
+        yield* ready(3);
+        yield* update(0, { _tag: "delete" });
+        assert.isEmpty(
+          yield* db(
+            (sql) => sql`SELECT 1 FROM cluster_messages WHERE entity_type LIKE 'Workflow/%'`,
+          ),
+        );
+      }).pipe(Effect.provide(runtime), Effect.scoped);
+    }).pipe(
+      Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      Effect.provide(NodeServices.layer),
+      Effect.scoped,
+    ),
+);
+
+it.effect(
+  "discussion deletes active, archived and ended runs while preserving other workflows",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, end, interrupted, db } = yield* discussionRuntime();
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const other = yield* workflows.start("hold", {}, { idempotencyKey: "other" });
+        yield* workflows.waitFor(other.runId, (run) => run.status === "waiting");
+        yield* Effect.flip(
+          workflows.updateDiscussion({ runId: other.runId, turn: 0, action: { _tag: "delete" } }),
+        );
+        for (const state of ["active", "archived", "ended"]) {
+          const { runId, update, send, ready, cancel } = yield* openChat(
+            { ...sharedPost, recipients: [0] },
+            undefined,
+            state,
+          );
+          const first = yield* Queue.take(starts);
+          if (state === "active") yield* send(1, sharedPost);
+          else {
+            yield* end(first, "answer");
+            yield* ready(1);
+            if (state === "archived") yield* update(0, { _tag: "archive" });
+            else yield* cancel;
+          }
+          yield* update(0, { _tag: "delete" });
+          if (state === "active") assert.isTrue(interrupted.has(first.key));
+          assert.equal((yield* Effect.flip(workflows.get(runId)))._tag, "WorkflowRunNotFoundError");
+          assert.isEmpty(
+            yield* db(
+              (sql) => sql`
+            SELECT 1 FROM workflow_steps WHERE run_id = ${runId}
+            UNION ALL SELECT 1 FROM workflow_waits WHERE run_id = ${runId}
+            UNION ALL SELECT 1 FROM workflow_marks WHERE run_id = ${runId}
+            UNION ALL SELECT 1 FROM workflow_pool_places WHERE run_id = ${runId}
+            UNION ALL SELECT 1 FROM workflow_run_references WHERE run_id = ${runId}
+            UNION ALL SELECT 1 FROM workflow_run_result_previews WHERE run_id = ${runId}
+            UNION ALL SELECT 1 FROM workflow_mail WHERE json_extract(address, '$[1]') = ${runId}
+            UNION ALL SELECT 1 FROM cluster_messages WHERE entity_id = ${runId}
+          `,
+            ),
+          );
+          assert.deepStrictEqual(
+            (yield* workflows.list()).map((run) => run.runId),
+            [other.runId],
+          );
+        }
+        yield* workflows.cancel(other.runId);
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
 
 it.effect(
   "discussion excludes removed members and restores their public cursor and private thread",
@@ -1258,7 +1615,12 @@ it.effect(
         yield* end(yield* Queue.take(starts), "secret for zero");
         yield* ready(6);
         yield* restore(6, 2);
-        yield* Effect.flip(summarize(2, 2));
+        yield* Effect.flip(summarize(3, 2));
+        yield* summarize(2, 2);
+        const restored = yield* Queue.take(starts);
+        assert.include(restored.prompt, "missed public");
+        assert.notInclude(restored.prompt, "subgroup");
+        yield* end(restored, "public summary");
         yield* send(6, { ...sharedPost, question: "welcome back", recipients: [2] });
         const back = yield* Queue.take(starts);
         assert.equal(back.thread, first.origin.step);
@@ -1405,7 +1767,13 @@ it.effect(
         yield* Effect.flip(send(5, next));
         yield* Effect.flip(summarize(4, 3));
         yield* restore(5, 3);
-        yield* Effect.flip(summarize(0, 3));
+        yield* summarize(0, 3);
+        const earlier = yield* Queue.take(starts);
+        assert.deepStrictEqual(earlier.model, {
+          instanceId: newcomer.instanceId,
+          model: newcomer.model,
+        });
+        yield* end(earlier, "earlier public summary");
         yield* summarize(4, 3);
         const manual = yield* Queue.take(starts);
         assert.deepStrictEqual(manual.model, saved.automatic.model);
@@ -1488,6 +1856,8 @@ it.effect(
         assert.deepStrictEqual(yield* decodeSummary(completed.result), {
           ...card,
           member: 1,
+          instanceId: panel[1]!.instanceId,
+          author: "AGY",
           model: "b",
         });
         yield* send(1, {
@@ -1653,6 +2023,8 @@ it.effect(
         assert.equal(replaced?.attempts, 2);
         assert.deepStrictEqual(yield* decodeSummary(replaced?.result), {
           member: 1,
+          instanceId: panel[1]!.instanceId,
+          author: "AGY",
           model: "b",
           headline: "replacement",
           conclusions: [],

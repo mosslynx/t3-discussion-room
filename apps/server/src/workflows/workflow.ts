@@ -1102,7 +1102,11 @@ const Outcome = Schema.Struct({
 
 export const engineWorkflow = (definition: WorkflowDefinition) =>
   Workflow.make(engineTag(definition), {
-    payload: { idempotencyKey: Schema.String, input: Schema.Json },
+    payload: {
+      idempotencyKey: Schema.String,
+      input: Schema.Json,
+      discussionRunId: Schema.optionalKey(Schema.String),
+    },
     idempotencyKey: (payload) => payload.idempotencyKey,
     success: Outcome,
     error: Schema.Union([StepFailed, WorkflowStop]),
@@ -1115,23 +1119,25 @@ export const layerDefinition = (definition: WorkflowDefinition, engine: EngineWo
   const decodePayload = Schema.decodeEffect(payloadCodec);
   const returnsCodec = Schema.toCodecJson(definition.returns);
   const encodeResult = Schema.encodeUnknownEffect(returnsCodec);
-  return engine.toLayer((payload, runId) =>
-    Effect.gen(function* () {
+  return engine.toLayer((payload, executionId) => {
+    const runId = payload.discussionRunId ?? executionId;
+    return Effect.gen(function* () {
       const store = yield* WorkflowStore.WorkflowStore;
       const keyValues = yield* KeyValues;
       const link = yield* EngineLink;
       const forge = Option.getOrElse(yield* Effect.serviceOption(WorkflowForge), () => unavailable);
-      yield* Activity.make({
-        name: "run/begin",
-        execute: store.runStarted({
-          runId,
-          workflow: definition.name,
-          version: definition.version,
-          engineTag: engineTag(definition),
-          idempotencyKey: payload.idempotencyKey,
-          input: payload.input,
-        }),
-      });
+      if (!payload.discussionRunId)
+        yield* Activity.make({
+          name: "run/begin",
+          execute: store.runStarted({
+            runId,
+            workflow: definition.name,
+            version: definition.version,
+            engineTag: engineTag(definition),
+            idempotencyKey: payload.idempotencyKey,
+            input: payload.input,
+          }),
+        });
       const currentRun = yield* store.run(runId);
       if (currentRun === undefined || currentRun.status === "cancelled") {
         return { outcome: "stopped" as const, value: null };
@@ -1240,6 +1246,6 @@ export const layerDefinition = (definition: WorkflowDefinition, engine: EngineWo
               if (link.current !== undefined) yield* link.current.placesFreed;
             }),
       ),
-    ),
-  );
+    );
+  });
 };

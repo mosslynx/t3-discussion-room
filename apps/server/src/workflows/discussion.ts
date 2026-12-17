@@ -12,6 +12,7 @@ import {
   discussionProjectTag,
   discussionReplyStep,
   discussionSummaryStep,
+  DiscussionSummaryModel,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   type RuntimeMode,
 } from "@t3tools/contracts";
@@ -26,11 +27,13 @@ import {
 } from "./discussionMessage.ts";
 import {
   discussionSummaryAgent,
+  discussionSummaryTarget,
   type DiscussionSummaryReply,
   isSummaryReply,
   parseDiscussionSummaryResult,
 } from "./discussionSummary.ts";
-import { RunContext, stop, tags, title, wait, workflow } from "./workflow.ts";
+import { RunContext, stop, wait, workflow } from "./workflow.ts";
+import { jsonValue, type StepRow } from "./WorkflowStore.ts";
 import { agent, ask, type AgentThread, summarizeDiscussion } from "./workflowAgent.ts";
 
 const round = Schema.Array(
@@ -48,10 +51,18 @@ export const discussion = workflow(
     payload: DiscussionInput,
     returns: Schema.Struct({ question: Schema.String, first: round, second: round }),
   },
-  ({ project, baseRef, question, mode, runtimeMode, participants, chat }) =>
+  ({ project, baseRef, question, mode, runtimeMode, participants, chat, summaryModel }) =>
     Effect.gen(function* () {
-      yield* tags([discussionProjectTag(project)]);
-      yield* title(discussionTitle(question));
+      const run = yield* RunContext;
+      const replayUntil = yield* Activity.make({
+        name: "discussion/start",
+        success: Schema.Number,
+        execute: run.store.discussionStarted(
+          run.runId,
+          discussionTitle(question),
+          discussionProjectTag(project),
+        ),
+      });
       if (
         new Set(participants.map(({ name }) => name.toLowerCase())).size !== participants.length
       ) {
@@ -71,6 +82,8 @@ export const discussion = workflow(
               ...(options ? { options } : {}),
             })),
           },
+          replayUntil,
+          summaryModel,
           runtimeMode,
         );
         return { question, first: [], second: [] };
@@ -167,6 +180,7 @@ export const discussion = workflow(
 );
 
 const isMaterials = Schema.is(DiscussionMaterials);
+const decodeMessage = Schema.decodeOption(Schema.fromJsonString(DiscussionMessage));
 
 interface Spoken {
   readonly author: string;
@@ -207,13 +221,37 @@ function combineMaterials(parts: readonly DiscussionMaterials[]): DiscussionMate
   };
 }
 
+function recordedReply(step: StepRow | undefined) {
+  const thread = step?.thread_id
+    ? {
+        threadId: step.thread_id,
+        ...(step.turn_id ? { turnId: step.turn_id } : {}),
+        ...(step.environment_id ? { environment: step.environment_id } : {}),
+      }
+    : undefined;
+  const value = step?.result_json ? jsonValue(step.result_json) : null;
+  if (step?.status === "completed" && thread && typeof value === "string")
+    return { outcome: "done" as const, thread, value };
+  return { outcome: "failed" as const, stopped: true, thread };
+}
+
 const conversation = Effect.fn("Discussion.conversation")(function* (
   project: string,
   baseRef: string,
   initialMembers: DiscussionInput["participants"],
   first: DiscussionMessage,
+  replayUntil: number,
+  initialSummaryModel: DiscussionSummaryModel | undefined,
   defaultRuntimeMode?: RuntimeMode,
 ) {
+  const run = yield* RunContext;
+  // Reopening starts a fresh journal. Only immutable messages and replies before its
+  // boundary can supply history, including when the original journal was already pruned.
+  const recorded = new Map(
+    replayUntil
+      ? (yield* run.store.steps(run.runId)).map((step) => [step.name, step] as const)
+      : [],
+  );
   // Rebuilt from journaled turns on replay. A private thread never serves public or independent turns.
   const threads = new Map<string, DiscussionBranch>();
   const history: { scope: string; entry: Spoken }[] = [];
@@ -389,29 +427,32 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
           "The discussion exceeds the input limit. No message in this round was sent.",
         );
       }
-      const replies = yield* Effect.forEach(
-        plans,
-        ({ current, name, member, prompt, forkFrom, forkFallback }) => {
-          const participant = turnMembers[member]!;
-          const model = { instanceId: participant.instanceId, ...models[member]! };
-          return agent.try(name, {
-            ...prompt,
-            model,
-            runtimeMode: turnRuntimeMode,
-            timeout: "10 minutes",
-            ...(current
-              ? { thread: current.thread, freshContext: isolated }
-              : {
-                  ...(forkFrom && forkFallback ? { forkFrom, forkFallback } : {}),
-                  title: `Discussion · ${participant.name} · ${visibility}`,
-                  project,
-                  workspace: { type: "worktree", baseRef },
-                  discussion: true,
-                }),
-          });
-        },
-        { concurrency: plans.length },
-      );
+      const replies =
+        turn < replayUntil
+          ? plans.map(({ name }) => recordedReply(recorded.get(name)))
+          : yield* Effect.forEach(
+              plans,
+              ({ current, name, member, prompt, forkFrom, forkFallback }) => {
+                const participant = turnMembers[member]!;
+                const model = { instanceId: participant.instanceId, ...models[member]! };
+                return agent.try(name, {
+                  ...prompt,
+                  model,
+                  runtimeMode: turnRuntimeMode,
+                  timeout: "10 minutes",
+                  ...(current
+                    ? { thread: current.thread, freshContext: isolated }
+                    : {
+                        ...(forkFrom && forkFallback ? { forkFrom, forkFallback } : {}),
+                        title: `Discussion · ${participant.name} · ${visibility}`,
+                        project,
+                        workspace: { type: "worktree", baseRef },
+                        discussion: true,
+                      }),
+                });
+              },
+              { concurrency: plans.length },
+            );
       const through = history.length;
       nextMention = undefined;
       let complete = true;
@@ -478,9 +519,21 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
       const previous = audience.indexOf(speakers.at(-1)!);
       speakers = [nextMention ?? audience[(previous + 1) % audience.length]!];
     }
-    const member = message.autoSummarize;
-    if (message.automatic && member !== undefined && !stopped && summaryReplies.length) {
-      const run = yield* RunContext;
+    if (turn + 1 < replayUntil) {
+      const saved = recorded.get(discussionMessageStep(turn + 1));
+      const decoded = saved?.result_json ? decodeMessage(saved.result_json) : Option.none();
+      if (Option.isNone(decoded)) return yield* stop("This discussion is missing a message.");
+      message = decoded.value;
+      continue;
+    }
+    const choice = message.autoSummarize;
+    if (
+      turn >= replayUntil &&
+      message.automatic &&
+      choice !== undefined &&
+      !stopped &&
+      summaryReplies.length
+    ) {
       const name = discussionSummaryStep(turn);
       // A stop can land between speakers, or while the last reply is being committed.
       const skipped = yield* Activity.make({
@@ -489,16 +542,35 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
         execute: run.store.marked(run.runId, discussionStopKey(turn)),
       });
       if (!skipped) {
-        const options = discussionSummaryAgent(
-          project,
-          turnMembers,
+        const selected =
+          choice === true
+            ? yield* Activity.make({
+                name: `${name}/model`,
+                success: Schema.NullOr(DiscussionSummaryModel),
+                execute: Effect.map(
+                  run.store.discussionSummaryConfig(run.runId, initialSummaryModel),
+                  (config) => config.summaryModel,
+                ),
+              })
+            : choice;
+        const target = discussionSummaryTarget(
           message,
-          member,
+          turnMembers,
+          turnRemoved,
           summaryReplies,
+          selected,
         );
-        yield* summarizeDiscussion(name, { ...options, timeout: "10 minutes" }, (reply) =>
-          parseDiscussionSummaryResult(reply, { member, model: options.model.model }),
-        );
+        if (target) {
+          const { by, ...options } = discussionSummaryAgent(
+            project,
+            question,
+            target,
+            summaryReplies,
+          );
+          yield* summarizeDiscussion(name, { ...options, timeout: "10 minutes" }, (reply) =>
+            parseDiscussionSummaryResult(reply, by),
+          );
+        }
       }
     }
     const next = yield* wait(discussionMessageStep(turn + 1), { returns: DiscussionMessage });

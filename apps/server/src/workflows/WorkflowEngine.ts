@@ -32,7 +32,10 @@ import { DurableDeferred, WorkflowEngine } from "effect/workflow";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import {
   DEFAULT_WORKFLOW_SKIPPED_RUNS_KEPT,
+  DISCUSSION_ARCHIVED_TAG,
+  DISCUSSION_PINNED_TAG,
   DISCUSSION_WORKFLOW,
+  type DiscussionAction,
   discussionAudienceOf,
   DiscussionInput,
   type DiscussionMaterials,
@@ -40,7 +43,10 @@ import {
   discussionMemberStep,
   DiscussionMessage,
   discussionMessageStep,
+  discussionSummaryConfigStep,
   discussionSummaryStep,
+  isDiscussionArchived,
+  isDiscussionPinned,
   resolveDiscussionRoster,
   type PullRequestListCursors,
   type WorkflowRunProgress,
@@ -52,6 +58,7 @@ import { checkOutput, rejectionText } from "../orchestration-v2/runOutput.ts";
 import { discussionMessageProblem, discussionStopKey } from "./discussionMessage.ts";
 import {
   discussionSummaryAgent,
+  discussionSummaryTarget,
   type DiscussionSummaryReply,
   isSummaryReply,
   parseDiscussionSummaryResult,
@@ -147,6 +154,16 @@ const decodeDiscussionMessage = Schema.decodeUnknownOption(
   Schema.fromJsonString(DiscussionMessage),
 );
 const encodeDiscussionMessage = Schema.encodeSync(Schema.toCodecJson(DiscussionMessage));
+const nextDiscussionTurn = (steps: ReadonlyArray<WorkflowStore.StepRow>) => {
+  // Turn zero comes from the run input, before the first message wait.
+  let turn = 1;
+  for (const step of steps) {
+    if (step.kind !== "wait" || step.status !== "completed" || !step.result_json) continue;
+    const match = /^message-(\d+)$/.exec(step.name);
+    if (match) turn = Math.max(turn, Number(match[1]) + 1);
+  }
+  return turn;
+};
 const discussionRoster = (input: DiscussionInput, steps: ReadonlyArray<WorkflowStore.StepRow>) =>
   resolveDiscussionRoster(
     input.participants,
@@ -194,11 +211,13 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     },
   });
   const scope = yield* Scope.Scope;
+  const discussionUpdates = yield* KeyedLock.make<string>();
   const agents = yield* WorkflowAgents;
   const stopTurn = plain(agents.interrupt);
   const random = yield* SecureRandom.SecureRandom;
   const digest = yield* Digest.Digest;
   const context = yield* Effect.context<WorkflowEngine.WorkflowEngine>();
+  const runner = yield* WorkflowEngine.WorkflowEngine;
   // The engine keeps 64-bit ids, which this SQLite client only reads when asked for BigInts.
   // Callers keep their own span annotations, so a user's start or cancel is not marked routine.
   const withEngine = <A, E>(effect: Effect.Effect<A, E, WorkflowEngine.WorkflowEngine>) =>
@@ -296,6 +315,16 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   // Agent turns being watched now, by run and wait. The fibers live in the engine's scope, so a
   // reload stops them at once and the next engine picks the turns up from their open waits.
   const watchingTurns = new Set<string>();
+  const turnTasks = new Map<string, Set<Fiber.Fiber<void>>>();
+  const trackTurnTask = (runId: string, fiber: Fiber.Fiber<void>) => {
+    const tasks = turnTasks.get(runId) ?? new Set();
+    turnTasks.set(runId, tasks);
+    tasks.add(fiber);
+    fiber.addObserver(() => {
+      tasks.delete(fiber);
+      if (tasks.size === 0) turnTasks.delete(runId);
+    });
+  };
   const seeTurn = Effect.fn("WorkflowEngine.seeTurn")(function* (wait: WorkflowStore.WaitRow) {
     const id = `${wait.run_id}/${wait.name}`;
     // Taken before the first yield: the wait's own step and the sweep can both ask at once.
@@ -308,7 +337,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       watchingTurns.delete(id);
       return;
     }
-    yield* settleTurn(watch.value).pipe(
+    const fiber = yield* settleTurn(watch.value).pipe(
       Effect.flatMap(encodeTurnEnd),
       Effect.catch((error) => encodeTurnEnd({ lost: text(error) })),
       Effect.flatMap(
@@ -330,24 +359,41 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       Effect.ensuring(Effect.sync(() => watchingTurns.delete(id))),
       Effect.forkIn(scope),
     );
+    trackTurnTask(wait.run_id, fiber);
   });
   const watchTurn = Effect.fn("WorkflowEngine.watchTurn")(function* (runId: string, name: string) {
     const wait = yield* store.waitAt({ runId, wait: name });
     if (wait !== undefined) yield* seeTurn(wait);
   });
 
-  // A start cut off between its row and the engine left a run nothing executes. Executing one
-  // the engine has is a no-op.
-  const dispatch = (row: WorkflowStore.RunRow) => {
+  // The cluster caches interrupts by execution ID beyond journal deletion. Each
+  // reopen needs a new execution, while clients and step keys keep the original ID.
+  const executionOf = (row: Pick<WorkflowStore.RunRow, "run_id" | "engine_tag">) =>
+    definitionByTag.get(row.engine_tag)?.name === DISCUSSION_WORKFLOW
+      ? store.discussionExecutionId(row.run_id)
+      : Effect.succeed(row.run_id);
+  const executionOptions = (row: WorkflowStore.RunRow, executionId: string) => ({
+    executionId,
+    payload: {
+      idempotencyKey: row.idempotency_key,
+      input: WorkflowStore.jsonValue(row.input_json!),
+      ...(executionId === row.run_id ? {} : { discussionRunId: row.run_id }),
+    },
+  });
+  const dispatch = Effect.fn("WorkflowEngine.dispatch")(function* (row: WorkflowStore.RunRow) {
     const engine = byTag.get(row.engine_tag);
-    if (engine === undefined || row.input_json === null) return Effect.void;
-    return withEngine(
-      engine.execute(
-        { idempotencyKey: row.idempotency_key, input: WorkflowStore.jsonValue(row.input_json) },
-        { discard: true },
-      ),
-    );
-  };
+    if (engine === undefined || row.input_json === null) return;
+    const executionId = yield* executionOf(row);
+    if (executionId === row.run_id) {
+      yield* withEngine(
+        engine.execute(executionOptions(row, executionId).payload, { discard: true }),
+      );
+    } else {
+      yield* withEngine(
+        runner.execute(engine, { ...executionOptions(row, executionId), discard: true }),
+      ).pipe(Effect.orDie);
+    }
+  });
   const dispatched = new Set<string>();
   const handingOver = new Map<string, Deferred.Deferred<void>>();
   // A cancel's interrupt finds nothing the engine has not got yet, so a cancel waits for a
@@ -895,14 +941,15 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       }
       // The step marks its run paused from inside the engine, a moment before the engine records
       // the failure. Resuming in that moment would do nothing, so the record is waited for.
-      yield* withEngine(engine.poll(runId)).pipe(
+      const executionId = yield* executionOf(row);
+      yield* withEngine(engine.poll(executionId)).pipe(
         Effect.repeat({
           until: (result) => Option.isSome(result) && result.value._tag === "Suspended",
           schedule: Schedule.spaced(RESUME_LOOK_EVERY),
           times: RESUME_LOOKS,
         }),
       );
-      yield* withEngine(engine.resume(runId));
+      yield* withEngine(engine.resume(executionId));
       yield* store.runUnheld(runId);
       return true;
     }).pipe(Effect.ensuring(Effect.sync(() => releaseResuming(runId))));
@@ -921,7 +968,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     if (engine === undefined) return;
     // Resumed already, and held back until it has its places again or its engine is resumed.
     if (yield* store.placesPending(row.run_id)) return;
-    const result = yield* withEngine(engine.poll(row.run_id));
+    const result = yield* withEngine(engine.poll(yield* executionOf(row)));
     if (resuming.has(row.run_id)) return;
     // No result may be a start cut off before the engine got it: once a process is enough,
     // but a dispatch that failed is tried again by the next sweep.
@@ -987,27 +1034,38 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     }).pipe(Effect.ensuring(Effect.sync(() => ending.delete(row.run_id))));
   });
 
+  const clearJournal = Effect.fn("WorkflowEngine.clearJournal")(function* (
+    row: Pick<WorkflowStore.RunRow, "run_id" | "engine_tag">,
+  ) {
+    if (Option.isNone(messages) || Option.isNone(sharding)) return;
+    const entityId = EntityId.make(yield* executionOf(row));
+    const shardId = sharding.value.getShardId(entityId, "default");
+    // Its sleeps are entities of their own under the same id.
+    for (const type of [`Workflow/${row.engine_tag}`, "Workflow/-/DurableClock"]) {
+      yield* messages.value.clearAddress(
+        EntityAddress.make({ shardId, entityType: EntityType.make(type), entityId }),
+      );
+    }
+  });
   const prune = Effect.fn("WorkflowEngine.prune")(function* (at: DateTime.Utc) {
     if (Option.isNone(messages) || Option.isNone(sharding)) return;
     const before = DateTime.formatIso(DateTime.subtractDuration(at, PRUNE_AFTER));
     for (const row of yield* store.prunable(before, PRUNE_BATCH)) {
-      const entityId = EntityId.make(row.run_id);
-      const shardId = sharding.value.getShardId(entityId, "default");
-      // Its sleeps are entities of their own under the same id.
-      yield* Effect.forEach(
-        [`Workflow/${row.engine_tag}`, "Workflow/-/DurableClock"],
-        (type) =>
-          messages.value.clearAddress(
-            EntityAddress.make({ shardId, entityType: EntityType.make(type), entityId }),
-          ),
-        { discard: true },
-      ).pipe(
+      const pruneRun = clearJournal(row).pipe(
         Effect.andThen(store.enginePruned(row.run_id)),
         // Left unmarked, so the next sweep tries it again.
         Effect.catchCause((cause) =>
           Effect.logWarning("Could not prune a workflow run's engine journal", cause),
         ),
       );
+      if (definitionByTag.get(row.engine_tag)?.name === DISCUSSION_WORKFLOW) {
+        yield* discussionUpdates.withLock(
+          row.run_id,
+          Effect.gen(function* () {
+            if ((yield* store.run(row.run_id))?.ended_at) yield* pruneRun;
+          }),
+        );
+      } else yield* pruneRun;
     }
     const kept = yield* Option.match(settings, {
       onNone: () => Effect.succeed(DEFAULT_WORKFLOW_SKIPPED_RUNS_KEPT),
@@ -1396,6 +1454,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   const stopDiscussionTurn = Effect.fn("Workflows.stopDiscussionTurn")(function* (
     runId: string,
     turn: number,
+    ifRunning = false,
   ) {
     const active = yield* store.runningThreads(runId);
     const prefix = `reply-${turn}-`;
@@ -1408,6 +1467,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           (step) => step.name === discussionMessageStep(turn) && step.status === "completed",
         );
       if (!accepted || steps.some((step) => step.name === discussionMessageStep(turn + 1))) {
+        if (ifRunning) return;
         return yield* new WorkflowInputError({ problem: "This turn is not running." });
       }
     }
@@ -1432,13 +1492,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     runId: string,
     steps: ReadonlyArray<WorkflowStore.StepRow>,
   ) {
-    // Turn zero comes from the run input, before the first message wait.
-    let turn = 1;
-    for (const step of steps) {
-      if (step.kind !== "wait" || step.status !== "completed") continue;
-      const match = /^message-(\d+)$/.exec(step.name);
-      if (match) turn = Math.max(turn, Number(match[1]) + 1);
-    }
+    const turn = nextDiscussionTurn(steps);
     const pending = yield* store.mailNext([{ runId, wait: discussionMessageStep(turn) }]);
     if (!pending) return;
     const message = decodeDiscussionMessage(pending.valueJson);
@@ -1451,7 +1505,22 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     yield* store.mailDelete(signalId);
     yield* PubSub.publish(store.changes, runId);
   });
-  const discussionUpdates = yield* KeyedLock.make<string>();
+  const quietDiscussion = Effect.fn("WorkflowEngine.quietDiscussion")(function* (runId: string) {
+    const before = yield* store.steps(runId);
+    const turn = nextDiscussionTurn(before);
+    const wait = discussionMessageStep(turn);
+    const pending = yield* store.mailNext([{ runId, wait }]);
+    if (pending) yield* discardDiscussionMail(runId, pending.signalId);
+    const steps = pending ? yield* store.steps(runId) : before;
+    const next = nextDiscussionTurn(steps);
+    if (!steps.some((step) => step.name === discussionMessageStep(next))) {
+      yield* stopDiscussionTurn(runId, next - 1, true);
+    } else if (!(yield* store.waitAt({ runId, wait: discussionMessageStep(next) }))) {
+      // The wait has already been claimed but its reply may not have launched yet.
+      yield* store.mark(runId, discussionStopKey(next));
+      yield* stopDiscussionTurn(runId, next, true);
+    }
+  });
   const interruptSummary = Effect.fn("WorkflowEngine.interruptSummary")(function* (target: {
     readonly threadId: string;
     readonly turnId: string;
@@ -1476,7 +1545,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     runId: string,
     input: DiscussionInput,
     turn: number,
-    member: number,
+    action: Extract<DiscussionAction["action"], { _tag: "summarize" }>,
   ) {
     const name = discussionSummaryStep(turn);
     const steps = yield* store.steps(runId);
@@ -1493,15 +1562,6 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       message,
       message.members?.length ?? input.participants.length,
     );
-    if (
-      roster.removedMembers.includes(member) ||
-      !roster.participants[member] ||
-      !message.models[member] ||
-      !audience.includes(member)
-    )
-      return yield* new WorkflowInputError({
-        problem: "Choose a member of this turn's audience to summarize it.",
-      });
     if (steps.some((step) => step.name === name && step.status === "running"))
       return yield* new WorkflowInputError({
         problem: "A summary is already running for this turn.",
@@ -1529,11 +1589,25 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       return yield* new WorkflowInputError({
         problem: "This turn has no completed replies to summarize.",
       });
-    const { project, title, brief, model, ...launch } = discussionSummaryAgent(
-      input.project,
-      roster.participants,
+    const choice =
+      action.summaryModel ??
+      action.member ??
+      (yield* store.discussionSummaryConfig(runId, input.summaryModel)).summaryModel;
+    const selected = discussionSummaryTarget(
       message,
-      member,
+      roster.participants,
+      roster.removedMembers,
+      replies,
+      choice,
+    );
+    if (!selected)
+      return yield* new WorkflowInputError({
+        problem: "Choose an active member with access to this turn.",
+      });
+    const { by, project, title, brief, model, ...launch } = discussionSummaryAgent(
+      input.project,
+      message.question,
+      selected,
       replies,
     );
     // A background step must never become the run's active agent wait on resume.
@@ -1559,11 +1633,11 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       }).pipe(Effect.onError(() => interruptSummary(target)));
       if (result.ending !== "completed")
         return yield* store.stepEnded(runId, name, "failed", result.detail || result.ending);
-      const summary = parseDiscussionSummaryResult(result.reply, { member, model: model.model });
+      const summary = parseDiscussionSummaryResult(result.reply, by);
       yield* store.stepResult(runId, name, summary, undefined, true);
       yield* store.stepEnded(runId, name, "completed", null);
     });
-    yield* execute.pipe(
+    const fiber = yield* execute.pipe(
       Effect.provideService(SqlClient.SafeIntegers, false),
       Effect.catchCause((cause) =>
         store.stepEnded(runId, name, "failed", text(Cause.squash(cause))),
@@ -1572,6 +1646,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       Effect.interruptible,
       Effect.forkIn(scope, { startImmediately: true }),
     );
+    trackTurnTask(runId, fiber);
   }, Effect.uninterruptible);
   const sendDiscussion = Effect.fn("Workflows.sendDiscussion")(function* (
     runId: string,
@@ -1652,6 +1727,17 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       options,
       waiting ? { questionToken: waiting.token } : "signal",
     );
+    if (delivered === "delivered" || delivered === "buffered") {
+      const row = yield* store.run(runId);
+      if (row && row.ended_at === null) {
+        const run = toRun(row);
+        if (isDiscussionArchived(run))
+          yield* store.runTags(
+            runId,
+            run.tags!.filter((tag) => tag !== DISCUSSION_ARCHIVED_TAG),
+          );
+      }
+    }
     if (delivered === "buffered") {
       yield* PubSub.publish(store.changes, runId);
       return delivered;
@@ -1663,16 +1749,24 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     }
     return delivered;
   });
-  const openDiscussion = Effect.fn("Workflows.openDiscussion")(function* (
+  const discussionInput = Effect.fn("Workflows.discussionInput")(function* (
     row: WorkflowStore.RunRow,
+    reopening = false,
   ) {
     const input =
       row.workflow === DISCUSSION_WORKFLOW && row.input_json !== null
         ? decodeDiscussion(WorkflowStore.jsonValue(row.input_json))
         : Option.none();
-    if (Option.isNone(input) || input.value.mode !== "chat" || row.ended_at !== null) {
+    if (
+      Option.isNone(input) ||
+      input.value.mode !== "chat" ||
+      !input.value.chat ||
+      (row.ended_at !== null && !reopening)
+    ) {
       return yield* new WorkflowInputError({
-        problem: "This discussion is not open for messages.",
+        problem: reopening
+          ? "Only an ended chat discussion can be reopened."
+          : "This discussion is not open for messages.",
       });
     }
     return input.value;
@@ -1689,27 +1783,92 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         const row = yield* store.run(address.runId);
         if (row?.workflow === DISCUSSION_WORKFLOW) {
           if (yield* store.signalSeen(options.id)) return "already_delivered" as const;
-          const input = yield* openDiscussion(row);
           const turn = Number(address.wait.slice("message-".length));
           const message = decodeDiscussionSignal(value);
           if (Option.isNone(message))
             return yield* new WorkflowInputError({ problem: "Choose a valid discussion message." });
           return yield* discussionUpdates.withLock(
             address.runId,
-            sendDiscussion(address.runId, turn, input, message.value, options),
+            Effect.gen(function* () {
+              const current = yield* store.run(address.runId);
+              if (!current)
+                return yield* new WorkflowInputError({
+                  problem: "This discussion no longer exists.",
+                });
+              const input = yield* discussionInput(current);
+              return yield* sendDiscussion(address.runId, turn, input, message.value, options);
+            }),
           );
         }
       }
       return yield* signalWait(address, value, options);
     },
   );
+  const recordDiscussionChange = Effect.fn("Workflows.recordDiscussionChange")(function* (
+    runId: string,
+    name: string,
+    change: Schema.Json,
+  ) {
+    yield* store.stepStarted(runId, name, "step", "replace");
+    yield* store.stepResult(runId, name, change, undefined, true);
+    yield* store.stepEnded(runId, name, "completed", null);
+  }, Effect.uninterruptible);
   const updateDiscussion: Workflows["Service"]["updateDiscussion"] = Effect.fn(
     "Workflows.updateDiscussion",
   )(
     function* ({ runId, turn, action }) {
       const row = yield* requireRun(runId);
-      const input = yield* openDiscussion(row);
-      if (action._tag === "summarize") return yield* summarize(runId, input, turn, action.member);
+      if (row.workflow !== DISCUSSION_WORKFLOW)
+        return yield* new WorkflowInputError({ problem: "Choose a discussion run." });
+      if (action._tag === "rename") {
+        const title = action.title.trim();
+        if (!title) return yield* new WorkflowInputError({ problem: "Enter a discussion title." });
+        return yield* store.runTitle(runId, title);
+      }
+      if (action._tag === "delete") return yield* deleteDiscussion(row);
+      if (action._tag === "reopen") {
+        yield* discussionInput(row, true);
+        if (row.ended_at === null)
+          return yield* new WorkflowInputError({ problem: "This discussion is already open." });
+        return yield* reopenDiscussion(row);
+      }
+      if (row.ended_at !== null)
+        return yield* new WorkflowInputError({
+          problem: "This discussion is not open for messages.",
+        });
+      if (
+        action._tag === "archive" ||
+        action._tag === "unarchive" ||
+        action._tag === "pin" ||
+        action._tag === "unpin"
+      ) {
+        const run = toRun(row);
+        const tags = new Set(run.tags);
+        if (action._tag === "archive") {
+          if (!isDiscussionArchived(run)) yield* quietDiscussion(runId);
+          tags.delete(DISCUSSION_PINNED_TAG);
+          tags.add(DISCUSSION_ARCHIVED_TAG);
+        } else if (action._tag === "pin") {
+          tags.delete(DISCUSSION_ARCHIVED_TAG);
+          tags.add(DISCUSSION_PINNED_TAG);
+        } else if (action._tag === "unpin") {
+          if (!isDiscussionPinned(run)) return;
+          tags.delete(DISCUSSION_PINNED_TAG);
+        } else tags.delete(DISCUSSION_ARCHIVED_TAG);
+        return yield* store.runTags(runId, [...tags]);
+      }
+      const input = yield* discussionInput(row);
+      if (action._tag === "setSummaryModel") {
+        if (row.status === "paused")
+          return yield* new WorkflowInputError({
+            problem: "Resume this discussion before changing its summary model.",
+          });
+        const { nextStepSeq } = yield* store.discussionSummaryConfig(runId, input.summaryModel);
+        return yield* recordDiscussionChange(runId, discussionSummaryConfigStep(nextStepSeq), {
+          summaryModel: action.summaryModel,
+        });
+      }
+      if (action._tag === "summarize") return yield* summarize(runId, input, turn, action);
       if (action._tag === "stop" || action._tag === "dequeue") {
         const wait = discussionMessageStep(action._tag === "stop" ? turn + 1 : turn);
         const pending = yield* store.mailNext([{ runId, wait }]);
@@ -1762,15 +1921,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           change = { _tag: "restore", member };
         }
       }
-      const name = discussionMemberStep(roster.nextStepSeq);
-      yield* Effect.uninterruptible(
-        store
-          .stepStarted(runId, name, "step", "replace")
-          .pipe(
-            Effect.andThen(store.stepResult(runId, name, change, undefined, true)),
-            Effect.andThen(store.stepEnded(runId, name, "completed", null)),
-          ),
-      );
+      yield* recordDiscussionChange(runId, discussionMemberStep(roster.nextStepSeq), change);
     },
     (effect, { runId }) => discussionUpdates.withLock(runId, effect),
   );
@@ -1881,13 +2032,22 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     Effect.flatMap(store.cancelsCutShort(END_STEP), (rows) =>
       Effect.forEach(
         rows,
-        (row) =>
-          Effect.gen(function* () {
+        (row) => {
+          const recover = Effect.gen(function* () {
             if (row.ended_at === null || cancelling.has(row.run_id)) return;
+            if (
+              row.workflow === DISCUSSION_WORKFLOW &&
+              (yield* store.run(row.run_id))?.status !== "cancelled"
+            )
+              return;
             const engine = byTag.get(row.engine_tag);
-            if (engine !== undefined) yield* withEngine(engine.interrupt(row.run_id));
+            if (engine !== undefined) yield* withEngine(engine.interrupt(yield* executionOf(row)));
             yield* stopSteps(row.run_id);
-          }),
+          });
+          return row.workflow === DISCUSSION_WORKFLOW
+            ? discussionUpdates.withLock(row.run_id, recover)
+            : recover;
+        },
         { discard: true, concurrency: STOP_CONCURRENCY },
       ),
     ),
@@ -1910,7 +2070,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       const endedNow = yield* Effect.uninterruptible(
         Effect.gen(function* () {
           if (!(yield* store.runEnded(runId, "cancelled", reason ?? null, null))) return false;
-          if (engine !== undefined) yield* withEngine(engine.interrupt(runId));
+          if (engine !== undefined) yield* withEngine(engine.interrupt(yield* executionOf(row)));
           yield* ended(runId);
           yield* placesFreed;
           return true;
@@ -1933,9 +2093,72 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   });
   const cancel: Workflows["Service"]["cancel"] = Effect.fn("Workflows.cancel")(
     function* (runId, reason) {
-      yield* cancelRun(yield* requireRun(runId), reason, true);
+      const row = yield* requireRun(runId);
+      if (row.workflow !== DISCUSSION_WORKFLOW) return yield* cancelRun(row, reason, true);
+      yield* discussionUpdates.withLock(
+        runId,
+        Effect.gen(function* () {
+          yield* cancelRun(yield* requireRun(runId), reason, true);
+        }),
+      );
     },
   );
+
+  const retireDiscussion = Effect.fn("WorkflowEngine.retireDiscussion")(function* (
+    row: WorkflowStore.RunRow,
+  ) {
+    const runId = row.run_id;
+    const engine = byTag.get(row.engine_tag);
+    if (row.ended_at === null) yield* cancelRun(row, undefined, true);
+    if (engine && row.input_json !== null && Option.isSome(messages) && Option.isSome(sharding)) {
+      const executionId = yield* executionOf(row);
+      const entityId = EntityId.make(executionId);
+      const address = EntityAddress.make({
+        entityId,
+        entityType: EntityType.make(`Workflow/${row.engine_tag}`),
+        shardId: sharding.value.getShardId(entityId, "default"),
+      });
+      // Interrupt is a durable signal. Wait for the old execution to settle before
+      // clearing its address, but never submit an already-pruned run to the engine.
+      const request = yield* messages.value
+        .requestIdForPrimaryKey({ address, tag: "run", id: "" })
+        .pipe(Effect.orDie);
+      if (Option.isSome(request)) {
+        yield* withEngine(engine.interrupt(executionId));
+        yield* withEngine(runner.execute(engine, executionOptions(row, executionId))).pipe(
+          Effect.exit,
+        );
+      }
+    }
+    yield* link.inFlight.settled(runId);
+    yield* Effect.forEach([...(turnTasks.get(runId) ?? [])], Fiber.interrupt, {
+      discard: true,
+    });
+    if ((yield* store.runningThreads(runId)).length) yield* stopSteps(runId);
+    if ((yield* store.runningThreads(runId)).length)
+      return yield* new WorkflowInputError({ problem: "Could not stop all discussion turns." });
+    yield* clearJournal(row).pipe(Effect.orDie);
+    dispatched.delete(runId);
+  });
+  const deleteDiscussion = Effect.fn("WorkflowEngine.deleteDiscussion")(function* (
+    row: WorkflowStore.RunRow,
+  ) {
+    yield* retireDiscussion(row);
+    yield* store.deleteDiscussion(row.run_id);
+    yield* placesFreed;
+  });
+  const reopenDiscussion = Effect.fn("WorkflowEngine.reopenDiscussion")(function* (
+    row: WorkflowStore.RunRow,
+  ) {
+    const runId = row.run_id;
+    if (!byTag.has(row.engine_tag))
+      return yield* new WorkflowNotRegisteredError({ workflow: row.engine_tag });
+    yield* retireDiscussion(row);
+    const next = nextDiscussionTurn(yield* store.steps(runId));
+    const tags = (toRun(row).tags ?? []).filter((tag) => tag !== DISCUSSION_ARCHIVED_TAG);
+    yield* store.reopenDiscussion(runId, next, yield* random.uuidV4(), tags);
+    yield* handOver(runId, dispatch(row));
+  });
 
   const repeatSweep = (work: Effect.Effect<void>, interval: Duration.Duration) =>
     work.pipe(

@@ -1,8 +1,10 @@
 import {
   DISCUSSION_PASS,
-  type DiscussionInput,
+  discussionAudienceOf,
   type DiscussionMessage,
+  type DiscussionParticipant,
   type DiscussionRoundSummary,
+  type DiscussionSummaryModel,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -36,19 +38,54 @@ export function buildDiscussionSummaryPrompt({ question, replies }: Transcript) 
   ].join("\n");
 }
 
+type SummaryTarget = DiscussionSummaryModel & { readonly name?: string; readonly member?: number };
+
+export function discussionSummaryTarget(
+  message: DiscussionMessage,
+  participants: readonly DiscussionParticipant[],
+  removed: readonly number[],
+  replies: readonly DiscussionSummaryReply[],
+  choice: DiscussionSummaryModel | number | null,
+): SummaryTarget | undefined {
+  if (choice !== null && typeof choice !== "number") return choice;
+  const audience = discussionAudienceOf(message, message.models.length).filter(
+    (index) => participants[index] && !removed.includes(index),
+  );
+  let member = choice ?? undefined;
+  if (member === undefined) {
+    const speakers = new Map(audience.map((index) => [participants[index]!.name, index]));
+    const last = replies.findLast((reply) => speakers.has(reply.author));
+    member = last ? speakers.get(last.author) : audience[0];
+  }
+  if (member === undefined || removed.includes(member)) return;
+  const participant = participants[member];
+  if (!participant || (message.visibility !== "public" && !audience.includes(member))) return;
+  const { model, options } = message.models[member] ?? participant;
+  return {
+    member,
+    name: participant.name,
+    instanceId: participant.instanceId,
+    model,
+    ...(options ? { options } : {}),
+  };
+}
+
 export function discussionSummaryAgent(
   project: string,
-  participants: DiscussionInput["participants"],
-  message: DiscussionMessage,
-  member: number,
+  question: string,
+  { name, member, instanceId, model, options }: SummaryTarget,
   replies: readonly DiscussionSummaryReply[],
 ) {
-  const { name, instanceId } = participants[member]!;
-  const { model, options } = message.models[member]!;
   return {
+    by: {
+      ...(member === undefined ? {} : { member }),
+      instanceId,
+      author: name ?? model,
+      model,
+    },
     project,
-    title: `Discussion · ${name} · summary`,
-    brief: buildDiscussionSummaryPrompt({ question: message.question, replies }),
+    title: name ? `Discussion · ${name} · summary` : "Discussion · Summary",
+    brief: buildDiscussionSummaryPrompt({ question, replies }),
     model: { instanceId, model, ...(options ? { options } : {}) },
     discussion: true,
     runtimeMode: "approval-required",
@@ -64,7 +101,7 @@ const strings = (value: unknown) => list(value).map(clean).filter(Boolean);
 
 export function parseDiscussionSummaryResult(
   rawText: string,
-  { member, model }: Pick<DiscussionRoundSummary, "member" | "model">,
+  by: Pick<DiscussionRoundSummary, "member" | "instanceId" | "author" | "model">,
 ): DiscussionRoundSummary {
   const markdown = rawText.trim();
   const decoded = decodeObject(
@@ -95,7 +132,7 @@ export function parseDiscussionSummaryResult(
     const decisions = strings(data.decisions);
     const headline =
       clean(data.headline) || conclusions[0]?.text || disagreements[0]?.topic || decisions[0];
-    if (headline) return { member, model, headline, conclusions, disagreements, decisions };
+    if (headline) return { ...by, headline, conclusions, disagreements, decisions };
   }
   const first = markdown.replace(/^```\w*\s*/, "").split(/\r?\n/, 1)[0]!;
   const plain = first
@@ -103,8 +140,7 @@ export function parseDiscussionSummaryResult(
     .replace(/[*`~]/g, "")
     .trim();
   return {
-    member,
-    model,
+    ...by,
     headline: graphemePrefix(plain, 120).trim() || "…",
     conclusions: [],
     disagreements: [],
