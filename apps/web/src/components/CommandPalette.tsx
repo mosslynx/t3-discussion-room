@@ -50,7 +50,10 @@ import {
   AuthOrchestrationOperateScope,
   AuthSourceControlWriteScope,
   AuthFilesystemReadScope,
+  isDiscussionArchived,
+  isDiscussionPinned,
   type DesktopWslState,
+  type DiscussionAction,
   type EnvironmentId,
   type FilesystemBrowseResult,
   SourceControlProviderKind,
@@ -59,10 +62,13 @@ import {
   resolveEnvironmentMachineKind,
   type ScopedProjectRef,
 } from "@t3tools/contracts";
+import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { useLocation, useNavigate, useRouter } from "@tanstack/react-router";
 import {
   AppWindowIcon,
+  ArchiveIcon,
+  ArchiveRestoreIcon,
   ArrowLeftIcon,
   BotIcon,
   BugIcon,
@@ -77,6 +83,7 @@ import {
   MessageSquareDashedIcon,
   LinkIcon,
   MessageSquareIcon,
+  MessagesSquareIcon,
   PaletteIcon,
   RotateCcwIcon,
   SettingsIcon,
@@ -309,12 +316,25 @@ import { readPullRequestListPreferences } from "~/components/pullRequest/pullReq
 import { readIssueListPreferences } from "~/components/issue/issueListPreferences";
 import { IssueGlyph } from "~/components/issue/issuePresentation";
 import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
-import { threadRecentUse } from "@t3tools/shared/paletteSearch";
+import { PALETTE_THREAD_LIMIT, threadRecentUse } from "@t3tools/shared/paletteSearch";
+import { formatRelativeTimeLabel } from "../timestampFormat";
+import {
+  discussionDisplayTitle,
+  parseDiscussionSearchParam,
+  selectDiscussionSearchParam,
+  type SidebarDiscussionItem,
+} from "./chat/discussion.logic";
+import { ProjectFavicon } from "./ProjectFavicon";
+import { openProjectDiscussion } from "./sidebar/discussionNavigation";
+import { resolveNewDiscussionProjects } from "./sidebar/SidebarDiscussionsPanel";
+import { discussionLifecycleStatus } from "./sidebar/sidebarDiscussions.logic";
+import { useSidebarDiscussions } from "./sidebar/useSidebarDiscussions";
 import { SharedTooltipTrigger } from "./ui/shared-tooltip";
 
 const EMPTY_BROWSE_ENTRIES: FilesystemBrowseResult["entries"] = [];
 const ADD_PROJECT_ENTRY_GROUP = "add-project";
 const NEW_THREAD_IN_GROUP = "projects";
+const NEW_DISCUSSION_IN_GROUP = "discussion-projects";
 const latestProjectOpen = new Map<DraftId | null, symbol>();
 
 /** The submenu an open intent starts in; its groups resolve while rendering. */
@@ -475,6 +495,7 @@ function OpenCommandPaletteDialog(props: {
   const router = useRouter();
   const navigate = useNavigate();
   const pathname = useLocation({ select: (location) => location.pathname });
+  const currentDiscussionParam = useLocation({ select: selectDiscussionSearchParam });
   const { openChildSearch, setOpen } = props;
   const { environments } = useEnvironments();
   const setEnvironmentPinned = useSetEnvironmentPinned();
@@ -562,6 +583,9 @@ function OpenCommandPaletteDialog(props: {
   const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, {
     reportFailure: false,
   });
+  const updateDiscussion = useAtomCommand(serverEnvironment.updateDiscussion, {
+    reportFailure: false,
+  });
   const desktopLocalBootstraps = useDesktopLocalBootstraps();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const settingsSearchItems = useCommandPaletteSettingsItems(deferredQuery.trim().length > 0);
@@ -595,8 +619,14 @@ function OpenCommandPaletteDialog(props: {
           project.id === activeCopyThreadOrDraft.projectId,
       )
     : undefined;
-  const workflowsReachable = useWorkflowEnvironmentIds().length > 0;
-  const activeThreadServerConfig = useServerConfigs().get(
+  const workflowEnvironmentIds = useWorkflowEnvironmentIds();
+  const workflowsReachable = workflowEnvironmentIds.length > 0;
+  const serverConfigs = useServerConfigs();
+  const discussions = useSidebarDiscussions(workflowEnvironmentIds, serverConfigs);
+  const parsedCurrentDiscussion = parseDiscussionSearchParam(currentDiscussionParam);
+  const currentDiscussionRunId =
+    parsedCurrentDiscussion?.kind === "run" ? parsedCurrentDiscussion.runId : null;
+  const activeThreadServerConfig = serverConfigs.get(
     activeThread?.environmentId ?? ("" as EnvironmentId),
   );
   const canShareActiveThreadWithGuest = useAtomValue(
@@ -953,6 +983,23 @@ function OpenCommandPaletteDialog(props: {
   const canTriage =
     useAtomValue(serverEnvironment.prepareTriage.permissionAtom(triageEnvironmentId)) &&
     supportsTriage(triageEnvironmentId);
+  const activeDiscussionEnvironmentId =
+    currentDiscussionRunId !== null
+      ? (currentProjectEnvironmentId ??
+        (paletteRouteTarget?.kind === "server" ? paletteRouteTarget.threadRef.environmentId : null))
+      : null;
+  const activeDiscussion =
+    currentDiscussionRunId !== null
+      ? (discussions.find(
+          (item) =>
+            item.run.runId === currentDiscussionRunId &&
+            (activeDiscussionEnvironmentId === null ||
+              item.environmentId === activeDiscussionEnvironmentId),
+        ) ?? null)
+      : null;
+  const canUpdateActiveDiscussion = useAtomValue(
+    serverEnvironment.updateDiscussion.permissionAtom(activeDiscussion?.environmentId ?? null),
+  );
   const currentProject = resolveCommandPaletteProject(
     projectByKey,
     currentProjectEnvironmentId,
@@ -960,7 +1007,10 @@ function OpenCommandPaletteDialog(props: {
   );
   const currentProjectCwd = currentProject?.workspaceRoot ?? null;
   const currentThreadActionItems = useCommandPaletteThreadActions({
-    threadRef: activeThread ? scopeThreadRef(activeThread.environmentId, activeThread.id) : null,
+    threadRef:
+      parsedCurrentDiscussion === null && activeThread
+        ? scopeThreadRef(activeThread.environmentId, activeThread.id)
+        : null,
     projectCwd: currentProjectCwd,
   });
   const currentProjectCwdForBrowse =
@@ -1625,6 +1675,191 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
+  const projectDisplayNameByKey = new Map<string, string>();
+  const projectIconFallbacksByKey = new Map<string, ReadonlyArray<EnvironmentProject>>();
+  for (const group of projectGroups) {
+    for (const member of group.memberProjects) {
+      const key = `${member.environmentId}:${member.id}`;
+      projectDisplayNameByKey.set(key, group.displayName);
+      projectIconFallbacksByKey.set(key, group.memberProjects);
+    }
+  }
+  const eligibleDiscussionProjects = workflowsReachable
+    ? resolveNewDiscussionProjects({
+        projects,
+        projectGroups,
+        serverConfigs,
+        scopedProjectKeys: null,
+        preferredProjectRef: contextualProjectRef,
+        projectDisplayNameByKey,
+        projectIconFallbacksByKey,
+        environmentLabelById,
+      })
+    : [];
+
+  if (eligibleDiscussionProjects.length > 0) {
+    const primaryDiscussionProject = eligibleDiscussionProjects[0]!;
+    actionItems.push({
+      kind: "action",
+      value: "action:new-discussion",
+      searchTerms: [
+        "new discussion",
+        "discussion",
+        "discuss",
+        "multi-agent",
+        "room",
+        primaryDiscussionProject.displayName,
+      ],
+      title: gt`New discussion`,
+      description: primaryDiscussionProject.displayName,
+      icon: <MessagesSquareIcon className={ITEM_ICON_CLASS} />,
+      run: () =>
+        openProjectDiscussion({
+          router,
+          handleNewThread,
+          projectRef: primaryDiscussionProject.projectRef,
+          runId: null,
+        }),
+    });
+    if (eligibleDiscussionProjects.length > 1) {
+      actionItems.push({
+        kind: "submenu",
+        value: "action:new-discussion-in",
+        searchTerms: ["new discussion", "discussion", "discuss", "project", "pick", "choose"],
+        title: gt`New discussion in...`,
+        icon: <MessagesSquareIcon className={ITEM_ICON_CLASS} />,
+        addonIcon: <MessagesSquareIcon className={ADDON_ICON_CLASS} />,
+        groups: [
+          {
+            value: NEW_DISCUSSION_IN_GROUP,
+            label: gt`Projects`,
+            items: eligibleDiscussionProjects.map((option) => ({
+              kind: "action" as const,
+              value: `new-discussion-in:${option.key}`,
+              searchTerms: [
+                option.displayName,
+                option.project.title,
+                ...(option.environmentLabel ? [option.environmentLabel] : []),
+              ],
+              title: option.displayName,
+              ...(environmentLabelById.size > 1 && option.environmentLabel
+                ? { description: option.environmentLabel }
+                : {}),
+              icon: (
+                <ProjectFavicon
+                  project={option.project}
+                  fallbackProjects={option.iconFallbacks}
+                  className="size-4 shrink-0"
+                />
+              ),
+              run: () =>
+                openProjectDiscussion({
+                  router,
+                  handleNewThread,
+                  projectRef: option.projectRef,
+                  runId: null,
+                }),
+            })),
+          },
+        ],
+      });
+    }
+  }
+
+  if (activeDiscussion !== null && canUpdateActiveDiscussion) {
+    const discussion = activeDiscussion;
+    const activeDiscussionTitle =
+      discussionDisplayTitle(discussion.run.title) || gt`Multi-agent discussion`;
+    const activeDiscussionEnded = discussion.run.endedAt !== null;
+    const activeDiscussionArchived = !activeDiscussionEnded && isDiscussionArchived(discussion.run);
+    const activeDiscussionPinned =
+      !activeDiscussionEnded && !activeDiscussionArchived && isDiscussionPinned(discussion.run);
+    const runActiveDiscussionAction = async (
+      action: DiscussionAction["action"],
+      errorTitle: string,
+    ) => {
+      const result = await updateDiscussion({
+        environmentId: discussion.environmentId,
+        input: { runId: discussion.run.runId, turn: 0, action },
+      });
+      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: errorTitle,
+            description: thrownErrorMessage(squashAtomCommandFailure(result), messages),
+          }),
+        );
+      }
+    };
+
+    if (!activeDiscussionEnded) {
+      actionItems.push({
+        kind: "action",
+        value: activeDiscussionPinned ? "action:discussion-unpin" : "action:discussion-pin",
+        searchTerms: ["discussion", "pin", "unpin", "favorite", activeDiscussionTitle],
+        title: activeDiscussionPinned ? gt`Unpin discussion` : gt`Pin discussion`,
+        description: activeDiscussionTitle,
+        icon: activeDiscussionPinned ? (
+          <PinOffIcon className={ITEM_ICON_CLASS} />
+        ) : (
+          <PinIcon className={ITEM_ICON_CLASS} />
+        ),
+        run: () =>
+          runActiveDiscussionAction(
+            { _tag: activeDiscussionPinned ? "unpin" : "pin" },
+            gt`Could not update pin state`,
+          ),
+      });
+    }
+
+    actionItems.push({
+      kind: "action",
+      value: activeDiscussionEnded
+        ? "action:discussion-reopen"
+        : activeDiscussionArchived
+          ? "action:discussion-unarchive"
+          : "action:discussion-archive",
+      searchTerms: [
+        "discussion",
+        ...(activeDiscussionEnded
+          ? ["reopen", "resume", "open", "ended"]
+          : activeDiscussionArchived
+            ? ["unarchive", "restore", "open", "archived"]
+            : ["archive", "close", "settle"]),
+        activeDiscussionTitle,
+      ],
+      title: activeDiscussionEnded
+        ? gt`Reopen discussion`
+        : activeDiscussionArchived
+          ? gt`Unarchive discussion`
+          : gt`Archive discussion`,
+      description: activeDiscussionTitle,
+      icon: activeDiscussionEnded ? (
+        <RotateCcwIcon className={ITEM_ICON_CLASS} />
+      ) : activeDiscussionArchived ? (
+        <ArchiveRestoreIcon className={ITEM_ICON_CLASS} />
+      ) : (
+        <ArchiveIcon className={ITEM_ICON_CLASS} />
+      ),
+      run: () =>
+        runActiveDiscussionAction(
+          {
+            _tag: activeDiscussionEnded
+              ? "reopen"
+              : activeDiscussionArchived
+                ? "unarchive"
+                : "archive",
+          },
+          activeDiscussionEnded
+            ? gt`Could not reopen discussion`
+            : activeDiscussionArchived
+              ? gt`Could not unarchive discussion`
+              : gt`Could not archive discussion`,
+        ),
+    });
+  }
+
   if (triageEnvironmentId !== null && canTriage) {
     actionItems.push({
       kind: "action",
@@ -2178,7 +2413,96 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
+  const showDiscussionEnvironmentLabels = environmentLabelById.size > 1;
+  const discussionSearchItems: CommandPaletteActionItem[] = workflowsReachable
+    ? discussions.map((discussion: SidebarDiscussionItem) => {
+        const projectKey = `${discussion.environmentId}:${discussion.projectId}`;
+        const project = projectByKey.get(projectKey);
+        const projectDisplayName =
+          projectDisplayNameByKey.get(projectKey) ?? project?.title ?? null;
+        const environmentLabel = showDiscussionEnvironmentLabels
+          ? (environmentLabelById.get(discussion.environmentId) ?? null)
+          : null;
+        const status = discussionLifecycleStatus(discussion.run);
+        const isEnded = status === "ended";
+        const isArchived = status === "archived";
+        const isPinned = !isEnded && !isArchived && isDiscussionPinned(discussion.run);
+        const isCurrent =
+          activeDiscussion !== null &&
+          activeDiscussion.environmentId === discussion.environmentId &&
+          activeDiscussion.run.runId === discussion.run.runId;
+        const plainTitle =
+          replaceComposerContextReferences(discussion.run.title, (entry) => entry.label).trim() ||
+          gt`Multi-agent discussion`;
+        const statusLabel = isArchived
+          ? gt({ context: "discussion status" })`Archived`
+          : isEnded
+            ? gt({ context: "discussion status" })`Ended`
+            : status === "running"
+              ? gt({ context: "thread status" })`Working`
+              : status === "paused"
+                ? gt({ context: "discussion status" })`Paused`
+                : isPinned
+                  ? gt`Pinned`
+                  : null;
+        const description = [
+          projectDisplayName,
+          statusLabel,
+          environmentLabel,
+          isCurrent ? gt`Current discussion` : null,
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        return {
+          kind: "action",
+          value: `discussion:${discussion.environmentId}:${discussion.run.runId}`,
+          searchTerms: [
+            plainTitle,
+            ...(projectDisplayName ? [projectDisplayName] : []),
+            ...(environmentLabel ? [environmentLabel] : []),
+            "discussion",
+            ...(isPinned ? ["pinned"] : []),
+            ...(isArchived ? ["archived"] : []),
+            ...(isEnded ? ["ended"] : []),
+          ],
+          title: plainTitle,
+          description,
+          descriptionBelow: true,
+          timestamp: formatRelativeTimeLabel(
+            isEnded
+              ? (discussion.run.endedAt ?? discussion.run.updatedAt)
+              : discussion.run.updatedAt,
+            undefined,
+            messages,
+          ),
+          icon: <MessagesSquareIcon className={ITEM_ICON_CLASS} />,
+          ...(isCurrent ? { secondary: true } : {}),
+          run: () =>
+            openProjectDiscussion({
+              router,
+              handleNewThread,
+              projectRef: scopeProjectRef(discussion.environmentId, discussion.projectId),
+              runId: discussion.run.runId,
+            }),
+        };
+      })
+    : [];
+
+  const isLinkedThreadSearch =
+    linkedThreadSearch?.linkedThreads !== undefined && deferredQuery === linkedThreadSearch.query;
   const rootGroups = buildRootGroups({ actionItems, recentThreadItems }, messages);
+  const discussionSearchGroup: CommandPaletteGroup | null =
+    workflowsReachable && discussionSearchItems.length > 0 && !isLinkedThreadSearch
+      ? {
+          value: "discussions-search",
+          label: gt({ context: "sidebar tab" })`Discussions`,
+          items: discussionSearchItems,
+        }
+      : null;
+  const rootGroupsForSearch =
+    discussionSearchGroup !== null && deferredQuery.trim().length > 0 && !isActionsOnly
+      ? [...rootGroups, discussionSearchGroup]
+      : rootGroups;
   const sourceSelectionViewValue =
     addProjectEnvironmentId === null ? null : `sources:${addProjectEnvironmentId}`;
   const activeGroups =
@@ -2208,10 +2532,8 @@ function OpenCommandPaletteDialog(props: {
                 ? changeThemeItem.groups
                 : currentView?.groups[0]?.value === "appearance"
                   ? changeAppearanceItem.groups
-                  : (currentView?.groups ?? rootGroups);
+                  : (currentView?.groups ?? rootGroupsForSearch);
 
-  const isLinkedThreadSearch =
-    linkedThreadSearch?.linkedThreads !== undefined && deferredQuery === linkedThreadSearch.query;
   const searchedGroups = filterCommandPaletteGroups(
     {
       activeGroups,
@@ -2220,7 +2542,7 @@ function OpenCommandPaletteDialog(props: {
       ...(deferredQuery.trim().length > 0
         ? {
             allOptions: {
-              rootGroups,
+              rootGroups: rootGroupsForSearch,
               nestedItems: buildNestedSearchItems(actionItems, deferredQuery),
             },
           }
@@ -2258,6 +2580,11 @@ function OpenCommandPaletteDialog(props: {
   );
   // Jump shortcuts number the project rows as shown, so a pin cannot move a number to another row.
   const filteredGroups = searchedGroups.map((group) => {
+    if (group.value === "discussions-search" || group.value === "discussions-search-exact") {
+      return group.items.length > PALETTE_THREAD_LIMIT
+        ? { ...group, items: group.items.slice(0, PALETTE_THREAD_LIMIT) }
+        : group;
+    }
     if (group.value !== NEW_THREAD_IN_GROUP) return group;
     const jumpItems = new Map(
       enumerateCommandPaletteItems(

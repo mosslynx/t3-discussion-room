@@ -13,7 +13,7 @@ import type {
 } from "@t3tools/contracts";
 import { part, plural, T, useGT } from "gt-react";
 import { ChevronDownIcon, PlusIcon } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type PointerEvent as ReactPointerEvent, type ReactNode, useState } from "react";
 
 import { cn } from "~/lib/utils";
 import { attachSidebarTree } from "../../lib/sidebarTree";
@@ -30,7 +30,10 @@ import {
 import { Button } from "../ui/button";
 import { CollapsibleSectionHeader } from "../ui/collapsible-section-header";
 import { Menu, MenuItem, MenuItemDetail, MenuItemLabel, MenuPopup, MenuTrigger } from "../ui/menu";
-import { SidebarDiscussionRow } from "./SidebarDiscussionRow";
+import {
+  createDiscussionPendingOpenCoordinator,
+  SidebarDiscussionRow,
+} from "./SidebarDiscussionRow";
 import {
   SIDEBAR_REVEAL_ROW_CLASS_NAME,
   SidebarProjectFolderHeader,
@@ -227,12 +230,32 @@ export function SidebarDiscussionsPanel({
   const gt = useGT();
   const [archivedExpanded, setArchivedExpanded] = useState(false);
   const [showAllFolderKeys, setShowAllFolderKeys] = useState<ReadonlySet<string>>(() => new Set());
-  const toggleFolderShowAll = (projectKey: string) =>
+  const [pendingOpenCoordinator] = useState(createDiscussionPendingOpenCoordinator);
+  const panelRef = (node: HTMLDivElement | null) => {
+    if (node === null) {
+      pendingOpenCoordinator.cancel();
+      return undefined;
+    }
+    return () => {
+      pendingOpenCoordinator.cancel();
+    };
+  };
+  const handlePanelPointerDownCapture = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const target = event.target instanceof Element ? event.target : null;
+    const isNestedControl = target?.closest("button, a, input") !== null;
+    const targetRowId = isNestedControl
+      ? null
+      : (target?.closest<HTMLElement>("[data-discussion-item]")?.dataset.discussionItem ?? null);
+    pendingOpenCoordinator.cancelForPointerDown(targetRowId);
+  };
+  const toggleFolderShowAll = (projectKey: string) => {
+    pendingOpenCoordinator.cancel();
     setShowAllFolderKeys((current) => {
       const next = new Set(current);
       if (!next.delete(projectKey)) next.add(projectKey);
       return next;
     });
+  };
   const hasOpenDiscussions = pinnedDiscussions.length > 0 || activeDiscussions.length > 0;
   const renderedArchivedDiscussions = visibleArchivedSidebarDiscussions({
     archivedDiscussions,
@@ -318,6 +341,7 @@ export function SidebarDiscussionsPanel({
         onRenameTitleChange={onRenameDiscussionTitleChange}
         onCommitRename={onCommitRenameDiscussion}
         onCancelRename={onCancelRenameDiscussion}
+        pendingOpenCoordinator={pendingOpenCoordinator}
         onContextMenu={onDiscussionContextMenu}
       />
     );
@@ -325,10 +349,12 @@ export function SidebarDiscussionsPanel({
 
   return (
     <div
+      ref={panelRef}
       id="sidebar-view-panel-discussions"
       role="tabpanel"
       aria-labelledby="sidebar-view-tab-discussions"
       data-testid="sidebar-discussions-panel"
+      onPointerDownCapture={handlePanelPointerDownCapture}
       className="flex flex-1 flex-col"
     >
       <div className="mb-1.5 shrink-0 px-0.5">
@@ -352,7 +378,10 @@ export function SidebarDiscussionsPanel({
             variant="outline"
             className="w-full justify-start"
             data-testid="sidebar-new-discussion-button"
-            onClick={() => onNewDiscussion(eligibleProjects[0]!.projectRef)}
+            onClick={() => {
+              pendingOpenCoordinator.cancel();
+              onNewDiscussion(eligibleProjects[0]!.projectRef);
+            }}
           >
             <PlusIcon aria-hidden />
             <span className="min-w-0 truncate">
@@ -382,7 +411,10 @@ export function SidebarDiscussionsPanel({
                 <MenuItem
                   key={option.key}
                   data-testid="sidebar-new-discussion-project-option"
-                  onClick={() => onNewDiscussion(option.projectRef)}
+                  onClick={() => {
+                    pendingOpenCoordinator.cancel();
+                    onNewDiscussion(option.projectRef);
+                  }}
                 >
                   <ProjectFavicon
                     project={option.project}
@@ -424,7 +456,10 @@ export function SidebarDiscussionsPanel({
           {scopedProjectGroups.length > 0 && unfilteredDiscussionCount > 0 ? (
             <button
               type="button"
-              onClick={onShowAllProjects}
+              onClick={() => {
+                pendingOpenCoordinator.cancel();
+                onShowAllProjects();
+              }}
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-sidebar-border px-2.5 py-1 text-2xs font-medium text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
             >
               <T>Show all projects</T>
@@ -472,11 +507,22 @@ export function SidebarDiscussionsPanel({
                     onDragProject={onDragProject}
                     draggedProject={draggedProject}
                     onDropProject={onDropProject}
-                    onToggle={onToggleProjectFolder}
+                    onToggle={(group) => {
+                      pendingOpenCoordinator.cancel();
+                      onToggleProjectFolder(group);
+                    }}
                     onNewDiscussion={
-                      canStartFolderDiscussion(folder.group) ? onNewFolderDiscussion : undefined
+                      canStartFolderDiscussion(folder.group)
+                        ? (group) => {
+                            pendingOpenCoordinator.cancel();
+                            onNewFolderDiscussion(group);
+                          }
+                        : undefined
                     }
-                    onContextMenu={onProjectFolderContextMenu}
+                    onContextMenu={(group, position, source) => {
+                      pendingOpenCoordinator.cancel();
+                      onProjectFolderContextMenu(group, position, source);
+                    }}
                   />,
                   ...folder.discussions.map((discussion) =>
                     renderDiscussionRow(
@@ -529,7 +575,10 @@ export function SidebarDiscussionsPanel({
                 data-testid="sidebar-archived-discussions-toggle"
                 expanded={archivedExpanded}
                 tone="muted"
-                onClick={() => setArchivedExpanded((expanded) => !expanded)}
+                onClick={() => {
+                  pendingOpenCoordinator.cancel();
+                  setArchivedExpanded((expanded) => !expanded);
+                }}
                 accessory={
                   <span className="font-normal tabular-nums">{archivedDiscussions.length}</span>
                 }

@@ -1,10 +1,18 @@
 import type { DiscussionInput } from "@t3tools/contracts";
 import { T, useGT } from "gt-react";
-import { LockKeyholeIcon } from "lucide-react";
+import { ChevronDownIcon, ChevronUpIcon, LockKeyholeIcon, XIcon } from "lucide-react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { findStepFromShortcut } from "~/keybindings";
+import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group";
 import type { DiscussionOtherViewMatchSummary } from "./discussion.logic";
 import type { Audience } from "./DiscussionShare";
-import { ThreadFindBar } from "./ThreadFindBar";
+import {
+  formatThreadFindCount,
+  nextThreadFindAnnouncement,
+  type ThreadFindAnnouncement,
+} from "./threadFind";
 
 export function DiscussionFindBar({
   open,
@@ -35,29 +43,114 @@ export function DiscussionFindBar({
   readonly members: DiscussionInput["participants"];
   readonly onSelectAudience: (audience: Audience) => void;
 }) {
+  const inputRef = useRef<HTMLInputElement | null>(null);
   const gt = useGT();
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- focuses and selects the input DOM node when the bar opens or a find shortcut fires
+  useEffect(() => {
+    if (!open) return;
+    inputRef.current?.focus();
+    inputRef.current?.select();
+  }, [
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Each find shortcut bumps the request id, so an already-open bar refocuses and reselects its query.
+    focusRequestId,
+    open,
+  ]);
+
+  const hasQuery = query.trim().length > 0;
+  const noResults = hasQuery && matchCount === 0;
+  const label = hasQuery ? formatThreadFindCount(activeIndex, matchCount) : "";
+  const [storedAnnouncement, setAnnouncement] = useState<ThreadFindAnnouncement | null>(null);
+  const announcement = nextThreadFindAnnouncement(storedAnnouncement, {
+    navigationId,
+    text: label,
+    settled: true,
+    provisional: false,
+  });
+  if (announcement !== storedAnnouncement) setAnnouncement(announcement);
+
   if (!open) return null;
+
+  const navigationDisabled = matchCount === 0;
+  const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    const step =
+      event.key === "Enter" ? (event.shiftKey ? -1 : 1) : findStepFromShortcut(event.nativeEvent);
+    if (step === null) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (step === -1) onPrevious();
+    else onNext();
+  };
 
   return (
     <div
       data-thread-find-bar
-      className="pointer-events-none absolute top-3 right-3 z-40 flex w-[min(var(--thread-details-panel-width),calc(100%-1.5rem))] flex-col gap-1.5 [&>[data-thread-find-bar]]:pointer-events-auto [&>[data-thread-find-bar]]:static [&>[data-thread-find-bar]]:w-full"
+      className={cn(
+        "z-40 flex flex-col gap-1.5",
+        "shrink-0 border-b border-border/60 bg-background/95 px-3 py-2 backdrop-blur-sm",
+        "sm:pointer-events-none sm:absolute sm:top-3 sm:right-3 sm:w-[min(var(--thread-details-panel-width),calc(100%-1.5rem))] sm:border-0 sm:bg-transparent sm:p-0 sm:backdrop-blur-none",
+      )}
     >
-      <ThreadFindBar
-        open={open}
-        query={query}
-        matchCount={matchCount}
-        activeIndex={activeIndex}
-        status={null}
-        onRetry={() => {}}
-        navigationId={navigationId}
-        settled={true}
-        focusRequestId={focusRequestId}
-        onQueryChange={onQueryChange}
-        onNext={onNext}
-        onPrevious={onPrevious}
-        onClose={onClose}
-      />
+      <div className="pointer-events-auto w-full transition-opacity duration-150 ease-out starting:opacity-0 motion-reduce:transition-none">
+        <InputGroup
+          variant="popover"
+          size="lg"
+          onContextMenu={(event) => event.stopPropagation()}
+          role="search"
+          aria-label={gt`Find in discussion`}
+          className="w-full"
+        >
+          <InputGroupInput
+            ref={inputRef}
+            type="search"
+            size="sm"
+            value={query}
+            aria-label={gt`Find in discussion`}
+            placeholder={gt`Find in discussion`}
+            maxLength={200}
+            spellCheck={false}
+            autoComplete="off"
+            onChange={(event) => onQueryChange(event.target.value)}
+            onKeyDown={handleKeyDown}
+          />
+          <InputGroupAddon align="inline-end" inset="pill">
+            <span aria-live="polite" className="sr-only">
+              {announcement.text}
+            </span>
+            <span
+              aria-hidden
+              className={cn(
+                "min-w-10 text-center text-xs tabular-nums",
+                noResults ? "text-destructive" : "text-muted-foreground",
+              )}
+            >
+              {label}
+            </span>
+            <Button
+              size="icon-xs"
+              variant="ghost"
+              aria-label={gt`Previous match`}
+              disabled={navigationDisabled}
+              onClick={onPrevious}
+            >
+              <ChevronUpIcon />
+            </Button>
+            <Button
+              size="icon-xs"
+              variant="ghost"
+              aria-label={gt`Next match`}
+              disabled={navigationDisabled}
+              onClick={onNext}
+            >
+              <ChevronDownIcon />
+            </Button>
+            <Button size="icon-xs" variant="ghost" aria-label={gt`Close find`} onClick={onClose}>
+              <XIcon />
+            </Button>
+          </InputGroupAddon>
+        </InputGroup>
+      </div>
       {otherViews.length > 0 ? (
         <div className="dropdown-glass pointer-events-auto flex flex-wrap items-center gap-1 rounded-xl border border-border/70 px-2.5 py-1.5 text-xs text-muted-foreground shadow-sm">
           <span className="shrink-0">

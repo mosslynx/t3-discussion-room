@@ -248,13 +248,68 @@ describe("workflowChip", () => {
 });
 
 describe("workflowRunRefreshKey", () => {
-  it("reads an ended run again only when it changes, and one under way on any change", () => {
-    const snapshot = (runs: ReadonlyArray<WorkflowRun>) => ({ workflows: [], runs, questions: [] });
+  it("tracks changes to the target run and its open questions without invalidating on unrelated runs", () => {
+    const snapshot = (
+      runs: ReadonlyArray<WorkflowRun>,
+      questions: ReadonlyArray<WorkflowQuestion> = [],
+    ) => ({ workflows: [], runs, questions });
     const ended = run("old", { endedAt: at(5), updatedAt: at(5) });
-    const before = snapshot([ended, run("busy", { updatedAt: at(6) })]);
-    const after = snapshot([ended, run("busy", { updatedAt: at(7) })]);
-    expect(workflowRunRefreshKey(before, "old")).toBe(workflowRunRefreshKey(after, "old"));
-    expect(workflowRunRefreshKey(before, "busy")).not.toBe(workflowRunRefreshKey(after, "busy"));
+    const active = run("active", { status: "waiting", updatedAt: at(6) });
+    const other = run("other", { updatedAt: at(6) });
+    const before = snapshot([ended, active, other]);
+    const unrelatedChange = snapshot(
+      [ended, active, run("other", { updatedAt: at(7) })],
+      [question("other")],
+    );
+
+    expect(workflowRunRefreshKey(before, "old")).toBe(
+      workflowRunRefreshKey(unrelatedChange, "old"),
+    );
+    expect(workflowRunRefreshKey(before, "active")).toBe(
+      workflowRunRefreshKey(unrelatedChange, "active"),
+    );
+
+    // Reopening an ended run, or changing status/detail/title/tags/progress/questions, invalidates.
+    expect(workflowRunRefreshKey(before, "old")).not.toBe(
+      workflowRunRefreshKey(snapshot([{ ...ended, endedAt: null, status: "waiting" }]), "old"),
+    );
+    expect(workflowRunRefreshKey(before, "active")).not.toBe(
+      workflowRunRefreshKey(snapshot([{ ...active, updatedAt: at(7) }]), "active"),
+    );
+    expect(workflowRunRefreshKey(before, "active")).not.toBe(
+      workflowRunRefreshKey(snapshot([{ ...active, detail: "agent reply" }]), "active"),
+    );
+    expect(workflowRunRefreshKey(before, "active")).not.toBe(
+      workflowRunRefreshKey(snapshot([{ ...active, title: "Renamed" }]), "active"),
+    );
+    expect(workflowRunRefreshKey(before, "active")).not.toBe(
+      workflowRunRefreshKey(snapshot([{ ...active, tags: ["discussion/pinned"] }]), "active"),
+    );
+    expect(workflowRunRefreshKey(before, "active")).not.toBe(
+      workflowRunRefreshKey(
+        snapshot([
+          {
+            ...active,
+            progress: {
+              done: 1,
+              failed: 0,
+              step: { name: "reply-0-0-0", kind: "agent", status: "completed", startedAt: at(6) },
+            },
+          },
+        ]),
+        "active",
+      ),
+    );
+    expect(workflowRunRefreshKey(before, "active")).not.toBe(
+      workflowRunRefreshKey(snapshot([active], [question("active")]), "active"),
+    );
+
+    // Unlisted runs fall back to the snapshot reference.
+    expect(workflowRunRefreshKey(undefined, "missing")).toBeUndefined();
+    expect(workflowRunRefreshKey(before, "missing")).toBe(before);
+    expect(workflowRunRefreshKey(before, "missing")).not.toBe(
+      workflowRunRefreshKey(unrelatedChange, "missing"),
+    );
   });
 });
 

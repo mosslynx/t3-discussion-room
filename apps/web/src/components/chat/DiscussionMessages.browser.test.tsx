@@ -1,4 +1,5 @@
 import { RegistryContext } from "@effect/atom-react";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   DISCUSSION_ARCHIVED_TAG,
   DISCUSSION_PINNED_TAG,
@@ -7,6 +8,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ThreadId,
   type DiscussionInput,
   type ModelSelection,
   type ServerProviderModel,
@@ -19,6 +21,7 @@ import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
+import { useComposerDraftStore } from "../../composerDraftStore";
 import type { AppModelOption } from "../../modelSelection";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { serverEnvironment } from "../../state/server";
@@ -1256,7 +1259,7 @@ it("auto-expands collapsed independent card and reply on jump and renders natura
   );
 
   // Collapsed-sidebar top bar shows natural Chinese navigation copy and zero 单聊.
-  await expect.element(screen.getByRole("button", { name: /会议导航/ })).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: /讨论导航/ })).toBeVisible();
   await expect.element(screen.getByText("2 位成员 · 第 4 / 4 轮")).toBeVisible();
   expect(screen.container.textContent).not.toContain("单聊");
 
@@ -1360,6 +1363,7 @@ it("folds long round summary conclusions and decisions beyond 4 items and auto-e
         isIndependent: false,
         scope: "public",
         audience: null,
+        occurrence: 0,
       },
       findNavigationId: 1,
     }),
@@ -2501,21 +2505,24 @@ it("renders DiscussionRoomSidebar Summary model row, opens multi-provider picker
     .element(screen.getByRole("button", { name: "Reset summary model to Auto" }))
     .not.toBeInTheDocument();
 
-  // Opening picker shows full provider sidebar (non-participant Claude is selectable) with 0 rows pre-selected.
+  // Opening picker in Auto mode omits the misleading empty effort pane and pre-selects 0 rows.
   const summaryRowButton = screen.getByRole("button", { name: "Change summary model" });
   await summaryRowButton.click();
   const dialog = page.getByRole("dialog");
   await expect.element(dialog.getByPlaceholder("Search models...")).toBeVisible();
   expect(document.querySelector("[data-model-picker-sidebar]")).not.toBeNull();
+  expect(document.querySelector("[data-model-picker-effort]")).toBeNull();
+  await expect.element(dialog.getByText("No effort levels")).not.toBeInTheDocument();
   expect(dialog.element().querySelector('[role="option"][aria-selected="true"]')).toBeNull();
 
-  // Pick Claude (not a discussion member!) -> Claude Sonnet 4.6.
+  // Pick Claude (not a discussion member!) -> Claude Sonnet 4.6; picker stays open for effort tuning.
   await dialog.getByRole("button", { name: "Claude" }).click();
   await dialog.getByRole("option", { name: /Claude Sonnet 4\.6/ }).click();
   expect(onSummaryModelChange).toHaveBeenCalledWith({
     instanceId: claudeInstanceId,
     model: "claude-sonnet-4-6",
   });
+  await expect.element(dialog.getByPlaceholder("Search models...")).toBeVisible();
 
   // Rerender with custom summary model + effort; effort updates work in docked column and footer resets to Auto.
   const customSelection: ModelSelection = {
@@ -2525,6 +2532,7 @@ it("renders DiscussionRoomSidebar Summary model row, opens multi-provider picker
   };
   await screen.rerender(renderSummarySidebar({ summaryModel: customSelection }));
   await expect.element(screen.getByText("Claude Sonnet 4.6")).toBeVisible();
+  expect(document.querySelector("[data-model-picker-effort]")).not.toBeNull();
   await expect.element(dialog.getByRole("radio", { name: "Max" })).toBeVisible();
   await dialog.getByRole("radio", { name: "Max" }).click();
   expect(onSummaryModelChange).toHaveBeenLastCalledWith({
@@ -2533,10 +2541,39 @@ it("renders DiscussionRoomSidebar Summary model row, opens multi-provider picker
     options: [{ id: "reasoningEffort", value: "max" }],
   });
 
+  // While updatingSummaryModel is true, effort controls are disabled so clicks aren't silently dropped.
+  await screen.rerender(
+    renderSummarySidebar({ summaryModel: customSelection, updatingSummaryModel: true }),
+  );
+  await expect.element(dialog.getByRole("radio", { name: "Max" })).toBeDisabled();
+  await screen.rerender(
+    renderSummarySidebar({ summaryModel: customSelection, updatingSummaryModel: false }),
+  );
+  await expect.element(dialog.getByRole("radio", { name: "Max" })).toBeEnabled();
+
   // Footer "Use Auto (last speaker)" resets to null and closes picker.
   await dialog.getByRole("button", { name: "Use Auto (last speaker)" }).click();
   expect(onSummaryModelChange).toHaveBeenLastCalledWith(null);
   await expect.element(page.getByPlaceholder("Search models...")).not.toBeInTheDocument();
+
+  // Missing/removed configured summary provider shows Unavailable badge and opens picker on a ready fallback provider.
+  const missingProviderSelection: ModelSelection = {
+    instanceId: ProviderInstanceId.make("removed-summary-provider"),
+    model: "legacy-summary-model",
+  };
+  await screen.rerender(renderSummarySidebar({ summaryModel: missingProviderSelection }));
+  await expect.element(screen.getByText("Unavailable")).toBeVisible();
+  await expect.element(screen.getByText("legacy-summary-model")).toBeVisible();
+  await summaryRowButton.click();
+  const fallbackDialog = page.getByRole("dialog");
+  await expect.element(fallbackDialog.getByPlaceholder("Search models...")).toBeVisible();
+  await expect.element(fallbackDialog.getByText("No models found")).not.toBeInTheDocument();
+  await expect.element(fallbackDialog.getByRole("option", { name: /Gemini 4 Neon/ })).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByPlaceholder("Search models...")).not.toBeInTheDocument();
+
+  // Restore valid custom selection and verify hover reset + disabled gating.
+  await screen.rerender(renderSummarySidebar({ summaryModel: customSelection }));
 
   // One-click reset button appears on hover/focus when custom model is active and calls onSummaryModelChange(null).
   await summaryRowButton.hover();
@@ -2556,4 +2593,218 @@ it("renders DiscussionRoomSidebar Summary model row, opens multi-provider picker
   await expect
     .element(screen.getByRole("button", { name: "Reset summary model to Auto" }))
     .toBeDisabled();
+});
+
+it("disables New side chat on ended discussions, highlights multi-occurrence find matches, isolates draftTarget subscriptions, and guards missing clipboard", async () => {
+  await page.viewport(1280, 800);
+  const registry = AtomRegistry.make({
+    initialValues: [
+      Atom.initialValue(serverEnvironment.updateDiscussion.permissionAtom(environmentId), true),
+    ],
+  });
+  const fixture = makeOpenFloorFixture([
+    completedStep("summary-0", "t-sum-0", {
+      member: 1,
+      model: "gpt-5.4",
+      headline: "Cache layer keeps cache warm",
+      conclusions: [{ text: "Keep warm cache entries", members: ["Antigravity"] }],
+      disagreements: [],
+      decisions: ["Choose default cache TTL (30s vs 5m)"],
+    }),
+  ]);
+  const draftTarget = scopeThreadRef(
+    environmentId,
+    ThreadId.make("discussion-draft-isolated-test"),
+  );
+  useComposerDraftStore.getState().setPrompt(draftTarget, "");
+
+  // 1. Ended discussion disables + New side chat in DiscussionRoomSidebar, and draftTarget updates decision leaf state.
+  await using sidebarScreen = await render(
+    <RegistryContext.Provider value={registry}>
+      <SharedTooltipProvider>
+        <div style={{ width: 256 }}>
+          <DiscussionRoomSidebar
+            environmentId={environmentId}
+            gitCwd={null}
+            baseRef={"b".repeat(40)}
+            workspace={null}
+            members={fixture.data.discussion!.participants}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={providers}
+            options={options}
+            timeline={fixture.allTimeline}
+            steps={fixture.data.steps}
+            runActive={false}
+            isStarted={true}
+            isEnded={true}
+            canEditModels={false}
+            audience={null}
+            onViewAudience={vi.fn()}
+            draftTarget={draftTarget}
+            onUseDecision={vi.fn()}
+            onBackToAllThreads={vi.fn()}
+          />
+        </div>
+      </SharedTooltipProvider>
+    </RegistryContext.Provider>,
+  );
+
+  await expect.element(sidebarScreen.getByRole("button", { name: "New side chat" })).toBeDisabled();
+  await expect
+    .element(sidebarScreen.getByText("Click + to start a private or group chat"))
+    .not.toBeInTheDocument();
+
+  const sidebarDecision = sidebarScreen.getByRole("button", {
+    name: "Choose default cache TTL (30s vs 5m)",
+  });
+  await expect.element(sidebarDecision).not.toHaveAttribute("data-in-draft");
+  useComposerDraftStore
+    .getState()
+    .setPrompt(draftTarget, 'Regarding "Choose default cache TTL (30s vs 5m)": 30s');
+  await expect.element(sidebarDecision).toHaveAttribute("data-in-draft", "true");
+
+  // 2. Multi-occurrence find highlights the requested occurrence index inside a reply,
+  //    and draftTarget reflects in-draft state on DiscussionRoundSummaryCard.
+  const multiFixture = makeOpenFloorFixture([
+    completedStep("message-1", null, {
+      visibility: "public",
+      recipients: [0, 1],
+      automatic: false,
+      quotes: [],
+      question: "Check repeated cache occurrences",
+      models: [{ model: "gemini-4-neon" }, { model: "gpt-5.4" }],
+    }),
+    completedStep("reply-1-0-0", "t-agy-1", "First cache mention and second cache mention."),
+    completedStep("summary-1", "t-sum-1", {
+      member: 0,
+      model: "gemini-4-neon",
+      headline: "Cache summary",
+      conclusions: [],
+      disagreements: [],
+      decisions: ["Choose default cache TTL (30s vs 5m)"],
+    }),
+  ]);
+
+  await using messagesScreen = await render(
+    renderView(multiFixture, null, {
+      draftTarget,
+      onUseDecision: vi.fn(),
+      findOpen: true,
+      findQuery: "cache",
+      activeFindMatch: {
+        id: "reply-1-0-0",
+        turn: 1,
+        kind: "reply",
+        member: 0,
+        replyName: "reply-1-0-0",
+        isIndependent: false,
+        scope: "public",
+        audience: null,
+        occurrence: 0,
+      },
+      findNavigationId: 1,
+    }),
+  );
+
+  await expect
+    .element(
+      messagesScreen.getByRole("button", {
+        name: /Choose default cache TTL \(30s vs 5m\).*In draft/,
+      }),
+    )
+    .toHaveAttribute("data-in-draft", "true");
+  useComposerDraftStore.getState().setPrompt(draftTarget, "");
+  await expect
+    .element(
+      messagesScreen.getByRole("button", {
+        name: "Choose default cache TTL (30s vs 5m)",
+      }),
+    )
+    .not.toHaveAttribute("data-in-draft");
+
+  const readActiveHighlightOffset = () => {
+    const highlight = CSS.highlights?.get("t3-thread-find-active");
+    if (!highlight) return null;
+    const [firstRange] = [...highlight] as AbstractRange[];
+    return firstRange?.startOffset ?? null;
+  };
+  await expect.poll(readActiveHighlightOffset).toBe(6);
+
+  await messagesScreen.rerender(
+    renderView(multiFixture, null, {
+      draftTarget,
+      onUseDecision: vi.fn(),
+      findOpen: true,
+      findQuery: "cache",
+      activeFindMatch: {
+        id: "reply-1-0-0",
+        turn: 1,
+        kind: "reply",
+        member: 0,
+        replyName: "reply-1-0-0",
+        isIndependent: false,
+        scope: "public",
+        audience: null,
+        occurrence: 1,
+      },
+      findNavigationId: 2,
+    }),
+  );
+  await expect.poll(readActiveHighlightOffset).toBe(31);
+
+  // 3. Missing navigator.clipboard (insecure HTTP LAN) never throws on reply Copy, summary Copy, or Base commit copy.
+  const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", {
+    value: undefined,
+    configurable: true,
+  });
+  try {
+    await messagesScreen.getByRole("button", { name: "Copy" }).first().click();
+    await messagesScreen.getByRole("button", { name: "Copy" }).last().click();
+    await sidebarScreen.getByRole("tab", { name: /Members \(2\)/ }).click();
+    await sidebarScreen.getByRole("button", { name: /Copy base commit/ }).click();
+  } finally {
+    if (originalClipboardDescriptor) {
+      Object.defineProperty(navigator, "clipboard", originalClipboardDescriptor);
+    } else {
+      Reflect.deleteProperty(navigator, "clipboard");
+    }
+  }
+
+  // 4. Mobile 390x844 hides redundant Discussion nav button and keeps expanded reply avatar & chevron on row 1.
+  await page.viewport(390, 844);
+  try {
+    const mobileFixture = makeFixture();
+    await using mobileScreen = await render(
+      renderView(mobileFixture, null, { sidebarOpen: false }),
+    );
+    await expect
+      .element(mobileScreen.getByRole("button", { name: /Discussion nav/ }))
+      .not.toBeInTheDocument();
+
+    // Expand an independent reply on Turn 3 and verify avatar top-alignment, pinned collapse button, and clean header (no hover actions inside header).
+    await mobileScreen.getByRole("button", { name: /Round 3 agy independent/ }).click();
+    const replyArticle = mobileScreen.container.querySelector<HTMLElement>(
+      '[data-timeline-row-id="reply-3-0-0"]',
+    )!;
+    const avatarButton = replyArticle.querySelector<HTMLElement>(
+      'button[aria-label="Private chat with Antigravity"]',
+    )!;
+    const authorButton = replyArticle.querySelector<HTMLElement>("button.font-medium")!;
+    const collapseButton = replyArticle.querySelector<HTMLElement>(
+      'button[aria-label="Collapse reply"]',
+    )!;
+    const headerRow = collapseButton.parentElement!;
+    expect(avatarButton.classList.contains("self-start")).toBe(true);
+    expect(collapseButton.classList.contains("shrink-0")).toBe(true);
+    expect(headerRow.contains(authorButton)).toBe(true);
+    expect(headerRow.textContent).not.toContain("Copy");
+    expect(headerRow.textContent).not.toContain("Share");
+    expect(replyArticle.textContent).toContain("Copy");
+  } finally {
+    await page.viewport(1280, 800);
+  }
 });

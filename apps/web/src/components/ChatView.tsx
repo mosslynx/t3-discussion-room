@@ -96,9 +96,12 @@ import {
   AuthPreviewOperateScope,
   AuthTerminalOperateScope,
   DISCUSSION_WORKFLOW,
+  isDiscussionArchived,
+  isDiscussionPinned,
   missingWorkspacePath,
   WORKSPACE_MISSING_ERROR_CODE,
   type AssistantCitation,
+  type DiscussionAction,
   type ResponseContextRecord,
   type ChatFileAttachment,
   type EnvironmentId,
@@ -263,7 +266,8 @@ import {
   resolveThreadOpenRoute,
   type SideChatParentPanel,
 } from "~/lib/sideChatPane";
-import { useOwnerWindow } from "~/lib/ownerWindow";
+import { eventDocument, isElementOfAnyWindow, useOwnerWindow } from "~/lib/ownerWindow";
+import { TYPE_TO_FOCUS_FLOATING_LAYER_SELECTOR } from "./chat/composerFocusRedirect";
 import { useThreadPopoutStore } from "~/threadPopoutStore";
 import {
   NO_PROVIDER_MODEL_SELECTION,
@@ -1673,6 +1677,59 @@ export default function ChatView(props: ChatViewProps) {
   const serverConfig = activeThread
     ? (activeEnvironment?.serverConfig ?? null)
     : (primaryEnvironment?.serverConfig ?? null);
+  const memorizedDiscussionRunId = currentDiscussion?.runId ?? null;
+  const discussionWorkflowsLive = useEnvironmentQuery(
+    !embedded &&
+      !poppedOut &&
+      serverConfig?.settings.workflowsEnabled === true &&
+      (memorizedDiscussionRunId !== null || openDiscussion?.runId != null)
+      ? serverEnvironment.workflowsLive({ environmentId, input: {} })
+      : null,
+  );
+  const discussionLiveRuns = discussionWorkflowsLive.data?.runs;
+  if (
+    openDiscussion === null &&
+    currentDiscussion !== null &&
+    currentDiscussion.runId !== null &&
+    discussionLiveRuns !== undefined &&
+    !discussionLiveRuns.some((run) => run.runId === currentDiscussion.runId)
+  ) {
+    setDiscussionMemory({
+      ...currentDiscussion,
+      runId: null,
+      draft: null,
+      backgroundOpen: false,
+    });
+  }
+  const activeDiscussionRun =
+    openDiscussion?.runId != null && discussionLiveRuns !== undefined
+      ? (discussionLiveRuns.find((run) => run.runId === openDiscussion.runId) ?? null)
+      : null;
+  const canUpdateDiscussion = useAtomValue(
+    serverEnvironment.updateDiscussion.permissionAtom(
+      !embedded && !poppedOut && openDiscussion?.runId != null ? environmentId : null,
+    ),
+  );
+  const updateDiscussion = useAtomCommand(serverEnvironment.updateDiscussion, {
+    reportFailure: false,
+  });
+  const runDiscussionShortcutAction = async (
+    runId: string,
+    action: DiscussionAction["action"],
+    errorTitle: string,
+  ) => {
+    const result = await updateDiscussion({
+      environmentId,
+      input: { runId, turn: 0, action },
+    });
+    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+      toastManager.add({
+        type: "error",
+        title: errorTitle,
+        description: thrownErrorMessage(squashAtomCommandFailure(result), messages),
+      });
+    }
+  };
   const providerEnvironmentId = (activeThread ? activeEnvironment : primaryEnvironment)
     ?.environmentId;
   const gitCwd = activeProject
@@ -2954,6 +3011,7 @@ export default function ChatView(props: ChatViewProps) {
           },
   });
   const copyActiveThreadReference = () => {
+    if (openDiscussion) return;
     const target = readActiveThreadReferenceCopyTarget();
     if (target === null) return;
     void copyActiveReference(target, { notifySuccess: true });
@@ -3429,20 +3487,65 @@ export default function ChatView(props: ChatViewProps) {
     commands: {
       ...terminalShortcuts,
       ...rightPanelShortcuts,
-      ...threadLifecycleShortcuts,
       ...(openDiscussion
         ? {
             "modelPicker.toggle": ({ event }) => {
               if (!event.repeat) discussionControls.current?.toggleModelPicker();
             },
             "threadPanel.toggle": () => false,
+            "thread.pin": ({ event }) => {
+              if (
+                eventDocument(event).querySelector(TYPE_TO_FOCUS_FLOATING_LAYER_SELECTOR) !== null
+              )
+                return false;
+              if (
+                isElementOfAnyWindow(event.target) &&
+                event.target.closest('[role="combobox"][aria-expanded="true"]') !== null
+              )
+                return false;
+              if (
+                !activeDiscussionRun ||
+                activeDiscussionRun.endedAt !== null ||
+                !canUpdateDiscussion
+              )
+                return false;
+              if (event.repeat) return;
+              const isPinned =
+                !isDiscussionArchived(activeDiscussionRun) &&
+                isDiscussionPinned(activeDiscussionRun);
+              void runDiscussionShortcutAction(
+                activeDiscussionRun.runId,
+                { _tag: isPinned ? "unpin" : "pin" },
+                gt`Could not update pin state`,
+              );
+            },
+            "thread.settle": ({ event }) => {
+              if (
+                eventDocument(event).querySelector(TYPE_TO_FOCUS_FLOATING_LAYER_SELECTOR) !== null
+              )
+                return false;
+              if (!activeDiscussionRun || !canUpdateDiscussion) return false;
+              if (event.repeat) return;
+              const isEnded = activeDiscussionRun.endedAt !== null;
+              const isArchived = !isEnded && isDiscussionArchived(activeDiscussionRun);
+              void runDiscussionShortcutAction(
+                activeDiscussionRun.runId,
+                { _tag: isEnded ? "reopen" : isArchived ? "unarchive" : "archive" },
+                isEnded
+                  ? gt`Could not reopen discussion`
+                  : isArchived
+                    ? gt`Could not unarchive discussion`
+                    : gt`Could not archive discussion`,
+              );
+            },
           }
-        : {}),
+        : threadLifecycleShortcuts),
       "rightPanel.close": ({ event }) => {
         if (!activeRightPanelSurface) return false;
         if (!event.repeat) closeActiveRightPanelSurfaceStable();
       },
       "thread.copyReference": ({ event }) => {
+        if (openDiscussion) return false;
         if (!event.repeat) copyActiveThreadReference();
       },
       "chat.find": () => {
@@ -3483,6 +3586,7 @@ export default function ChatView(props: ChatViewProps) {
         return steerNextQueuedMessage(event.repeat);
       },
       "thread.editQueuedMessage": ({ event }) =>
+        !openDiscussion &&
         routeKind !== "draft" &&
         composerRef.current?.isCaretAtStart() === true &&
         queuedRunsControlRef.current?.editLatest(event.repeat) === true,
@@ -4417,50 +4521,52 @@ export default function ChatView(props: ChatViewProps) {
               rightPanelOpen={inlineRightPanelOwnsTitleBar}
               discussion={
                 discussionProject ? (
-                  <DiscussionButton
-                    open={openDiscussion !== null}
-                    onClick={() => {
-                      discussionSidebarSlot?.setPeekedDiscussionKey(null);
-                      if (openDiscussion) {
+                  <div className={openDiscussion ? "shrink-0 max-sm:hidden" : "contents"}>
+                    <DiscussionButton
+                      open={openDiscussion !== null}
+                      onClick={() => {
+                        discussionSidebarSlot?.setPeekedDiscussionKey(null);
+                        if (openDiscussion) {
+                          setDiscussionMemory({
+                            threadKey: routeThreadKey,
+                            runId: openDiscussion.runId,
+                            draft: null,
+                            backgroundOpen: false,
+                          });
+                          void navigateDiscussionSearch(null);
+                          return;
+                        }
+                        const draft = composerRef.current?.getSendContext() ?? null;
+                        if (
+                          !currentDiscussion &&
+                          !activeThread.workflowRun?.discussion &&
+                          draft?.prompt &&
+                          !draft.answeringPendingUserInput &&
+                          !collectInlineContextIds(draft.prompt).length
+                        ) {
+                          const target = scopeThreadRef(
+                            environmentId,
+                            ThreadId.make(`meeting-${routeThreadKey}-public-chat`),
+                          );
+                          if (!useComposerDraftStore.getState().getComposerDraft(target))
+                            setComposerDraftPrompt(target, draft.prompt);
+                        }
+                        const nextRunId = currentDiscussion
+                          ? currentDiscussion.runId
+                          : activeThread.workflowRun?.discussion &&
+                              activeThread.workflowRun.workflow === DISCUSSION_WORKFLOW
+                            ? activeThread.workflowRun.runId
+                            : null;
                         setDiscussionMemory({
                           threadKey: routeThreadKey,
-                          runId: openDiscussion.runId,
-                          draft: null,
+                          runId: nextRunId,
+                          draft,
                           backgroundOpen: false,
                         });
-                        void navigateDiscussionSearch(null);
-                        return;
-                      }
-                      const draft = composerRef.current?.getSendContext() ?? null;
-                      if (
-                        !currentDiscussion &&
-                        !activeThread.workflowRun?.discussion &&
-                        draft?.prompt &&
-                        !draft.answeringPendingUserInput &&
-                        !collectInlineContextIds(draft.prompt).length
-                      ) {
-                        const target = scopeThreadRef(
-                          environmentId,
-                          ThreadId.make(`meeting-${routeThreadKey}-public-chat`),
-                        );
-                        if (!useComposerDraftStore.getState().getComposerDraft(target))
-                          setComposerDraftPrompt(target, draft.prompt);
-                      }
-                      const nextRunId = currentDiscussion
-                        ? currentDiscussion.runId
-                        : activeThread.workflowRun?.discussion &&
-                            activeThread.workflowRun.workflow === DISCUSSION_WORKFLOW
-                          ? activeThread.workflowRun.runId
-                          : null;
-                      setDiscussionMemory({
-                        threadKey: routeThreadKey,
-                        runId: nextRunId,
-                        draft,
-                        backgroundOpen: false,
-                      });
-                      void navigateDiscussionSearch(discussionSearchParamValue(nextRunId));
-                    }}
-                  />
+                        void navigateDiscussionSearch(discussionSearchParamValue(nextRunId));
+                      }}
+                    />
+                  </div>
                 ) : null
               }
               // A pop-out is pinned to its thread, so its project is a label there.

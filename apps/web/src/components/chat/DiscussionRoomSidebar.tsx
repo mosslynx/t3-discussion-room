@@ -43,6 +43,8 @@ import {
   XIcon,
 } from "lucide-react";
 import { useRef, useState, type ComponentProps } from "react";
+import { resolveComposerDraftKey, useComposerDraftStore } from "../../composerDraftStore";
+import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { useT3ProjectFileState } from "../../hooks/useT3ProjectFileScripts";
 import { useFormattingLocale } from "../../i18n/I18nProvider";
 import { formatContextWindowTokens } from "../../lib/contextWindow";
@@ -157,6 +159,7 @@ export interface DiscussionRoomSidebarProps {
     | undefined;
   readonly compactingMemberIndices?: ReadonlySet<number> | undefined;
   readonly isDiscussionRunning?: boolean | undefined;
+  readonly draftTarget?: ScopedThreadRef | null | undefined;
   readonly draftPrompt?: string | undefined;
   readonly onUseDecision?: ((decision: DiscussionPendingDecision) => void) | undefined;
   readonly onBackToAllThreads: () => void;
@@ -278,6 +281,8 @@ function AddMemberAction({
   onOpenChange,
   disabled,
   disabledReason,
+  popupSide,
+  popupAlign,
   onAddMember,
   onOpenProviderSetup,
 }: {
@@ -289,6 +294,8 @@ function AddMemberAction({
   readonly onOpenChange: (open: boolean) => void;
   readonly disabled: boolean;
   readonly disabledReason: string | null;
+  readonly popupSide: ComponentProps<typeof PopoverPopup>["side"];
+  readonly popupAlign: "start" | "end";
   readonly onAddMember: (instanceId: ProviderInstanceId, model: string) => void;
   readonly onOpenProviderSetup?: ((instanceId: ProviderInstanceId) => void) | undefined;
 }) {
@@ -329,8 +336,8 @@ function AddMemberAction({
       onOpenChange={onOpenChange}
       onInstanceModelChange={onAddMember}
       {...(onOpenProviderSetup ? { onOpenProviderSetup } : {})}
-      popupSide="right"
-      popupAlign="start"
+      popupSide={popupSide}
+      popupAlign={popupAlign}
       popupSideOffset={8}
       trigger={
         <SharedTooltipTrigger
@@ -382,6 +389,8 @@ function DiscussionMemberRow({
   isInActiveBranch,
   isCompacting,
   isCompactingAny,
+  popupSide,
+  menuAlign,
   onPrivateChat,
   onCompactMember,
   onRemoveMember,
@@ -409,6 +418,8 @@ function DiscussionMemberRow({
   readonly isInActiveBranch: boolean;
   readonly isCompacting: boolean;
   readonly isCompactingAny: boolean;
+  readonly popupSide: ComponentProps<typeof PopoverPopup>["side"];
+  readonly menuAlign: "start" | "end";
   readonly onPrivateChat: () => void;
   readonly onCompactMember?: ((member: DiscussionMemberSummary) => void) | undefined;
   readonly onRemoveMember?: (() => void) | undefined;
@@ -529,7 +540,7 @@ function DiscussionMemberRow({
         disabled={!canEditMember}
         onInstanceModelChange={(_, nextModel) => onMemberModelChange?.(nextModel)}
         {...(onOpenProviderSetup ? { onOpenProviderSetup } : {})}
-        popupSide="right"
+        popupSide={popupSide}
         popupAlign="start"
         popupSideOffset={8}
         popupAnchor={rowRef}
@@ -741,7 +752,7 @@ function DiscussionMemberRow({
                 >
                   <MoreHorizontalIcon className="size-3.5" aria-hidden />
                 </SharedTooltipTrigger>
-                <MenuPopup side="right" align="start">
+                <MenuPopup side={popupSide} align={menuAlign}>
                   {hasCompactAction && onCompactMember ? (
                     <MenuItem
                       disabled={
@@ -821,6 +832,7 @@ function DiscussionSummaryModelRow({
   disabledReason,
   updating,
   pickerOpen,
+  popupSide,
   onPickerOpenChange,
   onSummaryModelChange,
   onOpenProviderSetup,
@@ -837,6 +849,7 @@ function DiscussionSummaryModelRow({
   readonly disabledReason: string | null;
   readonly updating: boolean;
   readonly pickerOpen: boolean;
+  readonly popupSide: ComponentProps<typeof PopoverPopup>["side"];
   readonly onPickerOpenChange: (open: boolean) => void;
   readonly onSummaryModelChange?: ((next: ModelSelection | null) => void) | undefined;
   readonly onOpenProviderSetup?: ((instanceId: ProviderInstanceId) => void) | undefined;
@@ -844,6 +857,7 @@ function DiscussionSummaryModelRow({
   const gt = useGT();
   const m = useMessages();
   const rowRef = useRef<HTMLDivElement | null>(null);
+  const keepOpenAfterPickRef = useRef(false);
   const [tooltipOpen, setTooltipOpen] = useState(false);
   if (pickerOpen && tooltipOpen) {
     setTooltipOpen(false);
@@ -851,16 +865,28 @@ function DiscussionSummaryModelRow({
   const summaryProvider = summaryModel
     ? providers.find((item) => item.instanceId === summaryModel.instanceId)
     : undefined;
+  const knownSummaryOptions = summaryModel
+    ? (pickerOptions.get(summaryModel.instanceId) ?? options.get(summaryModel.instanceId) ?? [])
+    : [];
+  const summaryModelOption = summaryModel
+    ? knownSummaryOptions.find((option) => option.slug === summaryModel.model)
+    : undefined;
+  const summaryServerModel = summaryModel
+    ? (summaryProvider?.models.find((option) => option.slug === summaryModel.model) ??
+      summaryProvider?.snapshot.models.find((option) => option.slug === summaryModel.model))
+    : undefined;
   const summaryModelLabel = summaryModel
-    ? ((pickerOptions.get(summaryModel.instanceId) ?? options.get(summaryModel.instanceId))?.find(
-        (option) => option.slug === summaryModel.model,
-      )?.name ??
-      summaryProvider?.models.find((option) => option.slug === summaryModel.model)?.name ??
-      summaryProvider?.snapshot.models.find((option) => option.slug === summaryModel.model)?.name ??
-      summaryModel.model)
+    ? (summaryModelOption?.name ?? summaryServerModel?.name ?? summaryModel.model)
     : null;
+  const summaryProviderReady =
+    summaryProvider !== undefined && isProviderInstancePickerReady(summaryProvider);
+  const summaryModelUnavailable =
+    summaryModel !== null &&
+    (!summaryProviderReady ||
+      summaryModelOption?.isUnavailable === true ||
+      (knownSummaryOptions.length > 0 && !summaryModelOption && !summaryServerModel));
   const summaryTraits: TraitsSelectionInput | null =
-    summaryModel && summaryProvider
+    summaryModel && summaryProvider && summaryProviderReady
       ? {
           provider: summaryProvider.driverKind,
           instanceId: summaryProvider.instanceId,
@@ -880,8 +906,20 @@ function DiscussionSummaryModelRow({
       : null;
   const effort = describeComposerEffort(summaryTraits, effortDisplay, "xs", m);
   const firstSummaryProvider = pickerProviders[0];
+  const resolvedPickerProvider =
+    summaryProvider &&
+    summaryProviderReady &&
+    pickerProviders.some((item) => item.instanceId === summaryProvider.instanceId)
+      ? summaryProvider
+      : (pickerProviders.find(isProviderInstancePickerReady) ?? firstSummaryProvider);
+  const hasMatchedPickerProvider =
+    summaryModel !== null &&
+    summaryProviderReady &&
+    resolvedPickerProvider?.instanceId === summaryModel.instanceId;
+  const showEffortColumn =
+    summaryModel !== null && summaryTraits !== null && hasMatchedPickerProvider;
   const canOpenPicker =
-    canEdit && onSummaryModelChange !== undefined && firstSummaryProvider !== undefined;
+    canEdit && onSummaryModelChange !== undefined && resolvedPickerProvider !== undefined;
 
   const rowContent = (
     <>
@@ -897,10 +935,17 @@ function DiscussionSummaryModelRow({
         )}
       </span>
       <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
-        <span className="w-full min-w-0 truncate font-medium leading-4 text-foreground/85">
-          {summaryModel
-            ? (summaryProvider?.displayName ?? gt`Summary model`)
-            : gt`Auto (last speaker)`}
+        <span className="flex w-full min-w-0 items-center gap-1.5">
+          <span className="min-w-0 truncate font-medium leading-4 text-foreground/85">
+            {summaryModel
+              ? (summaryProvider?.displayName ?? gt`Summary model`)
+              : gt`Auto (last speaker)`}
+          </span>
+          {summaryModelUnavailable ? (
+            <span className="shrink-0 rounded bg-muted/70 px-1 py-px text-3xs font-normal text-muted-foreground">
+              <T context="badge on a model that cannot be selected">Unavailable</T>
+            </span>
+          ) : null}
         </span>
         <span className="flex w-full min-w-0 items-center gap-1 text-2xs font-normal leading-3.5 text-muted-foreground">
           {summaryModel ? (
@@ -935,7 +980,14 @@ function DiscussionSummaryModelRow({
       </span>
       <span className="text-muted-foreground">
         {summaryModel
-          ? [summaryModelLabel, effort.detail].filter(Boolean).join(" · ")
+          ? [
+              summaryModelUnavailable && summaryModelLabel
+                ? gt`${{ model: summaryModelLabel }} (Unavailable)`
+                : summaryModelLabel,
+              effort.detail,
+            ]
+              .filter(Boolean)
+              .join(" · ")
           : gt`Uses the last active member`}
       </span>
       {updating ? (
@@ -956,18 +1008,23 @@ function DiscussionSummaryModelRow({
 
   return (
     <div ref={rowRef} className="group/summary-row flex min-w-0 items-center gap-0.5 rounded-lg">
-      {firstSummaryProvider ? (
+      {resolvedPickerProvider ? (
         <ProviderModelPicker
           environmentId={environmentId}
           workspaceCwd={gitCwd}
-          activeInstanceId={summaryModel?.instanceId ?? firstSummaryProvider.instanceId}
-          model={summaryModel?.model ?? ""}
-          {...(summaryModel === null ? { selectedModels: [] } : {})}
+          activeInstanceId={resolvedPickerProvider.instanceId}
+          model={hasMatchedPickerProvider ? summaryModel.model : ""}
+          {...(!hasMatchedPickerProvider ? { selectedModels: [] } : {})}
           instanceEntries={pickerProviders}
           modelOptionsByInstance={pickerOptions}
           lockedProvider={null}
           open={pickerOpen}
           onOpenChange={(nextOpen) => {
+            if (!nextOpen && keepOpenAfterPickRef.current) {
+              keepOpenAfterPickRef.current = false;
+              return;
+            }
+            keepOpenAfterPickRef.current = false;
             if (nextOpen) setTooltipOpen(false);
             onPickerOpenChange(nextOpen);
           }}
@@ -981,40 +1038,64 @@ function DiscussionSummaryModelRow({
             ) {
               return;
             }
+            // Undocked mode closes on pick inside ProviderModelPicker; keep open so effort levels appear immediately.
+            if (!showEffortColumn) {
+              keepOpenAfterPickRef.current = true;
+            }
             onSummaryModelChange?.({ instanceId, model: nextModel });
           }}
           {...(onOpenProviderSetup ? { onOpenProviderSetup } : {})}
-          popupSide="right"
+          popupSide={popupSide}
           popupAlign="start"
           popupSideOffset={8}
           popupAnchor={rowRef}
-          effortColumn={<ComposerEffortColumn traits={summaryTraits} />}
-          footer={
-            <>
-              <ComposerModelTraitsFooter traits={summaryTraits} />
-              <div className="flex items-center justify-between gap-2 border-t border-border/70 bg-muted/40 px-3 py-2">
-                <Button
-                  size="xs"
-                  variant={summaryModel === null ? "secondary" : "ghost-muted"}
-                  disabled={!canEdit || updating || summaryModel === null}
-                  onClick={() => {
-                    onPickerOpenChange(false);
-                    onSummaryModelChange?.(null);
-                  }}
-                >
-                  {summaryModel === null ? <CheckIcon aria-hidden /> : <MergeIcon aria-hidden />}
-                  {summaryModel === null ? (
-                    <T>Auto (last speaker)</T>
-                  ) : (
-                    <T>Use Auto (last speaker)</T>
-                  )}
-                </Button>
-                <span className="truncate text-2xs text-muted-foreground">
-                  <T>Uses the last active member</T>
-                </span>
-              </div>
-            </>
-          }
+          {...(showEffortColumn
+            ? {
+                effortColumn: (
+                  <fieldset
+                    disabled={updating}
+                    aria-busy={updating || undefined}
+                    className={cn(
+                      "m-0 flex min-h-0 min-w-0 flex-1 flex-col border-0 p-0",
+                      updating && "pointer-events-none opacity-60",
+                    )}
+                  >
+                    <ComposerEffortColumn traits={summaryTraits} />
+                  </fieldset>
+                ),
+                footer: (
+                  <>
+                    <fieldset
+                      disabled={updating}
+                      aria-busy={updating || undefined}
+                      className={cn(
+                        "m-0 min-w-0 border-0 p-0",
+                        updating && "pointer-events-none opacity-60",
+                      )}
+                    >
+                      <ComposerModelTraitsFooter traits={summaryTraits} />
+                    </fieldset>
+                    <div className="flex items-center justify-between gap-2 border-t border-border/70 bg-muted/40 px-3 py-2">
+                      <Button
+                        size="xs"
+                        variant="ghost-muted"
+                        disabled={!canEdit || updating}
+                        onClick={() => {
+                          onPickerOpenChange(false);
+                          onSummaryModelChange?.(null);
+                        }}
+                      >
+                        <MergeIcon aria-hidden />
+                        <T>Use Auto (last speaker)</T>
+                      </Button>
+                      <span className="truncate text-2xs text-muted-foreground">
+                        <T>Uses the last active member</T>
+                      </span>
+                    </div>
+                  </>
+                ),
+              }
+            : {})}
           trigger={
             <Tooltip
               open={pickerOpen ? false : tooltipOpen}
@@ -1100,22 +1181,119 @@ function DiscussionSummaryModelRow({
   );
 }
 
+function DiscussionSidebarDecisionButton({
+  decision,
+  isActiveScope,
+  scopeBadge,
+  draftTarget,
+  draftPrompt,
+  disabled,
+  onSelect,
+}: {
+  readonly decision: DiscussionPendingDecision;
+  readonly isActiveScope: boolean;
+  readonly scopeBadge: string | null;
+  readonly draftTarget?: ScopedThreadRef | null | undefined;
+  readonly draftPrompt: string;
+  readonly disabled: boolean;
+  readonly onSelect: () => void;
+}) {
+  const isInDraft = useComposerDraftStore((state) => {
+    if (!isActiveScope) return false;
+    const key = draftTarget ? resolveComposerDraftKey(state, draftTarget) : null;
+    const livePrompt = draftTarget
+      ? key
+        ? (state.draftsByThreadKey[key]?.prompt ?? "")
+        : ""
+      : draftPrompt;
+    return isDiscussionDecisionInDraft({
+      livePrompt,
+      decisionText: decision.text,
+    });
+  });
+
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      data-in-draft={isInDraft ? "true" : undefined}
+      onClick={onSelect}
+      className={cn(
+        "group/decision flex w-full min-w-0 cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 text-left text-xs leading-snug transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:opacity-70",
+        isInDraft
+          ? "bg-accent/55 text-foreground"
+          : "bg-muted/35 text-foreground/90 hover:bg-muted/70 hover:text-foreground",
+      )}
+    >
+      {isInDraft ? (
+        <CheckIcon className="mt-0.5 size-3.5 shrink-0 text-success" aria-hidden />
+      ) : (
+        <MessageSquarePlusIcon
+          className="mt-0.5 size-3.5 shrink-0 text-muted-foreground transition-colors group-hover/decision:text-foreground"
+          aria-hidden
+        />
+      )}
+      <span dir="auto" className="line-clamp-2 min-w-0 flex-1 wrap-anywhere">
+        {decision.text}
+      </span>
+      {scopeBadge ? (
+        <span className="mt-0.5 max-w-16 shrink-0 truncate rounded bg-muted/70 px-1 py-px text-3xs font-normal text-muted-foreground">
+          {scopeBadge}
+        </span>
+      ) : null}
+    </button>
+  );
+}
+
 function NewSideChatPopover({
   members,
   activeMemberIndices,
   providers,
+  disabled,
+  disabledReason,
+  popupSide,
+  popupAlign,
   onSelectAudience,
   onCloseMobile,
 }: {
   readonly members: DiscussionInput["participants"];
   readonly activeMemberIndices: ReadonlyArray<number>;
   readonly providers: ReadonlyArray<ProviderInstanceEntry>;
+  readonly disabled: boolean;
+  readonly disabledReason: string | null;
+  readonly popupSide: ComponentProps<typeof PopoverPopup>["side"];
+  readonly popupAlign: "start" | "end";
   readonly onSelectAudience: (audience: Audience) => void;
   readonly onCloseMobile?: (() => void) | undefined;
 }) {
   const gt = useGT();
   const [open, setOpen] = useState(false);
   const [selected, setSelected] = useState<number[]>([]);
+  if (disabled && open) {
+    setOpen(false);
+  }
+  if (disabled) {
+    return (
+      <SharedTooltipTrigger
+        render={
+          <span className="inline-flex">
+            <ThreadDetailsControl
+              size="icon-xs"
+              variant="ghost"
+              part="icon"
+              tone="muted"
+              disabled
+              aria-label={gt`New side chat`}
+            >
+              <PlusIcon className="size-3.5" aria-hidden />
+            </ThreadDetailsControl>
+          </span>
+        }
+        label={disabledReason ?? gt`New side chat`}
+        side="right"
+      />
+    );
+  }
   const effectiveSelected = selected.filter((index) => activeMemberIndices.includes(index));
 
   const toggleIndex = (index: number, checked: boolean) => {
@@ -1161,7 +1339,11 @@ function NewSideChatPopover({
       >
         <PlusIcon className="size-3.5" aria-hidden />
       </SharedTooltipTrigger>
-      <PopoverPopup side="right" align="start">
+      <PopoverPopup
+        side={popupSide}
+        align={popupAlign}
+        collisionAvoidance={{ side: "flip", align: "shift", fallbackAxisSide: "end" }}
+      >
         <div className="grid min-w-52 gap-3">
           <div className="grid gap-0.5">
             <span className="text-xs font-medium text-foreground">
@@ -1220,6 +1402,11 @@ function NewSideChatPopover({
 
 export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
   const gt = useGT();
+  const isMobileDrawer = useMediaQuery("max-md");
+  const popupSide: ComponentProps<typeof PopoverPopup>["side"] = isMobileDrawer
+    ? "bottom"
+    : "right";
+  const iconPopupAlign: "start" | "end" = isMobileDrawer ? "end" : "start";
   const isStarted = props.isStarted ?? (props.timeline.length > 0 || props.runActive);
   const defaultTab: "channels" | "members" = !isStarted && !props.loading ? "members" : "channels";
   const [activeTab, setActiveTab] = useState<"channels" | "members">(defaultTab);
@@ -1329,12 +1516,17 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
     props.audience !== null && !activeAudienceIncluded
       ? [{ audience: [...props.audience].sort((a, b) => a - b), count: 0 }, ...branches]
       : branches;
-  const outlineTurns = props.steps
-    ? discussionOutlineTurns(props.timeline, props.steps, props.members)
-    : [];
-  const pendingDecisions = props.steps
-    ? discussionPendingDecisions(props.timeline, props.steps, props.members)
-    : [];
+  const outlineTurns =
+    activeTab === "channels" && props.steps
+      ? discussionOutlineTurns(props.timeline, props.steps, props.members)
+      : [];
+  const hasCompletedSummaryStep =
+    props.steps?.some((step) => step.status === "completed" && step.name.startsWith("summary-")) ??
+    false;
+  const pendingDecisions =
+    hasCompletedSummaryStep && props.steps
+      ? discussionPendingDecisions(props.timeline, props.steps, props.members)
+      : [];
   const machineKind = resolveEnvironmentMachineKind(environment?.serverConfig ?? null);
   const shortSha = props.baseRef ? props.baseRef.slice(0, 8) : null;
   const hasWorkspaceContent = Boolean(
@@ -1496,6 +1688,12 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                         members={props.members}
                         activeMemberIndices={activeMemberIndices}
                         providers={props.providers}
+                        disabled={props.isEnded === true}
+                        disabledReason={
+                          props.isEnded === true ? gt`This discussion has ended` : null
+                        }
+                        popupSide={popupSide}
+                        popupAlign={iconPopupAlign}
                         onSelectAudience={props.onViewAudience}
                         onCloseMobile={props.onCloseMobile}
                       />
@@ -1606,8 +1804,9 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                     })}
                     {activeMemberIndices.length >= 2 &&
                     props.audience === null &&
-                    visibleBranches.length === 0 ? (
-                      <li className="px-2.5 py-1 text-2xs text-muted-foreground/80">
+                    visibleBranches.length === 0 &&
+                    props.isEnded !== true ? (
+                      <li className="px-2.5 py-1 text-2xs text-muted-foreground">
                         <T>Click + to start a private or group chat</T>
                       </li>
                     ) : null}
@@ -1671,12 +1870,6 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                     </div>
                     <div className="flex flex-col gap-1">
                       {pendingDecisions.map((decision) => {
-                        const isInDraft =
-                          decision.scope === activeScope &&
-                          isDiscussionDecisionInDraft({
-                            livePrompt: props.draftPrompt ?? "",
-                            decisionText: decision.text,
-                          });
                         const decisionScopeBadge =
                           decision.scope !== activeScope
                             ? decision.audience !== null
@@ -1687,42 +1880,19 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                               : gt({ context: "discussion timeline public room badge" })`Public`
                             : null;
                         return (
-                          <button
+                          <DiscussionSidebarDecisionButton
                             key={`${decision.turn}:${decision.scope}:${decision.text}`}
-                            type="button"
+                            decision={decision}
+                            isActiveScope={decision.scope === activeScope}
+                            scopeBadge={decisionScopeBadge}
+                            draftTarget={props.draftTarget}
+                            draftPrompt={props.draftPrompt ?? ""}
                             disabled={!props.onUseDecision}
-                            data-in-draft={isInDraft ? "true" : undefined}
-                            onClick={() => {
+                            onSelect={() => {
                               props.onUseDecision?.(decision);
                               props.onCloseMobile?.();
                             }}
-                            className={cn(
-                              "group/decision flex w-full min-w-0 cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 text-left text-xs leading-snug transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:opacity-70",
-                              isInDraft
-                                ? "bg-accent/55 text-foreground"
-                                : "bg-muted/35 text-foreground/90 hover:bg-muted/70 hover:text-foreground",
-                            )}
-                          >
-                            {isInDraft ? (
-                              <CheckIcon
-                                className="mt-0.5 size-3.5 shrink-0 text-success"
-                                aria-hidden
-                              />
-                            ) : (
-                              <MessageSquarePlusIcon
-                                className="mt-0.5 size-3.5 shrink-0 text-muted-foreground transition-colors group-hover/decision:text-foreground"
-                                aria-hidden
-                              />
-                            )}
-                            <span dir="auto" className="line-clamp-2 min-w-0 flex-1 wrap-anywhere">
-                              {decision.text}
-                            </span>
-                            {decisionScopeBadge ? (
-                              <span className="mt-0.5 max-w-16 shrink-0 truncate rounded bg-muted/70 px-1 py-px text-3xs font-normal text-muted-foreground">
-                                {decisionScopeBadge}
-                              </span>
-                            ) : null}
-                          </button>
+                          />
                         );
                       })}
                     </div>
@@ -1769,6 +1939,8 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                       }}
                       disabled={addMemberDisabled}
                       disabledReason={addMemberDisabledReason}
+                      popupSide={popupSide}
+                      popupAlign={iconPopupAlign}
                       onAddMember={(instanceId, model) => {
                         setAddMemberPickerOpen(false);
                         props.onAddMember?.(instanceId, model);
@@ -1854,6 +2026,8 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                         }
                         isCompacting={props.compactingMemberIndices?.has(member.index) ?? false}
                         isCompactingAny={isCompactingAny}
+                        popupSide={popupSide}
+                        menuAlign={iconPopupAlign}
                         onPrivateChat={() => {
                           props.onViewAudience([member.index]);
                           props.onCloseMobile?.();
@@ -2052,6 +2226,7 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                   disabledReason={summaryModelDisabledReason}
                   updating={updatingSummaryModel}
                   pickerOpen={effectiveSummaryPickerOpen}
+                  popupSide={popupSide}
                   onPickerOpenChange={(nextOpen) => {
                     if (nextOpen) {
                       setOpenMemberPickerIndex(null);
@@ -2112,10 +2287,14 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                           part="row"
                           aria-label={gt`Copy base commit ${{ sha: shortSha }}`}
                           onClick={() => {
-                            void navigator.clipboard.writeText(props.baseRef!).then(() => {
-                              setCopiedSha(true);
-                              setTimeout(() => setCopiedSha(false), 1200);
-                            });
+                            if (!props.baseRef || !navigator.clipboard?.writeText) return;
+                            void navigator.clipboard
+                              .writeText(props.baseRef)
+                              .then(() => {
+                                setCopiedSha(true);
+                                setTimeout(() => setCopiedSha(false), 1200);
+                              })
+                              .catch(() => {});
                           }}
                         />
                       }

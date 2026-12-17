@@ -5,6 +5,7 @@ import { useState } from "react";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
+import { ComposerControl } from "./ComposerControl";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 
 export function DiscussionAudience({
@@ -39,9 +40,8 @@ export function DiscussionAudience({
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger
         render={
-          <Button
+          <ComposerControl
             size="xs"
-            variant="ghost-muted"
             disabled={disabled}
             aria-label={gt`Who should respond?`}
             className="min-w-0 shrink"
@@ -49,13 +49,13 @@ export function DiscussionAudience({
           />
         }
       >
-        <AtSignIcon />
-        <span className="max-w-20 truncate @md/composer-surface:max-w-36 @lg/composer-surface:max-w-44">
+        <AtSignIcon className="size-3.5" aria-hidden />
+        <span className="max-w-28 truncate @md/composer-surface:max-w-36 @lg/composer-surface:max-w-44">
           {recipients.length === visibleIndices.length && names.length > 28
             ? gt`Everyone`
             : names || gt`Who should respond?`}
         </span>
-        <ChevronDownIcon />
+        <ChevronDownIcon className="@max-[480px]/composer-surface:hidden" aria-hidden />
       </PopoverTrigger>
       <PopoverPopup side="top" align="start" padding="compact">
         <div className="flex min-w-60 flex-col gap-1">

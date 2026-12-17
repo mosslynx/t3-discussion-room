@@ -144,6 +144,36 @@ export function discussionMentions(
   return [...recipients];
 }
 
+export function isTypingLeadingDiscussionMention(
+  question: string,
+  members: ReadonlyArray<{ readonly name: string }>,
+  activeEligible: ReadonlyArray<number>,
+): boolean {
+  const names = members
+    .map(({ name }) => name)
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  let rest = question.trimStart();
+  while (rest.startsWith("@")) {
+    const match = names.find(
+      (name) =>
+        rest.slice(1, name.length + 1).toLowerCase() === name.toLowerCase() &&
+        (!rest[name.length + 1] || /[\s,:，：]/.test(rest[name.length + 1]!)),
+    );
+    if (!match) break;
+    rest = rest.slice(match.length + 1).replace(/^[\s,:，：]+/, "");
+  }
+  if (!rest.startsWith("@") || /[\r\n]/.test(rest)) return false;
+  const query = rest.slice(1).toLowerCase();
+  if (query === "") return true;
+  const hasWhitespace = /\s/.test(query);
+  return activeEligible.some((index) => {
+    const memberName = (members[index]?.name ?? "").toLowerCase();
+    if (!memberName) return false;
+    return hasWhitespace ? memberName.startsWith(query) : memberName.includes(query);
+  });
+}
+
 export function discussionMentionedSkills(
   question: string,
   skills: ReadonlyArray<{ name: string }>,
@@ -256,14 +286,18 @@ function stripLeadingDiscussionMentions(
   return rest.trim();
 }
 
-export function discussionDisplayTitle(
-  title: string,
-  maxChars = 48,
-  participants?: ReadonlyArray<{ readonly name: string }>,
-): string {
+export function discussionDisplayTitle(title: string): string {
   const plain = replaceComposerContextReferences(title, (entry) => entry.label);
   const firstLine = plain.split(/\r?\n/).find((line) => line.trim()) ?? "";
-  const normalized = firstLine.replace(/\s+/g, " ").trim();
+  return firstLine.replace(/\s+/g, " ").trim();
+}
+
+function discussionOutlineTurnTitle(
+  question: string,
+  maxChars: number,
+  participants?: ReadonlyArray<{ readonly name: string }>,
+): string {
+  const normalized = discussionDisplayTitle(question);
   const body = stripLeadingDiscussionMentions(normalized, participants) || normalized;
   if (Array.from(body).length <= maxChars) return body;
   const chars = Array.from(body);
@@ -492,7 +526,7 @@ export function discussionOutlineTurns(
       audience,
       visibility: message.visibility,
       automatic: message.automatic,
-      title: discussionDisplayTitle(message.question, 36, participants),
+      title: discussionOutlineTurnTitle(message.question, 36, participants),
       rowId: discussionMessageStep(turn),
       replies: outlineReplies,
       summary,
@@ -774,6 +808,7 @@ export interface DiscussionFindMatch {
   readonly isIndependent: boolean;
   readonly scope: string;
   readonly audience: readonly number[] | null;
+  readonly occurrence: number;
 }
 
 export interface DiscussionOtherViewMatchSummary {
@@ -812,14 +847,25 @@ export function discussionFindResult(
     { scope: string; audience: readonly number[] | null; count: number }
   >();
 
-  const recordMatch = (match: DiscussionFindMatch) => {
+  const recordMatches = (
+    match: Omit<DiscussionFindMatch, "occurrence">,
+    occurrenceCount: number,
+  ) => {
+    if (occurrenceCount <= 0) return;
     if (match.scope === activeScope) {
-      matches.push(match);
+      for (let occurrence = 0; occurrence < occurrenceCount; occurrence += 1) {
+        matches.push({ ...match, occurrence });
+      }
       return;
     }
     const existing = otherByScope.get(match.scope);
-    if (existing) existing.count += 1;
-    else otherByScope.set(match.scope, { scope: match.scope, audience: match.audience, count: 1 });
+    if (existing) existing.count += occurrenceCount;
+    else
+      otherByScope.set(match.scope, {
+        scope: match.scope,
+        audience: match.audience,
+        count: occurrenceCount,
+      });
   };
 
   for (const { turn, message, replies } of timeline) {
@@ -828,51 +874,63 @@ export function discussionFindResult(
     const isIndependent = message.visibility === "independent";
     const questionId = discussionMessageStep(turn);
     const questionText = sourceTextById.get(questionId) ?? message.question;
-    if (countThreadSearchOccurrences(questionText, trimmed) > 0) {
-      recordMatch({
-        id: questionId,
-        turn,
-        kind: "question",
-        member: null,
-        replyName: null,
-        isIndependent,
-        scope,
-        audience,
-      });
+    const questionOccurrences = countThreadSearchOccurrences(questionText, trimmed);
+    if (questionOccurrences > 0) {
+      recordMatches(
+        {
+          id: questionId,
+          turn,
+          kind: "question",
+          member: null,
+          replyName: null,
+          isIndependent,
+          scope,
+          audience,
+        },
+        questionOccurrences,
+      );
     }
     for (const { name, member, step } of replies) {
       if (typeof step?.result !== "string") continue;
       const trimmedResult = step.result.trim();
       if (!trimmedResult || trimmedResult === DISCUSSION_PASS) continue;
       const visibleText = discussionPlainSummary(step.result);
-      if (countThreadSearchOccurrences(visibleText, trimmed) > 0) {
-        recordMatch({
-          id: name,
-          turn,
-          kind: "reply",
-          member,
-          replyName: name,
-          isIndependent,
-          scope,
-          audience,
-        });
+      const replyOccurrences = countThreadSearchOccurrences(visibleText, trimmed);
+      if (replyOccurrences > 0) {
+        recordMatches(
+          {
+            id: name,
+            turn,
+            kind: "reply",
+            member,
+            replyName: name,
+            isIndependent,
+            scope,
+            audience,
+          },
+          replyOccurrences,
+        );
       }
     }
     if (steps) {
       const { summary } = discussionTurnSummary(steps, turn);
       if (summary) {
         const summaryText = discussionSummaryPlainText(summary);
-        if (countThreadSearchOccurrences(summaryText, trimmed) > 0) {
-          recordMatch({
-            id: discussionSummaryStep(turn),
-            turn,
-            kind: "summary",
-            member: summary.member ?? null,
-            replyName: null,
-            isIndependent,
-            scope,
-            audience,
-          });
+        const summaryOccurrences = countThreadSearchOccurrences(summaryText, trimmed);
+        if (summaryOccurrences > 0) {
+          recordMatches(
+            {
+              id: discussionSummaryStep(turn),
+              turn,
+              kind: "summary",
+              member: summary.member ?? null,
+              replyName: null,
+              isIndependent,
+              scope,
+              audience,
+            },
+            summaryOccurrences,
+          );
         }
       }
     }
@@ -1558,16 +1616,36 @@ export function discussionQueuedSummary(
   return message.shares?.length ? resolve(msg("Shared messages")) : "";
 }
 
+export interface DiscussionQueuedCancelDraftRestore {
+  readonly scope: string;
+  readonly prompt: string | null;
+  readonly shares: readonly string[];
+  readonly shareOnly: boolean;
+}
+
 export function discussionQueuedCancelDraftRestore(input: {
   readonly queued: DiscussionMessage;
   readonly memberCount: number;
-  readonly currentScope: string;
-  readonly currentPrompt: string;
-}): string | null {
-  if (input.currentPrompt.trim().length > 0) return null;
-  if (discussionScope(input.queued, input.memberCount) !== input.currentScope) return null;
-  if (input.queued.shareOnly || isAttachmentOnlyBootstrapPrompt(input.queued.question)) return null;
-  return input.queued.question.trim().length > 0 ? input.queued.question : null;
+  readonly targetPrompt: string;
+  readonly targetSharesCount?: number;
+}): DiscussionQueuedCancelDraftRestore {
+  const scope = discussionScope(input.queued, input.memberCount);
+  const queuedShares = input.queued.shares ?? [];
+  const shares =
+    (input.targetSharesCount ?? 0) === 0 && queuedShares.length > 0 ? [...queuedShares] : [];
+  const prompt =
+    input.targetPrompt.trim().length === 0 &&
+    !input.queued.shareOnly &&
+    !isAttachmentOnlyBootstrapPrompt(input.queued.question) &&
+    input.queued.question.trim().length > 0
+      ? input.queued.question
+      : null;
+  return {
+    scope,
+    prompt,
+    shares,
+    shareOnly: input.queued.shareOnly === true && shares.length > 0,
+  };
 }
 
 export function discussionCompactMemberTarget(input: {

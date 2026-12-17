@@ -282,12 +282,28 @@ export const ChatHeader = memo(function ChatHeader({
   const projectLabel = activeProject ? (
     <>
       <ProjectFavicon project={activeProject} className="size-3.5" />
-      <MiddleTruncate
-        data-slot="workspace-breadcrumb-text"
-        value={activeProjectName ?? ""}
-        showTitle={false}
-        variant="cap-aligned"
-      />
+      {discussionTitle ? (
+        <>
+          <WorkspaceBreadcrumbText className="sm:hidden">
+            {activeProjectName}
+          </WorkspaceBreadcrumbText>
+          <span className="inline-flex min-w-0 max-sm:hidden">
+            <MiddleTruncate
+              data-slot="workspace-breadcrumb-text"
+              value={activeProjectName ?? ""}
+              showTitle={false}
+              variant="cap-aligned"
+            />
+          </span>
+        </>
+      ) : (
+        <MiddleTruncate
+          data-slot="workspace-breadcrumb-text"
+          value={activeProjectName ?? ""}
+          showTitle={false}
+          variant="cap-aligned"
+        />
+      )}
     </>
   ) : null;
   return (
@@ -295,7 +311,7 @@ export const ChatHeader = memo(function ChatHeader({
       ref={breadcrumbContainerRef}
       className={cn(
         "flex min-w-0 flex-1 items-center gap-2 sm:gap-3",
-        rightPanelOpen ? "pr-10" : "pr-24",
+        rightPanelOpen ? "pr-10" : "max-sm:pr-20 sm:pr-24",
       )}
       onContextMenu={handleHeaderContextMenu}
     >
@@ -305,7 +321,7 @@ export const ChatHeader = memo(function ChatHeader({
       >
         {activeProject ? (
           <>
-            <WorkspaceBreadcrumbItem className="shrink">
+            <WorkspaceBreadcrumbItem className={cn("shrink", discussionTitle && "max-sm:max-w-24")}>
               {onNewThreadInProject === undefined ? (
                 <SharedTooltipTrigger
                   render={

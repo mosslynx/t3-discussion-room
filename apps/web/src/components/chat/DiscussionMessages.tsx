@@ -4,11 +4,13 @@ import {
   type DiscussionInput,
   type DiscussionMessage,
   discussionMessageStep,
+  discussionScope,
   discussionSummaryStep,
   resolveDiscussionRoster,
   type EnvironmentId,
   type ModelSelection,
   type ProviderInstanceId,
+  type ScopedThreadRef,
   type WorkflowStep,
   type WorkflowRunDetail,
 } from "@t3tools/contracts";
@@ -60,7 +62,6 @@ import {
   discussionBranchContext,
   discussionDefaultSummaryMember,
   discussionFindRevealTargets,
-  discussionOutlineTurns,
   discussionPlainSummary,
   discussionProcessCollapseDefault,
   discussionReplyChainPreview,
@@ -212,6 +213,7 @@ export function DiscussionMessages({
   onSummarize,
   onContinueOpenFloor,
   onUseDecision,
+  draftTarget,
   draftPrompt,
   canContinue,
   summarizingTurns,
@@ -248,6 +250,7 @@ export function DiscussionMessages({
   onSummarize?: ((turn: number, memberIndex?: number) => void) | undefined;
   onContinueOpenFloor?: ((turnItem: DiscussionTimeline[number]) => void) | undefined;
   onUseDecision?: ((decisionText: string) => void) | undefined;
+  draftTarget?: ScopedThreadRef | null | undefined;
   draftPrompt?: string | undefined;
   canContinue?: boolean | undefined;
   summarizingTurns?: ReadonlySet<number> | undefined;
@@ -293,6 +296,7 @@ export function DiscussionMessages({
   const lastScrolledJumpId = useRef<number | null>(null);
   const highlightedElementRef = useRef<HTMLElement | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
+  const scrollSpyFrameRef = useRef<number | null>(null);
 
   const activeScope = audience === null ? "public" : [...audience].sort((a, b) => a - b).join(",");
   const jumpTargetScope = jumpRequest
@@ -346,13 +350,14 @@ export function DiscussionMessages({
 
   const trimmedFindQuery = findOpen ? findQuery.trim() : "";
   const findActive = trimmedFindQuery.length > 0;
+  const activeFindOccurrence = activeFindMatch?.occurrence ?? 0;
   const revealTargets = findActive ? discussionFindRevealTargets(activeFindMatch) : null;
   const revealKey =
     revealTargets &&
     (revealTargets.expandCardTurn !== null ||
       revealTargets.expandProcessTurn !== null ||
       revealTargets.expandReplyName !== null)
-      ? `${findNavigationId}:${activeFindMatch?.id ?? ""}`
+      ? `${findNavigationId}:${activeFindMatch?.id ?? ""}:${activeFindOccurrence}`
       : null;
   if (revealTargets !== null && revealKey !== null && revealKey !== lastRevealedKey) {
     setLastRevealedKey(revealKey);
@@ -422,22 +427,7 @@ export function DiscussionMessages({
     members.length,
     data.run.endedAt === null,
   );
-  const outlineTurns = discussionOutlineTurns(allTimeline, data.steps, members);
-  let effectiveActiveTurn: number | null = null;
-  if (
-    activeTurn !== null &&
-    activeTurn !== undefined &&
-    outlineTurns.some((item) => item.turn === activeTurn && item.scope === activeScope)
-  ) {
-    effectiveActiveTurn = activeTurn;
-  } else {
-    for (let index = outlineTurns.length - 1; index >= 0; index -= 1) {
-      if (outlineTurns[index]!.scope === activeScope) {
-        effectiveActiveTurn = outlineTurns[index]!.turn;
-        break;
-      }
-    }
-  }
+  const showCollapsedSidebarNav = !sidebarVisible && !isMobile;
   const otherScopeRunning = [...runningScopes].some((scope) => scope !== activeScope);
   const scrollToEndSummary =
     [
@@ -452,13 +442,15 @@ export function DiscussionMessages({
   );
 
   const activeFindKey =
-    findActive && activeFindMatch ? `${findNavigationId}:${activeFindMatch.id}` : null;
+    findActive && activeFindMatch
+      ? `${findNavigationId}:${activeFindMatch.id}:${activeFindOccurrence}`
+      : null;
 
   useThreadFindHighlights({
     container: scrollContainer,
     query: trimmedFindQuery,
     activeRowId: findActive ? (activeFindMatch?.id ?? null) : null,
-    activeOccurrence: 0,
+    activeOccurrence: activeFindOccurrence,
     navigationId: findNavigationId,
     onActiveRange: (range) => {
       if (!activeFindKey || lastScrolledFindKey.current === activeFindKey) return;
@@ -470,6 +462,13 @@ export function DiscussionMessages({
       }
     },
   });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- stops auto-follow synchronously before resize observers fire when an expanded find match grows the timeline
+  useLayoutEffect(() => {
+    if (activeFindKey) {
+      follow.current = false;
+    }
+  }, [activeFindKey]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- scrolls the active discussion find match into view when range highlighting is unavailable or deferred
   useEffect(() => {
@@ -528,12 +527,16 @@ export function DiscussionMessages({
     }, 1400);
   }, [matchingJumpRequest, jumpTurnItem, ownerWindow]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears any pending jump highlight timer on unmount
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears any pending jump highlight timer and scroll-spy frame on unmount
   useEffect(
     () => () => {
       if (highlightTimerRef.current !== null) {
         ownerWindow.clearTimeout(highlightTimerRef.current);
         highlightTimerRef.current = null;
+      }
+      if (scrollSpyFrameRef.current !== null) {
+        ownerWindow.cancelAnimationFrame(scrollSpyFrameRef.current);
+        scrollSpyFrameRef.current = null;
       }
       if (highlightedElementRef.current) {
         delete highlightedElementRef.current.dataset.jumpHighlight;
@@ -625,23 +628,43 @@ export function DiscussionMessages({
     });
   };
 
-  const roundProgressLabel =
-    outlineTurns.length > 0
-      ? effectiveActiveTurn !== null
-        ? gt`Round ${{ current: effectiveActiveTurn + 1 }} / ${{ total: outlineTurns.length }}`
+  const totalRounds = allTimeline.length;
+  let roundProgressLabel: string | null = null;
+  if (audience === null && showCollapsedSidebarNav && totalRounds > 0) {
+    let effectiveActiveTurn: number | null = null;
+    if (
+      activeTurn !== null &&
+      activeTurn !== undefined &&
+      allTimeline.some(
+        (item) =>
+          item.turn === activeTurn && discussionScope(item.message, members.length) === activeScope,
+      )
+    ) {
+      effectiveActiveTurn = activeTurn;
+    } else {
+      for (let index = allTimeline.length - 1; index >= 0; index -= 1) {
+        if (discussionScope(allTimeline[index]!.message, members.length) === activeScope) {
+          effectiveActiveTurn = allTimeline[index]!.turn;
+          break;
+        }
+      }
+    }
+    roundProgressLabel =
+      effectiveActiveTurn !== null
+        ? gt`Round ${{ current: effectiveActiveTurn + 1 }} / ${{ total: totalRounds }}`
         : gt`${plural(
-            { count: outlineTurns.length },
+            { count: totalRounds },
             {
-              one: part`${{ count: outlineTurns.length }} round`,
-              other: part`${{ count: outlineTurns.length }} rounds`,
+              one: part`${{ count: totalRounds }} round`,
+              other: part`${{ count: totalRounds }} rounds`,
             },
-          )}`
-      : null;
+          )}`;
+  }
 
   return (
     <>
       {audience === null ? (
-        sidebarVisible ? null : (
+        !showCollapsedSidebarNav ? null : (
           <div data-chat-canvas-top-bar className="shrink-0 border-b border-border/60">
             <div className="chat-composer-lane flex h-9 w-full min-w-0 items-center">
               <div className="mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) items-center gap-2 text-xs">
@@ -707,7 +730,7 @@ export function DiscussionMessages({
                   </span>
                 ) : null}
               </div>
-              {!sidebarVisible ? (
+              {showCollapsedSidebarNav ? (
                 <Button
                   size="xs"
                   variant="ghost-muted"
@@ -746,21 +769,26 @@ export function DiscussionMessages({
                 following: follow.current,
               }),
             );
-            if (onActiveTurnChange) {
-              const containerTop = el.getBoundingClientRect().top;
-              const turnNodes = el.querySelectorAll<HTMLElement>("[data-discussion-turn]");
-              const entries: Array<{
-                readonly turn: number;
-                readonly top: number;
-                readonly bottom: number;
-              }> = [];
-              for (const node of turnNodes) {
-                const turnNumber = Number(node.dataset.discussionTurn);
-                if (!Number.isInteger(turnNumber)) continue;
-                const rect = node.getBoundingClientRect();
-                entries.push({ turn: turnNumber, top: rect.top, bottom: rect.bottom });
-              }
-              syncActiveTurn(discussionVisibleTurnFromRects(containerTop, entries));
+            if (onActiveTurnChange && scrollSpyFrameRef.current === null) {
+              scrollSpyFrameRef.current = ownerWindow.requestAnimationFrame(() => {
+                scrollSpyFrameRef.current = null;
+                const container = view.current;
+                if (!container) return;
+                const containerTop = container.getBoundingClientRect().top;
+                const turnNodes = container.querySelectorAll<HTMLElement>("[data-discussion-turn]");
+                const entries: Array<{
+                  readonly turn: number;
+                  readonly top: number;
+                  readonly bottom: number;
+                }> = [];
+                for (const node of turnNodes) {
+                  const turnNumber = Number(node.dataset.discussionTurn);
+                  if (!Number.isInteger(turnNumber)) continue;
+                  const rect = node.getBoundingClientRect();
+                  entries.push({ turn: turnNumber, top: rect.top, bottom: rect.bottom });
+                }
+                syncActiveTurn(discussionVisibleTurnFromRects(containerTop, entries));
+              });
             }
           }}
         >
@@ -929,20 +957,26 @@ export function DiscussionMessages({
                 const question = byId.get(questionRowId);
                 const isQuestionFindActive = findActive && activeFindMatch?.id === questionRowId;
                 const scope = message.audience;
-                const sharedCount = replies.filter(({ name }) =>
-                  allTimeline.some(
-                    ({ turn: nextTurn, message: next }) =>
-                      nextTurn > turn &&
-                      next.visibility === "public" &&
-                      (next.quotes.includes(name) || next.shares?.includes(name)),
-                  ),
-                ).length;
-                const state = independentTurnState(
-                  replies,
-                  sharedCount,
-                  viewTimeline.some((item) => item.turn > turn),
-                );
-                const collapse = message.visibility === "independent" && state.collapsed;
+                const sharedCount =
+                  message.visibility === "independent"
+                    ? replies.filter(({ name }) =>
+                        allTimeline.some(
+                          ({ turn: nextTurn, message: next }) =>
+                            nextTurn > turn &&
+                            next.visibility === "public" &&
+                            (next.quotes.includes(name) || next.shares?.includes(name)),
+                        ),
+                      ).length
+                    : 0;
+                const state =
+                  message.visibility === "independent"
+                    ? independentTurnState(
+                        replies,
+                        sharedCount,
+                        viewTimeline.some((item) => item.turn > turn),
+                      )
+                    : null;
+                const collapse = state !== null && state.collapsed;
                 const isOpen = cardOpen.get(turn) ?? !collapse;
                 const isCompare =
                   message.visibility === "independent" &&
@@ -1165,18 +1199,20 @@ export function DiscussionMessages({
                       const memberIcon = provider ? (
                         <ProviderInstanceIcon
                           {...provider}
-                          className={isCompare ? "size-4" : "mt-1 size-4"}
+                          className={isCompare ? "mt-0.5 size-4" : "mt-1 size-4"}
                           iconClassName="size-4"
                         />
                       ) : (
-                        <MessagesSquareIcon className={isCompare ? "size-4" : "mt-1 size-4"} />
+                        <MessagesSquareIcon
+                          className={isCompare ? "mt-0.5 size-4" : "mt-1 size-4"}
+                        />
                       );
                       const iconButton = isAlreadyPrivateWithMember ? (
-                        <span className="shrink-0">{memberIcon}</span>
+                        <span className="shrink-0 self-start">{memberIcon}</span>
                       ) : (
                         <button
                           type="button"
-                          className="shrink-0"
+                          className="shrink-0 self-start"
                           disabled={!canReply}
                           aria-label={gt`Private chat with ${{ name: author.name }}`}
                           onClick={() => onReply(member)}
@@ -1184,6 +1220,106 @@ export function DiscussionMessages({
                           {memberIcon}
                         </button>
                       );
+                      const collapseButton =
+                        !isCompare &&
+                        message.visibility === "independent" &&
+                        expandedReplies.has(name) ? (
+                          <Button
+                            size="icon-xs"
+                            variant="ghost-muted"
+                            className="shrink-0"
+                            aria-expanded={true}
+                            aria-label={gt`Collapse reply`}
+                            onClick={() =>
+                              setExpandedReplies((previous) => {
+                                const next = new Set(previous);
+                                next.delete(name);
+                                return next;
+                              })
+                            }
+                          >
+                            <ChevronDownIcon />
+                          </Button>
+                        ) : canCollapseReply ? (
+                          <Button
+                            size="icon-xs"
+                            variant="ghost-muted"
+                            className="shrink-0"
+                            aria-expanded={true}
+                            aria-label={gt`Collapse reply`}
+                            onClick={() =>
+                              setCollapsedReplies((previous) => {
+                                const next = new Set(previous);
+                                next.add(name);
+                                return next;
+                              })
+                            }
+                          >
+                            <ChevronDownIcon />
+                          </Button>
+                        ) : null;
+                      const replyActions =
+                        canReply && hasReply && showActions ? (
+                          <div
+                            className={cn(
+                              "flex flex-wrap items-center gap-0.5 transition-opacity pointer-fine:opacity-0 pointer-fine:group-focus-within/reply:opacity-100 pointer-fine:group-hover/reply:opacity-100",
+                              isCompare ? "pt-0.5" : "mt-1",
+                            )}
+                          >
+                            {source ? (
+                              <Button
+                                size="xs"
+                                variant="ghost-muted"
+                                onClick={() => onShare(source)}
+                              >
+                                <ShareIcon />
+                                <T>Share</T>
+                              </Button>
+                            ) : null}
+                            <Button
+                              size="xs"
+                              variant="ghost-muted"
+                              onClick={() => {
+                                if (
+                                  typeof step?.result !== "string" ||
+                                  !navigator.clipboard?.writeText
+                                ) {
+                                  return;
+                                }
+                                void navigator.clipboard
+                                  .writeText(step.result)
+                                  .then(() => {
+                                    setCopied(name);
+                                    setTimeout(() => setCopied(null), 1200);
+                                  })
+                                  .catch(() => {});
+                              }}
+                            >
+                              {copied === name ? <CheckIcon /> : <CopyIcon />}
+                              {copied === name ? gt`Copied` : gt`Copy`}
+                            </Button>
+                            {!isAlreadyPrivateWithMember ? (
+                              <Button
+                                size="xs"
+                                variant="ghost-muted"
+                                onClick={() => onReply(member, source?.id)}
+                              >
+                                <ReplyIcon />
+                                {labels.single}
+                              </Button>
+                            ) : null}
+                            {quoteIds.includes(name) && !selectedQuotes.includes(name) ? (
+                              <Button
+                                variant="ghost-muted"
+                                size="xs"
+                                onClick={() => onQuote([name])}
+                              >
+                                <QuoteIcon />
+                                <T>Quote publicly</T>
+                              </Button>
+                            ) : null}
+                          </div>
+                        ) : null;
                       const headerContent = (
                         <>
                           {isAlreadyPrivateWithMember ? (
@@ -1235,92 +1371,6 @@ export function DiscussionMessages({
                               {gt`Replying to ${replyTo ?? gt`You`}`}
                             </span>
                           ) : null}
-                          {canReply && hasReply && showActions ? (
-                            <div className="flex flex-wrap items-center pointer-fine:opacity-0 pointer-fine:group-focus-within/reply:opacity-100 pointer-fine:group-hover/reply:opacity-100">
-                              {source ? (
-                                <Button
-                                  size="xs"
-                                  variant="ghost-muted"
-                                  onClick={() => onShare(source)}
-                                >
-                                  <ShareIcon />
-                                  <T>Share</T>
-                                </Button>
-                              ) : null}
-                              <Button
-                                size="xs"
-                                variant="ghost-muted"
-                                onClick={() => {
-                                  if (typeof step?.result === "string")
-                                    void navigator.clipboard.writeText(step.result).then(() => {
-                                      setCopied(name);
-                                      setTimeout(() => setCopied(null), 1200);
-                                    });
-                                }}
-                              >
-                                {copied === name ? <CheckIcon /> : <CopyIcon />}
-                                {copied === name ? gt`Copied` : gt`Copy`}
-                              </Button>
-                              {!isAlreadyPrivateWithMember ? (
-                                <Button
-                                  size="xs"
-                                  variant="ghost-muted"
-                                  onClick={() => onReply(member, source?.id)}
-                                >
-                                  <ReplyIcon />
-                                  {labels.single}
-                                </Button>
-                              ) : null}
-                              {quoteIds.includes(name) && !selectedQuotes.includes(name) ? (
-                                <Button
-                                  variant="ghost-muted"
-                                  size="xs"
-                                  onClick={() => onQuote([name])}
-                                >
-                                  <QuoteIcon />
-                                  <T>Quote publicly</T>
-                                </Button>
-                              ) : null}
-                            </div>
-                          ) : null}
-                          {!isCompare &&
-                          message.visibility === "independent" &&
-                          expandedReplies.has(name) ? (
-                            <Button
-                              size="icon-xs"
-                              variant="ghost-muted"
-                              className="ml-auto shrink-0"
-                              aria-expanded={true}
-                              aria-label={gt`Collapse reply`}
-                              onClick={() =>
-                                setExpandedReplies((previous) => {
-                                  const next = new Set(previous);
-                                  next.delete(name);
-                                  return next;
-                                })
-                              }
-                            >
-                              <ChevronDownIcon />
-                            </Button>
-                          ) : null}
-                          {canCollapseReply ? (
-                            <Button
-                              size="icon-xs"
-                              variant="ghost-muted"
-                              className="ml-auto shrink-0"
-                              aria-expanded={true}
-                              aria-label={gt`Collapse reply`}
-                              onClick={() =>
-                                setCollapsedReplies((previous) => {
-                                  const next = new Set(previous);
-                                  next.add(name);
-                                  return next;
-                                })
-                              }
-                            >
-                              <ChevronDownIcon />
-                            </Button>
-                          ) : null}
                         </>
                       );
                       const turnView =
@@ -1359,9 +1409,12 @@ export function DiscussionMessages({
                             isReplyFindActive && "ring-2 ring-primary/40",
                           )}
                         >
-                          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-sm">
+                          <div className="flex min-w-0 items-start gap-2 text-sm">
                             {iconButton}
-                            {headerContent}
+                            <div className="flex min-h-6 min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
+                              {headerContent}
+                            </div>
+                            {collapseButton}
                           </div>
                           <div className="min-w-0 flex-1 max-h-[26rem] overflow-y-auto space-y-2">
                             {turnView}
@@ -1377,6 +1430,7 @@ export function DiscussionMessages({
                               statusFallback
                             )}
                           </div>
+                          {replyActions}
                         </article>
                       ) : (
                         <article
@@ -1393,8 +1447,11 @@ export function DiscussionMessages({
                           )}
                         >
                           {iconButton}
-                          <div className="flex min-w-0 flex-wrap items-center gap-x-2 text-sm">
-                            {headerContent}
+                          <div className="flex min-w-0 items-start gap-x-2 text-sm">
+                            <div className="flex min-h-6 min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
+                              {headerContent}
+                            </div>
+                            {collapseButton}
                           </div>
                           <div className="col-start-2 min-w-0">
                             {turnView}
@@ -1446,6 +1503,7 @@ export function DiscussionMessages({
                             ) : live ? null : (
                               statusFallback
                             )}
+                            {replyActions}
                           </div>
                         </article>
                       );
@@ -1520,13 +1578,15 @@ export function DiscussionMessages({
                               </span>
                             </span>
                             <span className="flex shrink-0 items-center gap-1.5">
-                              <span className="text-xs text-muted-foreground">
-                                {state.finished
-                                  ? sharedCount
-                                    ? gt`${sharedCount} replies shared publicly`
-                                    : gt`${state.completed} replies`
-                                  : gt`Completed ${state.completed} / ${state.total}`}
-                              </span>
+                              {state ? (
+                                <span className="text-xs text-muted-foreground">
+                                  {state.finished
+                                    ? sharedCount
+                                      ? gt`${sharedCount} replies shared publicly`
+                                      : gt`${state.completed} replies`
+                                    : gt`Completed ${state.completed} / ${state.total}`}
+                                </span>
+                              ) : null}
                               {!isOpen
                                 ? replies.slice(0, 4).map(({ member: memberIndex }) => {
                                     const member = members[memberIndex];
@@ -1696,7 +1756,7 @@ export function DiscussionMessages({
                                 )}`}
                               </span>
                               {replyChain.length > 0 ? (
-                                <span className="min-w-0 flex-1 truncate text-muted-foreground/80">
+                                <span className="min-w-0 flex-1 truncate text-muted-foreground">
                                   {replyChain.join(" → ")}
                                 </span>
                               ) : (
@@ -1808,6 +1868,7 @@ export function DiscussionMessages({
                               : undefined
                           }
                           onUseDecision={canReply && onUseDecision ? onUseDecision : undefined}
+                          draftTarget={draftTarget}
                           draftPrompt={draftPrompt}
                         />
                       </div>
@@ -1865,7 +1926,12 @@ export function DiscussionMessages({
                                     >
                                       <ChevronDownIcon />
                                     </PopoverTrigger>
-                                    <PopoverPopup side="bottom" align="end" padding="compact">
+                                    <PopoverPopup
+                                      side="bottom"
+                                      align="end"
+                                      collisionAvoidance={{ side: "shift", align: "shift" }}
+                                      padding="compact"
+                                    >
                                       <DiscussionSummaryMemberList
                                         audienceMembers={turnAudienceMembers}
                                         members={members}

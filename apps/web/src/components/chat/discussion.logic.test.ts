@@ -61,6 +61,7 @@ import {
   groupSidebarProjectEntries,
   interleaveSidebarEntries,
   isDiscussionDecisionInDraft,
+  isTypingLeadingDiscussionMention,
   mergeSidebarSearchResults,
   nextDiscussionMemberName,
   parseDiscussionSearchParam,
@@ -191,35 +192,49 @@ describe("multi-agent discussion", () => {
     );
   });
 
-  it("keeps discussion titles concise and preserves short questions", () => {
-    expect(
-      discussionDisplayTitle(
-        "比较这两种实现方式是否适合当前架构？然后继续补充更多背景与实现细节以便团队讨论并说明迁移计划与风险控制措施",
-      ),
-    ).toBe("比较这两种实现方式是否适合当前架构？");
+  it("normalizes whitespace and newlines in discussion titles without stripping mentions or hard-truncating", () => {
+    const longChinese =
+      "比较这两种实现方式是否适合当前架构？然后继续补充更多背景与实现细节以便团队讨论并说明迁移计划与风险控制措施";
+    expect(discussionDisplayTitle(longChinese)).toBe(longChinese);
     expect(discussionDisplayTitle("Compare approaches")).toBe("Compare approaches");
     expect(discussionDisplayTitle("Should we use SQLite?")).toBe("Should we use SQLite?");
-    expect(discussionDisplayTitle("@Codex @AGY: Compare the available approaches carefully")).toBe(
-      "Compare the available approaches carefully",
+    expect(
+      discussionDisplayTitle("@team Q3 Architecture Review — Multi-Agent Lifecycle Design & Notes"),
+    ).toBe("@team Q3 Architecture Review — Multi-Agent Lifecycle Design & Notes");
+    expect(discussionDisplayTitle("\n  @Codex   Compare\tapproaches \nSecond line")).toBe(
+      "@Codex Compare approaches",
     );
-    expect(discussionDisplayTitle("@Codex Compare approaches")).toBe("Compare approaches");
-    expect(discussionDisplayTitle("@Codex (2) Compare approaches")).toBe("Compare approaches");
-    expect(discussionDisplayTitle("@MiniMax Code (2) 看看方案")).toBe("看看方案");
+  });
+
+  it("recognizes incomplete multi-word leading @mentions without false positives", () => {
+    const multiWordMembers = [
+      { name: "Claude Code" },
+      { name: "MiniMax Code" },
+      { name: "Codex (2)" },
+    ];
+    const allEligible = [0, 1, 2];
+
+    expect(isTypingLeadingDiscussionMention("@", multiWordMembers, allEligible)).toBe(true);
+    expect(isTypingLeadingDiscussionMention("@Cl", multiWordMembers, allEligible)).toBe(true);
+    expect(isTypingLeadingDiscussionMention("@Claude ", multiWordMembers, allEligible)).toBe(true);
+    expect(isTypingLeadingDiscussionMention("@Claude Co", multiWordMembers, allEligible)).toBe(
+      true,
+    );
+    expect(isTypingLeadingDiscussionMention("@MiniMax ", multiWordMembers, allEligible)).toBe(true);
+    expect(isTypingLeadingDiscussionMention("@Codex (", multiWordMembers, allEligible)).toBe(true);
+    expect(isTypingLeadingDiscussionMention("@Codex (2", multiWordMembers, allEligible)).toBe(true);
     expect(
-      discussionDisplayTitle("@MiniMax Code @Codex (2): Compare approaches", 48, [
-        { name: "MiniMax Code" },
-        { name: "Codex (2)" },
-      ]),
-    ).toBe("Compare approaches");
-    expect(
-      discussionDisplayTitle("@MiniMax Code 看看方案", 48, [
-        { name: "MiniMax Code" },
-        { name: "Codex" },
-      ]),
-    ).toBe("看看方案");
-    expect(
-      discussionDisplayTitle("A very long question with no punctuation before the cutoff", 24),
-    ).toBe("A very long question…");
+      isTypingLeadingDiscussionMention("@Claude Code @MiniMax ", multiWordMembers, allEligible),
+    ).toBe(true);
+
+    expect(isTypingLeadingDiscussionMention("@Claude hello", multiWordMembers, allEligible)).toBe(
+      false,
+    );
+    expect(isTypingLeadingDiscussionMention("@typo", multiWordMembers, allEligible)).toBe(false);
+    expect(isTypingLeadingDiscussionMention("@Claude \nnext", multiWordMembers, allEligible)).toBe(
+      false,
+    );
+    expect(isTypingLeadingDiscussionMention("@MiniMax ", multiWordMembers, [0])).toBe(false);
   });
 
   it("strips Markdown and paths from reply summaries without damaging identifiers", () => {
@@ -842,6 +857,62 @@ describe("multi-agent discussion", () => {
       { scope: "public", audience: null, count: 3 },
       { scope: "0,2", audience: [0, 2], count: 1 },
     ]);
+
+    const multiTimeline = discussionTimeline(
+      {
+        ...input,
+        mode: "chat",
+        question: "SQLite vs sqlite",
+        chat: { ...base, visibility: "public", recipients: [0, 1] },
+      },
+      [
+        step("reply-0-0-0", "t-0", "SQLite first, **sqlite** second, `SQLITE` third"),
+        step("summary-0", "sum-0", {
+          member: 0,
+          model: "a",
+          headline: "SQLite summary",
+          conclusions: [{ text: "Keep sqlite WAL", members: ["Codex"] }],
+          disagreements: [],
+          decisions: [],
+        }),
+        step("message-1", null, {
+          ...base,
+          visibility: "single",
+          recipients: [1],
+          question: "Private sqlite and sqlite note",
+        }),
+      ],
+    );
+    const multiSteps = [
+      step("reply-0-0-0", "t-0", "SQLite first, **sqlite** second, `SQLITE` third"),
+      step("summary-0", "sum-0", {
+        member: 0,
+        model: "a",
+        headline: "SQLite summary",
+        conclusions: [{ text: "Keep sqlite WAL", members: ["Codex"] }],
+        disagreements: [],
+        decisions: [],
+      }),
+    ];
+    const multiSources = discussionSources(multiTimeline, input.participants);
+    const multiFind = discussionFindResult(
+      multiTimeline,
+      multiSources,
+      null,
+      3,
+      "sqlite",
+      multiSteps,
+    );
+    expect(multiFind.matches.map((match) => `${match.id}#${match.occurrence}`)).toEqual([
+      "message-0#0",
+      "message-0#1",
+      "reply-0-0-0#0",
+      "reply-0-0-0#1",
+      "reply-0-0-0#2",
+      "summary-0#0",
+      "summary-0#1",
+    ]);
+    expect(multiFind.otherViews).toEqual([{ scope: "1", audience: [1], count: 2 }]);
   });
 
   it("summarizes member statuses, latest thread refs, and live model selections", () => {
@@ -1325,7 +1396,7 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
     ).toBe("interrupt");
   });
 
-  it("restores cancelled queued drafts only into matching empty scopes", () => {
+  it("restores cancelled queued drafts and shares into the queued message's own scope", () => {
     const publicQueued: DiscussionMessage = {
       ...baseMessage,
       visibility: "public",
@@ -1337,48 +1408,83 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
       audience: [1],
       recipients: [1],
       question: "Private follow-up",
+      shares: ["reply-0-0-0"],
     };
 
     expect(
       discussionQueuedCancelDraftRestore({
         queued: publicQueued,
         memberCount: 3,
-        currentScope: "public",
-        currentPrompt: "   ",
+        targetPrompt: "   ",
       }),
-    ).toBe(publicQueued.question);
+    ).toEqual({
+      scope: "public",
+      prompt: publicQueued.question,
+      shares: [],
+      shareOnly: false,
+    });
     expect(
       discussionQueuedCancelDraftRestore({
         queued: publicQueued,
         memberCount: 3,
-        currentScope: "public",
-        currentPrompt: "Already typing something else",
+        targetPrompt: "Already typing something else",
       }),
-    ).toBeNull();
+    ).toEqual({
+      scope: "public",
+      prompt: null,
+      shares: [],
+      shareOnly: false,
+    });
     expect(
       discussionQueuedCancelDraftRestore({
         queued: privateQueued,
         memberCount: 3,
-        currentScope: "public",
-        currentPrompt: "",
+        targetPrompt: "",
+        targetSharesCount: 0,
       }),
-    ).toBeNull();
+    ).toEqual({
+      scope: "1",
+      prompt: "Private follow-up",
+      shares: ["reply-0-0-0"],
+      shareOnly: false,
+    });
+    expect(
+      discussionQueuedCancelDraftRestore({
+        queued: privateQueued,
+        memberCount: 3,
+        targetPrompt: "",
+        targetSharesCount: 1,
+      }),
+    ).toEqual({
+      scope: "1",
+      prompt: "Private follow-up",
+      shares: [],
+      shareOnly: false,
+    });
     expect(
       discussionQueuedCancelDraftRestore({
         queued: { ...publicQueued, question: ATTACHMENT_ONLY_BOOTSTRAP_PROMPT },
         memberCount: 3,
-        currentScope: "public",
-        currentPrompt: "",
+        targetPrompt: "",
       }),
-    ).toBeNull();
+    ).toEqual({
+      scope: "public",
+      prompt: null,
+      shares: [],
+      shareOnly: false,
+    });
     expect(
       discussionQueuedCancelDraftRestore({
-        queued: { ...publicQueued, shareOnly: true },
+        queued: { ...publicQueued, shareOnly: true, shares: ["reply-0-0-1"] },
         memberCount: 3,
-        currentScope: "public",
-        currentPrompt: "",
+        targetPrompt: "",
       }),
-    ).toBeNull();
+    ).toEqual({
+      scope: "public",
+      prompt: null,
+      shares: ["reply-0-0-1"],
+      shareOnly: true,
+    });
   });
 
   it("resolves private branch compaction target and gates supported slash commands", () => {

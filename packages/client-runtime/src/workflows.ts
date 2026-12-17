@@ -92,16 +92,27 @@ export function readWorkflowQuestion(question: WorkflowQuestion): WorkflowQuesti
 }
 
 /**
- * What a run's detail is read again on, out of the live list: the run's last change once it has
- * ended. Steps do not move a run's `updatedAt`, so one under way is read again on any change.
+ * What a run's detail is read again on, out of the live list: changes to this run's summary,
+ * progress, or open questions, falling back to the snapshot only when the run is not listed.
  */
 export function workflowRunRefreshKey(
   snapshot: WorkflowRunsSnapshot | undefined,
   runId: string,
 ): unknown {
-  const run = snapshot?.runs.find((candidate) => candidate.runId === runId);
-  if (run === undefined || run.endedAt === null) return snapshot;
-  return JSON.stringify([run.updatedAt, run.title, run.tags ?? null]);
+  if (snapshot === undefined) return undefined;
+  const run = snapshot.runs.find((candidate) => candidate.runId === runId);
+  if (run === undefined) return snapshot;
+  const openQuestionsForRun = snapshot.questions.filter((question) => question.runId === runId);
+  return JSON.stringify([
+    run.updatedAt,
+    run.status,
+    run.detail,
+    run.endedAt,
+    run.title,
+    run.tags ?? null,
+    run.progress ?? null,
+    openQuestionsForRun,
+  ]);
 }
 
 /**

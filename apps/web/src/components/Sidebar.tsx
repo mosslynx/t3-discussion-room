@@ -2014,7 +2014,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 environmentLabelById.get(discussion.environmentId) ?? null,
             }
           : {}),
-      })
+      }).slice(0, 50)
     : [];
   const sidebarSearchResults = mergeSidebarSearchResults({
     threadTitleResults,
@@ -2153,7 +2153,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     if (match) openThreadFindOnQuery(scopedThreadKey(ref), findForMessageMatch(match, query));
   };
   const selectDiscussionSearchResult = (discussion: SidebarDiscussionItem) => {
-    useSearchQueryHistoryStore.getState().remember(threadSearchQuery);
+    clearThreadSearch();
     openDiscussionItem(discussion);
   };
   const handleThreadSearchKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
@@ -4393,7 +4393,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                     ? gt`Searching thread messages…`
                     : threadSearch.failed
                       ? gt`Couldn't search thread messages`
-                      : gt`No threads found`}
+                      : showDiscussionsTab
+                        ? gt`No results found`
+                        : gt`No threads found`}
                 </p>
               )
             ) : null}

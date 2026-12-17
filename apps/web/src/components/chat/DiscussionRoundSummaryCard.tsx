@@ -4,6 +4,7 @@ import {
   discussionSummaryStep,
   type ModelSelection,
   type ProviderInstanceId,
+  type ScopedThreadRef,
   type WorkflowStep,
 } from "@t3tools/contracts";
 import { part, plural, T, useGT } from "gt-react";
@@ -19,6 +20,7 @@ import {
   RefreshCwIcon,
 } from "lucide-react";
 import { useState } from "react";
+import { resolveComposerDraftKey, useComposerDraftStore } from "../../composerDraftStore";
 import { cn } from "../../lib/utils";
 import type { AppModelOption } from "../../modelSelection";
 import type { ProviderInstanceEntry } from "../../providerInstances";
@@ -189,6 +191,68 @@ export function DiscussionSummaryMemberList({
   );
 }
 
+function DiscussionRoundSummaryDecisionButton({
+  decision,
+  draftTarget,
+  draftPrompt,
+  onUseDecision,
+}: {
+  readonly decision: string;
+  readonly draftTarget?: ScopedThreadRef | null | undefined;
+  readonly draftPrompt: string;
+  readonly onUseDecision?: ((decisionText: string) => void) | undefined;
+}) {
+  const isInDraft = useComposerDraftStore((state) => {
+    const key = draftTarget ? resolveComposerDraftKey(state, draftTarget) : null;
+    const livePrompt = draftTarget
+      ? key
+        ? (state.draftsByThreadKey[key]?.prompt ?? "")
+        : ""
+      : draftPrompt;
+    return isDiscussionDecisionInDraft({
+      livePrompt,
+      decisionText: decision,
+    });
+  });
+
+  return (
+    <button
+      type="button"
+      disabled={!onUseDecision}
+      data-in-draft={isInDraft ? "true" : undefined}
+      onClick={() => onUseDecision?.(decision)}
+      className={cn(
+        "group/decision flex w-full min-w-0 cursor-pointer items-start gap-2.5 rounded-lg px-3 py-2 text-left text-sm leading-relaxed transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:opacity-70",
+        isInDraft
+          ? "bg-accent/55 text-foreground hover:bg-accent/70"
+          : "bg-muted/35 text-foreground hover:bg-muted/70",
+      )}
+    >
+      {isInDraft ? (
+        <CheckIcon className="mt-0.5 size-3.5 shrink-0 text-success" aria-hidden />
+      ) : (
+        <MessageSquarePlusIcon
+          className="mt-0.5 size-3.5 shrink-0 text-muted-foreground transition-colors group-hover/decision:text-foreground"
+          aria-hidden
+        />
+      )}
+      <span data-thread-find-text="true" dir="auto" className="min-w-0 flex-1 wrap-anywhere">
+        {decision}
+      </span>
+      {isInDraft ? (
+        <span className="mt-0.5 shrink-0 rounded-md bg-background/80 px-1.5 py-0.5 text-2xs font-medium text-success">
+          <T>In draft</T>
+        </span>
+      ) : (
+        <ArrowUpRightIcon
+          className="mt-0.5 size-3.5 shrink-0 text-muted-foreground/70 transition-colors group-hover/decision:text-foreground"
+          aria-hidden
+        />
+      )}
+    </button>
+  );
+}
+
 export function DiscussionRoundSummaryCard({
   turn,
   step,
@@ -203,6 +267,7 @@ export function DiscussionRoundSummaryCard({
   canSummarize,
   busy = false,
   findActive = false,
+  draftTarget,
   draftPrompt = "",
   onSummarize,
   onUseDecision,
@@ -220,6 +285,7 @@ export function DiscussionRoundSummaryCard({
   readonly canSummarize: boolean;
   readonly busy?: boolean;
   readonly findActive?: boolean;
+  readonly draftTarget?: ScopedThreadRef | null | undefined;
   readonly draftPrompt?: string | undefined;
   readonly onSummarize?: ((memberIndex?: number) => void) | undefined;
   readonly onUseDecision?: ((decisionText: string) => void) | undefined;
@@ -329,10 +395,14 @@ export function DiscussionRoundSummaryCard({
       disagreements: gt`Open disagreements`,
       decisions: gt`Needs your decision`,
     });
-    void navigator.clipboard?.writeText(text).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1200);
-    });
+    if (!navigator.clipboard?.writeText) return;
+    void navigator.clipboard
+      .writeText(text)
+      .then(() => {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1200);
+      })
+      .catch(() => {});
   };
 
   const hasBody =
@@ -382,7 +452,12 @@ export function DiscussionRoundSummaryCard({
                   <RefreshCwIcon />
                   <T>Re-summarize</T>
                 </PopoverTrigger>
-                <PopoverPopup side="bottom" align="end" padding="compact">
+                <PopoverPopup
+                  side="bottom"
+                  align="end"
+                  collisionAvoidance={{ side: "shift", align: "shift" }}
+                  padding="compact"
+                >
                   <DiscussionSummaryMemberList
                     audienceMembers={audienceMembers}
                     members={members}
@@ -540,56 +615,15 @@ export function DiscussionRoundSummaryCard({
               </h4>
               <div className="space-y-1.5">
                 {withUniqueKeys(visibleDecisions, (decision) => decision).map(
-                  ({ key, item: decision }) => {
-                    const isInDraft = isDiscussionDecisionInDraft({
-                      livePrompt: draftPrompt,
-                      decisionText: decision,
-                    });
-                    return (
-                      <button
-                        key={key}
-                        type="button"
-                        disabled={!onUseDecision}
-                        data-in-draft={isInDraft ? "true" : undefined}
-                        onClick={() => onUseDecision?.(decision)}
-                        className={cn(
-                          "group/decision flex w-full min-w-0 cursor-pointer items-start gap-2.5 rounded-lg px-3 py-2 text-left text-sm leading-relaxed transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:opacity-70",
-                          isInDraft
-                            ? "bg-accent/55 text-foreground hover:bg-accent/70"
-                            : "bg-muted/35 text-foreground hover:bg-muted/70",
-                        )}
-                      >
-                        {isInDraft ? (
-                          <CheckIcon
-                            className="mt-0.5 size-3.5 shrink-0 text-success"
-                            aria-hidden
-                          />
-                        ) : (
-                          <MessageSquarePlusIcon
-                            className="mt-0.5 size-3.5 shrink-0 text-muted-foreground transition-colors group-hover/decision:text-foreground"
-                            aria-hidden
-                          />
-                        )}
-                        <span
-                          data-thread-find-text="true"
-                          dir="auto"
-                          className="min-w-0 flex-1 wrap-anywhere"
-                        >
-                          {decision}
-                        </span>
-                        {isInDraft ? (
-                          <span className="mt-0.5 shrink-0 rounded-md bg-background/80 px-1.5 py-0.5 text-2xs font-medium text-success">
-                            <T>In draft</T>
-                          </span>
-                        ) : (
-                          <ArrowUpRightIcon
-                            className="mt-0.5 size-3.5 shrink-0 text-muted-foreground/70 transition-colors group-hover/decision:text-foreground"
-                            aria-hidden
-                          />
-                        )}
-                      </button>
-                    );
-                  },
+                  ({ key, item: decision }) => (
+                    <DiscussionRoundSummaryDecisionButton
+                      key={key}
+                      decision={decision}
+                      draftTarget={draftTarget}
+                      draftPrompt={draftPrompt}
+                      onUseDecision={onUseDecision}
+                    />
+                  ),
                 )}
               </div>
               {!findActive && summary.decisions.length > DEFAULT_VISIBLE_DECISIONS ? (

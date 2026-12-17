@@ -2197,7 +2197,6 @@ export function createServerEnvironmentAtoms<R, E>(
         const snapshot = liveWorkflowSnapshot(environmentId);
         return Atom.make((get) => workflowRunRefreshKey(snapshot(get), input.runId));
       },
-      isFinal: (detail) => detail.run.endedAt !== null,
     }),
     // Read when an item's view opens: the live list holds only the newest runs of every subject.
     workflowRunsAbout: createEnvironmentRpcQueryAtomFamily(runtime, {
@@ -2606,7 +2605,10 @@ export function createServerEnvironmentAtoms<R, E>(
     updateDiscussion: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:workflows:update-discussion",
       tag: WS_METHODS.workflowsUpdateDiscussion,
-      concurrency: workflowRunConcurrency,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input.runId]),
+      },
     }),
     answerWorkflowQuestion: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:workflows:answer",

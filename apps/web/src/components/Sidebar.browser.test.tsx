@@ -63,6 +63,7 @@ import {
 import { projectFaviconUrlAtom } from "../state/assets";
 import { useConnectedEnvironmentIds, useEnvironmentIdentities } from "../state/environments";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
+import { useThreadSearch } from "../state/queries";
 import { useThreadRunningTerminalIds } from "../state/terminalSessions";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
 import { useThreadSelectionStore } from "../threadSelectionStore";
@@ -91,6 +92,7 @@ vi.mock("./sidebar/useSidebarDiscussions", { spy: true });
 vi.mock("../state/session", { spy: true });
 vi.mock("../state/use-orchestration-command", { spy: true });
 vi.mock("../localApi", { spy: true });
+vi.mock("../state/queries", { spy: true });
 vi.mock("../state/terminalSessions", { spy: true });
 vi.mock(import("../state/server"), async (original) => {
   const { Atom } = await import("effect/reactivity");
@@ -2724,5 +2726,209 @@ describe("sidebar discussions tab and cross-project navigation", () => {
       expect(router.state.location.pathname).toBe(`/${envId}/${hostThread.id}`);
       expect(router.state.location.search).toEqual({});
     });
+  });
+
+  it("cancels pending cross-row opens, handles rapid cross-row clicks and read-only rows immediately, and scrolls long rename titles to start", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+
+    const envId = EnvironmentId.make("local");
+    const gameProject = project("game");
+    const longTitle = `Leading prompt title ${"trailing prompt details ".repeat(14).trim()}`;
+    const discussionA = discussionItem(gameProject.id, {
+      runId: "run-a",
+      title: longTitle,
+      status: "waiting",
+      updatedAt: "2026-06-01T12:02:00.000Z",
+    });
+    const discussionB = discussionItem(gameProject.id, {
+      runId: "run-b",
+      title: "Second discussion",
+      status: "waiting",
+      updatedAt: "2026-06-01T12:01:00.000Z",
+    });
+
+    vi.mocked(useProjects).mockReturnValue([gameProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([]);
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([envId]);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([[envId, workflowsServerConfig(envId, true)]]),
+    );
+    vi.mocked(useSidebarDiscussions).mockReturnValue([discussionA, discussionB]);
+    const startThread = vi.fn().mockResolvedValue(null);
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: scopeProjectRef(envId, gameProject.id),
+      defaultProjectFallbackReady: true,
+      handleNewThread: startThread,
+      routeDraftId: null,
+      routeThreadRef: null,
+    });
+    stack.defer(() => {
+      vi.mocked(useConnectedEnvironmentIds).mockRestore();
+      vi.mocked(useServerConfigs).mockRestore();
+      vi.mocked(useSidebarDiscussions).mockRestore();
+    });
+
+    const canUpdateAtom = Atom.make(true);
+    const deniedAtom = Atom.make(false);
+    const permissionSpy = vi
+      .spyOn(serverEnvironment.updateDiscussion, "permissionAtom")
+      .mockImplementation((id) => (id === envId ? canUpdateAtom : deniedAtom));
+    stack.defer(() => permissionSpy.mockRestore());
+
+    const registry = AtomRegistry.make();
+
+    await using screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <SharedTooltipProvider>
+          <SidebarProvider>
+            <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+          </SidebarProvider>
+        </SharedTooltipProvider>
+      </RegistryContext.Provider>,
+    );
+
+    await userEvent.click(screen.getByTestId("sidebar-tab-discussions"));
+    const rows = screen.container.querySelectorAll<HTMLElement>(
+      '[data-testid="sidebar-discussion-row"]',
+    );
+    expect(rows).toHaveLength(2);
+    const rowA = rows[0]!;
+    const rowB = rows[1]!;
+
+    // Inline rename of a long title selects all text while keeping scrollLeft at 0 (start visible).
+    await userEvent.dblClick(rowA);
+    const renameInput = screen
+      .getByRole("textbox", { name: "Discussion title" })
+      .element() as HTMLInputElement;
+    expect(renameInput.selectionStart).toBe(0);
+    expect(renameInput.selectionEnd).toBe(longTitle.length);
+    await vi.waitFor(() => {
+      expect(renameInput.scrollLeft).toBe(0);
+    });
+    await userEvent.keyboard("{Escape}");
+
+    // Clicking row A then immediately clicking row B cancels row A's pending open so only row B opens.
+    await userEvent.click(rowA);
+    await userEvent.click(rowB);
+    await vi.waitFor(() => {
+      expect(startThread).toHaveBeenCalledExactlyOnceWith(scopeProjectRef(envId, gameProject.id), {
+        search: { discussion: "run-b" },
+      });
+    });
+
+    // Synthetic cross-row detail===2 click (macOS rapid click across rows) cancels row A and opens row B immediately.
+    startThread.mockClear();
+    await act(() => {
+      rowA.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
+      rowB.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 2 }));
+    });
+    expect(startThread).toHaveBeenCalledExactlyOnceWith(scopeProjectRef(envId, gameProject.id), {
+      search: { discussion: "run-b" },
+    });
+
+    // Read-only rows (no updateDiscussion permission) open synchronously without deferral.
+    startThread.mockClear();
+    await act(() => {
+      registry.set(canUpdateAtom, false);
+    });
+    await act(() => {
+      rowA.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
+    });
+    expect(startThread).toHaveBeenCalledExactlyOnceWith(scopeProjectRef(envId, gameProject.id), {
+      search: { discussion: "run-a" },
+    });
+  });
+
+  it("clears sidebar search when opening a discussion, caps discussion search results at 50, and shows generic empty copy", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+
+    const envId = EnvironmentId.make("local");
+    const gameProject = project("game");
+    const manyDiscussions = Array.from({ length: 55 }, (_, index) =>
+      discussionItem(gameProject.id, {
+        runId: `run-bulk-${index}`,
+        title: `Architecture review ${index}`,
+        status: "waiting",
+        updatedAt: `2026-06-01T12:${String(Math.floor(index / 60)).padStart(2, "0")}:${String(index % 60).padStart(2, "0")}.000Z`,
+      }),
+    );
+
+    vi.mocked(useProjects).mockReturnValue([gameProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([]);
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([envId]);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([[envId, workflowsServerConfig(envId, true)]]),
+    );
+    vi.mocked(useSidebarDiscussions).mockReturnValue(manyDiscussions);
+    vi.mocked(useThreadSearch).mockReturnValue({
+      matches: [],
+      query: "",
+      isPending: false,
+      isSettled: true,
+      failed: false,
+    });
+    const startThread = vi.fn().mockResolvedValue(null);
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: scopeProjectRef(envId, gameProject.id),
+      defaultProjectFallbackReady: true,
+      handleNewThread: startThread,
+      routeDraftId: null,
+      routeThreadRef: null,
+    });
+    stack.defer(() => {
+      vi.mocked(useConnectedEnvironmentIds).mockRestore();
+      vi.mocked(useServerConfigs).mockRestore();
+      vi.mocked(useSidebarDiscussions).mockRestore();
+      vi.mocked(useThreadSearch).mockRestore();
+    });
+
+    const registry = AtomRegistry.make();
+
+    await using screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <SharedTooltipProvider>
+          <SidebarProvider>
+            <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+          </SidebarProvider>
+        </SharedTooltipProvider>
+      </RegistryContext.Provider>,
+    );
+
+    await userEvent.click(screen.getByTestId("sidebar-tab-discussions"));
+    const searchInput = screen.getByRole("combobox", { name: "Search threads" });
+
+    // Zero-match search from Discussions tab shows generic "No results found" instead of "No threads found".
+    await userEvent.fill(searchInput, "zzz-nonexistent-query");
+    await expect.element(screen.getByText("No results found")).toBeVisible();
+    expect(screen.container.textContent).not.toContain("No threads found");
+
+    // Matching >50 discussions caps rendered discussion search results at 50.
+    await userEvent.fill(searchInput, "Architecture review");
+    await vi.waitFor(() => {
+      expect(
+        screen.container.querySelectorAll('[data-testid="sidebar-discussion-search-result"]')
+          .length,
+      ).toBe(50);
+    });
+
+    // Clicking a discussion search result opens it and clears the search query.
+    const firstResult = screen.container.querySelector<HTMLElement>(
+      '[data-testid="sidebar-discussion-search-result"]',
+    )!;
+    await userEvent.click(firstResult);
+    await expect.element(searchInput).toHaveValue("");
+    expect(startThread).toHaveBeenCalledTimes(1);
   });
 });

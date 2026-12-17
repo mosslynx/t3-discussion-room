@@ -175,14 +175,16 @@ export function ResponsePicker({
                 disabled={single && (value === "free" || value === "independent")}
                 onClick={() => {
                   onChange(value);
-                  setOpen(false);
+                  if (value !== "free" || followUps === undefined || !onFollowUpsChange) {
+                    setOpen(false);
+                  }
                 }}
               >
                 {labels[value]}
               </Button>
             ),
           )}
-          {followUps !== undefined && onFollowUpsChange ? (
+          {mode === "free" && followUps !== undefined && onFollowUpsChange ? (
             <div className="mt-2 border-t pt-2">
               <span className="px-2 text-xs text-muted-foreground">
                 <T>Follow-up limit</T>
@@ -307,9 +309,11 @@ export function DiscussionModeBar({
     response === "share"
       ? gt`No immediate reply`
       : response === "independent"
-        ? speakers.length > 0
-          ? gt`Only ${{ names: speakerNames }} will reply`
-          : gt`Replies hidden from each other`
+        ? speakers.length === 1
+          ? gt`Independent answers require at least 2 models`
+          : speakers.length > 1
+            ? gt`Only ${{ names: speakerNames }} will reply`
+            : gt`Replies hidden from each other`
         : speakers.length > 0 && response === "free"
           ? gt`${{ names: speakerNames }} reply first, others may follow up`
           : speakers.length > 0

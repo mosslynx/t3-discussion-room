@@ -19,6 +19,7 @@ import {
   ArchiveRestoreIcon,
   ArrowUpRightIcon,
   ChevronDownIcon,
+  PencilIcon,
   PinIcon,
   PinOffIcon,
   PlusIcon,
@@ -26,8 +27,8 @@ import {
   SearchIcon,
   Trash2Icon,
 } from "lucide-react";
-import { useState } from "react";
-import { createPortal } from "react-dom";
+import { useRef, useState } from "react";
+import { createPortal, flushSync } from "react-dom";
 
 import { useClientSettings } from "../../hooks/useSettings";
 import { readLocalApi } from "../../localApi";
@@ -76,6 +77,13 @@ export function DiscussionTitle({
     reportFailure: false,
   });
   const [mutating, setMutating] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [renaming, setRenaming] = useState<{
+    readonly runId: string;
+    readonly originalTitle: string;
+  } | null>(null);
+  const renameCommittedRef = useRef(false);
+  const titleButtonRef = useRef<HTMLButtonElement>(null);
   const live = useEnvironmentQuery(serverEnvironment.workflowsLive({ environmentId, input: {} }));
   const recent = recentDiscussions(live.data?.runs ?? [], project);
   const activeRun = runId
@@ -83,6 +91,7 @@ export function DiscussionTitle({
       live.data?.runs.find((run) => run.runId === runId) ??
       null)
     : null;
+  const isRenaming = renaming !== null && activeRun !== null && renaming.runId === activeRun.runId;
   const title = activeRun?.title ?? gt`Multi-agent discussion`;
   const isEnded = activeRun !== null && activeRun.endedAt !== null;
   const isArchived = activeRun !== null && !isEnded && isDiscussionArchived(activeRun);
@@ -109,8 +118,34 @@ export function DiscussionTitle({
       }
       return false;
     }
-    live.refresh();
     return true;
+  };
+
+  const startRename = () => {
+    if (!activeRun || !canUpdate || mutating) return;
+    renameCommittedRef.current = false;
+    setMenuOpen(false);
+    setRenaming({
+      runId: activeRun.runId,
+      originalTitle: discussionDisplayTitle(activeRun.title) || activeRun.title,
+    });
+  };
+
+  const closeRename = () => {
+    flushSync(() => setRenaming(null));
+    titleButtonRef.current?.focus({ preventScroll: true });
+  };
+
+  const commitRename = async (rawTitle: string, originalTitle: string) => {
+    setRenaming(null);
+    if (!activeRun || !canUpdate || mutating) return;
+    const trimmed = rawTitle.trim();
+    if (trimmed.length === 0) {
+      toastManager.add({ type: "warning", title: gt`Discussion title cannot be empty` });
+      return;
+    }
+    if (trimmed === originalTitle.trim()) return;
+    await runAction({ _tag: "rename", title: trimmed }, gt`Could not rename discussion`);
   };
 
   const handleTogglePin = async () => {
@@ -173,17 +208,74 @@ export function DiscussionTitle({
     }
   };
 
+  if (isRenaming) {
+    return (
+      <input
+        autoFocus
+        dir="auto"
+        aria-label={gt`Discussion title`}
+        defaultValue={renaming.originalTitle}
+        className="min-w-0 flex-1 rounded-sm bg-transparent px-1 text-sm font-medium text-foreground outline-none ring-1 ring-inset ring-ring/50 focus:ring-ring"
+        onFocus={(event) => {
+          const input = event.currentTarget;
+          input.setSelectionRange(0, input.value.length, "backward");
+          input.scrollLeft = 0;
+        }}
+        onBlur={(event) => {
+          if (renameCommittedRef.current) return;
+          renameCommittedRef.current = true;
+          void commitRename(event.currentTarget.value, renaming.originalTitle);
+        }}
+        onKeyDown={(event) => {
+          event.stopPropagation();
+          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+          if (event.key === "Enter") {
+            event.preventDefault();
+            renameCommittedRef.current = true;
+            const nextTitle = event.currentTarget.value;
+            const originalTitle = renaming.originalTitle;
+            closeRename();
+            void commitRename(nextTitle, originalTitle);
+          } else if (event.key === "Escape") {
+            event.preventDefault();
+            renameCommittedRef.current = true;
+            closeRename();
+          }
+        }}
+      />
+    );
+  }
+
   return (
-    <Menu>
+    <Menu open={menuOpen} onOpenChange={setMenuOpen}>
       <Tooltip>
         <TooltipTrigger
           render={
             <MenuTrigger
               render={
                 <button
+                  ref={titleButtonRef}
                   type="button"
-                  className="flex min-w-0 cursor-pointer items-center gap-1 rounded-sm text-sm font-medium focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  className="flex min-w-0 max-w-full cursor-pointer items-center gap-1 rounded-sm text-sm font-medium focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                   aria-label={gt`Recent discussions`}
+                  onDoubleClick={
+                    canUpdate && activeRun && !mutating
+                      ? (event) => {
+                          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+                            return;
+                          }
+                          if (
+                            (event.target as HTMLElement).closest(
+                              "[data-discussion-title-chevron]",
+                            ) !== null
+                          ) {
+                            return;
+                          }
+                          event.preventDefault();
+                          startRename();
+                        }
+                      : undefined
+                  }
                 />
               }
             />
@@ -192,7 +284,10 @@ export function DiscussionTitle({
           <span className="truncate" dir="auto">
             {discussionDisplayTitle(title)}
           </span>
-          <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" />
+          <ChevronDownIcon
+            data-discussion-title-chevron
+            className="size-3.5 shrink-0 text-muted-foreground"
+          />
         </TooltipTrigger>
         <TooltipPopup>
           {replaceComposerContextReferences(title, (entry) => entry.label)}
@@ -219,6 +314,10 @@ export function DiscussionTitle({
         {canUpdate && activeRun ? (
           <>
             <MenuSeparator />
+            <MenuItem disabled={mutating} onClick={startRename}>
+              <PencilIcon />
+              <T>Rename…</T>
+            </MenuItem>
             {!isEnded ? (
               <MenuItem disabled={mutating} onClick={() => void handleTogglePin()}>
                 {isPinned ? <PinOffIcon /> : <PinIcon />}

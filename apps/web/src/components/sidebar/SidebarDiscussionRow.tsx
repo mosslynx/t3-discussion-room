@@ -18,6 +18,7 @@ import {
 import {
   memo,
   useRef,
+  useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from "react";
@@ -169,7 +170,17 @@ function DiscussionRenameInput(props: {
       dir="auto"
       aria-label={gt`Discussion title`}
       onChange={(event) => props.onTitleChange(event.target.value)}
-      onFocus={(event) => event.currentTarget.select()}
+      onFocus={(event) => {
+        const input = event.currentTarget;
+        input.setSelectionRange(0, input.value.length, "backward");
+        input.scrollLeft = 0;
+        const view = input.ownerDocument.defaultView ?? window;
+        view.requestAnimationFrame(() => {
+          if (input.isConnected && input.ownerDocument.activeElement === input) {
+            input.scrollLeft = 0;
+          }
+        });
+      }}
       onKeyDown={handleKeyDown}
       onBlur={() => {
         if (!settledRef.current) props.onCommit();
@@ -186,6 +197,71 @@ function DiscussionRenameInput(props: {
 
 const EMPTY_FALLBACK_PROJECTS: ReadonlyArray<EnvironmentProject> = [];
 const DOUBLE_CLICK_OPEN_DELAY_MS = 220;
+
+export interface DiscussionPendingOpenCoordinator {
+  readonly schedule: (rowId: string, open: () => void, delayMs: number) => void;
+  readonly cancel: () => void;
+  readonly cancelForPointerDown: (targetRowId: string | null) => void;
+  readonly cancelRow: (rowId: string) => void;
+  readonly isSameRowRepeatClick: (rowId: string) => boolean;
+}
+
+export function createDiscussionPendingOpenCoordinator(): DiscussionPendingOpenCoordinator {
+  let pending: { readonly rowId: string; readonly timer: ReturnType<typeof setTimeout> } | null =
+    null;
+  let lastDeferredRowId: string | null = null;
+
+  const clearTimer = () => {
+    if (pending !== null) {
+      globalThis.clearTimeout(pending.timer);
+      pending = null;
+    }
+  };
+
+  return {
+    schedule(rowId, open, delayMs) {
+      clearTimer();
+      lastDeferredRowId = rowId;
+      const timer = globalThis.setTimeout(() => {
+        if (pending?.timer === timer) {
+          pending = null;
+          lastDeferredRowId = null;
+        }
+        open();
+      }, delayMs);
+      pending = { rowId, timer };
+    },
+    cancel() {
+      clearTimer();
+      lastDeferredRowId = null;
+    },
+    cancelForPointerDown(targetRowId) {
+      clearTimer();
+      if (targetRowId === null || lastDeferredRowId !== targetRowId) {
+        lastDeferredRowId = null;
+      }
+    },
+    cancelRow(rowId) {
+      if (pending?.rowId === rowId) {
+        clearTimer();
+      }
+      if (lastDeferredRowId === rowId) {
+        lastDeferredRowId = null;
+      }
+    },
+    isSameRowRepeatClick(rowId) {
+      return lastDeferredRowId === rowId;
+    },
+  };
+}
+
+function isCoarsePointer(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(pointer: coarse)").matches
+  );
+}
 
 type DiscussionHoverAction = "archive" | "unarchive" | "reopen";
 
@@ -213,6 +289,7 @@ export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
   readonly onRenameTitleChange?: ((value: string) => void) | undefined;
   readonly onCommitRename?: (() => void) | undefined;
   readonly onCancelRename?: (() => void) | undefined;
+  readonly pendingOpenCoordinator?: DiscussionPendingOpenCoordinator | undefined;
   readonly onContextMenu?:
     | ((
         discussion: SidebarDiscussionItem,
@@ -281,44 +358,39 @@ export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
       : onArchive !== undefined && hasUpdatePermission
         ? "archive"
         : null;
-  const pendingOpenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [fallbackCoordinator] = useState<DiscussionPendingOpenCoordinator | null>(() =>
+    props.pendingOpenCoordinator === undefined ? createDiscussionPendingOpenCoordinator() : null,
+  );
+  const pendingOpenCoordinator = props.pendingOpenCoordinator ?? fallbackCoordinator;
   const clearPendingOpen = () => {
-    if (pendingOpenTimerRef.current !== null) {
-      globalThis.clearTimeout(pendingOpenTimerRef.current);
-      pendingOpenTimerRef.current = null;
-    }
+    pendingOpenCoordinator?.cancel();
   };
   const rowRef = (row: HTMLElement | null) => {
     if (row === null) {
-      clearPendingOpen();
+      pendingOpenCoordinator?.cancelRow(rowId);
       return undefined;
     }
     const disposeReveal = revealRef?.(row, rowId);
     return () => {
-      clearPendingOpen();
+      pendingOpenCoordinator?.cancelRow(rowId);
       disposeReveal?.();
     };
   };
   const handleActivate = (event: ReactMouseEvent) => {
     if (isRenaming) return;
-    if (event.detail >= 2) {
-      clearPendingOpen();
+    const hasModifier = event.metaKey || event.ctrlKey || event.shiftKey || event.altKey;
+    const canDeferForRename = canStartRename && !hasModifier && !isCoarsePointer();
+    if (
+      canDeferForRename &&
+      event.detail >= 2 &&
+      pendingOpenCoordinator?.isSameRowRepeatClick(rowId)
+    ) {
+      pendingOpenCoordinator.cancelForPointerDown(rowId);
       return;
     }
-    if (
-      canStartRename &&
-      event.detail === 1 &&
-      !event.metaKey &&
-      !event.ctrlKey &&
-      !event.shiftKey &&
-      !event.altKey
-    ) {
-      clearPendingOpen();
+    if (canDeferForRename && event.detail === 1 && pendingOpenCoordinator !== null) {
       // Opening swaps the left sidebar to the room view, so defer single-click briefly to let dblclick rename win.
-      pendingOpenTimerRef.current = globalThis.setTimeout(() => {
-        pendingOpenTimerRef.current = null;
-        onOpen(discussion);
-      }, DOUBLE_CLICK_OPEN_DELAY_MS);
+      pendingOpenCoordinator.schedule(rowId, () => onOpen(discussion), DOUBLE_CLICK_OPEN_DELAY_MS);
       return;
     }
     clearPendingOpen();
