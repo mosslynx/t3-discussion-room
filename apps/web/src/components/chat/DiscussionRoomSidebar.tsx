@@ -29,6 +29,8 @@ import {
   ArrowLeftIcon,
   ArrowUpRightIcon,
   CheckIcon,
+  ChevronsDownUpIcon,
+  ChevronsUpDownIcon,
   GitBranchIcon,
   GitCommitHorizontalIcon,
   LockKeyholeIcon,
@@ -127,6 +129,9 @@ export interface DiscussionRoomSidebarProps {
   readonly steps?: ReadonlyArray<WorkflowStep> | undefined;
   readonly activeTurn?: number | null | undefined;
   readonly onJumpToTarget?: ((target: DiscussionJumpTarget) => void) | undefined;
+  readonly collapsibleProcessCount?: number | undefined;
+  readonly expandedProcessCount?: number | undefined;
+  readonly onToggleAllProcesses?: (() => void) | undefined;
   readonly runActive: boolean;
   readonly isStarted?: boolean | undefined;
   readonly canEditModels: boolean;
@@ -1448,6 +1453,9 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
     activeTab === "channels" && props.steps
       ? discussionOutlineTurns(props.timeline, props.steps, props.members)
       : [];
+  const showToggleAllProcesses =
+    (props.collapsibleProcessCount ?? 0) > 0 && props.onToggleAllProcesses !== undefined;
+  const hasExpandedProcesses = (props.expandedProcessCount ?? 0) > 0;
   const machineKind = resolveEnvironmentMachineKind(environment?.serverConfig ?? null);
   const shortSha = props.baseRef ? props.baseRef.slice(0, 8) : null;
   const hasWorkspaceContent = Boolean(
@@ -1735,22 +1743,52 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                     data-discussion-timeline-panel=""
                     className="space-y-1"
                   >
-                    <div className="flex min-h-6 items-center justify-between gap-2 px-1.5">
+                    <div className="flex min-h-6 items-center justify-between gap-1.5 px-1.5">
                       <h3
                         id="discussion-room-timeline-heading"
                         className="min-w-0 truncate text-2xs font-medium text-muted-foreground select-none"
                       >
                         <T context="discussion room sidebar timeline heading">Timeline</T>
                       </h3>
-                      <span className="shrink-0 text-2xs tabular-nums text-muted-foreground">
-                        {gt`${plural(
-                          { count: outlineTurns.length },
-                          {
-                            one: part`${{ count: outlineTurns.length }} round`,
-                            other: part`${{ count: outlineTurns.length }} rounds`,
-                          },
-                        )}`}
-                      </span>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <span className="shrink-0 text-2xs tabular-nums text-muted-foreground">
+                          {gt`${plural(
+                            { count: outlineTurns.length },
+                            {
+                              one: part`${{ count: outlineTurns.length }} round`,
+                              other: part`${{ count: outlineTurns.length }} rounds`,
+                            },
+                          )}`}
+                        </span>
+                        {showToggleAllProcesses ? (
+                          <SharedTooltipTrigger
+                            render={
+                              <Button
+                                size="micro"
+                                variant="ghost-muted"
+                                onClick={props.onToggleAllProcesses}
+                              />
+                            }
+                            label={
+                              hasExpandedProcesses
+                                ? gt`Collapse all discussions`
+                                : gt`Expand all discussions`
+                            }
+                            side={popupSide}
+                          >
+                            {hasExpandedProcesses ? (
+                              <ChevronsDownUpIcon aria-hidden />
+                            ) : (
+                              <ChevronsUpDownIcon aria-hidden />
+                            )}
+                            {hasExpandedProcesses ? (
+                              <T context="verb, collapses all discussion rounds">Collapse all</T>
+                            ) : (
+                              <T context="verb, expands all discussion rounds">Expand all</T>
+                            )}
+                          </SharedTooltipTrigger>
+                        ) : null}
+                      </div>
                     </div>
                     <DiscussionTimelineNav
                       turns={outlineTurns}

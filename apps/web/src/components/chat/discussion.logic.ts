@@ -369,8 +369,12 @@ export interface DiscussionTurnSummaryState {
 export function discussionTurnSummary(
   steps: ReadonlyArray<WorkflowStep>,
   turn: number,
+  stepByName?: ReadonlyMap<string, WorkflowStep>,
 ): DiscussionTurnSummaryState {
-  const step = steps.find((entry) => entry.name === discussionSummaryStep(turn));
+  const stepName = discussionSummaryStep(turn);
+  const step = stepByName
+    ? stepByName.get(stepName)
+    : steps.find((entry) => entry.name === stepName);
   if (!step) {
     return { step: undefined, status: null, summary: null };
   }
@@ -468,6 +472,7 @@ export function discussionOutlineTurns(
   steps: ReadonlyArray<WorkflowStep>,
   participants: DiscussionInput["participants"],
 ): DiscussionOutlineTurn[] {
+  const stepByName = new Map(steps.map((step) => [step.name, step]));
   return allTimeline.map(({ turn, message, replies }) => {
     const scope = discussionScope(message, participants.length);
     const audience = scope === "public" ? null : discussionAudienceOf(message, participants.length);
@@ -507,7 +512,7 @@ export function discussionOutlineTurns(
       });
     }
 
-    const summaryState = discussionTurnSummary(steps, turn);
+    const summaryState = discussionTurnSummary(steps, turn, stepByName);
     const summary: DiscussionOutlineSummary | null = summaryState.status
       ? {
           status: summaryState.status,
@@ -580,6 +585,117 @@ export function discussionProcessCollapseDefault(input: {
     input.turn < input.latestTurnInView &&
     (input.hasCompletedSummary || input.automatic || input.replyCount >= 4)
   );
+}
+
+export function isDiscussionTurnRunning(input: {
+  readonly turn: number;
+  readonly message: DiscussionMessage;
+  readonly replies: DiscussionTimeline[number]["replies"];
+  readonly stepNames: ReadonlySet<string> | ReadonlyMap<string, unknown>;
+  readonly summaryStatus: WorkflowStep["status"] | null;
+  readonly latestAllTurn: number;
+  readonly runEnded: boolean;
+  readonly runStatus: WorkflowRun["status"];
+}): boolean {
+  const hasNextMessageStep = input.stepNames.has(discussionMessageStep(input.turn + 1));
+  const hasRunningReply = input.replies.some(({ step }) => step?.status === "running");
+  const hasPendingReply =
+    !input.runEnded &&
+    !input.message.shareOnly &&
+    input.replies.some(({ step }) => step === undefined);
+  const isAwaitingFollowUp =
+    !input.runEnded &&
+    input.turn === input.latestAllTurn &&
+    input.runStatus === "running" &&
+    !hasNextMessageStep &&
+    input.summaryStatus !== "running";
+  return hasRunningReply || hasPendingReply || isAwaitingFollowUp;
+}
+
+export interface DiscussionCollapsibleProcessState {
+  readonly collapsibleTurns: readonly number[];
+  readonly expandedTurns: readonly number[];
+}
+
+function discussionViewScopeKey(message: DiscussionMessage, memberCount: number): string {
+  if (
+    message.visibility === "public" ||
+    (message.visibility === "independent" && !message.audience)
+  ) {
+    return "public";
+  }
+  return discussionScope(message, memberCount);
+}
+
+export function discussionCollapsibleProcessState(input: {
+  readonly allTimeline: DiscussionTimeline;
+  readonly memberCount: number;
+  readonly steps: ReadonlyArray<WorkflowStep>;
+  readonly processOpenOverrides: ReadonlyMap<number, boolean>;
+  readonly latestAllTurn: number;
+  readonly runEnded: boolean;
+  readonly runStatus: WorkflowRun["status"];
+}): DiscussionCollapsibleProcessState {
+  const stepByName = new Map(input.steps.map((step) => [step.name, step]));
+  const latestTurnByScope = new Map<string, number>();
+  for (const { turn, message } of input.allTimeline) {
+    latestTurnByScope.set(discussionViewScopeKey(message, input.memberCount), turn);
+  }
+  const collapsibleTurns: number[] = [];
+  const expandedTurns: number[] = [];
+  for (const { turn, message, replies } of input.allTimeline) {
+    if (message.visibility === "independent" || replies.length < 2) continue;
+    const summaryInfo = discussionTurnSummary(input.steps, turn, stepByName);
+    const isRunning = isDiscussionTurnRunning({
+      turn,
+      message,
+      replies,
+      stepNames: stepByName,
+      summaryStatus: summaryInfo.status,
+      latestAllTurn: input.latestAllTurn,
+      runEnded: input.runEnded,
+      runStatus: input.runStatus,
+    });
+    if (isRunning) continue;
+    collapsibleTurns.push(turn);
+    const latestTurnInView =
+      latestTurnByScope.get(discussionViewScopeKey(message, input.memberCount)) ?? -1;
+    const hasCompletedSummary = summaryInfo.status === "completed" && summaryInfo.summary !== null;
+    const collapsedByDefault = discussionProcessCollapseDefault({
+      turn,
+      latestTurnInView,
+      visibility: message.visibility,
+      automatic: message.automatic,
+      replyCount: replies.length,
+      hasCompletedSummary,
+      isRunning,
+    });
+    if (input.processOpenOverrides.get(turn) ?? !collapsedByDefault) {
+      expandedTurns.push(turn);
+    }
+  }
+  return { collapsibleTurns, expandedTurns };
+}
+
+export function setDiscussionProcessOverrides(
+  previous: ReadonlyMap<number, boolean>,
+  turns: ReadonlyArray<number>,
+  expanded: boolean,
+): ReadonlyMap<number, boolean> {
+  if (turns.length === 0) return previous;
+  let changed = false;
+  for (const turn of turns) {
+    if (previous.get(turn) !== expanded) {
+      changed = true;
+      break;
+    }
+  }
+  if (!changed) return previous;
+  const next = new Map(previous);
+  for (const turn of turns) {
+    next.set(turn, expanded);
+  }
+  return next;
 }
 
 export function discussionDefaultSummaryMember(
@@ -833,6 +949,7 @@ export function discussionFindResult(
   if (!trimmed) return EMPTY_DISCUSSION_FIND_RESULT;
 
   const sourceTextById = new Map(sources.map((source) => [source.id, source.text]));
+  const stepByName = steps ? new Map(steps.map((step) => [step.name, step])) : undefined;
   const activeScope =
     activeAudience === null ? "public" : [...activeAudience].sort((a, b) => a - b).join(",");
   const matches: DiscussionFindMatch[] = [];
@@ -907,7 +1024,7 @@ export function discussionFindResult(
       }
     }
     if (steps) {
-      const { summary } = discussionTurnSummary(steps, turn);
+      const { summary } = discussionTurnSummary(steps, turn, stepByName);
       if (summary) {
         const summaryText = discussionSummaryPlainText(summary);
         const summaryOccurrences = countThreadSearchOccurrences(summaryText, trimmed);

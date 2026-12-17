@@ -70,6 +70,7 @@ import {
   discussionTurnSummary,
   discussionVisibleTurnFromRects,
   independentTurnState,
+  isDiscussionTurnRunning,
   shouldShowDiscussionScrollToBottom,
   type DiscussionDraftQuote,
   type DiscussionFindMatch,
@@ -235,6 +236,9 @@ export function DiscussionMessages({
   jumpRequest,
   showScrollToBottom,
   onShowScrollToBottomChange,
+  processOpenOverrides: controlledProcessOpenOverrides,
+  onProcessOpenOverridesChange,
+  anchorProcessCollapse,
 }: {
   environmentId: EnvironmentId;
   data: WorkflowRunDetail;
@@ -274,6 +278,11 @@ export function DiscussionMessages({
   jumpRequest?: { readonly id: number; readonly target: DiscussionJumpTarget } | null | undefined;
   showScrollToBottom: boolean;
   onShowScrollToBottomChange: (show: boolean) => void;
+  processOpenOverrides?: ReadonlyMap<number, boolean> | undefined;
+  onProcessOpenOverridesChange?:
+    | ((updater: (previous: ReadonlyMap<number, boolean>) => ReadonlyMap<number, boolean>) => void)
+    | undefined;
+  anchorProcessCollapse?: RefObject<((turns: readonly number[] | null) => void) | null> | undefined;
 }) {
   const gt = useGT();
   const ownerWindow = useOwnerWindow();
@@ -288,9 +297,10 @@ export function DiscussionMessages({
   const [cardOpen, setCardOpen] = useState<ReadonlyMap<number, boolean>>(() => new Map());
   const [expandedReplies, setExpandedReplies] = useState<ReadonlySet<string>>(() => new Set());
   const [collapsedReplies, setCollapsedReplies] = useState<ReadonlySet<string>>(() => new Set());
-  const [processOpenOverrides, setProcessOpenOverrides] = useState<ReadonlyMap<number, boolean>>(
-    () => new Map(),
-  );
+  const [internalProcessOpenOverrides, setInternalProcessOpenOverrides] = useState<
+    ReadonlyMap<number, boolean>
+  >(() => new Map());
+  const processOpenOverrides = controlledProcessOpenOverrides ?? internalProcessOpenOverrides;
   const [summaryPickerTurn, setSummaryPickerTurn] = useState<number | null>(null);
   const [compareTurns, setCompareTurns] = useState<ReadonlySet<number>>(() => new Set());
   const [openContextScopes, setOpenContextScopes] = useState<ReadonlySet<string>>(() => new Set());
@@ -306,6 +316,7 @@ export function DiscussionMessages({
   const highlightedElementRef = useRef<HTMLElement | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const scrollSpyFrameRef = useRef<number | null>(null);
+  const collapseAnchorFrameRef = useRef<number | null>(null);
 
   const activeScope = audience === null ? "public" : [...audience].sort((a, b) => a - b).join(",");
   const jumpTargetScope = jumpRequest
@@ -339,9 +350,9 @@ export function DiscussionMessages({
         });
       }
     } else if (target.kind === "reply" || target.kind === "turn") {
-      if (jumpTurnItem.replies.length >= 2) {
+      if (jumpTurnItem.replies.length >= 2 && !onProcessOpenOverridesChange) {
         const turnToOpen = target.turn;
-        setProcessOpenOverrides((previous) =>
+        setInternalProcessOpenOverrides((previous) =>
           previous.get(turnToOpen) === true ? previous : new Map(previous).set(turnToOpen, true),
         );
       }
@@ -376,9 +387,9 @@ export function DiscussionMessages({
         previous.get(turnToOpen) === true ? previous : new Map(previous).set(turnToOpen, true),
       );
     }
-    if (revealTargets.expandProcessTurn !== null) {
+    if (revealTargets.expandProcessTurn !== null && !onProcessOpenOverridesChange) {
       const turnToOpen = revealTargets.expandProcessTurn;
-      setProcessOpenOverrides((previous) =>
+      setInternalProcessOpenOverrides((previous) =>
         previous.get(turnToOpen) === true ? previous : new Map(previous).set(turnToOpen, true),
       );
     }
@@ -408,7 +419,14 @@ export function DiscussionMessages({
       onActiveTurnChange?.(nextTurn);
     }
   });
+  const cancelCollapseAnchor = () => {
+    if (collapseAnchorFrameRef.current !== null) {
+      ownerWindow.cancelAnimationFrame(collapseAnchorFrameRef.current);
+      collapseAnchorFrameRef.current = null;
+    }
+  };
   const scrollToEnd = (animated = false) => {
+    cancelCollapseAnchor();
     follow.current = true;
     syncScrollToBottom(false);
     const el = view.current;
@@ -430,7 +448,7 @@ export function DiscussionMessages({
   const canReply = data.run.endedAt === null && !disabled;
   const latestTurnInView = viewTimeline.at(-1)?.turn ?? -1;
   const latestAllTurn = allTimeline.at(-1)?.turn ?? -1;
-  const stepNames = new Set(data.steps.map((step) => step.name));
+  const stepByName = new Map(data.steps.map((step) => [step.name, step]));
   const runningScopes = discussionRunningScopes(
     allTimeline,
     members.length,
@@ -465,6 +483,7 @@ export function DiscussionMessages({
       if (!activeFindKey || lastScrolledFindKey.current === activeFindKey) return;
       const target = range?.startContainer.parentElement;
       if (target && view.current?.contains(target)) {
+        cancelCollapseAnchor();
         follow.current = false;
         lastScrolledFindKey.current = activeFindKey;
         target.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -492,10 +511,14 @@ export function DiscussionMessages({
       `[data-timeline-row-id="${CSS.escape(activeFindMatch.id)}"]`,
     );
     if (!row) return;
+    if (collapseAnchorFrameRef.current !== null) {
+      ownerWindow.cancelAnimationFrame(collapseAnchorFrameRef.current);
+      collapseAnchorFrameRef.current = null;
+    }
     follow.current = false;
     lastScrolledFindKey.current = activeFindKey;
     row.scrollIntoView({ behavior: "smooth", block: "center" });
-  }, [activeFindKey, activeFindMatch]);
+  }, [activeFindKey, activeFindMatch, ownerWindow]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- scrolls the jumped discussion node into view before resize auto-follow and marks it briefly for focus
   useLayoutEffect(() => {
@@ -509,6 +532,10 @@ export function DiscussionMessages({
         `[data-timeline-row-id="${CSS.escape(target.rowId)}"]`,
       ) ?? container.querySelector<HTMLElement>(`[data-discussion-turn="${target.turn}"]`);
     if (!row) return;
+    if (collapseAnchorFrameRef.current !== null) {
+      ownerWindow.cancelAnimationFrame(collapseAnchorFrameRef.current);
+      collapseAnchorFrameRef.current = null;
+    }
     follow.current = false;
     lastScrolledJumpId.current = matchingJumpRequest.id;
     const prefersReducedMotion =
@@ -546,6 +573,10 @@ export function DiscussionMessages({
       if (scrollSpyFrameRef.current !== null) {
         ownerWindow.cancelAnimationFrame(scrollSpyFrameRef.current);
         scrollSpyFrameRef.current = null;
+      }
+      if (collapseAnchorFrameRef.current !== null) {
+        ownerWindow.cancelAnimationFrame(collapseAnchorFrameRef.current);
+        collapseAnchorFrameRef.current = null;
       }
       if (highlightedElementRef.current) {
         delete highlightedElementRef.current.dataset.jumpHighlight;
@@ -635,6 +666,119 @@ export function DiscussionMessages({
       next.add(contextScopeKey);
       return next;
     });
+  };
+
+  const updateProcessOpenOverrides = (
+    updater: (previous: ReadonlyMap<number, boolean>) => ReadonlyMap<number, boolean>,
+  ) => {
+    if (onProcessOpenOverridesChange) {
+      onProcessOpenOverridesChange(updater);
+    } else {
+      setInternalProcessOpenOverrides(updater);
+    }
+  };
+
+  const scheduleCollapseAnchor = (
+    anchor:
+      | { readonly turn: number; readonly expectToggle: true }
+      | { readonly turn: number; readonly expectToggle: false; readonly offsetBefore: number }
+      | null,
+  ) => {
+    cancelCollapseAnchor();
+    if (anchor === null) return;
+    follow.current = false;
+    collapseAnchorFrameRef.current = ownerWindow.requestAnimationFrame(() => {
+      collapseAnchorFrameRef.current = null;
+      const container = view.current;
+      if (!container) return;
+      const selector = anchor.expectToggle
+        ? `[data-discussion-process-toggle="${anchor.turn}"]`
+        : `[data-discussion-turn="${anchor.turn}"]`;
+      const target = container.querySelector<HTMLElement>(selector);
+      if (!target) return;
+      const containerRect = container.getBoundingClientRect();
+      const targetRect = target.getBoundingClientRect();
+      if (anchor.expectToggle) {
+        if (targetRect.top < containerRect.top || targetRect.bottom > containerRect.bottom) {
+          follow.current = false;
+          const nextScrollTop = Math.max(
+            0,
+            container.scrollTop + targetRect.top - containerRect.top - 12,
+          );
+          container.scrollTop = nextScrollTop;
+          lastTop.current = nextScrollTop;
+        }
+      } else {
+        const delta = targetRect.top - containerRect.top - anchor.offsetBefore;
+        if (Math.abs(delta) > 1) {
+          follow.current = false;
+          const nextScrollTop = Math.max(0, container.scrollTop + delta);
+          container.scrollTop = nextScrollTop;
+          lastTop.current = nextScrollTop;
+        }
+      }
+      syncScrollToBottom(
+        shouldShowDiscussionScrollToBottom({
+          scrollHeight: container.scrollHeight,
+          scrollTop: container.scrollTop,
+          clientHeight: container.clientHeight,
+          following: follow.current,
+        }),
+      );
+    });
+  };
+
+  const anchorBatchProcessCollapse = (collapsedTurns: readonly number[] | null) => {
+    if (!collapsedTurns || collapsedTurns.length === 0) {
+      scheduleCollapseAnchor(null);
+      return;
+    }
+    const container = view.current;
+    if (!container) {
+      scheduleCollapseAnchor(null);
+      return;
+    }
+    const containerTop = container.getBoundingClientRect().top;
+    const turnNodes = container.querySelectorAll<HTMLElement>("[data-discussion-turn]");
+    const entries: Array<{
+      readonly turn: number;
+      readonly top: number;
+      readonly bottom: number;
+    }> = [];
+    for (const node of turnNodes) {
+      const turnNumber = Number(node.dataset.discussionTurn);
+      if (!Number.isInteger(turnNumber)) continue;
+      const rect = node.getBoundingClientRect();
+      entries.push({ turn: turnNumber, top: rect.top, bottom: rect.bottom });
+    }
+    const visibleTurn = discussionVisibleTurnFromRects(containerTop, entries);
+    if (visibleTurn === null) {
+      scheduleCollapseAnchor(null);
+      return;
+    }
+    if (collapsedTurns.includes(visibleTurn)) {
+      scheduleCollapseAnchor({ turn: visibleTurn, expectToggle: true });
+      return;
+    }
+    const visibleEntry = entries.find((entry) => entry.turn === visibleTurn);
+    if (!visibleEntry) {
+      scheduleCollapseAnchor(null);
+      return;
+    }
+    scheduleCollapseAnchor({
+      turn: visibleTurn,
+      expectToggle: false,
+      offsetBefore: visibleEntry.top - containerTop,
+    });
+  };
+
+  useImperativeHandle(anchorProcessCollapse, () => anchorBatchProcessCollapse);
+
+  const handleCollapseProcess = (turn: number) => {
+    scheduleCollapseAnchor({ turn, expectToggle: true });
+    updateProcessOpenOverrides((previous) =>
+      previous.get(turn) === false ? previous : new Map(previous).set(turn, false),
+    );
   };
 
   const totalRounds = allTimeline.length;
@@ -754,7 +898,7 @@ export function DiscussionMessages({
           </div>
         </div>
       )}
-      <div className="relative flex min-h-0 flex-1 flex-col">
+      <div className="@container/discussion-pane relative flex min-h-0 flex-1 flex-col">
         {findBar}
         {/* oxlint-disable-next-line t3code/require-centered-scroll-gutter -- discussion scroll gutter aligns with ChatCanvas lane variables via messages-timeline-scroll */}
         <div
@@ -767,8 +911,14 @@ export function DiscussionMessages({
           }}
           onScroll={(event) => {
             const el = event.currentTarget;
-            if (el.scrollHeight - el.scrollTop - el.clientHeight < 48) follow.current = true;
-            else if (el.scrollTop < lastTop.current) follow.current = false;
+            if (
+              collapseAnchorFrameRef.current === null &&
+              el.scrollHeight - el.scrollTop - el.clientHeight < 48
+            ) {
+              follow.current = true;
+            } else if (el.scrollTop < lastTop.current) {
+              follow.current = false;
+            }
             lastTop.current = el.scrollTop;
             syncScrollToBottom(
               shouldShowDiscussionScrollToBottom({
@@ -1000,22 +1150,19 @@ export function DiscussionMessages({
                   isOpen &&
                   replies.length >= 2 &&
                   compareTurns.has(turn);
-                const summaryInfo = discussionTurnSummary(data.steps, turn);
+                const summaryInfo = discussionTurnSummary(data.steps, turn, stepByName);
                 const hasCompletedSummary =
                   summaryInfo.status === "completed" && summaryInfo.summary !== null;
-                const hasNextMessageStep = stepNames.has(discussionMessageStep(turn + 1));
-                const hasRunningReply = replies.some(({ step }) => step?.status === "running");
-                const hasPendingReply =
-                  data.run.endedAt === null &&
-                  !message.shareOnly &&
-                  replies.some(({ step }) => step === undefined);
-                const isAwaitingFollowUp =
-                  data.run.endedAt === null &&
-                  turn === latestAllTurn &&
-                  data.run.status === "running" &&
-                  !hasNextMessageStep &&
-                  summaryInfo.status !== "running";
-                const isTurnRunning = hasRunningReply || hasPendingReply || isAwaitingFollowUp;
+                const isTurnRunning = isDiscussionTurnRunning({
+                  turn,
+                  message,
+                  replies,
+                  stepNames: stepByName,
+                  summaryStatus: summaryInfo.status,
+                  latestAllTurn,
+                  runEnded: data.run.endedAt !== null,
+                  runStatus: data.run.status,
+                });
                 const completedReplies = replies.filter(
                   ({ step }) =>
                     step?.status === "completed" &&
@@ -1036,6 +1183,7 @@ export function DiscussionMessages({
                 });
                 const isProcessExpanded =
                   !hasCollapsibleProcess ||
+                  isTurnRunning ||
                   (processOpenOverrides.get(turn) ?? !processCollapsedByDefault);
                 const processReplyCount =
                   completedReplies.length > 0 ? completedReplies.length : replies.length;
@@ -1558,6 +1706,127 @@ export function DiscussionMessages({
                   </div>
                 ) : null;
 
+                const summaryCard =
+                  summaryInfo.step && summaryInfo.status ? (
+                    <div
+                      className={
+                        message.visibility === "independent"
+                          ? "mx-auto w-full min-w-0 max-w-(--chat-content-max-width)"
+                          : undefined
+                      }
+                    >
+                      <DiscussionRoundSummaryCard
+                        turn={turn}
+                        step={summaryInfo.step}
+                        status={summaryInfo.status}
+                        summary={summaryInfo.summary}
+                        members={members}
+                        audienceMembers={turnAudienceMembers}
+                        defaultMemberIndex={defaultSummaryMember}
+                        providers={providers}
+                        options={options}
+                        summaryModel={summaryModel}
+                        canSummarize={canSummarizeTurn}
+                        busy={isSummaryBusy}
+                        findActive={isSummaryFindActive}
+                        onSummarize={
+                          onSummarize ? (memberIndex) => onSummarize(turn, memberIndex) : undefined
+                        }
+                      />
+                    </div>
+                  ) : null;
+
+                const wrapUpRow =
+                  showSummarizeAction || showContinueAction ? (
+                    <div className="flex flex-wrap items-center gap-2 pt-1 text-xs text-muted-foreground">
+                      {showSummarizeAction && message.automatic ? (
+                        <span className="min-w-0 truncate">
+                          {gt`${plural(
+                            { count: processReplyCount },
+                            {
+                              one: part`Open floor ended · ${{ count: processReplyCount }} reply`,
+                              other: part`Open floor ended · ${{ count: processReplyCount }} replies`,
+                            },
+                          )}`}
+                        </span>
+                      ) : null}
+                      <div
+                        className={cn(
+                          "flex flex-wrap items-center gap-2",
+                          showSummarizeAction && message.automatic && "ml-auto",
+                        )}
+                      >
+                        {showSummarizeAction && onSummarize ? (
+                          <Group>
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              disabled={isSummaryBusy || summaryOptionCount === 0}
+                              onClick={() =>
+                                onSummarize(turn, summaryModel ? undefined : defaultSummaryMember)
+                              }
+                            >
+                              <MergeIcon />
+                              <T>Summarize this round</T>
+                            </Button>
+                            {summaryOptionCount > 1 ? (
+                              <>
+                                <GroupSeparator />
+                                <Popover
+                                  open={summaryPickerTurn === turn}
+                                  onOpenChange={(open) => setSummaryPickerTurn(open ? turn : null)}
+                                >
+                                  <PopoverTrigger
+                                    render={
+                                      <Button
+                                        size="icon-xs"
+                                        variant="outline"
+                                        disabled={isSummaryBusy}
+                                        aria-label={gt`Choose model to summarize`}
+                                      />
+                                    }
+                                  >
+                                    <ChevronDownIcon />
+                                  </PopoverTrigger>
+                                  <PopoverPopup
+                                    side="bottom"
+                                    align="end"
+                                    collisionAvoidance={{ side: "shift", align: "shift" }}
+                                    padding="compact"
+                                  >
+                                    <DiscussionSummaryMemberList
+                                      audienceMembers={turnAudienceMembers}
+                                      members={members}
+                                      providers={providers}
+                                      options={options}
+                                      summaryModel={summaryModel}
+                                      activeMember={summaryModel ? undefined : defaultSummaryMember}
+                                      isConfiguredActive={summaryModel != null}
+                                      onSelect={(memberIndex) => {
+                                        setSummaryPickerTurn(null);
+                                        onSummarize(turn, memberIndex);
+                                      }}
+                                    />
+                                  </PopoverPopup>
+                                </Popover>
+                              </>
+                            ) : null}
+                          </Group>
+                        ) : null}
+                        {showContinueAction && onContinueOpenFloor ? (
+                          <Button
+                            size="xs"
+                            variant="ghost-muted"
+                            onClick={() => onContinueOpenFloor(turnItem)}
+                          >
+                            <MessagesSquareIcon />
+                            <T>Continue discussion</T>
+                          </Button>
+                        ) : null}
+                      </div>
+                    </div>
+                  ) : null;
+
                 return (
                   <div
                     key={turn}
@@ -1570,9 +1839,178 @@ export function DiscussionMessages({
                     )}
                   >
                     {message.visibility === "independent" ? (
-                      <div className="mx-auto w-full min-w-0 max-w-(--chat-content-max-width)">
+                      <>
+                        <div className="mx-auto w-full min-w-0 max-w-(--chat-content-max-width)">
+                          <div className="ml-auto w-fit max-w-[85%] space-y-1.5">
+                            <div className="flex items-center justify-end gap-1.5 text-xs text-muted-foreground">
+                              {canReply && question ? (
+                                <Button
+                                  size="xs"
+                                  variant="ghost-muted"
+                                  onClick={() => onShare(question)}
+                                >
+                                  <ShareIcon />
+                                  <T>Share</T>
+                                </Button>
+                              ) : null}
+                            </div>
+                            <DiscussionUserBubble
+                              rowId={questionRowId}
+                              findActive={isQuestionFindActive}
+                              message={message}
+                              text={question?.text ?? message.question}
+                              byId={byId}
+                              quotes={quotes}
+                              members={members}
+                            />
+                          </div>
+                        </div>
+                        <div
+                          className={
+                            isCompare
+                              ? "@container/compare-card mx-auto w-full min-w-0 max-w-6xl rounded-xl border border-border/70 bg-card/70 p-3.5"
+                              : "mx-auto w-full min-w-0 max-w-(--chat-content-max-width) rounded-xl border border-border/70 bg-card/70 p-3.5"
+                          }
+                        >
+                          <div className="flex w-full min-w-0 items-center gap-2">
+                            <button
+                              type="button"
+                              className="flex min-w-0 flex-1 items-center gap-2 text-left text-sm font-medium"
+                              aria-expanded={isOpen}
+                              onClick={() =>
+                                setCardOpen((previous) => new Map(previous).set(turn, !isOpen))
+                              }
+                            >
+                              <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
+                                <Columns2Icon className="size-4 shrink-0" />
+                                <T>Independent answers</T>
+                                <span className="text-xs font-normal text-muted-foreground">
+                                  {message.includeHistory
+                                    ? gt`Includes prior discussion`
+                                    : gt`Question only`}
+                                </span>
+                              </span>
+                              <span className="flex shrink-0 items-center gap-1.5">
+                                {state ? (
+                                  <span className="text-xs text-muted-foreground">
+                                    {state.finished
+                                      ? sharedCount
+                                        ? gt`${sharedCount} replies shared publicly`
+                                        : gt`${state.completed} replies`
+                                      : gt`Completed ${state.completed} / ${state.total}`}
+                                  </span>
+                                ) : null}
+                                {!isOpen
+                                  ? replies.slice(0, 4).map(({ member: memberIndex }) => {
+                                      const member = members[memberIndex];
+                                      if (!member) return null;
+                                      const provider = providers.find(
+                                        (item) => item.instanceId === member.instanceId,
+                                      );
+                                      return provider ? (
+                                        <ProviderInstanceIcon
+                                          key={`${memberIndex}:${member.name}`}
+                                          {...provider}
+                                          className="size-4"
+                                          iconClassName="size-4"
+                                        />
+                                      ) : null;
+                                    })
+                                  : null}
+                                {!isOpen && replies.length > 4 ? (
+                                  <span className="shrink-0 text-xs text-muted-foreground">
+                                    +{replies.length - 4}
+                                  </span>
+                                ) : null}
+                                <ChevronDownIcon
+                                  className={isOpen ? "size-4 rotate-180" : "size-4"}
+                                />
+                              </span>
+                            </button>
+                            {isOpen && replies.length >= 2 ? (
+                              <Button
+                                size="xs"
+                                variant={isCompare ? "secondary" : "ghost-muted"}
+                                className="hidden shrink-0 @2xl/discussion-scroll:inline-flex"
+                                onClick={() => {
+                                  const nextCompare = !compareTurns.has(turn);
+                                  setCompareTurns((previous) => {
+                                    const next = new Set(previous);
+                                    if (nextCompare) next.add(turn);
+                                    else next.delete(turn);
+                                    return next;
+                                  });
+                                  if (nextCompare) {
+                                    setExpandedReplies((previous) => {
+                                      const next = new Set(previous);
+                                      for (const reply of replies) {
+                                        if (
+                                          typeof reply.step?.result === "string" &&
+                                          reply.step.result.trim()
+                                        ) {
+                                          next.add(reply.name);
+                                        }
+                                      }
+                                      return next;
+                                    });
+                                  }
+                                }}
+                              >
+                                {isCompare ? (
+                                  <>
+                                    <ListIcon />
+                                    <T>List</T>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Columns2Icon />
+                                    <T>Compare</T>
+                                  </>
+                                )}
+                              </Button>
+                            ) : null}
+                          </div>
+                          {isOpen ? (
+                            <div className="mt-2.5">
+                              {renderedReplies}
+                              {canReply && quoteIds.length ? (
+                                <div
+                                  className={
+                                    isCompare
+                                      ? "mt-2 flex flex-wrap items-center gap-1.5 border-t border-border/50 pt-2.5"
+                                      : "mt-2 flex flex-wrap items-center gap-1.5 border-t border-border/50 pt-2.5 pl-7"
+                                  }
+                                >
+                                  <Button
+                                    size="xs"
+                                    variant="outline"
+                                    onClick={() => onQuote(quoteIds)}
+                                  >
+                                    <QuoteIcon />
+                                    <T>Share all publicly</T>
+                                  </Button>
+                                  {question ? (
+                                    <Button
+                                      size="xs"
+                                      variant="ghost-muted"
+                                      onClick={() => onShare(question)}
+                                    >
+                                      <ShareIcon />
+                                      <T>Choose to share</T>
+                                    </Button>
+                                  ) : null}
+                                </div>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </div>
+                        {summaryCard}
+                        {wrapUpRow}
+                      </>
+                    ) : (
+                      <>
                         <div className="ml-auto w-fit max-w-[85%] space-y-1.5">
-                          <div className="flex items-center justify-end gap-1.5 text-xs text-muted-foreground">
+                          <div className="flex flex-wrap items-center justify-end gap-1.5 text-xs text-muted-foreground">
                             {canReply && question ? (
                               <Button
                                 size="xs"
@@ -1583,6 +2021,28 @@ export function DiscussionMessages({
                                 <T>Share</T>
                               </Button>
                             ) : null}
+                            {audience === null ? (
+                              <>
+                                <Icon className="size-3.5" />
+                                {labels[message.visibility]}
+                              </>
+                            ) : null}
+                            {audience === null && scope ? (
+                              <span className="flex items-center gap-1">
+                                <LockKeyholeIcon className="size-3" />
+                                {scope.map((i) => members[i]?.name).join(", ")}
+                              </span>
+                            ) : null}
+                            {message.shareOnly ? (
+                              <T>Share only</T>
+                            ) : message.recipients.length ===
+                              (scope?.length ?? turnFullAudience.length) ? null : (
+                              " · " +
+                              message.recipients.map((i) => "@" + members[i]?.name).join(", ")
+                            )}
+                            {message.automatic
+                              ? " · " + (message.followUps ? gt`Open floor` : gt`Auto follow-up`)
+                              : null}
                           </div>
                           <DiscussionUserBubble
                             rowId={questionRowId}
@@ -1594,178 +2054,20 @@ export function DiscussionMessages({
                             members={members}
                           />
                         </div>
-                      </div>
-                    ) : null}
-                    <div
-                      className={
-                        message.visibility === "independent"
-                          ? isCompare
-                            ? "@container/compare-card mx-auto w-full min-w-0 max-w-6xl rounded-xl border border-border/70 bg-card/70 p-3.5"
-                            : "mx-auto w-full min-w-0 max-w-(--chat-content-max-width) rounded-xl border border-border/70 bg-card/70 p-3.5"
-                          : "contents"
-                      }
-                    >
-                      {message.visibility === "independent" ? (
-                        <div className="flex w-full min-w-0 items-center gap-2">
-                          <button
-                            type="button"
-                            className="flex min-w-0 flex-1 items-center gap-2 text-left text-sm font-medium"
-                            aria-expanded={isOpen}
-                            onClick={() =>
-                              setCardOpen((previous) => new Map(previous).set(turn, !isOpen))
-                            }
-                          >
-                            <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
-                              <Columns2Icon className="size-4 shrink-0" />
-                              <T>Independent answers</T>
-                              <span className="text-xs font-normal text-muted-foreground">
-                                {message.includeHistory
-                                  ? gt`Includes prior discussion`
-                                  : gt`Question only`}
-                              </span>
-                            </span>
-                            <span className="flex shrink-0 items-center gap-1.5">
-                              {state ? (
-                                <span className="text-xs text-muted-foreground">
-                                  {state.finished
-                                    ? sharedCount
-                                      ? gt`${sharedCount} replies shared publicly`
-                                      : gt`${state.completed} replies`
-                                    : gt`Completed ${state.completed} / ${state.total}`}
-                                </span>
-                              ) : null}
-                              {!isOpen
-                                ? replies.slice(0, 4).map(({ member: memberIndex }) => {
-                                    const member = members[memberIndex];
-                                    if (!member) return null;
-                                    const provider = providers.find(
-                                      (item) => item.instanceId === member.instanceId,
-                                    );
-                                    return provider ? (
-                                      <ProviderInstanceIcon
-                                        key={`${memberIndex}:${member.name}`}
-                                        {...provider}
-                                        className="size-4"
-                                        iconClassName="size-4"
-                                      />
-                                    ) : null;
-                                  })
-                                : null}
-                              {!isOpen && replies.length > 4 ? (
-                                <span className="shrink-0 text-xs text-muted-foreground">
-                                  +{replies.length - 4}
-                                </span>
-                              ) : null}
-                              <ChevronDownIcon
-                                className={isOpen ? "size-4 rotate-180" : "size-4"}
-                              />
-                            </span>
-                          </button>
-                          {isOpen && replies.length >= 2 ? (
-                            <Button
-                              size="xs"
-                              variant={isCompare ? "secondary" : "ghost-muted"}
-                              className="hidden shrink-0 @2xl/discussion-scroll:inline-flex"
-                              onClick={() => {
-                                const nextCompare = !compareTurns.has(turn);
-                                setCompareTurns((previous) => {
-                                  const next = new Set(previous);
-                                  if (nextCompare) next.add(turn);
-                                  else next.delete(turn);
-                                  return next;
-                                });
-                                if (nextCompare) {
-                                  setExpandedReplies((previous) => {
-                                    const next = new Set(previous);
-                                    for (const reply of replies) {
-                                      if (
-                                        typeof reply.step?.result === "string" &&
-                                        reply.step.result.trim()
-                                      ) {
-                                        next.add(reply.name);
-                                      }
-                                    }
-                                    return next;
-                                  });
-                                }
-                              }}
-                            >
-                              {isCompare ? (
-                                <>
-                                  <ListIcon />
-                                  <T>List</T>
-                                </>
-                              ) : (
-                                <>
-                                  <Columns2Icon />
-                                  <T>Compare</T>
-                                </>
-                              )}
-                            </Button>
-                          ) : null}
-                        </div>
-                      ) : null}
-                      {message.visibility !== "independent" || isOpen ? (
-                        <div
-                          className={message.visibility === "independent" ? "mt-2.5" : "contents"}
-                        >
-                          {message.visibility !== "independent" ? (
-                            <div className="ml-auto w-fit max-w-[85%] space-y-1.5">
-                              <div className="flex flex-wrap items-center justify-end gap-1.5 text-xs text-muted-foreground">
-                                {canReply && question ? (
-                                  <Button
-                                    size="xs"
-                                    variant="ghost-muted"
-                                    onClick={() => onShare(question)}
-                                  >
-                                    <ShareIcon />
-                                    <T>Share</T>
-                                  </Button>
-                                ) : null}
-                                {audience === null ? (
-                                  <>
-                                    <Icon className="size-3.5" />
-                                    {labels[message.visibility]}
-                                  </>
-                                ) : null}
-                                {audience === null && scope ? (
-                                  <span className="flex items-center gap-1">
-                                    <LockKeyholeIcon className="size-3" />
-                                    {scope.map((i) => members[i]?.name).join(", ")}
-                                  </span>
-                                ) : null}
-                                {message.shareOnly ? (
-                                  <T>Share only</T>
-                                ) : message.recipients.length ===
-                                  (scope?.length ?? turnFullAudience.length) ? null : (
-                                  " · " +
-                                  message.recipients.map((i) => "@" + members[i]?.name).join(", ")
-                                )}
-                                {message.automatic
-                                  ? " · " +
-                                    (message.followUps ? gt`Open floor` : gt`Auto follow-up`)
-                                  : null}
-                              </div>
-                              <DiscussionUserBubble
-                                rowId={questionRowId}
-                                findActive={isQuestionFindActive}
-                                message={message}
-                                text={question?.text ?? message.question}
-                                byId={byId}
-                                quotes={quotes}
-                                members={members}
-                              />
-                            </div>
-                          ) : null}
-                          {hasCollapsibleProcess && !isProcessExpanded ? (
+                        {hasCollapsibleProcess && !isProcessExpanded ? (
+                          <>
                             <button
                               type="button"
+                              data-discussion-process-toggle={turn}
                               aria-expanded={false}
-                              onClick={() =>
-                                setProcessOpenOverrides((previous) =>
-                                  new Map(previous).set(turn, true),
-                                )
-                              }
+                              onClick={() => {
+                                cancelCollapseAnchor();
+                                updateProcessOpenOverrides((previous) =>
+                                  previous.get(turn) === true
+                                    ? previous
+                                    : new Map(previous).set(turn, true),
+                                );
+                              }}
                               className="flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-xl border border-border/60 bg-muted/25 px-3 py-2 text-left text-xs text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                             >
                               <span className="flex shrink-0 items-center -space-x-1">
@@ -1811,205 +2113,69 @@ export function DiscussionMessages({
                               )}
                               <ChevronRightIcon className="size-4 shrink-0" aria-hidden />
                             </button>
-                          ) : hasCollapsibleProcess ? (
-                            <div className="space-y-3">
-                              <div className="flex min-w-0 items-center justify-between gap-2 text-xs text-muted-foreground">
-                                <span className="min-w-0 truncate">
-                                  {message.automatic
+                            {summaryCard}
+                            {wrapUpRow}
+                          </>
+                        ) : hasCollapsibleProcess ? (
+                          <div className="space-y-3">
+                            <div
+                              data-discussion-process-header={turn}
+                              className={cn(
+                                "sticky top-0 z-10 -mx-2 flex min-w-0 items-center justify-between gap-2 border-b border-border/40 bg-background/92 px-2 py-1.5 text-xs text-muted-foreground backdrop-blur-xs",
+                                findOpen &&
+                                  "@2xl/discussion-pane:justify-start @2xl/discussion-pane:gap-3 @2xl/discussion-pane:pr-74",
+                              )}
+                            >
+                              <span className="min-w-0 truncate">
+                                {message.automatic
+                                  ? gt`${plural(
+                                      { count: processReplyCount },
+                                      {
+                                        one: part`Open floor · ${{ count: processReplyCount }} reply`,
+                                        other: part`Open floor · ${{ count: processReplyCount }} replies`,
+                                      },
+                                    )}`
+                                  : message.visibility === "group"
                                     ? gt`${plural(
                                         { count: processReplyCount },
                                         {
-                                          one: part`Open floor · ${{ count: processReplyCount }} reply`,
-                                          other: part`Open floor · ${{ count: processReplyCount }} replies`,
+                                          one: part`Group discussion · ${{ count: processReplyCount }} reply`,
+                                          other: part`Group discussion · ${{ count: processReplyCount }} replies`,
                                         },
                                       )}`
-                                    : message.visibility === "group"
-                                      ? gt`${plural(
-                                          { count: processReplyCount },
-                                          {
-                                            one: part`Group discussion · ${{ count: processReplyCount }} reply`,
-                                            other: part`Group discussion · ${{ count: processReplyCount }} replies`,
-                                          },
-                                        )}`
-                                      : gt`${plural(
-                                          { count: processReplyCount },
-                                          {
-                                            one: part`Public discussion · ${{ count: processReplyCount }} reply`,
-                                            other: part`Public discussion · ${{ count: processReplyCount }} replies`,
-                                          },
-                                        )}`}
-                                </span>
-                                {!isTurnRunning ? (
-                                  <Button
-                                    size="xs"
-                                    variant="ghost-muted"
-                                    aria-expanded={true}
-                                    onClick={() =>
-                                      setProcessOpenOverrides((previous) =>
-                                        new Map(previous).set(turn, false),
-                                      )
-                                    }
-                                  >
-                                    <ChevronDownIcon />
-                                    <T>Collapse discussion</T>
-                                  </Button>
-                                ) : null}
-                              </div>
-                              {renderedReplies}
-                            </div>
-                          ) : (
-                            renderedReplies
-                          )}
-                          {message.visibility === "independent" && canReply && quoteIds.length ? (
-                            <div
-                              className={
-                                isCompare
-                                  ? "mt-2 flex flex-wrap items-center gap-1.5 border-t border-border/50 pt-2.5"
-                                  : "mt-2 flex flex-wrap items-center gap-1.5 border-t border-border/50 pt-2.5 pl-7"
-                              }
-                            >
-                              <Button size="xs" variant="outline" onClick={() => onQuote(quoteIds)}>
-                                <QuoteIcon />
-                                <T>Share all publicly</T>
-                              </Button>
-                              {question ? (
+                                    : gt`${plural(
+                                        { count: processReplyCount },
+                                        {
+                                          one: part`Public discussion · ${{ count: processReplyCount }} reply`,
+                                          other: part`Public discussion · ${{ count: processReplyCount }} replies`,
+                                        },
+                                      )}`}
+                              </span>
+                              {!isTurnRunning ? (
                                 <Button
                                   size="xs"
                                   variant="ghost-muted"
-                                  onClick={() => onShare(question)}
+                                  aria-expanded={true}
+                                  onClick={() => handleCollapseProcess(turn)}
                                 >
-                                  <ShareIcon />
-                                  <T>Choose to share</T>
+                                  <ChevronDownIcon />
+                                  <T>Collapse discussion</T>
                                 </Button>
                               ) : null}
                             </div>
-                          ) : null}
-                        </div>
-                      ) : null}
-                    </div>
-                    {summaryInfo.step && summaryInfo.status ? (
-                      <div
-                        className={
-                          message.visibility === "independent"
-                            ? "mx-auto w-full min-w-0 max-w-(--chat-content-max-width)"
-                            : undefined
-                        }
-                      >
-                        <DiscussionRoundSummaryCard
-                          turn={turn}
-                          step={summaryInfo.step}
-                          status={summaryInfo.status}
-                          summary={summaryInfo.summary}
-                          members={members}
-                          audienceMembers={turnAudienceMembers}
-                          defaultMemberIndex={defaultSummaryMember}
-                          providers={providers}
-                          options={options}
-                          summaryModel={summaryModel}
-                          canSummarize={canSummarizeTurn}
-                          busy={isSummaryBusy}
-                          findActive={isSummaryFindActive}
-                          onSummarize={
-                            onSummarize
-                              ? (memberIndex) => onSummarize(turn, memberIndex)
-                              : undefined
-                          }
-                        />
-                      </div>
-                    ) : null}
-                    {showSummarizeAction || showContinueAction ? (
-                      <div className="flex flex-wrap items-center gap-2 pt-1 text-xs text-muted-foreground">
-                        {showSummarizeAction && message.automatic ? (
-                          <span className="min-w-0 truncate">
-                            {gt`${plural(
-                              { count: processReplyCount },
-                              {
-                                one: part`Open floor ended · ${{ count: processReplyCount }} reply`,
-                                other: part`Open floor ended · ${{ count: processReplyCount }} replies`,
-                              },
-                            )}`}
-                          </span>
-                        ) : null}
-                        <div
-                          className={cn(
-                            "flex flex-wrap items-center gap-2",
-                            showSummarizeAction && message.automatic && "ml-auto",
-                          )}
-                        >
-                          {showSummarizeAction && onSummarize ? (
-                            <Group>
-                              <Button
-                                size="xs"
-                                variant="outline"
-                                disabled={isSummaryBusy || summaryOptionCount === 0}
-                                onClick={() =>
-                                  onSummarize(turn, summaryModel ? undefined : defaultSummaryMember)
-                                }
-                              >
-                                <MergeIcon />
-                                <T>Summarize this round</T>
-                              </Button>
-                              {summaryOptionCount > 1 ? (
-                                <>
-                                  <GroupSeparator />
-                                  <Popover
-                                    open={summaryPickerTurn === turn}
-                                    onOpenChange={(open) =>
-                                      setSummaryPickerTurn(open ? turn : null)
-                                    }
-                                  >
-                                    <PopoverTrigger
-                                      render={
-                                        <Button
-                                          size="icon-xs"
-                                          variant="outline"
-                                          disabled={isSummaryBusy}
-                                          aria-label={gt`Choose model to summarize`}
-                                        />
-                                      }
-                                    >
-                                      <ChevronDownIcon />
-                                    </PopoverTrigger>
-                                    <PopoverPopup
-                                      side="bottom"
-                                      align="end"
-                                      collisionAvoidance={{ side: "shift", align: "shift" }}
-                                      padding="compact"
-                                    >
-                                      <DiscussionSummaryMemberList
-                                        audienceMembers={turnAudienceMembers}
-                                        members={members}
-                                        providers={providers}
-                                        options={options}
-                                        summaryModel={summaryModel}
-                                        activeMember={
-                                          summaryModel ? undefined : defaultSummaryMember
-                                        }
-                                        isConfiguredActive={summaryModel != null}
-                                        onSelect={(memberIndex) => {
-                                          setSummaryPickerTurn(null);
-                                          onSummarize(turn, memberIndex);
-                                        }}
-                                      />
-                                    </PopoverPopup>
-                                  </Popover>
-                                </>
-                              ) : null}
-                            </Group>
-                          ) : null}
-                          {showContinueAction && onContinueOpenFloor ? (
-                            <Button
-                              size="xs"
-                              variant="ghost-muted"
-                              onClick={() => onContinueOpenFloor(turnItem)}
-                            >
-                              <MessagesSquareIcon />
-                              <T>Continue discussion</T>
-                            </Button>
-                          ) : null}
-                        </div>
-                      </div>
-                    ) : null}
+                            {renderedReplies}
+                            {summaryCard}
+                            {wrapUpRow}
+                          </div>
+                        ) : (
+                          <>
+                            {renderedReplies}
+                            {summaryCard}
+                            {wrapUpRow}
+                          </>
+                        )}
+                      </>
+                    )}
                   </div>
                 );
               })}

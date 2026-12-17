@@ -1,4 +1,5 @@
 import { RegistryContext } from "@effect/atom-react";
+import appCss from "../../index.css?inline";
 import {
   DISCUSSION_ARCHIVED_TAG,
   DISCUSSION_PINNED_TAG,
@@ -14,7 +15,7 @@ import {
   type WorkflowStep,
 } from "@t3tools/contracts";
 import { Atom, AtomRegistry } from "effect/reactivity";
-import { useState, type ComponentProps } from "react";
+import { useRef, useState, type ComponentProps } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -26,11 +27,14 @@ import { SidebarDiscussionRow } from "../sidebar/SidebarDiscussionRow";
 import { SharedTooltipProvider } from "../ui/shared-tooltip";
 import { SidebarProvider } from "../ui/sidebar";
 import {
+  discussionCollapsibleProcessState,
   discussionOutlineTurns,
   discussionSources,
   discussionTimeline,
   discussionViewItems,
+  setDiscussionProcessOverrides,
 } from "./discussion.logic";
+import { DiscussionFindBar } from "./DiscussionFindBar";
 import { DiscussionMessages } from "./DiscussionMessages";
 import { DiscussionRoomSidebar } from "./DiscussionRoomSidebar";
 import { DiscussionModeBar, type Audience, type ResponseMode } from "./DiscussionShare";
@@ -2864,4 +2868,319 @@ it("shows native floating Cite toolbar for single-reply and cross-reply text sel
       text: "Round 0 codex reply",
     }),
   ]);
+});
+
+it("keeps expanded round headers sticky across replies and summary cards, avoids desktop find bar overlap, anchors scroll on single and batch collapse, and toggles all rounds from the sidebar", async () => {
+  await page.viewport(1280, 800);
+  using stack = new DisposableStack();
+  const style = document.createElement("style");
+  style.textContent = appCss;
+  document.head.append(style);
+  stack.defer(() => style.remove());
+  const longParagraph = Array.from(
+    { length: 14 },
+    (_, index) =>
+      `Paragraph ${index + 1}: detailed architectural reasoning for the multi-round cache plan.`,
+  ).join("\n\n");
+  const models = [{ model: "gemini-4-neon" }, { model: "gpt-5.4" }];
+  const fixture = makeOpenFloorFixture([
+    completedStep("reply-0-0-0", "t-agy-0", `Antigravity tall round 0\n\n${longParagraph}`),
+    completedStep("reply-0-0-1", "t-codex-0", `Codex tall round 0\n\n${longParagraph}`),
+    completedStep("reply-0-1-0", "t-agy-0-2", `Antigravity follow-up round 0\n\n${longParagraph}`),
+    completedStep("summary-0", "t-sum-0", {
+      member: 1,
+      model: "gpt-5.4",
+      headline: "Round 0 converged summary",
+      conclusions: [],
+      disagreements: [],
+      decisions: [],
+      markdown: `### Round 0 converged summary\n\n${longParagraph}`,
+    }),
+    completedStep("message-1", null, {
+      visibility: "public",
+      recipients: [0, 1],
+      automatic: true,
+      followUps: 2,
+      quotes: [],
+      question: "Round 1 follow-up architecture",
+      models,
+    }),
+    completedStep("reply-1-0-0", "t-agy-1", `Antigravity tall round 1\n\n${longParagraph}`),
+    completedStep("reply-1-0-1", "t-codex-1", `Codex tall round 1\n\n${longParagraph}`),
+    completedStep("message-2", null, {
+      visibility: "public",
+      recipients: [0, 1],
+      automatic: false,
+      quotes: [],
+      question: "Round 2 rollout checklist",
+      models,
+    }),
+    completedStep("reply-2-0-0", "t-agy-2", `Antigravity tall round 2\n\n${longParagraph}`),
+    completedStep("reply-2-0-1", "t-codex-2", `Codex tall round 2\n\n${longParagraph}`),
+  ]);
+  const dedupedSteps = fixture.data.steps.slice(3);
+  const tallData: WorkflowRunDetail = { ...fixture.data, steps: dedupedSteps };
+  const allTimeline = discussionTimeline(tallData.discussion!, dedupedSteps);
+  const viewTimeline = discussionViewItems(
+    allTimeline,
+    null,
+    tallData.discussion!.participants.length,
+  );
+  const sources = discussionSources(allTimeline, tallData.discussion!.participants);
+  const registry = AtomRegistry.make({
+    initialValues: [
+      Atom.initialValue(serverEnvironment.updateDiscussion.permissionAtom(environmentId), true),
+    ],
+  });
+
+  function ControlledDiscussionHarness({
+    hideCollapsibleControl = false,
+    findOpen = false,
+  }: {
+    readonly hideCollapsibleControl?: boolean;
+    readonly findOpen?: boolean;
+  }) {
+    const [overrides, setOverrides] = useState<ReadonlyMap<number, boolean>>(() => new Map());
+    const anchorProcessCollapse = useRef<((turns: readonly number[] | null) => void) | null>(null);
+    const collapsibleState = discussionCollapsibleProcessState({
+      allTimeline,
+      memberCount: tallData.discussion!.participants.length,
+      steps: dedupedSteps,
+      processOpenOverrides: overrides,
+      latestAllTurn: allTimeline.at(-1)?.turn ?? -1,
+      runEnded: false,
+      runStatus: tallData.run.status,
+    });
+    const toggleAll = () => {
+      const nextExpanded = collapsibleState.expandedTurns.length === 0;
+      anchorProcessCollapse.current?.(nextExpanded ? null : collapsibleState.expandedTurns);
+      setOverrides((previous) =>
+        setDiscussionProcessOverrides(previous, collapsibleState.collapsibleTurns, nextExpanded),
+      );
+    };
+    return (
+      <RegistryContext.Provider value={registry}>
+        <SharedTooltipProvider>
+          <SidebarProvider defaultOpen={true}>
+            <div className="flex h-[360px] w-full overflow-hidden">
+              <div style={{ width: 240 }} className="flex shrink-0 flex-col border-r">
+                <DiscussionRoomSidebar
+                  environmentId={environmentId}
+                  gitCwd={null}
+                  baseRef={"a".repeat(40)}
+                  workspace={null}
+                  members={tallData.discussion!.participants}
+                  selections={[
+                    { instanceId: agyInstanceId, model: "gemini-4-neon" },
+                    { instanceId: codexInstanceId, model: "gpt-5.4" },
+                  ]}
+                  providers={providers}
+                  options={options}
+                  timeline={allTimeline}
+                  steps={dedupedSteps}
+                  onJumpToTarget={vi.fn()}
+                  collapsibleProcessCount={
+                    hideCollapsibleControl ? 0 : collapsibleState.collapsibleTurns.length
+                  }
+                  expandedProcessCount={
+                    hideCollapsibleControl ? 0 : collapsibleState.expandedTurns.length
+                  }
+                  onToggleAllProcesses={hideCollapsibleControl ? undefined : toggleAll}
+                  runActive={true}
+                  isStarted={true}
+                  canEditModels={true}
+                  audience={null}
+                  onViewAudience={vi.fn()}
+                  onBackToAllThreads={vi.fn()}
+                />
+              </div>
+              <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+                <DiscussionMessages
+                  environmentId={environmentId}
+                  data={tallData}
+                  jumpToEnd={{ current: null }}
+                  timeline={viewTimeline}
+                  viewTimeline={viewTimeline}
+                  allTimeline={allTimeline}
+                  audience={null}
+                  onViewAudience={vi.fn()}
+                  sources={sources}
+                  onShare={vi.fn()}
+                  selectedQuotes={[]}
+                  labels={labels}
+                  providers={providers}
+                  options={options}
+                  onQuote={vi.fn()}
+                  onReply={vi.fn()}
+                  disabled={false}
+                  findOpen={findOpen}
+                  findQuery=""
+                  activeFindMatch={null}
+                  findNavigationId={0}
+                  findBar={
+                    <DiscussionFindBar
+                      open={findOpen}
+                      query=""
+                      matchCount={0}
+                      activeIndex={0}
+                      navigationId={0}
+                      focusRequestId={0}
+                      onQueryChange={vi.fn()}
+                      onNext={vi.fn()}
+                      onPrevious={vi.fn()}
+                      onClose={vi.fn()}
+                      otherViews={[]}
+                      members={tallData.discussion!.participants}
+                      onSelectAudience={vi.fn()}
+                    />
+                  }
+                  showScrollToBottom={false}
+                  onShowScrollToBottomChange={vi.fn()}
+                  processOpenOverrides={overrides}
+                  onProcessOpenOverridesChange={setOverrides}
+                  anchorProcessCollapse={anchorProcessCollapse}
+                />
+              </div>
+            </div>
+          </SidebarProvider>
+        </SharedTooltipProvider>
+      </RegistryContext.Provider>
+    );
+  }
+
+  await using screen = await render(<ControlledDiscussionHarness />);
+  await expect.element(screen.getByRole("button", { name: "Collapse all" })).toBeVisible();
+
+  // 1. Expand Turn 0 and verify Option B sticky header spans replies + summary card.
+  screen.container
+    .querySelector<HTMLButtonElement>('[data-discussion-process-toggle="0"]')!
+    .click();
+  await expect.element(screen.getByText("Antigravity tall round 0")).toBeVisible();
+
+  const header0 = screen.container.querySelector<HTMLElement>(
+    '[data-discussion-process-header="0"]',
+  )!;
+  const summary0 = screen.container.querySelector<HTMLElement>(
+    '[data-timeline-row-id="summary-0"]',
+  )!;
+  expect(getComputedStyle(header0).position).toBe("sticky");
+  expect(getComputedStyle(header0).top).toBe("0px");
+  expect(header0.parentElement?.contains(summary0)).toBe(true);
+
+  const scrollContainer = screen.container.querySelector<HTMLElement>(".messages-timeline-scroll")!;
+  const containerRect = scrollContainer.getBoundingClientRect();
+  scrollContainer.scrollTop = Math.max(
+    0,
+    scrollContainer.scrollTop + summary0.getBoundingClientRect().top - containerRect.top - 48,
+  );
+  await vi.waitFor(() => {
+    expect(Math.abs(header0.getBoundingClientRect().top - containerRect.top)).toBeLessThanOrEqual(
+      2,
+    );
+  });
+
+  // 2. Desktop FindBar does not overlap the sticky Collapse discussion button on wide or narrow panes (including 20px root font size).
+  await screen.rerender(<ControlledDiscussionHarness findOpen={true} />);
+  await vi.waitFor(() => {
+    const findBar = screen.container.querySelector<HTMLElement>("[data-thread-find-bar]");
+    const stickyCollapseBtn = header0.querySelector<HTMLButtonElement>("button");
+    expect(findBar).not.toBeNull();
+    expect(stickyCollapseBtn).not.toBeNull();
+    expect(stickyCollapseBtn!.getBoundingClientRect().right).toBeLessThanOrEqual(
+      findBar!.getBoundingClientRect().left,
+    );
+  });
+
+  const previousFontSize = document.documentElement.style.fontSize;
+  stack.defer(() => {
+    document.documentElement.style.fontSize = previousFontSize;
+  });
+  document.documentElement.style.fontSize = "20px";
+  await page.viewport(768, 800);
+  await vi.waitFor(() => {
+    const findBarRect = screen.container
+      .querySelector<HTMLElement>("[data-thread-find-bar]")!
+      .getBoundingClientRect();
+    const stickyBtnRect = header0
+      .querySelector<HTMLButtonElement>("button")!
+      .getBoundingClientRect();
+    const disjoint =
+      stickyBtnRect.right <= findBarRect.left || stickyBtnRect.top >= findBarRect.bottom - 1;
+    expect(disjoint).toBe(true);
+  });
+  document.documentElement.style.fontSize = previousFontSize;
+  await page.viewport(1280, 800);
+  await screen.rerender(<ControlledDiscussionHarness findOpen={false} />);
+
+  // 3. Single-turn deep-scroll collapse anchors Turn 0 toggle into the viewport.
+  header0.querySelector<HTMLButtonElement>("button")!.click();
+  await expect.element(screen.getByText("Antigravity tall round 0")).not.toBeInTheDocument();
+  await vi.waitFor(() => {
+    const toggle0Rect = screen.container
+      .querySelector<HTMLElement>('[data-discussion-process-toggle="0"]')!
+      .getBoundingClientRect();
+    expect(toggle0Rect.top).toBeGreaterThanOrEqual(containerRect.top - 1);
+    expect(toggle0Rect.bottom).toBeLessThanOrEqual(containerRect.bottom + 1);
+  });
+
+  // 3b. Batch Collapse all while scrolled deep inside an already-collapsed round's summary preserves reading offset.
+  const collapsedSummary0 = screen.container.querySelector<HTMLElement>(
+    '[data-timeline-row-id="summary-0"]',
+  )!;
+  const summaryScrollTop = Math.max(
+    0,
+    scrollContainer.scrollTop +
+      collapsedSummary0.getBoundingClientRect().top -
+      containerRect.top +
+      160,
+  );
+  scrollContainer.scrollTop = summaryScrollTop;
+  await screen.getByRole("button", { name: "Collapse all" }).click();
+  await expect.element(screen.getByText("Antigravity tall round 2")).not.toBeInTheDocument();
+  await expect.element(screen.getByRole("button", { name: "Expand all" })).toBeVisible();
+  expect(Math.abs(scrollContainer.scrollTop - summaryScrollTop)).toBeLessThanOrEqual(2);
+
+  // 4. Sidebar batch Collapse all from deep scroll inside an expanded round anchors that round's toggle in view.
+  await screen.getByRole("button", { name: "Expand all" }).click();
+  await expect.element(screen.getByText("Antigravity tall round 0")).toBeVisible();
+  const summary0AfterReopen = screen.container.querySelector<HTMLElement>(
+    '[data-timeline-row-id="summary-0"]',
+  )!;
+  scrollContainer.scrollTop = Math.max(
+    0,
+    scrollContainer.scrollTop +
+      summary0AfterReopen.getBoundingClientRect().top -
+      containerRect.top -
+      48,
+  );
+  await screen.getByRole("button", { name: "Collapse all" }).click();
+  await expect.element(screen.getByText("Antigravity tall round 0")).not.toBeInTheDocument();
+  await expect.element(screen.getByText("Antigravity tall round 2")).not.toBeInTheDocument();
+  await expect.element(screen.getByRole("button", { name: "Expand all" })).toBeVisible();
+  await vi.waitFor(() => {
+    const batchToggle0Rect = screen.container
+      .querySelector<HTMLElement>('[data-discussion-process-toggle="0"]')!
+      .getBoundingClientRect();
+    expect(batchToggle0Rect.top).toBeGreaterThanOrEqual(containerRect.top - 1);
+    expect(batchToggle0Rect.bottom).toBeLessThanOrEqual(containerRect.bottom + 1);
+  });
+
+  // 5. Re-expanding a single turn flips sidebar control back to Collapse all; Expand all restores all.
+  screen.container
+    .querySelector<HTMLButtonElement>('[data-discussion-process-toggle="0"]')!
+    .click();
+  await expect.element(screen.getByText("Antigravity tall round 0")).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "Collapse all" })).toBeVisible();
+  await screen.getByRole("button", { name: "Collapse all" }).click();
+  await screen.getByRole("button", { name: "Expand all" }).click();
+  await expect.element(screen.getByText("Antigravity tall round 0")).toBeVisible();
+  await expect.element(screen.getByText("Antigravity tall round 1")).toBeVisible();
+  await expect.element(screen.getByText("Antigravity tall round 2")).toBeVisible();
+
+  // 6. Hiding control when collapsibleProcessCount is 0.
+  await screen.rerender(<ControlledDiscussionHarness hideCollapsibleControl={true} />);
+  await expect
+    .element(screen.getByRole("button", { name: "Collapse all" }))
+    .not.toBeInTheDocument();
+  await expect.element(screen.getByRole("button", { name: "Expand all" })).not.toBeInTheDocument();
 });

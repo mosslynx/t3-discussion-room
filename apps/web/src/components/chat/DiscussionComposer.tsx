@@ -132,9 +132,11 @@ import {
   EMPTY_DISCUSSION_FIND_RESULT,
   appendDiscussionDraftQuotes,
   createDiscussionDraftQuote,
+  discussionCollapsibleProcessState,
   discussionCompactableMembers,
   discussionCompactMemberTarget,
   discussionFindResult,
+  discussionFindRevealTargets,
   discussionIndependentPriorRoundCount,
   discussionInput,
   discussionMentionedSkills,
@@ -156,7 +158,9 @@ import {
   isTypingLeadingDiscussionMention,
   nextDiscussionMemberName,
   removeDiscussionDraftQuote,
+  setDiscussionProcessOverrides,
   type DiscussionActiveMemberSummary,
+  type DiscussionCollapsibleProcessState,
   type DiscussionDraftQuote,
   type DiscussionJumpTarget,
   type DiscussionMemberSummary,
@@ -207,6 +211,11 @@ function useStablePromptTokenOptions(
 }
 
 const EMPTY_SHARES: readonly string[] = [];
+const EMPTY_PROCESS_OPEN_OVERRIDES: ReadonlyMap<number, boolean> = new Map();
+const EMPTY_COLLAPSIBLE_PROCESS_STATE: DiscussionCollapsibleProcessState = {
+  collapsibleTurns: [],
+  expandedTurns: [],
+};
 
 async function runWithBusyFlag(
   setBusy: (busy: boolean) => void,
@@ -303,6 +312,29 @@ export function DiscussionComposer({
     readonly id: number;
     readonly target: DiscussionJumpTarget;
   } | null>(null);
+  const currentRunKey = run?.runId ?? "";
+  const [processOverridesState, setProcessOverridesState] = useState<{
+    readonly runKey: string;
+    readonly overrides: ReadonlyMap<number, boolean>;
+  }>(() => ({ runKey: currentRunKey, overrides: EMPTY_PROCESS_OPEN_OVERRIDES }));
+  const [lastFindRevealKey, setLastFindRevealKey] = useState<string | null>(null);
+  const processOpenOverrides =
+    processOverridesState.runKey === currentRunKey
+      ? processOverridesState.overrides
+      : EMPTY_PROCESS_OPEN_OVERRIDES;
+  const updateProcessOpenOverrides = (
+    updater: (previous: ReadonlyMap<number, boolean>) => ReadonlyMap<number, boolean>,
+  ) => {
+    setProcessOverridesState((previous) => {
+      const base =
+        previous.runKey === currentRunKey ? previous.overrides : EMPTY_PROCESS_OPEN_OVERRIDES;
+      const next = updater(base);
+      if (previous.runKey === currentRunKey && next === previous.overrides) {
+        return previous;
+      }
+      return { runKey: currentRunKey, overrides: next };
+    });
+  };
   const attempt = useRef<{ id: string; payload: string } | null>(null);
   const composerRef = useRef<ChatComposerHandle>(null);
   const promptRef = useRef("");
@@ -312,6 +344,7 @@ export function DiscussionComposer({
     ChatComposerProps["composerTerminalContextsRef"]["current"]
   >([]);
   const jumpToEnd = useRef<(() => void) | null>(null);
+  const anchorProcessCollapse = useRef<((turns: readonly number[] | null) => void) | null>(null);
   const [audience, setAudience] = useState<Audience>(
     latest?.audience ?? (latest?.visibility === "single" ? latest.recipients : null),
   );
@@ -881,6 +914,19 @@ export function DiscussionComposer({
     const targetScope = targetAudience === null ? "public" : targetAudience.join(",");
     if (targetScope !== scope) {
       changeAudience(targetAudience);
+    }
+    if (jumpTarget.kind === "reply" || jumpTarget.kind === "turn") {
+      const targetTurnItem = timeline.find((item) => item.turn === jumpTarget.turn);
+      if (
+        targetTurnItem &&
+        targetTurnItem.message.visibility !== "independent" &&
+        targetTurnItem.replies.length >= 2
+      ) {
+        const turnToOpen = jumpTarget.turn;
+        updateProcessOpenOverrides((previous) =>
+          previous.get(turnToOpen) === true ? previous : new Map(previous).set(turnToOpen, true),
+        );
+      }
     }
     setActiveTurn(jumpTarget.turn);
     setJumpRequest((previous) => ({
@@ -1932,6 +1978,35 @@ export function DiscussionComposer({
   const clampedFindActiveIndex =
     findMatchCount > 0 ? Math.min(findActiveIndex, findMatchCount - 1) : 0;
   const activeFindMatch = findResult.matches[clampedFindActiveIndex] ?? null;
+  const findRevealTargets = findOpen && run ? discussionFindRevealTargets(activeFindMatch) : null;
+  const findRevealKey =
+    findRevealTargets && findRevealTargets.expandProcessTurn !== null
+      ? `${currentRunKey}:${findNavigationId}:${activeFindMatch?.id ?? ""}:${activeFindMatch?.occurrence ?? 0}`
+      : null;
+  if (
+    findRevealTargets !== null &&
+    findRevealTargets.expandProcessTurn !== null &&
+    findRevealKey !== null &&
+    findRevealKey !== lastFindRevealKey
+  ) {
+    setLastFindRevealKey(findRevealKey);
+    const turnToOpen = findRevealTargets.expandProcessTurn;
+    updateProcessOpenOverrides((previous) =>
+      previous.get(turnToOpen) === true ? previous : new Map(previous).set(turnToOpen, true),
+    );
+  }
+  const collapsibleProcessState =
+    run && data
+      ? discussionCollapsibleProcessState({
+          allTimeline: timeline,
+          memberCount: members.length,
+          steps: data.steps,
+          processOpenOverrides,
+          latestAllTurn: timeline.at(-1)?.turn ?? -1,
+          runEnded: ended,
+          runStatus: run.status,
+        })
+      : EMPTY_COLLAPSIBLE_PROCESS_STATE;
   const readyMemberNames = members.map((member) => member.name).join(" · ");
   return (
     <>
@@ -2098,6 +2173,9 @@ export function DiscussionComposer({
           activeTurn={activeTurn}
           onActiveTurnChange={setActiveTurn}
           jumpRequest={jumpRequest}
+          processOpenOverrides={processOpenOverrides}
+          onProcessOpenOverridesChange={updateProcessOpenOverrides}
+          anchorProcessCollapse={anchorProcessCollapse}
         />
       ) : null}
       {ended || run?.status === "paused" ? (
@@ -2480,6 +2558,25 @@ export function DiscussionComposer({
               steps={data?.steps}
               activeTurn={activeTurn}
               onJumpToTarget={handleJumpToTarget}
+              collapsibleProcessCount={collapsibleProcessState.collapsibleTurns.length}
+              expandedProcessCount={collapsibleProcessState.expandedTurns.length}
+              onToggleAllProcesses={
+                collapsibleProcessState.collapsibleTurns.length > 0
+                  ? () => {
+                      const nextExpanded = collapsibleProcessState.expandedTurns.length === 0;
+                      anchorProcessCollapse.current?.(
+                        nextExpanded ? null : collapsibleProcessState.expandedTurns,
+                      );
+                      updateProcessOpenOverrides((previous) =>
+                        setDiscussionProcessOverrides(
+                          previous,
+                          collapsibleProcessState.collapsibleTurns,
+                          nextExpanded,
+                        ),
+                      );
+                    }
+                  : undefined
+              }
               runActive={!!run && !ended}
               isStarted={Boolean(input)}
               canEditModels={!ended && !busy && !mutatingMembers && run?.status !== "paused"}

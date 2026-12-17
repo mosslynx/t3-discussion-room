@@ -89,7 +89,7 @@ export function DiscussionFindBar({
       className={cn(
         "z-40 flex flex-col gap-1.5",
         "shrink-0 border-b border-border/60 bg-background/95 px-3 py-2 backdrop-blur-sm",
-        "sm:pointer-events-none sm:absolute sm:top-3 sm:right-3 sm:w-[min(var(--thread-details-panel-width),calc(100%-1.5rem))] sm:border-0 sm:bg-transparent sm:p-0 sm:backdrop-blur-none",
+        "@2xl/discussion-pane:pointer-events-none @2xl/discussion-pane:absolute @2xl/discussion-pane:top-3 @2xl/discussion-pane:right-3 @2xl/discussion-pane:w-(--thread-details-panel-width) @2xl/discussion-pane:border-0 @2xl/discussion-pane:bg-transparent @2xl/discussion-pane:p-0 @2xl/discussion-pane:backdrop-blur-none",
       )}
     >
       <div className="pointer-events-auto w-full transition-opacity duration-150 ease-out starting:opacity-0 motion-reduce:transition-none">

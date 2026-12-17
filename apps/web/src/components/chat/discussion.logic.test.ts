@@ -30,6 +30,7 @@ import {
   createDiscussionDraftQuote,
   discussionActiveMemberSummaries,
   discussionBranchContext,
+  discussionCollapsibleProcessState,
   discussionCompactableMembers,
   discussionCompactMemberTarget,
   discussionDefaultSummaryMember,
@@ -72,6 +73,7 @@ import {
   resolveDiscussionSummaryAttribution,
   searchSidebarDiscussions,
   selectDiscussionSearchParam,
+  setDiscussionProcessOverrides,
   shareSelection,
   shouldShowDiscussionScrollToBottom,
   sidebarDiscussionKey,
@@ -2903,5 +2905,172 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
     expect(findHit.matches).toEqual([
       expect.objectContaining({ id: "summary-0", turn: 0, kind: "summary", member: null }),
     ]);
+  });
+
+  it("derives collapsible/expanded discussion process state and applies batch overrides cleanly", () => {
+    const models = participants.map(({ model }) => ({ model }));
+    const base = { models, quotes: [] as string[] };
+    const steps: WorkflowStep[] = [
+      // Turn 0: open-floor multi-reply earlier turn (collapsed by default)
+      step("reply-0-0-0", "t0-0", "Codex turn 0"),
+      step("reply-0-0-1", "t0-1", "AGY turn 0"),
+      // Turn 1: independent multi-reply turn (excluded)
+      step("message-1", null, {
+        ...base,
+        visibility: "independent",
+        recipients: [0, 1],
+        automatic: false,
+        question: "Independent check",
+      }),
+      step("reply-1-0-0", "t1-0", "Codex independent"),
+      step("reply-1-0-1", "t1-1", "AGY independent"),
+      // Turn 2: public single-reply turn (excluded)
+      step("message-2", null, {
+        ...base,
+        visibility: "public",
+        recipients: [0],
+        automatic: false,
+        question: "Single speaker check",
+      }),
+      step("reply-2-0-0", "t2-0", "Codex solo reply"),
+      // Turn 3: group multi-reply turn (latest in its own scope, expanded by default)
+      step("message-3", null, {
+        ...base,
+        visibility: "group",
+        audience: [0, 1],
+        recipients: [0, 1],
+        automatic: true,
+        followUps: 2,
+        question: "Group follow-up",
+      }),
+      step("reply-3-0-0", "t3-0", "Codex group"),
+      step("reply-3-0-1", "t3-1", "AGY group"),
+      // Turn 4: private single-reply turn (excluded)
+      step("message-4", null, {
+        ...base,
+        visibility: "single",
+        audience: [0],
+        recipients: [0],
+        automatic: false,
+        question: "Private follow-up",
+      }),
+      step("reply-4-0-0", "t4-0", "Codex private"),
+      // Turn 5: latest public multi-reply turn (expanded by default)
+      step("message-5", null, {
+        ...base,
+        visibility: "public",
+        recipients: [0, 1],
+        automatic: false,
+        question: "Final public check",
+      }),
+      step("reply-5-0-0", "t5-0", "Codex turn 5"),
+      step("reply-5-0-1", "t5-1", "AGY turn 5"),
+    ];
+    const timeline = discussionTimeline(
+      {
+        ...input,
+        mode: "chat",
+        question: "Round 0 open floor",
+        chat: { ...base, visibility: "public", recipients: [0, 1], automatic: true, followUps: 2 },
+      },
+      steps,
+    );
+
+    const initial = discussionCollapsibleProcessState({
+      allTimeline: timeline,
+      memberCount: participants.length,
+      steps,
+      processOpenOverrides: new Map(),
+      latestAllTurn: 5,
+      runEnded: false,
+      runStatus: "waiting",
+    });
+    expect(initial).toEqual({
+      collapsibleTurns: [0, 3, 5],
+      expandedTurns: [3, 5],
+    });
+
+    // Running turns (in-flight reply or awaiting follow-up) are excluded from collapsibleTurns.
+    const runningSteps = steps.map((entry) =>
+      entry.name === "reply-5-0-1" ? { ...entry, status: "running" as const } : entry,
+    );
+    const runningTimeline = discussionTimeline(
+      {
+        ...input,
+        mode: "chat",
+        question: "Round 0 open floor",
+        chat: { ...base, visibility: "public", recipients: [0, 1], automatic: true, followUps: 2 },
+      },
+      runningSteps,
+    );
+    expect(
+      discussionCollapsibleProcessState({
+        allTimeline: runningTimeline,
+        memberCount: participants.length,
+        steps: runningSteps,
+        processOpenOverrides: new Map(),
+        latestAllTurn: 5,
+        runEnded: false,
+        runStatus: "running",
+      }),
+    ).toEqual({
+      collapsibleTurns: [0, 3],
+      expandedTurns: [3],
+    });
+
+    // Batch collapse all collapses across public and group channels; repeating is a no-op.
+    const collapsedAll = setDiscussionProcessOverrides(new Map(), initial.collapsibleTurns, false);
+    expect(
+      discussionCollapsibleProcessState({
+        allTimeline: timeline,
+        memberCount: participants.length,
+        steps,
+        processOpenOverrides: collapsedAll,
+        latestAllTurn: 5,
+        runEnded: false,
+        runStatus: "waiting",
+      }),
+    ).toEqual({
+      collapsibleTurns: [0, 3, 5],
+      expandedTurns: [],
+    });
+    expect(setDiscussionProcessOverrides(collapsedAll, initial.collapsibleTurns, false)).toBe(
+      collapsedAll,
+    );
+    expect(setDiscussionProcessOverrides(collapsedAll, [], true)).toBe(collapsedAll);
+
+    // Individual override toggling one turn back open puts state back into mixed expanded mode.
+    const reopenedOne = new Map(collapsedAll).set(0, true);
+    expect(
+      discussionCollapsibleProcessState({
+        allTimeline: timeline,
+        memberCount: participants.length,
+        steps,
+        processOpenOverrides: reopenedOne,
+        latestAllTurn: 5,
+        runEnded: false,
+        runStatus: "waiting",
+      }),
+    ).toEqual({
+      collapsibleTurns: [0, 3, 5],
+      expandedTurns: [0],
+    });
+
+    // Batch expand all opens every collapsible turn across all channels.
+    const expandedAll = setDiscussionProcessOverrides(collapsedAll, initial.collapsibleTurns, true);
+    expect(
+      discussionCollapsibleProcessState({
+        allTimeline: timeline,
+        memberCount: participants.length,
+        steps,
+        processOpenOverrides: expandedAll,
+        latestAllTurn: 5,
+        runEnded: false,
+        runStatus: "waiting",
+      }),
+    ).toEqual({
+      collapsibleTurns: [0, 3, 5],
+      expandedTurns: [0, 3, 5],
+    });
   });
 });
