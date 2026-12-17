@@ -125,6 +125,7 @@ import { pruneNewTaskFlowStates } from "./features/threads/new-task-flow-state";
 import { pruneNewTaskBranchCheckouts } from "./features/threads/NewTaskDraftRouteScreen";
 import { installAppUpdateChecks } from "./features/updates/app-updates";
 import { perfProbe } from "./features/development/perf-probe-hooks";
+import { redirectDiscussionQueryLink } from "./features/discussions";
 
 import "../global.css";
 
@@ -149,6 +150,7 @@ function getAppStateFromPath(path: string, options: Parameters<typeof getStateFr
     withoutPairingTarget,
     startDevAutoConnect,
     takeScheduledTaskNewLink,
+    (state) => redirectDiscussionQueryLink(state, path),
   );
 }
 

@@ -276,9 +276,15 @@ function SwitchRow(props: {
   readonly label: string;
   readonly value: boolean;
   readonly onValueChange: (value: boolean) => void;
+  readonly isLast?: boolean;
 }) {
   return (
-    <View className="ml-4 min-h-[48px] flex-row items-center justify-between gap-2 border-b border-border-subtle pr-3.5 py-2">
+    <View
+      className={cn(
+        "ml-4 min-h-[48px] flex-row items-center justify-between gap-2 pr-3.5 py-2",
+        !props.isLast && "border-b border-border-subtle",
+      )}
+    >
       <Text className="shrink text-base text-foreground" numberOfLines={1}>
         {props.label}
       </Text>
@@ -306,7 +312,7 @@ type ThreadSettingsSessionProps = {
   readonly restoreSelection?: (selection: ModelSelection) => ModelSelection;
   readonly onUpdateOptionSelections: (selections: ReadonlyArray<ProviderOptionSelection>) => void;
   readonly runtimeMode: RuntimeMode;
-  readonly onUpdateRuntimeMode: (mode: RuntimeMode) => void;
+  readonly onUpdateRuntimeMode?: (mode: RuntimeMode) => void;
 };
 
 /** The composer draft the sheet edits: the thread's own, or a queued message being edited. */
@@ -325,7 +331,7 @@ type ThreadSettingsSessionValue = {
   readonly toggleFavorite: (option: ModelOption) => void;
   readonly runtimeMode: RuntimeMode;
   readonly runtimeModeChoices: ReadonlyArray<RuntimeModeChoice>;
-  readonly onUpdateRuntimeMode: (mode: RuntimeMode) => void;
+  readonly onUpdateRuntimeMode?: (mode: RuntimeMode) => void;
   readonly displayedDescriptors: ReadonlyArray<ProviderOptionDescriptor>;
   readonly promptTraits: ReturnType<typeof getPromptControlledTraits>;
   readonly displayedModelSelection: ModelSelection | null;
@@ -569,7 +575,7 @@ function ThreadSettingsSessionProvider(
         props.runtimeMode,
         runtimeModeChoicesForSupportedModes(selection.supportedRuntimeModes),
       );
-      if (mode !== props.runtimeMode) props.onUpdateRuntimeMode(mode);
+      if (mode !== props.runtimeMode) props.onUpdateRuntimeMode?.(mode);
     }
     props.onClose();
   };
@@ -831,6 +837,11 @@ function ThreadSettingsOptionsItem(props: {
         ?.providers.find((provider) => provider.instanceId === session.providerInstanceId) ?? null)
     : null;
 
+  const showRuntimeMode = session.onUpdateRuntimeMode !== undefined;
+  if (!showRuntimeMode && session.displayedDescriptors.length === 0) {
+    return null;
+  }
+
   return (
     <View className="px-[10px] pt-[10px] pb-[12px]">
       <ChatGptSharingStatus provider={selectedProvider} />
@@ -848,7 +859,8 @@ function ThreadSettingsOptionsItem(props: {
         className="overflow-hidden rounded-2xl bg-grouped-card"
         layout={THREAD_SETTINGS_OPTIONS_LAYOUT_TRANSITION}
       >
-        {session.displayedDescriptors.map((descriptor) => {
+        {session.displayedDescriptors.map((descriptor, index) => {
+          const isLast = !showRuntimeMode && index === session.displayedDescriptors.length - 1;
           if (descriptor.type === "select") {
             const primary = descriptor.id === session.promptTraits.primarySelectDescriptor?.id;
             const controlled = primary && session.promptTraits.ultrathinkPromptControlled;
@@ -869,6 +881,7 @@ function ThreadSettingsOptionsItem(props: {
                 layout={THREAD_SETTINGS_OPTIONS_LAYOUT_TRANSITION}
               >
                 <OptionMenu
+                  isLast={isLast}
                   label={descriptor.label}
                   value={
                     controlled
@@ -907,6 +920,7 @@ function ThreadSettingsOptionsItem(props: {
               layout={THREAD_SETTINGS_OPTIONS_LAYOUT_TRANSITION}
             >
               <SwitchRow
+                isLast={isLast}
                 label={descriptor.label}
                 value={descriptor.currentValue ?? false}
                 onValueChange={(value) => session.applyOptionChange(descriptor.id, value)}
@@ -914,26 +928,28 @@ function ThreadSettingsOptionsItem(props: {
             </Animated.View>
           );
         })}
-        <Animated.View layout={THREAD_SETTINGS_OPTIONS_LAYOUT_TRANSITION}>
-          <OptionMenu
-            isLast
-            label={gt({ context: "agent permission mode setting" })`Runtime`}
-            value={(() => {
-              const label = session.runtimeModeChoices.find(
-                (choice) => choice.mode === session.runtimeMode,
-              )?.label;
-              return label === undefined ? undefined : m(label);
-            })()}
-            choices={session.runtimeModeChoices.map((choice) => ({
-              id: choice.mode,
-              label: m(choice.label),
-              description: choice.disabledReason ?? m(choice.description),
-              disabled: choice.disabledReason !== undefined,
-              selected: choice.mode === session.runtimeMode,
-              onPress: () => session.onUpdateRuntimeMode(choice.mode),
-            }))}
-          />
-        </Animated.View>
+        {showRuntimeMode ? (
+          <Animated.View layout={THREAD_SETTINGS_OPTIONS_LAYOUT_TRANSITION}>
+            <OptionMenu
+              isLast
+              label={gt({ context: "agent permission mode setting" })`Runtime`}
+              value={(() => {
+                const label = session.runtimeModeChoices.find(
+                  (choice) => choice.mode === session.runtimeMode,
+                )?.label;
+                return label === undefined ? undefined : m(label);
+              })()}
+              choices={session.runtimeModeChoices.map((choice) => ({
+                id: choice.mode,
+                label: m(choice.label),
+                description: choice.disabledReason ?? m(choice.description),
+                disabled: choice.disabledReason !== undefined,
+                selected: choice.mode === session.runtimeMode,
+                onPress: () => session.onUpdateRuntimeMode?.(choice.mode),
+              }))}
+            />
+          </Animated.View>
+        ) : null}
       </Animated.View>
     </View>
   );
@@ -1090,13 +1106,17 @@ function ThreadSettingsMainContent(props: {
   const catalogItems = buildThreadSettingsCatalogItems(session, m, locale);
   const [height, setHeight] = useState(0);
   const searching = session.searchQuery.trim().length > 0;
+  const hasOptions =
+    session.displayedDescriptors.length > 0 || session.onUpdateRuntimeMode !== undefined;
   const pinsOptions =
-    !searching && height >= Math.max(400, 200 + session.displayedDescriptors.length * 50);
+    hasOptions &&
+    !searching &&
+    height >= Math.max(400, 200 + session.displayedDescriptors.length * 50);
   const showModel = !catalogItems.some(
     (item) => item.kind === "model" && session.isApplied(item.option),
   );
   const listItems =
-    searching || pinsOptions
+    searching || pinsOptions || !hasOptions
       ? catalogItems
       : [...catalogItems, { kind: "options", key: "options" } as const];
   const options = (

@@ -12,7 +12,7 @@ import {
   type WorkflowRunNode,
   withWorkflowRun,
 } from "@t3tools/client-runtime/workflows";
-import { EnvironmentId, type WorkflowQuestion } from "@t3tools/contracts";
+import { DISCUSSION_WORKFLOW, EnvironmentId, type WorkflowQuestion } from "@t3tools/contracts";
 import { StackActions, useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { T, Var, useGT, useMessages } from "gt-react-native";
 import { useRef, useState } from "react";
@@ -43,6 +43,7 @@ import {
 import { WORKFLOW_TONE_CLASS, WorkflowChip } from "./WorkflowsScreen";
 import { useWorkflowSubjectOpener, workflowSubjectLine } from "./WorkflowSubject";
 import { WorkflowTimeline } from "./WorkflowTimeline";
+import { DiscussionRoomView } from "../discussions";
 
 export type WorkflowRunParams = {
   readonly environmentId: string;
@@ -414,15 +415,18 @@ export function WorkflowRunRouteScreen({ route }: StaticScreenProps<WorkflowRunP
   const environmentId = EnvironmentId.make(route.params.environmentId);
   const live = useEnvironmentQuery(serverEnvironment.workflowsLive({ environmentId, input: {} }));
   const { runId } = route.params;
-  // A run the list leaves out is read on its own: the list holds only the newest runs.
-  const lookUp = live.data !== null && !live.data.runs.some((run) => run.runId === runId);
-  const unlisted = useEnvironmentQuery(
-    lookUp ? serverEnvironment.workflowRun({ environmentId, input: { runId } }) : null,
+  const liveRun = live.data?.runs.find((run) => run.runId === runId);
+  // A run the list leaves out is read on its own; a discussion run also needs its detail
+  // to tell chat-mode rooms apart from legacy host/automatic workflow runs.
+  const lookUp = live.data !== null && liveRun === undefined;
+  const needsRunDetail = lookUp || liveRun?.workflow === DISCUSSION_WORKFLOW;
+  const runDetail = useEnvironmentQuery(
+    needsRunDetail ? serverEnvironment.workflowRun({ environmentId, input: { runId } }) : null,
   );
   const snapshot =
-    live.data === null || (lookUp && unlisted.data === null && unlisted.error === null)
+    live.data === null || (lookUp && runDetail.data === null && runDetail.error === null)
       ? null
-      : withWorkflowRun(live.data, unlisted.data);
+      : withWorkflowRun(live.data, lookUp ? runDetail.data : null);
   const gt = useGT();
   const navigation = useNavigation();
   const groups =
@@ -433,6 +437,13 @@ export function WorkflowRunRouteScreen({ route }: StaticScreenProps<WorkflowRunP
     groups === null
       ? undefined
       : allWorkflowRunNodes(groups).find((candidate) => candidate.run.runId === runId);
+  const isDiscussionRun = node?.run.workflow === DISCUSSION_WORKFLOW;
+  const discussionDetail = isDiscussionRun ? runDetail.data?.discussion : undefined;
+  if (isDiscussionRun && discussionDetail?.mode === "chat" && discussionDetail.chat != null) {
+    return <DiscussionRoomView environmentId={environmentId} runId={runId} />;
+  }
+  const waitingForDiscussionDetail =
+    isDiscussionRun && runDetail.data === null && runDetail.error === null;
   return (
     <View className="flex-1 bg-screen">
       <AppBar
@@ -441,7 +452,7 @@ export function WorkflowRunRouteScreen({ route }: StaticScreenProps<WorkflowRunP
           if (navigation.canGoBack()) navigation.goBack();
         }}
       />
-      {snapshot === null ? (
+      {snapshot === null || waitingForDiscussionDetail ? (
         <EmptyState
           variant="plain"
           title={live.error === null ? gt`Loading the run…` : gt`Could not load the run`}
@@ -451,7 +462,7 @@ export function WorkflowRunRouteScreen({ route }: StaticScreenProps<WorkflowRunP
         <EmptyState
           variant="plain"
           title={gt`This run is not in the list`}
-          detail={unlisted.error ?? gt`It may be older than the runs this server still lists.`}
+          detail={runDetail.error ?? gt`It may be older than the runs this server still lists.`}
         />
       ) : (
         <RunBody key={node.run.runId} environmentId={environmentId} node={node} />

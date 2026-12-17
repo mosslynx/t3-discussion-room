@@ -1,0 +1,1116 @@
+import {
+  ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
+  formatComposerContextReference,
+  toKindScopedComposerContextId,
+} from "@t3tools/shared/composerContextReferences";
+import {
+  DISCUSSION_ARCHIVED_TAG,
+  DISCUSSION_PINNED_TAG,
+  DISCUSSION_WORKFLOW,
+  EnvironmentId,
+  MessageId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  SourceControlProviderKind,
+  ThreadId,
+  discussionMemberStep,
+  discussionProjectTag,
+  type DiscussionMessage,
+  type ServerProvider,
+  type WorkflowRun,
+  type WorkflowStep,
+} from "@t3tools/contracts";
+import { describe, expect, it } from "vite-plus/test";
+
+import {
+  MAX_DISCUSSION_DRAFT_QUOTES,
+  appendDiscussionDraftQuotes,
+  buildSidebarDiscussionMenuItems,
+  collectSidebarDiscussions,
+  createDiscussionDraftQuote,
+  discussionActiveMemberSummaries,
+  discussionBranchContext,
+  discussionBranchSummaries,
+  discussionCollapsibleProcessState,
+  discussionCompactMemberTarget,
+  discussionCompactableMembers,
+  discussionDefaultSummaryMember,
+  discussionDisplayTitle,
+  discussionFindResult,
+  discussionFindRevealTargets,
+  discussionIndependentPriorRoundCount,
+  discussionInput,
+  discussionLifecycleStatus,
+  discussionMentionedSkills,
+  discussionMentions,
+  discussionMessageAudience,
+  discussionOutlineTurns,
+  discussionPlainSummary,
+  discussionQueuedCancelDraftRestore,
+  discussionQueuedSummary,
+  discussionQuotePreview,
+  discussionReplyChainPreview,
+  discussionReplyTo,
+  discussionRunningScopes,
+  discussionSendActionMode,
+  discussionSources,
+  discussionStreamText,
+  discussionSummaryMarkdown,
+  discussionTimeline,
+  discussionTurnSummary,
+  discussionUnsupportedSlashCommand,
+  discussionViewItems,
+  discussionVisibleTurnFromRects,
+  discussionWorkLabel,
+  formatDiscussionQueuedScope,
+  formatDiscussionQuotedSourcesQuestion,
+  formatDiscussionReplyToQuestion,
+  groupSidebarProjectEntries,
+  independentTurnState,
+  isScratchDiscussionProject,
+  isTypingLeadingDiscussionMention,
+  mergeSidebarSearchResults,
+  nextDiscussionMemberName,
+  parseDiscussionSearchParam,
+  partitionSidebarDiscussionGroups,
+  removeDiscussionDraftQuote,
+  resolveDiscussionSummaryAttribution,
+  resolveNewDiscussionProjects,
+  searchSidebarDiscussions,
+  setDiscussionProcessOverrides,
+  shareSelection,
+  shouldShowDiscussionScrollToBottom,
+  sidebarDiscussionKey,
+  toggleDiscussionModel,
+  visibleArchivedSidebarDiscussions,
+} from "./discussion.ts";
+import type { EnvironmentProject } from "./state/models.ts";
+
+const ENV_LOCAL = EnvironmentId.make("env-local");
+const ENV_REMOTE = EnvironmentId.make("env-remote");
+const PROJ_A = ProjectId.make("proj-a");
+const PROJ_B = ProjectId.make("proj-b");
+const PROJ_SCRATCH = ProjectId.make("proj-scratch");
+const SHA = "a".repeat(40);
+
+const codex = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
+const agy = { instanceId: ProviderInstanceId.make("antigravity"), model: "gemini-4-neon" };
+const claude = { instanceId: ProviderInstanceId.make("claude"), model: "claude-sonnet-4-6" };
+const names = new Map<string, string>([
+  [codex.instanceId, "Codex"],
+  [agy.instanceId, "AGY"],
+  [claude.instanceId, "Claude"],
+]);
+
+function makeStep(
+  name: string,
+  threadId: string | null,
+  result: WorkflowStep["result"],
+  overrides: Partial<WorkflowStep> = {},
+): WorkflowStep {
+  return {
+    name,
+    threadId,
+    result,
+    kind: threadId === null ? "ask" : "agent",
+    status: "completed",
+    attempts: 1,
+    environmentId: null,
+    said: null,
+    detail: null,
+    startedAt: "2026-06-01T10:00:00.000Z",
+    endedAt: "2026-06-01T10:00:05.000Z",
+    ...overrides,
+  };
+}
+
+function makeRun(runId: string, overrides: Partial<WorkflowRun> = {}): WorkflowRun {
+  return {
+    runId,
+    workflow: DISCUSSION_WORKFLOW,
+    version: 1,
+    title: `Discussion ${runId}`,
+    status: "waiting",
+    detail: null,
+    result: null,
+    pauses: 0,
+    retired: false,
+    resumesAt: null,
+    parentRunId: null,
+    parentStep: null,
+    tags: [discussionProjectTag(PROJ_A)],
+    startedAt: "2026-06-01T10:00:00.000Z",
+    updatedAt: "2026-06-01T10:00:00.000Z",
+    endedAt: null,
+    ...overrides,
+  };
+}
+
+function makeProvider(
+  instanceId: ProviderInstanceId,
+  driver: ServerProvider["driver"],
+  options: {
+    readonly modelSlug?: string;
+    readonly modelName?: string;
+    readonly canCompact?: boolean;
+    readonly enabled?: boolean;
+  } = {},
+): ServerProvider {
+  return {
+    instanceId,
+    driver,
+    enabled: options.enabled ?? true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-06-01T10:00:00.000Z",
+    models: options.modelSlug
+      ? [
+          {
+            slug: options.modelSlug,
+            name: options.modelName ?? options.modelSlug,
+            isCustom: false,
+            capabilities: null,
+          },
+        ]
+      : [],
+    slashCommands: options.canCompact ? [{ name: "compact", description: "Compact context" }] : [],
+    skills: [],
+  };
+}
+
+function makeProject(
+  id: ProjectId,
+  overrides: Partial<EnvironmentProject> = {},
+): EnvironmentProject {
+  return {
+    environmentId: ENV_LOCAL,
+    id,
+    title: `Project ${id}`,
+    workspaceRoot: `/repos/${id}`,
+    defaultModelSelection: null,
+    scripts: [],
+    repositoryIdentity: {
+      canonicalKey: `repo:${id}`,
+      locator: {
+        source: "git-remote",
+        remoteName: "origin",
+        remoteUrl: `git@example.com:org/${id}.git`,
+      },
+      displayName: `org/${id}`,
+      provider: SourceControlProviderKind.make("github"),
+      owner: "org",
+      name: id,
+      rootPath: `/repos/${id}`,
+    },
+    createdAt: "2026-06-01T00:00:00.000Z",
+    updatedAt: "2026-06-01T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+describe("client-runtime discussion logic", () => {
+  it("builds discussion inputs, disambiguates member names, and routes leading mentions", () => {
+    const picked = toggleDiscussionModel([codex], agy);
+    expect(picked).toEqual([codex, agy]);
+    expect(toggleDiscussionModel(picked, codex)).toEqual([agy]);
+
+    const secondCodex = { instanceId: codex.instanceId, model: "o3" };
+    const built = discussionInput(
+      PROJ_A,
+      SHA,
+      "Compare persistence designs",
+      "chat",
+      [codex, agy, secondCodex],
+      names,
+      "approval-required",
+      { instanceId: claude.instanceId, model: " claude-sonnet-4-6 ", options: [] },
+    )!;
+    expect(built.participants.map((member) => member.name)).toEqual(["Codex", "AGY", "Codex (2)"]);
+    expect(built.runtimeMode).toBe("approval-required");
+    expect(built.summaryModel).toEqual({
+      instanceId: claude.instanceId,
+      model: "claude-sonnet-4-6",
+    });
+    expect(discussionInput(PROJ_A, null, "q", "chat", [codex, agy], names)).toBeNull();
+    expect(discussionInput(PROJ_A, SHA, "q", "chat", [codex], names)).toBeNull();
+
+    expect(nextDiscussionMemberName(built.participants, codex.instanceId, names)).toBe("Codex (3)");
+    expect(discussionMentions("@Codex (2)，@AGY thoughts?", built.participants)).toEqual([2, 1]);
+    expect(discussionMentions("@typo thoughts?", built.participants)).toBeNull();
+    // Removed or nonexistent numbered duplicate mentions must never fall back to the shorter base name.
+    const removedSecondCodex = [built.participants[0]!, built.participants[1]!];
+    expect(discussionMentions("@Codex (2) hello", removedSecondCodex)).toBeNull();
+    expect(discussionMentions("@Codex (3) hello", built.participants)).toBeNull();
+    expect(discussionMentions("@AGY @Codex (2) hello", removedSecondCodex)).toBeNull();
+    expect(discussionMentions("@Codex, (2) keep going", removedSecondCodex)).toEqual([0]);
+    expect(discussionMentions("@Codex (note) keep going", removedSecondCodex)).toEqual([0]);
+    expect(
+      isTypingLeadingDiscussionMention(
+        "@Codex (2) hello",
+        [{ name: "Codex" }, { name: "AGY" }],
+        [0, 1],
+      ),
+    ).toBe(false);
+    expect(
+      discussionReplyTo(
+        { member: 1, name: "reply-0-1-1", step: makeStep("reply-0-1-1", "t1", "@Codex (2) check") },
+        1,
+        [
+          { member: 0, name: "reply-0-0-0", step: makeStep("reply-0-0-0", "t0", "hi") },
+          {
+            member: 1,
+            name: "reply-0-1-1",
+            step: makeStep("reply-0-1-1", "t1", "@Codex (2) check"),
+          },
+        ],
+        built.participants,
+      ),
+    ).toBe("Codex (2)");
+    expect(
+      isTypingLeadingDiscussionMention(
+        "@Claude Co",
+        [{ name: "Claude Code" }, { name: "AGY" }],
+        [0, 1],
+      ),
+    ).toBe(true);
+    expect(
+      discussionMentionedSkills("请用$code-review检查", [
+        { name: "code-review" },
+        { name: "plan" },
+      ]),
+    ).toEqual([{ name: "code-review" }]);
+  });
+
+  it("strips Markdown cleanly for plain summaries without damaging identifiers, globs, or single tildes", () => {
+    expect(
+      discussionPlainSummary(
+        "# **Ready** [open](file:///C:/Users/me/a.ts) ![diagram](image.png) `foo_bar.ts` foo_bar.ts ~~old~~ *new*\n> - next",
+      ),
+    ).toBe("Ready open diagram foo_bar.ts foo_bar.ts old new next");
+    expect(
+      discussionPlainSummary("```ts\nconst x = 1;\n```\n* __bold__  _italic_\tfoo_bar_baz"),
+    ).toBe("const x = 1; bold italic foo_bar_baz");
+    expect(
+      discussionPlainSummary(
+        "> [!NOTE]\n> Keep ~/notes ~10ms and src/**/*.ts with **SQLite**（~~旧方案~~）",
+      ),
+    ).toBe("Keep ~/notes ~10ms and src/**/*.ts with SQLite（旧方案）");
+    expect(discussionPlainSummary("| Option | Latency |\n| --- | --- |\n| **WAL** | `2ms` |")).toBe(
+      "Option Latency WAL 2ms",
+    );
+    expect(discussionStreamText("[[PAS")).toBe("");
+    expect(discussionStreamText("Ready")).toBe("Ready");
+    expect(
+      discussionWorkLabel(
+        "Read /Users/me/.t3/worktrees/app/discussion-abc/src/main.ts",
+        "/Users/me/.t3/worktrees/app/discussion-abc",
+      ),
+    ).toBe("Read src/main.ts");
+    expect(discussionDisplayTitle("\n  @Codex  Compare\toptions \nLine 2")).toBe(
+      "@Codex Compare options",
+    );
+  });
+
+  it("preserves fenced code block text, trailing plain-text hashes, quotes, entities, thread autolinks, and Codex directives", () => {
+    // Fenced code blocks (backticks, tildes, blockquoted, list-nested, indented) keep literal `> file` and markup.
+    expect(discussionPlainSummary("```sh\necho hi\n> file\n>> append\n```")).toBe(
+      "echo hi > file >> append",
+    );
+    expect(discussionPlainSummary("~~~sh\n```\n> file\n~~~")).toBe("``` > file");
+    expect(discussionPlainSummary("> ```sh\n> echo hi\n> > file\n> ```")).toBe("echo hi > file");
+    expect(discussionPlainSummary("> > ```sh\n> > > nested\n> > ```")).toBe("> nested");
+    expect(discussionPlainSummary("> ```sh\n> > file\n**outside**")).toBe("> file outside");
+    expect(discussionPlainSummary("- Run:\n  ```sh\n  > file\n  ```")).toBe("Run: > file");
+    expect(discussionPlainSummary("- ```sh\n  > file\n  ```")).toBe("> file");
+    expect(discussionPlainSummary("1. Run:\n    ```sh\n    > file\n    ```")).toBe("Run: > file");
+    expect(discussionPlainSummary("Example:\n\n    > file\n    **literal** &amp; #")).toBe(
+      "Example: > file **literal** &amp; #",
+    );
+    expect(
+      discussionPlainSummary(
+        '```md\n# **bold** &amp; <div> <t3-thread://v1/t1> :codex-file-citation{path="/a.ts"} #\n```',
+      ),
+    ).toBe('# **bold** &amp; <div> <t3-thread://v1/t1> :codex-file-citation{path="/a.ts"} #');
+
+    // Only closing ATX heading hashes are stripped; plain text ending with ` #` is preserved.
+    expect(discussionPlainSummary("Track issue #")).toBe("Track issue #");
+    expect(discussionPlainSummary("Compare C# and F# #")).toBe("Compare C# and F# #");
+    expect(discussionPlainSummary("Section ###   ")).toBe("Section ###");
+    expect(discussionPlainSummary("####### not heading ##")).toBe("####### not heading ##");
+    expect(discussionPlainSummary("#hashtag #")).toBe("#hashtag #");
+    expect(discussionPlainSummary("> Quoted line #")).toBe("Quoted line #");
+    expect(discussionPlainSummary("- List item #")).toBe("List item #");
+    expect(discussionPlainSummary("# Heading #")).toBe("Heading");
+    expect(discussionPlainSummary("## Heading ##   ")).toBe("Heading");
+    expect(discussionPlainSummary("### Heading###")).toBe("Heading###");
+    expect(discussionPlainSummary("## Heading \\#")).toBe("Heading #");
+    expect(discussionPlainSummary("### ###")).toBe("");
+    expect(discussionPlainSummary("> ## Quoted heading ##")).toBe("Quoted heading");
+    expect(discussionPlainSummary("Title\n===")).toBe("Title");
+
+    // Quotes & GitHub alert callout markers.
+    expect(
+      discussionPlainSummary("Done.\n\n> [!warning]\n> The cache is cold.\n\n> [!TIP] Keep this."),
+    ).toBe("Done. The cache is cold. [!TIP] Keep this.");
+    expect(discussionPlainSummary("> First\n>\n> [!NOTE]\n> Second")).toBe("First [!NOTE] Second");
+
+    // HTML entities & raw HTML outside code, kept literal inside code.
+    expect(
+      discussionPlainSummary(
+        "A &amp; B &lt;T&gt; &quot;q&quot; &apos;s&apos; &#39;ok&#x27; foo&nbsp;bar &mdash; \\&amp; `&amp; &#39;`",
+      ),
+    ).toBe("A & B <T> \"q\" 's' 'ok' foo bar — &amp; &amp; &#39;");
+    expect(
+      discussionPlainSummary(
+        "<dl><dt><code>--force</code>:</dt><dd><p>Skips &amp; runs.</p><p>Two.</p></dd></dl><!-- hidden -->",
+      ),
+    ).toBe("--force: Skips & runs. Two.");
+    expect(discussionPlainSummary('<img src="a.png" alt="A &amp; B">')).toBe("A & B");
+
+    // Thread autolinks match Web timelineMinimapItems behavior.
+    expect(discussionPlainSummary("See <t3-thread://v1/thread-1>.")).toBe("See a thread.");
+    expect(discussionPlainSummary("See <t3-thread://v2/env-1/thread-1>.")).toBe("See a thread.");
+    expect(
+      discussionPlainSummary("See <https://app.t3.codes/threads/env-1/thread-1> and continue."),
+    ).toBe("See a thread and continue.");
+    expect(discussionPlainSummary("See https://app.t3.codes/threads/env-1/thread-1.")).toBe(
+      "See a thread.",
+    );
+    expect(discussionPlainSummary("Open [Design review](t3-thread://v1/thread-1) first.")).toBe(
+      "Open Design review first.",
+    );
+    expect(
+      discussionPlainSummary(
+        "Link [t3-thread://v1/thread-1](t3-thread://v1/thread-1) and [**t3-thread://v2/env-1/thread-1**](https://example.com).",
+      ),
+    ).toBe("Link a thread and a thread.");
+    expect(
+      discussionPlainSummary(
+        "Literal `<t3-thread://v1/thread-1>` and `https://app.t3.codes/threads/env-1/thread-1` and t3-thread://v1/thread-1",
+      ),
+    ).toBe(
+      "Literal <t3-thread://v1/thread-1> and https://app.t3.codes/threads/env-1/thread-1 and t3-thread://v1/thread-1",
+    );
+
+    // Codex directives match Web renderCodexDirectivesForCopy + markdownPlainText.
+    expect(
+      discussionPlainSummary(
+        'See :codex-file-citation{path="/repo/src/app.ts" line_range_start="12"} and :codex-followup[**run** `vp test`]{prompt="Run the tests"}.\n\n::artifact-template{skill_name="artifact-template-hello-world" skill_directory="/skills/hello" display_name="Hello World" artifact_kind="document"}',
+      ),
+    ).toBe("See app.ts and run vp test. Hello World (Document template)");
+    expect(
+      discussionPlainSummary(
+        'In `:codex-file-citation{path="/a.ts"}` or :codex-file-citation{path="/repo/src/my_file[1].ts"}',
+      ),
+    ).toBe('In :codex-file-citation{path="/a.ts"} or my_file[1].ts');
+    expect(discussionPlainSummary(":codex-followup[missing prompt]{}")).toBe(
+      ":codex-followup[missing prompt]{}",
+    );
+    expect(discussionPlainSummary("**outer *inner***")).toBe("outer inner");
+    expect(discussionPlainSummary(':codex-followup[**outer *inner***]{prompt="Run nested"}')).toBe(
+      "outer inner",
+    );
+    expect(discussionPlainSummary("[docs][ref]\n\n[ref]:\n  https://example.com")).toBe("docs");
+    expect(discussionPlainSummary("| a | b |\n| - | - |\n| 1 | 2 | 3 |")).toBe("a b 1 2");
+    expect(discussionPlainSummary("https://example.test/a*b*c")).toBe("https://example.test/a*b*c");
+    expect(discussionPlainSummary("<pre>\n```\nfoo\n```\n</pre>")).toBe("``` foo ```");
+
+    // HTML tree token separation, angle-bracket autolink entities, and URL-shaped link labels.
+    expect(discussionPlainSummary("<pre><b>foo</b><i>bar</i></pre>")).toBe("foo bar");
+    expect(discussionPlainSummary("<pre><code><b>foo</b><i>bar</i></code></pre>")).toBe("foobar");
+    expect(discussionPlainSummary("<div><b>foo</b><i>bar</i></div>")).toBe("foo bar");
+    expect(discussionPlainSummary("<span><b>foo</b><i>bar</i></span>")).toBe("foobar");
+    expect(discussionPlainSummary("a<pre><b>foo</b><i>bar</i></pre>b")).toBe("a foo bar b");
+    expect(
+      discussionPlainSummary(
+        '<a href="t3-thread://v1/thread-1"><b>t3-thread://v1/thread-1</b></a>',
+      ),
+    ).toBe("a thread");
+    expect(discussionPlainSummary("<https://example.test/a&amp;b>")).toBe(
+      "https://example.test/a&b",
+    );
+    expect(discussionPlainSummary("<https://example.test/a&lt;b&gt;c>")).toBe(
+      "https://example.test/a<b>c",
+    );
+    expect(discussionPlainSummary("<mailto:user+a&amp;b@example.test>")).toBe(
+      "mailto:user+a&b@example.test",
+    );
+    expect(discussionPlainSummary("<https://example.test/a\\*b>")).toBe(
+      "https://example.test/a\\*b",
+    );
+    expect(discussionPlainSummary("![<https://example.test/a&amp;b>](img.png)")).toBe(
+      "https://example.test/a&b",
+    );
+    expect(discussionPlainSummary("[https://example.test/_x_](https://other.test)")).toBe(
+      "https://example.test/x",
+    );
+    expect(discussionPlainSummary("[https://example.test/*x*](https://other.test)")).toBe(
+      "https://example.test/x",
+    );
+    expect(discussionPlainSummary("[www.example.test/_x_](https://other.test)")).toBe(
+      "www.example.test/x",
+    );
+    expect(discussionPlainSummary("[_user_@example.test](https://other.test)")).toBe(
+      "user@example.test",
+    );
+    expect(discussionPlainSummary("![https://example.test/_x_](img.png)")).toBe(
+      "https://example.test/x",
+    );
+    expect(discussionPlainSummary("[https://example.test/_x_][r]\n\n[r]: https://other.test")).toBe(
+      "https://example.test/x",
+    );
+    expect(discussionPlainSummary("![a<b>b</b>c](img.png)")).toBe("a<b>b</b>c");
+    expect(discussionPlainSummary("https://example.test/_x_ and _y_")).toBe(
+      "https://example.test/_x_ and y",
+    );
+    expect(discussionPlainSummary("[https://example.test/_x_]")).toBe("[https://example.test/x]");
+    expect(discussionPlainSummary("https://app.t3.codes/threads/env-1/thread-1;")).toBe(
+      "a thread;",
+    );
+    expect(discussionPlainSummary("ftp://example.test/_x_")).toBe("ftp://example.test/_x_");
+    expect(discussionPlainSummary("| a\\\\|b |\n| - | - |\n| 1 | 2 |")).toBe("a\\ b 1 2");
+
+    // Consistency across outline, in-page find, and quote previews.
+    const richReply =
+      'Check <t3-thread://v2/env-1/thread-1> &amp; :codex-file-citation{path="/repo/src/app.ts" line_range_start="12"} for issue #\n```sh\n> file\n```';
+    const expectedPlain = "Check a thread & app.ts for issue # > file";
+    expect(discussionPlainSummary(richReply)).toBe(expectedPlain);
+    expect(discussionQuotePreview({ text: richReply })).toBe(expectedPlain);
+
+    const baseInput = discussionInput(PROJ_A, SHA, "Review changes", "chat", [codex, agy], names)!;
+    const steps: WorkflowStep[] = [makeStep("reply-0-0-0", "t0-0", richReply)];
+    const timeline = discussionTimeline(
+      {
+        ...baseInput,
+        chat: { visibility: "public", recipients: [0], automatic: false, quotes: [] },
+      },
+      steps,
+    );
+    const outline = discussionOutlineTurns(timeline, steps, baseInput.participants);
+    expect(outline[0]?.replies[0]?.preview).toBe(expectedPlain);
+
+    const sources = discussionSources(timeline, baseInput.participants);
+    expect(
+      discussionFindResult(
+        timeline,
+        sources,
+        null,
+        baseInput.participants.length,
+        "a thread & app.ts",
+        steps,
+      ).matches,
+    ).toHaveLength(1);
+    expect(
+      discussionFindResult(
+        timeline,
+        sources,
+        null,
+        baseInput.participants.length,
+        "issue # > file",
+        steps,
+      ).matches,
+    ).toHaveLength(1);
+  });
+
+  it("derives timeline, views, branch context, outline turns, find matches, and collapsible state", () => {
+    const baseInput = discussionInput(
+      PROJ_A,
+      SHA,
+      "How should we structure SQLite WAL?",
+      "chat",
+      [codex, agy],
+      names,
+    )!;
+    const addedClaude = { name: "Claude", instanceId: claude.instanceId, model: claude.model };
+    const allMembers = [...baseInput.participants, addedClaude];
+    const allModels = allMembers.map(({ model }) => ({ model }));
+
+    const steps: WorkflowStep[] = [
+      makeStep("reply-0-0-0", "t0-0", "Use **SQLite** WAL mode"),
+      makeStep("reply-0-0-1", "t0-1", "Agree on WAL"),
+      makeStep("summary-0", "sum-0", {
+        instanceId: claude.instanceId,
+        model: claude.model,
+        headline: "Adopt SQLite WAL",
+        conclusions: [],
+        disagreements: [],
+        decisions: [],
+        markdown: "### Adopt SQLite WAL\n\nKeep single writer with **WAL**.",
+      }),
+      makeStep(discussionMemberStep(0), null, { _tag: "add", participant: addedClaude }),
+      makeStep("message-1", null, {
+        visibility: "independent",
+        recipients: [0, 1],
+        automatic: false,
+        quotes: [],
+        question: "Blind check",
+        models: allModels,
+        members: allMembers,
+      }),
+      makeStep("reply-1-0-0", "t1-0", "Codex private blind note"),
+      makeStep("reply-1-0-1", "t1-1", "AGY private blind note"),
+      makeStep("message-2", null, {
+        visibility: "single",
+        audience: [0],
+        recipients: [0],
+        automatic: false,
+        quotes: [],
+        question: "Private follow-up on WAL",
+        models: allModels,
+        members: allMembers,
+      }),
+      makeStep("reply-2-0-0", "t2-0", "Private WAL detail"),
+      makeStep("message-3", null, {
+        visibility: "public",
+        recipients: [0, 1, 2],
+        automatic: true,
+        followUps: 2,
+        quotes: [],
+        question: "Open floor synthesis",
+        models: allModels,
+        members: allMembers,
+      }),
+      makeStep("reply-3-0-0", "t3-0", "Codex synthesis"),
+      makeStep("reply-3-0-1", "t3-1", "AGY synthesis"),
+      makeStep("reply-3-0-2", "t3-2a", "Claude synthesis"),
+      makeStep("reply-3-1-2", "t3-2", "@Codex Claude follow-up"),
+    ];
+
+    const timeline = discussionTimeline(
+      {
+        ...baseInput,
+        chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+      },
+      steps,
+    );
+
+    expect(timeline).toHaveLength(4);
+    expect(timeline[3]?.replies.map((reply) => `${reply.name}:${reply.member}`)).toEqual([
+      "reply-3-0-0:0",
+      "reply-3-0-1:1",
+      "reply-3-0-2:2",
+      "reply-3-1-2:2",
+    ]);
+    expect(discussionViewItems(timeline, null, allMembers.length).map((t) => t.turn)).toEqual([
+      0, 1, 3,
+    ]);
+    expect(discussionViewItems(timeline, [0], allMembers.length).map((t) => t.turn)).toEqual([2]);
+    expect(discussionIndependentPriorRoundCount(timeline)).toBe(2);
+    expect(discussionBranchSummaries(timeline, allMembers.length)).toEqual([
+      { audience: [0], count: 1 },
+    ]);
+
+    const privateCtx = discussionBranchContext(timeline, [0]);
+    expect(privateCtx.map((item) => `${item.kind}:${item.turn}`)).toEqual([
+      "public:0",
+      "independent:1",
+      "public:3",
+    ]);
+    expect(privateCtx[1]?.replies.map((reply) => reply.member)).toEqual([0]);
+
+    expect(discussionReplyTo(timeline[3]!.replies[3]!, 1, timeline[3]!.replies, allMembers)).toBe(
+      "Codex",
+    );
+    expect(discussionReplyChainPreview(timeline[3]!.replies, allMembers)).toEqual([
+      "Codex",
+      "AGY",
+      "Claude",
+    ]);
+    expect(discussionDefaultSummaryMember(timeline[3]!, allMembers.length, new Set([2]))).toBe(1);
+    expect(independentTurnState(timeline[1]!.replies, 0, true).collapsed).toBe(true);
+
+    const summaryState = discussionTurnSummary(steps, 0);
+    expect(summaryState.status).toBe("completed");
+    expect(discussionSummaryMarkdown(summaryState.summary!)).toBe(
+      "### Adopt SQLite WAL\n\nKeep single writer with **WAL**.",
+    );
+
+    const serverProviders: ServerProvider[] = [
+      makeProvider(codex.instanceId, ProviderDriverKind.make("codex"), {
+        modelSlug: codex.model,
+        modelName: "GPT-5.4",
+        canCompact: true,
+      }),
+      makeProvider(agy.instanceId, ProviderDriverKind.make("antigravity"), {
+        modelSlug: agy.model,
+        modelName: "Gemini 4 Neon",
+      }),
+      makeProvider(claude.instanceId, ProviderDriverKind.make("claudeAgent"), {
+        modelSlug: claude.model,
+        modelName: "Claude Sonnet 4.6",
+      }),
+    ];
+    const attribution = resolveDiscussionSummaryAttribution(
+      summaryState.summary!,
+      allMembers,
+      serverProviders,
+    );
+    expect(attribution).toEqual({
+      label: "Claude Sonnet 4.6",
+      provider: serverProviders[2],
+      isDedicated: true,
+    });
+
+    const outline = discussionOutlineTurns(timeline, steps, allMembers);
+    expect(outline[0]?.summary).toEqual({ status: "completed", hasContent: true });
+    expect(outline[3]?.replies.at(-1)).toMatchObject({
+      memberName: "Claude",
+      replyTo: "Codex",
+      preview: "@Codex Claude follow-up",
+    });
+
+    const sources = discussionSources(timeline, allMembers);
+    const find = discussionFindResult(timeline, sources, null, allMembers.length, "WAL", steps);
+    expect(find.matches.some((match) => match.kind === "summary")).toBe(true);
+    expect(find.otherViews).toEqual([{ scope: "0", audience: [0], count: 2 }]);
+    expect(
+      discussionFindRevealTargets(find.matches.find((m) => m.kind === "reply")!),
+    ).toMatchObject({ expandProcessTurn: 0 });
+
+    const collapsible = discussionCollapsibleProcessState({
+      allTimeline: timeline,
+      memberCount: allMembers.length,
+      steps,
+      processOpenOverrides: new Map(),
+      latestAllTurn: 3,
+      runEnded: false,
+      runStatus: "waiting",
+    });
+    expect(collapsible).toEqual({ collapsibleTurns: [0, 3], expandedTurns: [3] });
+    const allCollapsed = setDiscussionProcessOverrides(
+      new Map(),
+      collapsible.collapsibleTurns,
+      false,
+    );
+    expect(
+      discussionCollapsibleProcessState({
+        allTimeline: timeline,
+        memberCount: allMembers.length,
+        steps,
+        processOpenOverrides: allCollapsed,
+        latestAllTurn: 3,
+        runEnded: false,
+        runStatus: "waiting",
+      }).expandedTurns,
+    ).toEqual([]);
+
+    const activeMembers = discussionActiveMemberSummaries({
+      allTimeline: timeline,
+      audience: [0],
+      participants: allMembers,
+      selections: [codex, agy, claude],
+      discussionEnvironmentId: ENV_LOCAL,
+      runActive: true,
+    });
+    expect(activeMembers[0]?.threadRef?.threadId).toBe(ThreadId.make("t2-0"));
+    expect(
+      discussionCompactMemberTarget({
+        scopedTimeline: discussionViewItems(timeline, [0], allMembers.length),
+        allTimeline: timeline,
+        participants: allMembers,
+        selections: [codex, agy, claude],
+        discussionEnvironmentId: ENV_LOCAL,
+        runActive: true,
+        memberIndex: 0,
+      })?.threadRef?.threadId,
+    ).toBe(ThreadId.make("t2-0"));
+    expect(
+      discussionCompactableMembers({
+        members: activeMembers,
+        providers: serverProviders,
+        operableEnvironments: new Set([ENV_LOCAL]),
+      }).map((member) => member.index),
+    ).toEqual([0]);
+    expect(discussionRunningScopes(timeline, allMembers.length, true)).toEqual(new Set());
+  });
+
+  it("handles quotes, shares, queued messages, slash commands, and scroll helpers", () => {
+    const q1 = createDiscussionDraftQuote({
+      sourceId: "reply-0-0-0",
+      author: "Codex",
+      text: "  Keep writes serialized  ",
+    })!;
+    const quotes = appendDiscussionDraftQuotes([], [q1, q1]);
+    expect(quotes).toHaveLength(1);
+    expect(MAX_DISCUSSION_DRAFT_QUOTES).toBe(10);
+    expect(discussionQuotePreview({ text: "**Bold** `code`" })).toBe("Bold code");
+    expect(formatDiscussionQuotedSourcesQuestion("What about reads?", quotes)).toBe(
+      "> Codex:\n> Keep writes serialized\n\nWhat about reads?",
+    );
+    expect(removeDiscussionDraftQuote(quotes, q1.id)).toEqual([]);
+
+    const contextId = toKindScopedComposerContextId("response", "m1");
+    const inlineRef = formatComposerContextReference({
+      kind: "response",
+      contextId,
+      label: "Quoted snippet",
+    });
+    expect(
+      formatDiscussionReplyToQuestion(`${inlineRef} Follow up`, {
+        contextId,
+        label: "Quoted snippet",
+        citation: {
+          version: 1,
+          environmentId: ENV_LOCAL,
+          threadId: ThreadId.make("t1"),
+          messageId: MessageId.make("m1"),
+          text: "Original reply",
+          start: 0,
+          end: 14,
+          prefix: "",
+          suffix: "",
+        },
+      }),
+    ).toBe("> Original reply\n\nFollow up");
+
+    expect(
+      shareSelection(
+        [
+          { id: "message-0", turn: 0, scope: "0", author: null, text: "q", files: [], context: [] },
+          {
+            id: "reply-0-0-0",
+            turn: 0,
+            scope: "0",
+            author: "Codex",
+            text: "a",
+            files: [],
+            context: [],
+          },
+        ],
+        {
+          id: "reply-0-0-0",
+          turn: 0,
+          scope: "0",
+          author: "Codex",
+          text: "a",
+          files: [],
+          context: [],
+        },
+        "pair",
+      ),
+    ).toEqual(["message-0", "reply-0-0-0"]);
+
+    expect(
+      discussionSendActionMode({ canStop: true, hasQueued: false, interruptRequested: false }),
+    ).toBe("queue");
+    expect(
+      formatDiscussionQueuedScope({ visibility: "single", recipients: [1] }, [
+        { name: "Codex" },
+        { name: "AGY" },
+      ]),
+    ).toBe("Queued · Private chat with AGY");
+    expect(
+      discussionQueuedSummary({
+        question: ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
+        shares: ["reply-0-0-0"],
+      }),
+    ).toBe("Shared messages");
+
+    const queuedMessage: DiscussionMessage = {
+      visibility: "group",
+      audience: [0, 1],
+      recipients: [0, 1],
+      automatic: false,
+      quotes: [],
+      question: "Group follow-up",
+      models: [{ model: codex.model }, { model: agy.model }],
+      shares: ["reply-0-0-0"],
+    };
+    expect(
+      discussionQueuedCancelDraftRestore({
+        queued: queuedMessage,
+        memberCount: 3,
+        targetPrompt: "",
+      }),
+    ).toEqual({
+      scope: "0,1",
+      prompt: "Group follow-up",
+      shares: ["reply-0-0-0"],
+      shareOnly: false,
+    });
+
+    expect(
+      discussionUnsupportedSlashCommand({
+        question: "/compact",
+        allowUsageLimits: false,
+        allowSideChat: true,
+        allowCompact: true,
+      }),
+    ).toBe(false);
+    expect(
+      discussionUnsupportedSlashCommand({
+        question: "/clear",
+        allowUsageLimits: true,
+        allowSideChat: true,
+        allowCompact: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldShowDiscussionScrollToBottom({
+        scrollHeight: 1000,
+        scrollTop: 400,
+        clientHeight: 420,
+        following: false,
+      }),
+    ).toBe(true);
+    expect(
+      discussionVisibleTurnFromRects(100, [
+        { turn: 0, top: 80, bottom: 260 },
+        { turn: 1, top: 280, bottom: 520 },
+      ]),
+    ).toBe(0);
+    expect(parseDiscussionSearchParam("new")).toEqual({ kind: "new" });
+    expect(parseDiscussionSearchParam("run-42")).toEqual({ kind: "run", runId: "run-42" });
+  });
+
+  it("collects, partitions, searches, builds menus, and filters scratch/eligible projects for sidebar discussions", () => {
+    const pinnedRun = makeRun("run-pin", {
+      title: "Architecture review",
+      updatedAt: "2026-06-01T12:00:00.000Z",
+      tags: [discussionProjectTag(PROJ_A), DISCUSSION_PINNED_TAG],
+    });
+    const activeRun = makeRun("run-active", {
+      title: "SQLite WAL",
+      status: "running",
+      updatedAt: "2026-06-01T11:00:00.000Z",
+      tags: [discussionProjectTag(PROJ_B)],
+    });
+    const archivedRun = makeRun("run-archived", {
+      title: "Old review",
+      updatedAt: "2026-06-01T09:00:00.000Z",
+      tags: [discussionProjectTag(PROJ_A), DISCUSSION_ARCHIVED_TAG],
+    });
+
+    const collected = collectSidebarDiscussions({
+      runsByEnvironment: [[ENV_LOCAL, [archivedRun, activeRun, pinnedRun]]],
+    });
+    expect(collected.map((item) => item.run.runId)).toEqual([
+      "run-pin",
+      "run-active",
+      "run-archived",
+    ]);
+    expect(discussionLifecycleStatus(activeRun)).toBe("running");
+    expect(discussionLifecycleStatus(archivedRun)).toBe("archived");
+
+    const partitioned = partitionSidebarDiscussionGroups(collected);
+    expect(partitioned.pinned.map((d) => d.run.runId)).toEqual(["run-pin"]);
+    expect(partitioned.active.map((d) => d.run.runId)).toEqual(["run-active"]);
+    expect(partitioned.archived.map((d) => d.run.runId)).toEqual(["run-archived"]);
+    expect(
+      visibleArchivedSidebarDiscussions({
+        archivedDiscussions: partitioned.archived,
+        activeDiscussionKey: sidebarDiscussionKey(ENV_LOCAL, "run-archived"),
+        archivedShelfExpanded: false,
+      }).map((d) => d.run.runId),
+    ).toEqual(["run-archived"]);
+
+    expect(
+      buildSidebarDiscussionMenuItems({
+        status: "running",
+        isPinned: false,
+        canUpdate: true,
+        confirmsDelete: true,
+      }).map((item) => item.id),
+    ).toEqual(["open-discussion", "open-run", "pin", "rename", "archive", "delete"]);
+    expect(
+      buildSidebarDiscussionMenuItems({
+        status: "ended",
+        isPinned: false,
+        canUpdate: true,
+        confirmsDelete: true,
+      }).map((item) => item.id),
+    ).toEqual(["open-discussion", "open-run", "rename", "reopen", "delete"]);
+    expect(
+      buildSidebarDiscussionMenuItems({
+        status: "ended",
+        isPinned: false,
+        canUpdate: true,
+        confirmsDelete: true,
+        canReopen: false,
+      }),
+    ).toEqual([
+      { id: "open-discussion", label: "Open discussion" },
+      { id: "open-run", label: "Open run" },
+      { id: "rename", label: "Rename…", separatorBefore: true },
+      { id: "delete", label: "Delete…", destructive: true, separatorBefore: true },
+    ]);
+    expect(
+      buildSidebarDiscussionMenuItems({
+        status: "ended",
+        isPinned: false,
+        canUpdate: true,
+        confirmsDelete: false,
+        canReopen: false,
+        fromSearch: true,
+      }),
+    ).toEqual([
+      { id: "open-discussion", label: "Open discussion" },
+      { id: "open-run", label: "Open run" },
+      { id: "delete", label: "Delete", destructive: true, separatorBefore: true },
+    ]);
+
+    const searchHits = searchSidebarDiscussions(collected, "SQLite");
+    expect(searchHits.map((hit) => hit.discussion.run.runId)).toEqual(["run-active"]);
+    expect(
+      mergeSidebarSearchResults({
+        threadTitleResults: [{ id: "t-1" }],
+        threadContentResults: [],
+        discussionResults: searchHits,
+        threadKeyOf: (thread) => `thread:${thread.id}`,
+      }).map((entry) => entry.key),
+    ).toEqual(["thread:t-1", sidebarDiscussionKey(ENV_LOCAL, "run-active")]);
+
+    const grouped = groupSidebarProjectEntries({
+      groups: [
+        {
+          id: "g-a",
+          memberProjectRefs: [{ environmentId: ENV_LOCAL, projectId: PROJ_A }],
+        },
+      ],
+      threads: [],
+      discussions: collected,
+      keepEmpty: () => false,
+      getThreadSortMs: () => 0,
+    });
+    expect(grouped).toHaveLength(1);
+    expect(grouped[0]?.entries).toHaveLength(2);
+
+    const scratchProject = makeProject(PROJ_SCRATCH, {
+      title: "No project",
+      workspaceRoot: "/tmp/old-scratch",
+      repositoryIdentity: null,
+    });
+    const projectA = makeProject(PROJ_A, { title: "Alpha" });
+    const projectB = makeProject(PROJ_B, { title: "Beta" });
+    const remoteDisabled = makeProject(ProjectId.make("proj-remote"), {
+      environmentId: ENV_REMOTE,
+      title: "Remote",
+    });
+
+    expect(isScratchDiscussionProject(scratchProject, "/tmp/new-scratch")).toBe(true);
+    expect(isScratchDiscussionProject(projectA, "/tmp/new-scratch")).toBe(false);
+
+    const eligible = resolveNewDiscussionProjects({
+      projects: [scratchProject, projectA, projectB, remoteDisabled],
+      projectGroups: [{ members: [{ project: projectB }] }],
+      serverConfigs: new Map([
+        [
+          ENV_LOCAL,
+          { scratchWorkspaceRoot: "/tmp/new-scratch", settings: { workflowsEnabled: true } },
+        ],
+        [ENV_REMOTE, { scratchWorkspaceRoot: null, settings: { workflowsEnabled: false } }],
+      ]),
+      preferredProjectRef: { environmentId: ENV_LOCAL, projectId: PROJ_A },
+    });
+    expect(eligible.map((option) => option.project.id)).toEqual([PROJ_A, PROJ_B]);
+  });
+
+  it("resolves historical message audience consistently across roster removal, restoration, addition, explicit public, and all-member independent turns", () => {
+    const baseInput = discussionInput(
+      PROJ_A,
+      SHA,
+      "Initial 3-member prompt",
+      "chat",
+      [codex, agy, claude],
+      names,
+    )!;
+    const fourthMember = {
+      name: "Codex (2)",
+      instanceId: codex.instanceId,
+      model: "o3",
+    };
+    const models3 = baseInput.participants.map(({ model }) => ({ model }));
+    const expandedParticipants = [...baseInput.participants, fourthMember];
+    const models4 = expandedParticipants.map(({ model }) => ({ model }));
+
+    const steps: WorkflowStep[] = [
+      makeStep("reply-0-0-0", "t0-0", "Initial Codex"),
+      makeStep(discussionMemberStep(0), null, { _tag: "remove", member: 2 }),
+      // Repro 1: 3-member room with member 2 removed, group [0, 1] with omitted audience
+      makeStep("message-1", null, {
+        visibility: "group",
+        recipients: [0, 1],
+        automatic: false,
+        quotes: [],
+        question: "Private group while Claude is removed",
+        models: models3,
+        removedMembers: [2],
+      }),
+      makeStep("reply-1-0-0", "t1-0", "Group Codex"),
+      makeStep("reply-1-0-1", "t1-1", "Group AGY", { status: "running" }),
+      // Restore member 2 and add member 3
+      makeStep(discussionMemberStep(1), null, { _tag: "restore", member: 2 }),
+      makeStep(discussionMemberStep(2), null, { _tag: "add", participant: fourthMember }),
+      // Repro 3: explicit all-member independent turn stays visible in Main
+      makeStep("message-2", null, {
+        visibility: "independent",
+        audience: [0, 1, 2, 3],
+        recipients: [0, 1, 2, 3],
+        automatic: false,
+        quotes: [],
+        question: "All-member independent turn",
+        models: models4,
+        members: expandedParticipants,
+      }),
+      makeStep("reply-2-0-0", "t2-0", "Independent Codex"),
+    ];
+
+    const timeline = discussionTimeline(
+      {
+        ...baseInput,
+        chat: { visibility: "public", recipients: [0, 1, 2], automatic: false, quotes: [] },
+      },
+      steps,
+    );
+
+    // Repro 1: historical group stays [0, 1] whether evaluated with 3, 4, or omitted fallback count.
+    expect(discussionMessageAudience(timeline[1]!.message)).toEqual([0, 1]);
+    expect(discussionMessageAudience(timeline[1]!.message, 3)).toEqual([0, 1]);
+    expect(discussionMessageAudience(timeline[1]!.message, 4)).toEqual([0, 1]);
+    expect(discussionBranchSummaries(timeline, 4)).toEqual([{ audience: [0, 1], count: 1 }]);
+    expect(discussionViewItems(timeline, [0, 1], 4).map((t) => t.turn)).toEqual([1]);
+    expect(discussionViewItems(timeline, [0, 1, 3], 4).map((t) => t.turn)).toEqual([]);
+    expect(discussionRunningScopes(timeline, 4, true)).toEqual(new Set(["0,1"]));
+    expect(discussionDefaultSummaryMember(timeline[1]!, 4)).toBe(0);
+    expect(discussionBranchContext(timeline, [0, 1]).map((item) => item.turn)).toEqual([0]);
+
+    // Repro 3: explicit all-member independent turn stays in Main (never lost from Main & branches).
+    expect(discussionMessageAudience(timeline[2]!.message, 4)).toBeNull();
+    expect(discussionViewItems(timeline, null, 4).map((t) => t.turn)).toEqual([0, 2]);
+    expect(
+      discussionOutlineTurns(timeline, steps, expandedParticipants).map((t) => t.audience),
+    ).toEqual([null, [0, 1], null]);
+
+    // Repro 2: 2-member room with explicit visibility "public" and audience [0, 1] stays public (null).
+    const explicitPublic: DiscussionMessage = {
+      visibility: "public",
+      audience: [0, 1],
+      recipients: [0, 1],
+      automatic: false,
+      quotes: [],
+      question: "Two-member explicit public",
+      models: [{ model: codex.model }, { model: agy.model }],
+    };
+    expect(discussionMessageAudience(explicitPublic)).toBeNull();
+    expect(discussionMessageAudience(explicitPublic, 2)).toBeNull();
+    expect(discussionMessageAudience(explicitPublic, 3)).toBeNull();
+
+    // Find & sources keep historical group scoped to "0,1" instead of expanding to "0,1,3".
+    const sources = discussionSources(timeline, expandedParticipants);
+    const find = discussionFindResult(timeline, sources, null, 4, "Group Codex", steps);
+    expect(find.matches).toEqual([]);
+    expect(find.otherViews).toEqual([{ scope: "0,1", audience: [0, 1], count: 1 }]);
+
+    // Queued draft cancel restore preserves historical group scope [0, 1] after member addition.
+    expect(
+      discussionQueuedCancelDraftRestore({
+        queued: timeline[1]!.message,
+        memberCount: 4,
+        targetPrompt: "",
+      }).scope,
+    ).toBe("0,1");
+  });
+});

@@ -1,3 +1,4 @@
+import { StackActions, useNavigation } from "@react-navigation/native";
 import { useGT, useMessages } from "gt-react-native";
 import { useAtomValue } from "@effect/atom-react";
 import { useState } from "react";
@@ -56,6 +57,7 @@ export function ThreadHeader(props: {
 }) {
   const gt = useGT();
   const m = useMessages();
+  const navigation = useNavigation();
   const goBack = useWorkspaceBackNavigation();
   const { toggleAuxiliaryPane } = useAdaptiveWorkspaceLayout();
   const { panes } = useWorkspacePaneState();
@@ -127,6 +129,27 @@ export function ThreadHeader(props: {
       disabled: !props.gitControls.canOpenFiles,
       separateBackground: false,
       onPress: filesVisible ? toggleAuxiliaryPane : props.onOpenFilesInspector,
+    });
+  }
+  if (serverConfig?.settings.workflowsEnabled === true && props.thread && !props.draft) {
+    const sourceThread = props.thread;
+    const headSha = props.gitControls.gitStatus?.headSha ?? undefined;
+    actions.push({
+      accessibilityLabel: gt({ context: "verb, start a multi-agent discussion" })`Discuss`,
+      icon: "bubble.left.and.bubble.right",
+      disabled: !canOperate,
+      separateBackground: false,
+      onPress: () => {
+        navigation.dispatch(
+          StackActions.push("Discussion", {
+            environmentId: String(sourceThread.environmentId),
+            mode: "new",
+            projectId: String(sourceThread.projectId),
+            ...(headSha ? { baseRef: headSha } : {}),
+            sourceThreadId: String(sourceThread.id),
+          }),
+        );
+      },
     });
   }
   if (props.cwd && serverConfig?.availableEditors.includes("devin")) {

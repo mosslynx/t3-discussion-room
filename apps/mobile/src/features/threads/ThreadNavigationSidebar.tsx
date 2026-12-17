@@ -23,7 +23,7 @@ import type { LegendListRef } from "@legendapp/list/react-native";
 import { AnimatedLegendList } from "@legendapp/list/reanimated";
 import { THREAD_LIST_ROW_LAYOUT } from "./threadListAnimations";
 import { useAtomValue } from "@effect/atom-react";
-import { use, useMemo, useRef, useState } from "react";
+import { use, useMemo, useRef, useState, type ReactNode } from "react";
 import { Platform, StyleSheet, View } from "react-native";
 import { GestureDetector, useNativeGesture } from "react-native-gesture-handler";
 import type { SwipeableMethods } from "react-native-gesture-handler/ReanimatedSwipeable";
@@ -146,6 +146,7 @@ interface ThreadNavigationSidebarProps {
   ) => void;
   readonly onRequestVisibility: () => void;
   readonly searchQuery: string;
+  readonly topSlot?: ReactNode;
 }
 
 export function ThreadNavigationSidebar(props: ThreadNavigationSidebarProps) {
@@ -871,6 +872,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
                 scrollEventThrottle={16}
                 showsVerticalScrollIndicator={false}
                 style={styles.threadList}
+                ListHeaderComponent={props.topSlot ? <>{props.topSlot}</> : undefined}
                 ListEmptyComponent={listEmpty}
               />
             </GestureDetector>
@@ -901,6 +903,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
           overflow: "hidden",
         }}
       >
+        {props.topSlot}
         {listItems.length === 0 ? (
           <View className="flex-1 items-center justify-center">{listEmpty}</View>
         ) : (

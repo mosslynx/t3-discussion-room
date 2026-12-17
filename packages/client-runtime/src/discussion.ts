@@ -1,0 +1,4495 @@
+import { mSource, msg } from "gt-i18n";
+import type { M } from "gt-i18n";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import {
+  DISCUSSION_FOLLOW_UPS,
+  DISCUSSION_PASS,
+  DISCUSSION_WORKFLOW,
+  DiscussionMessage,
+  DiscussionRoundSummary,
+  EnvironmentId,
+  ProjectId,
+  ThreadId,
+  discussionAudienceOf,
+  discussionMessageStep,
+  discussionProjectTag,
+  discussionReplyStep,
+  discussionScope,
+  discussionSummaryStep,
+  isDiscussionArchived,
+  isDiscussionPinned,
+  resolveDiscussionRoster,
+  type ComposerContextRecord,
+  type ContextMenuItem,
+  type DiscussionInput,
+  type ModelSelection,
+  type ProviderDriverKind,
+  type ProviderInstanceId,
+  type ResponseContextRecord,
+  type RuntimeMode,
+  type ScopedProjectRef,
+  type ServerProvider,
+  type ServerProviderModel,
+  type ServerProviderState,
+  type WorkflowRun,
+  type WorkflowStep,
+} from "@t3tools/contracts";
+import { renderCodexDirectivesForCopy } from "@t3tools/shared/codexMarkdownDirectives";
+import {
+  collectComposerContextReferences,
+  isAttachmentOnlyBootstrapPrompt,
+  replaceComposerContextReferences,
+} from "@t3tools/shared/composerContextReferences";
+import { composerFileLinksToPlainText } from "@t3tools/shared/composerInlineTokens";
+import { parseSideChatCommand } from "@t3tools/shared/composerTrigger";
+import {
+  decodeMarkdownString,
+  markdownLinkDestinationScanner,
+  scriptPunctuationAfterAscii,
+  UNFINISHED_DRIVE_PATH,
+} from "@t3tools/shared/markdownLinks";
+import { foldSearchQuery, foldWords } from "@t3tools/shared/paletteSearch";
+import { foldLatinDiacritics } from "@t3tools/shared/path";
+import { parseThreadLinkHref } from "@t3tools/shared/threadLinks";
+import { countThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
+import { isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
+
+import { scopeProjectRef } from "./environment/scoped.ts";
+import type { EnvironmentProject } from "./state/models.ts";
+import { SCRATCH_PROJECT_TITLE } from "./state/projectGrouping.ts";
+import { isScratchProject } from "./state/projects.ts";
+import { workflowAnswer } from "./workflows.ts";
+
+export function toggleDiscussionModel(
+  selections: ReadonlyArray<ModelSelection>,
+  pick: ModelSelection,
+) {
+  const rest = selections.filter(
+    ({ instanceId, model }) => instanceId !== pick.instanceId || model !== pick.model,
+  );
+  return rest.length === selections.length ? [...selections, pick] : rest;
+}
+
+export function discussionInput(
+  project: string,
+  baseRef: string | null,
+  question: string,
+  mode: DiscussionInput["mode"],
+  selections: ReadonlyArray<ModelSelection>,
+  names: ReadonlyMap<string, string>,
+  runtimeMode?: RuntimeMode,
+  summaryModel?: ModelSelection | null,
+): DiscussionInput | null {
+  if (!baseRef || !question.trim() || selections.length < 2) return null;
+  const participants = discussionMembers(selections, names);
+  if (participants.length !== selections.length) return null;
+  const normalizedSummaryModel =
+    summaryModel && summaryModel.model.trim()
+      ? {
+          instanceId: summaryModel.instanceId,
+          model: summaryModel.model.trim(),
+          ...(summaryModel.options?.length ? { options: summaryModel.options } : {}),
+        }
+      : undefined;
+  return {
+    project,
+    baseRef,
+    question,
+    mode,
+    ...(runtimeMode !== undefined ? { runtimeMode } : {}),
+    ...(normalizedSummaryModel ? { summaryModel: normalizedSummaryModel } : {}),
+    participants:
+      mode === "chat"
+        ? participants
+        : participants.map(({ name, instanceId, model }) => ({ name, instanceId, model })),
+  };
+}
+
+export function nextDiscussionMemberName(
+  existingMembers: ReadonlyArray<{ readonly name: string }>,
+  instanceId: string,
+  names: ReadonlyMap<string, string>,
+): string {
+  const base = names.get(instanceId)?.trim() || instanceId;
+  const used = new Set(existingMembers.map((member) => member.name.trim().toLowerCase()));
+  let candidate = base;
+  for (let n = 2; used.has(candidate.toLowerCase()); n += 1) {
+    candidate = `${base} (${n})`;
+  }
+  return candidate;
+}
+
+export function discussionMembers(
+  selections: ReadonlyArray<ModelSelection>,
+  names: ReadonlyMap<string, string>,
+) {
+  const participants = [];
+  const used = new Set<string>();
+  for (const { instanceId, model, options } of selections) {
+    const label = names.get(instanceId)?.trim();
+    if (!label || !model.trim()) return [];
+    let name = label;
+    for (let n = 2; used.has(name.toLowerCase()); n++) name = `${label} (${n})`;
+    used.add(name.toLowerCase());
+    participants.push({ name, instanceId, model, ...(options ? { options } : {}) });
+  }
+  return participants;
+}
+
+const NUMBERED_MEMBER_NAME_SUFFIX = / \(\d+\)$/;
+const FOLLOWING_NUMBERED_MEMBER_SUFFIX = /^ \(\d+\)/;
+
+function hasFollowingNumberedMemberSuffix(name: string, remainder: string): boolean {
+  return (
+    !NUMBERED_MEMBER_NAME_SUFFIX.test(name) && FOLLOWING_NUMBERED_MEMBER_SUFFIX.test(remainder)
+  );
+}
+
+// Mentions route the message without rewriting the user's text. A typo must not broadcast it.
+export function discussionMentions(
+  question: string,
+  participants: DiscussionInput["participants"],
+) {
+  const names = participants
+    .map(({ name }, index) => ({ name, index }))
+    .sort((a, b) => b.name.length - a.name.length);
+  let rest = question.trimStart();
+  const recipients = new Set<number>();
+  while (rest.startsWith("@")) {
+    const match = names.find(
+      ({ name }) =>
+        rest.slice(1, name.length + 1).toLowerCase() === name.toLowerCase() &&
+        (!rest[name.length + 1] || /[\s,:，：]/.test(rest[name.length + 1]!)) &&
+        !hasFollowingNumberedMemberSuffix(name, rest.slice(name.length + 1)),
+    );
+    if (!match) return null;
+    recipients.add(match.index);
+    rest = rest.slice(match.name.length + 1).replace(/^[\s,:，：]+/, "");
+  }
+  return [...recipients];
+}
+
+export function isTypingLeadingDiscussionMention(
+  question: string,
+  members: ReadonlyArray<{ readonly name: string }>,
+  activeEligible: ReadonlyArray<number>,
+): boolean {
+  const names = members
+    .map(({ name }) => name)
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  let rest = question.trimStart();
+  while (rest.startsWith("@")) {
+    const match = names.find(
+      (name) =>
+        rest.slice(1, name.length + 1).toLowerCase() === name.toLowerCase() &&
+        (!rest[name.length + 1] || /[\s,:，：]/.test(rest[name.length + 1]!)) &&
+        !hasFollowingNumberedMemberSuffix(name, rest.slice(name.length + 1)),
+    );
+    if (!match) break;
+    rest = rest.slice(match.length + 1).replace(/^[\s,:，：]+/, "");
+  }
+  if (!rest.startsWith("@") || /[\r\n]/.test(rest)) return false;
+  const query = rest.slice(1).toLowerCase();
+  if (query === "") return true;
+  const hasWhitespace = /\s/.test(query);
+  return activeEligible.some((index) => {
+    const memberName = (members[index]?.name ?? "").toLowerCase();
+    if (!memberName) return false;
+    return hasWhitespace ? memberName.startsWith(query) : memberName.includes(query);
+  });
+}
+
+export function discussionMentionedSkills(
+  question: string,
+  skills: ReadonlyArray<{ name: string }>,
+) {
+  return skills.filter(({ name }) => {
+    const escapedName = escapeRegexLiteral(name);
+    return new RegExp(`(^|[^A-Za-z0-9_-])\\$${escapedName}(?=$|[^A-Za-z0-9_-])`).test(question);
+  });
+}
+
+export function discussionTurnItems<
+  T extends { item: { threadId: string; runId: string | null; type: string } },
+>(rows: readonly T[], threadId: string, turnId: string) {
+  return rows.filter(
+    ({ item }) =>
+      item.threadId === threadId && item.runId === turnId && item.type !== "user_message",
+  );
+}
+
+export function discussionStreamText(text: string) {
+  return DISCUSSION_PASS.startsWith(text.trim()) ? "" : text;
+}
+
+function escapeRegexLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isEscapedAt(text: string, index: number): boolean {
+  let slashes = 0;
+  while (index - 1 - slashes >= 0 && text[index - 1 - slashes] === "\\") slashes += 1;
+  return slashes % 2 === 1;
+}
+
+function decodeHtmlEntitiesOnly(value: string): string {
+  if (!value.includes("&")) return value;
+  return value.replace(/&(?:#(?:\d{1,7}|[xX][\da-fA-F]{1,6})|[\da-zA-Z]{1,31});/g, (entity) =>
+    decodeMarkdownString(entity),
+  );
+}
+
+function decodeMarkdownEscapesAndEntities(text: string): string {
+  if (!text.includes("\\") && !text.includes("&")) return text;
+  return text.replace(
+    /\\([!-/:-@[-`{-~])|&(?:#(?:\d{1,7}|[xX][\da-fA-F]{1,6})|[\da-zA-Z]{1,31});/g,
+    (match, escaped: string | undefined, offset: number, source: string) => {
+      if (escaped !== undefined) {
+        const wordStart =
+          Math.max(
+            source.lastIndexOf(" ", offset),
+            source.lastIndexOf("\t", offset),
+            source.lastIndexOf("\n", offset),
+          ) + 1;
+        if (UNFINISHED_DRIVE_PATH.test(source.slice(wordStart, offset))) {
+          return match;
+        }
+        return escaped;
+      }
+      return decodeMarkdownString(match);
+    },
+  );
+}
+
+function renderDiscussionCodexDirectives(markdown: string): string {
+  if (!markdown.includes(":codex-followup")) {
+    return renderCodexDirectivesForCopy(markdown);
+  }
+  let rendered = markdown;
+  for (let pass = 0; pass < 4; pass += 1) {
+    const next = renderCodexDirectivesForCopy(rendered);
+    if (next === rendered) break;
+    rendered = next;
+  }
+  return rendered;
+}
+
+function normalizeReferenceLabel(label: string): string {
+  return label.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function expandMarkdownTabs(line: string): string {
+  if (!line.includes("\t")) return line;
+  let column = 0;
+  return line.replace(/\t|[^\t]+/g, (part) => {
+    if (part !== "\t") {
+      column += part.length;
+      return part;
+    }
+    const width = 4 - (column % 4);
+    column += width;
+    return " ".repeat(width);
+  });
+}
+
+interface InlineSlot {
+  readonly value: string;
+  readonly leftBoundary: string;
+  readonly rightBoundary: string;
+  readonly rawSource?: string;
+}
+
+type ScannedHtmlToken =
+  | { readonly kind: "skip"; readonly end: number }
+  | {
+      readonly kind: "tag";
+      readonly end: number;
+      readonly closing: boolean;
+      readonly tagName: string;
+      readonly rawTagName: string;
+      readonly attrs: string;
+      readonly selfClosing: boolean;
+      readonly raw: string;
+    };
+
+type HtmlTreeTextNode = { readonly type: "text"; value: string };
+type HtmlTreeElementNode = {
+  readonly type: "element";
+  readonly tagName: string;
+  readonly alt?: string;
+  children: HtmlTreeNode[];
+};
+type HtmlTreeRootNode = { readonly type: "root"; children: HtmlTreeNode[] };
+type HtmlTreeNode = HtmlTreeTextNode | HtmlTreeElementNode;
+type HtmlTreeContainer = HtmlTreeRootNode | HtmlTreeElementNode;
+
+const HTML_HEADING_TAG = /^h[1-6]$/;
+const HTML_ATTR_SCAN =
+  /([^\t\n\f\r "'>/=]+)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:"([^"]*)"|'([^']*)'|([^\t\n\f\r "'<>`]+)))?/g;
+
+const INLINE_HTML_PARENTS = new Set([
+  "p",
+  "li",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "td",
+  "th",
+  "em",
+  "strong",
+  "del",
+  "a",
+  "code",
+  "span",
+  "sup",
+  "sub",
+  "b",
+  "i",
+  "s",
+  "strike",
+  "ins",
+  "kbd",
+  "q",
+  "samp",
+  "tt",
+  "var",
+  "summary",
+  "dt",
+  "dd",
+  "u",
+  "mark",
+  "small",
+  "big",
+  "abbr",
+  "cite",
+  "dfn",
+  "font",
+  "time",
+]);
+
+const BLOCK_HTML_CHILDREN = new Set([
+  "p",
+  "div",
+  "pre",
+  "blockquote",
+  "ul",
+  "ol",
+  "dl",
+  "table",
+  "details",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+]);
+
+const VOID_HTML_TAGS = new Set(
+  "area base br col embed hr img input link meta source track wbr".split(" "),
+);
+
+const CLOSES_PARAGRAPH_HTML_TAGS = new Set(
+  "address article aside blockquote center details dialog dir div dl fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr li listing main menu nav ol p plaintext pre search section summary table ul xmp dd dt".split(
+    " ",
+  ),
+);
+
+const PARAGRAPH_SCOPE_HTML_TAGS = new Set([
+  "applet",
+  "caption",
+  "table",
+  "td",
+  "th",
+  "marquee",
+  "object",
+  "template",
+  "button",
+]);
+
+const LIST_ITEM_SCOPE_HTML_TAGS = new Set(
+  "applet area article aside base basefont bgsound blockquote body br button caption center col colgroup dd details dir dl dt embed fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hgroup hr html iframe img input li link listing main marquee menu meta nav noembed noframes noscript object ol param plaintext pre script search section select source style summary table tbody td template textarea tfoot th thead title tr track ul wbr xmp".split(
+    " ",
+  ),
+);
+
+const RUBY_PARTS_HTML_TAGS = new Set(["rb", "rp", "rt", "rtc"]);
+const RUBY_READINGS_HTML_TAGS = new Set(["rb", "rp", "rt"]);
+const TABLE_SCOPE_HTML_TAGS = new Set(["table", "tbody", "thead", "tfoot", "tr"]);
+const TABLE_SECTIONS_HTML_TAGS = new Set(["thead", "tbody", "tfoot"]);
+const TABLE_PARTS_HTML_TAGS = new Set("caption col colgroup tbody td tfoot th thead tr".split(" "));
+
+function isHtmlSpace(ch: string | undefined): boolean {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
+}
+
+function isAsciiLetter(ch: string | undefined): boolean {
+  if (ch === undefined) return false;
+  const code = ch.charCodeAt(0);
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isHtmlTagNameChar(ch: string | undefined, lenient: boolean): boolean {
+  if (ch === undefined) return false;
+  const code = ch.charCodeAt(0);
+  if (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) ||
+    ch === "-"
+  ) {
+    return true;
+  }
+  return lenient && (ch === "_" || ch === ":");
+}
+
+function scanHtmlTagAt(source: string, start: number, lenient: boolean): ScannedHtmlToken | null {
+  if (source[start] !== "<") return null;
+  if (source.startsWith("<!--", start)) {
+    if (source[start + 4] === ">") return { kind: "skip", end: start + 5 };
+    if (source.startsWith("->", start + 4)) return { kind: "skip", end: start + 6 };
+    const close = source.indexOf("-->", start + 4);
+    return close >= 0 ? { kind: "skip", end: close + 3 } : null;
+  }
+  if (source.startsWith("<?", start)) {
+    const close = source.indexOf("?>", start + 2);
+    return close >= 0 ? { kind: "skip", end: close + 2 } : null;
+  }
+  if (source.startsWith("<![CDATA[", start)) {
+    const close = source.indexOf("]]>", start + 9);
+    return close >= 0 ? { kind: "skip", end: close + 3 } : null;
+  }
+  if (source[start + 1] === "!") {
+    if (!lenient && !isAsciiLetter(source[start + 2])) return null;
+    const close = source.indexOf(">", start + 2);
+    return close >= 0 ? { kind: "skip", end: close + 1 } : null;
+  }
+  if (source[start + 1] === "/") {
+    let pos = start + 2;
+    if (!isAsciiLetter(source[pos])) return null;
+    pos += 1;
+    while (pos < source.length && isHtmlTagNameChar(source[pos], lenient)) pos += 1;
+    const rawTagName = source.slice(start + 2, pos);
+    while (pos < source.length && isHtmlSpace(source[pos])) pos += 1;
+    if (source[pos] !== ">") return null;
+    return {
+      kind: "tag",
+      end: pos + 1,
+      closing: true,
+      tagName: rawTagName.toLowerCase(),
+      rawTagName,
+      attrs: "",
+      selfClosing: false,
+      raw: source.slice(start, pos + 1),
+    };
+  }
+  if (!isAsciiLetter(source[start + 1])) return null;
+  let pos = start + 2;
+  while (pos < source.length && isHtmlTagNameChar(source[pos], lenient)) pos += 1;
+  const rawTagName = source.slice(start + 1, pos);
+  const attrsStart = pos;
+  let afterQuote = false;
+  for (;;) {
+    let sawSep = false;
+    while (pos < source.length) {
+      if (isHtmlSpace(source[pos])) {
+        sawSep = true;
+        pos += 1;
+        continue;
+      }
+      if (lenient && (sawSep || afterQuote) && source[pos] === "/" && source[pos + 1] !== ">") {
+        sawSep = true;
+        pos += 1;
+        continue;
+      }
+      break;
+    }
+    if (pos >= source.length) return null;
+    if (source[pos] === ">") {
+      return {
+        kind: "tag",
+        end: pos + 1,
+        closing: false,
+        tagName: rawTagName.toLowerCase(),
+        rawTagName,
+        attrs: source.slice(attrsStart, pos),
+        selfClosing: false,
+        raw: source.slice(start, pos + 1),
+      };
+    }
+    if (source[pos] === "/" && source[pos + 1] === ">") {
+      return {
+        kind: "tag",
+        end: pos + 2,
+        closing: false,
+        tagName: rawTagName.toLowerCase(),
+        rawTagName,
+        attrs: source.slice(attrsStart, pos),
+        selfClosing: true,
+        raw: source.slice(start, pos + 2),
+      };
+    }
+    if (!sawSep && !(lenient && afterQuote)) return null;
+    const nameStart = pos;
+    if (lenient) {
+      while (pos < source.length && !/[\t\n\f\r "'>/=]/.test(source[pos]!)) pos += 1;
+    } else {
+      if (!/[A-Za-z_:]/.test(source[pos]!)) return null;
+      pos += 1;
+      while (pos < source.length && /[A-Za-z0-9_.:-]/.test(source[pos]!)) pos += 1;
+    }
+    if (pos === nameStart) return null;
+    afterQuote = false;
+    const afterName = pos;
+    while (pos < source.length && isHtmlSpace(source[pos])) pos += 1;
+    if (source[pos] === "=") {
+      pos += 1;
+      while (pos < source.length && isHtmlSpace(source[pos])) pos += 1;
+      const quote = source[pos];
+      if (quote === '"' || quote === "'") {
+        const closeQuote = source.indexOf(quote, pos + 1);
+        if (closeQuote < 0) return null;
+        pos = closeQuote + 1;
+        afterQuote = true;
+      } else {
+        const valStart = pos;
+        while (
+          pos < source.length &&
+          !(lenient ? /[\t\n\f\r "'<>`]/ : /[\s"'=<>`]/).test(source[pos]!)
+        ) {
+          pos += 1;
+        }
+        if (pos === valStart) return null;
+      }
+    } else {
+      pos = afterName;
+    }
+  }
+}
+
+function extractHtmlAttribute(attrs: string, name: string): string | null {
+  HTML_ATTR_SCAN.lastIndex = 0;
+  let found: string | null = null;
+  for (let match = HTML_ATTR_SCAN.exec(attrs); match !== null; match = HTML_ATTR_SCAN.exec(attrs)) {
+    if (match[1]?.toLowerCase() === name) {
+      const raw = match[2] ?? match[3] ?? match[4];
+      found = raw === undefined ? "" : decodeHtmlEntitiesOnly(raw);
+    }
+  }
+  return found;
+}
+
+function findOpenParagraphIndex(stack: readonly HtmlTreeContainer[]): number {
+  for (let index = stack.length - 1; index > 0; index -= 1) {
+    const node = stack[index]!;
+    if (node.type !== "element") continue;
+    if (node.tagName === "p") return index;
+    if (PARAGRAPH_SCOPE_HTML_TAGS.has(node.tagName)) return -1;
+  }
+  return -1;
+}
+
+type HtmlStreamItem =
+  | { readonly kind: "text"; readonly value: string }
+  | { readonly kind: "token"; readonly token: ScannedHtmlToken };
+
+function extractHtmlTreeText(
+  items: readonly HtmlStreamItem[],
+  options: { readonly rootTag: "root" | "p"; readonly convertThreadLinks: boolean },
+): string {
+  const root: HtmlTreeRootNode = { type: "root", children: [] };
+  const stack: HtmlTreeContainer[] = [root];
+  if (options.rootTag === "p") {
+    const pNode: HtmlTreeElementNode = { type: "element", tagName: "p", children: [] };
+    root.children.push(pNode);
+    stack.push(pNode);
+  }
+  let svgDepth = 0;
+  const anchors: Array<{
+    element: HtmlTreeElementNode;
+    parent: HtmlTreeContainer;
+    tag: string;
+    nested: boolean;
+  } | null> = [];
+  const links: number[] = [];
+  const popAnchor = () => {
+    const anchor = anchors.pop();
+    if (links[links.length - 1] === anchors.length) links.pop();
+    return anchor;
+  };
+  const unclosed = new Map<
+    HtmlTreeElementNode,
+    { readonly tag: string; readonly parent: HtmlTreeContainer }
+  >();
+  let link: HtmlTreeElementNode | undefined;
+
+  const pushText = (value: string) => {
+    if (!value) return;
+    const parent = stack[stack.length - 1]!;
+    const previous = parent.children[parent.children.length - 1];
+    if (previous?.type === "text") previous.value += value;
+    else parent.children.push({ type: "text", value });
+  };
+
+  for (const item of items) {
+    if (item.kind === "text") {
+      pushText(item.value);
+      continue;
+    }
+    const { token } = item;
+    if (token.kind === "skip") continue;
+    const { tagName } = token;
+    const endBreak = token.closing && tagName === "br" && svgDepth === 0;
+    if (token.closing && !endBreak) {
+      const anchor = tagName === "a" ? popAnchor() : undefined;
+      if (tagName === "p" && findOpenParagraphIndex(stack) < 0) {
+        stack[stack.length - 1]!.children.push({ type: "element", tagName: "p", children: [] });
+        continue;
+      }
+      const heading = HTML_HEADING_TAG.test(tagName);
+      let at = -1;
+      for (let index = stack.length - 1; index > 0; index -= 1) {
+        const node = stack[index]!;
+        if (
+          node.type === "element" &&
+          (node.tagName === tagName || (heading && HTML_HEADING_TAG.test(node.tagName)))
+        ) {
+          at = index;
+          break;
+        }
+      }
+      if (at > 0) {
+        for (let index = at; index < stack.length; index += 1) {
+          const node = stack[index]!;
+          if (node.type === "element" && node.tagName === "svg") svgDepth -= 1;
+        }
+        stack.length = at;
+      }
+      if (anchor?.nested) {
+        popAnchor();
+        let outer = -1;
+        for (let index = stack.length - 1; index > 0; index -= 1) {
+          const node = stack[index]!;
+          if (node.type === "element" && node.tagName === "a") {
+            outer = index;
+            break;
+          }
+        }
+        if (outer > 0) {
+          stack.length = outer;
+          const idx = anchor.parent.children.indexOf(anchor.element);
+          if (idx >= 0) anchor.parent.children.splice(idx, 1);
+          stack[stack.length - 1]!.children.push(anchor.element);
+        }
+      }
+      continue;
+    }
+
+    const inSvg = svgDepth > 0 || tagName === "svg";
+    if (
+      !inSvg &&
+      TABLE_PARTS_HTML_TAGS.has(tagName) &&
+      !stack.some((node) => node.type === "element" && node.tagName === "table")
+    ) {
+      continue;
+    }
+    if (!inSvg && (tagName === "li" || tagName === "dd" || tagName === "dt")) {
+      for (let index = stack.length - 1; index > 0; index -= 1) {
+        const openTag = (stack[index] as HtmlTreeElementNode).tagName;
+        if (tagName === "li" ? openTag === "li" : openTag === "dd" || openTag === "dt") {
+          stack.length = index;
+          break;
+        }
+        if (LIST_ITEM_SCOPE_HTML_TAGS.has(openTag)) break;
+      }
+    }
+    if (!inSvg && (tagName === "td" || tagName === "th" || tagName === "tr")) {
+      for (let index = stack.length - 1; index > 0; index -= 1) {
+        const openTag = (stack[index] as HtmlTreeElementNode).tagName;
+        if (tagName === "tr" ? openTag === "tr" : openTag === "td" || openTag === "th") {
+          stack.length = index;
+          break;
+        }
+        if (TABLE_SCOPE_HTML_TAGS.has(openTag)) break;
+      }
+    }
+    if (!inSvg && TABLE_SECTIONS_HTML_TAGS.has(tagName)) {
+      for (let index = stack.length - 1; index > 0; index -= 1) {
+        const openTag = (stack[index] as HtmlTreeElementNode).tagName;
+        if (TABLE_SECTIONS_HTML_TAGS.has(openTag)) stack.length = index;
+        if (TABLE_SECTIONS_HTML_TAGS.has(openTag) || openTag === "table") break;
+      }
+    }
+    if (
+      !inSvg &&
+      RUBY_PARTS_HTML_TAGS.has(tagName) &&
+      stack.some((node) => node.type === "element" && node.tagName === "ruby")
+    ) {
+      const parts =
+        tagName === "rb" || tagName === "rtc" ? RUBY_PARTS_HTML_TAGS : RUBY_READINGS_HTML_TAGS;
+      while (stack.length > 1) {
+        const top = stack[stack.length - 1]!;
+        if (top.type === "element" && parts.has(top.tagName)) stack.pop();
+        else break;
+      }
+    }
+    if (!inSvg && CLOSES_PARAGRAPH_HTML_TAGS.has(tagName)) {
+      const paragraph = findOpenParagraphIndex(stack);
+      if (paragraph > 0) stack.length = paragraph;
+    }
+    const current = stack[stack.length - 1]!;
+    if (!inSvg && HTML_HEADING_TAG.test(tagName) && current.type === "element") {
+      if (HTML_HEADING_TAG.test(current.tagName)) stack.length -= 1;
+    }
+    const attributed = !endBreak && token.attrs.trim().length > 0;
+    const outer = !inSvg && attributed && tagName === "a" ? (links.pop() ?? -1) : -1;
+    if (outer >= 0) {
+      for (const anchor of anchors.splice(outer)) {
+        if (anchor) unclosed.set(anchor.element, anchor);
+      }
+      const at = link ? stack.indexOf(link) : -1;
+      if (at > 0) stack.length = at;
+    }
+
+    const element: HtmlTreeElementNode = {
+      type: "element",
+      tagName: inSvg && tagName !== "svg" ? token.rawTagName : tagName,
+      ...(tagName === "img" ? { alt: extractHtmlAttribute(token.attrs, "alt") ?? "" } : {}),
+      children: [],
+    };
+    const parent = stack[stack.length - 1]!;
+    parent.children.push(element);
+    if (tagName === "a") {
+      if (attributed && !inSvg) link = element;
+      if (attributed) links.push(anchors.length);
+      anchors.push(
+        attributed
+          ? null
+          : { element, parent, tag: token.raw, nested: anchors[anchors.length - 1] === null },
+      );
+    }
+    if (!VOID_HTML_TAGS.has(tagName) && (!token.selfClosing || !inSvg)) {
+      stack.push(element);
+      if (tagName === "svg") svgDepth += 1;
+    }
+  }
+
+  for (const anchor of anchors) {
+    if (anchor) unclosed.set(anchor.element, anchor);
+  }
+  for (const [element, { tag, parent }] of unclosed) {
+    if (parent.type === "element" && unclosed.has(parent)) continue;
+    const flat: HtmlTreeNode[] = [{ type: "text", value: tag }];
+    const pending: HtmlTreeNode[] = [];
+    for (let index = element.children.length - 1; index >= 0; index -= 1) {
+      pending.push(element.children[index]!);
+    }
+    element.children = [];
+    for (let node = pending.pop(); node; node = pending.pop()) {
+      const nested = node.type === "element" ? unclosed.get(node) : undefined;
+      if (node.type !== "element" || !nested) {
+        flat.push(node);
+        continue;
+      }
+      flat.push({ type: "text", value: nested.tag });
+      for (let index = node.children.length - 1; index >= 0; index -= 1) {
+        pending.push(node.children[index]!);
+      }
+      node.children = [];
+    }
+    const at = parent.children.indexOf(element);
+    if (at >= 0) {
+      parent.children = parent.children.slice(0, at).concat(flat, parent.children.slice(at + 1));
+    }
+  }
+
+  const walk = (node: HtmlTreeRootNode | HtmlTreeNode): string => {
+    if (node.type === "text") return node.value;
+    if (node.type === "element" && node.tagName === "br") return " ";
+    if (node.type === "element" && node.tagName === "img") return node.alt ?? "";
+    const text =
+      node.type === "element" && INLINE_HTML_PARENTS.has(node.tagName)
+        ? node.children
+            .map((child) =>
+              child.type === "element" && BLOCK_HTML_CHILDREN.has(child.tagName)
+                ? ` ${walk(child)} `
+                : walk(child),
+            )
+            .join("")
+        : node.children.map(walk).join(" ");
+    return options.convertThreadLinks &&
+      node.type === "element" &&
+      node.tagName === "a" &&
+      parseThreadLinkHref(text) !== null
+      ? "a thread"
+      : text;
+  };
+
+  return walk(root);
+}
+
+function scanReferenceLinkLabelEnd(text: string, openBracket: number): number | null {
+  if (text[openBracket] !== "[") return null;
+  let cursor = openBracket + 1;
+  const maxEnd = Math.min(text.length, cursor + 1000);
+  while (cursor < maxEnd) {
+    const ch = text[cursor]!;
+    if (ch === "\\" && cursor + 1 < text.length) {
+      cursor += 2;
+      continue;
+    }
+    if (ch === "[") return null;
+    if (ch === "]") return cursor;
+    cursor += 1;
+  }
+  return null;
+}
+
+function stripMarkdownLinks(
+  text: string,
+  referenceLabels: ReadonlySet<string>,
+  renderLinkLabel: (label: string, image: boolean) => string,
+  restoreRawSource: (value: string) => string,
+): string {
+  if (!text.includes("[")) return text;
+  const scan = text.includes("](") ? markdownLinkDestinationScanner(text) : null;
+  const openers: Array<{
+    index: number;
+    labelStart: number;
+    image: boolean;
+    linkGeneration: number;
+  }> = [];
+  const matched: Array<{
+    start: number;
+    labelStart: number;
+    labelEnd: number;
+    end: number;
+    image: boolean;
+  }> = [];
+  let linkGeneration = 0;
+
+  for (let index = 0; index < text.length;) {
+    const ch = text[index]!;
+    if (ch === "\\" && index + 1 < text.length) {
+      index += 2;
+      continue;
+    }
+    if (ch === "<") {
+      URI_AUTOLINK_AT.lastIndex = index;
+      const uriMatch = URI_AUTOLINK_AT.exec(text);
+      if (uriMatch) {
+        index += uriMatch[0].length;
+        continue;
+      }
+      EMAIL_AUTOLINK_AT.lastIndex = index;
+      const emailMatch = EMAIL_AUTOLINK_AT.exec(text);
+      if (emailMatch) {
+        index += emailMatch[0].length;
+        continue;
+      }
+      const htmlToken = scanHtmlTagAt(text, index, false);
+      if (htmlToken) {
+        index = htmlToken.end;
+        continue;
+      }
+      index += 1;
+      continue;
+    }
+    if (ch === "!" && text[index + 1] === "[") {
+      openers.push({ index, labelStart: index + 2, image: true, linkGeneration });
+      index += 2;
+      continue;
+    }
+    if (ch === "[") {
+      openers.push({ index, labelStart: index + 1, image: false, linkGeneration });
+      index += 1;
+      continue;
+    }
+    if (ch !== "]") {
+      index += 1;
+      continue;
+    }
+
+    const opener = openers.pop();
+    if (opener === undefined) {
+      index += 1;
+      continue;
+    }
+    if (!opener.image && opener.linkGeneration !== linkGeneration) {
+      index += 1;
+      continue;
+    }
+
+    let linkEnd: number | null = null;
+    if (scan !== null && text[index + 1] === "(") {
+      const dest = scan(index + 1);
+      if (dest !== null) linkEnd = dest.end;
+    }
+    if (linkEnd === null && referenceLabels.size > 0) {
+      const rawLabel = text.slice(opener.labelStart, index);
+      if (text[index + 1] === "[") {
+        const refClose = scanReferenceLinkLabelEnd(text, index + 1);
+        if (refClose !== null) {
+          const refRaw = text.slice(index + 2, refClose);
+          const lookupRaw = refRaw.length === 0 ? restoreRawSource(rawLabel) : refRaw;
+          if (referenceLabels.has(normalizeReferenceLabel(lookupRaw))) {
+            linkEnd = refClose + 1;
+          }
+        }
+      } else if (referenceLabels.has(normalizeReferenceLabel(restoreRawSource(rawLabel)))) {
+        linkEnd = index + 1;
+      }
+    }
+
+    if (linkEnd === null) {
+      index += 1;
+      continue;
+    }
+    if (!opener.image) linkGeneration += 1;
+    while (matched.length > 0 && matched[matched.length - 1]!.start >= opener.index) {
+      matched.pop();
+    }
+    matched.push({
+      start: opener.index,
+      labelStart: opener.labelStart,
+      labelEnd: index,
+      end: linkEnd,
+      image: opener.image,
+    });
+    index = linkEnd;
+  }
+
+  if (matched.length === 0) return text;
+
+  let out = "";
+  let cursor = 0;
+  for (const link of matched) {
+    out += text.slice(cursor, link.start);
+    out += renderLinkLabel(text.slice(link.labelStart, link.labelEnd), link.image);
+    cursor = link.end;
+  }
+  return out + text.slice(cursor);
+}
+
+function replaceInlineCodeSpans(
+  text: string,
+  store: (code: string, rawSource: string) => string,
+): string {
+  if (!text.includes("`")) return text;
+  let out = "";
+  let cursor = 0;
+  let index = text.indexOf("`");
+  while (index >= 0) {
+    let slashes = 0;
+    while (index - 1 - slashes >= cursor && text[index - 1 - slashes] === "\\") slashes += 1;
+    if (slashes % 2 === 1) {
+      out += text.slice(cursor, index + 1);
+      cursor = index + 1;
+      index = text.indexOf("`", cursor);
+      continue;
+    }
+    let openEnd = index + 1;
+    while (text[openEnd] === "`") openEnd += 1;
+    const tickCount = openEnd - index;
+    let search = openEnd;
+    let closeStart = -1;
+    while (search < text.length) {
+      const nextTick = text.indexOf("`", search);
+      if (nextTick < 0) break;
+      let runEnd = nextTick + 1;
+      while (text[runEnd] === "`") runEnd += 1;
+      if (runEnd - nextTick === tickCount) {
+        closeStart = nextTick;
+        break;
+      }
+      search = runEnd;
+    }
+    if (closeStart < 0) {
+      out += text.slice(cursor, openEnd);
+      cursor = openEnd;
+      index = text.indexOf("`", cursor);
+      continue;
+    }
+    out += text.slice(cursor, index);
+    let inner = text.slice(openEnd, closeStart).replace(/\r\n?|\n/g, " ");
+    if (inner.length >= 2 && inner.startsWith(" ") && inner.endsWith(" ") && /\S/.test(inner)) {
+      inner = inner.slice(1, -1);
+    }
+    out += store(inner, text.slice(index, closeStart + tickCount));
+    cursor = closeStart + tickCount;
+    index = text.indexOf("`", cursor);
+  }
+  return out + text.slice(cursor);
+}
+
+const GITHUB_ALERT_LINE = /^\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*$/i;
+const THEMATIC_BREAK_LINE = /^(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+const SETEXT_UNDERLINE_LINE = /^(?:=+|-+)[ \t]*$/;
+const FENCE_OPENER_LINE = /^(`{3,}|~{3,})([^\n]*)$/;
+const FENCE_CLOSER_LINE = /^(`{3,}|~{3,})[ \t]*$/;
+const ATX_HEADING_PREFIX = /^#{1,6}(?:[ \t]+|$)/;
+const LIST_ITEM_PREFIX = /^([-*+]|(\d{1,9})[.)])([ \t]+|$)/;
+const TASK_LIST_PREFIX = /^\[[ xX]\][ \t]+/;
+const FOOTNOTE_DEFINITION_LINE = /^\[\^((?:\\[\\[\]]|[^\s\\[\]]){1,999})\]:(?:[ \t]|$)/;
+const TABLE_DELIMITER_CELLS = /^[ \t]*\|?(?:[ \t]*:?-+:?[ \t]*\|)*[ \t]*:?-+:?[ \t]*\|?[ \t]*$/;
+const HTML_TYPE1_BLOCK_OPEN = /^<(pre|script|style|textarea)(?:[\t >]|$)/i;
+const HTML_TYPE1_BLOCK_CLOSE = /<\/(?:pre|script|style|textarea)>/i;
+const HTML_TYPE6_BLOCK_OPEN =
+  /^<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[\t >]|\/>|$)/i;
+const PARAGRAPH_INTERRUPTION_LINE =
+  /^(?:>|`{3,}[^`]*$|~{3,}|#{1,6}(?:[ \t]|$)|(?:[-*+]|1[.)])(?:[ \t]|$)|(?:-[ \t]*){3,}$|(?:\*[ \t]*){3,}$|(?:_[ \t]*){3,}$|\[\^(?:\\[\\[\]]|[^\s\\[\]]){1,999}\]:(?:[ \t]|$)|<(?:pre|script|style|textarea)(?:[\t >]|$)|<!--|<\?|<![A-Za-z]|<!\[CDATA\[|<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[\t >]|\/>|$))/i;
+const URI_AUTOLINK_AT = /<([A-Za-z][A-Za-z0-9+.-]{1,31}:[^\x00-\x20<>]*)>/y;
+const EMAIL_AUTOLINK_AT =
+  /<([a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*)>/y;
+const GFM_TAGFILTER_NAME =
+  /^(?:title|textarea|style|xmp|iframe|noembed|noframes|script|plaintext)$/i;
+const UNICODE_PUNCT_OR_SYMBOL = /^[\p{P}\p{S}]$/u;
+const CJK_EMPHASIS_CHAR =
+  /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u3000-\u303F\uFF00-\uFFEF]$/u;
+const BARE_URL_CANDIDATE = /(?:(?:https?|ftp):\/\/|www\.)[^\s<\uE000\uE001]+/gi;
+const BARE_EMAIL_CANDIDATE = /[A-Za-z0-9.+_-]+@[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+/g;
+const BARE_TRAILING_PUNCT = /[?!.,:*'";]$/;
+const BARE_TRAILING_ENTITY = /&[A-Za-z0-9]+;$/;
+
+function firstCodePointChar(text: string): string {
+  if (text.length === 0) return " ";
+  const code = text.charCodeAt(0);
+  if (code >= 0xd800 && code <= 0xdbff && text.length > 1) {
+    const low = text.charCodeAt(1);
+    if (low >= 0xdc00 && low <= 0xdfff) return text.slice(0, 2);
+  }
+  return text[0]!;
+}
+
+function lastCodePointChar(text: string): string {
+  if (text.length === 0) return " ";
+  const code = text.charCodeAt(text.length - 1);
+  if (code >= 0xdc00 && code <= 0xdfff && text.length > 1) {
+    const high = text.charCodeAt(text.length - 2);
+    if (high >= 0xd800 && high <= 0xdbff) return text.slice(text.length - 2);
+  }
+  return text[text.length - 1]!;
+}
+
+function prevCodePointChar(text: string, index: number): string {
+  if (index <= 0) return " ";
+  const code = text.charCodeAt(index - 1);
+  if (code >= 0xdc00 && code <= 0xdfff && index >= 2) {
+    const high = text.charCodeAt(index - 2);
+    if (high >= 0xd800 && high <= 0xdbff) {
+      return text.slice(index - 2, index);
+    }
+  }
+  return text[index - 1]!;
+}
+
+function nextCodePointChar(text: string, index: number): string {
+  if (index >= text.length) return " ";
+  const code = text.charCodeAt(index);
+  if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length) {
+    const low = text.charCodeAt(index + 1);
+    if (low >= 0xdc00 && low <= 0xdfff) {
+      return text.slice(index, index + 2);
+    }
+  }
+  return text[index]!;
+}
+
+interface SentinelBoundaryResolver {
+  readonly prevChar: (text: string, index: number) => string;
+  readonly nextChar: (text: string, index: number) => string;
+}
+
+function createSentinelBoundaryResolver(
+  sentinelOpen: string,
+  sentinelClose: string,
+  slots: readonly InlineSlot[],
+): SentinelBoundaryResolver {
+  const resolveTagBoundary = (tag: string, side: "left" | "right"): string | null => {
+    if (tag.startsWith("h")) return side === "left" ? "<" : ">";
+    const slot = slots[Number(tag)];
+    if (!slot) return null;
+    return side === "left" ? slot.leftBoundary : slot.rightBoundary;
+  };
+
+  return {
+    prevChar: (text, index) => {
+      if (
+        index >= sentinelClose.length &&
+        text.slice(index - sentinelClose.length, index) === sentinelClose
+      ) {
+        const openIndex = text.lastIndexOf(sentinelOpen, index - sentinelClose.length - 1);
+        if (openIndex >= 0) {
+          const tag = text.slice(openIndex + sentinelOpen.length, index - sentinelClose.length);
+          const resolved = resolveTagBoundary(tag, "right");
+          if (resolved !== null) return resolved;
+        }
+      }
+      return prevCodePointChar(text, index);
+    },
+    nextChar: (text, index) => {
+      if (text.startsWith(sentinelOpen, index)) {
+        const closeIndex = text.indexOf(sentinelClose, index + sentinelOpen.length);
+        if (closeIndex >= 0) {
+          const tag = text.slice(index + sentinelOpen.length, closeIndex);
+          const resolved = resolveTagBoundary(tag, "left");
+          if (resolved !== null) return resolved;
+        }
+      }
+      return nextCodePointChar(text, index);
+    },
+  };
+}
+
+function isValidGfmAutolinkDomain(domain: string, requireDot: boolean): boolean {
+  if (!domain || domain.startsWith(".") || domain.endsWith(".")) return false;
+  const labels = domain.split(".");
+  if (requireDot && labels.length < 2) return false;
+  if (labels.some((label) => label.length === 0 || !/^[A-Za-z0-9_-]+$/.test(label))) return false;
+  for (let index = Math.max(0, labels.length - 2); index < labels.length; index += 1) {
+    if (labels[index]!.includes("_")) return false;
+  }
+  return true;
+}
+
+function trimGfmBareUrl(
+  raw: string,
+  trimTrailingUnderscore: boolean,
+  trimTrailingDoubleTilde: boolean,
+): string {
+  const cut = scriptPunctuationAfterAscii(raw);
+  let url = cut > 0 ? raw.slice(0, cut) : raw;
+  for (;;) {
+    const entityMatch = BARE_TRAILING_ENTITY.exec(url);
+    if (entityMatch) {
+      url = url.slice(0, -entityMatch[0].length);
+      continue;
+    }
+    if (BARE_TRAILING_PUNCT.test(url)) {
+      url = url.slice(0, -1);
+      continue;
+    }
+    if (url.endsWith(")")) {
+      let opens = 0;
+      let closes = 0;
+      for (let i = 0; i < url.length; i += 1) {
+        if (url[i] === "(") opens += 1;
+        else if (url[i] === ")") closes += 1;
+      }
+      if (closes > opens) {
+        url = url.slice(0, -1);
+        continue;
+      }
+    }
+    if (trimTrailingUnderscore && url.endsWith("_")) {
+      url = url.slice(0, -1);
+      continue;
+    }
+    if (trimTrailingDoubleTilde && url.endsWith("~~")) {
+      url = url.slice(0, -2);
+      continue;
+    }
+    break;
+  }
+  return url;
+}
+
+function scanAutolinkPrefixState(
+  text: string,
+  start: number,
+  end: number,
+  state: { bracketDepth: number; openUnderscores: number[]; openTildes: number },
+  boundary: SentinelBoundaryResolver,
+): void {
+  for (let index = start; index < end;) {
+    const ch = text[index]!;
+    if (ch === "\\" && index + 1 < end) {
+      index += 2;
+      continue;
+    }
+    if (ch === "[") {
+      state.bracketDepth += 1;
+      index += 1;
+      continue;
+    }
+    if (ch === "]") {
+      if (state.bracketDepth > 0) state.bracketDepth -= 1;
+      index += 1;
+      continue;
+    }
+    if (ch === "_" || ch === "~") {
+      let runEnd = index + 1;
+      while (runEnd < end && text[runEnd] === ch) runEnd += 1;
+      const runLength = runEnd - index;
+      const before = boundary.prevChar(text, index);
+      const after = boundary.nextChar(text, runEnd);
+      const beforeIsWhitespace = /\s/.test(before);
+      const afterIsWhitespace = /\s/.test(after);
+      const beforeIsCjk = CJK_EMPHASIS_CHAR.test(before);
+      const afterIsCjk = CJK_EMPHASIS_CHAR.test(after);
+      const beforeIsPunct = UNICODE_PUNCT_OR_SYMBOL.test(before) && !(ch !== "_" && beforeIsCjk);
+      const afterIsPunct = UNICODE_PUNCT_OR_SYMBOL.test(after) && !(ch !== "_" && afterIsCjk);
+      const leftFlanking =
+        !afterIsWhitespace &&
+        (!afterIsPunct || beforeIsWhitespace || beforeIsPunct || (ch !== "_" && beforeIsCjk));
+      const rightFlanking =
+        !beforeIsWhitespace &&
+        (!beforeIsPunct || afterIsWhitespace || afterIsPunct || (ch !== "_" && afterIsCjk));
+      if (ch === "_") {
+        const canOpen = leftFlanking && (!rightFlanking || beforeIsPunct);
+        const canClose = rightFlanking && (!leftFlanking || afterIsPunct);
+        let remaining = runLength;
+        if (canClose && state.openUnderscores.length > 0) {
+          while (remaining > 0 && state.openUnderscores.length > 0) {
+            const top = state.openUnderscores[state.openUnderscores.length - 1]!;
+            const use = top >= 2 && remaining >= 2 ? 2 : 1;
+            remaining -= use;
+            if (top > use) state.openUnderscores[state.openUnderscores.length - 1] = top - use;
+            else state.openUnderscores.pop();
+          }
+        }
+        if (canOpen && remaining > 0) {
+          state.openUnderscores.push(remaining);
+        }
+      } else if (runLength === 2) {
+        if (rightFlanking && state.openTildes > 0) {
+          state.openTildes -= 1;
+        } else if (leftFlanking) {
+          state.openTildes += 1;
+        }
+      }
+      index = runEnd;
+      continue;
+    }
+    index += 1;
+  }
+}
+
+function replaceBareAutolinks(
+  text: string,
+  store: (value: string, leftBoundary: string, rightBoundary: string) => string,
+  boundary: SentinelBoundaryResolver,
+  convertThreadLinks = true,
+): string {
+  let out = text;
+  if (out.includes("://") || /www\./i.test(out)) {
+    const state = { bracketDepth: 0, openUnderscores: [] as number[], openTildes: 0 };
+    let result = "";
+    let cursor = 0;
+    BARE_URL_CANDIDATE.lastIndex = 0;
+    for (
+      let match = BARE_URL_CANDIDATE.exec(out);
+      match !== null;
+      match = BARE_URL_CANDIDATE.exec(out)
+    ) {
+      const offset = match.index;
+      const rawMatch = match[0];
+      scanAutolinkPrefixState(out, cursor, offset, state, boundary);
+      if (state.bracketDepth > 0) {
+        result += out.slice(cursor, offset + rawMatch.length);
+        scanAutolinkPrefixState(out, offset, offset + rawMatch.length, state, boundary);
+        cursor = offset + rawMatch.length;
+        continue;
+      }
+      const lower = rawMatch.toLowerCase();
+      const isWww = lower.startsWith("www.");
+      let validPrefix = true;
+      if (offset > 0) {
+        const before = boundary.prevChar(out, offset);
+        if (isWww) {
+          if (!/[\s(*_~]/.test(before)) validPrefix = false;
+        } else if (/[A-Za-z]/.test(before)) {
+          validPrefix = false;
+        }
+      }
+      if (!validPrefix) {
+        result += out.slice(cursor, offset + rawMatch.length);
+        scanAutolinkPrefixState(out, offset, offset + rawMatch.length, state, boundary);
+        cursor = offset + rawMatch.length;
+        continue;
+      }
+      const trimmed = trimGfmBareUrl(
+        rawMatch,
+        state.openUnderscores.length > 0,
+        state.openTildes > 0,
+      );
+      const afterScheme = isWww ? trimmed : trimmed.slice(trimmed.indexOf("://") + 3);
+      const hostEnd = afterScheme.search(/[/?#:]/);
+      const host = hostEnd < 0 ? afterScheme : afterScheme.slice(0, hostEnd);
+      if (!isValidGfmAutolinkDomain(host, isWww)) {
+        result += out.slice(cursor, offset + rawMatch.length);
+        scanAutolinkPrefixState(out, offset, offset + rawMatch.length, state, boundary);
+        cursor = offset + rawMatch.length;
+        continue;
+      }
+      const tailStart = offset + trimmed.length;
+      const tailEnd = offset + rawMatch.length;
+      const rendered =
+        convertThreadLinks && parseThreadLinkHref(trimmed) !== null ? "a thread" : trimmed;
+      result += out.slice(cursor, offset);
+      result += store(rendered, firstCodePointChar(trimmed), lastCodePointChar(trimmed));
+      result += out.slice(tailStart, tailEnd);
+      scanAutolinkPrefixState(out, tailStart, tailEnd, state, boundary);
+      cursor = tailEnd;
+    }
+    if (cursor > 0) {
+      out = result + out.slice(cursor);
+    }
+  }
+  if (out.includes("@")) {
+    const state = { bracketDepth: 0, openUnderscores: [] as number[], openTildes: 0 };
+    let result = "";
+    let cursor = 0;
+    BARE_EMAIL_CANDIDATE.lastIndex = 0;
+    for (
+      let match = BARE_EMAIL_CANDIDATE.exec(out);
+      match !== null;
+      match = BARE_EMAIL_CANDIDATE.exec(out)
+    ) {
+      const offset = match.index;
+      const rawMatch = match[0];
+      scanAutolinkPrefixState(out, cursor, offset, state, boundary);
+      if (state.bracketDepth > 0) {
+        result += out.slice(cursor, offset + rawMatch.length);
+        cursor = offset + rawMatch.length;
+        continue;
+      }
+      if (offset > 0 && /[A-Za-z0-9.+_-]/.test(boundary.prevChar(out, offset))) {
+        result += out.slice(cursor, offset + rawMatch.length);
+        cursor = offset + rawMatch.length;
+        continue;
+      }
+      let email = rawMatch;
+      let tail = "";
+      while (email.endsWith(".")) {
+        tail = `.${tail}`;
+        email = email.slice(0, -1);
+      }
+      if (!email || /[-_]$/.test(email)) {
+        result += out.slice(cursor, offset + rawMatch.length);
+        cursor = offset + rawMatch.length;
+        continue;
+      }
+      const atIndex = email.indexOf("@");
+      const domain = email.slice(atIndex + 1);
+      const labels = domain.split(".");
+      if (
+        labels.length < 2 ||
+        labels.some((label) => label.length === 0) ||
+        labels[labels.length - 1]!.includes("_")
+      ) {
+        result += out.slice(cursor, offset + rawMatch.length);
+        cursor = offset + rawMatch.length;
+        continue;
+      }
+      result += out.slice(cursor, offset);
+      result += store(email, firstCodePointChar(email), lastCodePointChar(email));
+      result += tail;
+      cursor = offset + rawMatch.length;
+    }
+    if (cursor > 0) {
+      out = result + out.slice(cursor);
+    }
+  }
+  return out;
+}
+
+interface EmphasisDelimiter {
+  readonly char: "*" | "_" | "~";
+  start: number;
+  length: number;
+  readonly originalLength: number;
+  readonly canOpen: boolean;
+  readonly canClose: boolean;
+  prev: number;
+  next: number;
+  active: boolean;
+}
+
+function stripMarkdownEmphasis(text: string, boundary: SentinelBoundaryResolver): string {
+  if (!text.includes("*") && !text.includes("_") && !text.includes("~~")) return text;
+  const delimiters: EmphasisDelimiter[] = [];
+  for (let index = 0; index < text.length;) {
+    const ch = text[index]!;
+    if ((ch !== "*" && ch !== "_" && ch !== "~") || isEscapedAt(text, index)) {
+      index += 1;
+      continue;
+    }
+    let end = index + 1;
+    while (end < text.length && text[end] === ch) end += 1;
+    const length = end - index;
+    if (ch === "~" && length !== 2) {
+      index = end;
+      continue;
+    }
+    const before = boundary.prevChar(text, index);
+    const after = boundary.nextChar(text, end);
+    const beforeIsWhitespace = /\s/.test(before);
+    const afterIsWhitespace = /\s/.test(after);
+    const beforeIsCjk = CJK_EMPHASIS_CHAR.test(before);
+    const afterIsCjk = CJK_EMPHASIS_CHAR.test(after);
+    const beforeIsPunct = UNICODE_PUNCT_OR_SYMBOL.test(before) && !(ch !== "_" && beforeIsCjk);
+    const afterIsPunct = UNICODE_PUNCT_OR_SYMBOL.test(after) && !(ch !== "_" && afterIsCjk);
+    const leftFlanking =
+      !afterIsWhitespace &&
+      (!afterIsPunct || beforeIsWhitespace || beforeIsPunct || (ch !== "_" && beforeIsCjk));
+    const rightFlanking =
+      !beforeIsWhitespace &&
+      (!beforeIsPunct || afterIsWhitespace || afterIsPunct || (ch !== "_" && afterIsCjk));
+    const canOpen = ch === "_" ? leftFlanking && (!rightFlanking || beforeIsPunct) : leftFlanking;
+    const canClose = ch === "_" ? rightFlanking && (!leftFlanking || afterIsPunct) : rightFlanking;
+    if (canOpen || canClose) {
+      const idx = delimiters.length;
+      if (idx > 0) delimiters[idx - 1]!.next = idx;
+      delimiters.push({
+        char: ch,
+        start: index,
+        length,
+        originalLength: length,
+        canOpen,
+        canClose,
+        prev: idx - 1,
+        next: -1,
+        active: true,
+      });
+    }
+    index = end;
+  }
+  if (delimiters.length < 2) return text;
+
+  const unlink = (idx: number) => {
+    const node = delimiters[idx]!;
+    if (!node.active) return;
+    node.active = false;
+    if (node.prev >= 0) delimiters[node.prev]!.next = node.next;
+    if (node.next >= 0) delimiters[node.next]!.prev = node.prev;
+  };
+
+  const openersBottom = new Map<string, number>();
+  const removed: Array<readonly [number, number]> = [];
+  let closerIdx = 0;
+  while (closerIdx >= 0 && closerIdx < delimiters.length) {
+    const closer = delimiters[closerIdx]!;
+    if (!closer.active || !closer.canClose || closer.length === 0) {
+      closerIdx = closer.next;
+      continue;
+    }
+    const bottomKey =
+      closer.char === "~"
+        ? "~"
+        : `${closer.char}:${closer.originalLength % 3}:${closer.canOpen ? 1 : 0}`;
+    const bottom = openersBottom.get(bottomKey) ?? -1;
+    let openerIdx = closer.prev;
+    let matchedOpenerIdx = -1;
+    while (openerIdx > bottom) {
+      const opener = delimiters[openerIdx]!;
+      if (opener.active && opener.canOpen && opener.char === closer.char && opener.length > 0) {
+        const oddMatch =
+          closer.char !== "~" &&
+          (opener.canClose || closer.canOpen) &&
+          closer.originalLength % 3 !== 0 &&
+          (opener.originalLength + closer.originalLength) % 3 === 0;
+        if (!oddMatch) {
+          matchedOpenerIdx = openerIdx;
+          break;
+        }
+      }
+      openerIdx = opener.prev;
+    }
+    if (matchedOpenerIdx < 0) {
+      openersBottom.set(bottomKey, closer.prev);
+      const nextIdx = closer.next;
+      if (!closer.canOpen) unlink(closerIdx);
+      closerIdx = nextIdx;
+      continue;
+    }
+    const opener = delimiters[matchedOpenerIdx]!;
+    const use = closer.char === "~" ? 2 : opener.length >= 2 && closer.length >= 2 ? 2 : 1;
+    removed.push(
+      [opener.start + opener.length - use, opener.start + opener.length],
+      [closer.start, closer.start + use],
+    );
+    opener.length -= use;
+    closer.start += use;
+    closer.length -= use;
+    let between = opener.next;
+    while (between >= 0 && between !== closerIdx) {
+      const nextBetween = delimiters[between]!.next;
+      unlink(between);
+      between = nextBetween;
+    }
+    if (opener.length === 0) unlink(matchedOpenerIdx);
+    if (closer.length === 0) {
+      const nextIdx = closer.next;
+      unlink(closerIdx);
+      closerIdx = nextIdx;
+    }
+  }
+
+  if (removed.length === 0) return text;
+  removed.sort((a, b) => a[0] - b[0]);
+  let out = "";
+  let cursor = 0;
+  for (const [start, end] of removed) {
+    out += text.slice(cursor, start);
+    cursor = end;
+  }
+  return out + text.slice(cursor);
+}
+
+type MarkdownBlockContainer =
+  | { readonly kind: "blockquote"; alertEligible: boolean }
+  | { readonly kind: "list"; readonly indent: number }
+  | { readonly kind: "footnote"; readonly indent: number };
+
+function matchMarkdownBlockContainers(
+  source: string,
+  containers: readonly MarkdownBlockContainer[],
+  maxContainers = containers.length,
+): { position: number; matched: number } {
+  let position = 0;
+  let matched = 0;
+  const limit = Math.min(containers.length, maxContainers);
+  while (matched < limit) {
+    const container = containers[matched]!;
+    let spaces = 0;
+    while (source[position + spaces] === " ") spaces += 1;
+    const nextChar = source[position + spaces];
+    if (container.kind === "blockquote") {
+      if (spaces > 3 || nextChar !== ">") break;
+      position += spaces + 1;
+      if (source[position] === " ") position += 1;
+    } else if (nextChar === undefined) {
+      position = source.length;
+    } else if (spaces >= container.indent) {
+      position += container.indent;
+    } else {
+      break;
+    }
+    matched += 1;
+  }
+  return { position, matched };
+}
+
+function splitMarkdownTableCells(line: string): string[] {
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|") && !isEscapedAt(trimmed, trimmed.length - 1)) {
+    trimmed = trimmed.slice(0, -1);
+  }
+  const cells: string[] = [];
+  let current = "";
+  for (let index = 0; index < trimmed.length; index += 1) {
+    const ch = trimmed[index]!;
+    if (ch === "\\" && trimmed[index + 1] === "\\") {
+      current += "\\\\";
+      index += 1;
+      continue;
+    }
+    if (ch === "\\" && trimmed[index + 1] === "|") {
+      current += "|";
+      index += 1;
+      continue;
+    }
+    if (ch === "|") {
+      cells.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function isMarkdownTableDelimiter(headerLine: string, delimiterLine: string): boolean {
+  if (!delimiterLine.includes("|") && !headerLine.includes("|")) return false;
+  if (!TABLE_DELIMITER_CELLS.test(delimiterLine)) return false;
+  const headerTrimmed = headerLine.trim();
+  if (!headerTrimmed || headerTrimmed === "|") return false;
+  return (
+    splitMarkdownTableCells(headerLine).length === splitMarkdownTableCells(delimiterLine).length
+  );
+}
+
+function consumeLinkReferenceDefinition(
+  expandedLines: readonly string[],
+  startIndex: number,
+  initialContent: string,
+  containers: readonly MarkdownBlockContainer[],
+): { readonly label: string; readonly endIndex: number } | null {
+  if (!initialContent.startsWith("[")) return null;
+
+  const readContinuationLine = (lineIndex: number): string | null => {
+    if (lineIndex >= expandedLines.length) return null;
+    const raw = expandedLines[lineIndex]!;
+    const { position, matched } = matchMarkdownBlockContainers(raw, containers);
+    if (matched !== containers.length) return null;
+    const rest = raw.slice(position);
+    if (!rest.trim()) return null;
+    return rest;
+  };
+
+  let lineIndex = startIndex;
+  let line = initialContent;
+  let cursor = 1;
+  let rawLabel = "";
+  let foundClose = false;
+  while (rawLabel.length <= 999) {
+    if (cursor >= line.length) {
+      const next = readContinuationLine(lineIndex + 1);
+      if (next === null) return null;
+      lineIndex += 1;
+      line = next;
+      cursor = 0;
+      rawLabel += "\n";
+      continue;
+    }
+    const ch = line[cursor]!;
+    if (ch === "\\" && cursor + 1 < line.length) {
+      rawLabel += line.slice(cursor, cursor + 2);
+      cursor += 2;
+      continue;
+    }
+    if (ch === "[") return null;
+    if (ch === "]") {
+      foundClose = true;
+      cursor += 1;
+      break;
+    }
+    rawLabel += ch;
+    cursor += 1;
+  }
+  if (!foundClose || rawLabel.length > 999 || !/\S/.test(rawLabel) || line[cursor] !== ":") {
+    return null;
+  }
+  cursor += 1;
+
+  const skipInlineSpaces = () => {
+    while (cursor < line.length && (line[cursor] === " " || line[cursor] === "\t")) cursor += 1;
+  };
+
+  skipInlineSpaces();
+  if (cursor >= line.length) {
+    const next = readContinuationLine(lineIndex + 1);
+    if (next === null) return null;
+    lineIndex += 1;
+    line = next;
+    cursor = 0;
+    skipInlineSpaces();
+  }
+
+  if (cursor >= line.length) return null;
+  if (line[cursor] === "<") {
+    cursor += 1;
+    let closedAngle = false;
+    while (cursor < line.length) {
+      const ch = line[cursor]!;
+      if (ch === "\\" && cursor + 1 < line.length) {
+        cursor += 2;
+        continue;
+      }
+      if (ch === "<") return null;
+      if (ch === ">") {
+        cursor += 1;
+        closedAngle = true;
+        break;
+      }
+      cursor += 1;
+    }
+    if (!closedAngle) return null;
+  } else {
+    const destStart = cursor;
+    let parens = 0;
+    while (cursor < line.length) {
+      const ch = line[cursor]!;
+      const code = line.charCodeAt(cursor);
+      if (code <= 0x20 || code === 0x7f) break;
+      if (ch === "\\" && cursor + 1 < line.length) {
+        cursor += 2;
+        continue;
+      }
+      if (ch === "(") {
+        parens += 1;
+        if (parens > 32) return null;
+      } else if (ch === ")") {
+        if (parens === 0) return null;
+        parens -= 1;
+      }
+      cursor += 1;
+    }
+    if (cursor === destStart || parens !== 0) return null;
+  }
+
+  const destEndLine = lineIndex;
+  const parseTitle = (
+    titleLineIndex: number,
+    titleLine: string,
+    titleCursor: number,
+  ): number | null => {
+    const opener = titleLine[titleCursor];
+    const closer = opener === '"' ? '"' : opener === "'" ? "'" : opener === "(" ? ")" : null;
+    if (closer === null) return null;
+    let curLineIndex = titleLineIndex;
+    let curLine = titleLine;
+    let pos = titleCursor + 1;
+    for (;;) {
+      if (pos >= curLine.length) {
+        const next = readContinuationLine(curLineIndex + 1);
+        if (next === null) return null;
+        curLineIndex += 1;
+        curLine = next;
+        pos = 0;
+        continue;
+      }
+      const ch = curLine[pos]!;
+      if (ch === "\\" && pos + 1 < curLine.length) {
+        pos += 2;
+        continue;
+      }
+      if (closer === ")" && ch === "(") return null;
+      if (ch === closer) {
+        pos += 1;
+        break;
+      }
+      pos += 1;
+    }
+    while (pos < curLine.length && (curLine[pos] === " " || curLine[pos] === "\t")) pos += 1;
+    return pos === curLine.length ? curLineIndex : null;
+  };
+
+  const spaceStart = cursor;
+  skipInlineSpaces();
+  if (cursor < line.length) {
+    if (cursor === spaceStart) return null;
+    const titleEnd = parseTitle(lineIndex, line, cursor);
+    if (titleEnd === null) return null;
+    return { label: rawLabel, endIndex: titleEnd };
+  }
+
+  const nextLine = readContinuationLine(destEndLine + 1);
+  if (nextLine !== null) {
+    let nextCursor = 0;
+    while (
+      nextCursor < nextLine.length &&
+      (nextLine[nextCursor] === " " || nextLine[nextCursor] === "\t")
+    ) {
+      nextCursor += 1;
+    }
+    const titleEnd = parseTitle(destEndLine + 1, nextLine, nextCursor);
+    if (titleEnd !== null) {
+      return { label: rawLabel, endIndex: titleEnd };
+    }
+  }
+
+  return { label: rawLabel, endIndex: destEndLine };
+}
+
+export function discussionPlainSummary(text: string): string {
+  if (!text) return "";
+  const normalizedInput = text.startsWith("\uFEFF") ? text.slice(1) : text;
+  if (!normalizedInput) return "";
+
+  const prepared = renderDiscussionCodexDirectives(normalizedInput);
+
+  let sentinelOpen = "\uE000";
+  let sentinelClose = "\uE001";
+  while (prepared.includes(sentinelOpen) || prepared.includes(sentinelClose)) {
+    sentinelOpen += "\uE000";
+    sentinelClose += "\uE001";
+  }
+
+  const blocks: Array<{ readonly kind: "code" | "inline" | "rawHtml"; readonly text: string }> = [];
+  const referenceLabels = new Set<string>();
+  const footnoteLabels = new Set<string>();
+  const containers: MarkdownBlockContainer[] = [];
+  let fence: {
+    readonly char: "`" | "~";
+    readonly length: number;
+    readonly containerDepth: number;
+  } | null = null;
+  let htmlBlock: {
+    readonly kind: "terminated" | "blank";
+    readonly closePattern: RegExp | null;
+    readonly containerDepth: number;
+    readonly lines: string[];
+  } | null = null;
+  let paragraphLines: string[] = [];
+  let table: { readonly depth: number; readonly columns: number } | null = null;
+
+  const inFootnote = () => containers.some((container) => container.kind === "footnote");
+
+  const flushParagraph = () => {
+    if (paragraphLines.length === 0) return;
+    if (!inFootnote()) {
+      blocks.push({ kind: "inline", text: paragraphLines.join("\n") });
+    }
+    paragraphLines = [];
+  };
+
+  const flushHtmlBlock = () => {
+    if (htmlBlock === null) return;
+    if (!inFootnote() && htmlBlock.lines.length > 0) {
+      blocks.push({ kind: "rawHtml", text: htmlBlock.lines.join("\n") });
+    }
+    htmlBlock = null;
+  };
+
+  const markBlockquoteNonBlank = () => {
+    const innermost = containers[containers.length - 1];
+    if (innermost?.kind === "blockquote") innermost.alertEligible = false;
+  };
+
+  const expandedLines = prepared.split(/\r\n?|\n/).map(expandMarkdownTabs);
+
+  for (let lineIndex = 0; lineIndex < expandedLines.length; lineIndex += 1) {
+    const source = expandedLines[lineIndex]!;
+
+    if (htmlBlock !== null) {
+      const { position, matched } = matchMarkdownBlockContainers(
+        source,
+        containers,
+        htmlBlock.containerDepth,
+      );
+      if (matched === htmlBlock.containerDepth) {
+        const remainder = source.slice(position);
+        if (htmlBlock.kind === "blank" && !remainder.trim()) {
+          flushHtmlBlock();
+          continue;
+        }
+        htmlBlock.lines.push(remainder);
+        if (htmlBlock.closePattern?.test(remainder)) {
+          flushHtmlBlock();
+        }
+        continue;
+      }
+      flushHtmlBlock();
+      containers.length = matched;
+      flushParagraph();
+      table = null;
+    }
+
+    if (fence !== null) {
+      const { position, matched } = matchMarkdownBlockContainers(
+        source,
+        containers,
+        fence.containerDepth,
+      );
+      if (matched === fence.containerDepth) {
+        const remainder = source.slice(position);
+        let indent = 0;
+        while (remainder[indent] === " ") indent += 1;
+        const trimmed = remainder.slice(indent);
+        const closer = indent <= 3 ? FENCE_CLOSER_LINE.exec(trimmed)?.[1] : undefined;
+        if (closer && closer[0] === fence.char && closer.length >= fence.length) {
+          fence = null;
+        } else if (!inFootnote() && remainder.trim().length > 0) {
+          blocks.push({ kind: "code", text: remainder });
+        }
+        continue;
+      }
+      fence = null;
+      containers.length = matched;
+      flushParagraph();
+      table = null;
+    }
+
+    const { position: initialPosition, matched } = matchMarkdownBlockContainers(source, containers);
+    let position = initialPosition;
+    let indent = 0;
+    while (source[position + indent] === " ") indent += 1;
+    let content = source.slice(position + indent);
+
+    if (matched < containers.length) {
+      const exitsList = containers[matched]?.kind === "list";
+      const canContinueParagraph =
+        paragraphLines.length > 0 &&
+        content.length > 0 &&
+        (indent >= 4 ||
+          (!PARAGRAPH_INTERRUPTION_LINE.test(content) &&
+            !(exitsList && LIST_ITEM_PREFIX.test(content))));
+      if (canContinueParagraph) {
+        if (!inFootnote()) paragraphLines.push(content);
+        continue;
+      }
+      flushParagraph();
+      containers.length = matched;
+      table = null;
+    }
+
+    let openedListOnLine = false;
+    let handled = false;
+    for (;;) {
+      if (content.length === 0) {
+        flushParagraph();
+        table = null;
+        handled = true;
+        break;
+      }
+
+      if (indent >= 4 && paragraphLines.length === 0) {
+        markBlockquoteNonBlank();
+        table = null;
+        if (!inFootnote()) {
+          blocks.push({ kind: "code", text: source.slice(position + 4) });
+        }
+        handled = true;
+        break;
+      }
+
+      if (indent <= 3 && content.startsWith(">")) {
+        flushParagraph();
+        table = null;
+        markBlockquoteNonBlank();
+        containers.push({ kind: "blockquote", alertEligible: true });
+        position += indent + 1;
+        if (source[position] === " ") position += 1;
+        indent = 0;
+        while (source[position + indent] === " ") indent += 1;
+        content = source.slice(position + indent);
+        continue;
+      }
+
+      if (indent <= 3) {
+        const fenceMatch = FENCE_OPENER_LINE.exec(content);
+        if (fenceMatch) {
+          const marker = fenceMatch[1]!;
+          const info = fenceMatch[2] ?? "";
+          if (!(marker[0] === "`" && info.includes("`"))) {
+            flushParagraph();
+            table = null;
+            markBlockquoteNonBlank();
+            fence = {
+              char: marker[0] as "`" | "~",
+              length: marker.length,
+              containerDepth: containers.length,
+            };
+            handled = true;
+            break;
+          }
+        }
+
+        const startTerminatedHtmlBlock = (closePattern: RegExp) => {
+          flushParagraph();
+          table = null;
+          markBlockquoteNonBlank();
+          htmlBlock = {
+            kind: "terminated",
+            closePattern,
+            containerDepth: containers.length,
+            lines: [content],
+          };
+          if (closePattern.test(content)) {
+            flushHtmlBlock();
+          }
+          handled = true;
+        };
+
+        if (HTML_TYPE1_BLOCK_OPEN.test(content)) {
+          startTerminatedHtmlBlock(HTML_TYPE1_BLOCK_CLOSE);
+          break;
+        }
+        if (content.startsWith("<!--")) {
+          startTerminatedHtmlBlock(/-->/);
+          break;
+        }
+        if (content.startsWith("<?")) {
+          startTerminatedHtmlBlock(/\?>/);
+          break;
+        }
+        if (content.startsWith("<![CDATA[")) {
+          startTerminatedHtmlBlock(/\]\]>/);
+          break;
+        }
+        if (content[0] === "<" && content[1] === "!" && isAsciiLetter(content[2])) {
+          startTerminatedHtmlBlock(/>/);
+          break;
+        }
+
+        if (HTML_TYPE6_BLOCK_OPEN.test(content)) {
+          flushParagraph();
+          table = null;
+          markBlockquoteNonBlank();
+          htmlBlock = {
+            kind: "blank",
+            closePattern: null,
+            containerDepth: containers.length,
+            lines: [content],
+          };
+          handled = true;
+          break;
+        }
+
+        if (paragraphLines.length === 0 && content.startsWith("<")) {
+          const type7Token = scanHtmlTagAt(content, 0, false);
+          if (
+            type7Token?.kind === "tag" &&
+            !(!type7Token.closing && /^(?:pre|script|style|textarea)$/i.test(type7Token.tagName)) &&
+            /^[ \t]*$/.test(content.slice(type7Token.end))
+          ) {
+            flushParagraph();
+            table = null;
+            markBlockquoteNonBlank();
+            htmlBlock = {
+              kind: "blank",
+              closePattern: null,
+              containerDepth: containers.length,
+              lines: [content],
+            };
+            handled = true;
+            break;
+          }
+        }
+
+        const footnoteMatch = FOOTNOTE_DEFINITION_LINE.exec(content);
+        if (footnoteMatch) {
+          flushParagraph();
+          table = null;
+          markBlockquoteNonBlank();
+          footnoteLabels.add(footnoteMatch[1]!.toLowerCase());
+          containers.push({ kind: "footnote", indent: 4 });
+          const rest = content.slice(footnoteMatch[0].length);
+          if (rest.trim().length > 0) paragraphLines.push(rest);
+          handled = true;
+          break;
+        }
+
+        const listMatch = LIST_ITEM_PREFIX.exec(content);
+        if (listMatch) {
+          const orderedNumber = listMatch[2] !== undefined ? Number(listMatch[2]) : undefined;
+          const emptyItem = listMatch[0].length === content.length;
+          const canStartList =
+            paragraphLines.length === 0 ||
+            (!emptyItem && (orderedNumber === undefined || orderedNumber === 1));
+          if (canStartList) {
+            flushParagraph();
+            table = null;
+            markBlockquoteNonBlank();
+            const padding = listMatch[3]!.length;
+            const markerWidth =
+              listMatch[0].length - padding + (emptyItem || padding > 4 ? 1 : padding);
+            containers.push({ kind: "list", indent: indent + markerWidth });
+            position += indent + markerWidth;
+            indent = 0;
+            while (source[position + indent] === " ") indent += 1;
+            content = source.slice(position + indent);
+            openedListOnLine = true;
+            continue;
+          }
+        }
+      }
+
+      break;
+    }
+    if (handled) continue;
+
+    if (inFootnote()) {
+      paragraphLines.push(content);
+      continue;
+    }
+
+    const innermost = containers[containers.length - 1];
+    if (innermost?.kind === "blockquote" && innermost.alertEligible) {
+      innermost.alertEligible = false;
+      if (GITHUB_ALERT_LINE.test(content.trim())) {
+        flushParagraph();
+        table = null;
+        continue;
+      }
+    }
+
+    if (
+      paragraphLines.length > 0 &&
+      isMarkdownTableDelimiter(paragraphLines[paragraphLines.length - 1]!, content)
+    ) {
+      const headerLine = paragraphLines.pop()!;
+      flushParagraph();
+      const headerCells = splitMarkdownTableCells(headerLine);
+      for (const cell of headerCells) {
+        if (cell.length > 0) blocks.push({ kind: "inline", text: cell });
+      }
+      table = { depth: containers.length, columns: headerCells.length };
+      continue;
+    }
+
+    if (indent <= 3 && paragraphLines.length > 0 && SETEXT_UNDERLINE_LINE.test(content)) {
+      flushParagraph();
+      table = null;
+      continue;
+    }
+
+    if (indent <= 3 && THEMATIC_BREAK_LINE.test(content)) {
+      flushParagraph();
+      table = null;
+      continue;
+    }
+
+    if (indent <= 3 && paragraphLines.length === 0) {
+      const linkDef = consumeLinkReferenceDefinition(expandedLines, lineIndex, content, containers);
+      if (linkDef !== null) {
+        referenceLabels.add(normalizeReferenceLabel(linkDef.label));
+        table = null;
+        lineIndex = linkDef.endIndex;
+        continue;
+      }
+    }
+
+    if (indent <= 3) {
+      const atxHeading = ATX_HEADING_PREFIX.exec(content);
+      if (atxHeading) {
+        flushParagraph();
+        table = null;
+        const headingBody = content
+          .slice(atxHeading[0].length)
+          .replace(/^(?:#+[ \t]*)$/, "")
+          .replace(/[ \t]+#+[ \t]*$/, "");
+        if (headingBody.trim().length > 0) {
+          blocks.push({ kind: "inline", text: headingBody });
+        }
+        continue;
+      }
+    }
+
+    if (table !== null && table.depth === containers.length) {
+      for (const cell of splitMarkdownTableCells(content).slice(0, table.columns)) {
+        if (cell.length > 0) blocks.push({ kind: "inline", text: cell });
+      }
+      continue;
+    }
+
+    table = null;
+    const lineContent = openedListOnLine ? content.replace(TASK_LIST_PREFIX, "") : content;
+    paragraphLines.push(lineContent);
+  }
+  flushHtmlBlock();
+  flushParagraph();
+
+  const restorePattern = new RegExp(
+    `${escapeRegexLiteral(sentinelOpen)}(\\d+)${escapeRegexLiteral(sentinelClose)}`,
+    "g",
+  );
+  const htmlSentinelPattern = new RegExp(
+    `${escapeRegexLiteral(sentinelOpen)}h(\\d+)${escapeRegexLiteral(sentinelClose)}`,
+    "g",
+  );
+
+  const renderRawHtml = (rawSource: string): string => {
+    const items: HtmlStreamItem[] = [];
+    let cursor = 0;
+    while (cursor < rawSource.length) {
+      const lt = rawSource.indexOf("<", cursor);
+      if (lt < 0) {
+        items.push({ kind: "text", value: decodeHtmlEntitiesOnly(rawSource.slice(cursor)) });
+        break;
+      }
+      if (lt > cursor) {
+        items.push({ kind: "text", value: decodeHtmlEntitiesOnly(rawSource.slice(cursor, lt)) });
+      }
+      const token = scanHtmlTagAt(rawSource, lt, true);
+      if (token === null) {
+        items.push({ kind: "text", value: "<" });
+        cursor = lt + 1;
+        continue;
+      }
+      if (token.kind === "tag" && GFM_TAGFILTER_NAME.test(token.tagName)) {
+        items.push({ kind: "text", value: token.raw });
+      } else {
+        items.push({ kind: "token", token });
+      }
+      cursor = token.end;
+    }
+    return extractHtmlTreeText(items, { rootTag: "root", convertThreadLinks: true });
+  };
+
+  const renderInline = (inlineSource: string): string => {
+    const slots: InlineSlot[] = [];
+    const boundary = createSentinelBoundaryResolver(sentinelOpen, sentinelClose, slots);
+    const storeSlot = (
+      value: string,
+      leftBoundary = "<",
+      rightBoundary = ">",
+      rawSource?: string,
+    ) => {
+      const idx =
+        slots.push({
+          value,
+          leftBoundary,
+          rightBoundary,
+          ...(rawSource !== undefined ? { rawSource } : {}),
+        }) - 1;
+      return `${sentinelOpen}${idx}${sentinelClose}`;
+    };
+    const restoreSlots = (value: string) =>
+      slots.length === 0
+        ? value
+        : value.replace(
+            restorePattern,
+            (match, index: string) => slots[Number(index)]?.value ?? match,
+          );
+    const restoreRawSource = (value: string) =>
+      slots.length === 0
+        ? value
+        : value.replace(restorePattern, (match, index: string) => {
+            const slot = slots[Number(index)];
+            return slot?.rawSource ?? slot?.value ?? match;
+          });
+
+    const stripInlineWithoutCodeSpans = (
+      fragment: string,
+      inImage = false,
+      inLink = false,
+    ): string => {
+      const renderLinkLabel = (rawLabel: string, image: boolean) => {
+        const rendered = stripInlineWithoutCodeSpans(rawLabel, inImage || image, inLink || !image);
+        if (!inImage && !image && parseThreadLinkHref(rendered) !== null) {
+          return storeSlot("a thread", "[", ")");
+        }
+        return storeSlot(rendered, image ? "!" : "[", ")");
+      };
+
+      let plain = stripMarkdownLinks(fragment, referenceLabels, renderLinkLabel, restoreRawSource);
+
+      if (footnoteLabels.size > 0 && plain.includes("[^")) {
+        plain = plain.replace(
+          /\[\^((?:\\[\\[\]]|[^\s\\[\]]){1,999})\]/g,
+          (match, label: string, offset: number, source: string) =>
+            !isEscapedAt(source, offset) && footnoteLabels.has(label.toLowerCase()) ? "" : match,
+        );
+      }
+
+      const htmlTags: ScannedHtmlToken[] = [];
+      if (plain.includes("<")) {
+        let out = "";
+        let cursor = 0;
+        while (cursor < plain.length) {
+          const lt = plain.indexOf("<", cursor);
+          if (lt < 0) {
+            out += plain.slice(cursor);
+            break;
+          }
+          out += plain.slice(cursor, lt);
+          if (isEscapedAt(plain, lt)) {
+            out += "<";
+            cursor = lt + 1;
+            continue;
+          }
+          URI_AUTOLINK_AT.lastIndex = lt;
+          const uriMatch = URI_AUTOLINK_AT.exec(plain);
+          if (uriMatch) {
+            const decoded = decodeHtmlEntitiesOnly(uriMatch[1]!);
+            out += storeSlot(
+              !inImage && parseThreadLinkHref(decoded) !== null ? "a thread" : decoded,
+              "<",
+              ">",
+            );
+            cursor = lt + uriMatch[0].length;
+            continue;
+          }
+          EMAIL_AUTOLINK_AT.lastIndex = lt;
+          const emailMatch = EMAIL_AUTOLINK_AT.exec(plain);
+          if (emailMatch) {
+            out += storeSlot(decodeHtmlEntitiesOnly(emailMatch[1]!), "<", ">");
+            cursor = lt + emailMatch[0].length;
+            continue;
+          }
+          if (!inImage) {
+            const htmlToken = scanHtmlTagAt(plain, lt, false);
+            if (htmlToken) {
+              if (htmlToken.kind === "tag" && GFM_TAGFILTER_NAME.test(htmlToken.tagName)) {
+                out += storeSlot(htmlToken.raw, "<", ">");
+              } else {
+                const idx = htmlTags.push(htmlToken) - 1;
+                out += `${sentinelOpen}h${idx}${sentinelClose}`;
+              }
+              cursor = htmlToken.end;
+              continue;
+            }
+          }
+          out += "<";
+          cursor = lt + 1;
+        }
+        plain = out;
+      }
+
+      if (!inLink && !inImage) {
+        plain = replaceBareAutolinks(plain, storeSlot, boundary, true);
+      }
+      plain = stripMarkdownEmphasis(plain, boundary);
+      plain = decodeMarkdownEscapesAndEntities(plain);
+
+      if (htmlTags.length === 0) {
+        return restoreSlots(plain);
+      }
+      const items: HtmlStreamItem[] = [];
+      let cursor = 0;
+      htmlSentinelPattern.lastIndex = 0;
+      for (
+        let match = htmlSentinelPattern.exec(plain);
+        match !== null;
+        match = htmlSentinelPattern.exec(plain)
+      ) {
+        if (match.index > cursor) {
+          items.push({ kind: "text", value: restoreSlots(plain.slice(cursor, match.index)) });
+        }
+        const token = htmlTags[Number(match[1])];
+        if (token) items.push({ kind: "token", token });
+        cursor = match.index + match[0].length;
+      }
+      if (cursor < plain.length) {
+        items.push({ kind: "text", value: restoreSlots(plain.slice(cursor)) });
+      }
+      return extractHtmlTreeText(items, { rootTag: "p", convertThreadLinks: !inImage });
+    };
+
+    const withHardBreaks = inlineSource.replace(
+      /\\\r?\n/g,
+      (match, offset: number, source: string) => (isEscapedAt(source, offset) ? match : " "),
+    );
+    const withCodeSlots = replaceInlineCodeSpans(withHardBreaks, (code, rawSource) =>
+      storeSlot(code, "`", "`", rawSource),
+    );
+    return stripInlineWithoutCodeSpans(withCodeSlots);
+  };
+
+  const parts: string[] = [];
+  for (const block of blocks) {
+    const rendered =
+      block.kind === "code"
+        ? block.text
+        : block.kind === "rawHtml"
+          ? renderRawHtml(block.text)
+          : renderInline(block.text);
+    const compact = rendered.replace(/\s+/g, " ").trim();
+    if (compact.length > 0) parts.push(compact);
+  }
+  return parts.join(" ");
+}
+
+const DISCUSSION_WORKTREE_WINDOWS_PREFIX =
+  /(?<![A-Za-z0-9_])[A-Za-z]:[\\/](?:[^\s"'`]*?[\\/])?worktrees[\\/][^\\/\s"'`]+[\\/]discussion-[^\\/\s"'`]+[\\/]+(?=[^\s"'`)])/gi;
+const DISCUSSION_WORKTREE_POSIX_OR_RELATIVE_PREFIX =
+  /(?<=^|[\s"'`([,;=：])(?:[\\/]|[^\s"'`]*?[\\/])?worktrees[\\/][^\\/\s"'`]+[\\/]discussion-[^\\/\s"'`]+[\\/]+(?=[^\s"'`)])/gi;
+
+export function discussionWorkLabel(label: string, worktreePath: string | undefined): string {
+  let result = label;
+  const trimmedWorktree = worktreePath?.trim().replace(/[\\/]+$/, "");
+  const segments = trimmedWorktree ? trimmedWorktree.split(/[\\/]+/) : [];
+  const nonEmptySegments = segments.filter(Boolean);
+  const rawName = nonEmptySegments.at(-1);
+  const worktreeName = rawName && !/^[A-Za-z]:$/.test(rawName) ? rawName : undefined;
+
+  if (worktreeName && trimmedWorktree) {
+    const isWindowsDrive = /^[A-Za-z]:[\\/]/.test(trimmedWorktree);
+    const hasRootPrefix = /^[\\/]/.test(trimmedWorktree);
+    if (nonEmptySegments.length > 1 || hasRootPrefix) {
+      const boundary = isWindowsDrive ? "(?<![A-Za-z0-9_])" : "(?<=^|[\\s\"'`([,;=：])";
+      const fullPattern = segments.map(escapeRegexLiteral).join("[\\\\/]+");
+      result = result.replace(
+        new RegExp(`${boundary}${fullPattern}[\\\\/]+(?=[^\\s"'\`)])`, "gi"),
+        "",
+      );
+      if (/^discussion-/i.test(worktreeName)) {
+        const parentSegments = segments.slice(0, -1);
+        if (parentSegments.some(Boolean) || hasRootPrefix) {
+          const parentPattern = parentSegments.map(escapeRegexLiteral).join("[\\\\/]+");
+          result = result.replace(
+            new RegExp(
+              `${boundary}${parentPattern}[\\\\/]+discussion-[^\\\\/\\s"'\`]+[\\\\/]+(?=[^\\s"'\`)])`,
+              "gi",
+            ),
+            "",
+          );
+        }
+      }
+    }
+  }
+
+  result = result
+    .replace(DISCUSSION_WORKTREE_WINDOWS_PREFIX, "")
+    .replace(DISCUSSION_WORKTREE_POSIX_OR_RELATIVE_PREFIX, "");
+
+  if (worktreeName) {
+    const escapedName = escapeRegexLiteral(worktreeName);
+    result = result.replace(new RegExp(`${escapedName}[\\\\/]+(?=[^\\s"'\`)])`, "gi"), "");
+  }
+
+  return result;
+}
+
+function stripLeadingDiscussionMentions(
+  text: string,
+  participants?: ReadonlyArray<{ readonly name: string }>,
+): string {
+  const names = participants
+    ? participants
+        .map(({ name }) => name.trim())
+        .filter(Boolean)
+        .sort((a, b) => b.length - a.length)
+    : [];
+  let rest = text;
+  while (rest.startsWith("@")) {
+    const matchedName = names.find(
+      (name) =>
+        rest.slice(1, name.length + 1).toLowerCase() === name.toLowerCase() &&
+        (!rest[name.length + 1] || /[\s,:，：]/.test(rest[name.length + 1]!)) &&
+        !hasFollowingNumberedMemberSuffix(name, rest.slice(name.length + 1)),
+    );
+    if (matchedName) {
+      rest = rest.slice(matchedName.length + 1).replace(/^[\s,:，：]+/, "");
+      continue;
+    }
+    const genericMatch = rest.match(
+      /^@[\p{L}\p{N}_.-]+(?:(?:\s+[\p{L}\p{N}_.-]+)?\s*\(\d+\))?[\s,:，：]*/u,
+    );
+    if (!genericMatch) break;
+    rest = rest.slice(genericMatch[0].length);
+  }
+  return rest.trim();
+}
+
+export function discussionDisplayTitle(title: string): string {
+  const plain = replaceComposerContextReferences(title, (entry) => entry.label);
+  const firstLine = plain.split(/\r?\n/).find((line) => line.trim()) ?? "";
+  return firstLine.replace(/\s+/g, " ").trim();
+}
+
+function discussionOutlineTurnTitle(
+  question: string,
+  maxChars: number,
+  participants?: ReadonlyArray<{ readonly name: string }>,
+): string {
+  const normalized = discussionDisplayTitle(question);
+  const body = stripLeadingDiscussionMentions(normalized, participants) || normalized;
+  if (Array.from(body).length <= maxChars) return body;
+  const chars = Array.from(body);
+  const sentenceEnd = chars.findIndex((char) => /[。？！?!]/.test(char));
+  if (sentenceEnd >= 11 && sentenceEnd + 1 <= maxChars)
+    return chars.slice(0, sentenceEnd + 1).join("");
+  let shortened = chars.slice(0, Math.max(0, maxChars - 1)).join("");
+  const lastSpace = shortened.lastIndexOf(" ");
+  if (lastSpace >= 12) shortened = shortened.slice(0, lastSpace);
+  return `${shortened.trimEnd()}…`;
+}
+
+function discussionMessageMemberCount(
+  message: Pick<DiscussionMessage, "members" | "models">,
+  fallbackMemberCount?: number,
+): number {
+  return message.members?.length || message.models.length || fallbackMemberCount || 0;
+}
+
+function discussionMessageScopeKey(audience: readonly number[] | null): string {
+  return audience === null ? "public" : audience.join(",");
+}
+
+export function discussionMessageAudience(
+  message: DiscussionMessage,
+  fallbackMemberCount?: number,
+): readonly number[] | null {
+  const memberCount = discussionMessageMemberCount(message, fallbackMemberCount);
+  if (message.visibility === "group") {
+    return discussionAudienceOf(message, memberCount);
+  }
+  if (discussionScope(message, memberCount) === "public") return null;
+  return discussionAudienceOf(message, memberCount);
+}
+
+const decodeMessage = Schema.decodeUnknownOption(DiscussionMessage);
+export function discussionTimeline(input: DiscussionInput, steps: ReadonlyArray<WorkflowStep>) {
+  if (!input.chat) return [];
+  const roster = resolveDiscussionRoster(input.participants, steps);
+  const byName = new Map(steps.map((step) => [step.name, step]));
+  const messages: DiscussionMessage[] = [
+    {
+      ...(input.runtimeMode !== undefined ? { runtimeMode: input.runtimeMode } : {}),
+      ...input.chat,
+      question: input.question,
+      models: input.participants,
+    },
+  ];
+  for (let turn = 1; turn <= steps.length; turn++) {
+    const step = byName.get(discussionMessageStep(turn));
+    if (step?.status !== "completed") break;
+    const next = decodeMessage(step.result);
+    if (Option.isNone(next)) break;
+    messages.push(next.value);
+  }
+  return messages.map((message, turn) => {
+    const reply = (member: number, pass: number) => {
+      const name = discussionReplyStep(turn, pass, member);
+      return { name, member, step: byName.get(name) };
+    };
+    const replies = message.shareOnly ? [] : message.recipients.map((member) => reply(member, 0));
+    if (message.automatic) {
+      const turnMemberCount =
+        message.members?.length ?? Math.max(roster.participants.length, message.models.length);
+      for (let pass = 1; pass <= (message.followUps ?? DISCUSSION_FOLLOW_UPS); pass++) {
+        let member = -1;
+        for (let index = 0; index < turnMemberCount; index += 1) {
+          if (byName.has(discussionReplyStep(turn, pass, index))) {
+            member = index;
+            break;
+          }
+        }
+        if (member < 0) break;
+        const next = reply(member, pass);
+        if (typeof next.step?.result !== "string" || next.step.result.trim() !== DISCUSSION_PASS)
+          replies.push(next);
+      }
+    }
+    return { turn, message, replies };
+  });
+}
+
+export type DiscussionTimeline = ReturnType<typeof discussionTimeline>;
+
+const decodeRoundSummary = Schema.decodeUnknownOption(DiscussionRoundSummary);
+
+export interface DiscussionTurnSummaryState {
+  readonly step: WorkflowStep | undefined;
+  readonly status: WorkflowStep["status"] | null;
+  readonly summary: DiscussionRoundSummary | null;
+}
+
+export function discussionTurnSummary(
+  steps: ReadonlyArray<WorkflowStep>,
+  turn: number,
+  stepByName?: ReadonlyMap<string, WorkflowStep>,
+): DiscussionTurnSummaryState {
+  const stepName = discussionSummaryStep(turn);
+  const step = stepByName
+    ? stepByName.get(stepName)
+    : steps.find((entry) => entry.name === stepName);
+  if (!step) {
+    return { step: undefined, status: null, summary: null };
+  }
+  const parsed =
+    step.status === "completed" ? Option.getOrNull(decodeRoundSummary(step.result)) : null;
+  return {
+    step,
+    status: step.status,
+    summary: parsed,
+  };
+}
+
+export interface DiscussionSummaryProvider {
+  readonly instanceId: ProviderInstanceId;
+  readonly models?: ReadonlyArray<{ readonly slug: string; readonly name: string }> | undefined;
+  readonly snapshot?:
+    | {
+        readonly models: ReadonlyArray<{ readonly slug: string; readonly name: string }>;
+      }
+    | undefined;
+}
+
+export interface DiscussionSummaryAttribution<
+  TProvider extends DiscussionSummaryProvider = DiscussionSummaryProvider,
+> {
+  readonly label: string | null;
+  readonly provider: TProvider | undefined;
+  readonly isDedicated: boolean;
+}
+
+export function resolveDiscussionSummaryAttribution<TProvider extends DiscussionSummaryProvider>(
+  summary: Pick<DiscussionRoundSummary, "member" | "instanceId" | "author" | "model">,
+  members: DiscussionInput["participants"],
+  providers: ReadonlyArray<TProvider>,
+  options?: ReadonlyMap<
+    ProviderInstanceId,
+    ReadonlyArray<{ readonly slug: string; readonly name: string }>
+  >,
+): DiscussionSummaryAttribution<TProvider> {
+  const participant = summary.member !== undefined ? members[summary.member] : undefined;
+  const instanceId = participant?.instanceId ?? summary.instanceId;
+  const provider = instanceId
+    ? providers.find((item) => item.instanceId === instanceId)
+    : undefined;
+  const modelDisplayName = instanceId
+    ? (options?.get(instanceId)?.find((option) => option.slug === summary.model)?.name ??
+      provider?.models?.find((option) => option.slug === summary.model)?.name ??
+      provider?.snapshot?.models.find((option) => option.slug === summary.model)?.name)
+    : undefined;
+  const trimmedAuthor = summary.author?.trim() || undefined;
+  const trimmedModel = summary.model.trim() || undefined;
+
+  if (summary.member !== undefined) {
+    return {
+      label: participant?.name ?? trimmedAuthor ?? modelDisplayName ?? trimmedModel ?? null,
+      provider,
+      isDedicated: false,
+    };
+  }
+
+  const customAuthor = trimmedAuthor && trimmedAuthor !== trimmedModel ? trimmedAuthor : undefined;
+  return {
+    label: customAuthor ?? modelDisplayName ?? trimmedAuthor ?? trimmedModel ?? null,
+    provider,
+    isDedicated: true,
+  };
+}
+
+export interface DiscussionJumpTarget {
+  readonly audience: readonly number[] | null;
+  readonly turn: number;
+  readonly rowId: string;
+  readonly kind: "turn" | "reply" | "summary";
+  readonly replyName?: string | undefined;
+}
+
+export interface DiscussionOutlineReply {
+  readonly name: string;
+  readonly member: number;
+  readonly memberName: string;
+  readonly pass: number;
+  readonly replyTo: string | null;
+  readonly preview: string;
+  readonly status: WorkflowStep["status"];
+}
+
+export interface DiscussionOutlineSummary {
+  readonly status: WorkflowStep["status"];
+  readonly hasContent: boolean;
+}
+
+export interface DiscussionOutlineTurn {
+  readonly turn: number;
+  readonly scope: string;
+  readonly audience: readonly number[] | null;
+  readonly visibility: DiscussionMessage["visibility"];
+  readonly automatic: boolean;
+  readonly title: string;
+  readonly rowId: string;
+  readonly replies: ReadonlyArray<DiscussionOutlineReply>;
+  readonly summary: DiscussionOutlineSummary | null;
+  readonly isRunning: boolean;
+}
+
+export function discussionOutlineTurns(
+  allTimeline: DiscussionTimeline,
+  steps: ReadonlyArray<WorkflowStep>,
+  participants: DiscussionInput["participants"],
+): DiscussionOutlineTurn[] {
+  const stepByName = new Map(steps.map((step) => [step.name, step]));
+  return allTimeline.map(({ turn, message, replies }) => {
+    const audience = discussionMessageAudience(message, participants.length);
+    const scope = discussionMessageScopeKey(audience);
+    const outlineReplies: DiscussionOutlineReply[] = [];
+    for (const reply of replies) {
+      const { name, member, step } = reply;
+      if (!step) continue;
+      if (step.status === "running") {
+        const pass = Number(name.match(/^reply-\d+-(\d+)-/)?.[1] ?? 0);
+        const preview =
+          typeof step.result === "string"
+            ? discussionPlainSummary(discussionStreamText(step.result))
+            : "";
+        outlineReplies.push({
+          name,
+          member,
+          memberName: participants[member]?.name ?? "",
+          pass,
+          replyTo: discussionReplyTo({ member, name, step }, pass, replies, participants) ?? null,
+          preview,
+          status: step.status,
+        });
+        continue;
+      }
+      if (step.status !== "completed" || typeof step.result !== "string") continue;
+      const trimmed = step.result.trim();
+      if (!trimmed || trimmed === DISCUSSION_PASS) continue;
+      const pass = Number(name.match(/^reply-\d+-(\d+)-/)?.[1] ?? 0);
+      outlineReplies.push({
+        name,
+        member,
+        memberName: participants[member]?.name ?? "",
+        pass,
+        replyTo: discussionReplyTo({ member, name, step }, pass, replies, participants) ?? null,
+        preview: discussionPlainSummary(step.result),
+        status: step.status,
+      });
+    }
+
+    const summaryState = discussionTurnSummary(steps, turn, stepByName);
+    const summary: DiscussionOutlineSummary | null = summaryState.status
+      ? {
+          status: summaryState.status,
+          hasContent:
+            summaryState.summary !== null &&
+            discussionSummaryMarkdown(summaryState.summary).length > 0,
+        }
+      : null;
+    const isRunning =
+      replies.some(({ step }) => step?.status === "running") || summary?.status === "running";
+
+    return {
+      turn,
+      scope,
+      audience,
+      visibility: message.visibility,
+      automatic: message.automatic,
+      title: discussionOutlineTurnTitle(message.question, 36, participants),
+      rowId: discussionMessageStep(turn),
+      replies: outlineReplies,
+      summary,
+      isRunning,
+    };
+  });
+}
+
+export const DISCUSSION_SCROLL_SPY_OFFSET_PX = 120;
+
+export function discussionVisibleTurnFromRects(
+  containerTop: number,
+  entries: ReadonlyArray<{ readonly turn: number; readonly top: number; readonly bottom: number }>,
+): number | null {
+  if (entries.length === 0) return null;
+  const anchor = containerTop + DISCUSSION_SCROLL_SPY_OFFSET_PX;
+  for (const entry of entries) {
+    if (entry.top <= anchor && entry.bottom > anchor) {
+      return entry.turn;
+    }
+  }
+  const visible = entries.filter((entry) => entry.bottom > containerTop);
+  const candidates = visible.length > 0 ? visible : entries;
+  let best = candidates[0]!;
+  let bestDistance =
+    best.bottom < anchor ? anchor - best.bottom : best.top > anchor ? best.top - anchor : 0;
+  for (let index = 1; index < candidates.length; index += 1) {
+    const entry = candidates[index]!;
+    const distance =
+      entry.bottom < anchor ? anchor - entry.bottom : entry.top > anchor ? entry.top - anchor : 0;
+    if (distance < bestDistance) {
+      best = entry;
+      bestDistance = distance;
+    }
+  }
+  return best.turn;
+}
+
+export function discussionProcessCollapseDefault(input: {
+  readonly turn: number;
+  readonly latestTurnInView: number;
+  readonly visibility: DiscussionMessage["visibility"];
+  readonly automatic: boolean;
+  readonly replyCount: number;
+  readonly hasCompletedSummary: boolean;
+  readonly isRunning: boolean;
+}): boolean {
+  if (input.visibility === "independent" || input.isRunning || input.replyCount < 2) {
+    return false;
+  }
+  return (
+    input.turn < input.latestTurnInView &&
+    (input.hasCompletedSummary || input.automatic || input.replyCount >= 4)
+  );
+}
+
+export function isDiscussionTurnRunning(input: {
+  readonly turn: number;
+  readonly message: DiscussionMessage;
+  readonly replies: DiscussionTimeline[number]["replies"];
+  readonly stepNames: ReadonlySet<string> | ReadonlyMap<string, unknown>;
+  readonly summaryStatus: WorkflowStep["status"] | null;
+  readonly latestAllTurn: number;
+  readonly runEnded: boolean;
+  readonly runStatus: WorkflowRun["status"];
+}): boolean {
+  const hasNextMessageStep = input.stepNames.has(discussionMessageStep(input.turn + 1));
+  const hasRunningReply = input.replies.some(({ step }) => step?.status === "running");
+  const hasPendingReply =
+    !input.runEnded &&
+    !input.message.shareOnly &&
+    input.replies.some(({ step }) => step === undefined);
+  const isAwaitingFollowUp =
+    !input.runEnded &&
+    input.turn === input.latestAllTurn &&
+    input.runStatus === "running" &&
+    !hasNextMessageStep &&
+    input.summaryStatus !== "running";
+  return hasRunningReply || hasPendingReply || isAwaitingFollowUp;
+}
+
+export interface DiscussionCollapsibleProcessState {
+  readonly collapsibleTurns: readonly number[];
+  readonly expandedTurns: readonly number[];
+}
+
+function discussionViewScopeKey(message: DiscussionMessage, memberCount: number): string {
+  return discussionMessageScopeKey(discussionMessageAudience(message, memberCount));
+}
+
+export function discussionCollapsibleProcessState(input: {
+  readonly allTimeline: DiscussionTimeline;
+  readonly memberCount: number;
+  readonly steps: ReadonlyArray<WorkflowStep>;
+  readonly processOpenOverrides: ReadonlyMap<number, boolean>;
+  readonly latestAllTurn: number;
+  readonly runEnded: boolean;
+  readonly runStatus: WorkflowRun["status"];
+}): DiscussionCollapsibleProcessState {
+  const stepByName = new Map(input.steps.map((step) => [step.name, step]));
+  const latestTurnByScope = new Map<string, number>();
+  for (const { turn, message } of input.allTimeline) {
+    latestTurnByScope.set(discussionViewScopeKey(message, input.memberCount), turn);
+  }
+  const collapsibleTurns: number[] = [];
+  const expandedTurns: number[] = [];
+  for (const { turn, message, replies } of input.allTimeline) {
+    if (message.visibility === "independent" || replies.length < 2) continue;
+    const summaryInfo = discussionTurnSummary(input.steps, turn, stepByName);
+    const isRunning = isDiscussionTurnRunning({
+      turn,
+      message,
+      replies,
+      stepNames: stepByName,
+      summaryStatus: summaryInfo.status,
+      latestAllTurn: input.latestAllTurn,
+      runEnded: input.runEnded,
+      runStatus: input.runStatus,
+    });
+    if (isRunning) continue;
+    collapsibleTurns.push(turn);
+    const latestTurnInView =
+      latestTurnByScope.get(discussionViewScopeKey(message, input.memberCount)) ?? -1;
+    const hasCompletedSummary = summaryInfo.status === "completed" && summaryInfo.summary !== null;
+    const collapsedByDefault = discussionProcessCollapseDefault({
+      turn,
+      latestTurnInView,
+      visibility: message.visibility,
+      automatic: message.automatic,
+      replyCount: replies.length,
+      hasCompletedSummary,
+      isRunning,
+    });
+    if (input.processOpenOverrides.get(turn) ?? !collapsedByDefault) {
+      expandedTurns.push(turn);
+    }
+  }
+  return { collapsibleTurns, expandedTurns };
+}
+
+export function setDiscussionProcessOverrides(
+  previous: ReadonlyMap<number, boolean>,
+  turns: ReadonlyArray<number>,
+  expanded: boolean,
+): ReadonlyMap<number, boolean> {
+  if (turns.length === 0) return previous;
+  let changed = false;
+  for (const turn of turns) {
+    if (previous.get(turn) !== expanded) {
+      changed = true;
+      break;
+    }
+  }
+  if (!changed) return previous;
+  const next = new Map(previous);
+  for (const turn of turns) {
+    next.set(turn, expanded);
+  }
+  return next;
+}
+
+export function discussionDefaultSummaryMember(
+  turnItem: DiscussionTimeline[number],
+  memberCount: number,
+  removedMembers?: ReadonlySet<number>,
+): number {
+  const turnMemberCount = discussionMessageMemberCount(turnItem.message, memberCount);
+  const rawAudience =
+    discussionMessageAudience(turnItem.message, memberCount) ??
+    discussionAudienceOf(turnItem.message, turnMemberCount);
+  const audience = removedMembers
+    ? rawAudience.filter((index) => !removedMembers.has(index))
+    : rawAudience;
+  for (let index = turnItem.replies.length - 1; index >= 0; index -= 1) {
+    const reply = turnItem.replies[index]!;
+    if (
+      reply.step?.status === "completed" &&
+      typeof reply.step.result === "string" &&
+      reply.step.result.trim().length > 0 &&
+      reply.step.result.trim() !== DISCUSSION_PASS &&
+      audience.includes(reply.member)
+    ) {
+      return reply.member;
+    }
+  }
+  return audience[0] ?? 0;
+}
+
+export function discussionReplyChainPreview(
+  replies: ReadonlyArray<{ readonly member: number; readonly step?: WorkflowStep | undefined }>,
+  members: ReadonlyArray<{ readonly name: string }>,
+): string[] {
+  const chain: string[] = [];
+  for (const { member, step } of replies) {
+    if (
+      step?.status !== "completed" ||
+      typeof step.result !== "string" ||
+      !step.result.trim() ||
+      step.result.trim() === DISCUSSION_PASS
+    ) {
+      continue;
+    }
+    const name = members[member]?.name;
+    if (!name) continue;
+    if (chain.at(-1) !== name) {
+      chain.push(name);
+    }
+  }
+  return chain;
+}
+
+export interface DiscussionLegacySummaryLabels {
+  readonly conclusions: string;
+  readonly disagreements: string;
+  readonly decisions: string;
+}
+
+export function discussionSummaryMarkdown(
+  summary: DiscussionRoundSummary,
+  labels?: DiscussionLegacySummaryLabels,
+): string {
+  const markdown = summary.markdown?.trim();
+  if (markdown) return markdown;
+
+  const hasStructured =
+    summary.conclusions.length > 0 ||
+    summary.disagreements.length > 0 ||
+    summary.decisions.length > 0;
+  const sections: string[] = [];
+  const headline = summary.headline.trim();
+  if (headline && headline !== "…") {
+    sections.push(hasStructured ? `### ${headline}` : headline);
+  }
+  if (summary.conclusions.length > 0) {
+    const items = summary.conclusions
+      .map((point, index) => {
+        const attributed = point.members?.length ? ` (${point.members.join(", ")})` : "";
+        return `${index + 1}. ${point.text}${attributed}`;
+      })
+      .join("\n");
+    sections.push(labels ? `#### ${labels.conclusions}\n${items}` : items);
+  }
+  if (summary.disagreements.length > 0) {
+    const items = summary.disagreements
+      .map((entry) =>
+        [
+          `- **${entry.topic}**`,
+          ...entry.positions.map((position) => `  - **${position.member}**: ${position.stance}`),
+        ].join("\n"),
+      )
+      .join("\n");
+    sections.push(labels ? `#### ${labels.disagreements}\n${items}` : items);
+  }
+  if (summary.decisions.length > 0) {
+    const items = summary.decisions.map((decision) => `- ${decision}`).join("\n");
+    sections.push(labels ? `#### ${labels.decisions}\n${items}` : items);
+  }
+  return sections.join("\n\n");
+}
+
+function discussionSummaryPlainText(summary: DiscussionRoundSummary): string {
+  return discussionPlainSummary(discussionSummaryMarkdown(summary));
+}
+
+export function discussionStepEnvironmentId(
+  stepEnvironmentId: string | null,
+  discussionEnvironmentId: EnvironmentId,
+): EnvironmentId {
+  return EnvironmentId.make(stepEnvironmentId ?? discussionEnvironmentId);
+}
+
+export function discussionRunningScopes(
+  timeline: DiscussionTimeline,
+  members: number,
+  runActive: boolean,
+): ReadonlySet<string> {
+  if (!runActive) return new Set();
+  return new Set(
+    timeline.flatMap(({ message, replies }) =>
+      replies.some(({ step }) => step?.status === "running")
+        ? [discussionMessageScopeKey(discussionMessageAudience(message, members))]
+        : [],
+    ),
+  );
+}
+
+export function discussionViewItems(
+  timeline: DiscussionTimeline,
+  audience: readonly number[] | null,
+  members: number,
+) {
+  const scope = audience === null ? "public" : [...audience].sort((a, b) => a - b).join(",");
+  return timeline.filter(
+    ({ message }) =>
+      discussionMessageScopeKey(discussionMessageAudience(message, members)) === scope,
+  );
+}
+
+export function discussionPublicBackground(timeline: DiscussionTimeline) {
+  return timeline.filter(({ message }) => message.visibility === "public");
+}
+
+// Server conversation() only injects public-scope history into independent turns when includeHistory is set.
+export function discussionIndependentPriorRoundCount(timeline: DiscussionTimeline): number {
+  return discussionPublicBackground(timeline).length;
+}
+
+export interface DiscussionBranchContextItem {
+  readonly kind: "public" | "independent";
+  readonly turn: number;
+  readonly message: DiscussionMessage;
+  readonly replies: DiscussionTimeline[number]["replies"];
+}
+
+export function discussionBranchContext(
+  timeline: DiscussionTimeline,
+  audience: readonly number[] | null,
+): DiscussionBranchContextItem[] {
+  if (audience === null || audience.length === 0) return [];
+  const privateMember = audience.length === 1 ? audience[0]! : null;
+  const items: DiscussionBranchContextItem[] = [];
+  for (const { turn, message, replies } of timeline) {
+    if (message.visibility !== "independent" && discussionMessageAudience(message) === null) {
+      items.push({ kind: "public", turn, message, replies });
+      continue;
+    }
+    if (privateMember === null || message.visibility !== "independent") continue;
+    const ownReplies = replies.filter(
+      ({ member, step }) =>
+        member === privateMember &&
+        step?.status === "completed" &&
+        typeof step.result === "string" &&
+        step.result.trim().length > 0 &&
+        step.result.trim() !== DISCUSSION_PASS,
+    );
+    if (ownReplies.length === 0) continue;
+    items.push({ kind: "independent", turn, message, replies: ownReplies });
+  }
+  return items;
+}
+
+export function discussionBranchSummaries(timeline: DiscussionTimeline, members: number) {
+  const branches = new Map<string, { audience: number[]; count: number }>();
+  for (const { message } of timeline) {
+    const audience = discussionMessageAudience(message, members);
+    if (audience === null) continue;
+    const scope = audience.join(",");
+    const branch = branches.get(scope);
+    if (branch) branch.count++;
+    else branches.set(scope, { audience: [...audience], count: 1 });
+  }
+  return [...branches.values()];
+}
+
+export function discussionSearchItems(
+  timeline: DiscussionTimeline,
+  sources: readonly DiscussionSource[],
+  query: string,
+) {
+  const filter = query.trim().toLocaleLowerCase();
+  if (!filter) return timeline;
+  const turns = new Set(
+    sources
+      .filter((source) => source.text.toLocaleLowerCase().includes(filter))
+      .map((source) => source.turn),
+  );
+  return timeline.filter(({ turn }) => turns.has(turn));
+}
+
+export interface DiscussionFindMatch {
+  readonly id: string;
+  readonly turn: number;
+  readonly kind: "question" | "reply" | "summary";
+  readonly member: number | null;
+  readonly replyName: string | null;
+  readonly isIndependent: boolean;
+  readonly scope: string;
+  readonly audience: readonly number[] | null;
+  readonly occurrence: number;
+}
+
+export interface DiscussionOtherViewMatchSummary {
+  readonly scope: string;
+  readonly audience: readonly number[] | null;
+  readonly count: number;
+}
+
+export interface DiscussionFindResult {
+  readonly matches: readonly DiscussionFindMatch[];
+  readonly otherViews: readonly DiscussionOtherViewMatchSummary[];
+}
+
+export const EMPTY_DISCUSSION_FIND_RESULT: DiscussionFindResult = {
+  matches: [],
+  otherViews: [],
+};
+
+export function discussionFindResult(
+  timeline: DiscussionTimeline,
+  sources: readonly DiscussionSource[],
+  activeAudience: readonly number[] | null,
+  memberCount: number,
+  query: string,
+  steps?: ReadonlyArray<WorkflowStep>,
+): DiscussionFindResult {
+  const trimmed = query.trim();
+  if (!trimmed) return EMPTY_DISCUSSION_FIND_RESULT;
+
+  const sourceTextById = new Map(sources.map((source) => [source.id, source.text]));
+  const stepByName = steps ? new Map(steps.map((step) => [step.name, step])) : undefined;
+  const activeScope =
+    activeAudience === null ? "public" : [...activeAudience].sort((a, b) => a - b).join(",");
+  const matches: DiscussionFindMatch[] = [];
+  const otherByScope = new Map<
+    string,
+    { scope: string; audience: readonly number[] | null; count: number }
+  >();
+
+  const recordMatches = (
+    match: Omit<DiscussionFindMatch, "occurrence">,
+    occurrenceCount: number,
+  ) => {
+    if (occurrenceCount <= 0) return;
+    if (match.scope === activeScope) {
+      for (let occurrence = 0; occurrence < occurrenceCount; occurrence += 1) {
+        matches.push({ ...match, occurrence });
+      }
+      return;
+    }
+    const existing = otherByScope.get(match.scope);
+    if (existing) existing.count += occurrenceCount;
+    else
+      otherByScope.set(match.scope, {
+        scope: match.scope,
+        audience: match.audience,
+        count: occurrenceCount,
+      });
+  };
+
+  for (const { turn, message, replies } of timeline) {
+    const audience = discussionMessageAudience(message, memberCount);
+    const scope = discussionMessageScopeKey(audience);
+    const isIndependent = message.visibility === "independent";
+    const questionId = discussionMessageStep(turn);
+    const questionText = sourceTextById.get(questionId) ?? message.question;
+    const questionOccurrences = countThreadSearchOccurrences(questionText, trimmed);
+    if (questionOccurrences > 0) {
+      recordMatches(
+        {
+          id: questionId,
+          turn,
+          kind: "question",
+          member: null,
+          replyName: null,
+          isIndependent,
+          scope,
+          audience,
+        },
+        questionOccurrences,
+      );
+    }
+    for (const { name, member, step } of replies) {
+      if (typeof step?.result !== "string") continue;
+      const trimmedResult = step.result.trim();
+      if (!trimmedResult || trimmedResult === DISCUSSION_PASS) continue;
+      const visibleText = discussionPlainSummary(step.result);
+      const replyOccurrences = countThreadSearchOccurrences(visibleText, trimmed);
+      if (replyOccurrences > 0) {
+        recordMatches(
+          {
+            id: name,
+            turn,
+            kind: "reply",
+            member,
+            replyName: name,
+            isIndependent,
+            scope,
+            audience,
+          },
+          replyOccurrences,
+        );
+      }
+    }
+    if (steps) {
+      const { summary } = discussionTurnSummary(steps, turn, stepByName);
+      if (summary) {
+        const summaryText = discussionSummaryPlainText(summary);
+        const summaryOccurrences = countThreadSearchOccurrences(summaryText, trimmed);
+        if (summaryOccurrences > 0) {
+          recordMatches(
+            {
+              id: discussionSummaryStep(turn),
+              turn,
+              kind: "summary",
+              member: summary.member ?? null,
+              replyName: null,
+              isIndependent,
+              scope,
+              audience,
+            },
+            summaryOccurrences,
+          );
+        }
+      }
+    }
+  }
+
+  const otherViews = [...otherByScope.values()].sort((left, right) => {
+    if (left.scope === "public") return -1;
+    if (right.scope === "public") return 1;
+    return 0;
+  });
+
+  return { matches, otherViews };
+}
+
+export function discussionFindRevealTargets(match: DiscussionFindMatch | null): {
+  readonly expandCardTurn: number | null;
+  readonly expandProcessTurn: number | null;
+  readonly expandReplyName: string | null;
+} {
+  if (!match || match.kind !== "reply") {
+    return { expandCardTurn: null, expandProcessTurn: null, expandReplyName: null };
+  }
+  if (match.isIndependent) {
+    return {
+      expandCardTurn: match.turn,
+      expandProcessTurn: null,
+      expandReplyName: match.replyName,
+    };
+  }
+  return {
+    expandCardTurn: null,
+    expandProcessTurn: match.turn,
+    expandReplyName: match.replyName,
+  };
+}
+
+export type DiscussionMemberStatus = "running" | "completed" | "failed" | "idle";
+
+export interface DiscussionMemberSummary {
+  readonly index: number;
+  readonly name: string;
+  readonly instanceId: ProviderInstanceId;
+  readonly model: string;
+  readonly options?: ModelSelection["options"] | undefined;
+  readonly status: DiscussionMemberStatus;
+  readonly threadRef: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId } | null;
+}
+
+export function discussionMemberSummaries(
+  timeline: DiscussionTimeline,
+  participants: DiscussionInput["participants"],
+  selections: ReadonlyArray<ModelSelection>,
+  discussionEnvironmentId: EnvironmentId,
+  runActive: boolean,
+): DiscussionMemberSummary[] {
+  const latestModelRow = timeline.at(-1)?.message.models;
+  return participants.map((participant, index) => {
+    let running = false;
+    let latestStatus: WorkflowStep["status"] | null = null;
+    let threadRef: DiscussionMemberSummary["threadRef"] = null;
+
+    for (let turnIndex = timeline.length - 1; turnIndex >= 0; turnIndex -= 1) {
+      const replies = timeline[turnIndex]!.replies;
+      for (let replyIndex = replies.length - 1; replyIndex >= 0; replyIndex -= 1) {
+        const reply = replies[replyIndex]!;
+        if (reply.member !== index || !reply.step) continue;
+        if (runActive && reply.step.status === "running") running = true;
+        if (latestStatus === null) latestStatus = reply.step.status;
+        if (threadRef === null && reply.step.threadId) {
+          threadRef = {
+            environmentId: discussionStepEnvironmentId(
+              reply.step.environmentId,
+              discussionEnvironmentId,
+            ),
+            threadId: ThreadId.make(reply.step.threadId),
+          };
+        }
+      }
+    }
+
+    const status: DiscussionMemberStatus = running
+      ? "running"
+      : latestStatus === "failed"
+        ? "failed"
+        : latestStatus === "completed"
+          ? "completed"
+          : "idle";
+    const selection = selections[index];
+    const rowModel = latestModelRow?.[index];
+    return {
+      index,
+      name: participant.name,
+      instanceId: participant.instanceId,
+      model: selection?.model ?? rowModel?.model ?? participant.model,
+      options: selection?.options ?? rowModel?.options ?? participant.options,
+      status,
+      threadRef,
+    };
+  });
+}
+
+export interface DiscussionActiveMemberSummary extends DiscussionMemberSummary {
+  readonly hasScopedThread: boolean;
+}
+
+export function discussionActiveMemberSummaries(input: {
+  readonly allTimeline: DiscussionTimeline;
+  readonly audience: readonly number[] | null;
+  readonly participants: DiscussionInput["participants"];
+  readonly selections: ReadonlyArray<ModelSelection>;
+  readonly discussionEnvironmentId: EnvironmentId;
+  readonly runActive: boolean;
+}): DiscussionActiveMemberSummary[] {
+  const overall = discussionMemberSummaries(
+    input.allTimeline,
+    input.participants,
+    input.selections,
+    input.discussionEnvironmentId,
+    input.runActive,
+  );
+  const scopedTimeline = discussionViewItems(
+    input.allTimeline,
+    input.audience,
+    input.participants.length,
+  );
+  const scoped = discussionMemberSummaries(
+    scopedTimeline,
+    input.participants,
+    input.selections,
+    input.discussionEnvironmentId,
+    input.runActive,
+  );
+  return overall.map((member, index) => {
+    const scopedThreadRef = scoped[index]?.threadRef ?? null;
+    return {
+      ...member,
+      threadRef: scopedThreadRef ?? member.threadRef,
+      hasScopedThread: scopedThreadRef !== null,
+    };
+  });
+}
+
+export function discussionReplyTo(
+  reply: { member: number; name?: string; step?: WorkflowStep | undefined },
+  pass: number,
+  replies: ReadonlyArray<{ member: number; name?: string; step?: WorkflowStep | undefined }>,
+  members: ReadonlyArray<{ name: string }>,
+) {
+  if (pass === 0) return null;
+  const index = reply.name ? replies.findIndex((item) => item.name === reply.name) : -1;
+  const previous = index > 0 ? replies[index - 1] : undefined;
+  const answer = reply.step?.result;
+  const addressed =
+    typeof answer === "string"
+      ? [...members]
+          .sort((a, b) => b.name.length - a.name.length)
+          .find(({ name }) => {
+            const text = answer.trimStart();
+            return (
+              text.startsWith("@" + name) &&
+              (!text[name.length + 1] || /[\s,:，：]/.test(text[name.length + 1]!)) &&
+              !hasFollowingNumberedMemberSuffix(name, text.slice(name.length + 1))
+            );
+          })
+      : undefined;
+  return addressed?.name ?? (previous ? members[previous.member]?.name : null);
+}
+
+export function independentTurnState(
+  replies: ReadonlyArray<{ step?: WorkflowStep | undefined }>,
+  sharedCount: number,
+  hasLaterTurn: boolean,
+) {
+  const completed = replies.filter(({ step }) => step?.status === "completed").length;
+  const finished =
+    replies.length > 0 &&
+    replies.every(({ step }) => step?.status === "completed" || step?.status === "failed");
+  return {
+    completed,
+    total: replies.length,
+    finished,
+    sharedCount,
+    collapsed: finished && (sharedCount > 0 || hasLaterTurn),
+  };
+}
+
+export type DiscussionSource = {
+  id: string;
+  turn: number;
+  scope: string;
+  author: string | null;
+  text: string;
+  files: readonly { id: string; name: string }[];
+  context: readonly ComposerContextRecord[];
+};
+
+export function discussionSources(
+  timeline: ReturnType<typeof discussionTimeline>,
+  members: DiscussionInput["participants"],
+) {
+  return timeline.flatMap(({ turn, message, replies }): DiscussionSource[] => {
+    const scope =
+      message.visibility === "independent"
+        ? `independent-${turn}`
+        : discussionMessageScopeKey(discussionMessageAudience(message, members.length));
+    return [
+      {
+        id: discussionMessageStep(turn),
+        turn,
+        scope,
+        author: null,
+        text: replaceComposerContextReferences(message.question, (entry) =>
+          (entry.kind === "file" || entry.kind === "image") &&
+          message.materials?.attachments.some((file) => file.name === entry.label)
+            ? ""
+            : entry.label,
+        ),
+        files: message.materials?.attachments ?? [],
+        context:
+          message.materials?.context?.records.filter(
+            (record) => record.kind !== "image" && record.kind !== "file",
+          ) ?? [],
+      },
+      ...replies.flatMap(({ name, member, step }) =>
+        step?.status === "completed" &&
+        typeof step.result === "string" &&
+        step.result.trim() &&
+        step.result.trim() !== DISCUSSION_PASS
+          ? [
+              {
+                id: name,
+                turn,
+                scope,
+                author: members[member]?.name ?? "",
+                text: step.result,
+                files: [],
+                context: [],
+              },
+            ]
+          : [],
+      ),
+    ];
+  });
+}
+
+export function shareSelection(
+  sources: readonly DiscussionSource[],
+  anchor: DiscussionSource,
+  mode: "one" | "pair" | "all",
+) {
+  return sources
+    .filter(
+      (item) =>
+        item.id === anchor.id ||
+        (mode === "pair" && item.turn === anchor.turn && item.author === null) ||
+        (mode === "all" && item.scope === anchor.scope),
+    )
+    .map((item) => item.id);
+}
+
+export function recentDiscussions(runs: ReadonlyArray<WorkflowRun>, project: string) {
+  return runs.filter(
+    (run) =>
+      run.workflow === DISCUSSION_WORKFLOW && run.tags?.includes(discussionProjectTag(project)),
+  );
+}
+
+export const DISCUSSION_NEW_PARAM = "new";
+const DISCUSSION_PROJECT_TAG_PREFIX = discussionProjectTag("");
+
+export interface ChatDiscussionSearch {
+  readonly discussion?: string | undefined;
+}
+
+export type DiscussionRouteParam =
+  | { readonly kind: "new" }
+  | { readonly kind: "run"; readonly runId: string };
+
+export function validateChatDiscussionSearch(raw: Record<string, unknown>): ChatDiscussionSearch {
+  const value = typeof raw.discussion === "string" ? raw.discussion.trim() : "";
+  return value.length > 0 ? { discussion: value } : {};
+}
+
+export function parseDiscussionSearchParam(value: unknown): DiscussionRouteParam | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return null;
+  if (trimmed === DISCUSSION_NEW_PARAM) return { kind: "new" };
+  return { kind: "run", runId: trimmed };
+}
+
+export function discussionSearchParamValue(runId: string | null): string {
+  const trimmed = runId?.trim() ?? "";
+  return trimmed.length > 0 ? trimmed : DISCUSSION_NEW_PARAM;
+}
+
+export function selectDiscussionSearchParam(location: {
+  readonly search: Record<string, unknown>;
+}): string | null {
+  const raw = location.search.discussion;
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export interface SidebarDiscussionItem {
+  readonly environmentId: EnvironmentId;
+  readonly projectId: ProjectId;
+  readonly run: WorkflowRun;
+}
+
+export function sidebarDiscussionKey(environmentId: EnvironmentId, runId: string): string {
+  return `discussion:${environmentId}:${runId}`;
+}
+
+export function discussionRunProjectId(run: Pick<WorkflowRun, "tags">): ProjectId | null {
+  const tag = run.tags?.find(
+    (entry) =>
+      entry.startsWith(DISCUSSION_PROJECT_TAG_PREFIX) &&
+      entry.length > DISCUSSION_PROJECT_TAG_PREFIX.length,
+  );
+  return tag ? ProjectId.make(tag.slice(DISCUSSION_PROJECT_TAG_PREFIX.length)) : null;
+}
+
+export function discussionSortTimestampMs(
+  run: Pick<WorkflowRun, "updatedAt" | "startedAt">,
+): number {
+  const updated = Date.parse(run.updatedAt);
+  if (Number.isFinite(updated)) return updated;
+  const started = Date.parse(run.startedAt);
+  return Number.isFinite(started) ? started : 0;
+}
+
+export function sortSidebarDiscussions(
+  discussions: ReadonlyArray<SidebarDiscussionItem>,
+): SidebarDiscussionItem[] {
+  return [...discussions].sort(
+    (left, right) =>
+      discussionSortTimestampMs(right.run) - discussionSortTimestampMs(left.run) ||
+      left.run.runId.localeCompare(right.run.runId) ||
+      left.environmentId.localeCompare(right.environmentId),
+  );
+}
+
+export function collectSidebarDiscussions(input: {
+  readonly runsByEnvironment: ReadonlyArray<readonly [EnvironmentId, ReadonlyArray<WorkflowRun>]>;
+  readonly projectKeys?: ReadonlySet<string> | undefined;
+  readonly scopedProjectKeys?: ReadonlySet<string> | null | undefined;
+}): SidebarDiscussionItem[] {
+  const collected: SidebarDiscussionItem[] = [];
+  for (const [environmentId, runs] of input.runsByEnvironment) {
+    for (const run of runs) {
+      if (run.workflow !== DISCUSSION_WORKFLOW || run.status === "skipped") continue;
+      const projectId = discussionRunProjectId(run);
+      if (projectId === null) continue;
+      const projectKey = `${environmentId}:${projectId}`;
+      if (input.projectKeys !== undefined && !input.projectKeys.has(projectKey)) continue;
+      if (
+        input.scopedProjectKeys !== null &&
+        input.scopedProjectKeys !== undefined &&
+        !input.scopedProjectKeys.has(projectKey)
+      ) {
+        continue;
+      }
+      collected.push({ environmentId, projectId, run });
+    }
+  }
+  return sortSidebarDiscussions(collected);
+}
+
+export type SidebarMixedEntry<TThread, TDiscussion = SidebarDiscussionItem> =
+  | { readonly kind: "thread"; readonly thread: TThread }
+  | { readonly kind: "discussion"; readonly discussion: TDiscussion };
+
+/**
+ * Interleaves already-ordered threads and updatedAt-descending discussions by timestamp
+ * descending while preserving the relative order of threads.
+ */
+export function interleaveSidebarEntries<
+  TThread,
+  TDiscussion extends { readonly run: Pick<WorkflowRun, "updatedAt" | "startedAt"> },
+>(
+  threads: ReadonlyArray<TThread>,
+  discussions: ReadonlyArray<TDiscussion>,
+  getThreadSortMs: (thread: TThread) => number,
+): Array<SidebarMixedEntry<TThread, TDiscussion>> {
+  if (discussions.length === 0) {
+    return threads.map((thread) => ({ kind: "thread", thread }));
+  }
+  if (threads.length === 0) {
+    return discussions.map((discussion) => ({ kind: "discussion", discussion }));
+  }
+  const merged: Array<SidebarMixedEntry<TThread, TDiscussion>> = [];
+  let discussionIndex = 0;
+  for (const thread of threads) {
+    const threadMs = getThreadSortMs(thread);
+    while (discussionIndex < discussions.length) {
+      const candidate = discussions[discussionIndex]!;
+      if (discussionSortTimestampMs(candidate.run) < threadMs) break;
+      merged.push({ kind: "discussion", discussion: candidate });
+      discussionIndex += 1;
+    }
+    merged.push({ kind: "thread", thread });
+  }
+  while (discussionIndex < discussions.length) {
+    merged.push({ kind: "discussion", discussion: discussions[discussionIndex]! });
+    discussionIndex += 1;
+  }
+  return merged;
+}
+
+export function groupSidebarProjectEntries<
+  TGroup extends {
+    readonly memberProjectRefs: ReadonlyArray<{
+      readonly environmentId: EnvironmentId;
+      readonly projectId: string;
+    }>;
+  },
+  TThread extends { readonly environmentId: EnvironmentId; readonly projectId: string },
+  TDiscussion extends SidebarDiscussionItem,
+>(input: {
+  readonly groups: ReadonlyArray<TGroup>;
+  readonly threads: ReadonlyArray<TThread>;
+  readonly discussions: ReadonlyArray<TDiscussion>;
+  readonly keepEmpty: (group: TGroup) => boolean;
+  readonly getThreadSortMs: (thread: TThread) => number;
+}): Array<{
+  readonly group: TGroup;
+  readonly entries: Array<SidebarMixedEntry<TThread, TDiscussion>>;
+}> {
+  const buckets = input.groups.map((group) => ({
+    group,
+    threads: [] as TThread[],
+    discussions: [] as TDiscussion[],
+  }));
+  const bucketByProject = new Map<string, (typeof buckets)[number]>();
+  for (const bucket of buckets) {
+    for (const ref of bucket.group.memberProjectRefs) {
+      bucketByProject.set(`${ref.environmentId}:${ref.projectId}`, bucket);
+    }
+  }
+  for (const thread of input.threads) {
+    bucketByProject.get(`${thread.environmentId}:${thread.projectId}`)?.threads.push(thread);
+  }
+  for (const discussion of input.discussions) {
+    bucketByProject
+      .get(`${discussion.environmentId}:${discussion.projectId}`)
+      ?.discussions.push(discussion);
+  }
+  return buckets
+    .filter(
+      (bucket) =>
+        bucket.threads.length > 0 || bucket.discussions.length > 0 || input.keepEmpty(bucket.group),
+    )
+    .map((bucket) => ({
+      group: bucket.group,
+      entries: interleaveSidebarEntries(bucket.threads, bucket.discussions, input.getThreadSortMs),
+    }));
+}
+
+export interface SidebarDiscussionSearchHit {
+  readonly discussion: SidebarDiscussionItem;
+  readonly matchedTitle: boolean;
+}
+
+export function searchSidebarDiscussions(
+  discussions: ReadonlyArray<SidebarDiscussionItem>,
+  query: string,
+  options: {
+    readonly projectTitleOf?: (discussion: SidebarDiscussionItem) => string | null;
+    readonly environmentLabelOf?: (discussion: SidebarDiscussionItem) => string | null;
+  } = {},
+): SidebarDiscussionSearchHit[] {
+  const needle = foldSearchQuery(foldLatinDiacritics(query));
+  if (needle.length === 0) return [];
+  const words = needle.startsWith('"') ? [needle.slice(1, -1)] : needle.split(" ");
+  if (words.every((word) => word.length === 0)) return [];
+  const hits: SidebarDiscussionSearchHit[] = [];
+  for (const discussion of discussions) {
+    const plainTitle = replaceComposerContextReferences(
+      discussion.run.title,
+      (entry) => entry.label,
+    );
+    const foldedTitle = foldWords(foldLatinDiacritics(plainTitle));
+    const projectTitle = options.projectTitleOf?.(discussion) ?? null;
+    const environmentLabel = options.environmentLabelOf?.(discussion) ?? null;
+    const combined = foldWords(
+      foldLatinDiacritics([plainTitle, projectTitle, environmentLabel].filter(Boolean).join(" ")),
+    );
+    if (!words.every((word) => combined.includes(word))) continue;
+    const matchedTitle = words.every((word) => foldedTitle.includes(word));
+    hits.push({ discussion, matchedTitle });
+  }
+  return hits.sort(
+    (left, right) =>
+      Number(right.matchedTitle) - Number(left.matchedTitle) ||
+      discussionSortTimestampMs(right.discussion.run) -
+        discussionSortTimestampMs(left.discussion.run) ||
+      left.discussion.run.runId.localeCompare(right.discussion.run.runId),
+  );
+}
+
+export type SidebarSearchResult<TThread> =
+  | { readonly kind: "thread"; readonly key: string; readonly thread: TThread }
+  | {
+      readonly kind: "discussion";
+      readonly key: string;
+      readonly discussion: SidebarDiscussionItem;
+    };
+
+export function mergeSidebarSearchResults<TThread>(input: {
+  readonly threadTitleResults: ReadonlyArray<TThread>;
+  readonly threadContentResults: ReadonlyArray<TThread>;
+  readonly discussionResults: ReadonlyArray<SidebarDiscussionSearchHit>;
+  readonly threadKeyOf: (thread: TThread) => string;
+}): Array<SidebarSearchResult<TThread>> {
+  const titleMatchedDiscussions: Array<SidebarSearchResult<TThread>> = [];
+  const projectMatchedDiscussions: Array<SidebarSearchResult<TThread>> = [];
+  for (const hit of input.discussionResults) {
+    const entry: SidebarSearchResult<TThread> = {
+      kind: "discussion",
+      key: sidebarDiscussionKey(hit.discussion.environmentId, hit.discussion.run.runId),
+      discussion: hit.discussion,
+    };
+    if (hit.matchedTitle) titleMatchedDiscussions.push(entry);
+    else projectMatchedDiscussions.push(entry);
+  }
+  const threadTitles: Array<SidebarSearchResult<TThread>> = input.threadTitleResults.map(
+    (thread) => ({ kind: "thread", key: input.threadKeyOf(thread), thread }),
+  );
+  const threadContents: Array<SidebarSearchResult<TThread>> = input.threadContentResults.map(
+    (thread) => ({ kind: "thread", key: input.threadKeyOf(thread), thread }),
+  );
+  return [
+    ...threadTitles,
+    ...titleMatchedDiscussions,
+    ...projectMatchedDiscussions,
+    ...threadContents,
+  ];
+}
+
+export function discussionRounds(input: DiscussionInput, steps: ReadonlyArray<WorkflowStep>) {
+  const byName = new Map(steps.map((step) => [step.name, step]));
+  const first = input.participants.map((participant, index) => ({
+    participant,
+    step: byName.get(`first-${index}`),
+  }));
+  const choice = workflowAnswer(byName.get("publish")?.result ?? null)?.choice;
+  const speakers =
+    input.mode === "automatic" || choice === "Everyone"
+      ? first
+      : first.filter(({ participant }) => choice === `Only ${participant.name}`);
+  // A single invited speaker is second-0 regardless of their position in round one.
+  const second = speakers.map(({ participant, step: original }, index) => {
+    const step = byName.get(`second-${index}`);
+    return {
+      participant,
+      step: step?.threadId && step.threadId !== original?.threadId ? undefined : step,
+    };
+  });
+  return { first, second: second.some(({ step }) => step) ? second : [] };
+}
+
+export const DISCUSSION_SCROLL_TO_BOTTOM_THRESHOLD_PX = 80;
+
+export function shouldShowDiscussionScrollToBottom(input: {
+  readonly scrollHeight: number;
+  readonly scrollTop: number;
+  readonly clientHeight: number;
+  readonly following: boolean;
+}): boolean {
+  const distanceFromBottom = input.scrollHeight - input.scrollTop - input.clientHeight;
+  return !input.following && distanceFromBottom > DISCUSSION_SCROLL_TO_BOTTOM_THRESHOLD_PX;
+}
+
+export type DiscussionSendActionMode = "send" | "queue" | "interrupt" | "blocked-by-queue";
+
+export function discussionSendActionMode(input: {
+  readonly canStop: boolean;
+  readonly hasQueued: boolean;
+  readonly interruptRequested: boolean;
+}): DiscussionSendActionMode {
+  if (!input.canStop) return "send";
+  if (input.interruptRequested) return "interrupt";
+  return input.hasQueued ? "blocked-by-queue" : "queue";
+}
+
+export function formatDiscussionQueuedScope(
+  message: Pick<DiscussionMessage, "visibility" | "audience" | "recipients" | "shareOnly">,
+  members: ReadonlyArray<{ readonly name: string }>,
+  resolve: M = mSource,
+): string {
+  const joinNames = (indices: ReadonlyArray<number>) =>
+    indices
+      .map((index) => members[index]?.name)
+      .filter((name): name is string => Boolean(name))
+      .join(", ");
+
+  if (message.visibility === "independent") {
+    const scoped =
+      message.audience && message.audience.length < members.length
+        ? joinNames(message.audience)
+        : "";
+    return scoped
+      ? resolve(msg`Queued · Independent answers · ${{ names: scoped }}`)
+      : resolve(msg("Queued · Independent answers"));
+  }
+  if (message.visibility === "single") {
+    const target = message.audience?.[0] ?? message.recipients[0];
+    const name = target === undefined ? "" : (members[target]?.name ?? "");
+    return name
+      ? resolve(msg`Queued · Private chat with ${{ name }}`)
+      : resolve(msg("Queued · Private chat"));
+  }
+  if (message.visibility === "group") {
+    const names = joinNames(message.audience ?? message.recipients);
+    return names
+      ? resolve(msg`Queued · Group · ${{ names }}`)
+      : resolve(msg("Queued · Group discussion"));
+  }
+  if (
+    !message.shareOnly &&
+    message.recipients.length > 0 &&
+    message.recipients.length < members.length
+  ) {
+    const names = joinNames(message.recipients);
+    if (names) return resolve(msg`Queued · ${{ names }}`);
+  }
+  return resolve(msg("Queued · Everyone"));
+}
+
+export function discussionQueuedSummary(
+  message: Pick<DiscussionMessage, "question" | "materials" | "shares">,
+  resolve: M = mSource,
+): string {
+  if (isAttachmentOnlyBootstrapPrompt(message.question)) {
+    const fileNames = (message.materials?.attachments ?? [])
+      .map((file) => file.name.trim())
+      .filter(Boolean);
+    if (fileNames.length > 0) return fileNames.join(", ");
+    return message.shares?.length
+      ? resolve(msg("Shared messages"))
+      : resolve(msg("Attached files"));
+  }
+  const plain = discussionPlainSummary(
+    composerFileLinksToPlainText(
+      replaceComposerContextReferences(message.question, (entry) => entry.label),
+    ),
+  )
+    .replace(/\s+/g, " ")
+    .trim();
+  if (plain) return plain;
+  const fileNames = (message.materials?.attachments ?? [])
+    .map((file) => file.name.trim())
+    .filter(Boolean);
+  if (fileNames.length > 0) return fileNames.join(", ");
+  return message.shares?.length ? resolve(msg("Shared messages")) : "";
+}
+
+export interface DiscussionQueuedCancelDraftRestore {
+  readonly scope: string;
+  readonly prompt: string | null;
+  readonly shares: readonly string[];
+  readonly shareOnly: boolean;
+}
+
+export function discussionQueuedCancelDraftRestore(input: {
+  readonly queued: DiscussionMessage;
+  readonly memberCount: number;
+  readonly targetPrompt: string;
+  readonly targetSharesCount?: number;
+}): DiscussionQueuedCancelDraftRestore {
+  const scope = discussionMessageScopeKey(
+    discussionMessageAudience(input.queued, input.memberCount),
+  );
+  const queuedShares = input.queued.shares ?? [];
+  const shares =
+    (input.targetSharesCount ?? 0) === 0 && queuedShares.length > 0 ? [...queuedShares] : [];
+  const prompt =
+    input.targetPrompt.trim().length === 0 &&
+    !input.queued.shareOnly &&
+    !isAttachmentOnlyBootstrapPrompt(input.queued.question) &&
+    input.queued.question.trim().length > 0
+      ? input.queued.question
+      : null;
+  return {
+    scope,
+    prompt,
+    shares,
+    shareOnly: input.queued.shareOnly === true && shares.length > 0,
+  };
+}
+
+export function discussionCompactMemberTarget(input: {
+  readonly scopedTimeline: DiscussionTimeline;
+  readonly allTimeline: DiscussionTimeline;
+  readonly participants: DiscussionInput["participants"];
+  readonly selections: ReadonlyArray<ModelSelection>;
+  readonly discussionEnvironmentId: EnvironmentId;
+  readonly runActive: boolean;
+  readonly memberIndex: number;
+}): DiscussionMemberSummary | null {
+  const overall = discussionMemberSummaries(
+    input.allTimeline,
+    input.participants,
+    input.selections,
+    input.discussionEnvironmentId,
+    input.runActive,
+  )[input.memberIndex];
+  if (!overall) return null;
+  const scoped = discussionMemberSummaries(
+    input.scopedTimeline,
+    input.participants,
+    input.selections,
+    input.discussionEnvironmentId,
+    input.runActive,
+  )[input.memberIndex];
+  const threadRef = scoped?.threadRef ?? overall.threadRef;
+  if (threadRef === null) return null;
+  return {
+    ...overall,
+    threadRef,
+    status:
+      overall.status === "running" || scoped?.status === "running" ? "running" : overall.status,
+  };
+}
+
+export type DiscussionCompactionProvider =
+  | ServerProvider
+  | {
+      readonly instanceId: ProviderInstanceId;
+      readonly driverKind: ProviderDriverKind;
+      readonly continuationGroupKey?: string | undefined;
+      readonly enabled: boolean;
+      readonly status: ServerProviderState;
+      readonly isAvailable: boolean;
+      readonly models: ReadonlyArray<ServerProviderModel>;
+      readonly snapshot: Pick<ServerProvider, "subProviders" | "slashCommands">;
+    };
+
+interface NormalizedCompactionProvider {
+  readonly instanceId: ProviderInstanceId;
+  readonly driverKind: ProviderDriverKind;
+  readonly continuationGroupKey: string | undefined;
+  readonly enabled: boolean;
+  readonly status: ServerProviderState;
+  readonly isAvailable: boolean;
+  readonly models: ReadonlyArray<ServerProviderModel>;
+  readonly subProviders: ServerProvider["subProviders"];
+  readonly slashCommands: ServerProvider["slashCommands"];
+}
+
+function normalizeCompactionProvider(
+  provider: DiscussionCompactionProvider,
+): NormalizedCompactionProvider {
+  if ("snapshot" in provider) {
+    return {
+      instanceId: provider.instanceId,
+      driverKind: provider.driverKind,
+      continuationGroupKey: provider.continuationGroupKey,
+      enabled: provider.enabled,
+      status: provider.status,
+      isAvailable: provider.isAvailable,
+      models: provider.models,
+      subProviders: provider.snapshot.subProviders,
+      slashCommands: provider.snapshot.slashCommands,
+    };
+  }
+  return {
+    instanceId: provider.instanceId,
+    driverKind: provider.driver,
+    continuationGroupKey: provider.continuation?.groupKey,
+    enabled: provider.enabled,
+    status: provider.status,
+    isAvailable: provider.availability !== "unavailable",
+    models: provider.models,
+    subProviders: provider.subProviders,
+    slashCommands: provider.slashCommands,
+  };
+}
+
+function isCompactionProviderHealthy(entry: NormalizedCompactionProvider): boolean {
+  if (!entry.enabled || !entry.isAvailable) return false;
+  if (entry.status === "ready") return true;
+  if (entry.status !== "warning") return false;
+  const usable = new Set(
+    entry.subProviders?.flatMap((subProvider) =>
+      subProvider.unavailableReason === undefined ? [subProvider.name] : [],
+    ),
+  );
+  return entry.models.some(
+    (model) => model.subProvider !== undefined && usable.has(model.subProvider),
+  );
+}
+
+function resolveSelectableCompactionProvider(
+  entries: ReadonlyArray<NormalizedCompactionProvider>,
+  instanceId: ProviderInstanceId,
+): NormalizedCompactionProvider | undefined {
+  const requested = entries.find((entry) => entry.instanceId === instanceId);
+  if (requested && requested.enabled && requested.isAvailable) {
+    return requested;
+  }
+  return (
+    entries.find(isCompactionProviderHealthy) ??
+    entries.find((entry) => entry.enabled && entry.isAvailable && entry.status !== "error")
+  );
+}
+
+export function discussionCompactableMembers(input: {
+  readonly members: ReadonlyArray<DiscussionActiveMemberSummary>;
+  readonly providers: ReadonlyArray<DiscussionCompactionProvider>;
+  readonly operableEnvironments: ReadonlySet<EnvironmentId>;
+  readonly idleOnly?: boolean;
+}): DiscussionActiveMemberSummary[] {
+  const normalizedProviders = input.providers.map(normalizeCompactionProvider);
+  const seenThreads = new Set<string>();
+  return input.members.filter((member) => {
+    if (!member.threadRef) return false;
+    if (input.idleOnly && member.status === "running") return false;
+    if (!input.operableEnvironments.has(member.threadRef.environmentId)) return false;
+    const provider = normalizedProviders.find((item) => item.instanceId === member.instanceId);
+    if (!provider) return false;
+    const driverProviders = normalizedProviders.filter(
+      (candidate) => candidate.driverKind === provider.driverKind,
+    );
+    const compatibleProviders = provider.continuationGroupKey
+      ? driverProviders.filter(
+          (candidate) => candidate.continuationGroupKey === provider.continuationGroupKey,
+        )
+      : driverProviders;
+    const selectable = resolveSelectableCompactionProvider(compatibleProviders, member.instanceId);
+    if (!selectable?.slashCommands.some((command) => command.name === "compact")) {
+      return false;
+    }
+    const threadKey = `${member.threadRef.environmentId}:${member.threadRef.threadId}`;
+    if (seenThreads.has(threadKey)) return false;
+    seenThreads.add(threadKey);
+    return true;
+  });
+}
+
+function removeInlineContextReferencePrompt(prompt: string, contextId: string): string {
+  const occurrences = collectComposerContextReferences(prompt).filter(
+    (candidate) => candidate.contextId === contextId,
+  );
+  if (occurrences.length === 0) return prompt;
+  let result = prompt;
+  let cursor = prompt.length;
+  for (const occurrence of occurrences.reverse()) {
+    let { start, end } = occurrence;
+    if (result[end] === " ") end += 1;
+    else if (result[start - 1] === " ") start -= 1;
+    result = `${result.slice(0, start)}${result.slice(end)}`;
+    cursor = start;
+  }
+  return cursor >= result.length ? result.trimEnd() : result;
+}
+
+export function formatDiscussionReplyToQuestion(
+  question: string,
+  replyTo: Pick<ResponseContextRecord, "contextId" | "citation" | "label" | "subagents"> | null,
+): string {
+  if (!replyTo) return question;
+  const cleanedQuestion = removeInlineContextReferencePrompt(question, replyTo.contextId);
+  const excerpt = (replyTo.citation.text.trim() || replyTo.label.trim()).replace(/\r\n/g, "\n");
+  if (!excerpt) return cleanedQuestion;
+  const quotedLines = excerpt.split("\n").map((line) => (line.length > 0 ? `> ${line}` : ">"));
+  const subagentTitles = replyTo.subagents
+    ?.map((subagent) => subagent.title.trim())
+    .filter(Boolean)
+    .join(", ");
+  const header = subagentTitles ? [`> ${subagentTitles}:`] : [];
+  const comment = replyTo.citation.comment?.trim();
+  const trimmedQuestion = cleanedQuestion.trim();
+  return [
+    [...header, ...quotedLines].join("\n"),
+    ...(comment ? [comment] : []),
+    ...(trimmedQuestion ? [cleanedQuestion] : []),
+  ].join("\n\n");
+}
+
+const DISCUSSION_QUOTE_PREVIEW_MAX_CHARS = 140;
+const DISCUSSION_QUOTE_EXCERPT_MAX_CHARS = 500;
+export const MAX_DISCUSSION_DRAFT_QUOTES = 10;
+
+export interface DiscussionDraftQuote {
+  readonly id: string;
+  readonly sourceId: string;
+  readonly author: string | null;
+  readonly text: string;
+}
+
+function truncateAtCodePoint(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const last = text.charCodeAt(maxChars - 1);
+  const end = last >= 0xd800 && last <= 0xdbff ? maxChars - 1 : maxChars;
+  return `${text.slice(0, end).trimEnd()}…`;
+}
+
+function normalizeQuoteText(text: string): string {
+  return text
+    .replace(/\r\n/g, "\n")
+    .trim()
+    .replace(/\n{3,}/g, "\n\n");
+}
+
+export function createDiscussionDraftQuote(input: {
+  readonly sourceId: string;
+  readonly author: string | null;
+  readonly text: string;
+}): DiscussionDraftQuote | null {
+  const normalized = normalizeQuoteText(input.text);
+  if (!normalized) return null;
+  const author = input.author?.trim() || null;
+  return {
+    id: `${input.sourceId}:${normalized.length}:${normalized.slice(0, 48)}:${normalized.slice(-24)}`,
+    sourceId: input.sourceId,
+    author,
+    text: normalized,
+  };
+}
+
+export function appendDiscussionDraftQuotes(
+  existing: ReadonlyArray<DiscussionDraftQuote>,
+  incoming: ReadonlyArray<DiscussionDraftQuote>,
+): ReadonlyArray<DiscussionDraftQuote> {
+  if (incoming.length === 0) return existing;
+  const seen = new Set(existing.map((item) => item.id));
+  const next = [...existing];
+  for (const item of incoming) {
+    if (seen.has(item.id)) continue;
+    if (next.length >= MAX_DISCUSSION_DRAFT_QUOTES) break;
+    seen.add(item.id);
+    next.push(item);
+  }
+  return next.length === existing.length ? existing : next;
+}
+
+export function removeDiscussionDraftQuote(
+  existing: ReadonlyArray<DiscussionDraftQuote>,
+  quoteId: string,
+): ReadonlyArray<DiscussionDraftQuote> {
+  const next = existing.filter((item) => item.id !== quoteId);
+  return next.length === existing.length ? existing : next;
+}
+
+export function discussionQuotePreview(source: Pick<DiscussionSource, "text">): string {
+  const plain = discussionPlainSummary(source.text);
+  return truncateAtCodePoint(plain, DISCUSSION_QUOTE_PREVIEW_MAX_CHARS);
+}
+
+export function formatDiscussionQuotedSourcesQuestion(
+  question: string,
+  quotes: ReadonlyArray<Pick<DiscussionSource, "author" | "text">>,
+): string {
+  if (quotes.length === 0 || !question.trim()) return question;
+  const blocks: string[] = [];
+  for (const source of quotes) {
+    const normalized = normalizeQuoteText(source.text);
+    if (!normalized) continue;
+    const excerpt = truncateAtCodePoint(normalized, DISCUSSION_QUOTE_EXCERPT_MAX_CHARS);
+    const quotedLines = excerpt.split("\n").map((line) => (line.length > 0 ? `> ${line}` : ">"));
+    const author = source.author?.trim();
+    const header = author ? [`> ${author}:`] : [];
+    blocks.push([...header, ...quotedLines].join("\n"));
+  }
+  if (blocks.length === 0) return question;
+  return [...blocks, question].join("\n\n");
+}
+
+export function formatDiscussionQuotedSourceQuestion(
+  question: string,
+  source: Pick<DiscussionSource, "author" | "text"> | null,
+): string {
+  return source ? formatDiscussionQuotedSourcesQuestion(question, [source]) : question;
+}
+
+export function discussionUnsupportedSlashCommand(input: {
+  readonly question: string;
+  readonly allowUsageLimits: boolean;
+  readonly allowSideChat: boolean;
+  readonly allowCompact: boolean;
+}): boolean {
+  const trimmed = input.question.trim();
+  if (!trimmed.startsWith("/")) return false;
+  if (input.allowUsageLimits && isUsageLimitsCommand(trimmed)) return false;
+  if (input.allowSideChat && parseSideChatCommand(trimmed) !== null) return false;
+  if (input.allowCompact && /^\/compact$/i.test(trimmed)) return false;
+  return /^\/(?:clear|compact|goal|side|btw|logout|context|usage-limits)(?:\s|$)/i.test(trimmed);
+}
+
+export type SidebarDiscussionLifecycleStatus =
+  | "running"
+  | "paused"
+  | "waiting"
+  | "archived"
+  | "ended";
+
+export function discussionLifecycleStatus(
+  run: Pick<WorkflowRun, "status" | "endedAt" | "tags">,
+): SidebarDiscussionLifecycleStatus {
+  if (run.endedAt !== null) return "ended";
+  if (isDiscussionArchived(run)) return "archived";
+  if (run.status === "paused") return "paused";
+  if (run.status === "running") return "running";
+  return "waiting";
+}
+
+export function partitionSidebarDiscussionGroups(
+  discussions: ReadonlyArray<SidebarDiscussionItem>,
+): {
+  readonly pinned: SidebarDiscussionItem[];
+  readonly active: SidebarDiscussionItem[];
+  readonly archived: SidebarDiscussionItem[];
+} {
+  const pinned: SidebarDiscussionItem[] = [];
+  const active: SidebarDiscussionItem[] = [];
+  const archived: SidebarDiscussionItem[] = [];
+  for (const discussion of discussions) {
+    if (discussion.run.endedAt !== null || isDiscussionArchived(discussion.run)) {
+      archived.push(discussion);
+    } else if (isDiscussionPinned(discussion.run)) {
+      pinned.push(discussion);
+    } else {
+      active.push(discussion);
+    }
+  }
+  return { pinned, active, archived };
+}
+
+export function visibleArchivedSidebarDiscussions(input: {
+  readonly archivedDiscussions: ReadonlyArray<SidebarDiscussionItem>;
+  readonly activeDiscussionKey: string | null;
+  readonly archivedShelfExpanded: boolean;
+}): SidebarDiscussionItem[] {
+  if (input.archivedShelfExpanded) return [...input.archivedDiscussions];
+  if (input.activeDiscussionKey === null) return [];
+  return input.archivedDiscussions.filter(
+    (discussion) =>
+      sidebarDiscussionKey(discussion.environmentId, discussion.run.runId) ===
+      input.activeDiscussionKey,
+  );
+}
+
+export type SidebarDiscussionMenuId =
+  | "open-discussion"
+  | "open-run"
+  | "pin"
+  | "unpin"
+  | "rename"
+  | "archive"
+  | "unarchive"
+  | "reopen"
+  | "delete";
+
+export interface SidebarDiscussionMenuState {
+  readonly status: SidebarDiscussionLifecycleStatus;
+  readonly isPinned: boolean;
+  readonly canUpdate: boolean;
+  readonly confirmsDelete: boolean;
+  readonly canReopen?: boolean | undefined;
+  readonly fromSearch?: boolean | undefined;
+}
+
+function joinMenuGroups<T extends string>(
+  groups: ReadonlyArray<ReadonlyArray<ContextMenuItem<T>>>,
+): ReadonlyArray<ContextMenuItem<T>> {
+  return groups
+    .filter((group) => group.length > 0)
+    .flatMap((group, index) =>
+      group.map((item, itemIndex) =>
+        index > 0 && itemIndex === 0 ? { ...item, separatorBefore: true } : item,
+      ),
+    );
+}
+
+export function buildSidebarDiscussionMenuItems(
+  state: SidebarDiscussionMenuState,
+  resolve: M = mSource,
+): ReadonlyArray<ContextMenuItem<SidebarDiscussionMenuId>> {
+  const navigation: ReadonlyArray<ContextMenuItem<SidebarDiscussionMenuId>> = [
+    { id: "open-discussion", label: resolve(msg("Open discussion")) },
+    { id: "open-run", label: resolve(msg("Open run")) },
+  ];
+  if (!state.canUpdate) return navigation;
+
+  const isLegacyEnded = state.status === "ended";
+  const isArchived = state.status === "archived";
+  const edit: ReadonlyArray<ContextMenuItem<SidebarDiscussionMenuId>> = [
+    ...(!isLegacyEnded
+      ? [
+          state.isPinned && !isArchived
+            ? {
+                id: "unpin" as const,
+                label: resolve(msg({ context: "verb, unpin the discussion" })`Unpin`),
+              }
+            : {
+                id: "pin" as const,
+                label: resolve(msg({ context: "verb, pin the discussion" })`Pin`),
+              },
+        ]
+      : []),
+    ...(!state.fromSearch ? [{ id: "rename" as const, label: resolve(msg("Rename…")) }] : []),
+  ];
+
+  const lifecycle: ReadonlyArray<ContextMenuItem<SidebarDiscussionMenuId>> = [
+    ...(isLegacyEnded
+      ? state.canReopen !== false
+        ? [
+            {
+              id: "reopen" as const,
+              label: resolve(msg({ context: "verb, reopens an ended discussion" })`Reopen`),
+            },
+          ]
+        : []
+      : isArchived
+        ? [
+            {
+              id: "unarchive" as const,
+              label: resolve(msg({ context: "verb, unarchives a discussion" })`Unarchive`),
+            },
+          ]
+        : [
+            {
+              id: "archive" as const,
+              label: resolve(msg({ context: "verb, archives a sidebar discussion" })`Archive`),
+            },
+          ]),
+    {
+      id: "delete",
+      label: state.confirmsDelete
+        ? resolve(msg({ context: "verb, delete the discussion" })`Delete…`)
+        : resolve(msg({ context: "verb, delete the discussion" })`Delete`),
+      destructive: true,
+    },
+  ];
+
+  return joinMenuGroups([navigation, edit, lifecycle]);
+}
+
+const EMPTY_FALLBACK_PROJECTS: ReadonlyArray<never> = [];
+
+// Seeded dev databases or relocated T3 homes can leave a "No project" row whose workspaceRoot
+// no longer matches the current server's scratchWorkspaceRoot, leaving `isScratch` unset.
+export function isScratchDiscussionProject(
+  project: Pick<
+    EnvironmentProject,
+    "workspaceRoot" | "isScratch" | "title" | "projectIcon" | "repositoryIdentity"
+  >,
+  scratchWorkspaceRoot: string | null | undefined,
+): boolean {
+  if (isScratchProject(project, scratchWorkspaceRoot)) return true;
+  if (project.repositoryIdentity != null) return false;
+  return (
+    project.title === SCRATCH_PROJECT_TITLE ||
+    (project.projectIcon?.kind === "lucide" && project.projectIcon.name === "message-square-dashed")
+  );
+}
+
+export interface NewDiscussionProjectOption<
+  TProject extends EnvironmentProject = EnvironmentProject,
+> {
+  readonly key: string;
+  readonly projectRef: ScopedProjectRef;
+  readonly project: TProject;
+  readonly displayName: string;
+  readonly iconFallbacks: ReadonlyArray<TProject>;
+  readonly environmentLabel: string | null;
+}
+
+export type DiscussionProjectGroupLike<TProject extends EnvironmentProject = EnvironmentProject> =
+  | { readonly memberProjects: ReadonlyArray<TProject> }
+  | { readonly members: ReadonlyArray<{ readonly project: TProject }> };
+
+export interface DiscussionServerConfigLike {
+  readonly scratchWorkspaceRoot?: string | null | undefined;
+  readonly settings: {
+    readonly workflowsEnabled?: boolean | undefined;
+  };
+}
+
+export function resolveNewDiscussionProjects<
+  TProject extends EnvironmentProject = EnvironmentProject,
+>(input: {
+  readonly projects: ReadonlyArray<TProject>;
+  readonly projectGroups?: ReadonlyArray<DiscussionProjectGroupLike<TProject>> | undefined;
+  readonly serverConfigs: ReadonlyMap<EnvironmentId, DiscussionServerConfigLike>;
+  readonly scopedProjectKeys?: ReadonlySet<string> | null | undefined;
+  readonly preferredProjectRef?: ScopedProjectRef | null | undefined;
+  readonly projectDisplayNameByKey?: ReadonlyMap<string, string> | undefined;
+  readonly projectIconFallbacksByKey?: ReadonlyMap<string, ReadonlyArray<TProject>> | undefined;
+  readonly environmentLabelById?: ReadonlyMap<EnvironmentId, string> | undefined;
+}): NewDiscussionProjectOption<TProject>[] {
+  const orderedProjects: TProject[] = [];
+  const seenKeys = new Set<string>();
+  const appendProject = (project: TProject) => {
+    const key = `${project.environmentId}:${project.id}`;
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    orderedProjects.push(project);
+  };
+  for (const group of input.projectGroups ?? []) {
+    if ("memberProjects" in group) {
+      for (const member of group.memberProjects) {
+        appendProject(member);
+      }
+    } else {
+      for (const member of group.members) {
+        appendProject(member.project);
+      }
+    }
+  }
+  for (const project of input.projects) {
+    appendProject(project);
+  }
+
+  const eligible: NewDiscussionProjectOption<TProject>[] = [];
+  for (const project of orderedProjects) {
+    const serverConfig = input.serverConfigs.get(project.environmentId);
+    if (
+      project.archivedAt != null ||
+      isScratchDiscussionProject(project, serverConfig?.scratchWorkspaceRoot)
+    ) {
+      continue;
+    }
+    if (serverConfig?.settings.workflowsEnabled !== true) {
+      continue;
+    }
+    const key = `${project.environmentId}:${project.id}`;
+    if (
+      input.scopedProjectKeys !== null &&
+      input.scopedProjectKeys !== undefined &&
+      !input.scopedProjectKeys.has(key)
+    ) {
+      continue;
+    }
+    eligible.push({
+      key,
+      projectRef: scopeProjectRef(project.environmentId, project.id),
+      project,
+      displayName: input.projectDisplayNameByKey?.get(key) ?? project.title,
+      iconFallbacks: input.projectIconFallbacksByKey?.get(key) ?? EMPTY_FALLBACK_PROJECTS,
+      environmentLabel: input.environmentLabelById?.get(project.environmentId) ?? null,
+    });
+  }
+
+  if (input.preferredProjectRef !== null && input.preferredProjectRef !== undefined) {
+    const preferredKey = `${input.preferredProjectRef.environmentId}:${input.preferredProjectRef.projectId}`;
+    const preferredIndex = eligible.findIndex((option) => option.key === preferredKey);
+    if (preferredIndex > 0) {
+      const [preferred] = eligible.splice(preferredIndex, 1);
+      if (preferred) eligible.unshift(preferred);
+    }
+  }
+
+  return eligible;
+}

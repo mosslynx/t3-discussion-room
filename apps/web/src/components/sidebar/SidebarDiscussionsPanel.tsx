@@ -1,8 +1,9 @@
-import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import {
+  isScratchDiscussionProject,
+  resolveNewDiscussionProjects,
+  type NewDiscussionProjectOption,
+} from "@t3tools/client-runtime/discussion";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
-import { SCRATCH_PROJECT_TITLE } from "@t3tools/client-runtime/state/project-grouping";
-import { isScratchProject } from "@t3tools/client-runtime/state/projects";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { PROJECT_FOLDER_PREVIEW_COUNT } from "@t3tools/client-runtime/state/thread-list";
 import type {
@@ -44,97 +45,13 @@ import {
   visibleArchivedSidebarDiscussions,
 } from "./sidebarDiscussions.logic";
 
-const EMPTY_FALLBACK_PROJECTS: ReadonlyArray<EnvironmentProject> = [];
+export {
+  isScratchDiscussionProject,
+  resolveNewDiscussionProjects,
+  type NewDiscussionProjectOption,
+};
+
 const EMPTY_THREADS: ReadonlyArray<EnvironmentThreadShell> = [];
-
-// Seeded dev databases or relocated T3 homes can leave a "No project" row whose workspaceRoot
-// no longer matches the current server's scratchWorkspaceRoot, leaving `isScratch` unset.
-export function isScratchDiscussionProject(
-  project: Pick<
-    EnvironmentProject,
-    "workspaceRoot" | "isScratch" | "title" | "projectIcon" | "repositoryIdentity"
-  >,
-  scratchWorkspaceRoot: string | null | undefined,
-): boolean {
-  if (isScratchProject(project, scratchWorkspaceRoot)) return true;
-  if (project.repositoryIdentity != null) return false;
-  return (
-    project.title === SCRATCH_PROJECT_TITLE ||
-    (project.projectIcon?.kind === "lucide" && project.projectIcon.name === "message-square-dashed")
-  );
-}
-
-export interface NewDiscussionProjectOption {
-  readonly key: string;
-  readonly projectRef: ScopedProjectRef;
-  readonly project: EnvironmentProject;
-  readonly displayName: string;
-  readonly iconFallbacks: ReadonlyArray<EnvironmentProject>;
-  readonly environmentLabel: string | null;
-}
-
-export function resolveNewDiscussionProjects(input: {
-  readonly projects: ReadonlyArray<EnvironmentProject>;
-  readonly projectGroups: ReadonlyArray<Pick<SidebarProjectSnapshot, "memberProjects">>;
-  readonly serverConfigs: ReadonlyMap<EnvironmentId, EnvironmentServerConfig>;
-  readonly scopedProjectKeys: ReadonlySet<string> | null;
-  readonly preferredProjectRef: ScopedProjectRef | null;
-  readonly projectDisplayNameByKey: ReadonlyMap<string, string>;
-  readonly projectIconFallbacksByKey: ReadonlyMap<string, ReadonlyArray<EnvironmentProject>>;
-  readonly environmentLabelById: ReadonlyMap<EnvironmentId, string>;
-}): NewDiscussionProjectOption[] {
-  const orderedProjects: EnvironmentProject[] = [];
-  const seenKeys = new Set<string>();
-  const appendProject = (project: EnvironmentProject) => {
-    const key = `${project.environmentId}:${project.id}`;
-    if (seenKeys.has(key)) return;
-    seenKeys.add(key);
-    orderedProjects.push(project);
-  };
-  for (const group of input.projectGroups) {
-    for (const member of group.memberProjects) {
-      appendProject(member);
-    }
-  }
-  for (const project of input.projects) {
-    appendProject(project);
-  }
-
-  const eligible: NewDiscussionProjectOption[] = [];
-  for (const project of orderedProjects) {
-    const serverConfig = input.serverConfigs.get(project.environmentId);
-    if (
-      project.archivedAt != null ||
-      isScratchDiscussionProject(project, serverConfig?.scratchWorkspaceRoot)
-    ) {
-      continue;
-    }
-    if (serverConfig?.settings.workflowsEnabled !== true) {
-      continue;
-    }
-    const key = `${project.environmentId}:${project.id}`;
-    if (input.scopedProjectKeys !== null && !input.scopedProjectKeys.has(key)) continue;
-    eligible.push({
-      key,
-      projectRef: scopeProjectRef(project.environmentId, project.id),
-      project,
-      displayName: input.projectDisplayNameByKey.get(key) ?? project.title,
-      iconFallbacks: input.projectIconFallbacksByKey.get(key) ?? EMPTY_FALLBACK_PROJECTS,
-      environmentLabel: input.environmentLabelById.get(project.environmentId) ?? null,
-    });
-  }
-
-  if (input.preferredProjectRef !== null) {
-    const preferredKey = `${input.preferredProjectRef.environmentId}:${input.preferredProjectRef.projectId}`;
-    const preferredIndex = eligible.findIndex((option) => option.key === preferredKey);
-    if (preferredIndex > 0) {
-      const [preferred] = eligible.splice(preferredIndex, 1);
-      if (preferred) eligible.unshift(preferred);
-    }
-  }
-
-  return eligible;
-}
 
 export interface SidebarDiscussionsPanelProps {
   readonly pinnedDiscussions: ReadonlyArray<SidebarDiscussionItem>;

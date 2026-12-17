@@ -806,6 +806,10 @@
     "./pull-request-references": {
       "types": "./src/pullRequestReferences.ts",
       "default": "./src/pullRequestReferences.ts"
+    },
+    "./discussion": {
+      "types": "./src/discussion.ts",
+      "default": "./src/discussion.ts"
     }
   },
   "scripts": {

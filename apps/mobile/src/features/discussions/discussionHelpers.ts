@@ -1,0 +1,1172 @@
+import {
+  discussionDefaultSummaryMember,
+  discussionMentions,
+  discussionMessageAudience,
+  discussionStepEnvironmentId,
+  discussionTurnItems,
+  discussionWorkLabel,
+  type DiscussionTimeline,
+  type DiscussionTurnSummaryState,
+} from "@t3tools/client-runtime/discussion";
+import {
+  buildHomeProjectScopes,
+  findHomeProjectScope,
+} from "@t3tools/client-runtime/state/home-project-scopes";
+import type {
+  EnvironmentProject,
+  ThreadStructureTurnItem,
+  ThreadStructureVisibleTurnItem,
+} from "@t3tools/client-runtime/state/models";
+import type {
+  PendingUserInputDraftAnswer,
+  PendingUserInputQuestion,
+} from "@t3tools/client-runtime/state/pending-user-input";
+import {
+  seedUserInputDraftAnswers,
+  type ThreadPendingApproval,
+  type ThreadPendingUserInput,
+} from "@t3tools/client-runtime/state/thread-requests";
+import { isCompleteTurnItemRow } from "@t3tools/client-runtime/state/threads";
+import { buildThreadFeed, workEntryRowLabel } from "@t3tools/client-runtime/work-log/thread-feed";
+import {
+  clampManagedRuntimeMode,
+  discussionAudienceOf,
+  isDiscussionArchived,
+  PROVIDER_DISPLAY_NAMES,
+  type DiscussionInput,
+  type DiscussionMessage,
+  type EnvironmentId,
+  type ModelSelection,
+  type OrchestrationV2ExecutionNode,
+  type OrchestrationV2Run,
+  type OrchestrationV2RuntimeRequest,
+  type ProjectId,
+  type ProviderInstanceId,
+  type ProviderRuntimeModeLimit,
+  type RuntimeMode,
+  type ServerConfig,
+  type ServerProvider,
+  type SidebarProjectGroupingMode,
+  type WorkflowRun,
+  type WorkflowRunDetail,
+} from "@t3tools/contracts";
+import { msg, type M } from "gt-react-native";
+
+import { buildModelOptions, findSelectedModel, type ModelOption } from "../../lib/modelOptions";
+import { scopedProjectKey } from "../../lib/scopedEntities";
+import {
+  compatibleRuntimeModeForChoices,
+  RUNTIME_MODE_CHOICES,
+  runtimeModeChoicesForSupportedModes,
+  withManagedRuntimeModeLimits,
+  withProviderRuntimeModeLimits,
+  type RuntimeModeChoice,
+} from "../threads/thread-settings-options";
+import type {
+  DiscussionAudience,
+  DiscussionModelPickerSession,
+  DiscussionResponseMode,
+} from "./contracts";
+
+const BASE_REF_SHA_PATTERN = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
+
+export function isValidBaseRefSha(value: string | null | undefined): value is string {
+  return typeof value === "string" && BASE_REF_SHA_PATTERN.test(value.trim());
+}
+
+export function normalizeBaseRefSha(value: string | null | undefined): string | null {
+  if (!isValidBaseRefSha(value)) return null;
+  return value.trim();
+}
+
+export function providerDisplayNamesMap(
+  providers: ReadonlyArray<ServerProvider>,
+): Map<string, string> {
+  return new Map(
+    providers.map((provider) => {
+      const displayName = provider.displayName?.trim() ?? "";
+      const fallback = PROVIDER_DISPLAY_NAMES[provider.driver] ?? provider.driver;
+      const safeName = !displayName || displayName.includes("@") ? fallback : displayName;
+      return [provider.instanceId, safeName] as const;
+    }),
+  );
+}
+
+export function providerForInstance(
+  config: ServerConfig | null,
+  instanceId: ProviderInstanceId,
+): ServerProvider | undefined {
+  return config?.providers.find((provider) => provider.instanceId === instanceId);
+}
+
+export function formatModelEffortSummary(options: ModelSelection["options"]): string | null {
+  if (!options || options.length === 0) return null;
+  const parts: string[] = [];
+  for (const option of options) {
+    if (typeof option.value === "boolean") {
+      if (option.value) parts.push(option.id);
+    } else {
+      const trimmed = String(option.value).trim();
+      if (trimmed) parts.push(trimmed);
+    }
+  }
+  return parts.length > 0 ? parts.join(", ") : null;
+}
+
+export function modelDisplayLabel(
+  config: ServerConfig | null,
+  selection: Pick<ModelSelection, "instanceId" | "model" | "options">,
+): string {
+  const provider = providerForInstance(config, selection.instanceId);
+  const catalogModel = findSelectedModel(provider, selection.model);
+  const baseName = catalogModel?.name ?? selection.model;
+  const effort = formatModelEffortSummary(selection.options);
+  return effort ? `${baseName} · ${effort}` : baseName;
+}
+
+export function deriveInitialDraftSelections(
+  config: ServerConfig | null,
+  projectId: ProjectId | null,
+): ReadonlyArray<ModelSelection> {
+  if (!config) return [];
+  const available = buildModelOptions(config, null, undefined, projectId).filter(
+    (option) => !option.isUnavailable && !option.isHidden && !option.isRetired,
+  );
+  if (available.length === 0) return [];
+
+  const chosen: ModelSelection[] = [];
+  const usedProviders = new Set<string>();
+  const usedKeys = new Set<string>();
+
+  for (const option of available) {
+    if (chosen.length >= 2) break;
+    if (!option.isDefault || usedProviders.has(option.providerKey)) continue;
+    usedProviders.add(option.providerKey);
+    usedKeys.add(option.key);
+    chosen.push(option.selection);
+  }
+  for (const option of available) {
+    if (chosen.length >= 2) break;
+    if (usedProviders.has(option.providerKey) || usedKeys.has(option.key)) continue;
+    usedProviders.add(option.providerKey);
+    usedKeys.add(option.key);
+    chosen.push(option.selection);
+  }
+  for (const option of available) {
+    if (chosen.length >= 2) break;
+    if (usedKeys.has(option.key)) continue;
+    usedKeys.add(option.key);
+    chosen.push(option.selection);
+  }
+  return chosen;
+}
+
+/**
+ * Strictly narrows picker models to the locked provider instance when editing an existing member,
+ * while preserving the currently applied model even if hidden or retired from the catalog so the
+ * picker never falls back to a cross-instance rebuild.
+ */
+export function filterDiscussionPickerModels(
+  models: ReadonlyArray<ModelOption>,
+  lockedProviderInstanceId: ProviderInstanceId | undefined,
+  strictInstanceLock: boolean | undefined,
+  selectedModel?: ModelSelection | null,
+): ReadonlyArray<ModelOption> {
+  const instanceFiltered =
+    strictInstanceLock && lockedProviderInstanceId !== undefined
+      ? models.filter((option) => option.selection.instanceId === lockedProviderInstanceId)
+      : models;
+  return instanceFiltered.filter(
+    (option) =>
+      !option.isHidden ||
+      (selectedModel !== undefined &&
+        selectedModel !== null &&
+        option.selection.instanceId === selectedModel.instanceId &&
+        option.selection.model === selectedModel.model),
+  );
+}
+
+/**
+ * Ensures a strictly-locked member's current model stays in the option list even when retired or
+ * removed from the provider catalog, preventing ThreadSettingsSheet's cross-instance fallback.
+ */
+export function ensureLockedSelectedModelOption(input: {
+  readonly models: ReadonlyArray<ModelOption>;
+  readonly config: ServerConfig | null;
+  readonly lockedProviderInstanceId: ProviderInstanceId | undefined;
+  readonly strictInstanceLock: boolean | undefined;
+  readonly selectedModel: ModelSelection | null;
+}): ReadonlyArray<ModelOption> {
+  if (
+    !input.strictInstanceLock ||
+    input.lockedProviderInstanceId === undefined ||
+    input.selectedModel === null ||
+    input.selectedModel.instanceId !== input.lockedProviderInstanceId
+  ) {
+    return input.models;
+  }
+  const hasSelected = input.models.some(
+    (option) =>
+      option.selection.instanceId === input.selectedModel!.instanceId &&
+      option.selection.model === input.selectedModel!.model,
+  );
+  if (hasSelected) return input.models;
+  const provider = providerForInstance(input.config, input.lockedProviderInstanceId);
+  const providerDriver = provider?.driver ?? "custom";
+  const providerLabel =
+    provider?.displayName?.trim() ||
+    (provider ? PROVIDER_DISPLAY_NAMES[provider.driver] : undefined) ||
+    String(input.lockedProviderInstanceId);
+  const fallback: ModelOption = {
+    key: `${input.selectedModel.instanceId}:${input.selectedModel.model}`,
+    slug: input.selectedModel.model,
+    label: input.selectedModel.model,
+    subtitle: "",
+    providerKey: input.selectedModel.instanceId,
+    providerLabel,
+    providerDriver,
+    ...(provider?.supportedRuntimeModes !== undefined
+      ? { supportedRuntimeModes: provider.supportedRuntimeModes }
+      : {}),
+    ...(provider?.iconUrl ? { providerIconUrl: provider.iconUrl } : {}),
+    isDefault: false,
+    isLegacy: false,
+    isUnavailable: true,
+    isRetired: true,
+    capabilities: null,
+    selection: input.selectedModel,
+  };
+  return [...input.models, fallback];
+}
+
+export function audienceScopeKey(audience: DiscussionAudience): string {
+  if (audience === null) return "public";
+  return [...audience].sort((a, b) => a - b).join(",");
+}
+
+export function sameAudience(left: DiscussionAudience, right: DiscussionAudience): boolean {
+  if (left === right) return true;
+  if (left === null || right === null) return false;
+  if (left.length !== right.length) return false;
+  const sortedLeft = [...left].sort((a, b) => a - b);
+  const sortedRight = [...right].sort((a, b) => a - b);
+  return sortedLeft.every((value, index) => value === sortedRight[index]);
+}
+
+export type PrivateGroupValidationResult =
+  | { readonly valid: true; readonly audience: ReadonlyArray<number> }
+  | {
+      readonly valid: false;
+      readonly reason: "insufficient-roster" | "too-few-selected" | "matches-full-roster";
+    };
+
+/** Server requires `visibility: "group"` to have `2 <= audience.length < participants.length`. */
+export function canCreatePrivateGroup(
+  activeMemberCount: number,
+  totalMemberCount: number,
+): boolean {
+  return totalMemberCount >= 3 && activeMemberCount >= 2;
+}
+
+export function validatePrivateGroupSelection(input: {
+  readonly selected: ReadonlyArray<number>;
+  readonly activeMembers: ReadonlyArray<number>;
+  readonly totalMemberCount: number;
+}): PrivateGroupValidationResult {
+  if (!canCreatePrivateGroup(input.activeMembers.length, input.totalMemberCount)) {
+    return { valid: false, reason: "insufficient-roster" };
+  }
+  const activeSet = new Set(input.activeMembers);
+  const validSelected = [...new Set(input.selected)]
+    .filter(
+      (index) =>
+        Number.isInteger(index) &&
+        index >= 0 &&
+        index < input.totalMemberCount &&
+        activeSet.has(index),
+    )
+    .sort((a, b) => a - b);
+
+  if (validSelected.length < 2) {
+    return { valid: false, reason: "too-few-selected" };
+  }
+  if (validSelected.length >= input.totalMemberCount) {
+    return { valid: false, reason: "matches-full-roster" };
+  }
+  return { valid: true, audience: validSelected };
+}
+
+export function formatAudienceLabel(
+  audience: DiscussionAudience,
+  members: ReadonlyArray<{ readonly name: string }>,
+  mainRoomLabel: string,
+): string {
+  if (audience === null || audience.length === 0) return mainRoomLabel;
+  const names = audience
+    .map((index) => members[index]?.name)
+    .filter((name): name is string => Boolean(name));
+  return names.length > 0 ? names.join(", ") : mainRoomLabel;
+}
+
+export function insertMemberMention(prompt: string, memberName: string): string {
+  const trimmedName = memberName.trim();
+  if (!trimmedName) return prompt;
+  const mention = `@${trimmedName}`;
+  const trimmedStart = prompt.trimStart();
+  const escaped = trimmedName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (new RegExp(`^@${escaped}(?:$|[\\s,:，：])`, "i").test(trimmedStart)) {
+    return prompt;
+  }
+  if (trimmedStart.length === 0) return `${mention} `;
+  return `${mention} ${trimmedStart}`;
+}
+
+export function canReopenDiscussion(
+  discussion: DiscussionInput | null | undefined,
+  run: Pick<WorkflowRun, "endedAt"> | null,
+): boolean {
+  return (
+    run !== null &&
+    run.endedAt !== null &&
+    discussion?.mode === "chat" &&
+    discussion.chat !== undefined
+  );
+}
+
+/** Exact inverse of WorkflowRunRouteScreen's chat-room gate so redirects can never loop. */
+export function shouldRedirectDiscussionToWorkflowRun(
+  detail: Pick<WorkflowRunDetail, "discussion"> | null | undefined,
+): boolean {
+  if (detail === null || detail === undefined) return false;
+  return detail.discussion?.mode !== "chat" || detail.discussion.chat === undefined;
+}
+
+export function resolveSourceThreadBaseRefCwd(input: {
+  readonly project: Pick<EnvironmentProject, "id" | "workspaceRoot"> | null;
+  readonly sourceThreadProjectId: string | undefined;
+  readonly sourceThreadWorktreePath: string | null | undefined;
+}): string | null {
+  if (input.project === null) return null;
+  const trimmedWorktree = input.sourceThreadWorktreePath?.trim();
+  if (
+    trimmedWorktree &&
+    input.sourceThreadProjectId !== undefined &&
+    input.sourceThreadProjectId === String(input.project.id)
+  ) {
+    return trimmedWorktree;
+  }
+  return input.project.workspaceRoot;
+}
+
+export interface DraftDiscussionMember {
+  readonly draftId: string;
+  readonly selection: ModelSelection;
+}
+
+export interface DraftMentionPin {
+  readonly leadingPrefix: string;
+  readonly targetIds: ReadonlyArray<string>;
+}
+
+function hasNumberedSuffixAfterName(name: string, after: string): boolean {
+  if (/\(\d+\)$/.test(name)) return false;
+  return /^\s+\(\d+\)(?:$|[\s,:，：])/.test(after);
+}
+
+/**
+ * Extracts a normalized representation of leading `@member` mentions from `prompt` so edits to
+ * the message body after leading mentions keep the same prefix, while edits to the mentions
+ * themselves change the prefix.
+ */
+export function extractLeadingMentionPrefix(
+  prompt: string,
+  participants: ReadonlyArray<{ readonly name: string }>,
+): string {
+  const names = participants
+    .map(({ name }) => name.trim())
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  let rest = prompt.trimStart();
+  const matched: string[] = [];
+  while (rest.startsWith("@")) {
+    const found = names.find((name) => {
+      if (rest.slice(1, name.length + 1).toLowerCase() !== name.toLowerCase()) return false;
+      const after = rest.slice(name.length + 1);
+      if (after.length > 0 && !/^[\s,:，：]/.test(after)) return false;
+      return !hasNumberedSuffixAfterName(name, after);
+    });
+    if (!found) break;
+    matched.push(`@${found.toLowerCase()}`);
+    rest = rest.slice(found.length + 1).replace(/^[\s,:，：]+/, "");
+  }
+  return matched.join(" ");
+}
+
+export function resolveDraftMentionTargetIds(
+  prompt: string,
+  participants: DiscussionInput["participants"],
+  draftMembers: ReadonlyArray<DraftDiscussionMember>,
+): ReadonlyArray<string> | null {
+  const mentioned = discussionMentions(prompt, participants);
+  if (mentioned === null || mentioned.length === 0) return null;
+  return mentioned.map((index) => draftMembers[index]?.draftId ?? "");
+}
+
+export function createDraftMentionPin(
+  prompt: string,
+  participants: DiscussionInput["participants"],
+  draftMembers: ReadonlyArray<DraftDiscussionMember>,
+): DraftMentionPin | null {
+  const targetIds = resolveDraftMentionTargetIds(prompt, participants, draftMembers);
+  if (targetIds === null || targetIds.length === 0) return null;
+  const leadingPrefix = extractLeadingMentionPrefix(prompt, participants);
+  if (!leadingPrefix) return null;
+  return { leadingPrefix, targetIds };
+}
+
+/**
+ * Re-binds draft mention targets only when the leading `@mention` prefix itself changes (or clears);
+ * plain edits to the message body preserve the existing pin so stale targets stay flagged.
+ */
+export function updateDraftMentionPinOnPromptChange(input: {
+  readonly previousPin: DraftMentionPin | null;
+  readonly nextPrompt: string;
+  readonly participants: DiscussionInput["participants"];
+  readonly draftMembers: ReadonlyArray<DraftDiscussionMember>;
+}): DraftMentionPin | null {
+  const nextPrefix = extractLeadingMentionPrefix(input.nextPrompt, input.participants);
+  if (
+    input.previousPin !== null &&
+    nextPrefix.length > 0 &&
+    nextPrefix === input.previousPin.leadingPrefix
+  ) {
+    return input.previousPin;
+  }
+  return createDraftMentionPin(input.nextPrompt, input.participants, input.draftMembers);
+}
+
+/**
+ * Detects when editing/removing draft members re-numbered a leading `@mention` (such as removing
+ * `A (2)` so `A (3)` silently shifts into `A (2)`), blocking accidental mis-delivery.
+ */
+export function areDraftMentionTargetsStale(input: {
+  readonly prompt: string;
+  readonly participants: DiscussionInput["participants"];
+  readonly draftMembers: ReadonlyArray<DraftDiscussionMember>;
+  readonly pinned: DraftMentionPin | null;
+}): boolean {
+  if (input.pinned === null || input.pinned.targetIds.length === 0) return false;
+  const current = resolveDraftMentionTargetIds(
+    input.prompt,
+    input.participants,
+    input.draftMembers,
+  );
+  if (current === null || current.length !== input.pinned.targetIds.length) return true;
+  return current.some((id, index) => id !== input.pinned!.targetIds[index]);
+}
+
+/**
+ * Matches server `discussionSummary.ts:159` so historical private-group turns only offer
+ * non-removed members from that turn's own roster/scope (never members added later).
+ */
+export function discussionSummaryCandidateMembers(
+  message: DiscussionMessage,
+  currentMembers: ReadonlyArray<unknown>,
+  removedMembers: ReadonlySet<number>,
+): ReadonlyArray<number> {
+  const turnRosterSize =
+    message.members?.length ??
+    (message.models.length > 0 ? message.models.length : currentMembers.length);
+  return discussionAudienceOf(message, turnRosterSize).filter(
+    (index) => index >= 0 && index < currentMembers.length && !removedMembers.has(index),
+  );
+}
+
+/**
+ * Resolves the summarizer target for a turn without ever falling back to removed member `0` when
+ * all historical candidate members have been removed and no dedicated `summaryModel` is configured.
+ */
+export function resolveTurnSummaryTarget(input: {
+  readonly turnItem: DiscussionTimeline[number];
+  readonly members: ReadonlyArray<unknown>;
+  readonly removedMembers: ReadonlySet<number>;
+  readonly summaryModel: ModelSelection | null;
+}):
+  | { readonly canSummarize: true; readonly memberIndex: number | undefined }
+  | { readonly canSummarize: false; readonly memberIndex: undefined } {
+  if (input.summaryModel !== null) {
+    return { canSummarize: true, memberIndex: undefined };
+  }
+  const candidates = discussionSummaryCandidateMembers(
+    input.turnItem.message,
+    input.members,
+    input.removedMembers,
+  );
+  if (candidates.length === 0) {
+    return { canSummarize: false, memberIndex: undefined };
+  }
+  const turnRosterSize =
+    input.turnItem.message.members?.length ??
+    (input.turnItem.message.models.length > 0
+      ? input.turnItem.message.models.length
+      : input.members.length);
+  const preferred = discussionDefaultSummaryMember(
+    input.turnItem,
+    turnRosterSize,
+    input.removedMembers,
+  );
+  return {
+    canSummarize: true,
+    memberIndex: candidates.includes(preferred) ? preferred : candidates[0]!,
+  };
+}
+
+/**
+ * Server reports active agent replies as `status: "waiting"` (`detail: "agent ..."`) as well as
+ * `status: "running"`, so any non-terminal, non-archived running/waiting run must confirm archive.
+ */
+export function isDiscussionRunActiveForArchive(
+  run: Pick<WorkflowRun, "status" | "endedAt" | "tags">,
+): boolean {
+  if (run.endedAt !== null || isDiscussionArchived(run)) return false;
+  return run.status === "running" || run.status === "waiting";
+}
+
+export function resolveFirstDiscussionRecipients(input: {
+  readonly prompt: string;
+  readonly participants: DiscussionInput["participants"];
+  readonly responseMode: DiscussionResponseMode;
+}):
+  | { readonly ok: true; readonly recipients: ReadonlyArray<number> }
+  | {
+      readonly ok: false;
+      readonly reason: "invalid-mention" | "independent-needs-two" | "no-members";
+    } {
+  if (input.participants.length < 2) {
+    return { ok: false, reason: "no-members" };
+  }
+  const mentioned = discussionMentions(input.prompt, input.participants);
+  if (mentioned === null) {
+    return { ok: false, reason: "invalid-mention" };
+  }
+  const recipients = mentioned.length > 0 ? mentioned : input.participants.map((_, index) => index);
+  if (input.responseMode === "independent" && recipients.length < 2) {
+    return { ok: false, reason: "independent-needs-two" };
+  }
+  return { ok: true, recipients };
+}
+
+export interface DiscussionComposerDefaults {
+  readonly audience: DiscussionAudience;
+  readonly responseMode: DiscussionResponseMode;
+  readonly followUps: number;
+  readonly autoSummarize: boolean;
+  readonly includeHistory: boolean;
+}
+
+export function deriveDiscussionComposerDefaults(
+  latest: DiscussionMessage | undefined,
+  fallbackMemberCount = 0,
+): DiscussionComposerDefaults {
+  if (!latest) {
+    return {
+      audience: null,
+      responseMode: "free",
+      followUps: 3,
+      autoSummarize: false,
+      includeHistory: false,
+    };
+  }
+  return {
+    audience: discussionMessageAudience(latest, fallbackMemberCount),
+    responseMode:
+      latest.visibility === "independent" ? "independent" : latest.automatic ? "free" : "normal",
+    followUps: latest.followUps ?? 3,
+    autoSummarize: latest.autoSummarize === true || typeof latest.autoSummarize === "number",
+    includeHistory: latest.includeHistory ?? false,
+  };
+}
+
+export interface DiscussionComposerRoomState extends DiscussionComposerDefaults {
+  readonly runKey: string;
+  readonly initializedFromDetail: boolean;
+  readonly runtimeMode: RuntimeMode;
+}
+
+export function createInitialComposerRoomState(input: {
+  readonly runKey: string;
+  readonly hasDetail: boolean;
+  readonly latest: DiscussionMessage | undefined;
+  readonly memberCount: number;
+  readonly inputRuntimeMode: RuntimeMode | undefined;
+}): DiscussionComposerRoomState {
+  const defaults = deriveDiscussionComposerDefaults(input.latest, input.memberCount);
+  return {
+    runKey: input.runKey,
+    initializedFromDetail: input.hasDetail,
+    ...defaults,
+    runtimeMode: resolveDiscussionRuntimeMode(input.latest?.runtimeMode, input.inputRuntimeMode),
+  };
+}
+
+/**
+ * Hydrates composer defaults once per `[environmentId, runId]` when detail first loads so later
+ * remote messages never hijack the user's active channel or composer settings.
+ */
+export function reconcileComposerRoomState(
+  state: DiscussionComposerRoomState,
+  input: {
+    readonly runKey: string;
+    readonly hasDetail: boolean;
+    readonly latest: DiscussionMessage | undefined;
+    readonly memberCount: number;
+    readonly inputRuntimeMode: RuntimeMode | undefined;
+  },
+): DiscussionComposerRoomState {
+  if (state.runKey !== input.runKey) {
+    return createInitialComposerRoomState(input);
+  }
+  if (!state.initializedFromDetail && input.hasDetail) {
+    return createInitialComposerRoomState(input);
+  }
+  return state;
+}
+
+export function resolveDiscussionRuntimeMode(
+  latestMode: RuntimeMode | undefined,
+  inputMode: RuntimeMode | undefined,
+): RuntimeMode {
+  return latestMode ?? inputMode ?? "approval-required";
+}
+
+export interface DiscussionRuntimeModeState {
+  readonly choices: ReadonlyArray<RuntimeModeChoice>;
+  readonly effectiveMode: RuntimeMode;
+  readonly denialReason: string | null;
+}
+
+export interface DiscussionProviderLimitsState {
+  readonly status: "idle" | "loading" | "ready" | "error";
+  readonly limits?: ReadonlyArray<ProviderRuntimeModeLimit> | undefined;
+  readonly error?: string | null | undefined;
+}
+
+export function sharedRuntimeModeLimitsInstance(
+  selections: ReadonlyArray<Pick<ModelSelection, "instanceId">>,
+): ProviderInstanceId | undefined {
+  const first = selections[0];
+  if (!first) return undefined;
+  return selections.every((selection) => selection.instanceId === first.instanceId)
+    ? first.instanceId
+    : undefined;
+}
+
+/**
+ * Picks the members whose runtime-mode capabilities govern this send: actual resolved recipients
+ * for single-pass sends, or all eligible active members when open-floor follow-ups can invite them.
+ */
+export function resolveRuntimeModeTargetSelections<TSelection>(input: {
+  readonly responseMode: DiscussionResponseMode;
+  readonly followUps: number;
+  readonly recipients: ReadonlyArray<number>;
+  readonly activeEligible: ReadonlyArray<number>;
+  readonly selections: ReadonlyArray<TSelection>;
+}): ReadonlyArray<TSelection> {
+  const indices =
+    input.responseMode === "free" && input.followUps > 0 ? input.activeEligible : input.recipients;
+  const resolved = indices.flatMap((index) => {
+    const selection = input.selections[index];
+    return selection !== undefined ? [selection] : [];
+  });
+  if (resolved.length > 0) return resolved;
+  const fallbackEligible = input.activeEligible.flatMap((index) => {
+    const selection = input.selections[index];
+    return selection !== undefined ? [selection] : [];
+  });
+  return fallbackEligible.length > 0 ? fallbackEligible : input.selections;
+}
+
+/** Whether a queued message carries rich Web-only payloads that mobile cannot restore on cancel. */
+export function hasUnrestorableQueuedPayload(
+  message: Pick<DiscussionMessage, "shares" | "shareOnly" | "materials" | "quotes">,
+): boolean {
+  return (
+    message.shareOnly === true ||
+    (message.shares?.length ?? 0) > 0 ||
+    (message.materials?.attachments.length ?? 0) > 0 ||
+    message.materials?.context !== undefined ||
+    message.quotes.length > 0
+  );
+}
+
+const EMPTY_QUEUE_FINGERPRINT = "__empty__";
+
+function canonicalJsonValue(value: unknown): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(canonicalJsonValue);
+  const entries = Object.entries(value as Readonly<Record<string, unknown>>)
+    .filter(([, entryValue]) => entryValue !== undefined)
+    .sort(([left], [right]) => left.localeCompare(right));
+  const sorted: Record<string, unknown> = {};
+  for (const [key, entryValue] of entries) {
+    sorted[key] = canonicalJsonValue(entryValue);
+  }
+  return sorted;
+}
+
+export function queuedDiscussionFingerprint(
+  queued: { readonly turn: number; readonly message: DiscussionMessage } | null | undefined,
+): string {
+  if (!queued) return EMPTY_QUEUE_FINGERPRINT;
+  return JSON.stringify(canonicalJsonValue({ turn: queued.turn, message: queued.message }));
+}
+
+export function isQueuedDiscussionUnchanged(
+  capturedFingerprint: string,
+  liveQueued: { readonly turn: number; readonly message: DiscussionMessage } | null | undefined,
+): boolean {
+  return capturedFingerprint === queuedDiscussionFingerprint(liveQueued);
+}
+
+export interface DiscussionDestructiveSnapshot {
+  readonly status: WorkflowRun["status"];
+  readonly detail: string | null;
+  readonly updatedAt: string;
+  readonly stepCount: number;
+  readonly turnCount: number;
+  readonly isActive: boolean;
+  readonly isArchived: boolean;
+  readonly queueFingerprint: string;
+}
+
+function completedMessageTurnCount(
+  steps: ReadonlyArray<{ readonly name: string; readonly status: string }> | undefined,
+): number {
+  if (!steps) return 0;
+  let completed = 0;
+  for (const step of steps) {
+    if (/^message-\d+$/.test(step.name) && step.status === "completed") {
+      completed += 1;
+    }
+  }
+  return completed;
+}
+
+export function discussionDestructiveStateSnapshot(detail: {
+  readonly run: Pick<WorkflowRun, "status" | "detail" | "updatedAt" | "endedAt" | "tags">;
+  readonly steps?: ReadonlyArray<{ readonly name: string; readonly status: string }>;
+  readonly queuedDiscussion?: WorkflowRunDetail["queuedDiscussion"] | null;
+}): DiscussionDestructiveSnapshot {
+  return {
+    status: detail.run.status,
+    detail: detail.run.detail ?? null,
+    updatedAt: detail.run.updatedAt,
+    stepCount: detail.steps?.length ?? 0,
+    turnCount: completedMessageTurnCount(detail.steps),
+    isActive: isDiscussionRunActiveForArchive(detail.run),
+    isArchived: isDiscussionArchived(detail.run),
+    queueFingerprint: queuedDiscussionFingerprint(detail.queuedDiscussion),
+  };
+}
+
+export function isDestructiveSnapshotUnchanged(
+  expected: DiscussionDestructiveSnapshot,
+  live: {
+    readonly run: Pick<WorkflowRun, "status" | "detail" | "updatedAt" | "endedAt" | "tags">;
+    readonly steps?: ReadonlyArray<{ readonly name: string; readonly status: string }>;
+    readonly queuedDiscussion?: WorkflowRunDetail["queuedDiscussion"] | null;
+  },
+): boolean {
+  const current = discussionDestructiveStateSnapshot(live);
+  return (
+    expected.status === current.status &&
+    expected.detail === current.detail &&
+    expected.updatedAt === current.updatedAt &&
+    expected.stepCount === current.stepCount &&
+    expected.turnCount === current.turnCount &&
+    expected.isActive === current.isActive &&
+    expected.isArchived === current.isArchived &&
+    expected.queueFingerprint === current.queueFingerprint
+  );
+}
+
+/**
+ * Intersects runtime modes supported by all participating members and applies the
+ * environment's managed policy ceiling and folder limits so unsupported or disallowed
+ * modes cannot be sent.
+ */
+export function resolveDiscussionRuntimeModeState(input: {
+  readonly requestedMode: RuntimeMode;
+  readonly selections: ReadonlyArray<Pick<ModelSelection, "instanceId">>;
+  readonly serverConfig: ServerConfig | null;
+  readonly providerLimits?: ReadonlyArray<ProviderRuntimeModeLimit> | undefined;
+  readonly providerLimitsState?: DiscussionProviderLimitsState | undefined;
+  readonly resolve: M;
+}): DiscussionRuntimeModeState {
+  const providers = input.serverConfig?.providers ?? [];
+  const restrictedModeSets: Array<ReadonlyArray<RuntimeMode>> = [];
+
+  for (const selection of input.selections) {
+    const provider = providers.find((item) => item.instanceId === selection.instanceId);
+    if (provider?.supportedRuntimeModes && provider.supportedRuntimeModes.length > 0) {
+      restrictedModeSets.push(provider.supportedRuntimeModes);
+    }
+  }
+
+  let intersectedModes: ReadonlyArray<RuntimeMode> | undefined;
+  if (restrictedModeSets.length > 0) {
+    const allModes = RUNTIME_MODE_CHOICES.map((choice) => choice.mode);
+    const common = allModes.filter((mode) =>
+      restrictedModeSets.every((supported) => supported.includes(mode)),
+    );
+    if (common.length === 0) {
+      return {
+        choices: [],
+        effectiveMode: "approval-required",
+        denialReason: input.resolve(
+          msg("Selected members do not share a compatible permission mode."),
+        ),
+      };
+    }
+    intersectedModes = common;
+  }
+
+  const effectiveLimits = input.providerLimitsState?.limits ?? input.providerLimits;
+  const baseChoices = runtimeModeChoicesForSupportedModes(intersectedModes);
+  const choices = withProviderRuntimeModeLimits(
+    withManagedRuntimeModeLimits(baseChoices, [input.serverConfig?.managedPolicy], input.resolve),
+    effectiveLimits,
+    input.resolve,
+  );
+  const allowedChoices = choices.filter((choice) => choice.disabledReason === undefined);
+  const allowedModes = allowedChoices.map((choice) => choice.mode);
+
+  const clamped =
+    allowedModes.length > 0
+      ? (clampManagedRuntimeMode(
+          input.serverConfig?.managedPolicy,
+          compatibleRuntimeModeForChoices(input.requestedMode, allowedChoices),
+          allowedModes,
+        ) ?? allowedModes[0]!)
+      : compatibleRuntimeModeForChoices(input.requestedMode, choices);
+
+  const selectedChoice = choices.find((choice) => choice.mode === clamped);
+  let denialReason = selectedChoice?.disabledReason ?? null;
+  if (denialReason === null && input.providerLimitsState?.status === "loading") {
+    denialReason = input.resolve(msg("Checking folder permission limits…"));
+  } else if (denialReason === null && input.providerLimitsState?.status === "error") {
+    denialReason =
+      input.providerLimitsState.error?.trim() ||
+      input.resolve(msg("Could not verify folder permission limits."));
+  }
+
+  return {
+    choices,
+    effectiveMode: clamped,
+    denialReason,
+  };
+}
+
+export function buildDiscussionMessagePayload(input: {
+  readonly question: string;
+  readonly audience: DiscussionAudience;
+  readonly recipients: ReadonlyArray<number>;
+  readonly responseMode: DiscussionResponseMode;
+  readonly followUps: number;
+  readonly autoSummarize: boolean;
+  readonly includeHistory: boolean;
+  readonly runtimeMode: RuntimeMode;
+  readonly selections: ReadonlyArray<ModelSelection>;
+}): {
+  readonly routing: Omit<DiscussionMessage, "question" | "models">;
+  readonly message: DiscussionMessage;
+} {
+  const visibility: DiscussionMessage["visibility"] =
+    input.responseMode === "independent"
+      ? "independent"
+      : input.audience === null
+        ? "public"
+        : input.audience.length === 1
+          ? "single"
+          : "group";
+  const automatic =
+    input.responseMode === "free" && (visibility === "public" || visibility === "group");
+  const normalizedFollowUps = Math.max(1, Math.min(12, Math.round(input.followUps)));
+
+  const routing: Omit<DiscussionMessage, "question" | "models"> = {
+    visibility,
+    recipients: [...input.recipients],
+    automatic,
+    runtimeMode: input.runtimeMode,
+    quotes: [],
+    ...(input.audience ? { audience: [...input.audience] } : {}),
+    ...(automatic ? { followUps: normalizedFollowUps } : {}),
+    ...(automatic && input.autoSummarize ? { autoSummarize: true as const } : {}),
+    ...(visibility === "independent" && input.includeHistory ? { includeHistory: true } : {}),
+  };
+  const models = input.selections.map(({ model, options }) => ({
+    model,
+    ...(options && options.length > 0 ? { options } : {}),
+  }));
+  const message: DiscussionMessage = {
+    ...routing,
+    question: input.question,
+    models,
+  };
+  return { routing, message };
+}
+
+export function seedDiscussionUserInputDraft(
+  questions: ReadonlyArray<PendingUserInputQuestion>,
+  draft: Record<string, PendingUserInputDraftAnswer>,
+): Record<string, PendingUserInputDraftAnswer> {
+  const seeded: Record<string, PendingUserInputDraftAnswer> = {
+    ...seedUserInputDraftAnswers(questions, draft),
+  };
+  for (const question of questions) {
+    const initialOption = question.options.find(
+      (option) => (option.value ?? option.label) === question.initialAnswer,
+    );
+    if (initialOption && !Object.hasOwn(draft, question.id)) {
+      seeded[question.id] = {
+        selectedOptionValues: [initialOption.value ?? initialOption.label],
+      };
+    }
+  }
+  return seeded;
+}
+
+/**
+ * Expands a step's `turnId` across any server-restart continuation runs linked via
+ * `restartContinuationOfRunId` so live replies, worklogs, and approvals stay attached after restart.
+ */
+export function expandRestartContinuationRunIds(
+  seedTurnId: string | undefined,
+  runs: ReadonlyArray<Pick<OrchestrationV2Run, "id" | "restartContinuationOfRunId">> | undefined,
+): ReadonlySet<string> {
+  if (!seedTurnId) return new Set();
+  const ids = new Set<string>([seedTurnId]);
+  if (!runs || runs.length === 0) return ids;
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const run of runs) {
+      const parent = run.restartContinuationOfRunId;
+      if (!parent) continue;
+      if (ids.has(parent) && !ids.has(run.id)) {
+        ids.add(run.id);
+        grew = true;
+      } else if (ids.has(run.id) && !ids.has(parent)) {
+        ids.add(parent);
+        grew = true;
+      }
+    }
+  }
+  return ids;
+}
+
+export function discussionContinuationTurnItems<
+  T extends {
+    readonly item: {
+      readonly threadId: string;
+      readonly runId: string | null;
+      readonly type: string;
+    };
+  },
+>(rows: readonly T[], threadId: string, turnIds: ReadonlySet<string>): T[] {
+  if (turnIds.size === 0) return [];
+  if (turnIds.size === 1) {
+    const [onlyTurnId] = turnIds;
+    return discussionTurnItems(rows, threadId, onlyTurnId!);
+  }
+  return rows.filter(
+    ({ item }) =>
+      item.threadId === threadId &&
+      item.runId !== null &&
+      turnIds.has(item.runId) &&
+      item.type !== "user_message",
+  );
+}
+
+/**
+ * Filters pending thread requests to a single discussion turn (including its server-restart
+ * continuation chain) so reused member threads do not render duplicate cards on earlier turns.
+ */
+export function filterPendingRequestsForTurn(input: {
+  readonly approvals: ReadonlyArray<ThreadPendingApproval>;
+  readonly userInputs: ReadonlyArray<ThreadPendingUserInput>;
+  readonly turnItems: ReadonlyArray<ThreadStructureTurnItem> | undefined;
+  readonly runs?:
+    | ReadonlyArray<Pick<OrchestrationV2Run, "id" | "restartContinuationOfRunId">>
+    | undefined;
+  readonly runtimeRequests?:
+    | ReadonlyArray<Pick<OrchestrationV2RuntimeRequest, "id" | "nodeId">>
+    | undefined;
+  readonly nodes?: ReadonlyArray<Pick<OrchestrationV2ExecutionNode, "id" | "runId">> | undefined;
+  readonly turnId: string | undefined;
+  readonly isLatestTurnForThread: boolean;
+}): {
+  readonly approvals: ReadonlyArray<ThreadPendingApproval>;
+  readonly userInputs: ReadonlyArray<ThreadPendingUserInput>;
+} {
+  const matchedTurnIds = expandRestartContinuationRunIds(input.turnId, input.runs);
+  const runIdByRequestId = new Map<string, string | null>();
+  if (input.runtimeRequests && input.nodes) {
+    const nodeRunIdById = new Map<string, string | null>(
+      input.nodes.map((node) => {
+        const trimmed = typeof node.runId === "string" ? node.runId.trim() : "";
+        return [node.id, trimmed.length > 0 ? trimmed : null] as const;
+      }),
+    );
+    for (const request of input.runtimeRequests) {
+      const nodeRunId = nodeRunIdById.get(request.nodeId) ?? null;
+      if (nodeRunId !== null) {
+        runIdByRequestId.set(request.id, nodeRunId);
+      }
+    }
+  }
+  for (const item of input.turnItems ?? []) {
+    if (item.type === "approval_request" || item.type === "user_input_request") {
+      const itemRunId = typeof item.runId === "string" ? item.runId.trim() : "";
+      if (itemRunId.length > 0) {
+        runIdByRequestId.set(item.requestId, itemRunId);
+      } else if (!runIdByRequestId.has(item.requestId)) {
+        runIdByRequestId.set(item.requestId, null);
+      }
+    }
+  }
+
+  const belongsToTurn = (requestId: string): boolean => {
+    const requestRunId = runIdByRequestId.get(requestId) ?? null;
+    if (requestRunId !== null && matchedTurnIds.size > 0) {
+      return matchedTurnIds.has(requestRunId);
+    }
+    return input.isLatestTurnForThread;
+  };
+
+  return {
+    approvals: input.approvals.filter((approval) => belongsToTurn(approval.requestId)),
+    userInputs: input.userInputs.filter((prompt) => belongsToTurn(prompt.requestId)),
+  };
+}
+
+/**
+ * Maps `${stepEnvId}:${threadId}` to the single reply step name that owns fallback
+ * (turnId-less) pending requests: prefers an actively running step, otherwise the latest turn's reply.
+ */
+export function latestReplyKeyByThread(
+  scopedTimeline: DiscussionTimeline,
+  discussionEnvironmentId: EnvironmentId,
+): ReadonlyMap<string, string> {
+  const ownerByThread = new Map<string, { readonly name: string; readonly running: boolean }>();
+  for (const turnItem of scopedTimeline) {
+    for (const reply of turnItem.replies) {
+      const step = reply.step;
+      const threadId = step?.threadId;
+      if (!step || !threadId) continue;
+      const stepEnvId = discussionStepEnvironmentId(step.environmentId, discussionEnvironmentId);
+      const threadKey = `${stepEnvId}:${threadId}`;
+      const isRunning = step.status === "running";
+      const existing = ownerByThread.get(threadKey);
+      if (!existing || isRunning || !existing.running) {
+        ownerByThread.set(threadKey, { name: reply.name, running: isRunning });
+      }
+    }
+  }
+  return new Map([...ownerByThread.entries()].map(([key, value]) => [key, value.name]));
+}
+
+/** Resolves Home's environment + project scope filter into exact scoped project keys. */
+export function resolveFilteredProjectKeys(input: {
+  readonly projects: ReadonlyArray<EnvironmentProject>;
+  readonly selectedEnvironmentId: EnvironmentId | null;
+  readonly selectedProjectKey: string | null;
+  readonly projectGroupingMode: SidebarProjectGroupingMode;
+  readonly resolve: M;
+}): ReadonlySet<string> | null {
+  if (input.selectedEnvironmentId === null && input.selectedProjectKey === null) {
+    return null;
+  }
+  const scopes = buildHomeProjectScopes(
+    {
+      projects: input.projects,
+      environmentId: input.selectedEnvironmentId,
+      projectGroupingMode: input.projectGroupingMode,
+    },
+    input.resolve,
+  );
+  if (input.selectedProjectKey !== null) {
+    const matchedScope = findHomeProjectScope(scopes, input.selectedProjectKey);
+    if (matchedScope === null) return new Set<string>();
+    return new Set(
+      matchedScope.projectRefs.map((ref) => scopedProjectKey(ref.environmentId, ref.projectId)),
+    );
+  }
+  const keys = new Set<string>();
+  for (const project of input.projects) {
+    if (project.environmentId === input.selectedEnvironmentId) {
+      keys.add(scopedProjectKey(project.environmentId, project.id));
+    }
+  }
+  return keys;
+}
+
+export interface MemberWorkLogRow {
+  readonly id: string;
+  readonly label: string;
+  readonly inProgress: boolean;
+  readonly failed: boolean;
+}
+
+export function extractMemberWorkLogEntries(input: {
+  readonly rows: ReadonlyArray<ThreadStructureVisibleTurnItem>;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly turnIds?: ReadonlySet<string> | undefined;
+  readonly cwd: string | undefined;
+  readonly resolve: M;
+}): ReadonlyArray<MemberWorkLogRow> {
+  const scoped = input.turnIds
+    ? discussionContinuationTurnItems(input.rows, input.threadId, input.turnIds)
+    : discussionTurnItems(input.rows, input.threadId, input.turnId);
+  const completeRows = scoped.filter(isCompleteTurnItemRow);
+  if (completeRows.length === 0) return [];
+  const feed = buildThreadFeed(completeRows, { resolve: input.resolve });
+  const result: MemberWorkLogRow[] = [];
+  for (const entry of feed) {
+    if (entry.type !== "activity-group") continue;
+    for (const activity of entry.activities) {
+      if (activity.workEntry.tone !== "tool" && activity.workEntry.itemType !== "error") {
+        continue;
+      }
+      const rawLabel = workEntryRowLabel(activity.workEntry, false, input.resolve);
+      const label = discussionWorkLabel(rawLabel, input.cwd);
+      if (!label) continue;
+      result.push({
+        id: activity.id,
+        label,
+        inProgress: activity.lifecycleStatus === "inProgress",
+        failed: activity.status === "failure",
+      });
+    }
+  }
+  return result;
+}
+
+export function isTurnSummaryComplete(state: DiscussionTurnSummaryState): boolean {
+  return state.status === "completed" && state.summary !== null;
+}
+
+export function clearPickerSessionIfMatch(
+  current: DiscussionModelPickerSession | null,
+  sessionId: string,
+): DiscussionModelPickerSession | null {
+  return current?.sessionId === sessionId ? null : current;
+}
+
+export function clearPickerSessionForOwner(
+  current: DiscussionModelPickerSession | null,
+  ownerKey: string,
+): DiscussionModelPickerSession | null {
+  return current?.ownerKey === ownerKey ? null : current;
+}

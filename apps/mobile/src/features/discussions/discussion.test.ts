@@ -1,0 +1,1480 @@
+import { discussionMembers, type DiscussionTimeline } from "@t3tools/client-runtime/discussion";
+import { buildHomeProjectScopes } from "@t3tools/client-runtime/state/home-project-scopes";
+import type {
+  EnvironmentProject,
+  ThreadStructureTurnItem,
+} from "@t3tools/client-runtime/state/models";
+import type {
+  ThreadPendingApproval,
+  ThreadPendingUserInput,
+} from "@t3tools/client-runtime/state/thread-requests";
+import {
+  DISCUSSION_ARCHIVED_TAG,
+  EnvironmentId,
+  NodeId,
+  ProjectId,
+  ProviderInstanceId,
+  RunId,
+  RuntimeRequestId,
+  ThreadId,
+  type DiscussionInput,
+  type DiscussionMessage,
+  type ModelSelection,
+  type OrchestrationV2ExecutionNode,
+  type OrchestrationV2Run,
+  type OrchestrationV2RuntimeRequest,
+  type ServerConfig,
+  type ServerProvider,
+  type WorkflowRunDetail,
+} from "@t3tools/contracts";
+import type { NavigationState, PartialState } from "@react-navigation/native";
+import { mSource } from "gt-react-native";
+import { describe, expect, it } from "vite-plus/test";
+
+import type { ModelOption } from "../../lib/modelOptions";
+import type { DiscussionModelPickerSession } from "./contracts";
+import {
+  areDraftMentionTargetsStale,
+  audienceScopeKey,
+  buildDiscussionMessagePayload,
+  canCreatePrivateGroup,
+  canReopenDiscussion,
+  clearPickerSessionForOwner,
+  clearPickerSessionIfMatch,
+  createDraftMentionPin,
+  createInitialComposerRoomState,
+  deriveDiscussionComposerDefaults,
+  discussionContinuationTurnItems,
+  discussionDestructiveStateSnapshot,
+  discussionSummaryCandidateMembers,
+  ensureLockedSelectedModelOption,
+  expandRestartContinuationRunIds,
+  filterDiscussionPickerModels,
+  filterPendingRequestsForTurn,
+  formatAudienceLabel,
+  formatModelEffortSummary,
+  hasUnrestorableQueuedPayload,
+  insertMemberMention,
+  isDestructiveSnapshotUnchanged,
+  isDiscussionRunActiveForArchive,
+  isQueuedDiscussionUnchanged,
+  isValidBaseRefSha,
+  latestReplyKeyByThread,
+  providerDisplayNamesMap,
+  queuedDiscussionFingerprint,
+  reconcileComposerRoomState,
+  resolveDiscussionRuntimeMode,
+  resolveDiscussionRuntimeModeState,
+  resolveFilteredProjectKeys,
+  resolveFirstDiscussionRecipients,
+  resolveRuntimeModeTargetSelections,
+  resolveSourceThreadBaseRefCwd,
+  resolveTurnSummaryTarget,
+  sameAudience,
+  seedDiscussionUserInputDraft,
+  sharedRuntimeModeLimitsInstance,
+  shouldRedirectDiscussionToWorkflowRun,
+  updateDraftMentionPinOnPromptChange,
+  validatePrivateGroupSelection,
+  type DraftDiscussionMember,
+} from "./discussionHelpers";
+import {
+  isActiveDiscussionRoute,
+  redirectDiscussionQueryLink,
+  validateDiscussionRouteParams,
+} from "./discussionLinking";
+
+describe("redirectDiscussionQueryLink", () => {
+  it("leaves navigation state untouched when no discussion query param exists", () => {
+    const state: PartialState<NavigationState> = {
+      index: 1,
+      routes: [
+        { name: "Home" },
+        { name: "Thread", params: { environmentId: "env-1", threadId: "thread-1" } },
+      ],
+    };
+
+    expect(redirectDiscussionQueryLink(state, "threads/env-1/thread-1")).toBe(state);
+  });
+
+  it("rewrites a thread URL with ?discussion=<runId> into Discussion under Home", () => {
+    const state: PartialState<NavigationState> = {
+      index: 1,
+      routes: [
+        { name: "Home" },
+        { name: "Thread", params: { environmentId: "env-1", threadId: "thread-42" } },
+      ],
+    };
+
+    const next = redirectDiscussionQueryLink(
+      state,
+      "threads/env-1/thread-42?discussion=run-abc-123",
+    );
+
+    expect(next).toEqual({
+      index: 1,
+      routes: [
+        { name: "Home" },
+        {
+          name: "Discussion",
+          params: {
+            environmentId: "env-1",
+            runId: "run-abc-123",
+          },
+        },
+      ],
+    });
+  });
+
+  it("rewrites Web /$envId/$threadId?discussion=... links directly even without prior route match", () => {
+    const next = redirectDiscussionQueryLink(undefined, "/env-web/thread-99?discussion=new");
+
+    expect(next).toEqual({
+      index: 1,
+      routes: [
+        { name: "Home" },
+        {
+          name: "Discussion",
+          params: {
+            environmentId: "env-web",
+            mode: "new",
+            sourceThreadId: "thread-99",
+          },
+        },
+      ],
+    });
+  });
+
+  it("rewrites ?discussion=new with thread context and optional project/baseRef", () => {
+    const state: PartialState<NavigationState> = {
+      index: 1,
+      routes: [
+        { name: "Home" },
+        { name: "Thread", params: { environmentId: "env-9", threadId: "thread-7" } },
+      ],
+    };
+    const sha = "a".repeat(40);
+    const next = redirectDiscussionQueryLink(
+      state,
+      `threads/env-9/thread-7?discussion=new&projectId=proj-2&baseRef=${sha}`,
+    );
+
+    expect(next).toEqual({
+      index: 1,
+      routes: [
+        { name: "Home" },
+        {
+          name: "Discussion",
+          params: {
+            environmentId: "env-9",
+            mode: "new",
+            projectId: "proj-2",
+            baseRef: sha,
+            sourceThreadId: "thread-7",
+          },
+        },
+      ],
+    });
+  });
+
+  it("supports root query links with explicit environmentId", () => {
+    const state: PartialState<NavigationState> = {
+      index: 0,
+      routes: [{ name: "Home" }],
+    };
+
+    const next = redirectDiscussionQueryLink(
+      state,
+      "/?discussion=run-999&environmentId=env-remote",
+    );
+
+    expect(next).toEqual({
+      index: 1,
+      routes: [
+        { name: "Home" },
+        {
+          name: "Discussion",
+          params: {
+            environmentId: "env-remote",
+            runId: "run-999",
+          },
+        },
+      ],
+    });
+  });
+
+  it("rejects links with conflicting environment identifiers across path, route, and query", () => {
+    const state: PartialState<NavigationState> = {
+      index: 1,
+      routes: [
+        { name: "Home" },
+        { name: "Thread", params: { environmentId: "env-a", threadId: "thread-1" } },
+      ],
+    };
+
+    expect(
+      redirectDiscussionQueryLink(state, "threads/env-a/thread-1?discussion=run-1&env=env-b"),
+    ).toBe(state);
+    expect(
+      redirectDiscussionQueryLink(
+        undefined,
+        "/env-a/thread-1?discussion=run-1&environmentId=env-b",
+      ),
+    ).toBeUndefined();
+    expect(
+      redirectDiscussionQueryLink(
+        { index: 0, routes: [{ name: "Home" }] },
+        "/?discussion=run-1&environmentId=env-a&env=env-b",
+      ),
+    ).toEqual({ index: 0, routes: [{ name: "Home" }] });
+  });
+
+  it("ignores ?discussion=... when no environmentId can be resolved", () => {
+    const state: PartialState<NavigationState> = {
+      index: 0,
+      routes: [{ name: "Home" }],
+    };
+
+    expect(redirectDiscussionQueryLink(state, "/?discussion=run-orphan")).toBe(state);
+    expect(redirectDiscussionQueryLink(state, "/draft/draft-1?discussion=run-orphan")).toBe(state);
+  });
+
+  it("rejects duplicate query params and blank/whitespace values", () => {
+    const state: PartialState<NavigationState> = {
+      index: 0,
+      routes: [{ name: "Home" }],
+    };
+
+    expect(
+      redirectDiscussionQueryLink(state, "/?discussion=run-1&discussion=run-2&environmentId=env-1"),
+    ).toBe(state);
+    expect(
+      redirectDiscussionQueryLink(
+        state,
+        "/?discussion=run-1&environmentId=env-1&environmentId=env-1",
+      ),
+    ).toBe(state);
+    expect(redirectDiscussionQueryLink(state, "/?discussion=%20&environmentId=env-1")).toBe(state);
+    expect(redirectDiscussionQueryLink(state, "/?discussion=run-1&environmentId=%20")).toBe(state);
+    expect(
+      redirectDiscussionQueryLink(
+        state,
+        "/?discussion=new&environmentId=env-1&projectId=p1&projectId=p2",
+      ),
+    ).toBe(state);
+  });
+
+  it("handles Object.prototype query keys safely and rejects malformed native discussions/ paths", () => {
+    const state: PartialState<NavigationState> = {
+      index: 0,
+      routes: [{ name: "Home" }],
+    };
+
+    // Prototype property names like constructor/toString/__proto__ must never throw.
+    const withConstructor = redirectDiscussionQueryLink(
+      state,
+      "/?constructor=1&__proto__=x&toString=y&discussion=run-safe&environmentId=env-1",
+    );
+    expect(withConstructor).toEqual({
+      index: 1,
+      routes: [
+        { name: "Home" },
+        { name: "Discussion", params: { environmentId: "env-1", runId: "run-safe" } },
+      ],
+    });
+
+    // Valid native discussions/:envId/:runId passes through untouched.
+    const validNativeState: PartialState<NavigationState> = {
+      index: 1,
+      routes: [
+        { name: "Home" },
+        { name: "Discussion", params: { environmentId: "env-a", runId: "run-a" } },
+      ],
+    };
+    expect(redirectDiscussionQueryLink(validNativeState, "discussions/env-a/run-a")).toBe(
+      validNativeState,
+    );
+
+    // Malformed native discussions/ URLs rewrite to an explicit invalid-link Discussion route.
+    for (const badPath of [
+      "discussions/%20/run-a",
+      "discussions/env-a/%20",
+      "discussions/env-a/run-a?env=env-b",
+      "discussions/env-a/run-a?runId=x&runId=y",
+      "discussions/env-a/run-a?runId=run-other",
+    ]) {
+      const result = redirectDiscussionQueryLink(validNativeState, badPath);
+      const active = result?.routes[result.index ?? 0];
+      expect(active?.name).toBe("Discussion");
+      expect(validateDiscussionRouteParams(active?.params)).toEqual({
+        ok: false,
+        reason: "invalid-params",
+      });
+    }
+  });
+});
+
+describe("validateDiscussionRouteParams", () => {
+  it("sanitizes valid params and rejects arrays, whitespace, and malformed fields without throwing", () => {
+    expect(validateDiscussionRouteParams(undefined)).toEqual({
+      ok: false,
+      reason: "missing-environment",
+    });
+    expect(validateDiscussionRouteParams({ environmentId: "   " })).toEqual({
+      ok: false,
+      reason: "invalid-params",
+    });
+    expect(validateDiscussionRouteParams({ environmentId: ["env-1", "env-2"] })).toEqual({
+      ok: false,
+      reason: "invalid-params",
+    });
+    expect(validateDiscussionRouteParams({ environmentId: "env-1", runId: ["r1", "r2"] })).toEqual({
+      ok: false,
+      reason: "invalid-params",
+    });
+    expect(validateDiscussionRouteParams({ environmentId: "env-1", mode: "other" })).toEqual({
+      ok: false,
+      reason: "invalid-params",
+    });
+    expect(validateDiscussionRouteParams({ environmentId: "env-1", sourceThreadId: "  " })).toEqual(
+      {
+        ok: false,
+        reason: "invalid-params",
+      },
+    );
+
+    expect(
+      validateDiscussionRouteParams({
+        environmentId: " env-1 ",
+        mode: "new",
+        projectId: " proj-1 ",
+        sourceThreadId: " thread-9 ",
+      }),
+    ).toEqual({
+      ok: true,
+      environmentId: EnvironmentId.make("env-1"),
+      mode: "new",
+      runId: undefined,
+      projectId: "proj-1",
+      baseRef: undefined,
+      sourceThreadId: ThreadId.make("thread-9"),
+    });
+  });
+});
+
+describe("isActiveDiscussionRoute", () => {
+  it("matches only when the active route is the exact Discussion or WorkflowRun", () => {
+    const discussionState = {
+      index: 1,
+      routes: [
+        { name: "Home" },
+        { name: "Discussion", params: { environmentId: "env-1", runId: "run-1" } },
+      ],
+    };
+    expect(isActiveDiscussionRoute(discussionState, "env-1", "run-1")).toBe(true);
+    expect(isActiveDiscussionRoute(discussionState, "env-1", "run-2")).toBe(false);
+    expect(isActiveDiscussionRoute(discussionState, "env-2", "run-1")).toBe(false);
+
+    const workflowState = {
+      index: 1,
+      routes: [
+        { name: "Home" },
+        { name: "WorkflowRun", params: { environmentId: "env-1", runId: "run-1" } },
+      ],
+    };
+    expect(isActiveDiscussionRoute(workflowState, "env-1", "run-1")).toBe(true);
+
+    const switchedAway = {
+      index: 1,
+      routes: [
+        { name: "Home" },
+        { name: "Thread", params: { environmentId: "env-1", threadId: "t-1" } },
+      ],
+    };
+    expect(isActiveDiscussionRoute(switchedAway, "env-1", "run-1")).toBe(false);
+  });
+});
+
+describe("discussionHelpers", () => {
+  it("validates 40-char and 64-char hex commit SHAs for baseRef", () => {
+    expect(isValidBaseRefSha("0123456789abcdef0123456789abcdef01234567")).toBe(true);
+    expect(isValidBaseRefSha("A".repeat(64))).toBe(true);
+    expect(isValidBaseRefSha("main")).toBe(false);
+    expect(isValidBaseRefSha("abc123")).toBe(false);
+    expect(isValidBaseRefSha(null)).toBe(false);
+  });
+
+  it("strips email-like provider display names to clean provider labels", () => {
+    const providers = [
+      {
+        instanceId: ProviderInstanceId.make("claude-work"),
+        driver: "claudeAgent",
+        displayName: "alice@example.com",
+      },
+      {
+        instanceId: ProviderInstanceId.make("codex-main"),
+        driver: "codex",
+        displayName: "Codex Pro",
+      },
+    ] as unknown as ReadonlyArray<ServerProvider>;
+
+    const names = providerDisplayNamesMap(providers);
+    expect(names.get("claude-work")).toBe("Claude");
+    expect(names.get("codex-main")).toBe("Codex Pro");
+  });
+
+  it("validates private group channels against full roster length and never downgrades to public", () => {
+    // 2-member room cannot create a private group.
+    expect(canCreatePrivateGroup(2, 2)).toBe(false);
+    expect(
+      validatePrivateGroupSelection({
+        selected: [0, 1],
+        activeMembers: [0, 1],
+        totalMemberCount: 2,
+      }),
+    ).toEqual({ valid: false, reason: "insufficient-roster" });
+
+    // 3-member room after removing member 2: [0, 1] stays a valid private group (never null/public!).
+    expect(canCreatePrivateGroup(2, 3)).toBe(true);
+    expect(
+      validatePrivateGroupSelection({
+        selected: [1, 0, 1],
+        activeMembers: [0, 1],
+        totalMemberCount: 3,
+      }),
+    ).toEqual({ valid: true, audience: [0, 1] });
+
+    // Selecting all 3 of 3 is rejected rather than silently becoming public.
+    expect(
+      validatePrivateGroupSelection({
+        selected: [0, 1, 2],
+        activeMembers: [0, 1, 2],
+        totalMemberCount: 3,
+      }),
+    ).toEqual({ valid: false, reason: "matches-full-roster" });
+
+    // Removed member indices are stripped and rejected if fewer than 2 active remain.
+    expect(
+      validatePrivateGroupSelection({
+        selected: [0, 2],
+        activeMembers: [0, 1],
+        totalMemberCount: 3,
+      }),
+    ).toEqual({ valid: false, reason: "too-few-selected" });
+
+    expect(sameAudience([2, 0], [0, 2])).toBe(true);
+    expect(sameAudience(null, [0])).toBe(false);
+    expect(audienceScopeKey([2, 0])).toBe("0,2");
+    expect(audienceScopeKey(null)).toBe("public");
+    expect(formatAudienceLabel([1, 0], [{ name: "Claude" }, { name: "Codex" }], "Main")).toBe(
+      "Codex, Claude",
+    );
+    expect(formatAudienceLabel(null, [{ name: "Claude" }], "Main")).toBe("Main");
+  });
+
+  it("only allows reopening ended chat discussions with chat config", () => {
+    const chatDiscussion = {
+      mode: "chat",
+      chat: { visibility: "public", recipients: [0, 1], automatic: true, quotes: [] },
+    } as unknown as DiscussionInput;
+    const hostDiscussion = { mode: "host" } as unknown as DiscussionInput;
+
+    expect(canReopenDiscussion(chatDiscussion, { endedAt: "2026-01-01T00:00:00Z" })).toBe(true);
+    expect(canReopenDiscussion(chatDiscussion, { endedAt: null })).toBe(false);
+    expect(canReopenDiscussion(hostDiscussion, { endedAt: "2026-01-01T00:00:00Z" })).toBe(false);
+    expect(
+      canReopenDiscussion({ mode: "chat" } as unknown as DiscussionInput, {
+        endedAt: "2026-01-01T00:00:00Z",
+      }),
+    ).toBe(false);
+
+    expect(shouldRedirectDiscussionToWorkflowRun(undefined)).toBe(false);
+    expect(shouldRedirectDiscussionToWorkflowRun(null)).toBe(false);
+    expect(
+      shouldRedirectDiscussionToWorkflowRun({
+        discussion: chatDiscussion,
+      } as unknown as WorkflowRunDetail),
+    ).toBe(false);
+    expect(
+      shouldRedirectDiscussionToWorkflowRun({
+        discussion: hostDiscussion,
+      } as unknown as WorkflowRunDetail),
+    ).toBe(true);
+    expect(shouldRedirectDiscussionToWorkflowRun({} as unknown as WorkflowRunDetail)).toBe(true);
+  });
+
+  it("prefers source thread worktreePath over project root only when project matches", () => {
+    const project = {
+      id: ProjectId.make("proj-1"),
+      workspaceRoot: "/repo/main",
+    };
+    expect(
+      resolveSourceThreadBaseRefCwd({
+        project,
+        sourceThreadProjectId: "proj-1",
+        sourceThreadWorktreePath: "/repo/worktree-feature",
+      }),
+    ).toBe("/repo/worktree-feature");
+    expect(
+      resolveSourceThreadBaseRefCwd({
+        project,
+        sourceThreadProjectId: "proj-other",
+        sourceThreadWorktreePath: "/repo/worktree-other",
+      }),
+    ).toBe("/repo/main");
+    expect(
+      resolveSourceThreadBaseRefCwd({
+        project,
+        sourceThreadProjectId: "proj-1",
+        sourceThreadWorktreePath: null,
+      }),
+    ).toBe("/repo/main");
+  });
+
+  it("resolves @mentions and enforces independent-answers minimum on the first message", () => {
+    const participants = [
+      { name: "Claude", instanceId: ProviderInstanceId.make("claude"), model: "claude-opus-4-6" },
+      { name: "Codex", instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+    ] as unknown as DiscussionInput["participants"];
+
+    expect(
+      resolveFirstDiscussionRecipients({
+        prompt: "Compare approaches",
+        participants,
+        responseMode: "free",
+      }),
+    ).toEqual({ ok: true, recipients: [0, 1] });
+
+    expect(
+      resolveFirstDiscussionRecipients({
+        prompt: "@Claude what do you think?",
+        participants,
+        responseMode: "free",
+      }),
+    ).toEqual({ ok: true, recipients: [0] });
+
+    expect(
+      resolveFirstDiscussionRecipients({
+        prompt: "@Unknown check this",
+        participants,
+        responseMode: "free",
+      }),
+    ).toEqual({ ok: false, reason: "invalid-mention" });
+
+    expect(
+      resolveFirstDiscussionRecipients({
+        prompt: "@Claude answer independently",
+        participants,
+        responseMode: "independent",
+      }),
+    ).toEqual({ ok: false, reason: "independent-needs-two" });
+
+    // Removing "A (2)" from ["A", "A (2)", "B"] must reject @A (2) and @A (3) instead of routing to A.
+    const remainingAfterRemoval = [
+      { name: "A", instanceId: ProviderInstanceId.make("a-1"), model: "m1" },
+      { name: "B", instanceId: ProviderInstanceId.make("b-1"), model: "m2" },
+    ] as unknown as DiscussionInput["participants"];
+    expect(
+      resolveFirstDiscussionRecipients({
+        prompt: "@A (2) hello",
+        participants: remainingAfterRemoval,
+        responseMode: "free",
+      }),
+    ).toEqual({ ok: false, reason: "invalid-mention" });
+    expect(
+      resolveFirstDiscussionRecipients({
+        prompt: "@A (3) hello",
+        participants: remainingAfterRemoval,
+        responseMode: "free",
+      }),
+    ).toEqual({ ok: false, reason: "invalid-mention" });
+    expect(
+      resolveFirstDiscussionRecipients({
+        prompt: "@A hello",
+        participants: remainingAfterRemoval,
+        responseMode: "free",
+      }),
+    ).toEqual({ ok: true, recipients: [0] });
+  });
+
+  it("flags stale draft @mentions on re-numbering and preserves staleness across body edits", () => {
+    const names = new Map([
+      ["i1", "A"],
+      ["i2", "A"],
+      ["i3", "A"],
+    ]);
+    const initialDraft: ReadonlyArray<DraftDiscussionMember> = [
+      { draftId: "m1", selection: { instanceId: ProviderInstanceId.make("i1"), model: "m" } },
+      { draftId: "m2", selection: { instanceId: ProviderInstanceId.make("i2"), model: "m" } },
+      { draftId: "m3", selection: { instanceId: ProviderInstanceId.make("i3"), model: "m" } },
+    ];
+    const initialParticipants = discussionMembers(
+      initialDraft.map((item) => item.selection),
+      names,
+    );
+    expect(initialParticipants.map((p) => p.name)).toEqual(["A", "A (2)", "A (3)"]);
+
+    const pinnedForSecond = createDraftMentionPin("@A (2) hi", initialParticipants, initialDraft);
+    expect(pinnedForSecond).toEqual({ leadingPrefix: "@a (2)", targetIds: ["m2"] });
+
+    // Removing middle member m2 re-numbers m3 into "A (2)"; mention MUST be flagged stale!
+    const afterRemovingMiddle = [initialDraft[0]!, initialDraft[2]!];
+    const renumberedParticipants = discussionMembers(
+      afterRemovingMiddle.map((item) => item.selection),
+      names,
+    );
+    expect(renumberedParticipants.map((p) => p.name)).toEqual(["A", "A (2)"]);
+    expect(
+      areDraftMentionTargetsStale({
+        prompt: "@A (2) hi",
+        participants: renumberedParticipants,
+        draftMembers: afterRemovingMiddle,
+        pinned: pinnedForSecond,
+      }),
+    ).toBe(true);
+
+    // Body-only edit ("@A (2) hi!") MUST keep the original bound target ("m2") and stay stale!
+    const pinAfterBodyEdit = updateDraftMentionPinOnPromptChange({
+      previousPin: pinnedForSecond,
+      nextPrompt: "@A (2) hi!",
+      participants: renumberedParticipants,
+      draftMembers: afterRemovingMiddle,
+    });
+    expect(pinAfterBodyEdit).toBe(pinnedForSecond);
+    expect(
+      areDraftMentionTargetsStale({
+        prompt: "@A (2) hi!",
+        participants: renumberedParticipants,
+        draftMembers: afterRemovingMiddle,
+        pinned: pinAfterBodyEdit,
+      }),
+    ).toBe(true);
+
+    // Editing the leading mention itself ("@A hi!") re-binds cleanly and clears staleness.
+    const pinAfterMentionEdit = updateDraftMentionPinOnPromptChange({
+      previousPin: pinAfterBodyEdit,
+      nextPrompt: "@A hi!",
+      participants: renumberedParticipants,
+      draftMembers: afterRemovingMiddle,
+    });
+    expect(pinAfterMentionEdit).toEqual({ leadingPrefix: "@a", targetIds: ["m1"] });
+    expect(
+      areDraftMentionTargetsStale({
+        prompt: "@A hi!",
+        participants: renumberedParticipants,
+        draftMembers: afterRemovingMiddle,
+        pinned: pinAfterMentionEdit,
+      }),
+    ).toBe(false);
+
+    // Removing trailing m3 when targeting m1 ("@A hi") must NOT falsely flag stale.
+    const pinnedForFirst = createDraftMentionPin("@A hi", initialParticipants, initialDraft);
+    expect(pinnedForFirst).toEqual({ leadingPrefix: "@a", targetIds: ["m1"] });
+    const afterRemovingLast = [initialDraft[0]!, initialDraft[1]!];
+    expect(
+      areDraftMentionTargetsStale({
+        prompt: "@A hi",
+        participants: discussionMembers(
+          afterRemovingLast.map((item) => item.selection),
+          names,
+        ),
+        draftMembers: afterRemovingLast,
+        pinned: pinnedForFirst,
+      }),
+    ).toBe(false);
+  });
+
+  it("detects unrestorable queued payloads cleanly", () => {
+    const plain = {
+      visibility: "public",
+      recipients: [0, 1],
+      automatic: true,
+      quotes: [],
+      question: "Hello",
+      models: [],
+    } as unknown as DiscussionMessage;
+    expect(hasUnrestorableQueuedPayload(plain)).toBe(false);
+    expect(hasUnrestorableQueuedPayload({ ...plain, shares: ["reply-0-0-0"] })).toBe(true);
+    expect(hasUnrestorableQueuedPayload({ ...plain, shareOnly: true })).toBe(true);
+    expect(hasUnrestorableQueuedPayload({ ...plain, quotes: ["quoted text"] })).toBe(true);
+    expect(
+      hasUnrestorableQueuedPayload({
+        ...plain,
+        materials: {
+          attachments: [
+            {
+              type: "image",
+              id: "img-1",
+              name: "shot.png",
+              mimeType: "image/png",
+              sizeBytes: 12,
+            },
+          ],
+        },
+      }),
+    ).toBe(true);
+
+    const queuedA = { turn: 2, message: plain };
+    const queuedB = { turn: 2, message: { ...plain, question: "Edited on desktop" } };
+    const queuedDiffRuntime = {
+      turn: 2,
+      message: { ...plain, runtimeMode: "full-access" as const },
+    };
+    const queuedDiffFollowUps = { turn: 2, message: { ...plain, followUps: 6 } };
+    const queuedDiffModels = {
+      turn: 2,
+      message: { ...plain, models: [{ model: "claude-opus-4-6" }] },
+    };
+    const captured = queuedDiscussionFingerprint(queuedA);
+    expect(queuedDiscussionFingerprint(null)).toBe("__empty__");
+    expect(isQueuedDiscussionUnchanged(captured, queuedA)).toBe(true);
+    expect(isQueuedDiscussionUnchanged(captured, queuedB)).toBe(false);
+    expect(isQueuedDiscussionUnchanged(captured, queuedDiffRuntime)).toBe(false);
+    expect(isQueuedDiscussionUnchanged(captured, queuedDiffFollowUps)).toBe(false);
+    expect(isQueuedDiscussionUnchanged(captured, queuedDiffModels)).toBe(false);
+    expect(isQueuedDiscussionUnchanged(captured, null)).toBe(false);
+    expect(isQueuedDiscussionUnchanged("__empty__", queuedA)).toBe(false);
+    expect(isQueuedDiscussionUnchanged("__empty__", null)).toBe(true);
+
+    // Server represents active agent replies with status: "waiting" as well as "running".
+    expect(isDiscussionRunActiveForArchive({ status: "waiting", endedAt: null, tags: [] })).toBe(
+      true,
+    );
+    expect(isDiscussionRunActiveForArchive({ status: "running", endedAt: null, tags: [] })).toBe(
+      true,
+    );
+    expect(isDiscussionRunActiveForArchive({ status: "paused", endedAt: null, tags: [] })).toBe(
+      false,
+    );
+    expect(
+      isDiscussionRunActiveForArchive({
+        status: "waiting",
+        endedAt: null,
+        tags: [DISCUSSION_ARCHIVED_TAG],
+      }),
+    ).toBe(false);
+    expect(
+      isDiscussionRunActiveForArchive({
+        status: "completed",
+        endedAt: "2026-01-01T00:00:00Z",
+        tags: [],
+      }),
+    ).toBe(false);
+
+    const snapWaitingIdle = discussionDestructiveStateSnapshot({
+      run: {
+        status: "waiting",
+        detail: "message-1",
+        updatedAt: "2026-01-01T00:00:00Z",
+        endedAt: null,
+        tags: [],
+      } as unknown as WorkflowRunDetail["run"],
+      steps: [{ name: "message-0", status: "completed" }],
+      queuedDiscussion: null,
+    });
+    // Queue added remotely -> mismatch.
+    expect(
+      isDestructiveSnapshotUnchanged(snapWaitingIdle, {
+        run: {
+          status: "waiting",
+          detail: "message-1",
+          updatedAt: "2026-01-01T00:00:00Z",
+          endedAt: null,
+          tags: [],
+        } as unknown as WorkflowRunDetail["run"],
+        steps: [{ name: "message-0", status: "completed" }],
+        queuedDiscussion: queuedA,
+      }),
+    ).toBe(false);
+    // Remote device sends a new turn: waiting/message-1 -> waiting/agent reply-1-0-1 with empty queue -> MUST mismatch!
+    expect(
+      isDestructiveSnapshotUnchanged(snapWaitingIdle, {
+        run: {
+          status: "waiting",
+          detail: "agent reply-1-0-1",
+          updatedAt: "2026-01-01T00:00:05Z",
+          endedAt: null,
+          tags: [],
+        } as unknown as WorkflowRunDetail["run"],
+        steps: [
+          { name: "message-0", status: "completed" },
+          { name: "message-1", status: "completed" },
+          { name: "reply-1-0-1", status: "running" },
+        ],
+        queuedDiscussion: null,
+      }),
+    ).toBe(false);
+  });
+
+  it("limits historical turn summary candidates and never falls back to removed member 0", () => {
+    // Historical 3-member group turn [0, 1] before member 3 was added later.
+    const groupTurn = {
+      visibility: "group",
+      audience: [0, 1],
+      recipients: [0, 1],
+      automatic: true,
+      quotes: [],
+      question: "Private group",
+      models: [{ model: "a" }, { model: "b" }, { model: "c" }],
+    } as unknown as DiscussionMessage;
+    expect(discussionSummaryCandidateMembers(groupTurn, [0, 1, 2, 3], new Set())).toEqual([0, 1]);
+    expect(discussionSummaryCandidateMembers(groupTurn, [0, 1, 2, 3], new Set([1]))).toEqual([0]);
+    expect(discussionSummaryCandidateMembers(groupTurn, [0, 1, 2, 3], new Set([0, 1]))).toEqual([]);
+
+    const groupTurnItem = {
+      turn: 0,
+      message: groupTurn,
+      replies: [
+        { name: "reply-0-0-0", member: 0, step: { status: "completed", result: "Answer 0" } },
+      ],
+    } as unknown as DiscussionTimeline[number];
+
+    // When all historical candidate members [0, 1] are removed and no summaryModel is set:
+    // MUST return canSummarize: false and NEVER fall back to memberIndex: 0!
+    expect(
+      resolveTurnSummaryTarget({
+        turnItem: groupTurnItem,
+        members: [0, 1, 2, 3],
+        removedMembers: new Set([0, 1]),
+        summaryModel: null,
+      }),
+    ).toEqual({ canSummarize: false, memberIndex: undefined });
+
+    // With a dedicated summaryModel configured, summarizing stays enabled without passing member: 0.
+    expect(
+      resolveTurnSummaryTarget({
+        turnItem: groupTurnItem,
+        members: [0, 1, 2, 3],
+        removedMembers: new Set([0, 1]),
+        summaryModel: { instanceId: ProviderInstanceId.make("claude"), model: "claude-opus-4-6" },
+      }),
+    ).toEqual({ canSummarize: true, memberIndex: undefined });
+
+    // Historical 2-member public turn before member 2 was added later.
+    const publicTurn = {
+      visibility: "public",
+      recipients: [0, 1],
+      automatic: true,
+      quotes: [],
+      question: "Early public turn",
+      models: [{ model: "a" }, { model: "b" }],
+    } as unknown as DiscussionMessage;
+    expect(discussionSummaryCandidateMembers(publicTurn, [0, 1, 2], new Set())).toEqual([0, 1]);
+  });
+
+  it("initializes composer room state once from detail and preserves user channel across remote updates", () => {
+    const msgMain = {
+      visibility: "public",
+      recipients: [0, 1],
+      automatic: true,
+      followUps: 3,
+      autoSummarize: false,
+      runtimeMode: "approval-required",
+      quotes: [],
+      question: "First",
+      models: [{ model: "a" }, { model: "b" }],
+    } as unknown as DiscussionMessage;
+    const msgRemotePrivate = {
+      visibility: "single",
+      recipients: [1],
+      audience: [1],
+      automatic: false,
+      followUps: 6,
+      autoSummarize: true,
+      runtimeMode: "full-access",
+      quotes: [],
+      question: "Remote side chat",
+      models: [{ model: "a" }, { model: "b" }],
+    } as unknown as DiscussionMessage;
+
+    const cold = createInitialComposerRoomState({
+      runKey: "env-1:run-1",
+      hasDetail: false,
+      latest: undefined,
+      memberCount: 0,
+      inputRuntimeMode: undefined,
+    });
+    expect(cold.initializedFromDetail).toBe(false);
+
+    // First detail arrival hydrates once.
+    const hydrated = reconcileComposerRoomState(cold, {
+      runKey: "env-1:run-1",
+      hasDetail: true,
+      latest: msgMain,
+      memberCount: 2,
+      inputRuntimeMode: "approval-required",
+    });
+    expect(hydrated.initializedFromDetail).toBe(true);
+    expect(hydrated.audience).toBeNull();
+    expect(hydrated.responseMode).toBe("free");
+
+    // Subsequent remote message in another channel must NOT hijack the user's active state.
+    const afterRemote = reconcileComposerRoomState(hydrated, {
+      runKey: "env-1:run-1",
+      hasDetail: true,
+      latest: msgRemotePrivate,
+      memberCount: 2,
+      inputRuntimeMode: "approval-required",
+    });
+    expect(afterRemote).toBe(hydrated);
+    expect(afterRemote.audience).toBeNull();
+    expect(afterRemote.responseMode).toBe("free");
+
+    // Switching to another discussion resets cleanly.
+    const switched = reconcileComposerRoomState(afterRemote, {
+      runKey: "env-1:run-2",
+      hasDetail: true,
+      latest: msgRemotePrivate,
+      memberCount: 2,
+      inputRuntimeMode: "full-access",
+    });
+    expect(switched.runKey).toBe("env-1:run-2");
+    expect(switched.audience).toEqual([1]);
+    expect(switched.runtimeMode).toBe("full-access");
+  });
+
+  it("preserves historical private group audience and public/independent main-room semantics", () => {
+    // 3-member room with member 2 removed, group [0, 1] with omitted audience, later member 3 added (4 total).
+    const historicalGroup = {
+      visibility: "group",
+      recipients: [0, 1],
+      removedMembers: [2],
+      automatic: true,
+      quotes: [],
+      question: "Group sync",
+      models: [{ model: "a" }, { model: "b" }, { model: "c" }],
+    } as unknown as DiscussionMessage;
+    expect(deriveDiscussionComposerDefaults(historicalGroup, 4).audience).toEqual([0, 1]);
+    // Same when member 2 is restored (3 total) and audience was omitted: stays group [0, 1].
+    expect(deriveDiscussionComposerDefaults(historicalGroup, 3).audience).toEqual([0, 1]);
+
+    // 2-member room with explicit public + audience:[0,1] stays null (Main room).
+    const explicitPublic = {
+      visibility: "public",
+      audience: [0, 1],
+      recipients: [0, 1],
+      automatic: true,
+      quotes: [],
+      question: "Public",
+      models: [{ model: "a" }, { model: "b" }],
+    } as unknown as DiscussionMessage;
+    expect(deriveDiscussionComposerDefaults(explicitPublic, 2).audience).toBeNull();
+
+    // Explicit all-member independent message stays Main room (null).
+    const allMemberIndependent = {
+      visibility: "independent",
+      audience: [0, 1],
+      recipients: [0, 1],
+      automatic: false,
+      quotes: [],
+      question: "Compare",
+      models: [{ model: "a" }, { model: "b" }],
+    } as unknown as DiscussionMessage;
+    expect(deriveDiscussionComposerDefaults(allMemberIndependent, 2).audience).toBeNull();
+  });
+
+  it("derives composer defaults from latest turn after cold start", () => {
+    expect(deriveDiscussionComposerDefaults(undefined)).toEqual({
+      audience: null,
+      responseMode: "free",
+      followUps: 3,
+      autoSummarize: false,
+      includeHistory: false,
+    });
+
+    const latestIndependent = {
+      visibility: "independent",
+      recipients: [0, 1],
+      automatic: false,
+      includeHistory: true,
+      quotes: [],
+      question: "Compare",
+      models: [],
+    } as unknown as DiscussionMessage;
+    expect(deriveDiscussionComposerDefaults(latestIndependent)).toEqual({
+      audience: null,
+      responseMode: "independent",
+      followUps: 3,
+      autoSummarize: false,
+      includeHistory: true,
+    });
+
+    const latestPrivate = {
+      visibility: "single",
+      recipients: [1],
+      audience: [1],
+      automatic: false,
+      followUps: 6,
+      autoSummarize: true,
+      quotes: [],
+      question: "Side question",
+      models: [],
+    } as unknown as DiscussionMessage;
+    expect(deriveDiscussionComposerDefaults(latestPrivate)).toEqual({
+      audience: [1],
+      responseMode: "normal",
+      followUps: 6,
+      autoSummarize: true,
+      includeHistory: false,
+    });
+  });
+
+  it("filters pending requests per turn on reused member threads", () => {
+    const approvals = [
+      { requestId: "req-turn-1" },
+      { requestId: "req-turn-2" },
+      { requestId: "req-unmapped" },
+    ] as unknown as ReadonlyArray<ThreadPendingApproval>;
+    const userInputs = [
+      { requestId: "ask-turn-2" },
+    ] as unknown as ReadonlyArray<ThreadPendingUserInput>;
+    const turnItems = [
+      { type: "approval_request", requestId: "req-turn-1", runId: "turn-1" },
+      { type: "approval_request", requestId: "req-turn-2", runId: "turn-2" },
+      { type: "user_input_request", requestId: "ask-turn-2", runId: "turn-2" },
+    ] as unknown as ReadonlyArray<ThreadStructureTurnItem>;
+
+    const historical = filterPendingRequestsForTurn({
+      approvals,
+      userInputs,
+      turnItems,
+      turnId: "turn-1",
+      isLatestTurnForThread: false,
+    });
+    expect(historical.approvals.map((a) => a.requestId)).toEqual(["req-turn-1"]);
+    expect(historical.userInputs).toEqual([]);
+
+    const latest = filterPendingRequestsForTurn({
+      approvals,
+      userInputs,
+      turnItems,
+      turnId: "turn-2",
+      isLatestTurnForThread: true,
+    });
+    expect(latest.approvals.map((a) => a.requestId)).toEqual(["req-turn-2", "req-unmapped"]);
+    expect(latest.userInputs.map((u) => u.requestId)).toEqual(["ask-turn-2"]);
+
+    const envId = EnvironmentId.make("env-1");
+    const timeline = [
+      {
+        turn: 0,
+        replies: [
+          {
+            name: "reply-0-0-0",
+            member: 0,
+            step: { threadId: "t-shared", status: "completed" },
+          },
+        ],
+      },
+      {
+        turn: 1,
+        replies: [
+          {
+            name: "reply-1-0-0",
+            member: 0,
+            step: { threadId: "t-shared", status: "running" },
+          },
+        ],
+      },
+    ] as unknown as DiscussionTimeline;
+    expect(latestReplyKeyByThread(timeline, envId).get("env-1:t-shared")).toBe("reply-1-0-0");
+  });
+
+  it("expands restartContinuationOfRunId chains for live items and pending requests", () => {
+    const run1 = RunId.make("run-1");
+    const run2 = RunId.make("run-2");
+    const run3 = RunId.make("run-3");
+    const runOther = RunId.make("run-other");
+    const runs = [
+      { id: run1 },
+      { id: run2, restartContinuationOfRunId: run1 },
+      { id: run3, restartContinuationOfRunId: run2 },
+      { id: runOther },
+    ] as ReadonlyArray<Pick<OrchestrationV2Run, "id" | "restartContinuationOfRunId">>;
+
+    const expanded = expandRestartContinuationRunIds("run-1", runs);
+    expect([...expanded].sort()).toEqual(["run-1", "run-2", "run-3"]);
+
+    const rows = [
+      { item: { threadId: "t1", runId: "run-1", type: "assistant_message" } },
+      { item: { threadId: "t1", runId: "run-3", type: "assistant_message" } },
+      { item: { threadId: "t1", runId: "run-other", type: "assistant_message" } },
+      { item: { threadId: "t1", runId: "run-2", type: "user_message" } },
+    ];
+    expect(discussionContinuationTurnItems(rows, "t1", expanded).map((r) => r.item.runId)).toEqual([
+      "run-1",
+      "run-3",
+    ]);
+
+    const approvals = [
+      { requestId: RuntimeRequestId.make("req-continued") },
+      { requestId: RuntimeRequestId.make("req-other") },
+    ] as unknown as ReadonlyArray<ThreadPendingApproval>;
+    const nodes = [
+      { id: NodeId.make("node-3"), runId: run3 },
+      { id: NodeId.make("node-other"), runId: runOther },
+    ] as ReadonlyArray<Pick<OrchestrationV2ExecutionNode, "id" | "runId">>;
+    const runtimeRequests = [
+      { id: RuntimeRequestId.make("req-continued"), nodeId: NodeId.make("node-3") },
+      { id: RuntimeRequestId.make("req-other"), nodeId: NodeId.make("node-other") },
+    ] as ReadonlyArray<Pick<OrchestrationV2RuntimeRequest, "id" | "nodeId">>;
+
+    const filtered = filterPendingRequestsForTurn({
+      approvals,
+      userInputs: [],
+      turnItems: [
+        // Whitespace/null turnItem runId must NEVER clobber a known node.runId.
+        {
+          type: "approval_request",
+          requestId: RuntimeRequestId.make("req-continued"),
+          runId: "   " as unknown as RunId,
+        } as unknown as ThreadStructureTurnItem,
+      ],
+      runs,
+      runtimeRequests,
+      nodes,
+      turnId: "run-1",
+      isLatestTurnForThread: false,
+    });
+    expect(filtered.approvals.map((item) => item.requestId)).toEqual(["req-continued"]);
+  });
+
+  it("strictly filters picker models and synthesizes retired locked model fallback", () => {
+    const claudeA = ProviderInstanceId.make("claude-a");
+    const claudeB = ProviderInstanceId.make("claude-b");
+    const models = [
+      { key: "claude-a:opus", selection: { instanceId: claudeA, model: "opus" }, isHidden: false },
+      {
+        key: "claude-a:legacy",
+        selection: { instanceId: claudeA, model: "legacy" },
+        isHidden: true,
+      },
+      {
+        key: "claude-a:other-hidden",
+        selection: { instanceId: claudeA, model: "other-hidden" },
+        isHidden: true,
+      },
+      { key: "claude-b:opus", selection: { instanceId: claudeB, model: "opus" }, isHidden: false },
+    ] as unknown as ReadonlyArray<ModelOption>;
+
+    expect(
+      filterDiscussionPickerModels(models, claudeA, true, {
+        instanceId: claudeA,
+        model: "legacy",
+      }).map((item) => item.key),
+    ).toEqual(["claude-a:opus", "claude-a:legacy"]);
+    expect(filterDiscussionPickerModels(models, claudeA, false).map((item) => item.key)).toEqual([
+      "claude-a:opus",
+      "claude-b:opus",
+    ]);
+
+    // Retired/removed model on strictly-locked instance synthesizes a fallback entry.
+    const withRetiredFallback = ensureLockedSelectedModelOption({
+      models: filterDiscussionPickerModels(models, claudeA, true, {
+        instanceId: claudeA,
+        model: "retired-v1",
+      }),
+      config: null,
+      lockedProviderInstanceId: claudeA,
+      strictInstanceLock: true,
+      selectedModel: { instanceId: claudeA, model: "retired-v1" },
+    });
+    expect(withRetiredFallback.map((item) => item.key)).toEqual([
+      "claude-a:opus",
+      "claude-a:retired-v1",
+    ]);
+    expect(withRetiredFallback[1]?.isRetired).toBe(true);
+    expect(withRetiredFallback[1]?.selection.instanceId).toBe(claudeA);
+  });
+
+  it("resolves Home project scope filters via exact projectRefs and preserves empty filters", () => {
+    const envA = EnvironmentId.make("env-a");
+    const envB = EnvironmentId.make("env-b");
+    const alphaRepo = {
+      canonicalKey: "github.com/org/alpha",
+      locator: "github.com/org/alpha",
+      displayName: "org/alpha",
+      provider: "github",
+      owner: "org",
+      name: "alpha",
+    };
+    const projects = [
+      {
+        environmentId: envA,
+        id: ProjectId.make("proj-1"),
+        title: "Alpha",
+        workspaceRoot: "/repo/alpha",
+        repositoryIdentity: alphaRepo,
+      },
+      {
+        environmentId: envB,
+        id: ProjectId.make("proj-1b"),
+        title: "Alpha",
+        workspaceRoot: "/repo/alpha",
+        repositoryIdentity: alphaRepo,
+      },
+      {
+        environmentId: envB,
+        id: ProjectId.make("proj-2"),
+        title: "Beta",
+        workspaceRoot: "/repo/beta",
+        repositoryIdentity: {
+          canonicalKey: "github.com/org/beta",
+          locator: "github.com/org/beta",
+          displayName: "org/beta",
+          provider: "github",
+          owner: "org",
+          name: "beta",
+        },
+      },
+    ] as unknown as ReadonlyArray<EnvironmentProject>;
+
+    expect(
+      resolveFilteredProjectKeys({
+        projects,
+        selectedEnvironmentId: null,
+        selectedProjectKey: null,
+        projectGroupingMode: "repository",
+        resolve: mSource,
+      }),
+    ).toBeNull();
+
+    const scopes = buildHomeProjectScopes(
+      { projects, environmentId: null, projectGroupingMode: "repository" },
+      mSource,
+    );
+    const alphaScope = scopes.find((scope) =>
+      scope.projectRefs.some((ref) => ref.projectId === ProjectId.make("proj-1")),
+    );
+    expect(alphaScope).toBeDefined();
+
+    // Selecting the repository scope across all environments includes both checkouts.
+    const matchedRepo = resolveFilteredProjectKeys({
+      projects,
+      selectedEnvironmentId: null,
+      selectedProjectKey: alphaScope!.key,
+      projectGroupingMode: "repository",
+      resolve: mSource,
+    });
+    expect([...(matchedRepo ?? [])].sort()).toEqual(["env-a:proj-1", "env-b:proj-1b"]);
+
+    // Narrowing to envA keeps only env-a's checkout.
+    const matchedEnvRepo = resolveFilteredProjectKeys({
+      projects,
+      selectedEnvironmentId: envA,
+      selectedProjectKey: alphaScope!.key,
+      projectGroupingMode: "repository",
+      resolve: mSource,
+    });
+    expect([...(matchedEnvRepo ?? [])]).toEqual(["env-a:proj-1"]);
+
+    // Missing scope returns empty Set (never null), so callers never fall back to all environments.
+    const missing = resolveFilteredProjectKeys({
+      projects,
+      selectedEnvironmentId: envA,
+      selectedProjectKey: "repo:github.com/org/nonexistent",
+      projectGroupingMode: "repository",
+      resolve: mSource,
+    });
+    expect(missing).not.toBeNull();
+    expect(missing?.size).toBe(0);
+  });
+
+  it("intersects member runtime modes and enforces managed policy ceiling", () => {
+    const instA = ProviderInstanceId.make("prov-a");
+    const instB = ProviderInstanceId.make("prov-b");
+    const serverConfig = {
+      providers: [
+        {
+          instanceId: instA,
+          supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
+        },
+        {
+          instanceId: instB,
+          supportedRuntimeModes: ["approval-required", "auto-accept-edits"],
+        },
+      ],
+      managedPolicy: {
+        organization: "Acme",
+        limits: {
+          maxRuntimeMode: "approval-required",
+        },
+      },
+    } as unknown as ServerConfig;
+
+    const state = resolveDiscussionRuntimeModeState({
+      requestedMode: "full-access",
+      selections: [{ instanceId: instA }, { instanceId: instB }],
+      serverConfig,
+      resolve: mSource,
+    });
+
+    expect(state.choices.map((c) => c.mode)).toEqual(["approval-required", "auto-accept-edits"]);
+    expect(state.choices[0]?.disabledReason).toBeUndefined();
+    expect(state.choices[1]?.disabledReason).toBeDefined();
+    expect(state.effectiveMode).toBe("approval-required");
+    expect(state.denialReason).toBeNull();
+
+    expect(sharedRuntimeModeLimitsInstance([{ instanceId: instA }, { instanceId: instA }])).toBe(
+      instA,
+    );
+    expect(
+      sharedRuntimeModeLimitsInstance([{ instanceId: instA }, { instanceId: instB }]),
+    ).toBeUndefined();
+
+    // Disjoint member runtime modes must block send instead of silently falling back.
+    const disjointConfig = {
+      providers: [
+        { instanceId: instA, supportedRuntimeModes: ["full-access"] },
+        { instanceId: instB, supportedRuntimeModes: ["approval-required"] },
+      ],
+    } as unknown as ServerConfig;
+    const disjoint = resolveDiscussionRuntimeModeState({
+      requestedMode: "approval-required",
+      selections: [{ instanceId: instA }, { instanceId: instB }],
+      serverConfig: disjointConfig,
+      resolve: mSource,
+    });
+    expect(disjoint.choices).toEqual([]);
+    expect(disjoint.denialReason).not.toBeNull();
+
+    // Single-instance directory limits loading or error must block send cleanly.
+    const loadingLimits = resolveDiscussionRuntimeModeState({
+      requestedMode: "approval-required",
+      selections: [{ instanceId: instA }],
+      serverConfig,
+      providerLimitsState: { status: "loading" },
+      resolve: mSource,
+    });
+    expect(loadingLimits.denialReason).not.toBeNull();
+
+    const erroredLimits = resolveDiscussionRuntimeModeState({
+      requestedMode: "approval-required",
+      selections: [{ instanceId: instA }],
+      serverConfig,
+      providerLimitsState: { status: "error", error: "RPC offline" },
+      resolve: mSource,
+    });
+    expect(erroredLimits.denialReason).toBe("RPC offline");
+
+    // Actual recipients govern normal/single-pass sends; open-floor follow-ups include all eligible.
+    const targetSelections = [{ instanceId: instA }, { instanceId: instB }];
+    expect(
+      resolveRuntimeModeTargetSelections({
+        responseMode: "normal",
+        followUps: 0,
+        recipients: [0],
+        activeEligible: [0, 1],
+        selections: targetSelections,
+      }),
+    ).toEqual([{ instanceId: instA }]);
+    expect(
+      resolveRuntimeModeTargetSelections({
+        responseMode: "free",
+        followUps: 3,
+        recipients: [0],
+        activeEligible: [0, 1],
+        selections: targetSelections,
+      }),
+    ).toEqual(targetSelections);
+  });
+
+  it("clears model picker sessions only when sessionId or ownerKey matches", () => {
+    const session = {
+      sessionId: "sess-1",
+      ownerKey: "run:env-1:run-1",
+    } as unknown as DiscussionModelPickerSession;
+
+    expect(clearPickerSessionIfMatch(session, "sess-other")).toBe(session);
+    expect(clearPickerSessionIfMatch(session, "sess-1")).toBeNull();
+    expect(clearPickerSessionForOwner(session, "run:env-1:run-other")).toBe(session);
+    expect(clearPickerSessionForOwner(session, "run:env-1:run-1")).toBeNull();
+  });
+
+  it("inserts leading @member mentions without duplicating", () => {
+    expect(insertMemberMention("", "Claude")).toBe("@Claude ");
+    expect(insertMemberMention("check this", "Claude")).toBe("@Claude check this");
+    expect(insertMemberMention("@Claude check this", "Claude")).toBe("@Claude check this");
+  });
+
+  it("formats effort summary and builds schema-accurate discussion message payloads", () => {
+    const selections: ReadonlyArray<ModelSelection> = [
+      {
+        instanceId: ProviderInstanceId.make("claude"),
+        model: "claude-opus-4-6",
+        options: [{ id: "reasoningEffort", value: "high" }],
+      },
+      {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-5.4",
+      },
+    ];
+
+    expect(formatModelEffortSummary(selections[0]!.options)).toBe("high");
+    expect(formatModelEffortSummary(undefined)).toBeNull();
+    expect(resolveDiscussionRuntimeMode(undefined, undefined)).toBe("approval-required");
+
+    const openFloor = buildDiscussionMessagePayload({
+      question: "Compare architectures",
+      audience: null,
+      recipients: [0, 1],
+      responseMode: "free",
+      followUps: 3,
+      autoSummarize: true,
+      includeHistory: false,
+      runtimeMode: "approval-required",
+      selections,
+    });
+    expect(openFloor.message).toEqual({
+      visibility: "public",
+      recipients: [0, 1],
+      automatic: true,
+      followUps: 3,
+      autoSummarize: true,
+      runtimeMode: "approval-required",
+      quotes: [],
+      question: "Compare architectures",
+      models: [
+        { model: "claude-opus-4-6", options: [{ id: "reasoningEffort", value: "high" }] },
+        { model: "gpt-5.4" },
+      ],
+    });
+
+    const independent = buildDiscussionMessagePayload({
+      question: "Answer independently",
+      audience: null,
+      recipients: [0, 1],
+      responseMode: "independent",
+      followUps: 3,
+      autoSummarize: true,
+      includeHistory: true,
+      runtimeMode: "full-access",
+      selections,
+    });
+    expect(independent.routing).toEqual({
+      visibility: "independent",
+      recipients: [0, 1],
+      automatic: false,
+      includeHistory: true,
+      runtimeMode: "full-access",
+      quotes: [],
+    });
+  });
+
+  it("seeds user input drafts from initialAnswer options", () => {
+    const seeded = seedDiscussionUserInputDraft(
+      [
+        {
+          id: "q1",
+          options: [
+            { label: "Yes", value: "yes" },
+            { label: "No", value: "no" },
+          ],
+          initialAnswer: "yes",
+        },
+      ],
+      {},
+    );
+    expect(seeded.q1?.selectedOptionValues).toEqual(["yes"]);
+  });
+});

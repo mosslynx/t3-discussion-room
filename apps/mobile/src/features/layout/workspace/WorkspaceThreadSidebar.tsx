@@ -14,6 +14,9 @@ import { useAdaptiveWorkspaceLayout, useWorkspacePaneState } from "../adaptive-w
 import { openSettings } from "../../settings/settings-navigation";
 import { ThreadNavigationSidebar } from "../../threads/ThreadNavigationSidebar";
 import { useOpenThreadPullRequests } from "../../threads/use-open-thread-pull-requests";
+import { DiscussionModeSwitch } from "../../discussions/DiscussionModeSwitch";
+import { DiscussionSidebarPane } from "../../discussions/DiscussionSidebarPane";
+import { useDiscussionListMode } from "../../discussions/discussionState";
 import { useSelectWorkspaceDetail } from "./useSelectWorkspaceDetail";
 
 type Route = { readonly name: string; readonly params?: object };
@@ -50,11 +53,30 @@ export function WorkspaceThreadSidebar() {
   const selectDetail = useSelectWorkspaceDetail();
   const openThreadPullRequests = useOpenThreadPullRequests();
   const selectedThread = useNavigationState(selectedThreadKey);
+  const { enabled: discussionsEnabled, mode: discussionListMode } = useDiscussionListMode();
+  const showingDiscussions = discussionsEnabled && discussionListMode === "discussions";
+  const topSlot = discussionsEnabled ? (
+    <DiscussionModeSwitch className="px-3 pt-2 pb-1" />
+  ) : undefined;
   const selectThreadRoute = (params: ReactNavigation.RootParamList["Thread"]) =>
     selectDetail({ name: "Thread", params });
   const { openPendingTask } = usePendingTaskListActions(selectThreadRoute);
   // A retained Android tab pane keeps this list mounted while another tab is shown.
   const tabActive = use(NativeWorkspaceTabActivityContext)?.active ?? true;
+  if (showingDiscussions) {
+    return (
+      <DiscussionSidebarPane
+        width={layout.listPaneWidth ?? 0}
+        visible={panes.primarySidebarVisible && tabActive}
+        searchQuery={primarySidebarSearchQuery}
+        onSearchQueryChange={setPrimarySidebarSearchQuery}
+        onRequestVisibility={revealPrimarySidebar}
+        onOpenSettings={() => openWorkspaceTab("settings")}
+        onOpenEnvironmentSettings={() => openSettings(navigation, "SettingsEnvironments")}
+        topSlot={topSlot}
+      />
+    );
+  }
   return (
     <ThreadNavigationSidebar
       width={layout.listPaneWidth ?? 0}
@@ -95,6 +117,7 @@ export function WorkspaceThreadSidebar() {
       onOpenThreadPullRequests={openThreadPullRequests}
       onSearchQueryChange={setPrimarySidebarSearchQuery}
       searchQuery={primarySidebarSearchQuery}
+      topSlot={topSlot}
     />
   );
 }
