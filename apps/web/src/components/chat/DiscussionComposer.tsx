@@ -416,6 +416,32 @@ export function DiscussionComposer({
     if (model !== selections[target]?.model)
       setSelections(selections.map((item, i) => (i === target ? { instanceId, model } : item)));
   };
+  const handleMemberModelChange = (index: number, model: string) => {
+    setSelections((previous) => {
+      const current = previous[index];
+      if (!current || model === current.model) return previous;
+      return previous.map((item, i) =>
+        i === index ? { instanceId: item.instanceId, model } : item,
+      );
+    });
+  };
+  const handleMemberModelOptionsChange = (
+    index: number,
+    nextOptions: ModelSelection["options"],
+  ) => {
+    setSelections((previous) => {
+      if (!previous[index]) return previous;
+      return previous.map((selection, i) =>
+        i === index
+          ? {
+              instanceId: selection.instanceId,
+              model: selection.model,
+              ...(nextOptions ? { options: nextOptions } : {}),
+            }
+          : selection,
+      );
+    });
+  };
   const changeAudience = (value: Audience, next: ResponseMode = response) => {
     const resolvedResponse: ResponseMode =
       value?.length === 1 && next !== "share" ? "normal" : next;
@@ -1824,6 +1850,8 @@ export function DiscussionComposer({
               selections={selections}
               providers={providers}
               options={options}
+              pickerOptions={pickerOptions}
+              effortDisplay={settings.effortDisplay}
               timeline={timeline}
               steps={data?.steps}
               activeTurn={activeTurn}
@@ -1832,10 +1860,9 @@ export function DiscussionComposer({
               canEditModels={!ended && !busy && run?.status !== "paused"}
               audience={audience}
               onViewAudience={(value) => changeAudience(value)}
-              onMemberModel={(index) => {
-                setActive(index);
-                setPicker("model");
-              }}
+              onMemberModelChange={handleMemberModelChange}
+              onMemberModelOptionsChange={handleMemberModelOptionsChange}
+              onOpenProviderSetup={onOpenProviderSetup}
               onChooseMembers={!input ? () => setPicker("members") : undefined}
               onCompactMember={
                 !ended && run?.status !== "paused"

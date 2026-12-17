@@ -19,9 +19,10 @@ import {
   type ScopedThreadRef,
   type WorkflowStep,
 } from "@t3tools/contracts";
+import type { EffortDisplay } from "@t3tools/contracts/settings";
 import { Link } from "@tanstack/react-router";
 import { Atom } from "effect/reactivity";
-import { part, plural, T, useGT } from "gt-react";
+import { part, plural, T, useGT, useMessages } from "gt-react";
 import {
   ArrowLeftIcon,
   ArrowUpRightIcon,
@@ -34,7 +35,7 @@ import {
   Minimize2Icon,
   PlusIcon,
 } from "lucide-react";
-import { useState, type ComponentProps } from "react";
+import { useRef, useState, type ComponentProps } from "react";
 import { useT3ProjectFileState } from "../../hooks/useT3ProjectFileScripts";
 import { useFormattingLocale } from "../../i18n/I18nProvider";
 import { formatContextWindowTokens } from "../../lib/contextWindow";
@@ -56,6 +57,11 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
 import { hasAvailableCompactionProvider } from "./compaction.logic";
 import {
+  ComposerEffortColumn,
+  ComposerModelTraitsFooter,
+  describeComposerEffort,
+} from "./ComposerModelEffort";
+import {
   discussionActiveMemberSummaries,
   discussionBranchSummaries,
   discussionCompactableMembers,
@@ -74,7 +80,9 @@ import type { Audience } from "./DiscussionShare";
 import { DiscussionTimelineNav } from "./DiscussionTimelineNav";
 import { OpenInPicker } from "./OpenInPicker";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
+import { ProviderModelPicker } from "./ProviderModelPicker";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
+import type { TraitsSelectionInput } from "./TraitsPicker";
 import {
   THREAD_DETAILS_PANEL_ICON_CLASS,
   THREAD_DETAILS_PANEL_LABEL_CLASS,
@@ -103,6 +111,10 @@ export interface DiscussionRoomSidebarProps {
   readonly selections: ReadonlyArray<ModelSelection>;
   readonly providers: ReadonlyArray<ProviderInstanceEntry>;
   readonly options: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>;
+  readonly pickerOptions?:
+    | ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>
+    | undefined;
+  readonly effortDisplay?: EffortDisplay | undefined;
   readonly timeline: DiscussionTimeline;
   readonly steps?: ReadonlyArray<WorkflowStep> | undefined;
   readonly activeTurn?: number | null | undefined;
@@ -111,7 +123,11 @@ export interface DiscussionRoomSidebarProps {
   readonly canEditModels: boolean;
   readonly audience: Audience;
   readonly onViewAudience: (audience: Audience) => void;
-  readonly onMemberModel: (index: number) => void;
+  readonly onMemberModelChange?: ((index: number, model: string) => void) | undefined;
+  readonly onMemberModelOptionsChange?:
+    | ((index: number, options: ModelSelection["options"]) => void)
+    | undefined;
+  readonly onOpenProviderSetup?: ((instanceId: ProviderInstanceId) => void) | undefined;
   readonly onChooseMembers?: (() => void) | undefined;
   readonly onCompactMember?: ((member: DiscussionMemberSummary) => void) | undefined;
   readonly onCompactAllMembers?:
@@ -228,34 +244,58 @@ function CompactAllMembersAction({
 }
 
 function DiscussionMemberRow({
+  environmentId,
+  gitCwd,
   member,
+  selection,
   provider,
   providers,
+  pickerOptions,
   modelLabel,
+  effortDisplay,
   canEditModels,
+  pickerOpen,
+  onPickerOpenChange,
+  onMemberModelChange,
+  onMemberModelOptionsChange,
+  onOpenProviderSetup,
   isPrivateActive,
   isInActiveBranch,
   isCompacting,
   isCompactingAny,
-  onMemberModel,
   onPrivateChat,
   onCompactMember,
 }: {
+  readonly environmentId: EnvironmentId;
+  readonly gitCwd: string | null;
   readonly member: DiscussionActiveMemberSummary;
+  readonly selection: ModelSelection;
   readonly provider: ProviderInstanceEntry | undefined;
   readonly providers: ReadonlyArray<ProviderInstanceEntry>;
+  readonly pickerOptions: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>;
   readonly modelLabel: string;
+  readonly effortDisplay: EffortDisplay;
   readonly canEditModels: boolean;
+  readonly pickerOpen: boolean;
+  readonly onPickerOpenChange: (open: boolean) => void;
+  readonly onMemberModelChange?: ((model: string) => void) | undefined;
+  readonly onMemberModelOptionsChange?: ((options: ModelSelection["options"]) => void) | undefined;
+  readonly onOpenProviderSetup?: ((instanceId: ProviderInstanceId) => void) | undefined;
   readonly isPrivateActive: boolean;
   readonly isInActiveBranch: boolean;
   readonly isCompacting: boolean;
   readonly isCompactingAny: boolean;
-  readonly onMemberModel: () => void;
   readonly onPrivateChat: () => void;
   readonly onCompactMember?: ((member: DiscussionMemberSummary) => void) | undefined;
 }) {
   const gt = useGT();
+  const m = useMessages();
   const locale = useFormattingLocale();
+  const rowRef = useRef<HTMLLIElement | null>(null);
+  const [tooltipOpen, setTooltipOpen] = useState(false);
+  if (pickerOpen && tooltipOpen) {
+    setTooltipOpen(false);
+  }
   const scopedRef = member.threadRef
     ? scopeThreadRef(member.threadRef.environmentId, member.threadRef.threadId)
     : null;
@@ -311,6 +351,20 @@ function DiscussionMemberRow({
   const isForkedThread = projection?.thread.lineage?.relationshipToParent === "fork";
   const showBranchInheritance = isInActiveBranch && member.hasScopedThread && projection !== null;
 
+  const memberTraits: TraitsSelectionInput | null = provider
+    ? {
+        provider: provider.driverKind,
+        instanceId: provider.instanceId,
+        models: provider.snapshot.models,
+        model: selection.model,
+        modelOptions: selection.options,
+        allowPromptInjectedEffort: false,
+        onModelOptionsChange: (nextOptions) => onMemberModelOptionsChange?.(nextOptions),
+      }
+    : null;
+  const effort = describeComposerEffort(memberTraits, effortDisplay, "xs", m);
+  const canEditMember = canEditModels && provider !== undefined;
+
   const statusText =
     member.status === "running"
       ? gt({ context: "discussion member status" })`Replying`
@@ -321,118 +375,160 @@ function DiscussionMemberRow({
           : gt({ context: "discussion member status" })`Ready`;
 
   return (
-    <li className="group flex min-w-0 items-center gap-0.5 rounded-lg">
-      <Tooltip>
-        <TooltipTrigger
-          delay={200}
-          render={
-            <ThreadDetailsControl
-              part="row"
-              multiline
-              disabled={!canEditModels}
-              aria-label={gt`Change model for ${{ name: member.name }}`}
-              onClick={onMemberModel}
-              className="min-w-0 flex-1"
-            />
-          }
-        >
-          <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
-            {provider ? (
-              <ProviderInstanceIcon
-                {...provider}
-                className="size-4"
-                iconClassName="size-4 shrink-0"
-              />
-            ) : (
-              <MessagesSquareIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
-            )}
-            <span
-              className={cn(
-                "absolute -right-1 -bottom-1 size-2 rounded-full border-2 border-sidebar",
-                member.status === "running"
-                  ? "bg-info"
-                  : member.status === "failed"
-                    ? "bg-destructive"
-                    : member.status === "completed"
-                      ? "bg-success"
-                      : "bg-muted-foreground/45",
-              )}
-              aria-hidden="true"
-            />
-          </span>
-          <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
-            <span className="flex w-full min-w-0 items-center gap-1.5">
-              <span className="min-w-0 truncate font-medium leading-4 text-foreground/85">
-                {member.name}
+    <li ref={rowRef} className="group flex min-w-0 items-center gap-0.5 rounded-lg">
+      <ProviderModelPicker
+        environmentId={environmentId}
+        workspaceCwd={gitCwd}
+        activeInstanceId={member.instanceId}
+        model={selection.model}
+        instanceEntries={provider ? [provider] : []}
+        modelOptionsByInstance={pickerOptions}
+        lockedProvider={null}
+        hideProviderSidebar
+        open={pickerOpen}
+        onOpenChange={(nextOpen) => {
+          if (nextOpen) setTooltipOpen(false);
+          onPickerOpenChange(nextOpen);
+        }}
+        disabled={!canEditMember}
+        onInstanceModelChange={(_, nextModel) => onMemberModelChange?.(nextModel)}
+        {...(onOpenProviderSetup ? { onOpenProviderSetup } : {})}
+        popupSide="right"
+        popupAlign="start"
+        popupSideOffset={8}
+        popupAnchor={rowRef}
+        effortColumn={<ComposerEffortColumn traits={memberTraits} />}
+        footer={<ComposerModelTraitsFooter traits={memberTraits} />}
+        trigger={
+          <Tooltip
+            open={pickerOpen ? false : tooltipOpen}
+            onOpenChange={(next) => setTooltipOpen(pickerOpen ? false : next)}
+          >
+            <TooltipTrigger
+              delay={200}
+              render={
+                <PopoverTrigger
+                  render={
+                    <ThreadDetailsControl
+                      part="row"
+                      multiline
+                      tone={pickerOpen ? "primary" : "default"}
+                      disabled={!canEditMember}
+                      aria-label={gt`Change model for ${{ name: member.name }}`}
+                      className="min-w-0 flex-1"
+                    />
+                  }
+                />
+              }
+            >
+              <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
+                {provider ? (
+                  <ProviderInstanceIcon
+                    {...provider}
+                    className="size-4"
+                    iconClassName="size-4 shrink-0"
+                  />
+                ) : (
+                  <MessagesSquareIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
+                )}
+                <span
+                  className={cn(
+                    "absolute -right-1 -bottom-1 size-2 rounded-full border-2 border-sidebar",
+                    member.status === "running"
+                      ? "bg-info"
+                      : member.status === "failed"
+                        ? "bg-destructive"
+                        : member.status === "completed"
+                          ? "bg-success"
+                          : "bg-muted-foreground/45",
+                  )}
+                  aria-hidden="true"
+                />
               </span>
-              {contextBadge ? (
-                <span className="ms-auto shrink-0 text-2xs font-normal tabular-nums text-muted-foreground">
-                  {contextBadge}
-                </span>
-              ) : null}
-            </span>
-            <span className="flex w-full min-w-0 items-center gap-1 text-2xs font-normal leading-3.5 text-muted-foreground">
-              <span className="min-w-0 truncate">{modelLabel}</span>
-              {showBranchInheritance ? (
-                <span className="inline-flex shrink-0 items-center gap-0.5">
-                  <span aria-hidden>·</span>
-                  {isForkedThread ? (
-                    <GitBranchIcon className="size-2.5 shrink-0" aria-hidden />
-                  ) : null}
-                  <span>
-                    {isForkedThread
-                      ? gt({ context: "discussion branch inheritance badge" })`Fork`
-                      : gt({ context: "discussion branch inheritance badge" })`Standalone`}
+              <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
+                <span className="flex w-full min-w-0 items-center gap-1.5">
+                  <span className="min-w-0 truncate font-medium leading-4 text-foreground/85">
+                    {member.name}
                   </span>
+                  {contextBadge ? (
+                    <span className="ms-auto shrink-0 text-2xs font-normal tabular-nums text-muted-foreground">
+                      {contextBadge}
+                    </span>
+                  ) : null}
                 </span>
-              ) : null}
-              {displayBranch ? (
-                <span className="inline-flex min-w-0 shrink items-center gap-0.5 truncate">
-                  <span aria-hidden>·</span>
-                  <GitBranchIcon className="size-2.5 shrink-0" aria-hidden />
-                  <span className="truncate">{displayBranch}</span>
+                <span className="flex w-full min-w-0 items-center gap-1 text-2xs font-normal leading-3.5 text-muted-foreground">
+                  <span className="min-w-0 truncate">{modelLabel}</span>
+                  {effort.suffix ? (
+                    <span
+                      data-member-effort=""
+                      className="inline-flex shrink-0 items-center gap-1 text-2xs [&_[data-composer-secondary-trait]]:text-2xs"
+                    >
+                      <span aria-hidden>·</span>
+                      {effort.suffix}
+                    </span>
+                  ) : null}
+                  {showBranchInheritance ? (
+                    <span className="inline-flex shrink-0 items-center gap-0.5">
+                      <span aria-hidden>·</span>
+                      {isForkedThread ? (
+                        <GitBranchIcon className="size-2.5 shrink-0" aria-hidden />
+                      ) : null}
+                      <span>
+                        {isForkedThread
+                          ? gt({ context: "discussion branch inheritance badge" })`Fork`
+                          : gt({ context: "discussion branch inheritance badge" })`Standalone`}
+                      </span>
+                    </span>
+                  ) : null}
+                  {displayBranch ? (
+                    <span className="inline-flex min-w-0 shrink items-center gap-0.5 truncate">
+                      <span aria-hidden>·</span>
+                      <GitBranchIcon className="size-2.5 shrink-0" aria-hidden />
+                      <span className="truncate">{displayBranch}</span>
+                    </span>
+                  ) : null}
                 </span>
-              ) : null}
-            </span>
-          </span>
-        </TooltipTrigger>
-        <TooltipPopup side="right">
-          <div className="flex max-w-60 flex-col gap-0.5 text-xs">
-            <span className="font-medium text-foreground">{member.name}</span>
-            <span className="text-muted-foreground">
-              {modelLabel} · {statusText}
-            </span>
-            {contextWindow ? (
-              <span className="text-muted-foreground">
-                {usedPercent !== null && maxTokensLabel && usedTokensLabel
-                  ? gt`Context: ${{ percent: usedPercent }}% (${{ used: usedTokensLabel }} / ${{ max: maxTokensLabel }})`
-                  : usedTokensLabel
-                    ? gt`Context: ${{ used: usedTokensLabel }} tokens`
-                    : null}
               </span>
-            ) : null}
-            {projection ? (
-              <span className="text-muted-foreground">
-                {isForkedThread
-                  ? gt`Context inheritance: Native fork (reuses prior memory)`
-                  : gt`Context inheritance: Standalone context`}
-              </span>
-            ) : null}
-            {branch ? (
-              <span className="text-muted-foreground">{gt`Branch: ${{ branch }}`}</span>
-            ) : worktreeName ? (
-              <span className="text-muted-foreground">
-                {gt`Worktree: ${{ worktree: worktreeName }}`}
-              </span>
-            ) : null}
-            {canEditModels ? (
-              <span className="text-muted-foreground">
-                <T>Click to change model</T>
-              </span>
-            ) : null}
-          </div>
-        </TooltipPopup>
-      </Tooltip>
+            </TooltipTrigger>
+            <TooltipPopup anchor={rowRef} side="right" sideOffset={8}>
+              <div className="flex max-w-60 flex-col gap-0.5 text-xs">
+                <span className="font-medium text-foreground">{member.name}</span>
+                <span className="text-muted-foreground">
+                  {[modelLabel, effort.detail, statusText].filter(Boolean).join(" · ")}
+                </span>
+                {contextWindow ? (
+                  <span className="text-muted-foreground">
+                    {usedPercent !== null && maxTokensLabel && usedTokensLabel
+                      ? gt`Context: ${{ percent: usedPercent }}% (${{ used: usedTokensLabel }} / ${{ max: maxTokensLabel }})`
+                      : usedTokensLabel
+                        ? gt`Context: ${{ used: usedTokensLabel }} tokens`
+                        : null}
+                  </span>
+                ) : null}
+                {projection ? (
+                  <span className="text-muted-foreground">
+                    {isForkedThread
+                      ? gt`Context inheritance: Native fork (reuses prior memory)`
+                      : gt`Context inheritance: Standalone context`}
+                  </span>
+                ) : null}
+                {branch ? (
+                  <span className="text-muted-foreground">{gt`Branch: ${{ branch }}`}</span>
+                ) : worktreeName ? (
+                  <span className="text-muted-foreground">
+                    {gt`Worktree: ${{ worktree: worktreeName }}`}
+                  </span>
+                ) : null}
+                {canEditMember ? (
+                  <span className="text-muted-foreground">
+                    <T>Click to change model</T>
+                  </span>
+                ) : null}
+              </div>
+            </TooltipPopup>
+          </Tooltip>
+        }
+      />
 
       <div className="flex shrink-0 items-center gap-0.5 pe-1">
         <SharedTooltipTrigger
@@ -620,7 +716,15 @@ function NewSideChatPopover({
 export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
   const gt = useGT();
   const [activeTab, setActiveTab] = useState<"channels" | "members">("channels");
+  const [openMemberPickerIndex, setOpenMemberPickerIndex] = useState<number | null>(null);
   const [copiedSha, setCopiedSha] = useState(false);
+  if ((activeTab !== "members" || !props.canEditModels) && openMemberPickerIndex !== null) {
+    setOpenMemberPickerIndex(null);
+  }
+  const activeMemberPickerIndex =
+    activeTab === "members" && props.canEditModels ? openMemberPickerIndex : null;
+  const pickerOptions = props.pickerOptions ?? props.options;
+  const effortDisplay = props.effortDisplay ?? "label";
   const environment = useEnvironment(props.environmentId);
   const canEndDiscussion = useAtomValue(
     serverEnvironment.cancelWorkflowRun.permissionAtom(props.environmentId),
@@ -707,7 +811,10 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
             role="tab"
             aria-selected={activeTab === "channels"}
             aria-controls="discussion-room-panel-channels"
-            onClick={() => setActiveTab("channels")}
+            onClick={() => {
+              setActiveTab("channels");
+              setOpenMemberPickerIndex(null);
+            }}
             className={cn(
               "flex min-w-0 cursor-pointer items-center justify-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
               activeTab === "channels"
@@ -1039,18 +1146,46 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                     const provider = props.providers.find(
                       (item) => item.instanceId === member.instanceId,
                     );
+                    const selection = props.selections[member.index] ?? {
+                      instanceId: member.instanceId,
+                      model: member.model,
+                      ...(member.options ? { options: member.options } : {}),
+                    };
                     const modelLabel =
-                      props.options
-                        .get(member.instanceId)
-                        ?.find((option) => option.slug === member.model)?.name ?? member.model;
+                      (
+                        pickerOptions.get(member.instanceId) ?? props.options.get(member.instanceId)
+                      )?.find((option) => option.slug === selection.model)?.name ?? selection.model;
                     return (
                       <DiscussionMemberRow
                         key={`${member.index}:${member.name}`}
+                        environmentId={props.environmentId}
+                        gitCwd={props.gitCwd}
                         member={member}
+                        selection={selection}
                         provider={provider}
                         providers={props.providers}
+                        pickerOptions={pickerOptions}
                         modelLabel={modelLabel}
+                        effortDisplay={effortDisplay}
                         canEditModels={props.canEditModels}
+                        pickerOpen={activeMemberPickerIndex === member.index}
+                        onPickerOpenChange={(nextOpen) => {
+                          setOpenMemberPickerIndex((current) =>
+                            nextOpen ? member.index : current === member.index ? null : current,
+                          );
+                        }}
+                        onMemberModelChange={
+                          props.onMemberModelChange
+                            ? (nextModel) => props.onMemberModelChange?.(member.index, nextModel)
+                            : undefined
+                        }
+                        onMemberModelOptionsChange={
+                          props.onMemberModelOptionsChange
+                            ? (nextOptions) =>
+                                props.onMemberModelOptionsChange?.(member.index, nextOptions)
+                            : undefined
+                        }
+                        onOpenProviderSetup={props.onOpenProviderSetup}
                         isPrivateActive={
                           props.audience !== null &&
                           props.audience.length === 1 &&
@@ -1061,7 +1196,6 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                         }
                         isCompacting={props.compactingMemberIndices?.has(member.index) ?? false}
                         isCompactingAny={isCompactingAny}
-                        onMemberModel={() => props.onMemberModel(member.index)}
                         onPrivateChat={() => {
                           props.onViewAudience([member.index]);
                           props.onCloseMobile?.();

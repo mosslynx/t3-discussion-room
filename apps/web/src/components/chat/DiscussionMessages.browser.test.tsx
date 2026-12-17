@@ -6,6 +6,8 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type DiscussionInput,
+  type ModelSelection,
+  type ServerProviderModel,
   type WorkflowRunDetail,
   type WorkflowStep,
 } from "@t3tools/contracts";
@@ -696,13 +698,76 @@ it("collapses member replies by default in DiscussionTimelineNav, shows compact 
   });
 });
 
-it("renders DiscussionRoomSidebar two-tab navigation, channels, timeline jumps, pending decisions draft state, and end permission gating", async () => {
+it("renders DiscussionRoomSidebar two-tab navigation, channels, timeline jumps, pending decisions draft state, inline member effort & anchored picker, and end permission gating", async () => {
+  await page.viewport(1280, 800);
   const onBackToAllThreads = vi.fn();
   const onEndDiscussion = vi.fn();
   const onViewAudience = vi.fn();
   const onJumpToTarget = vi.fn();
   const onUseDecision = vi.fn();
-  const onMemberModel = vi.fn();
+  const onMemberModelChange = vi.fn();
+  const onMemberModelOptionsChange = vi.fn();
+  const codexCapabilities: ServerProviderModel["capabilities"] = {
+    optionDescriptors: [
+      {
+        id: "reasoningEffort",
+        label: "Reasoning effort",
+        type: "select",
+        currentValue: "high",
+        options: [
+          { id: "low", label: "Low" },
+          { id: "medium", label: "Medium" },
+          { id: "high", label: "High", isDefault: true },
+          { id: "xhigh", label: "Extra High" },
+        ],
+      },
+      {
+        id: "serviceTier",
+        label: "Speed",
+        type: "select",
+        currentValue: "default",
+        options: [
+          { id: "default", label: "Standard", isDefault: true },
+          { id: "fast", label: "Fast" },
+        ],
+      },
+    ],
+  };
+  const codexServerModels: ReadonlyArray<ServerProviderModel> = [
+    { slug: "gpt-5.4", name: "GPT-5.4", isCustom: false, capabilities: codexCapabilities },
+    {
+      slug: "gpt-5.4-mini",
+      name: "GPT-5.4 Mini",
+      isCustom: false,
+      capabilities: codexCapabilities,
+    },
+  ];
+  const sidebarProviders: ReadonlyArray<ProviderInstanceEntry> = providers.map((entry) =>
+    entry.instanceId === codexInstanceId
+      ? {
+          ...entry,
+          models: codexServerModels,
+          snapshot: {
+            ...entry.snapshot,
+            models: codexServerModels,
+          },
+        }
+      : entry,
+  );
+  const sidebarOptions = new Map<ProviderInstanceId, ReadonlyArray<AppModelOption>>([
+    [agyInstanceId, [{ slug: "gemini-4-neon", name: "Gemini 4 Neon", isCustom: false }]],
+    [
+      codexInstanceId,
+      [
+        { slug: "gpt-5.4", name: "GPT-5.4", isCustom: false },
+        { slug: "gpt-5.4-mini", name: "GPT-5.4 Mini", isCustom: false },
+      ],
+    ],
+  ]);
+  const defaultSelections: ReadonlyArray<ModelSelection> = [
+    { instanceId: agyInstanceId, model: "gemini-4-neon" },
+    { instanceId: codexInstanceId, model: "gpt-5.4" },
+  ];
   const models = [{ model: "gemini-4-neon" }, { model: "gpt-5.4" }];
   const fixture = makeOpenFloorFixture([
     completedStep("summary-0", "t-sum-0", {
@@ -748,36 +813,40 @@ it("renders DiscussionRoomSidebar two-tab navigation, channels, timeline jumps, 
       readonly registry?: AtomRegistry.AtomRegistry;
       readonly draftPrompt?: string;
       readonly runActive?: boolean;
+      readonly canEditModels?: boolean;
+      readonly selections?: ReadonlyArray<ModelSelection>;
     } = {},
   ) => (
     <RegistryContext.Provider value={overrides.registry ?? allowedRegistry}>
       <SharedTooltipProvider>
-        <DiscussionRoomSidebar
-          environmentId={environmentId}
-          gitCwd={null}
-          baseRef={"a".repeat(40)}
-          workspace={workspaceHost}
-          members={fixture.data.discussion!.participants}
-          selections={[
-            { instanceId: agyInstanceId, model: "gemini-4-neon" },
-            { instanceId: codexInstanceId, model: "gpt-5.4" },
-          ]}
-          providers={providers}
-          options={options}
-          timeline={fixture.allTimeline}
-          steps={fixture.data.steps}
-          activeTurn={0}
-          onJumpToTarget={onJumpToTarget}
-          runActive={overrides.runActive ?? true}
-          canEditModels
-          audience={null}
-          onViewAudience={onViewAudience}
-          onMemberModel={onMemberModel}
-          draftPrompt={overrides.draftPrompt ?? ""}
-          onUseDecision={onUseDecision}
-          onBackToAllThreads={onBackToAllThreads}
-          onEndDiscussion={onEndDiscussion}
-        />
+        <div style={{ width: 256 }}>
+          <DiscussionRoomSidebar
+            environmentId={environmentId}
+            gitCwd={null}
+            baseRef={"a".repeat(40)}
+            workspace={workspaceHost}
+            members={fixture.data.discussion!.participants}
+            selections={overrides.selections ?? defaultSelections}
+            providers={sidebarProviders}
+            options={sidebarOptions}
+            pickerOptions={sidebarOptions}
+            effortDisplay="label"
+            timeline={fixture.allTimeline}
+            steps={fixture.data.steps}
+            activeTurn={0}
+            onJumpToTarget={onJumpToTarget}
+            runActive={overrides.runActive ?? true}
+            canEditModels={overrides.canEditModels ?? true}
+            audience={null}
+            onViewAudience={onViewAudience}
+            onMemberModelChange={onMemberModelChange}
+            onMemberModelOptionsChange={onMemberModelOptionsChange}
+            draftPrompt={overrides.draftPrompt ?? ""}
+            onUseDecision={onUseDecision}
+            onBackToAllThreads={onBackToAllThreads}
+            onEndDiscussion={onEndDiscussion}
+          />
+        </div>
       </SharedTooltipProvider>
     </RegistryContext.Provider>
   );
@@ -852,7 +921,74 @@ it("renders DiscussionRoomSidebar two-tab navigation, channels, timeline jumps, 
   await expect.element(screen.getByText("Base commit")).toBeVisible();
   await expect.element(screen.getByText("Gemini 4 Neon")).toBeVisible();
   await expect.element(screen.getByText("GPT-5.4")).toBeVisible();
+  await expect.element(screen.getByText("High")).toBeVisible();
   await expect.element(screen.getByText("Main room")).not.toBeInTheDocument();
+
+  // Hovering a member row anchors its tooltip to the right of the full <li> (clear of row actions)
+  // and includes the member's effort detail; opening the picker suppresses the tooltip immediately.
+  const codexMemberButton = screen.getByRole("button", { name: "Change model for Codex" });
+  const codexRowRect = codexMemberButton.element().closest("li")!.getBoundingClientRect();
+  await codexMemberButton.hover();
+  const tooltipSummary = page.getByText("GPT-5.4 · High · Done");
+  await expect.element(tooltipSummary).toBeVisible();
+  expect(
+    tooltipSummary.element().closest('[data-slot="tooltip-popup"]')!.getBoundingClientRect().left,
+  ).toBeGreaterThanOrEqual(codexRowRect.right);
+
+  // Clicking a member row opens the anchored model + effort picker directly from the sidebar.
+  await codexMemberButton.click();
+  await expect.element(tooltipSummary).not.toBeInTheDocument();
+  const memberDialog = page.getByRole("dialog");
+  await expect.element(memberDialog.getByPlaceholder("Search models...")).toBeVisible();
+  expect(memberDialog.element().getBoundingClientRect().left).toBeGreaterThanOrEqual(
+    codexRowRect.right,
+  );
+  expect(document.querySelector("[data-model-picker-sidebar]")).toBeNull();
+  expect(document.querySelector("[data-model-picker-effort]")).not.toBeNull();
+  expect(document.querySelector("[data-composer-permissions-trigger]")).toBeNull();
+
+  // Select a model and an effort level directly inside the anchored sidebar popover.
+  await memberDialog.getByRole("option", { name: /GPT-5\.4 Mini/ }).click();
+  expect(onMemberModelChange).toHaveBeenCalledWith(1, "gpt-5.4-mini");
+  await memberDialog.getByRole("radio", { name: "Extra High" }).click();
+  expect(onMemberModelOptionsChange).toHaveBeenCalledWith(1, [
+    { id: "reasoningEffort", value: "xhigh" },
+    { id: "serviceTier", value: "default" },
+  ]);
+  await memberDialog.getByRole("radio", { name: "Fast" }).click();
+  expect(onMemberModelOptionsChange).toHaveBeenLastCalledWith(1, [
+    { id: "reasoningEffort", value: "high" },
+    { id: "serviceTier", value: "fast" },
+  ]);
+
+  // Updated selection reflects inline model + effort immediately on the member row.
+  await screen.rerender(
+    renderSidebar({
+      selections: [
+        { instanceId: agyInstanceId, model: "gemini-4-neon" },
+        {
+          instanceId: codexInstanceId,
+          model: "gpt-5.4-mini",
+          options: [{ id: "reasoningEffort", value: "xhigh" }],
+        },
+      ],
+    }),
+  );
+  await expect.element(screen.getByText("GPT-5.4 Mini")).toBeVisible();
+  await expect.element(screen.getByText("Extra High")).toBeVisible();
+
+  // Switching away from Members tab closes the anchored picker and keeps it closed on return.
+  await channelsTab.click();
+  await expect.element(page.getByPlaceholder("Search models...")).not.toBeInTheDocument();
+  await membersTab.click();
+  await expect.element(page.getByPlaceholder("Search models...")).not.toBeInTheDocument();
+
+  // Disabling model editing closes an open picker immediately.
+  await codexMemberButton.click();
+  await expect.element(page.getByPlaceholder("Search models...")).toBeVisible();
+  await screen.rerender(renderSidebar({ canEditModels: false }));
+  await expect.element(page.getByPlaceholder("Search models...")).not.toBeInTheDocument();
+  await screen.rerender(renderSidebar({ canEditModels: true }));
 
   await screen.getByRole("button", { name: "Private chat with Codex" }).click();
   expect(onViewAudience).toHaveBeenCalledWith([1]);

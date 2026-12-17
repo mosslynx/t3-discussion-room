@@ -171,7 +171,6 @@ export default function DiscussionChat(props: DiscussionProps) {
             canEditModels={false}
             audience={null}
             onViewAudience={() => {}}
-            onMemberModel={() => {}}
             onBackToAllThreads={() =>
               discussionSidebarSlot.setPeekedDiscussionKey(currentDiscussionKey)
             }
