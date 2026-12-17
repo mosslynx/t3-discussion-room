@@ -160,8 +160,13 @@ export async function openProjectDiscussion(input: {
     param: nextParam,
   });
   try {
-    const opened = await handleNewThread(projectRef);
-    if (opened !== null && pendingDiscussion?.token === token) {
+    const opened = await handleNewThread(projectRef, { search: { discussion: nextParam } });
+    if (
+      opened !== null &&
+      pendingDiscussion?.token === token &&
+      (!isDraftRoutePathname(router.state.location.pathname, opened.draftId) ||
+        selectDiscussionSearchParam(router.state.location) !== nextParam)
+    ) {
       await router.navigate({
         to: "/draft/$draftId",
         params: { draftId: opened.draftId },

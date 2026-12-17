@@ -50,7 +50,6 @@ import {
 import {
   activeSortKeys,
   getThreadSortTimestamp,
-  resolveSettledThreadTimestamp,
   sortSettledThreads,
 } from "@t3tools/client-runtime/state/thread-sort";
 import { threadGroups } from "@t3tools/client-runtime/state/thread-groups";
@@ -309,7 +308,7 @@ import {
   SidebarSectionPlaceholder,
 } from "./sidebar/SidebarListMarkers";
 import {
-  discussionSortTimestampMs,
+  discussionSidebarStatus,
   groupSidebarProjectEntries,
   mergeSidebarSearchResults,
   parseDiscussionSearchParam,
@@ -317,7 +316,6 @@ import {
   searchSidebarDiscussions,
   selectDiscussionSearchParam,
   sidebarDiscussionKey,
-  visibleEndedSidebarDiscussions,
   type SidebarDiscussionItem,
 } from "./chat/discussion.logic";
 import {
@@ -330,10 +328,12 @@ import {
   useDiscussionSidebarSlot,
 } from "./sidebar/discussionSidebarSlot";
 import { Button } from "./ui/button";
+import { SidebarDiscussionSearchResultRow } from "./sidebar/SidebarDiscussionRow";
 import {
-  SidebarDiscussionRow,
-  SidebarDiscussionSearchResultRow,
-} from "./sidebar/SidebarDiscussionRow";
+  resolveNewDiscussionProjects,
+  SidebarDiscussionsPanel,
+  type NewDiscussionProjectOption,
+} from "./sidebar/SidebarDiscussionsPanel";
 import { useSidebarDiscussions } from "./sidebar/useSidebarDiscussions";
 
 declare module "@tanstack/react-router" {
@@ -499,6 +499,9 @@ function resolveDraggedSettledOrder(
   ]).map(threadShellKey);
 }
 
+const EMPTY_DISCUSSIONS: ReadonlyArray<SidebarDiscussionItem> = [];
+const EMPTY_DISCUSSION_PROJECTS: ReadonlyArray<NewDiscussionProjectOption> = [];
+
 // Separate hooks cache maps independently of later Sidebar hooks and preserve dnd-kit inputs.
 function useSidebarThreads(input: {
   readonly projectScopeKey: string | null;
@@ -507,11 +510,9 @@ function useSidebarThreads(input: {
   readonly connectedEnvironmentIds: readonly EnvironmentId[];
   readonly optimisticDrop: SidebarOptimisticDrop | null;
   readonly threads: readonly EnvironmentThreadShell[];
-  readonly discussions: readonly SidebarDiscussionItem[];
   readonly delegatedUnderParent: ReadonlySet<string>;
   readonly routeRowThreadKey: string | null;
   readonly activeThreadRowKey: string | null;
-  readonly activeDiscussionKey: string | null;
   readonly departingThreadKey: string | null;
   // Set in boring mode: the project groups to fold active threads into, in order.
   readonly folderGroups: readonly SidebarProjectSnapshot[] | null;
@@ -525,11 +526,9 @@ function useSidebarThreads(input: {
     connectedEnvironmentIds,
     optimisticDrop,
     threads,
-    discussions,
     delegatedUnderParent,
     routeRowThreadKey,
     activeThreadRowKey,
-    activeDiscussionKey,
     departingThreadKey,
     folderGroups,
     keepEmptyFolders: keepEmpty,
@@ -623,20 +622,13 @@ function useSidebarThreads(input: {
     visibleSnoozedThreads,
     visibleWorkingThreads,
   } = shelves;
-  const { active: activeDiscussions, ended: endedDiscussions } =
-    partitionSidebarDiscussions(discussions);
-  const renderedEndedDiscussions = visibleEndedSidebarDiscussions({
-    endedDiscussions,
-    activeDiscussionKey,
-    settledShelfExpanded,
-  });
   const projectFolders =
     folderGroups === null
       ? null
       : groupSidebarProjectEntries({
           groups: folderGroups,
           threads: activeThreads,
-          discussions: activeDiscussions,
+          discussions: EMPTY_DISCUSSIONS,
           keepEmpty,
           getThreadSortMs: (thread) => getThreadSortTimestamp(thread, "updated_at"),
         }).map((folder) => {
@@ -645,13 +637,10 @@ function useSidebarThreads(input: {
             sidebarFolderExpansionKeys(folder.group),
           );
           const showAll = !collapsed && showAllFolderKeys.has(folder.group.projectKey);
-          // A closed folder previews nothing; either way the open thread or discussion stays listed.
+          // A closed folder previews nothing; either way the open thread stays listed.
           const previewCount = collapsed ? 0 : PROJECT_FOLDER_PREVIEW_COUNT;
           const isActiveEntry = (entry: (typeof folder.entries)[number]) =>
-            entry.kind === "thread"
-              ? threadShellKey(entry.thread) === activeThreadRowKey
-              : sidebarDiscussionKey(entry.discussion.environmentId, entry.discussion.run.runId) ===
-                activeDiscussionKey;
+            entry.kind === "thread" && threadShellKey(entry.thread) === activeThreadRowKey;
           const tail = folder.entries.slice(previewCount);
           const hiddenEntries = tail.filter((entry) => !isActiveEntry(entry));
           const listsAll = showAll || hiddenEntries.length === 0;
@@ -661,7 +650,6 @@ function useSidebarThreads(input: {
           return {
             group: folder.group,
             collapsed,
-            entries: visibleEntries,
             threads: visibleEntries.flatMap((entry) =>
               entry.kind === "thread" ? [entry.thread] : [],
             ),
@@ -669,11 +657,6 @@ function useSidebarThreads(input: {
               ? EMPTY_THREADS
               : hiddenEntries.flatMap((entry) => (entry.kind === "thread" ? [entry.thread] : [])),
             hiddenCount: listsAll ? 0 : hiddenEntries.length,
-            hasHiddenRunningDiscussion:
-              !listsAll &&
-              hiddenEntries.some(
-                (entry) => entry.kind === "discussion" && entry.discussion.run.status === "running",
-              ),
             canShowLess: showAll && hiddenEntries.length > 0,
           };
         });
@@ -734,9 +717,6 @@ function useSidebarThreads(input: {
         return next;
       }),
     renderedSettledThreads,
-    activeDiscussions,
-    endedDiscussions,
-    renderedEndedDiscussions,
     visibleSnoozedThreads,
     visibleWorkingThreads,
     orderedThreadKeys: orderedThreads.map(threadShellKey),
@@ -1250,10 +1230,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     parsedShownDiscussion?.kind === "run" && shownEnvironmentId !== null
       ? sidebarDiscussionKey(shownEnvironmentId, parsedShownDiscussion.runId)
       : null;
+  const [sidebarViewTab, setSidebarViewTab] = useState<"sessions" | "discussions">("sessions");
   const allDiscussions = useSidebarDiscussions(connectedEnvironmentIds, serverConfigs);
   const knownDiscussions = allDiscussions.filter((discussion) =>
     projectByKey.has(`${discussion.environmentId}:${discussion.projectId}`),
   );
+  const hasWorkflowsEnabledEnvironment = connectedEnvironmentIds.some(
+    (environmentId) => serverConfigs.get(environmentId)?.settings.workflowsEnabled === true,
+  );
+  const showDiscussionsTab = hasWorkflowsEnabledEnvironment || knownDiscussions.length > 0;
+  const effectiveSidebarViewTab = showDiscussionsTab ? sidebarViewTab : "sessions";
 
   // A selection made under one scope can hold threads the next scope hides.
   // The viewport outlives the scope and does not anchor, so a new list starts at the top.
@@ -1375,6 +1361,28 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       : knownDiscussions.filter((discussion) =>
           scopedProjectKeys.has(`${discussion.environmentId}:${discussion.projectId}`),
         );
+  const { active: activeDiscussions, ended: endedDiscussions } =
+    partitionSidebarDiscussions(visibleDiscussions);
+  const hasRunningDiscussion = activeDiscussions.some(
+    (discussion) => discussionSidebarStatus(discussion.run) === "running",
+  );
+  const preferredDiscussionProjectRef = resolveThreadActionProjectRef({
+    ...newThreadContext,
+    activeThread: newThreadContext.activeThread ?? undefined,
+  });
+  const eligibleDiscussionProjects =
+    effectiveSidebarViewTab === "discussions"
+      ? resolveNewDiscussionProjects({
+          projects,
+          projectGroups,
+          serverConfigs,
+          scopedProjectKeys,
+          preferredProjectRef: preferredDiscussionProjectRef,
+          projectDisplayNameByKey,
+          projectIconFallbacksByKey,
+          environmentLabelById,
+        })
+      : EMPTY_DISCUSSION_PROJECTS;
   const searchEnvironmentLabels =
     environmentLabelById.size > 1
       ? Object.fromEntries(
@@ -1431,7 +1439,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     setDraggedProjectKey(null);
   });
   const openNewThread: typeof handleNewThread = async (projectRef, options) => {
-    const opened = await handleNewThread(projectRef, options);
+    const opened =
+      options === undefined
+        ? await handleNewThread(projectRef)
+        : await handleNewThread(projectRef, options);
     if (
       opened != null &&
       selectDiscussionSearchParam(router.state.location) !== null &&
@@ -1662,9 +1673,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     toggleProjectFolder,
     toggleProjectFolderShowAll,
     renderedSettledThreads,
-    activeDiscussions,
-    endedDiscussions,
-    renderedEndedDiscussions,
     visibleSnoozedThreads,
     visibleWorkingThreads,
     orderedThreadKeys: allOrderedThreadKeys,
@@ -1683,11 +1691,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     connectedEnvironmentIds,
     optimisticDrop,
     threads: listedThreads,
-    discussions: visibleDiscussions,
     delegatedUnderParent,
     routeRowThreadKey,
     activeThreadRowKey: isDiscussionOpen ? null : routeRowThreadKey,
-    activeDiscussionKey,
     departingThreadKey,
     folderGroups: boringSidebarEnabled
       ? scopedProjectGroups.length === 0
@@ -2600,10 +2606,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         activeThreads.length === 0 || (activeSection === "active" && activeThreads.length === 1),
       ) +
       Number(
-        renderedSettledThreads.length + renderedEndedDiscussions.length === 0 ||
-          (activeSection === "settled" &&
-            renderedSettledThreads.length === 1 &&
-            renderedEndedDiscussions.length === 0),
+        renderedSettledThreads.length === 0 ||
+          (activeSection === "settled" && renderedSettledThreads.length === 1),
       );
     setDragState({
       activeKey,
@@ -2629,16 +2633,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         event.activatorEvent instanceof PointerEvent ? event.activatorEvent.clientY : null,
     });
   };
-  const totalSettledCount = settledCount + endedDiscussions.length;
   const hasProjectFolders = projectFolders !== null && projectFolders.length > 0;
   // Subscribe to draft content only when an otherwise empty sidebar could toggle its empty state.
   const canShowEmptyState =
     !isSearchingThreads &&
+    effectiveSidebarViewTab === "sessions" &&
     !hasProjectFolders &&
-    activeDiscussions.length === 0 &&
     pinnedThreads.length + activeThreads.length + workingThreads.length + snoozedThreads.length ===
       0 &&
-    (totalSettledCount === 0 || scopedProjectGroups.length > 0);
+    (settledCount === 0 || scopedProjectGroups.length > 0);
   const showEmptyState = useComposerDraftStore(
     (store) =>
       canShowEmptyState &&
@@ -2688,7 +2691,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       !hasProjectFolders &&
       pinnedThreads.length +
         activeThreads.length +
-        visibleDiscussions.length +
         workingThreads.length +
         snoozedThreads.length +
         settledCount ===
@@ -2756,25 +2758,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     projectFolders
       ?.map(
         (folder) =>
-          `${folder.group.projectKey}:${folder.canShowLess}:${folder.entries
-            .map((entry) =>
-              entry.kind === "thread"
-                ? threadShellKey(entry.thread)
-                : sidebarDiscussionKey(entry.discussion.environmentId, entry.discussion.run.runId),
-            )
+          `${folder.group.projectKey}:${folder.canShowLess}:${folder.threads
+            .map(threadShellKey)
             .join(",")}`,
       )
-      .join("\n") ??
-      activeDiscussions
-        .map((discussion) => sidebarDiscussionKey(discussion.environmentId, discussion.run.runId))
-        .join(","),
-    renderedEndedDiscussions
-      .map((discussion) => sidebarDiscussionKey(discussion.environmentId, discussion.run.runId))
-      .join(","),
+      .join("\n") ?? "",
     draftIds.join("\n"),
   ].join("\0");
-  const listMotionAnimate =
-    dragState === null && sidebarListItems.length + draftIds.length + visibleDiscussions.length > 0;
+  const listMotionAnimate = dragState === null && sidebarListItems.length + draftIds.length > 0;
   // Cache on both fields so layout-key changes trigger the effect even when animate is unchanged.
   const listMotionPass = { layoutKey: listMotionLayoutKey, animate: listMotionAnimate };
   const shelfLayoutKey = [
@@ -4006,10 +3997,98 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                   </Button>
                 </div>
               ) : null}
+              {showDiscussionsTab && !isSearchingThreads ? (
+                <div
+                  role="tablist"
+                  aria-label={gt`Sidebar view`}
+                  className={cn(
+                    "mx-2.5 mb-1.5 grid shrink-0 grid-cols-2 gap-1 rounded-lg bg-muted/40 p-0.5",
+                    isPeekingGlobal && "mt-2",
+                  )}
+                >
+                  <button
+                    id="sidebar-view-tab-sessions"
+                    type="button"
+                    role="tab"
+                    aria-selected={effectiveSidebarViewTab === "sessions"}
+                    aria-controls="sidebar-view-panel-sessions"
+                    data-testid="sidebar-tab-sessions"
+                    onClick={() => {
+                      setSidebarViewTab("sessions");
+                      scrollSidebarToTop(sidebarContentRef.current);
+                    }}
+                    className={cn(
+                      "flex min-w-0 cursor-pointer items-center justify-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                      effectiveSidebarViewTab === "sessions"
+                        ? "bg-background text-foreground shadow-2xs"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    <span className="truncate">
+                      <T context="sidebar view tab">Sessions</T>
+                    </span>
+                  </button>
+                  <button
+                    id="sidebar-view-tab-discussions"
+                    type="button"
+                    role="tab"
+                    aria-selected={effectiveSidebarViewTab === "discussions"}
+                    aria-controls="sidebar-view-panel-discussions"
+                    data-testid="sidebar-tab-discussions"
+                    onClick={() => {
+                      clearSelection();
+                      setSidebarViewTab("discussions");
+                      scrollSidebarToTop(sidebarContentRef.current);
+                    }}
+                    className={cn(
+                      "flex min-w-0 cursor-pointer items-center justify-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                      effectiveSidebarViewTab === "discussions"
+                        ? "bg-background text-foreground shadow-2xs"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    <span className="truncate">
+                      <T context="sidebar view tab">Discussions</T>
+                    </span>
+                    {activeDiscussions.length > 0 ? (
+                      <span
+                        data-testid="sidebar-discussions-active-count"
+                        className="shrink-0 rounded bg-muted/80 px-1 py-px text-3xs font-medium tabular-nums text-foreground/80"
+                      >
+                        {activeDiscussions.length}
+                      </span>
+                    ) : null}
+                    {hasRunningDiscussion ? (
+                      <span
+                        data-testid="sidebar-discussions-running-dot"
+                        className="size-1.5 shrink-0 rounded-full bg-info"
+                        aria-hidden="true"
+                      />
+                    ) : null}
+                  </button>
+                </div>
+              ) : null}
             </>
           }
         >
-          <SidebarGroup className="flex-1" role="presentation">
+          <SidebarGroup
+            className="flex-1"
+            id={
+              showDiscussionsTab && !isSearchingThreads && effectiveSidebarViewTab === "sessions"
+                ? "sidebar-view-panel-sessions"
+                : undefined
+            }
+            role={
+              showDiscussionsTab && !isSearchingThreads && effectiveSidebarViewTab === "sessions"
+                ? "tabpanel"
+                : "presentation"
+            }
+            aria-labelledby={
+              showDiscussionsTab && !isSearchingThreads && effectiveSidebarViewTab === "sessions"
+                ? "sidebar-view-tab-sessions"
+                : undefined
+            }
+          >
             {isSearchingThreads ? (
               sidebarSearchResults.length > 0 ? (
                 <DndContext
@@ -4143,7 +4222,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 ) : scopedProjectGroups.length > 0 ? (
                   <>
                     <span>
-                      {totalSettledCount > 0
+                      {settledCount > 0
                         ? scopedProjectGroups.length > 1
                           ? gt`No active threads in these projects`
                           : gt`No active threads in ${{ project: scopedProjectGroups[0]!.displayName }}`
@@ -4164,7 +4243,30 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 )}
               </div>
             ) : null}
-            {!isSearchingThreads ? (
+            {!isSearchingThreads && effectiveSidebarViewTab === "discussions" ? (
+              <SidebarDiscussionsPanel
+                activeDiscussions={activeDiscussions}
+                endedDiscussions={endedDiscussions}
+                unfilteredDiscussionCount={knownDiscussions.length}
+                activeDiscussionKey={activeDiscussionKey}
+                endingDiscussionKeys={endingDiscussionKeys}
+                eligibleProjects={eligibleDiscussionProjects}
+                showEnvironmentLabels={showProjectEnvironments || environmentLabelById.size > 1}
+                scopedProjectGroups={scopedProjectGroups}
+                projectByKey={projectByKey}
+                projectIconFallbacksByKey={projectIconFallbacksByKey}
+                projectDisplayNameByKey={projectDisplayNameByKey}
+                environmentLabelById={environmentLabelById}
+                environmentMachineById={environmentMachineById}
+                revealActiveRow={revealActiveRow}
+                onNewDiscussion={(projectRef) => openDiscussionInProject(projectRef, null)}
+                onOpenDiscussion={openDiscussionItem}
+                onEndDiscussion={endDiscussion}
+                onDiscussionContextMenu={handleDiscussionContextMenu}
+                onShowAllProjects={() => setProjectScopeKeys([])}
+              />
+            ) : null}
+            {!isSearchingThreads && effectiveSidebarViewTab === "sessions" ? (
               <DndContext
                 sensors={dndSensors}
                 autoScroll={isContextDrag ? false : SIDEBAR_AUTO_SCROLL}
@@ -4359,44 +4461,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           />
                         );
                       };
-                      const renderDiscussionRow = (
-                        discussion: SidebarDiscussionItem,
-                        options?: {
-                          readonly variant?: "card" | "slim" | "folder" | "folder-multiline";
-                          readonly navigationParent?: string;
-                        },
-                      ) => {
-                        const discussionKey = sidebarDiscussionKey(
-                          discussion.environmentId,
-                          discussion.run.runId,
-                        );
-                        const projectKey =
-                          `${discussion.environmentId}:${discussion.projectId}` as const;
-                        const isActive = activeDiscussionKey === discussionKey;
-                        return (
-                          <SidebarDiscussionRow
-                            key={discussionKey}
-                            discussion={discussion}
-                            variant={options?.variant ?? "card"}
-                            navigationParent={options?.navigationParent}
-                            isActive={isActive}
-                            isEnding={endingDiscussionKeys.has(discussionKey)}
-                            revealRef={isActive ? revealActiveRow : undefined}
-                            project={projectByKey.get(projectKey) ?? null}
-                            projectIconFallbacks={projectIconFallbacksByKey.get(projectKey)}
-                            projectDisplayName={projectDisplayNameByKey.get(projectKey) ?? null}
-                            environmentLabel={
-                              environmentLabelById.get(discussion.environmentId) ?? null
-                            }
-                            environmentMachine={
-                              environmentMachineById.get(discussion.environmentId) ?? "server"
-                            }
-                            onOpen={openDiscussionItem}
-                            onEnd={endDiscussion}
-                            onContextMenu={handleDiscussionContextMenu}
-                          />
-                        );
-                      };
                       const from =
                         isContextDrag || draggedOutline ? null : (dragState?.activeSection ?? null);
                       const items: ReactNode[] = [
@@ -4415,34 +4479,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           onDraftContextMenu={handleDraftContextMenu}
                         />,
                       ];
-                      let flatDiscussionCursor = 0;
-                      let inFlatActiveSection = false;
-                      const flushFlatDiscussions = () => {
-                        if (!inFlatActiveSection) return;
-                        while (flatDiscussionCursor < activeDiscussions.length) {
-                          items.push(renderDiscussionRow(activeDiscussions[flatDiscussionCursor]!));
-                          flatDiscussionCursor += 1;
-                        }
-                        inFlatActiveSection = false;
-                      };
-                      let settledDiscussionCursor = 0;
-                      let inSettledSection = false;
-                      const flushSettledDiscussions = () => {
-                        if (!inSettledSection) return;
-                        while (settledDiscussionCursor < renderedEndedDiscussions.length) {
-                          items.push(
-                            renderDiscussionRow(
-                              renderedEndedDiscussions[settledDiscussionCursor]!,
-                              {
-                                variant: "slim",
-                                navigationParent: "shelf:settled",
-                              },
-                            ),
-                          );
-                          settledDiscussionCursor += 1;
-                        }
-                        inSettledSection = false;
-                      };
                       for (const item of sidebarListItems) {
                         if (item.kind === "group") {
                           const outline = groupOutlines.get(item.key);
@@ -4541,46 +4577,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           if (projectFolders !== null && item.section === "active") continue;
                           if (!item.hidden) {
                             const thread = threadByKey.get(item.key)!;
-                            if (inFlatActiveSection && item.section === "active" && !item.group) {
-                              const threadMs = getThreadSortTimestamp(thread, "updated_at");
-                              while (
-                                flatDiscussionCursor < activeDiscussions.length &&
-                                discussionSortTimestampMs(
-                                  activeDiscussions[flatDiscussionCursor]!.run,
-                                ) >= threadMs
-                              ) {
-                                items.push(
-                                  renderDiscussionRow(activeDiscussions[flatDiscussionCursor]!),
-                                );
-                                flatDiscussionCursor += 1;
-                              }
-                            }
-                            if (inSettledSection && item.section === "settled" && !item.group) {
-                              const settledTimestamp = resolveSettledThreadTimestamp(thread);
-                              const parsedSettledMs = settledTimestamp
-                                ? Date.parse(settledTimestamp)
-                                : Number.NaN;
-                              const settledMs = Number.isFinite(parsedSettledMs)
-                                ? parsedSettledMs
-                                : 0;
-                              while (
-                                settledDiscussionCursor < renderedEndedDiscussions.length &&
-                                discussionSortTimestampMs(
-                                  renderedEndedDiscussions[settledDiscussionCursor]!.run,
-                                ) >= settledMs
-                              ) {
-                                items.push(
-                                  renderDiscussionRow(
-                                    renderedEndedDiscussions[settledDiscussionCursor]!,
-                                    {
-                                      variant: "slim",
-                                      navigationParent: "shelf:settled",
-                                    },
-                                  ),
-                                );
-                                settledDiscussionCursor += 1;
-                              }
-                            }
                             items.push(renderThreadRow(thread, item.section));
                           }
                           continue;
@@ -4598,7 +4594,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 collapsed={folder.collapsed}
                                 hiddenThreads={folder.hiddenThreads}
                                 hiddenCount={folder.hiddenCount}
-                                hasHiddenRunningDiscussion={folder.hasHiddenRunningDiscussion}
                                 onDragProject={
                                   manualProjectOrder ? setDraggedProjectKey : undefined
                                 }
@@ -4612,17 +4607,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 onContextMenu={handleProjectFolderContextMenu}
                               />,
                             );
-                            for (const entry of folder.entries) {
-                              if (entry.kind === "thread") {
-                                items.push(renderThreadRow(entry.thread, "active", folderRow));
-                              } else {
-                                items.push(
-                                  renderDiscussionRow(entry.discussion, {
-                                    variant: folderRowsMultiline ? "folder-multiline" : "folder",
-                                    navigationParent: folderRow,
-                                  }),
-                                );
-                              }
+                            for (const thread of folder.threads) {
+                              items.push(renderThreadRow(thread, "active", folderRow));
                             }
                             if (showMore || folder.canShowLess) {
                               items.push(
@@ -4659,13 +4645,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           }
                           continue;
                         }
-                        if (
-                          item.marker === "working-header" ||
-                          item.marker === "snoozed-header" ||
-                          item.marker === "settled-header"
-                        ) {
-                          flushFlatDiscussions();
-                        }
                         switch (item.marker) {
                           case "pinned-header":
                             items.push(
@@ -4690,7 +4669,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             );
                             break;
                           case "active-placeholder":
-                            inFlatActiveSection = projectFolders === null;
                             items.push(
                               <SidebarSectionPlaceholder
                                 key="active-placeholder"
@@ -4747,7 +4725,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                   workingThreads.length + snoozedThreads.length === 0 && "mt-auto",
                                 )}
                                 label={gt({ context: "sidebar section" })`Settled`}
-                                count={totalSettledCount}
+                                count={settledCount}
                                 dragging={from !== null}
                                 isDropTarget={dragTargetSection === "settled"}
                                 toggle={{
@@ -4758,7 +4736,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             );
                             break;
                           case "settled-placeholder":
-                            inSettledSection = true;
                             items.push(
                               <SidebarSectionPlaceholder
                                 key="settled-placeholder"
@@ -4766,12 +4743,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 label={gt({ context: "sidebar section" })`Settled`}
                                 showHint={
                                   from !== null &&
-                                  (renderedSettledThreads.length +
-                                    renderedEndedDiscussions.length ===
-                                    0 ||
+                                  (renderedSettledThreads.length === 0 ||
                                     (from === "settled" &&
                                       renderedSettledThreads.length === 1 &&
-                                      renderedEndedDiscussions.length === 0 &&
                                       dragTargetSection !== null &&
                                       dragTargetSection !== "settled"))
                                 }
@@ -4781,8 +4755,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             break;
                         }
                       }
-                      flushFlatDiscussions();
-                      flushSettledDiscussions();
                       return items;
                     })()}
                     {settledShelfExpanded && hiddenSettledCount > 0 ? (

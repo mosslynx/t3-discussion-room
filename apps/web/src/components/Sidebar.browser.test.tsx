@@ -17,6 +17,9 @@ import * as shelfHooks from "../state/olderSettledShelf";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   DEFAULT_CLIENT_SETTINGS,
+  DEFAULT_SERVER_SETTINGS,
+  DISCUSSION_WORKFLOW,
+  discussionProjectTag,
   EnvironmentId,
   IssueTrackerKind,
   ProjectId,
@@ -24,6 +27,7 @@ import {
   RunId,
   ThreadId,
   type ScopedThreadRef,
+  type WorkflowRun,
 } from "@t3tools/contracts";
 import { resolveSidebarRowLayout } from "./sidebar/sidebarRowLayout";
 import { isMacPlatform } from "@t3tools/shared/keybindings";
@@ -36,29 +40,33 @@ import { act, fakeTimers, render, stubGlobal } from "../../test/render";
 import { openCommandPalette } from "../commandPaletteBus";
 import { DraftId, useComposerDraftStore } from "../composerDraftStore";
 import { makeThreadFixture } from "../test-fixtures";
-import { useHandleNewThread } from "../hooks/useHandleNewThread";
+import { createNewThreadHandler, useHandleNewThread } from "../hooks/useHandleNewThread";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { __setClientSettingsForTests, getClientSettings } from "../hooks/useSettings";
 import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
 import { I18nProvider } from "../i18n/I18nProvider";
 import {
   readEnvironmentServerConfigLoaded,
+  readProjects,
   readThreadShell,
+  readThreadShells,
   useProjects,
   useQuietThreadShells,
   useServerConfigs,
 } from "../state/entities";
 import { projectFaviconUrlAtom } from "../state/assets";
-import { useEnvironmentIdentities } from "../state/environments";
+import { useConnectedEnvironmentIds, useEnvironmentIdentities } from "../state/environments";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useThreadRunningTerminalIds } from "../state/terminalSessions";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
 import { useThreadSelectionStore } from "../threadSelectionStore";
 import { useUiStateStore } from "../uiStateStore";
 import type { Project } from "../types";
+import { validateChatDiscussionSearch, type SidebarDiscussionItem } from "./chat/discussion.logic";
 import Sidebar from "./Sidebar";
 import { THREAD_JUMP_HINT_SHOW_DELAY_MS } from "./Sidebar.logic";
 import { SortableThreadRow } from "./sidebar/SidebarThreadRow";
+import { useSidebarDiscussions } from "./sidebar/useSidebarDiscussions";
 import { SharedTooltipProvider } from "./ui/shared-tooltip";
 import { SidebarProvider } from "./ui/sidebar";
 
@@ -73,6 +81,7 @@ vi.mock("../hooks/useHandleNewThread", { spy: true });
 vi.mock("../hooks/useNowMinute", { spy: true });
 vi.mock("../hooks/useThreadRouteTarget", { spy: true });
 vi.mock("./sidebar/SidebarThreadRow", { spy: true });
+vi.mock("./sidebar/useSidebarDiscussions", { spy: true });
 vi.mock("../state/session", { spy: true });
 vi.mock("../state/use-orchestration-command", { spy: true });
 vi.mock("../localApi", { spy: true });
@@ -1449,5 +1458,464 @@ describe("sidebar thread hover card", () => {
         (element) => element.textContent === machineName,
       );
     await expect.poll(() => cardLine()?.getAttribute("dir")).toBe("rtl");
+  });
+});
+
+function discussionItem(
+  projectId: ProjectId,
+  overrides: Partial<WorkflowRun> & { readonly runId: string; readonly title: string },
+  environmentId: EnvironmentId = EnvironmentId.make("local"),
+): SidebarDiscussionItem {
+  return {
+    environmentId,
+    projectId,
+    run: {
+      workflow: DISCUSSION_WORKFLOW,
+      version: 1,
+      status: "waiting",
+      detail: null,
+      result: null,
+      pauses: 0,
+      retired: false,
+      resumesAt: null,
+      parentRunId: null,
+      parentStep: null,
+      tags: [discussionProjectTag(projectId)],
+      startedAt: "2026-06-01T10:00:00.000Z",
+      updatedAt: "2026-06-01T10:00:00.000Z",
+      endedAt: null,
+      ...overrides,
+    },
+  };
+}
+
+function workflowsServerConfig(
+  environmentId: EnvironmentId,
+  workflowsEnabled: boolean,
+): EnvironmentServerConfig {
+  return {
+    environment: { environmentId },
+    settings: { ...DEFAULT_SERVER_SETTINGS, workflowsEnabled },
+  } as unknown as EnvironmentServerConfig;
+}
+
+describe("sidebar discussions tab and cross-project navigation", () => {
+  it("hides the Sessions | Discussions switcher when workflows are disabled and no discussions exist", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+
+    const serverProject = project("server");
+    const serverThread = makeThreadFixture({
+      environmentId: serverProject.environmentId,
+      id: ThreadId.make("thread-plain"),
+      projectId: serverProject.id,
+      title: "Plain 1-on-1 thread",
+    });
+
+    vi.mocked(useProjects).mockReturnValue([serverProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([serverThread]);
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([serverProject.environmentId]);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([
+        [serverProject.environmentId, workflowsServerConfig(serverProject.environmentId, false)],
+      ]),
+    );
+    vi.mocked(useSidebarDiscussions).mockReturnValue([]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: scopeProjectRef(serverProject.environmentId, serverProject.id),
+      defaultProjectFallbackReady: true,
+      handleNewThread: vi.fn().mockResolvedValue(null),
+      routeDraftId: null,
+      routeThreadRef: null,
+    });
+    stack.defer(() => {
+      vi.mocked(useConnectedEnvironmentIds).mockRestore();
+      vi.mocked(useServerConfigs).mockRestore();
+      vi.mocked(useSidebarDiscussions).mockRestore();
+    });
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+
+    await expect.element(screen.getByText("Plain 1-on-1 thread").first()).toBeVisible();
+    await expect.element(screen.getByTestId("sidebar-tab-sessions")).not.toBeInTheDocument();
+    await expect.element(screen.getByTestId("sidebar-tab-discussions")).not.toBeInTheDocument();
+  });
+
+  it("separates Sessions from Discussions, renders active/ended shelves, badges, and + New discussion flows", async () => {
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+    const previousScopeKeys = useUiStateStore.getState().sidebarProjectScopeKeys;
+    useUiStateStore.getState().setSidebarProjectScopeKeys([]);
+    stack.defer(() => useUiStateStore.getState().setSidebarProjectScopeKeys(previousScopeKeys));
+
+    const envId = EnvironmentId.make("local");
+    const serverProject = project("server");
+    const gameProject = project("game");
+    const scratchProject: Project = { ...project("scratch"), isScratch: true };
+    const archivedProject: Project = {
+      ...project("archived"),
+      archivedAt: "2026-05-01T00:00:00.000Z",
+    };
+
+    const activeThread = makeThreadFixture({
+      environmentId: envId,
+      id: ThreadId.make("thread-active"),
+      projectId: serverProject.id,
+      title: "Server API refactor",
+    });
+    const settledThread = makeThreadFixture({
+      environmentId: envId,
+      id: ThreadId.make("thread-settled"),
+      projectId: serverProject.id,
+      title: "Settled migration",
+      settledOverride: "settled",
+    });
+
+    const runningDiscussion = discussionItem(gameProject.id, {
+      runId: "run-active-game",
+      title: "Architecture review for game engine",
+      status: "running",
+      updatedAt: "2026-06-01T12:00:00.000Z",
+    });
+    const endedDiscussion = discussionItem(gameProject.id, {
+      runId: "run-ended-game",
+      title: "Ended shader brainstorm",
+      status: "completed",
+      updatedAt: "2026-06-01T09:00:00.000Z",
+      endedAt: "2026-06-01T09:00:00.000Z",
+    });
+
+    const startThread = vi.fn().mockResolvedValue(null);
+    const activeThreadRef = scopeThreadRef(envId, activeThread.id);
+
+    vi.mocked(useProjects).mockReturnValue([
+      serverProject,
+      gameProject,
+      scratchProject,
+      archivedProject,
+    ]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([activeThread, settledThread]);
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([envId]);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([[envId, workflowsServerConfig(envId, true)]]),
+    );
+    vi.mocked(useSidebarDiscussions).mockReturnValue([runningDiscussion, endedDiscussion]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef: activeThreadRef });
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread,
+      defaultProjectRef: scopeProjectRef(envId, serverProject.id),
+      defaultProjectFallbackReady: true,
+      handleNewThread: startThread,
+      routeDraftId: null,
+      routeThreadRef: activeThreadRef,
+    });
+    stack.defer(() => {
+      vi.mocked(useConnectedEnvironmentIds).mockRestore();
+      vi.mocked(useServerConfigs).mockRestore();
+      vi.mocked(useSidebarDiscussions).mockRestore();
+    });
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+
+    // Default Sessions tab: pure threads, zero discussion rows, running dot + count visible on Discussions tab.
+    const sessionsTab = screen.getByTestId("sidebar-tab-sessions");
+    const discussionsTab = screen.getByTestId("sidebar-tab-discussions");
+    await expect.element(sessionsTab).toHaveAttribute("aria-selected", "true");
+    await expect.element(discussionsTab).toHaveAttribute("aria-selected", "false");
+    await expect
+      .element(screen.getByTestId("sidebar-discussions-active-count"))
+      .toHaveTextContent("1");
+    await expect.element(screen.getByTestId("sidebar-discussions-running-dot")).toBeVisible();
+    await expect.element(screen.getByText("Server API refactor").first()).toBeVisible();
+    await expect.element(screen.getByTestId("sidebar-discussion-row")).not.toBeInTheDocument();
+    // Settled shelf badge counts only settled threads (1), excluding ended discussions.
+    await expect.element(screen.getByRole("button", { name: /^Settled\s*1$/ })).toBeVisible();
+
+    // Switch to Discussions tab: active discussion card, collapsed Ended shelf, multi-project + New discussion menu.
+    await userEvent.click(discussionsTab);
+    await expect.element(discussionsTab).toHaveAttribute("aria-selected", "true");
+    await expect.element(screen.getByTestId("sidebar-discussions-panel")).toBeVisible();
+    await expect.element(screen.getByText("Server API refactor")).not.toBeInTheDocument();
+    await expect.element(screen.getByText("Architecture review for game engine")).toBeVisible();
+    await expect.element(screen.getByText("Ended shader brainstorm")).not.toBeInTheDocument();
+
+    const endedToggle = screen.getByTestId("sidebar-ended-discussions-toggle");
+    await expect.element(endedToggle).toHaveAttribute("aria-expanded", "false");
+    await expect.element(screen.getByRole("button", { name: /^Ended\s*1$/ })).toBeVisible();
+    await userEvent.click(endedToggle);
+    await expect.element(endedToggle).toHaveAttribute("aria-expanded", "true");
+    await expect.element(screen.getByText("Ended shader brainstorm")).toBeVisible();
+
+    // Multi-project + New discussion opens a menu sorted with currently viewed project first (excluding scratch & archived).
+    await userEvent.click(screen.getByTestId("sidebar-new-discussion-button"));
+    const menu = page.getByTestId("sidebar-new-discussion-project-menu");
+    await expect.element(menu).toBeVisible();
+    const optionTexts = Array.from(
+      document.querySelectorAll(
+        '[data-testid="sidebar-new-discussion-project-option"] [data-slot="menu-item-label"]',
+      ),
+    ).map((node) => node.textContent?.trim());
+    expect(optionTexts).toEqual(["server", "game"]);
+
+    await userEvent.click(page.getByRole("menuitem", { name: "game" }));
+    await vi.waitFor(() => {
+      expect(startThread).toHaveBeenCalledExactlyOnceWith(scopeProjectRef(envId, gameProject.id), {
+        search: { discussion: "new" },
+      });
+    });
+
+    // Folder mode (boringSidebarEnabled) in Sessions also renders pure threads without discussions.
+    await userEvent.click(sessionsTab);
+    await act(() => {
+      __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+    });
+    await expect.element(screen.getByText("Server API refactor").first()).toBeVisible();
+    await expect.element(screen.getByTestId("sidebar-discussion-row")).not.toBeInTheDocument();
+  });
+
+  it("launches a new discussion directly without a menu when exactly one project is eligible", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+
+    const envId = EnvironmentId.make("local");
+    const soloProject = project("solo");
+    const scratchProject: Project = { ...project("scratch"), isScratch: true };
+    const startThread = vi.fn().mockResolvedValue(null);
+
+    vi.mocked(useProjects).mockReturnValue([soloProject, scratchProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([]);
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([envId]);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([[envId, workflowsServerConfig(envId, true)]]),
+    );
+    vi.mocked(useSidebarDiscussions).mockReturnValue([]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: scopeProjectRef(envId, soloProject.id),
+      defaultProjectFallbackReady: true,
+      handleNewThread: startThread,
+      routeDraftId: null,
+      routeThreadRef: null,
+    });
+    stack.defer(() => {
+      vi.mocked(useConnectedEnvironmentIds).mockRestore();
+      vi.mocked(useServerConfigs).mockRestore();
+      vi.mocked(useSidebarDiscussions).mockRestore();
+    });
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+
+    await userEvent.click(screen.getByTestId("sidebar-tab-discussions"));
+    await expect.element(screen.getByText("No active discussions")).toBeVisible();
+    await userEvent.click(screen.getByTestId("sidebar-new-discussion-button"));
+    await expect
+      .element(page.getByTestId("sidebar-new-discussion-project-menu"))
+      .not.toBeInTheDocument();
+    await vi.waitFor(() => {
+      expect(startThread).toHaveBeenCalledExactlyOnceWith(scopeProjectRef(envId, soloProject.id), {
+        search: { discussion: "new" },
+      });
+    });
+  });
+
+  it("navigates cross-project from a server thread in project A into a project B discussion in one click", async () => {
+    using stack = new DisposableStack();
+    const initialDraftState = useComposerDraftStore.getState();
+    stack.defer(() => useComposerDraftStore.setState(initialDraftState, true));
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+
+    const envId = EnvironmentId.make("local");
+    const serverProject = project("server");
+    const gameProject = project("game");
+    const serverThread = makeThreadFixture({
+      environmentId: envId,
+      id: ThreadId.make("thread-server-1"),
+      projectId: serverProject.id,
+      title: "New thread",
+    });
+    const serverThreadRef = scopeThreadRef(envId, serverThread.id);
+    const gameDiscussion = discussionItem(gameProject.id, {
+      runId: "run-game-cross",
+      title: "请你们看一下这个项目",
+      status: "waiting",
+      updatedAt: "2026-06-01T12:00:00.000Z",
+    });
+
+    vi.mocked(useProjects).mockReturnValue([serverProject, gameProject]);
+    vi.mocked(readProjects).mockReturnValue([serverProject, gameProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([serverThread]);
+    vi.mocked(readThreadShells).mockReturnValue([serverThread]);
+    vi.mocked(readThreadShell).mockImplementation((ref) =>
+      ref.environmentId === envId && ref.threadId === serverThread.id ? serverThread : null,
+    );
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([envId]);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([[envId, workflowsServerConfig(envId, true)]]),
+    );
+    vi.mocked(useSidebarDiscussions).mockReturnValue([gameDiscussion]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef: serverThreadRef });
+    stack.defer(() => {
+      vi.mocked(readProjects).mockRestore();
+      vi.mocked(readThreadShells).mockRestore();
+      vi.mocked(readThreadShell).mockRestore();
+      vi.mocked(useConnectedEnvironmentIds).mockRestore();
+      vi.mocked(useServerConfigs).mockRestore();
+      vi.mocked(useSidebarDiscussions).mockRestore();
+    });
+
+    const root = createRootRoute({
+      component: () => (
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      ),
+    });
+    const router = createRouter({
+      routeTree: root.addChildren([
+        createRoute({ getParentRoute: () => root, path: "/" }),
+        createRoute({
+          getParentRoute: () => root,
+          path: "/$environmentId/$threadId",
+          validateSearch: validateChatDiscussionSearch,
+        }),
+        createRoute({
+          getParentRoute: () => root,
+          path: "/draft/$draftId",
+          validateSearch: validateChatDiscussionSearch,
+        }),
+      ]),
+      history: createMemoryHistory({ initialEntries: [`/${envId}/${serverThread.id}`] }),
+      disableGlobalCatchBoundary: true,
+    });
+    const navigateSpy = vi.spyOn(router, "navigate");
+    const realNewThreadHandler = createNewThreadHandler(router);
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: serverThread,
+      defaultProjectRef: scopeProjectRef(envId, serverProject.id),
+      defaultProjectFallbackReady: true,
+      handleNewThread: realNewThreadHandler,
+      routeDraftId: null,
+      routeThreadRef: serverThreadRef,
+    });
+
+    await using screen = await render(
+      <I18nProvider>
+        <RouterProvider router={router} />
+      </I18nProvider>,
+      { router: false, locale: false },
+    );
+
+    await expect.element(screen.getByTestId("sidebar-tab-discussions")).toBeVisible();
+    await userEvent.click(screen.getByTestId("sidebar-tab-discussions"));
+
+    const discussionRow = screen.getByTestId("sidebar-discussion-row");
+    await expect.element(discussionRow).toBeVisible();
+    await userEvent.click(discussionRow);
+
+    await vi.waitFor(() => {
+      expect(router.state.location.pathname).toMatch(/^\/draft\/.+/);
+      expect(router.state.location.search).toEqual({ discussion: "run-game-cross" });
+    });
+    // Single atomic navigation straight to /draft/$draftId?discussion=run-game-cross (no double navigate).
+    expect(navigateSpy).toHaveBeenCalledOnce();
+    const landedDraftId = decodeURIComponent(router.state.location.pathname.replace("/draft/", ""));
+    const landedSession = useComposerDraftStore
+      .getState()
+      .getDraftSession(landedDraftId as DraftId);
+    expect(landedSession?.projectId).toBe(gameProject.id);
+    expect(landedSession?.environmentId).toBe(envId);
+  });
+
+  it("merges threads and discussions in global search regardless of active sidebar tab", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+
+    const envId = EnvironmentId.make("local");
+    const serverProject = project("server");
+    const gameProject = project("game");
+    const matchingThread = makeThreadFixture({
+      environmentId: envId,
+      id: ThreadId.make("thread-alpha"),
+      projectId: serverProject.id,
+      title: "Alpha sync thread",
+    });
+    const matchingDiscussion = discussionItem(gameProject.id, {
+      runId: "run-alpha",
+      title: "Alpha architecture discussion",
+      status: "waiting",
+      updatedAt: "2026-06-01T12:00:00.000Z",
+    });
+
+    vi.mocked(useProjects).mockReturnValue([serverProject, gameProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([matchingThread]);
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([envId]);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([[envId, workflowsServerConfig(envId, true)]]),
+    );
+    vi.mocked(useSidebarDiscussions).mockReturnValue([matchingDiscussion]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: scopeProjectRef(envId, serverProject.id),
+      defaultProjectFallbackReady: true,
+      handleNewThread: vi.fn().mockResolvedValue(null),
+      routeDraftId: null,
+      routeThreadRef: null,
+    });
+    stack.defer(() => {
+      vi.mocked(useConnectedEnvironmentIds).mockRestore();
+      vi.mocked(useServerConfigs).mockRestore();
+      vi.mocked(useSidebarDiscussions).mockRestore();
+    });
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+
+    // Switch to Discussions tab first, then search — both threads and discussions must appear.
+    await userEvent.click(screen.getByTestId("sidebar-tab-discussions"));
+    const searchInput = screen.getByRole("combobox", { name: "Search threads" });
+    await userEvent.fill(searchInput, "Alpha");
+
+    await expect.element(screen.getByTestId("sidebar-tab-sessions")).not.toBeInTheDocument();
+    const results = screen.getByRole("listbox", { name: "Thread search results" });
+    await expect.element(results.getByText("Alpha sync thread")).toBeVisible();
+    await expect.element(results.getByText("Alpha architecture discussion")).toBeVisible();
   });
 });

@@ -340,6 +340,58 @@ describe("useNewThreadHandler", () => {
       "Read the playbook. ",
     );
   });
+
+  it("passes search params atomically when creating or reusing a draft for a discussion", async () => {
+    testState.reset(null);
+    const projectRef = { environmentId: "environment-ssh", projectId: "project-remote" } as never;
+
+    const created = await useNewThreadHandler()(projectRef, {
+      search: { discussion: "run-cross-project" },
+    });
+
+    expect(created?.draftId).toBe("draft-delayed");
+    expect(testState.router.navigate).toHaveBeenCalledExactlyOnceWith({
+      to: "/draft/$draftId",
+      params: { draftId: "draft-delayed" },
+      search: { discussion: "run-cross-project" },
+      replace: false,
+    });
+
+    testState.reset({
+      draftId: "draft-existing",
+      environmentId: "environment-ssh",
+      promotedTo: null,
+      threadId: "thread-existing",
+    });
+    testState.openEmptyDraft("draft-existing");
+
+    const reused = await useNewThreadHandler()(projectRef, {
+      search: { discussion: "run-reused" },
+    });
+
+    expect(reused?.draftId).toBe("draft-existing");
+    expect(testState.router.navigate).toHaveBeenCalledExactlyOnceWith({
+      to: "/draft/$draftId",
+      params: { draftId: "draft-existing" },
+      search: { discussion: "run-reused" },
+      replace: false,
+    });
+
+    testState.reset(null);
+    testState.openEmptyDraft("draft-open");
+
+    const activeReused = await useNewThreadHandler()(projectRef, {
+      search: { discussion: "run-active-draft" },
+    });
+
+    expect(activeReused?.draftId).toBe("draft-open");
+    expect(testState.router.navigate).toHaveBeenCalledExactlyOnceWith({
+      to: "/draft/$draftId",
+      params: { draftId: "draft-open" },
+      search: { discussion: "run-active-draft" },
+      replace: false,
+    });
+  });
 });
 
 describe("useNewThreadHandler with a thread group", () => {

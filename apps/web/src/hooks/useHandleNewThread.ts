@@ -60,6 +60,7 @@ import { useThreadRouteTarget } from "./useThreadRouteTarget";
 import { readUnloadedThreadCount } from "../state/olderSettledShelf";
 import { resolveProjectDefaultProviderModelSelection } from "../providerInstances";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
+import type { ChatDiscussionSearch } from "../components/chat/discussion.logic";
 
 export const LAST_USED_PROJECT_STORAGE_KEY = "t3code:last-used-project:v1";
 export const lastUsedProjectKeySchema = Schema.NullOr(Schema.String);
@@ -119,6 +120,8 @@ export function createNewThreadHandler(router: AnyRouter) {
        * never the project's ordinary draft, and an ordinary call never opens or changes it.
        */
       group?: ThreadGroup;
+      /** Optional search params (such as `{ discussion }`) applied atomically on navigation. */
+      search?: ChatDiscussionSearch;
     },
   ): Promise<{ draftId: DraftId; threadId: ThreadId } | null> => {
     const projects = readProjects();
@@ -363,6 +366,7 @@ export function createNewThreadHandler(router: AnyRouter) {
         applyProjectFile?.(emptyStoredDraftThread.draftId);
         const routeTargetAfterWrites = getCurrentRouteTarget();
         if (
+          options?.search === undefined &&
           routeTargetAfterWrites?.kind === "draft" &&
           routeTargetAfterWrites.draftId === emptyStoredDraftThread.draftId
         ) {
@@ -371,6 +375,7 @@ export function createNewThreadHandler(router: AnyRouter) {
         await router.navigate({
           to: "/draft/$draftId",
           params: { draftId: emptyStoredDraftThread.draftId },
+          ...(options?.search !== undefined ? { search: options.search } : {}),
           replace: options?.replace ?? false,
         });
         return opened;
@@ -402,6 +407,21 @@ export function createNewThreadHandler(router: AnyRouter) {
         ...pickExplicitWorkspaceOptions(options),
       });
       seedPrompt(currentRouteTarget.draftId);
+      const search = options?.search;
+      if (search !== undefined) {
+        return (async () => {
+          await router.navigate({
+            to: "/draft/$draftId",
+            params: { draftId: currentRouteTarget.draftId },
+            search,
+            replace: options?.replace ?? false,
+          });
+          return {
+            draftId: currentRouteTarget.draftId,
+            threadId: latestActiveDraftThread.threadId,
+          };
+        })();
+      }
       return Promise.resolve({
         draftId: currentRouteTarget.draftId,
         threadId: latestActiveDraftThread.threadId,
@@ -438,6 +458,7 @@ export function createNewThreadHandler(router: AnyRouter) {
       await router.navigate({
         to: "/draft/$draftId",
         params: { draftId },
+        ...(options?.search !== undefined ? { search: options.search } : {}),
         replace: options?.replace ?? false,
       });
       return { draftId, threadId };
