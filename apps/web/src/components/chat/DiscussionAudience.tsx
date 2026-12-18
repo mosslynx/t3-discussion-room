@@ -3,9 +3,14 @@ import { T, useGT } from "gt-react";
 import { AtSignIcon, CheckIcon, ChevronDownIcon, XIcon } from "lucide-react";
 import { useState } from "react";
 import type { ProviderInstanceEntry } from "../../providerInstances";
+import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { ComposerControl } from "./ComposerControl";
+import {
+  discussionMemberDotClass,
+  discussionMemberMentionTextClass,
+} from "./DiscussionMemberMention";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 
 export function DiscussionAudience({
@@ -35,7 +40,10 @@ export function DiscussionAudience({
   const gt = useGT();
   const [open, setOpen] = useState(false);
   const visibleIndices = allowed.filter((index) => members[index] !== undefined);
-  const names = recipients.map((index) => members[index]?.name).join(", ");
+  const selectedRecipients = recipients.filter((index) => members[index] !== undefined);
+  const isSpecificRecipients =
+    selectedRecipients.length > 0 && selectedRecipients.length < visibleIndices.length;
+  const names = selectedRecipients.map((index) => members[index]!.name).join(", ");
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger
@@ -49,11 +57,28 @@ export function DiscussionAudience({
           />
         }
       >
-        <AtSignIcon className="size-3.5" aria-hidden />
+        <AtSignIcon
+          className={cn(
+            "size-3.5",
+            isSpecificRecipients &&
+              selectedRecipients.length === 1 &&
+              discussionMemberMentionTextClass(selectedRecipients[0]!),
+          )}
+          aria-hidden
+        />
         <span className="max-w-28 truncate @md/composer-surface:max-w-36 @lg/composer-surface:max-w-44">
-          {recipients.length === visibleIndices.length && names.length > 28
-            ? gt`Everyone`
-            : names || gt`Who should respond?`}
+          {isSpecificRecipients
+            ? selectedRecipients.map((index, idx) => (
+                <span key={`${index}:${members[index]!.name}`}>
+                  {idx > 0 ? ", " : null}
+                  <span className={cn("font-medium", discussionMemberMentionTextClass(index))}>
+                    {members[index]!.name}
+                  </span>
+                </span>
+              ))
+            : recipients.length === visibleIndices.length && names.length > 28
+              ? gt`Everyone`
+              : names || gt`Who should respond?`}
         </span>
         <ChevronDownIcon className="@max-[480px]/composer-surface:hidden" aria-hidden />
       </PopoverTrigger>
@@ -79,7 +104,21 @@ export function DiscussionAudience({
                   {provider ? (
                     <ProviderInstanceIcon {...provider} className="size-4" iconClassName="size-4" />
                   ) : null}
-                  <span className="max-w-32 truncate">{name}</span>
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      "size-1.5 shrink-0 rounded-full",
+                      discussionMemberDotClass(index),
+                    )}
+                  />
+                  <span
+                    className={cn(
+                      "max-w-32 truncate font-medium",
+                      discussionMemberMentionTextClass(index),
+                    )}
+                  >
+                    {name}
+                  </span>
                 </Button>
                 <div className="flex-1" />
                 <Button

@@ -1,4 +1,8 @@
-import { discussionMembers, type DiscussionTimeline } from "@t3tools/client-runtime/discussion";
+import {
+  discussionMemberAccent,
+  discussionMembers,
+  type DiscussionTimeline,
+} from "@t3tools/client-runtime/discussion";
 import { buildHomeProjectScopes } from "@t3tools/client-runtime/state/home-project-scopes";
 import type {
   EnvironmentProject,
@@ -55,6 +59,9 @@ import {
   deriveDiscussionComposerDefaults,
   discussionContinuationTurnItems,
   discussionDestructiveStateSnapshot,
+  discussionProcessCollapsedRowKey,
+  discussionProcessFooterRowKey,
+  discussionProcessHeaderRowKey,
   discussionPromptRowKey,
   discussionReplyRowKey,
   discussionSummaryCandidateMembers,
@@ -80,6 +87,7 @@ import {
   providerDisplayNamesMap,
   queuedDiscussionFingerprint,
   reconcileComposerRoomState,
+  resolveDiscussionJumpPlan,
   resolveDiscussionRuntimeMode,
   resolveDiscussionRuntimeModeState,
   resolveFilteredProjectKeys,
@@ -101,6 +109,13 @@ import {
   resolveSavedDiscussionLineupFromStore,
   validateSavedDiscussionLineup,
 } from "./discussionPrefs";
+import {
+  createDiscussionMentionLinkCustomization,
+  discussionMemberMentionPillClasses,
+  discussionMemberMentionTextClass,
+  findDiscussionMemberIndexByName,
+  handleDiscussionMarkdownLinkPress,
+} from "./discussionMemberColors";
 import {
   isActiveDiscussionRoute,
   redirectDiscussionQueryLink,
@@ -1666,32 +1681,51 @@ describe("discussionHelpers", () => {
       }),
     ).toBe("all");
 
-    // Flattening emits prompt -> filtered replies -> summary (skipping DISCUSSION_PASS).
+    // Flattening collapses older automatic public turns by default and expands them via overrides.
     const defaultRows = buildDiscussionFeedRows({
       turns: [groupTurn, independentTurn],
       pendingMembersByTurn: { 2: new Set([2]) },
     });
     expect(defaultRows.map((row) => row.key)).toEqual([
       discussionPromptRowKey(0),
-      discussionReplyRowKey(0, "reply-0-0-0"),
-      discussionReplyRowKey(0, "reply-0-1-1"),
+      discussionProcessCollapsedRowKey(0),
       discussionSummaryRowKey(0),
       discussionPromptRowKey(2),
       discussionReplyRowKey(2, "reply-2-0-2"),
       discussionSummaryRowKey(2),
     ]);
-    expect(defaultRows[0]?.kind === "turn-prompt" && defaultRows[0].activeIndependentMember).toBe(
-      "all",
-    );
-    expect(defaultRows[2]?.kind === "reply" && defaultRows[2].isLastReplyInTurn).toBe(true);
-    expect(defaultRows[4]?.kind === "turn-prompt" && defaultRows[4].activeIndependentMember).toBe(
+    expect(defaultRows[0]?.kind === "turn-prompt" && defaultRows[0].processCollapsed).toBe(true);
+    expect(defaultRows[3]?.kind === "turn-prompt" && defaultRows[3].activeIndependentMember).toBe(
       2,
     );
-    expect(defaultRows[5]?.kind === "reply" && defaultRows[5].isLatestTurn).toBe(true);
-    expect(findFeedRowIndexByKey(defaultRows, discussionReplyRowKey(2, "reply-2-0-2"))).toBe(5);
+    expect(defaultRows[4]?.kind === "reply" && defaultRows[4].isLatestTurn).toBe(true);
+    expect(findFeedRowIndexByKey(defaultRows, discussionReplyRowKey(2, "reply-2-0-2"))).toBe(4);
     expect(findFeedRowIndexByKey(defaultRows, "reply:99:missing")).toBe(-1);
 
-    // Toggling Independent round to "all" stacks all 3 replies under turn-prompt.
+    // Expanding turn 0 emits process-header -> filtered replies (skipping DISCUSSION_PASS) -> process-footer.
+    const expandedRows = buildDiscussionFeedRows({
+      turns: [groupTurn, independentTurn],
+      processOpenOverrides: new Map([[0, true]]),
+      pendingMembersByTurn: { 2: new Set([2]) },
+    });
+    expect(expandedRows.map((row) => row.key)).toEqual([
+      discussionPromptRowKey(0),
+      discussionProcessHeaderRowKey(0),
+      discussionReplyRowKey(0, "reply-0-0-0"),
+      discussionReplyRowKey(0, "reply-0-1-1"),
+      discussionProcessFooterRowKey(0),
+      discussionSummaryRowKey(0),
+      discussionPromptRowKey(2),
+      discussionReplyRowKey(2, "reply-2-0-2"),
+      discussionSummaryRowKey(2),
+    ]);
+    expect(expandedRows[0]?.kind === "turn-prompt" && expandedRows[0].activeIndependentMember).toBe(
+      "all",
+    );
+    expect(expandedRows[0]?.kind === "turn-prompt" && expandedRows[0].processCollapsed).toBe(false);
+    expect(expandedRows[3]?.kind === "reply" && expandedRows[3].isLastReplyInTurn).toBe(true);
+
+    // Toggling Independent round to "all" stacks all 3 replies under turn-prompt without process rows.
     const stackedRows = buildDiscussionFeedRows({
       turns: [independentTurn],
       independentTabByTurn: { 2: "all" },
@@ -1702,6 +1736,195 @@ describe("discussionHelpers", () => {
       discussionReplyRowKey(2, "reply-2-0-0"),
       discussionReplyRowKey(2, "reply-2-0-1"),
       discussionReplyRowKey(2, "reply-2-0-2"),
+    ]);
+  });
+
+  it("handles whole-round process collapse/expand filtering and auto-expands collapsed rounds on jump", () => {
+    const members = [{ name: "Codex" }, { name: "Antigravity" }, { name: "MiniMax Code" }];
+    const olderTurn = {
+      turn: 0,
+      message: {
+        visibility: "public",
+        recipients: [0, 1, 2],
+        automatic: true,
+        quotes: [],
+        question: "@Antigravity compare caching options",
+        models: [],
+      },
+      replies: [
+        { name: "reply-0-0-0", member: 0, step: { status: "completed", result: "Option A" } },
+        { name: "reply-0-0-1", member: 1, step: { status: "completed", result: "Option B" } },
+        { name: "reply-0-0-2", member: 2, step: { status: "completed", result: "Option C" } },
+      ],
+    } as unknown as DiscussionTurn;
+
+    const latestCompletedTurn = {
+      turn: 1,
+      message: {
+        visibility: "group",
+        recipients: [0, 1],
+        automatic: false,
+        quotes: [],
+        question: "Narrow down rollout",
+        models: [],
+      },
+      replies: [
+        { name: "reply-1-0-0", member: 0, step: { status: "completed", result: "Step 1" } },
+        { name: "reply-1-0-1", member: 1, step: { status: "completed", result: "Step 2" } },
+      ],
+    } as unknown as DiscussionTurn;
+
+    // Older open-floor turn collapses by default; latest completed turn stays expanded with header & footer.
+    const initialRows = buildDiscussionFeedRows({
+      turns: [olderTurn, latestCompletedTurn],
+      members,
+      shouldIncludeSummary: () => false,
+    });
+    expect(initialRows.map((row) => row.key)).toEqual([
+      discussionPromptRowKey(0),
+      discussionProcessCollapsedRowKey(0),
+      discussionPromptRowKey(1),
+      discussionProcessHeaderRowKey(1),
+      discussionReplyRowKey(1, "reply-1-0-0"),
+      discussionReplyRowKey(1, "reply-1-0-1"),
+      discussionProcessFooterRowKey(1),
+    ]);
+    const collapsedRow = initialRows[1];
+    expect(collapsedRow?.kind).toBe("process-collapsed");
+    if (collapsedRow?.kind === "process-collapsed") {
+      expect(collapsedRow.replyCount).toBe(3);
+      expect(collapsedRow.participatingMembers).toEqual([0, 1, 2]);
+      expect(collapsedRow.replyChain).toEqual(["Codex", "Antigravity", "MiniMax Code"]);
+    }
+
+    // Jumping to a reply inside a collapsed turn requests auto-expansion of that turn (and reply if collapsed).
+    const collapsedTargetKey = discussionReplyRowKey(0, "reply-0-0-1");
+    expect(
+      resolveDiscussionJumpPlan({
+        rows: initialRows,
+        rowKey: collapsedTargetKey,
+        collapsedReplyKeys: new Set([collapsedTargetKey]),
+      }),
+    ).toEqual({
+      targetRowKey: collapsedTargetKey,
+      expandProcessTurn: 0,
+      expandReplyKey: collapsedTargetKey,
+      immediateRowIndex: -1,
+    });
+
+    // Jumping to a visible reply in an expanded turn resolves its immediate row index without expanding a process.
+    const visibleTargetKey = discussionReplyRowKey(1, "reply-1-0-1");
+    expect(
+      resolveDiscussionJumpPlan({
+        rows: initialRows,
+        rowKey: visibleTargetKey,
+      }),
+    ).toEqual({
+      targetRowKey: visibleTargetKey,
+      expandProcessTurn: null,
+      expandReplyKey: null,
+      immediateRowIndex: 5,
+    });
+
+    // Manual override can collapse the latest completed turn and expand the older turn.
+    const toggledRows = buildDiscussionFeedRows({
+      turns: [olderTurn, latestCompletedTurn],
+      members,
+      processOpenOverrides: new Map([
+        [0, true],
+        [1, false],
+      ]),
+      shouldIncludeSummary: () => false,
+    });
+    expect(toggledRows.map((row) => row.key)).toEqual([
+      discussionPromptRowKey(0),
+      discussionProcessHeaderRowKey(0),
+      discussionReplyRowKey(0, "reply-0-0-0"),
+      discussionReplyRowKey(0, "reply-0-0-1"),
+      discussionReplyRowKey(0, "reply-0-0-2"),
+      discussionProcessFooterRowKey(0),
+      discussionPromptRowKey(1),
+      discussionProcessCollapsedRowKey(1),
+    ]);
+
+    // Running turns always stay expanded (ignoring a false override) and omit process-footer.
+    const runningTurn = {
+      ...latestCompletedTurn,
+      replies: [
+        latestCompletedTurn.replies[0]!,
+        { name: "reply-1-0-1", member: 1, step: { status: "running" } },
+      ],
+    } as unknown as DiscussionTurn;
+    const runningRows = buildDiscussionFeedRows({
+      turns: [runningTurn],
+      members,
+      runStatus: "running",
+      processOpenOverrides: new Map([[1, false]]),
+      shouldIncludeSummary: () => false,
+    });
+    expect(runningRows.map((row) => row.key)).toEqual([
+      discussionPromptRowKey(1),
+      discussionProcessHeaderRowKey(1),
+      discussionReplyRowKey(1, "reply-1-0-0"),
+      discussionReplyRowKey(1, "reply-1-0-1"),
+    ]);
+    expect(runningRows[1]?.kind === "process-header" && runningRows[1].isTurnRunning).toBe(true);
+
+    // Older non-automatic 4-reply round with 1 DISCUSSION_PASS collapses by default (matching Desktop Web)
+    // and filters out the pass reply for count, preview, and expanded rows.
+    const fourReplyWithPassTurn = {
+      turn: 0,
+      message: {
+        visibility: "public",
+        recipients: [0, 1, 2],
+        automatic: false,
+        quotes: [],
+        question: "Review migration plan",
+        models: [],
+      },
+      replies: [
+        { name: "reply-0-0-0", member: 0, step: { status: "completed", result: "Plan A" } },
+        { name: "reply-0-0-1", member: 1, step: { status: "completed", result: DISCUSSION_PASS } },
+        { name: "reply-0-0-2", member: 2, step: { status: "completed", result: "Plan C" } },
+        { name: "reply-0-1-0", member: 0, step: { status: "completed", result: "Follow-up A" } },
+      ],
+    } as unknown as DiscussionTurn;
+
+    const passRoundCollapsed = buildDiscussionFeedRows({
+      turns: [fourReplyWithPassTurn, latestCompletedTurn],
+      members,
+      shouldIncludeSummary: () => false,
+    });
+    expect(passRoundCollapsed.map((row) => row.key)).toEqual([
+      discussionPromptRowKey(0),
+      discussionProcessCollapsedRowKey(0),
+      discussionPromptRowKey(1),
+      discussionProcessHeaderRowKey(1),
+      discussionReplyRowKey(1, "reply-1-0-0"),
+      discussionReplyRowKey(1, "reply-1-0-1"),
+      discussionProcessFooterRowKey(1),
+    ]);
+    const passCollapsedRow = passRoundCollapsed[1];
+    expect(passCollapsedRow?.kind).toBe("process-collapsed");
+    if (passCollapsedRow?.kind === "process-collapsed") {
+      expect(passCollapsedRow.replyCount).toBe(3);
+      expect(passCollapsedRow.participatingMembers).toEqual([0, 2]);
+      expect(passCollapsedRow.replyChain).toEqual(["Codex", "MiniMax Code", "Codex"]);
+    }
+
+    const passRoundExpanded = buildDiscussionFeedRows({
+      turns: [fourReplyWithPassTurn, latestCompletedTurn],
+      members,
+      processOpenOverrides: new Map([[0, true]]),
+      shouldIncludeSummary: () => false,
+    });
+    expect(passRoundExpanded.slice(0, 6).map((row) => row.key)).toEqual([
+      discussionPromptRowKey(0),
+      discussionProcessHeaderRowKey(0),
+      discussionReplyRowKey(0, "reply-0-0-0"),
+      discussionReplyRowKey(0, "reply-0-0-2"),
+      discussionReplyRowKey(0, "reply-0-1-0"),
+      discussionProcessFooterRowKey(0),
     ]);
   });
 
@@ -2069,5 +2292,88 @@ describe("extractMemberActivities and formatMemberActivityLabel", () => {
     expect(activities[0]?.lifecycleStatus).toBe("inProgress");
     expect(formatMemberActivityLabel(activities[0]!, false, undefined, mSource)).toBe("Thinking");
     expect(formatMemberActivityLabel(activities[0]!, true, undefined, mSource)).toBe("Thinking");
+  });
+});
+
+describe("discussionMemberColors", () => {
+  it("maps 6 deterministic Uniwind pill and adaptive text slots with wrap-around", () => {
+    const pillSlots = [0, 1, 2, 3, 4, 5].map(discussionMemberMentionPillClasses);
+    const textSlots = [0, 1, 2, 3, 4, 5].map(discussionMemberMentionTextClass);
+
+    expect(new Set(pillSlots).size).toBe(6);
+    expect(new Set(textSlots).size).toBe(6);
+    for (const classes of [...pillSlots, ...textSlots]) {
+      expect(classes).not.toMatch(/\b(?:dark|light):/);
+    }
+
+    expect(discussionMemberMentionPillClasses(6)).toBe(pillSlots[0]);
+    expect(discussionMemberMentionPillClasses(7)).toBe(pillSlots[1]);
+    expect(discussionMemberMentionTextClass(6)).toBe(textSlots[0]);
+    expect(discussionMemberMentionTextClass(11)).toBe(textSlots[5]);
+    expect(discussionMemberMentionPillClasses(-1)).toBe(pillSlots[5]);
+    expect(discussionMemberMentionTextClass(Number.NaN)).toBe(textSlots[0]);
+  });
+
+  it("finds member indices case-insensitively with trimming", () => {
+    const members = [{ name: "Codex" }, { name: " MiniMax Code " }, { name: "Claude (2)" }];
+
+    expect(findDiscussionMemberIndexByName(members, "codex")).toBe(0);
+    expect(findDiscussionMemberIndexByName(members, "  MINIMAX CODE  ")).toBe(1);
+    expect(findDiscussionMemberIndexByName(members, "Claude (2)")).toBe(2);
+    expect(findDiscussionMemberIndexByName(members, "   ")).toBe(-1);
+    expect(findDiscussionMemberIndexByName(members, "Unknown")).toBe(-1);
+  });
+
+  it("builds chip linkCustomization for t3-discussion-member hrefs and ignores other URLs", () => {
+    const members = [
+      { name: "Codex" },
+      { name: "MiniMax Code" },
+      { name: "Claude" },
+      { name: "Gemini" },
+      { name: "Cursor" },
+      { name: "Grok" },
+      { name: "Codex (2)" },
+      { name: "   " },
+    ];
+    const customize = createDiscussionMentionLinkCustomization(members);
+
+    expect(customize("t3-discussion-member:0")).toEqual({
+      label: "@Codex",
+      chip: { accent: discussionMemberAccent(0), tintsIcon: false },
+    });
+    expect(customize("t3-discussion-member:1")).toEqual({
+      label: "@MiniMax Code",
+      chip: { accent: discussionMemberAccent(1), tintsIcon: false },
+    });
+    expect(customize("t3-discussion-member:6")).toEqual({
+      label: "@Codex (2)",
+      chip: { accent: discussionMemberAccent(0), tintsIcon: false },
+    });
+
+    expect(customize("t3-discussion-member:7")).toBeUndefined();
+    expect(customize("t3-discussion-member:99")).toBeUndefined();
+    expect(customize("t3-discussion-member:-1")).toBeUndefined();
+    expect(customize("https://example.com")).toBeUndefined();
+    expect(customize("t3-citation:abc")).toBeUndefined();
+  });
+
+  it("intercepts member mention taps without forwarding to external link opener", () => {
+    const opened: string[] = [];
+    const tappedMembers: number[] = [];
+
+    handleDiscussionMarkdownLinkPress(
+      "t3-discussion-member:2",
+      (url) => opened.push(url),
+      (index) => tappedMembers.push(index),
+    );
+    handleDiscussionMarkdownLinkPress("t3-discussion-member:99", (url) => opened.push(url));
+    handleDiscussionMarkdownLinkPress(
+      "https://t3.codes",
+      (url) => opened.push(url),
+      (index) => tappedMembers.push(index),
+    );
+
+    expect(tappedMembers).toEqual([2]);
+    expect(opened).toEqual(["https://t3.codes"]);
   });
 });

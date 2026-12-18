@@ -1,5 +1,8 @@
 import { useAtomValue } from "@effect/atom-react";
-import { discussionStreamText } from "@t3tools/client-runtime/discussion";
+import {
+  annotateDiscussionMemberMentionsMarkdown,
+  discussionStreamText,
+} from "@t3tools/client-runtime/discussion";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   isJsonToolText,
@@ -44,6 +47,7 @@ import { type HighlightedLines, withTokenStarts } from "../../lib/highlights";
 import { tryOpenExternalUrl, tryOpenWebLink } from "../../lib/openExternalUrl";
 import {
   SelectableMarkdownText,
+  type MarkdownLinkCustomization,
   type NativeMarkdownTextStyle,
 } from "../../native/SelectableMarkdownText";
 import { useAssetUrl } from "../../state/assets";
@@ -66,6 +70,10 @@ import {
   WorkLogPressable,
   WorkLogRows,
 } from "../threads/work-log-layout";
+import {
+  createDiscussionMentionLinkCustomization,
+  handleDiscussionMarkdownLinkPress,
+} from "./discussionMemberColors";
 import { DiscussionMemberRequests } from "./DiscussionMemberRequests";
 import {
   discussionContinuationTurnItems,
@@ -75,6 +83,7 @@ import {
 } from "./discussionHelpers";
 
 const COPY_BADGE_DURATION_MS = 1_400;
+const EMPTY_MEMBERS: ReadonlyArray<{ readonly name: string }> = [];
 
 type ActivityContentIcon =
   | AppSymbolName
@@ -310,6 +319,8 @@ function StreamingAssistantText(props: {
   readonly threadId: string;
   readonly itemId: string;
   readonly textStyle: NativeMarkdownTextStyle;
+  readonly members: ReadonlyArray<{ readonly name: string }>;
+  readonly linkCustomization: (href: string) => MarkdownLinkCustomization | undefined;
 }) {
   const ref = scopeThreadRef(props.environmentId, ThreadId.make(props.threadId));
   const rawText = useAtomValue(
@@ -319,9 +330,12 @@ function StreamingAssistantText(props: {
   if (!text) return null;
   return (
     <SelectableMarkdownText
-      markdown={text}
+      markdown={annotateDiscussionMemberMentionsMarkdown(text, props.members)}
       textStyle={props.textStyle}
-      onLinkPress={(href) => void tryOpenWebLink(href)}
+      linkCustomization={props.linkCustomization}
+      onLinkPress={(href) =>
+        handleDiscussionMarkdownLinkPress(href, (url) => void tryOpenWebLink(url))
+      }
     />
   );
 }
@@ -335,6 +349,8 @@ function MemberActivityRow(props: {
   readonly copied: boolean;
   readonly themeAppearance: "light" | "dark";
   readonly reasoningTextStyle: NativeMarkdownTextStyle;
+  readonly members: ReadonlyArray<{ readonly name: string }>;
+  readonly linkCustomization: (href: string) => MarkdownLinkCustomization | undefined;
   readonly onToggle: (rowId: string) => void;
   readonly onCopy: (rowId: string, text: string) => void;
   readonly onPressPreview: (source: FilePreviewSource) => void;
@@ -705,9 +721,15 @@ function MemberActivityRow(props: {
                 <>
                   {reasoningText ? (
                     <SelectableMarkdownText
-                      markdown={reasoningText}
+                      markdown={annotateDiscussionMemberMentionsMarkdown(
+                        reasoningText,
+                        props.members,
+                      )}
                       textStyle={props.reasoningTextStyle}
-                      onLinkPress={(href) => void tryOpenWebLink(href)}
+                      linkCustomization={props.linkCustomization}
+                      onLinkPress={(href) =>
+                        handleDiscussionMarkdownLinkPress(href, (url) => void tryOpenWebLink(url))
+                      }
                     />
                   ) : null}
                   {reasoningStatus ? (
@@ -718,9 +740,15 @@ function MemberActivityRow(props: {
                 </>
               ) : proposedPlan !== null ? (
                 <SelectableMarkdownText
-                  markdown={proposedPlan.markdown}
+                  markdown={annotateDiscussionMemberMentionsMarkdown(
+                    proposedPlan.markdown,
+                    props.members,
+                  )}
                   textStyle={props.reasoningTextStyle}
-                  onLinkPress={(href) => void tryOpenWebLink(href)}
+                  linkCustomization={props.linkCustomization}
+                  onLinkPress={(href) =>
+                    handleDiscussionMarkdownLinkPress(href, (url) => void tryOpenWebLink(url))
+                  }
                 />
               ) : call ? (
                 [
@@ -854,6 +882,7 @@ export interface DiscussionMemberActivityProps {
   readonly turnId: string;
   readonly isLatestTurnForThread: boolean;
   readonly memberName: string;
+  readonly members?: ReadonlyArray<{ readonly name: string }>;
   readonly running: boolean;
   readonly showRequests?: boolean;
 }
@@ -949,6 +978,9 @@ export function DiscussionMemberActivity(props: DiscussionMemberActivityProps) {
     setCopiedRowId(rowId);
   };
 
+  const members = props.members ?? EMPTY_MEMBERS;
+  const mentionLinkCustomization = createDiscussionMentionLinkCustomization(members);
+
   const renderActivityRow = (activity: ThreadFeedActivity) => (
     <MemberActivityRow
       key={activity.id}
@@ -960,6 +992,8 @@ export function DiscussionMemberActivity(props: DiscussionMemberActivityProps) {
       copied={copiedRowId === activity.id}
       themeAppearance={themeAppearance}
       reasoningTextStyle={reasoningTextStyle}
+      members={members}
+      linkCustomization={mentionLinkCustomization}
       onToggle={handleToggleRow}
       onCopy={handleCopyRow}
       onPressPreview={setPreviewSource}
@@ -988,6 +1022,7 @@ export function DiscussionMemberActivity(props: DiscussionMemberActivityProps) {
           turnId={props.turnId}
           isLatestTurnForThread={props.isLatestTurnForThread}
           memberName={props.memberName}
+          members={members}
         />
       ) : null}
 
@@ -1081,6 +1116,8 @@ export function DiscussionMemberActivity(props: DiscussionMemberActivityProps) {
               threadId={props.threadId}
               itemId={item.id}
               textStyle={baseTextStyle}
+              members={members}
+              linkCustomization={mentionLinkCustomization}
             />
           ))
         : null}

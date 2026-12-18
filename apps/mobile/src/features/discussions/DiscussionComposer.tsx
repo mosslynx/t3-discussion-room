@@ -1,9 +1,15 @@
 import {
+  discussionMentions,
   discussionQueuedSummary,
   discussionSendActionMode,
   formatDiscussionQueuedScope,
 } from "@t3tools/client-runtime/discussion";
-import type { DiscussionMessage, ProviderDriverKind, RuntimeMode } from "@t3tools/contracts";
+import type {
+  DiscussionInput,
+  DiscussionMessage,
+  ProviderDriverKind,
+  RuntimeMode,
+} from "@t3tools/contracts";
 import * as Haptics from "expo-haptics";
 import { useGT, useMessages } from "gt-react-native";
 import { useState, type RefObject } from "react";
@@ -21,6 +27,10 @@ import {
   extractLeadingMentionQuery,
   matchesLeadingMentionQuery,
 } from "./discussionHelpers";
+import {
+  discussionMemberMentionPillClasses,
+  discussionMemberMentionTextClass,
+} from "./discussionMemberColors";
 
 export interface DiscussionComposerMentionMember {
   readonly index: number;
@@ -59,7 +69,7 @@ export interface DiscussionComposerProps {
   readonly runtimeModeChoices: ReadonlyArray<RuntimeModeChoice>;
   readonly onOpenOptions: () => void;
   readonly mentionMembers: ReadonlyArray<DiscussionComposerMentionMember>;
-  readonly allMembers: ReadonlyArray<{ readonly name: string }>;
+  readonly allMembers: DiscussionInput["participants"];
   readonly queuedMessage: DiscussionMessage | null;
   readonly canMutateQueue?: boolean;
   readonly queueDisabledReason?: string | null;
@@ -148,6 +158,15 @@ export function DiscussionComposer({ inputRef, ...props }: DiscussionComposerPro
           matchesLeadingMentionQuery(member.name, leadingMentionQuery),
         )
       : props.mentionMembers;
+  const activeMentionIndices = discussionMentions(props.prompt, props.allMembers) ?? [];
+  const mentionMemberByIndex = new Map(
+    props.mentionMembers.map((member) => [member.index, member]),
+  );
+  const activeMentionTargets = activeMentionIndices.flatMap((index) => {
+    const member = mentionMemberByIndex.get(index);
+    return member ? [member] : [];
+  });
+  const mentionButtonActive = mentionTrayOpen || activeMentionTargets.length > 0;
 
   const handleToggleMentionTray = () => {
     void Haptics.selectionAsync();
@@ -369,7 +388,10 @@ export function DiscussionComposer({ inputRef, ...props }: DiscussionComposerPro
               accessibilityRole="button"
               accessibilityLabel={gt`Mention ${{ name: member.name }}`}
               onPress={() => handlePickMentionMember(member.name)}
-              className="flex-row items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-1.5 active:opacity-70"
+              className={cn(
+                "flex-row items-center gap-1.5 rounded-full border px-2.5 py-1.5 active:opacity-70",
+                discussionMemberMentionPillClasses(member.index),
+              )}
             >
               {member.provider ? (
                 <ProviderIcon
@@ -378,8 +400,52 @@ export function DiscussionComposer({ inputRef, ...props }: DiscussionComposerPro
                   size={14}
                 />
               ) : null}
-              <Text className="font-t3-medium text-xs text-foreground">{`@${member.name}`}</Text>
+              <Text
+                className={cn(
+                  "font-t3-medium text-xs",
+                  discussionMemberMentionTextClass(member.index),
+                )}
+              >
+                {`@${member.name}`}
+              </Text>
             </Pressable>
+          ))}
+        </ScrollView>
+      ) : null}
+
+      {/* Slim active leading-mention strip so color-coded targets stay visible while keeping TextInput 100% native */}
+      {!mentionTrayOpen && activeMentionTargets.length > 0 ? (
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          keyboardShouldPersistTaps="always"
+          contentContainerClassName="flex-row items-center gap-1.5"
+        >
+          {activeMentionTargets.map((member) => (
+            <View
+              key={`active-mention:${member.index}`}
+              className={cn(
+                "flex-row items-center gap-1 rounded-full border px-2 py-0.5",
+                discussionMemberMentionPillClasses(member.index),
+              )}
+            >
+              {member.provider ? (
+                <ProviderIcon
+                  provider={member.provider.driver}
+                  iconUrl={member.provider.iconUrl}
+                  size={12}
+                />
+              ) : null}
+              <Text
+                numberOfLines={1}
+                className={cn(
+                  "font-t3-medium text-2xs",
+                  discussionMemberMentionTextClass(member.index),
+                )}
+              >
+                {`@${member.name}`}
+              </Text>
+            </View>
           ))}
         </ScrollView>
       ) : null}
@@ -396,14 +462,14 @@ export function DiscussionComposer({ inputRef, ...props }: DiscussionComposerPro
             onPress={handleToggleMentionTray}
             className={cn(
               "mb-0.5 size-9 items-center justify-center rounded-full active:opacity-70",
-              mentionTrayOpen ? "bg-update" : "bg-transparent",
+              mentionButtonActive ? "bg-update" : "bg-transparent",
               props.busy && "opacity-45",
             )}
           >
             <Text
               className={cn(
                 "font-t3-semibold text-base",
-                mentionTrayOpen ? "text-primary-text" : "text-foreground-muted",
+                mentionButtonActive ? "text-primary-text" : "text-foreground-muted",
               )}
             >
               @

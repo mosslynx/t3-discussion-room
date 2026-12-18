@@ -1,4 +1,5 @@
 import {
+  annotateDiscussionMemberMentionsMarkdown,
   discussionPlainSummary,
   discussionReplyTo,
   discussionStepEnvironmentId,
@@ -8,6 +9,7 @@ import {
 import {
   DISCUSSION_PASS,
   type DiscussionInput,
+  type DiscussionMessage,
   type EnvironmentId,
   type ModelSelection,
   type ServerConfig,
@@ -16,7 +18,7 @@ import {
 } from "@t3tools/contracts";
 import type { MenuAction } from "@react-native-menu/menu";
 import * as Haptics from "expo-haptics";
-import { T, useGT } from "gt-react-native";
+import { part, plural, T, useGT } from "gt-react-native";
 import { Pressable, ScrollView, View } from "react-native";
 
 import { ProviderIcon } from "../../components/ProviderIcon";
@@ -45,6 +47,13 @@ import {
   type DiscussionTurn,
 } from "./discussionHelpers";
 import { DiscussionMemberActivity } from "./DiscussionMemberActivity";
+import {
+  createDiscussionMentionLinkCustomization,
+  discussionMemberMentionPillClasses,
+  discussionMemberMentionTextClass,
+  findDiscussionMemberIndexByName,
+  handleDiscussionMarkdownLinkPress,
+} from "./discussionMemberColors";
 import { DiscussionMemberRequests } from "./DiscussionMemberRequests";
 import { DiscussionSummaryCard } from "./DiscussionSummaryCard";
 
@@ -105,6 +114,7 @@ function RoundMemberStatusGlyph(props: {
 export interface DiscussionTurnPromptRowProps {
   readonly turnItem: DiscussionTurn;
   readonly activeIndependentMember: DiscussionIndependentTabSelection;
+  readonly processCollapsed?: boolean;
   readonly members: DiscussionInput["participants"];
   readonly steps: ReadonlyArray<WorkflowStep>;
   readonly pendingMemberIndices?: ReadonlySet<number>;
@@ -144,9 +154,39 @@ export function DiscussionTurnPromptRow(props: DiscussionTurnPromptRowProps) {
       : [];
   const showStrip =
     visibleReplies.length >= 2 && (jumpItems.length >= 2 || summaryState.status !== null);
+  const mentionLinkCustomization = createDiscussionMentionLinkCustomization(props.members);
+  const annotatedQuestion = annotateDiscussionMemberMentionsMarkdown(
+    message.question,
+    props.members,
+  );
+  const handlePromptLinkPress = (href: string) => {
+    handleDiscussionMarkdownLinkPress(
+      href,
+      (url) => void tryOpenWebLink(url),
+      (memberIndex) => {
+        const target = jumpItems.find((item) => item.member === memberIndex);
+        if (!target) return;
+        void Haptics.selectionAsync();
+        if (
+          isIndependentComparison &&
+          props.activeIndependentMember !== "all" &&
+          props.activeIndependentMember !== target.member
+        ) {
+          props.onSelectIndependentTab(turn, target.member);
+        } else {
+          props.onJumpToRow(target.rowKey);
+        }
+      },
+    );
+  };
 
   return (
-    <View className="border-b border-border-subtle pb-2.5 pt-3.5">
+    <View
+      className={cn(
+        "pt-3.5",
+        props.processCollapsed ? "pb-1" : "border-b border-border-subtle pb-2.5",
+      )}
+    >
       {/* User prompt stays a right-aligned bubble */}
       <View className="mx-3 max-w-[90%] self-end gap-1.5 rounded-2xl bg-user-bubble px-3.5 py-2.5">
         {visibilityBadge ? (
@@ -155,15 +195,16 @@ export function DiscussionTurnPromptRow(props: DiscussionTurnPromptRowProps) {
           </Text>
         ) : null}
         <SelectableMarkdownText
-          markdown={message.question}
+          markdown={annotatedQuestion}
           userMessage
           textStyle={markdownStyles.nativeTextStyle}
-          onLinkPress={(href) => void tryOpenWebLink(href)}
+          linkCustomization={mentionLinkCustomization}
+          onLinkPress={handlePromptLinkPress}
         />
       </View>
 
       {/* Unified single strip below user prompt: Independent tabs OR Group/Normal jump strip */}
-      {showStrip && jumpItems.length > 0 ? (
+      {!props.processCollapsed && showStrip && jumpItems.length > 0 ? (
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
@@ -303,6 +344,179 @@ export function DiscussionTurnPromptRow(props: DiscussionTurnPromptRowProps) {
   );
 }
 
+export interface DiscussionProcessCollapsedRowProps {
+  readonly turn: number;
+  readonly replyCount: number;
+  readonly participatingMembers: ReadonlyArray<number>;
+  readonly replyChain: ReadonlyArray<string>;
+  readonly members: DiscussionInput["participants"];
+  readonly serverConfig: ServerConfig | null;
+  readonly onExpand: (turn: number) => void;
+}
+
+export function DiscussionProcessCollapsedRow(props: DiscussionProcessCollapsedRowProps) {
+  const gt = useGT();
+  const toggleLabel = gt`${plural(
+    { count: props.replyCount },
+    {
+      one: part`Show full discussion (${{ count: props.replyCount }} reply)`,
+      other: part`Show full discussion (${{ count: props.replyCount }} replies)`,
+    },
+  )}`;
+  const avatars = props.participatingMembers.slice(0, 4);
+  const replyChainText = props.replyChain.length > 0 ? props.replyChain.join(" → ") : null;
+
+  return (
+    <View className="border-b border-border-subtle">
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded: false }}
+        accessibilityLabel={toggleLabel}
+        onPress={() => {
+          void Haptics.selectionAsync();
+          props.onExpand(props.turn);
+        }}
+        className="mx-3.5 my-2 flex-row items-center gap-2.5 rounded-xl border border-border bg-grouped-card px-3 py-2.5 active:opacity-75"
+      >
+        {avatars.length > 0 ? (
+          <View className="shrink-0 flex-row items-center">
+            {avatars.map((memberIndex, index) => {
+              const member = props.members[memberIndex];
+              if (!member) return null;
+              const provider = providerForInstance(props.serverConfig, member.instanceId);
+              return (
+                <View
+                  key={`avatar:${props.turn}:${memberIndex}`}
+                  className={cn(
+                    "size-5 items-center justify-center rounded-full border border-screen bg-card",
+                    index > 0 && "-ml-1.5",
+                  )}
+                >
+                  {provider ? (
+                    <ProviderIcon provider={provider.driver} iconUrl={provider.iconUrl} size={12} />
+                  ) : (
+                    <SymbolView
+                      name="bubble.left.and.bubble.right"
+                      size={11}
+                      tintColorClassName="accent-icon-muted"
+                    />
+                  )}
+                </View>
+              );
+            })}
+          </View>
+        ) : null}
+
+        <View className="min-w-0 flex-1 gap-0.5">
+          <Text numberOfLines={1} className="font-t3-medium text-xs text-foreground">
+            {toggleLabel}
+          </Text>
+          {replyChainText ? (
+            <Text numberOfLines={1} className="text-2xs text-foreground-muted">
+              {replyChainText}
+            </Text>
+          ) : null}
+        </View>
+
+        <SymbolView name="chevron.right" size={14} tintColorClassName="accent-icon-muted" />
+      </Pressable>
+    </View>
+  );
+}
+
+export interface DiscussionProcessHeaderRowProps {
+  readonly turn: number;
+  readonly visibility: DiscussionMessage["visibility"];
+  readonly automatic: boolean;
+  readonly replyCount: number;
+  readonly isTurnRunning: boolean;
+  readonly onCollapse: (turn: number) => void;
+}
+
+export function DiscussionProcessHeaderRow(props: DiscussionProcessHeaderRowProps) {
+  const gt = useGT();
+  const headerLabel = props.automatic
+    ? gt`${plural(
+        { count: props.replyCount },
+        {
+          one: part`Open floor · ${{ count: props.replyCount }} reply`,
+          other: part`Open floor · ${{ count: props.replyCount }} replies`,
+        },
+      )}`
+    : props.visibility === "group"
+      ? gt`${plural(
+          { count: props.replyCount },
+          {
+            one: part`Group discussion · ${{ count: props.replyCount }} reply`,
+            other: part`Group discussion · ${{ count: props.replyCount }} replies`,
+          },
+        )}`
+      : gt`${plural(
+          { count: props.replyCount },
+          {
+            one: part`Public discussion · ${{ count: props.replyCount }} reply`,
+            other: part`Public discussion · ${{ count: props.replyCount }} replies`,
+          },
+        )}`;
+
+  return (
+    <View className="flex-row items-center justify-between gap-2 border-b border-border-subtle bg-subtle/60 px-3.5 py-1.5">
+      <Text numberOfLines={1} className="min-w-0 flex-1 text-2xs text-foreground-muted">
+        {headerLabel}
+      </Text>
+      {!props.isTurnRunning ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded: true }}
+          accessibilityLabel={gt`Collapse discussion`}
+          hitSlop={8}
+          onPress={() => {
+            void Haptics.selectionAsync();
+            props.onCollapse(props.turn);
+          }}
+          className="shrink-0 flex-row items-center gap-1 rounded-full px-2 py-1 active:opacity-65"
+        >
+          <SymbolView name="chevron.up" size={12} tintColorClassName="accent-icon-muted" />
+          <Text className="font-t3-medium text-2xs text-foreground-secondary">
+            {gt`Collapse discussion`}
+          </Text>
+        </Pressable>
+      ) : null}
+    </View>
+  );
+}
+
+export interface DiscussionProcessFooterRowProps {
+  readonly turn: number;
+  readonly onCollapse: (turn: number) => void;
+}
+
+export function DiscussionProcessFooterRow(props: DiscussionProcessFooterRowProps) {
+  const gt = useGT();
+  return (
+    <View className="flex-row items-center justify-end border-b border-border-subtle bg-subtle/40 px-3.5 py-1.5">
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded: true }}
+        accessibilityLabel={gt`Collapse discussion`}
+        hitSlop={8}
+        onPress={() => {
+          void Haptics.selectionAsync();
+          props.onCollapse(props.turn);
+        }}
+        className="flex-row items-center gap-1 rounded-full border border-border-subtle bg-grouped-card px-2.5 py-1 active:opacity-70"
+      >
+        <SymbolView name="chevron.up" size={12} tintColorClassName="accent-icon-muted" />
+        <Text className="font-t3-medium text-2xs text-foreground-secondary">
+          {gt`Collapse discussion`}
+        </Text>
+      </Pressable>
+    </View>
+  );
+}
+
+const LONG_REPLY_COLLAPSE_THRESHOLD = 450;
+
 export interface DiscussionReplyRowProps {
   readonly environmentId: EnvironmentId;
   readonly runId: string;
@@ -317,7 +531,7 @@ export interface DiscussionReplyRowProps {
   readonly hasPendingApproval?: boolean;
   readonly canEditModels: boolean;
   readonly canPrivateChat: boolean;
-  readonly onToggleCollapse: (rowKey: string) => void;
+  readonly onToggleCollapse: (rowKey: string, anchorToRow?: boolean) => void;
   readonly onToggleActivity: (rowKey: string) => void;
   readonly onMentionMember: (memberName: string) => void;
   readonly onPrivateChatMember: (memberIndex: number) => void;
@@ -337,6 +551,8 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
   const memberName = participant?.name ?? gt`Member ${{ index: member + 1 }}`;
   const pass = Number(/^reply-\d+-(\d+)-/.exec(name)?.[1] ?? 0);
   const replyTo = discussionReplyTo(reply, pass, replies, props.members);
+  const replyToIndex = replyTo ? findDiscussionMemberIndexByName(props.members, replyTo) : -1;
+  const mentionLinkCustomization = createDiscussionMentionLinkCustomization(props.members);
   const provider = participant
     ? providerForInstance(props.serverConfig, participant.instanceId)
     : undefined;
@@ -395,6 +611,11 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
     ...(canCollapse
       ? [
           {
+            id: "toggle-collapse",
+            title: props.collapsed ? gt`Expand reply` : gt`Collapse reply`,
+            image: props.collapsed ? "chevron.down" : "chevron.up",
+          },
+          {
             id: "copy-reply",
             title: gt`Copy reply`,
             image: "doc.on.doc",
@@ -416,6 +637,9 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
     switch (actionId) {
       case "toggle-activity":
         props.onToggleActivity(rowKey);
+        break;
+      case "toggle-collapse":
+        props.onToggleCollapse(rowKey);
         break;
       case "mention":
         props.onMentionMember(memberName);
@@ -439,6 +663,9 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
 
   const collapsedSnippet =
     canCollapse && props.collapsed ? discussionPlainSummary(completedText) || completedText : null;
+  const annotatedCompletedText = completedText
+    ? annotateDiscussionMemberMentionsMarkdown(completedText, props.members)
+    : null;
   const onDemandActivity =
     canInspectActivity && props.activityOpen && step?.threadId && step?.turnId
       ? { threadId: step.threadId, turnId: step.turnId }
@@ -474,12 +701,31 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
                   </Text>
                 ) : null}
                 {replyTo ? (
-                  <Text
-                    numberOfLines={1}
-                    className="min-w-0 shrink text-2xs text-foreground-tertiary"
-                  >
-                    {gt`to @${{ name: replyTo }}`}
-                  </Text>
+                  replyToIndex >= 0 ? (
+                    <View
+                      className={cn(
+                        "min-w-0 shrink rounded-full border px-1.5 py-0.5",
+                        discussionMemberMentionPillClasses(replyToIndex),
+                      )}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        className={cn(
+                          "font-t3-medium text-3xs",
+                          discussionMemberMentionTextClass(replyToIndex),
+                        )}
+                      >
+                        {gt`to @${{ name: replyTo }}`}
+                      </Text>
+                    </View>
+                  ) : (
+                    <Text
+                      numberOfLines={1}
+                      className="min-w-0 shrink text-2xs text-foreground-tertiary"
+                    >
+                      {gt`to @${{ name: replyTo }}`}
+                    </Text>
+                  )
                 ) : null}
               </View>
               {props.hasPendingApproval ? (
@@ -569,6 +815,7 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
           turnId={step.turnId}
           isLatestTurnForThread={isLatestTurnForThread}
           memberName={memberName}
+          members={props.members}
           running
           showRequests
         />
@@ -581,6 +828,7 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
               turnId={step.turnId}
               isLatestTurnForThread={isLatestTurnForThread}
               memberName={memberName}
+              members={props.members}
               showSubscriptionError
             />
           ) : null}
@@ -601,6 +849,7 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
               turnId={onDemandActivity.turnId}
               isLatestTurnForThread={isLatestTurnForThread}
               memberName={memberName}
+              members={props.members}
               running={false}
             />
           ) : null}
@@ -621,6 +870,7 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
               turnId={step.turnId}
               isLatestTurnForThread={isLatestTurnForThread}
               memberName={memberName}
+              members={props.members}
             />
           ) : null}
           {onDemandActivity ? (
@@ -631,6 +881,7 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
               turnId={onDemandActivity.turnId}
               isLatestTurnForThread={isLatestTurnForThread}
               memberName={memberName}
+              members={props.members}
               running={false}
             />
           ) : null}
@@ -649,11 +900,40 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
               </Text>
             </Pressable>
           ) : (
-            <SelectableMarkdownText
-              markdown={completedText}
-              textStyle={markdownStyles.nativeTextStyle}
-              onLinkPress={(href) => void tryOpenWebLink(href)}
-            />
+            <>
+              <SelectableMarkdownText
+                markdown={annotatedCompletedText ?? completedText}
+                textStyle={markdownStyles.nativeTextStyle}
+                linkCustomization={mentionLinkCustomization}
+                onLinkPress={(href) =>
+                  handleDiscussionMarkdownLinkPress(href, (url) => void tryOpenWebLink(url))
+                }
+              />
+              {completedText.length >= LONG_REPLY_COLLAPSE_THRESHOLD ? (
+                <View className="flex-row justify-end pt-0.5">
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{ expanded: true }}
+                    accessibilityLabel={gt`Collapse reply`}
+                    hitSlop={8}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      props.onToggleCollapse(rowKey, true);
+                    }}
+                    className="flex-row items-center gap-1 rounded-full px-2 py-1 active:opacity-65"
+                  >
+                    <SymbolView
+                      name="chevron.up"
+                      size={12}
+                      tintColorClassName="accent-icon-muted"
+                    />
+                    <Text className="font-t3-medium text-2xs text-foreground-muted">
+                      {gt({ context: "verb, collapses a long discussion reply" })`Collapse`}
+                    </Text>
+                  </Pressable>
+                </View>
+              ) : null}
+            </>
           )}
         </>
       ) : null}

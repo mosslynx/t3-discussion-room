@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { annotateDiscussionMemberMentionsMarkdown } from "@t3tools/client-runtime/discussion";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   buildPendingUserInputAnswers,
@@ -35,6 +36,12 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { useMarkdownPreviewStyles } from "../files/FileMarkdownPreview";
 import { PendingApprovalCard } from "../threads/PendingApprovalCard";
 import { filterPendingRequestsForTurn, seedDiscussionUserInputDraft } from "./discussionHelpers";
+import {
+  createDiscussionMentionLinkCustomization,
+  handleDiscussionMarkdownLinkPress,
+} from "./discussionMemberColors";
+
+const EMPTY_MEMBERS: ReadonlyArray<{ readonly name: string }> = [];
 
 // Module-level lock shared across cards so duplicate mounts of a reused member thread
 // cannot concurrently submit the same approval or user-input request.
@@ -95,12 +102,15 @@ export interface DiscussionMemberRequestsProps {
   readonly turnId?: string | undefined;
   readonly isLatestTurnForThread: boolean;
   readonly memberName: string;
+  readonly members?: ReadonlyArray<{ readonly name: string }>;
   readonly showSubscriptionError?: boolean;
 }
 
 export function DiscussionMemberRequests(props: DiscussionMemberRequestsProps) {
   const gt = useGT();
   const markdownStyles = useMarkdownPreviewStyles();
+  const members = props.members ?? EMPTY_MEMBERS;
+  const mentionLinkCustomization = createDiscussionMentionLinkCustomization(members);
   const threadRef = scopeThreadRef(props.environmentId, ThreadId.make(props.threadId));
   const pending = useAtomValue(environmentThreadDetails.pendingRequestsAtom(threadRef));
   const quietThread = useAtomValue(environmentThreadDetails.quietThreadAtom(threadRef));
@@ -302,9 +312,12 @@ export function DiscussionMemberRequests(props: DiscussionMemberRequestsProps) {
                     </Text>
                   ) : null}
                   <SelectableMarkdownText
-                    markdown={question.question}
+                    markdown={annotateDiscussionMemberMentionsMarkdown(question.question, members)}
                     textStyle={markdownStyles.nativeTextStyle}
-                    onLinkPress={(href) => void tryOpenWebLink(href)}
+                    linkCustomization={mentionLinkCustomization}
+                    onLinkPress={(href) =>
+                      handleDiscussionMarkdownLinkPress(href, (url) => void tryOpenWebLink(url))
+                    }
                   />
                   {question.options.length > 0 ? (
                     <View className="gap-1.5">

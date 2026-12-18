@@ -24,7 +24,10 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  DISCUSSION_MEMBER_ACCENTS,
+  DISCUSSION_MEMBER_MENTION_SCHEME,
   MAX_DISCUSSION_DRAFT_QUOTES,
+  annotateDiscussionMemberMentionsMarkdown,
   appendDiscussionDraftQuotes,
   buildSidebarDiscussionMenuItems,
   collectSidebarDiscussions,
@@ -42,6 +45,8 @@ import {
   discussionIndependentPriorRoundCount,
   discussionInput,
   discussionLifecycleStatus,
+  discussionMemberAccent,
+  discussionMemberColorSlot,
   discussionMentionedSkills,
   discussionMentions,
   discussionMessageAudience,
@@ -63,6 +68,8 @@ import {
   discussionViewItems,
   discussionVisibleTurnFromRects,
   discussionWorkLabel,
+  findDiscussionMemberMentions,
+  formatDiscussionMemberMentionHref,
   formatDiscussionQueuedScope,
   formatDiscussionQuotedSourcesQuestion,
   formatDiscussionReplyToQuestion,
@@ -72,6 +79,7 @@ import {
   isTypingLeadingDiscussionMention,
   mergeSidebarSearchResults,
   nextDiscussionMemberName,
+  parseDiscussionMemberMentionHref,
   parseDiscussionSearchParam,
   partitionSidebarDiscussionGroups,
   removeDiscussionDraftQuote,
@@ -1164,5 +1172,240 @@ describe("client-runtime discussion logic", () => {
         targetPrompt: "",
       }).scope,
     ).toBe("0,1");
+  });
+
+  it("maps member accents, formats/parses mention hrefs, and matches member mentions safely", () => {
+    expect(DISCUSSION_MEMBER_ACCENTS).toEqual([
+      "#0096af",
+      "#8a70dd",
+      "#009f6e",
+      "#b87501",
+      "#b261be",
+      "#7079e4",
+    ]);
+    expect(discussionMemberColorSlot(0)).toBe(0);
+    expect(discussionMemberColorSlot(6)).toBe(0);
+    expect(discussionMemberColorSlot(-1)).toBe(5);
+    expect(discussionMemberColorSlot(2.9)).toBe(2);
+    expect(discussionMemberColorSlot(Number.NaN)).toBe(0);
+    expect(discussionMemberAccent(1)).toBe("#8a70dd");
+    expect(discussionMemberAccent(7)).toBe("#8a70dd");
+
+    expect(DISCUSSION_MEMBER_MENTION_SCHEME).toBe("t3-discussion-member:");
+    expect(formatDiscussionMemberMentionHref(2)).toBe("t3-discussion-member:2");
+    expect(parseDiscussionMemberMentionHref("t3-discussion-member:0")).toBe(0);
+    expect(parseDiscussionMemberMentionHref("t3-discussion-member:12")).toBe(12);
+    expect(parseDiscussionMemberMentionHref("t3-discussion-member:")).toBeNull();
+    expect(parseDiscussionMemberMentionHref("t3-discussion-member:-1")).toBeNull();
+    expect(parseDiscussionMemberMentionHref("t3-discussion-member:1.5")).toBeNull();
+    expect(parseDiscussionMemberMentionHref("t3-discussion-member:1abc")).toBeNull();
+    expect(parseDiscussionMemberMentionHref("https://example.com")).toBeNull();
+
+    const members = [
+      { name: "Codex" },
+      { name: "MiniMax Code" },
+      { name: "Codex (2)" },
+      { name: "   " },
+    ];
+
+    expect(findDiscussionMemberMentions("No mentions here", members)).toEqual([]);
+    expect(findDiscussionMemberMentions("@Codex", [])).toEqual([]);
+
+    expect(findDiscussionMemberMentions("给@Codex、@MiniMax Code看看", members)).toEqual([
+      { start: 1, end: 7, memberIndex: 0, raw: "@Codex" },
+      { start: 8, end: 21, memberIndex: 1, raw: "@MiniMax Code" },
+    ]);
+
+    expect(
+      findDiscussionMemberMentions(
+        "(@codex) @minimax code: @Codex (2)你看看，I agree with @Codex.",
+        members,
+      ),
+    ).toEqual([
+      { start: 1, end: 7, memberIndex: 0, raw: "@codex" },
+      { start: 9, end: 22, memberIndex: 1, raw: "@minimax code" },
+      { start: 24, end: 34, memberIndex: 2, raw: "@Codex (2)" },
+      { start: 51, end: 57, memberIndex: 0, raw: "@Codex" },
+    ]);
+
+    // Numbered duplicate must not fall back to base name when the duplicate is absent.
+    expect(findDiscussionMemberMentions("@Codex (2) hi", [{ name: "Codex" }])).toEqual([]);
+    expect(findDiscussionMemberMentions("@Codex (note) hi", [{ name: "Codex" }])).toEqual([
+      { start: 0, end: 6, memberIndex: 0, raw: "@Codex" },
+    ]);
+
+    // False-positive rejection: emails, domains, and identifier suffixes.
+    expect(
+      findDiscussionMemberMentions(
+        "user@codex.com a_@codex foo+@codex @codex.com @codex_extra @codex_2 @codex-foo",
+        members,
+      ),
+    ).toEqual([]);
+  });
+
+  it("annotates member mentions in Markdown while protecting code, links, images, and autolinks", () => {
+    const members = [{ name: "Codex" }, { name: "MiniMax Code" }, { name: "Team [A]" }];
+
+    expect(annotateDiscussionMemberMentionsMarkdown("Plain text", members)).toBe("Plain text");
+
+    const source = [
+      "给@Codex、@MiniMax Code看看 `inline @Codex` 和 ``double `@MiniMax Code` ``",
+      "",
+      "```ts",
+      "const mention = '@Codex';",
+      "```",
+      "",
+      "  ~~~md",
+      "  ```",
+      "  @MiniMax Code",
+      "  ```",
+      "  ~~~",
+      "",
+      "[@Codex](https://example.com) ![alt @Codex](https://example.com/@Codex.png)",
+      "<mailto:a@codex> <https://example.com/@Codex> https://example.com/@Codex",
+      "Escaped \\@Codex, literal \\\\@Codex, bracketed @Team [A], trailing `foo\\` @Codex",
+    ].join("\r\n");
+
+    const expected = [
+      "给[@Codex](t3-discussion-member:0)、[@MiniMax Code](t3-discussion-member:1)看看 `inline @Codex` 和 ``double `@MiniMax Code` ``",
+      "",
+      "```ts",
+      "const mention = '@Codex';",
+      "```",
+      "",
+      "  ~~~md",
+      "  ```",
+      "  @MiniMax Code",
+      "  ```",
+      "  ~~~",
+      "",
+      "[@Codex](https://example.com) ![alt @Codex](https://example.com/@Codex.png)",
+      "<mailto:a@codex> <https://example.com/@Codex> https://example.com/@Codex",
+      "Escaped \\@Codex, literal \\\\[@Codex](t3-discussion-member:0), bracketed [@Team \\[A\\]](t3-discussion-member:2), trailing `foo\\` [@Codex](t3-discussion-member:0)",
+    ].join("\r\n");
+
+    const annotated = annotateDiscussionMemberMentionsMarkdown(source, members);
+    expect(annotated).toBe(expected);
+    // Idempotent when run a second time over already-annotated Markdown links.
+    expect(annotateDiscussionMemberMentionsMarkdown(annotated, members)).toBe(expected);
+
+    // Blockquote-nested fence ends when the blockquote exits, and unclosed ticks reset at blank lines.
+    const edgeCase = "> ```\n> @Codex\n\n`unclosed\n\n@Codex";
+    expect(annotateDiscussionMemberMentionsMarkdown(edgeCase, members)).toBe(
+      "> ```\n> @Codex\n\n`unclosed\n\n[@Codex](t3-discussion-member:0)",
+    );
+  });
+
+  it("protects reference-style links, images, and link reference definitions while annotating prose brackets", () => {
+    const members = [{ name: "Codex" }, { name: "MiniMax Code" }];
+
+    const source = [
+      "[see @Codex][ref] [see @Codex][] ![alt @Codex][img] [see @Codex] [note] @Codex [@Codex]",
+      "",
+      '   [ref]: https://example.com/@Codex "Title for @Codex"',
+      "[see @codex]: https://example.com/see",
+      "[img]: https://example.com/img.png",
+      "",
+      "> [quoted @Codex]",
+      ">",
+      "> [quoted @codex]:",
+      ">   https://example.com/@Codex",
+      ">   'Quoted @Codex'",
+      "",
+      "[^note]: @MiniMax Code",
+    ].join("\n");
+
+    const expected = [
+      "[see @Codex][ref] [see @Codex][] ![alt @Codex][img] [see @Codex] [note] [@Codex](t3-discussion-member:0) [[@Codex](t3-discussion-member:0)]",
+      "",
+      '   [ref]: https://example.com/@Codex "Title for @Codex"',
+      "[see @codex]: https://example.com/see",
+      "[img]: https://example.com/img.png",
+      "",
+      "> [quoted @Codex]",
+      ">",
+      "> [quoted @codex]:",
+      ">   https://example.com/@Codex",
+      ">   'Quoted @Codex'",
+      "",
+      "[^note]: [@MiniMax Code](t3-discussion-member:1)",
+    ].join("\n");
+
+    const annotated = annotateDiscussionMemberMentionsMarkdown(source, members);
+    expect(annotated).toBe(expected);
+    expect(annotateDiscussionMemberMentionsMarkdown(annotated, members)).toBe(expected);
+
+    // Definitions inside fenced code blocks do not resolve outside links, and undefined brackets stay prose.
+    const fencedDef =
+      "```\n[see @Codex]: https://example.com\n```\n\n[note] @Codex and [@Codex] and [see @Codex]";
+    expect(annotateDiscussionMemberMentionsMarkdown(fencedDef, members)).toBe(
+      "```\n[see @Codex]: https://example.com\n```\n\n[note] [@Codex](t3-discussion-member:0) and [[@Codex](t3-discussion-member:0)] and [see [@Codex](t3-discussion-member:0)]",
+    );
+
+    // Multiline HTML comment blocks (even spanning blank lines) protect mentions inside and do not register definitions.
+    const commentedDef = "<!-- comment @Codex\n\n[see @Codex]: /url\n-->\n\n[see @Codex]";
+    expect(annotateDiscussionMemberMentionsMarkdown(commentedDef, members)).toBe(
+      "<!-- comment @Codex\n\n[see @Codex]: /url\n-->\n\n[see [@Codex](t3-discussion-member:0)]",
+    );
+  });
+
+  it("protects inline and display math spans while still annotating mentions in currency prose", () => {
+    const members = [{ name: "Codex" }, { name: "MiniMax Code" }];
+
+    const source = [
+      "Inline $\\text{@Codex}$ and \\(\\text{@Codex}\\) plus @Codex",
+      "Same-line $$\\text{@Codex}$$ and \\[\\text{@Codex}\\]",
+      "",
+      "$$",
+      "\\text{@Codex}",
+      "$$",
+      "",
+      "\\[",
+      "\\text{@MiniMax Code}",
+      "\\]",
+      "",
+      "It costs $5 for @Codex and $10 for @MiniMax Code (budget $5-$10).",
+      "See [check $\\text{x}$ and @Codex](https://example.com) and $\\text{[}$ @Codex ](https://example.com)",
+    ].join("\n");
+
+    const expected = [
+      "Inline $\\text{@Codex}$ and \\(\\text{@Codex}\\) plus [@Codex](t3-discussion-member:0)",
+      "Same-line $$\\text{@Codex}$$ and \\[\\text{@Codex}\\]",
+      "",
+      "$$",
+      "\\text{@Codex}",
+      "$$",
+      "",
+      "\\[",
+      "\\text{@MiniMax Code}",
+      "\\]",
+      "",
+      "It costs $5 for [@Codex](t3-discussion-member:0) and $10 for [@MiniMax Code](t3-discussion-member:1) (budget $5-$10).",
+      "See [check $\\text{x}$ and @Codex](https://example.com) and $\\text{[}$ [@Codex](t3-discussion-member:0) ](https://example.com)",
+    ].join("\n");
+
+    const annotated = annotateDiscussionMemberMentionsMarkdown(source, members);
+    expect(annotated).toBe(expected);
+    expect(annotateDiscussionMemberMentionsMarkdown(annotated, members)).toBe(expected);
+
+    // Fake code fences and reference definitions inside display math do not leak outside.
+    const mathFenceIsolation = [
+      "$$",
+      "```",
+      "[see @Codex]: https://example.com",
+      "$$",
+      "",
+      "[see @Codex] and @Codex",
+    ].join("\n");
+    expect(annotateDiscussionMemberMentionsMarkdown(mathFenceIsolation, members)).toBe(
+      [
+        "$$",
+        "```",
+        "[see @Codex]: https://example.com",
+        "$$",
+        "",
+        "[see [@Codex](t3-discussion-member:0)] and [@Codex](t3-discussion-member:0)",
+      ].join("\n"),
+    );
   });
 });

@@ -37,6 +37,7 @@ import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { PierreEntryIcon } from "./PierreEntryIcon";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { ComposerBanner } from "./ComposerBanner";
+import { discussionMemberMentionTextClass } from "./DiscussionMemberMention";
 import { resolvePullRequestState } from "../pullRequest/pullRequestPresentation";
 
 export type ComposerCommandItem =
@@ -350,7 +351,10 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
         />
       ) : null}
       {props.item.type === "member" ? (
-        <UserRoundIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
+        <UserRoundIcon
+          aria-hidden="true"
+          className={cn("size-4 shrink-0", discussionMemberMentionTextClass(props.item.index))}
+        />
       ) : null}
       {props.item.type === "thread" ? (
         <MessagesSquareIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
@@ -380,12 +384,19 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
         />
       ) : null}
       <span className="flex min-w-0 flex-1 items-center gap-2">
-        <span className="min-w-0 max-w-[45%] shrink-0 truncate font-sans text-xs font-medium">
+        <span
+          className={cn(
+            "min-w-0 max-w-[45%] shrink-0 truncate font-sans text-xs font-medium",
+            props.item.type === "member" && discussionMemberMentionTextClass(props.item.index),
+          )}
+        >
           {isSlashSkill ? (
             <>
               <span className="text-secondary-label">/skill:</span>
               {formatProviderSkillDisplayName(isSlashSkill)}
             </>
+          ) : props.item.type === "member" ? (
+            `@${props.item.label}`
           ) : (
             props.item.label
           )}

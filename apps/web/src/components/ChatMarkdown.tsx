@@ -111,6 +111,11 @@ import {
   renderCodexInlineDirectivesAsMarkdown,
 } from "../markdown/markdownText";
 import { renderSkillInlineMarkdownChildren } from "./chat/SkillInlineText";
+import { findDiscussionMemberMentions } from "./chat/discussion.logic";
+import {
+  DiscussionMentionMembersContext,
+  type DiscussionMentionMember,
+} from "./chat/DiscussionMemberMention";
 import {
   resolveMarkdownMediaPreview,
   type ExpandedImagePreview,
@@ -657,6 +662,7 @@ function useChatMarkdownState(
 ) {
   const gt = useGT();
   const messages = useMessages();
+  const discussionMembers = use(DiscussionMentionMembersContext);
   const resolvedTheme = useRenderedAppearance();
   const diffThemeName = useDiffThemeName(resolvedTheme);
   const markdownRef = useRef<HTMLElement>(null);
@@ -1265,6 +1271,7 @@ function useChatMarkdownState(
     resolvedTheme,
     pullRequestsEnabled,
     issuesEnabled,
+    discussionMembers,
     skills,
     threadRef,
     updateThreadPullRequestLink,
@@ -1299,14 +1306,21 @@ function markdownHeadingRenderer(level: 1 | 2 | 3 | 4 | 5 | 6) {
   const Tag = `h${level}` as const;
   return function MarkdownHeading({
     node: _node,
+    children,
     ...props
   }: ComponentProps<typeof Tag> & { node?: HastElement | undefined }) {
-    const { headingLevelOffset } = use(ChatMarkdownRendererContext);
+    const { headingLevelOffset, discussionMembers, skills, threadRef, environmentId } = use(
+      ChatMarkdownRendererContext,
+    );
     return (
       <Tag
         {...props}
         aria-level={headingLevelOffset > 0 ? Math.min(level + headingLevelOffset, 6) : undefined}
-      />
+      >
+        {discussionMembers.length > 0
+          ? renderSkillInlineMarkdownChildren(children, skills, threadRef, environmentId)
+          : children}
+      </Tag>
     );
   };
 }
@@ -2293,17 +2307,23 @@ function hastClassName(node: HastElement): string | undefined {
   return Array.isArray(className) ? className.join(" ") : (className as string | undefined);
 }
 
-// Paragraphs and list items turn skill and model mentions in their text into chips, except in
-// code and links, as SkillInlineText does.
-function hastTextHasChip(node: HastElement, skills: ReadonlyArray<ServerProviderSkill>): boolean {
+// Paragraphs, list items, and discussion headings turn skill, model, and member mentions in
+// their text into chips, except in code and links, as SkillInlineText does.
+function hastTextHasChip(
+  node: HastElement,
+  skills: ReadonlyArray<ServerProviderSkill>,
+  discussionMembers: ReadonlyArray<DiscussionMentionMember>,
+): boolean {
   return node.children.some((child) =>
     child.type === "text"
       ? (skills.length > 0 && !matchInlineSkills(child.value, skills).next().done) ||
-        collectComposerModelMentions(child.value).length > 0
+        collectComposerModelMentions(child.value).length > 0 ||
+        (discussionMembers.length > 0 &&
+          findDiscussionMemberMentions(child.value, discussionMembers).length > 0)
       : child.type === "element" &&
         child.tagName !== "code" &&
         child.tagName !== "a" &&
-        hastTextHasChip(child, skills),
+        hastTextHasChip(child, skills, discussionMembers),
   );
 }
 
@@ -2320,6 +2340,7 @@ function markdownIslandOptions(state: ChatMarkdownComponentState): MarkdownIslan
   if (cached) return cached;
   const {
     cwd,
+    discussionMembers,
     headingLevelOffset,
     homeDirectory,
     imageBaseDir,
@@ -2355,7 +2376,14 @@ function markdownIslandOptions(state: ChatMarkdownComponentState): MarkdownIslan
         }
         case "p":
         case "li":
-          return hastTextHasChip(node, skills);
+          return hastTextHasChip(node, skills, discussionMembers);
+        case "h1":
+        case "h2":
+        case "h3":
+        case "h4":
+        case "h5":
+        case "h6":
+          return discussionMembers.length > 0 && hastTextHasChip(node, skills, discussionMembers);
         default:
           return false;
       }

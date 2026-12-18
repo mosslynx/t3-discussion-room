@@ -12553,6 +12553,8 @@
   "609898483e9020e2": "Copy summary",
   "7dca7796e9398d04": "Summarize with",
   "92eea95c709d7d62": "Regenerate summary",
+  "643a4e5e7965e0ff": "Expandera sammanfattning",
+  "25ef2167ada3b652": "Fäll ihop sammanfattning",
   "716169708ce840af": "Summarizing this round…",
   "b81f1db5c1e20749": "Synthesizing conclusions and open points from the replies.",
   "f830d842e61b19db": "Round summary failed",
@@ -12568,6 +12570,47 @@
   "cceb6f6bd15a7b69": ["Jump to ", ["name"]],
   "82799be7ff5b373b": "Jump to round summary",
   "aa3bff7876b58849": "Summary",
+  "c89eb034946ca061": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Visa hela diskussionen (", ["count"], " svar)"],
+        "other": ["Visa hela diskussionen (", ["count"], " svar)"]
+      }
+    ]
+  ],
+  "996b1e1d70c37efd": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Fri diskussion · ", ["count"], " svar"],
+        "other": ["Fri diskussion · ", ["count"], " svar"]
+      }
+    ]
+  ],
+  "3265e79025fb41a1": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Gruppdiskussion · ", ["count"], " svar"],
+        "other": ["Gruppdiskussion · ", ["count"], " svar"]
+      }
+    ]
+  ],
+  "197959a9e849a959": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Öppen diskussion · ", ["count"], " svar"],
+        "other": ["Öppen diskussion · ", ["count"], " svar"]
+      }
+    ]
+  ],
+  "3be1b5d0275750e5": "Fäll ihop diskussion",
   "cd841add2ef467f5": "Hide activity",
   "0bafa884c6e1da4f": "View activity",
   "21854fc30594825e": ["Mention @", ["name"]],
@@ -12580,6 +12623,7 @@
   "bc1af5d1ae2d2cf0": "Expand reply",
   "748b606d16d86702": "Collapse reply",
   "062eab016ec29a18": "This member failed to reply.",
+  "d2ce87c11ba17277": "Fäll ihop",
   "b73b5c977e149972": "Summarizing…",
   "78bffa16bdeaa5ce": "Summarize round",
   "824642fbc41a4234": "Waiting for reply…",

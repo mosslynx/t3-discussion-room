@@ -115,6 +115,7 @@ import { hasAvailableCompactionProvider } from "./compaction.logic";
 import { ComposerControl } from "./ComposerControl";
 import { DiscussionAudience } from "./DiscussionAudience";
 import { DiscussionFindBar } from "./DiscussionFindBar";
+import { discussionMemberMentionBadgeClass } from "./DiscussionMemberMention";
 import { DiscussionRoomSidebar } from "./DiscussionRoomSidebar";
 import { ComposerFooterModeControls } from "./ComposerFooterControls";
 import {
@@ -601,6 +602,12 @@ export function DiscussionComposer({
   const runtimeModeCeilingDenial = runtimeModeDenial(managedPolicy, compatibleRuntimeMode, m);
   const question = currentDraft.prompt;
   const mentioned = discussionMentions(question, members);
+  const activeMentionedMembers =
+    mode === "single" || effectiveResponse === "share"
+      ? []
+      : (mentioned ?? []).filter(
+          (index) => activeEligible.includes(index) && members[index] !== undefined,
+        );
   const effectiveAddressed = addressed.filter((index) => activeEligible.includes(index));
   const speakers = [...new Set([...effectiveAddressed, ...(mentioned ?? [])])];
   const recipients = effectiveResponse === "share" || !speakers.length ? eligible : speakers;
@@ -2368,6 +2375,22 @@ export function DiscussionComposer({
                     setError(null);
                   }}
                 />
+                {activeMentionedMembers.length > 0 ? (
+                  <div
+                    data-discussion-active-mentions="true"
+                    className="mb-1.5 flex min-w-0 flex-wrap items-center gap-1.5 px-1 text-xs"
+                  >
+                    {activeMentionedMembers.map((memberIndex) => (
+                      <span
+                        key={`${memberIndex}:${members[memberIndex]!.name}`}
+                        data-discussion-member-mention={memberIndex}
+                        className={discussionMemberMentionBadgeClass(memberIndex)}
+                      >
+                        @{members[memberIndex]!.name}
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
                 {shares.length ? (
                   <div className="mb-2 max-h-44 overflow-auto rounded-lg border px-3 py-2">
                     <div className="flex items-center justify-between">

@@ -2,7 +2,7 @@ import { collectComposerModelMentions } from "@t3tools/client-runtime/composer-m
 import type { EnvironmentId, ScopedThreadRef, ServerProviderSkill } from "@t3tools/contracts";
 import { formatProviderSkillDisplayName } from "@t3tools/shared/inlineSkills";
 import { T, useGT } from "gt-react";
-import { Children, cloneElement, isValidElement, type ReactNode } from "react";
+import { Children, cloneElement, isValidElement, use, type ReactNode } from "react";
 import { matchInlineSkills } from "@t3tools/shared/inlineSkills";
 
 import { useRightPanelStore } from "~/rightPanelStore";
@@ -10,6 +10,11 @@ import { SKILL_CHIP_ICON_SVG } from "../composerInlineChip";
 import { ContextChipPopover } from "../contextChipParts";
 import { Button } from "../ui/button";
 import { PopoverClose } from "../ui/popover";
+import { findDiscussionMemberMentions } from "./discussion.logic";
+import {
+  DiscussionMentionMembersContext,
+  discussionMemberMentionBadgeClass,
+} from "./DiscussionMemberMention";
 import { ModelMentionChip } from "./ModelMentionChip";
 
 function SkillInlineText(props: {
@@ -18,6 +23,7 @@ function SkillInlineText(props: {
   threadRef: ScopedThreadRef | undefined;
   environmentId: EnvironmentId | null;
 }) {
+  const discussionMembers = use(DiscussionMentionMembersContext);
   const chips: Array<{ start: number; end: number; node: ReactNode }> = [];
   for (const { start, end, skill, rawText } of matchInlineSkills(props.text, props.skills)) {
     chips.push({
@@ -48,6 +54,27 @@ function SkillInlineText(props: {
         />
       ),
     });
+  }
+  if (discussionMembers.length > 0) {
+    const occupiedRanges = chips.map(({ start, end }) => ({ start, end }));
+    for (const mention of findDiscussionMemberMentions(props.text, discussionMembers)) {
+      if (occupiedRanges.some((range) => mention.start < range.end && mention.end > range.start)) {
+        continue;
+      }
+      chips.push({
+        start: mention.start,
+        end: mention.end,
+        node: (
+          <span
+            key={`${mention.start}:member:${mention.memberIndex}`}
+            data-discussion-member-mention={mention.memberIndex}
+            className={discussionMemberMentionBadgeClass(mention.memberIndex)}
+          >
+            {mention.raw}
+          </span>
+        ),
+      });
+    }
   }
   if (chips.length === 0) {
     return <>{props.text}</>;

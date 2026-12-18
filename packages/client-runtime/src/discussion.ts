@@ -49,6 +49,7 @@ import {
   scriptPunctuationAfterAscii,
   UNFINISHED_DRIVE_PATH,
 } from "@t3tools/shared/markdownLinks";
+import { markdownMathRanges } from "@t3tools/shared/markdownMath";
 import { foldSearchQuery, foldWords } from "@t3tools/shared/paletteSearch";
 import { foldLatinDiacritics } from "@t3tools/shared/path";
 import { parseThreadLinkHref } from "@t3tools/shared/threadLinks";
@@ -833,13 +834,30 @@ function extractHtmlTreeText(
   return walk(root);
 }
 
-function scanReferenceLinkLabelEnd(text: string, openBracket: number): number | null {
-  if (text[openBracket] !== "[") return null;
+function scanReferenceLinkLabelEnd(
+  text: string,
+  openBracket: number,
+  endLimit = text.length,
+): number | null {
+  if (openBracket >= endLimit || text[openBracket] !== "[") return null;
   let cursor = openBracket + 1;
-  const maxEnd = Math.min(text.length, cursor + 1000);
+  const maxEnd = Math.min(endLimit, cursor + 1000);
   while (cursor < maxEnd) {
     const ch = text[cursor]!;
-    if (ch === "\\" && cursor + 1 < text.length) {
+    if (ch === "\n" || ch === "\r") {
+      MENTION_MARKDOWN_BLANK_LINE_AT.lastIndex = cursor;
+      const blankMatch = MENTION_MARKDOWN_BLANK_LINE_AT.exec(text);
+      if (blankMatch && blankMatch.index + blankMatch[0].length <= endLimit) {
+        return null;
+      }
+      cursor += 1;
+      continue;
+    }
+    if (
+      ch === "\\" &&
+      cursor + 1 < endLimit &&
+      MENTION_MARKDOWN_ASCII_PUNCT.test(text[cursor + 1]!)
+    ) {
       cursor += 2;
       continue;
     }
@@ -4513,4 +4531,759 @@ export function resolveNewDiscussionProjects<
   }
 
   return eligible;
+}
+
+export const DISCUSSION_MEMBER_ACCENTS = [
+  "#0096af",
+  "#8a70dd",
+  "#009f6e",
+  "#b87501",
+  "#b261be",
+  "#7079e4",
+] as const;
+
+export function discussionMemberColorSlot(memberIndex: number): number {
+  if (!Number.isFinite(memberIndex)) return 0;
+  const count = DISCUSSION_MEMBER_ACCENTS.length;
+  return ((Math.trunc(memberIndex) % count) + count) % count;
+}
+
+export function discussionMemberAccent(memberIndex: number): string {
+  return DISCUSSION_MEMBER_ACCENTS[discussionMemberColorSlot(memberIndex)]!;
+}
+
+export const DISCUSSION_MEMBER_MENTION_SCHEME = "t3-discussion-member:";
+
+export function formatDiscussionMemberMentionHref(memberIndex: number): string {
+  return `${DISCUSSION_MEMBER_MENTION_SCHEME}${memberIndex}`;
+}
+
+export function parseDiscussionMemberMentionHref(href: string): number | null {
+  if (!href.startsWith(DISCUSSION_MEMBER_MENTION_SCHEME)) return null;
+  const raw = href.slice(DISCUSSION_MEMBER_MENTION_SCHEME.length);
+  if (!/^\d+$/.test(raw)) return null;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+export interface DiscussionMemberMentionMatch {
+  readonly start: number;
+  readonly end: number;
+  readonly memberIndex: number;
+  readonly raw: string;
+}
+
+interface DiscussionMentionCandidate {
+  readonly name: string;
+  readonly lower: string;
+  readonly index: number;
+}
+
+const MENTION_PRECEDING_DISALLOWED = /[A-Za-z0-9._+-]/;
+const MENTION_TRAILING_WORD_CHAR = /[A-Za-z0-9_-]/;
+const MENTION_MARKDOWN_BLANK_LINE_AT = /(?:\r\n|\n|\r)[ \t]*(?:\r\n|\n|\r)/y;
+const MENTION_MARKDOWN_ASCII_PUNCT = /[!-/:-@[-`{-~]/;
+const MENTION_MARKDOWN_BARE_URL_AT = /https?:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'*+,;=%]+/iy;
+const MENTION_BLOCK_MATH_LINE_PREFIX =
+  /^(?:[ \t]*>[ \t]?|[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+)*[ \t]*$/;
+const EMPTY_REFERENCE_LABELS: ReadonlySet<string> = new Set();
+
+function prepareDiscussionMentionCandidates(
+  members: ReadonlyArray<{ readonly name: string }>,
+): DiscussionMentionCandidate[] {
+  const candidates: DiscussionMentionCandidate[] = [];
+  for (let index = 0; index < members.length; index += 1) {
+    const name = members[index]?.name.trim() ?? "";
+    if (name.length === 0) continue;
+    candidates.push({ name, lower: name.toLowerCase(), index });
+  }
+  candidates.sort(
+    (left, right) => right.name.length - left.name.length || left.index - right.index,
+  );
+  return candidates;
+}
+
+function hasValidMentionTrailingBoundary(
+  text: string,
+  end: number,
+  candidateName: string,
+): boolean {
+  const next = text[end];
+  if (next !== undefined) {
+    if (MENTION_TRAILING_WORD_CHAR.test(next)) return false;
+    // Reject domain/member extensions (`@codex.com`) while still matching sentence-ending `@Codex.`.
+    if (next === "." && end + 1 < text.length && MENTION_TRAILING_WORD_CHAR.test(text[end + 1]!)) {
+      return false;
+    }
+  }
+  return !hasFollowingNumberedMemberSuffix(candidateName, text.slice(end));
+}
+
+function findDiscussionMemberMentionsInRange(
+  text: string,
+  candidates: ReadonlyArray<DiscussionMentionCandidate>,
+  rangeStart: number,
+  rangeEnd: number,
+): DiscussionMemberMentionMatch[] {
+  const matches: DiscussionMemberMentionMatch[] = [];
+  let cursor = rangeStart;
+  while (cursor < rangeEnd) {
+    const at = text.indexOf("@", cursor);
+    if (at < 0 || at >= rangeEnd) break;
+    if (at > 0 && MENTION_PRECEDING_DISALLOWED.test(text[at - 1]!)) {
+      cursor = at + 1;
+      continue;
+    }
+    let matched: DiscussionMemberMentionMatch | null = null;
+    for (const candidate of candidates) {
+      const end = at + 1 + candidate.name.length;
+      if (end > rangeEnd) continue;
+      if (text.slice(at + 1, end).toLowerCase() !== candidate.lower) continue;
+      if (!hasValidMentionTrailingBoundary(text, end, candidate.name)) continue;
+      matched = {
+        start: at,
+        end,
+        memberIndex: candidate.index,
+        raw: text.slice(at, end),
+      };
+      break;
+    }
+    if (matched !== null) {
+      matches.push(matched);
+      cursor = matched.end;
+    } else {
+      cursor = at + 1;
+    }
+  }
+  return matches;
+}
+
+export function findDiscussionMemberMentions(
+  text: string,
+  members: ReadonlyArray<{ readonly name: string }>,
+): Array<DiscussionMemberMentionMatch> {
+  if (!text.includes("@") || members.length === 0) return [];
+  const candidates = prepareDiscussionMentionCandidates(members);
+  if (candidates.length === 0) return [];
+  return findDiscussionMemberMentionsInRange(text, candidates, 0, text.length);
+}
+
+interface TextRange {
+  readonly start: number;
+  readonly end: number;
+}
+
+interface MarkdownLineSpan {
+  readonly start: number;
+  readonly end: number;
+  readonly nextPos: number;
+}
+
+function normalizeMentionReferenceLabel(label: string): string {
+  const unquoted =
+    label.includes("\n") || label.includes("\r")
+      ? label.replace(/(?:\r\n|\n|\r)(?:[ \t]*>[ \t]?)+/g, " ")
+      : label;
+  return normalizeReferenceLabel(unquoted);
+}
+
+function isBlockMathRange(
+  markdown: string,
+  range: {
+    readonly start: number;
+    readonly end: number;
+    readonly source: string;
+    readonly display: boolean;
+  },
+): boolean {
+  if (!range.display) return false;
+  if (range.source.startsWith("\\[") && !/[\r\n]/.test(range.source)) return false;
+  let lineStart = range.start;
+  while (lineStart > 0 && markdown[lineStart - 1] !== "\n" && markdown[lineStart - 1] !== "\r") {
+    lineStart -= 1;
+  }
+  if (!MENTION_BLOCK_MATH_LINE_PREFIX.test(markdown.slice(lineStart, range.start))) {
+    return false;
+  }
+  let lineEnd = range.end;
+  while (lineEnd < markdown.length && markdown[lineEnd] !== "\n" && markdown[lineEnd] !== "\r") {
+    if (markdown[lineEnd] !== " " && markdown[lineEnd] !== "\t") return false;
+    lineEnd += 1;
+  }
+  return true;
+}
+
+function collectMentionMarkdownBlocks(
+  markdown: string,
+  blockMathRanges: ReadonlyArray<TextRange>,
+): {
+  readonly excludedRanges: TextRange[];
+  readonly referenceLabels: ReadonlySet<string>;
+} {
+  const lineSpans: MarkdownLineSpan[] = [];
+  const expandedLines: string[] = [];
+  for (let pos = 0; pos < markdown.length;) {
+    const start = pos;
+    let end = pos;
+    while (end < markdown.length && markdown[end] !== "\n" && markdown[end] !== "\r") {
+      end += 1;
+    }
+    const nextPos =
+      end < markdown.length
+        ? markdown[end] === "\r" && markdown[end + 1] === "\n"
+          ? end + 2
+          : end + 1
+        : end;
+    lineSpans.push({ start, end, nextPos });
+    expandedLines.push(expandMarkdownTabs(markdown.slice(start, end)));
+    pos = nextPos;
+  }
+
+  const excludedRanges: TextRange[] = [];
+  const referenceLabels = new Set<string>();
+  const containers: MarkdownBlockContainer[] = [];
+  let fence: {
+    readonly start: number;
+    readonly char: "`" | "~";
+    readonly length: number;
+    readonly containerDepth: number;
+  } | null = null;
+  let htmlComment: {
+    readonly start: number;
+    readonly containerDepth: number;
+  } | null = null;
+  let inParagraph = false;
+  let blockMathIdx = 0;
+  let lastAddedBlockMath: TextRange | null = null;
+
+  for (let lineIndex = 0; lineIndex < lineSpans.length; lineIndex += 1) {
+    const span = lineSpans[lineIndex]!;
+    const source = expandedLines[lineIndex]!;
+
+    if (htmlComment !== null) {
+      const { position, matched } = matchMarkdownBlockContainers(
+        source,
+        containers,
+        htmlComment.containerDepth,
+      );
+      if (matched === htmlComment.containerDepth) {
+        if (source.slice(position).includes("-->")) {
+          excludedRanges.push({ start: htmlComment.start, end: span.nextPos });
+          htmlComment = null;
+        }
+        continue;
+      }
+      excludedRanges.push({ start: htmlComment.start, end: span.start });
+      htmlComment = null;
+      containers.length = matched;
+      inParagraph = false;
+    }
+
+    if (fence !== null) {
+      const { position, matched } = matchMarkdownBlockContainers(
+        source,
+        containers,
+        fence.containerDepth,
+      );
+      if (matched === fence.containerDepth) {
+        const remainder = source.slice(position);
+        let indent = 0;
+        while (remainder[indent] === " ") indent += 1;
+        const trimmed = remainder.slice(indent);
+        const closer = indent <= 3 ? FENCE_CLOSER_LINE.exec(trimmed)?.[1] : undefined;
+        if (closer && closer[0] === fence.char && closer.length >= fence.length) {
+          excludedRanges.push({ start: fence.start, end: span.nextPos });
+          fence = null;
+        }
+        continue;
+      }
+      excludedRanges.push({ start: fence.start, end: span.start });
+      fence = null;
+      containers.length = matched;
+      inParagraph = false;
+    }
+
+    while (
+      blockMathIdx < blockMathRanges.length &&
+      blockMathRanges[blockMathIdx]!.end <= span.start
+    ) {
+      blockMathIdx += 1;
+    }
+    const activeBlockMath = blockMathRanges[blockMathIdx];
+    if (
+      activeBlockMath !== undefined &&
+      activeBlockMath.start <= span.end &&
+      span.start < activeBlockMath.end
+    ) {
+      if (lastAddedBlockMath !== activeBlockMath) {
+        excludedRanges.push(activeBlockMath);
+        lastAddedBlockMath = activeBlockMath;
+      }
+      if (containers.length > 0) {
+        containers.length = matchMarkdownBlockContainers(source, containers).matched;
+      }
+      inParagraph = false;
+      continue;
+    }
+
+    const { position: initialPosition, matched } = matchMarkdownBlockContainers(source, containers);
+    let position = initialPosition;
+    let indent = 0;
+    while (source[position + indent] === " ") indent += 1;
+    let content = source.slice(position + indent);
+
+    if (matched < containers.length) {
+      const exitsList = containers[matched]?.kind === "list";
+      const canContinueParagraph =
+        inParagraph &&
+        content.length > 0 &&
+        (indent >= 4 ||
+          (!PARAGRAPH_INTERRUPTION_LINE.test(content) &&
+            !(exitsList && LIST_ITEM_PREFIX.test(content))));
+      if (canContinueParagraph) {
+        continue;
+      }
+      inParagraph = false;
+      containers.length = matched;
+    }
+
+    let handled = false;
+    for (;;) {
+      if (content.length === 0) {
+        inParagraph = false;
+        handled = true;
+        break;
+      }
+
+      if (indent >= 4 && !inParagraph) {
+        handled = true;
+        break;
+      }
+
+      if (indent <= 3 && content.startsWith(">")) {
+        inParagraph = false;
+        containers.push({ kind: "blockquote", alertEligible: false });
+        position += indent + 1;
+        if (source[position] === " ") position += 1;
+        indent = 0;
+        while (source[position + indent] === " ") indent += 1;
+        content = source.slice(position + indent);
+        continue;
+      }
+
+      if (indent <= 3) {
+        const fenceMatch = FENCE_OPENER_LINE.exec(content);
+        if (fenceMatch) {
+          const marker = fenceMatch[1]!;
+          const info = fenceMatch[2] ?? "";
+          if (!(marker[0] === "`" && info.includes("`"))) {
+            inParagraph = false;
+            fence = {
+              start: span.start,
+              char: marker[0] as "`" | "~",
+              length: marker.length,
+              containerDepth: containers.length,
+            };
+            handled = true;
+            break;
+          }
+        }
+
+        if (content.startsWith("<!--")) {
+          inParagraph = false;
+          if (content.includes("-->")) {
+            excludedRanges.push({ start: span.start, end: span.nextPos });
+          } else {
+            htmlComment = {
+              start: span.start,
+              containerDepth: containers.length,
+            };
+          }
+          handled = true;
+          break;
+        }
+
+        const footnoteMatch = FOOTNOTE_DEFINITION_LINE.exec(content);
+        if (footnoteMatch) {
+          inParagraph = false;
+          containers.push({ kind: "footnote", indent: 4 });
+          inParagraph = content.slice(footnoteMatch[0].length).trim().length > 0;
+          handled = true;
+          break;
+        }
+
+        const listMatch = LIST_ITEM_PREFIX.exec(content);
+        if (listMatch) {
+          const orderedNumber = listMatch[2] !== undefined ? Number(listMatch[2]) : undefined;
+          const emptyItem = listMatch[0].length === content.length;
+          const canStartList =
+            !inParagraph || (!emptyItem && (orderedNumber === undefined || orderedNumber === 1));
+          if (canStartList) {
+            inParagraph = false;
+            const padding = listMatch[3]!.length;
+            const markerWidth =
+              listMatch[0].length - padding + (emptyItem || padding > 4 ? 1 : padding);
+            containers.push({ kind: "list", indent: indent + markerWidth });
+            position += indent + markerWidth;
+            indent = 0;
+            while (source[position + indent] === " ") indent += 1;
+            content = source.slice(position + indent);
+            continue;
+          }
+        }
+      }
+
+      break;
+    }
+    if (handled) continue;
+
+    if (indent <= 3 && inParagraph && SETEXT_UNDERLINE_LINE.test(content)) {
+      inParagraph = false;
+      continue;
+    }
+
+    if (indent <= 3 && THEMATIC_BREAK_LINE.test(content)) {
+      inParagraph = false;
+      continue;
+    }
+
+    if (indent <= 3 && !inParagraph) {
+      const linkDef = consumeLinkReferenceDefinition(expandedLines, lineIndex, content, containers);
+      if (linkDef !== null) {
+        referenceLabels.add(normalizeReferenceLabel(linkDef.label));
+        excludedRanges.push({
+          start: span.start,
+          end: lineSpans[linkDef.endIndex]!.nextPos,
+        });
+        lineIndex = linkDef.endIndex;
+        continue;
+      }
+    }
+
+    if (indent <= 3 && ATX_HEADING_PREFIX.test(content)) {
+      inParagraph = false;
+      continue;
+    }
+
+    inParagraph = true;
+  }
+
+  if (htmlComment !== null) {
+    excludedRanges.push({ start: htmlComment.start, end: markdown.length });
+  }
+  if (fence !== null) {
+    excludedRanges.push({ start: fence.start, end: markdown.length });
+  }
+
+  return { excludedRanges, referenceLabels };
+}
+
+function findInlineCodeSpanEnd(
+  markdown: string,
+  openEnd: number,
+  tickCount: number,
+  chunkEnd: number,
+): number {
+  let pos = openEnd;
+  while (pos < chunkEnd) {
+    const ch = markdown[pos]!;
+    if (ch === "\n" || ch === "\r") {
+      MENTION_MARKDOWN_BLANK_LINE_AT.lastIndex = pos;
+      const blankMatch = MENTION_MARKDOWN_BLANK_LINE_AT.exec(markdown);
+      if (blankMatch && blankMatch.index + blankMatch[0].length <= chunkEnd) {
+        return -1;
+      }
+      pos += 1;
+      continue;
+    }
+    if (ch === "`") {
+      let runEnd = pos + 1;
+      while (runEnd < chunkEnd && markdown[runEnd] === "`") runEnd += 1;
+      if (runEnd - pos === tickCount) return runEnd;
+      pos = runEnd;
+      continue;
+    }
+    pos += 1;
+  }
+  return -1;
+}
+
+function collectInlineProtectedRanges(
+  markdown: string,
+  chunkStart: number,
+  chunkEnd: number,
+  scanLinkDestination: ReturnType<typeof markdownLinkDestinationScanner> | null,
+  referenceLabels: ReadonlySet<string>,
+  mathRanges: ReadonlyArray<TextRange>,
+): TextRange[] {
+  const protectedRanges: TextRange[] = [];
+  const openers: Array<{
+    readonly index: number;
+    readonly labelStart: number;
+    readonly image: boolean;
+    readonly linkGeneration: number;
+  }> = [];
+  const scanLinks = scanLinkDestination !== null || referenceLabels.size > 0;
+  let linkGeneration = 0;
+  let mathIndex = 0;
+  while (mathIndex < mathRanges.length && mathRanges[mathIndex]!.end <= chunkStart) {
+    mathIndex += 1;
+  }
+
+  for (let index = chunkStart; index < chunkEnd;) {
+    while (mathIndex < mathRanges.length && mathRanges[mathIndex]!.end <= index) {
+      mathIndex += 1;
+    }
+    const nextMath = mathRanges[mathIndex];
+    if (nextMath !== undefined && index >= nextMath.start) {
+      const end = Math.min(nextMath.end, chunkEnd);
+      protectedRanges.push({ start: index, end });
+      index = end;
+      continue;
+    }
+
+    const ch = markdown[index]!;
+
+    if (ch === "\n" || ch === "\r") {
+      MENTION_MARKDOWN_BLANK_LINE_AT.lastIndex = index;
+      const blankMatch = MENTION_MARKDOWN_BLANK_LINE_AT.exec(markdown);
+      if (blankMatch && blankMatch.index + blankMatch[0].length <= chunkEnd) {
+        openers.length = 0;
+        index = blankMatch.index + blankMatch[0].length;
+        continue;
+      }
+      index += 1;
+      continue;
+    }
+
+    if (
+      ch === "\\" &&
+      index + 1 < chunkEnd &&
+      MENTION_MARKDOWN_ASCII_PUNCT.test(markdown[index + 1]!)
+    ) {
+      if (markdown[index + 1] === "@") {
+        protectedRanges.push({ start: index, end: index + 2 });
+      }
+      index += 2;
+      continue;
+    }
+
+    if (ch === "`") {
+      let openEnd = index + 1;
+      while (openEnd < chunkEnd && markdown[openEnd] === "`") openEnd += 1;
+      const closeEnd = findInlineCodeSpanEnd(markdown, openEnd, openEnd - index, chunkEnd);
+      if (closeEnd >= 0) {
+        protectedRanges.push({ start: index, end: closeEnd });
+        index = closeEnd;
+      } else {
+        index = openEnd;
+      }
+      continue;
+    }
+
+    if (ch === "<") {
+      URI_AUTOLINK_AT.lastIndex = index;
+      const uriMatch = URI_AUTOLINK_AT.exec(markdown);
+      if (uriMatch && uriMatch.index + uriMatch[0].length <= chunkEnd) {
+        const end = uriMatch.index + uriMatch[0].length;
+        protectedRanges.push({ start: index, end });
+        index = end;
+        continue;
+      }
+      EMAIL_AUTOLINK_AT.lastIndex = index;
+      const emailMatch = EMAIL_AUTOLINK_AT.exec(markdown);
+      if (emailMatch && emailMatch.index + emailMatch[0].length <= chunkEnd) {
+        const end = emailMatch.index + emailMatch[0].length;
+        protectedRanges.push({ start: index, end });
+        index = end;
+        continue;
+      }
+      const htmlToken = scanHtmlTagAt(markdown, index, false);
+      if (htmlToken && htmlToken.end <= chunkEnd) {
+        protectedRanges.push({ start: index, end: htmlToken.end });
+        index = htmlToken.end;
+        continue;
+      }
+      index += 1;
+      continue;
+    }
+
+    if (
+      (ch === "h" || ch === "H") &&
+      (index === chunkStart || !/[A-Za-z0-9]/.test(markdown[index - 1]!))
+    ) {
+      MENTION_MARKDOWN_BARE_URL_AT.lastIndex = index;
+      const urlMatch = MENTION_MARKDOWN_BARE_URL_AT.exec(markdown);
+      if (urlMatch && urlMatch.index + urlMatch[0].length <= chunkEnd) {
+        const end = urlMatch.index + urlMatch[0].length;
+        protectedRanges.push({ start: index, end });
+        index = end;
+        continue;
+      }
+    }
+
+    if (scanLinks) {
+      if (ch === "!" && index + 1 < chunkEnd && markdown[index + 1] === "[") {
+        openers.push({ index, labelStart: index + 2, image: true, linkGeneration });
+        index += 2;
+        continue;
+      }
+      if (ch === "[") {
+        openers.push({ index, labelStart: index + 1, image: false, linkGeneration });
+        index += 1;
+        continue;
+      }
+      if (ch === "]") {
+        const opener = openers.pop();
+        if (opener !== undefined && (opener.image || opener.linkGeneration === linkGeneration)) {
+          let linkEnd: number | null = null;
+          if (scanLinkDestination !== null && index + 1 < chunkEnd && markdown[index + 1] === "(") {
+            const dest = scanLinkDestination(index + 1);
+            if (dest !== null && dest.end <= chunkEnd) {
+              linkEnd = dest.end;
+            }
+          }
+          if (linkEnd === null && referenceLabels.size > 0) {
+            if (index + 1 < chunkEnd && markdown[index + 1] === "[") {
+              const refClose = scanReferenceLinkLabelEnd(markdown, index + 1, chunkEnd);
+              if (refClose !== null) {
+                const refRaw = markdown.slice(index + 2, refClose);
+                const lookupRaw =
+                  refRaw.length === 0
+                    ? index - opener.labelStart <= 999
+                      ? markdown.slice(opener.labelStart, index)
+                      : null
+                    : refRaw;
+                if (
+                  lookupRaw !== null &&
+                  referenceLabels.has(normalizeMentionReferenceLabel(lookupRaw))
+                ) {
+                  linkEnd = refClose + 1;
+                }
+              }
+            } else if (
+              index - opener.labelStart <= 999 &&
+              referenceLabels.has(
+                normalizeMentionReferenceLabel(markdown.slice(opener.labelStart, index)),
+              )
+            ) {
+              linkEnd = index + 1;
+            }
+          }
+          if (linkEnd !== null) {
+            if (!opener.image) linkGeneration += 1;
+            while (
+              protectedRanges.length > 0 &&
+              protectedRanges[protectedRanges.length - 1]!.start >= opener.index
+            ) {
+              protectedRanges.pop();
+            }
+            protectedRanges.push({ start: opener.index, end: linkEnd });
+            index = linkEnd;
+            continue;
+          }
+        }
+        index += 1;
+        continue;
+      }
+    }
+
+    index += 1;
+  }
+
+  return protectedRanges;
+}
+
+function escapeMentionMarkdownLabel(raw: string): string {
+  return raw.replace(/[\\[\]]/g, "\\$&");
+}
+
+export function annotateDiscussionMemberMentionsMarkdown(
+  markdown: string,
+  members: ReadonlyArray<{ readonly name: string }>,
+): string {
+  if (!markdown.includes("@") || members.length === 0) return markdown;
+  const candidates = prepareDiscussionMentionCandidates(members);
+  if (candidates.length === 0) return markdown;
+
+  const blockMathRanges: TextRange[] = [];
+  const inlineMathRanges: TextRange[] = [];
+  for (const range of markdownMathRanges(markdown)) {
+    if (isBlockMathRange(markdown, range)) {
+      blockMathRanges.push({ start: range.start, end: range.end });
+    } else {
+      inlineMathRanges.push({ start: range.start, end: range.end });
+    }
+  }
+
+  const needsBlockScan =
+    markdown.includes("```") ||
+    markdown.includes("~~~") ||
+    markdown.includes("]:") ||
+    markdown.includes("<!--");
+  const { excludedRanges, referenceLabels } = needsBlockScan
+    ? collectMentionMarkdownBlocks(markdown, blockMathRanges)
+    : { excludedRanges: blockMathRanges, referenceLabels: EMPTY_REFERENCE_LABELS };
+
+  const scanLinkDestination = markdown.includes("](")
+    ? markdownLinkDestinationScanner(markdown)
+    : null;
+  const hasInlineSyntax =
+    markdown.includes("`") ||
+    markdown.includes("<") ||
+    scanLinkDestination !== null ||
+    referenceLabels.size > 0 ||
+    inlineMathRanges.length > 0 ||
+    markdown.includes("\\") ||
+    markdown.includes("://");
+
+  const replacements: DiscussionMemberMentionMatch[] = [];
+  let chunkStart = 0;
+
+  const processUnfencedChunk = (start: number, end: number) => {
+    if (start >= end) return;
+    const firstAt = markdown.indexOf("@", start);
+    if (firstAt < 0 || firstAt >= end) return;
+    const protectedRanges = hasInlineSyntax
+      ? collectInlineProtectedRanges(
+          markdown,
+          start,
+          end,
+          scanLinkDestination,
+          referenceLabels,
+          inlineMathRanges,
+        )
+      : [];
+    let gapStart = start;
+    for (const range of protectedRanges) {
+      if (range.start > gapStart) {
+        replacements.push(
+          ...findDiscussionMemberMentionsInRange(markdown, candidates, gapStart, range.start),
+        );
+      }
+      gapStart = range.end;
+    }
+    if (gapStart < end) {
+      replacements.push(
+        ...findDiscussionMemberMentionsInRange(markdown, candidates, gapStart, end),
+      );
+    }
+  };
+
+  for (const excluded of excludedRanges) {
+    processUnfencedChunk(chunkStart, excluded.start);
+    chunkStart = excluded.end;
+  }
+  processUnfencedChunk(chunkStart, markdown.length);
+
+  if (replacements.length === 0) return markdown;
+
+  let out = "";
+  let cursor = 0;
+  for (const match of replacements) {
+    out += markdown.slice(cursor, match.start);
+    out += `[${escapeMentionMarkdownLabel(match.raw)}](${formatDiscussionMemberMentionHref(match.memberIndex)})`;
+    cursor = match.end;
+  }
+  return out + markdown.slice(cursor);
 }

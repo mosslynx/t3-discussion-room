@@ -80,6 +80,12 @@ import {
 } from "./discussion.logic";
 import { DiscussionSelectionToolbar } from "./DiscussionSelectionToolbar";
 import {
+  DiscussionMemberMentionText,
+  DiscussionMentionMembersContext,
+  discussionMemberMentionTextClass,
+  findDiscussionMemberIndexByName,
+} from "./DiscussionMemberMention";
+import {
   DiscussionRoundSummaryCard,
   DiscussionSummaryMemberList,
 } from "./DiscussionRoundSummaryCard";
@@ -96,6 +102,26 @@ export const discussionIcons = {
 };
 
 const BRANCH_CONTEXT_RECENT_LIMIT = 3;
+const REPLY_TO_MARKER = "\uE000";
+
+function renderColoredReplyTo(
+  translatedLabel: string,
+  replyTo: string | null | undefined,
+  replyToIndex: number,
+): ReactNode {
+  if (!replyTo || replyToIndex < 0) return translatedLabel;
+  const markerIndex = translatedLabel.indexOf(REPLY_TO_MARKER);
+  if (markerIndex < 0) return translatedLabel;
+  return (
+    <>
+      {translatedLabel.slice(0, markerIndex)}
+      <span className={cn("font-medium", discussionMemberMentionTextClass(replyToIndex))}>
+        {replyTo}
+      </span>
+      {translatedLabel.slice(markerIndex + REPLY_TO_MARKER.length)}
+    </>
+  );
+}
 
 function DiscussionUserBubble({
   rowId,
@@ -193,7 +219,7 @@ function DiscussionUserBubble({
         data-discussion-quote-author=""
         className="whitespace-pre-wrap"
       >
-        {text}
+        <DiscussionMemberMentionText text={text} members={members} />
       </div>
     </div>
   );
@@ -955,911 +981,1117 @@ export function DiscussionMessages({
           }}
         >
           <MarkdownFindContext value={findActive}>
-            <div className="flex min-h-full w-full min-w-0 flex-col gap-6 py-4">
-              {audience !== null && branchContext.length > 0 ? (
-                <div className="mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) flex-col gap-5">
-                  <div className="flex w-full min-w-0 items-center gap-3">
-                    <div className="h-px flex-1 bg-border/60" aria-hidden />
-                    <button
-                      type="button"
-                      aria-expanded={isBranchContextOpen}
-                      className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-full border border-border/60 bg-muted/30 px-3 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                      onClick={toggleBranchContext}
-                    >
-                      <GitBranchIcon className="size-3.5 shrink-0" aria-hidden />
-                      <span className="truncate">{branchContextSummary}</span>
-                      {isBranchContextOpen ? (
-                        <ChevronDownIcon className="size-3.5 shrink-0" aria-hidden />
-                      ) : (
-                        <ChevronRightIcon className="size-3.5 shrink-0" aria-hidden />
-                      )}
-                    </button>
-                    <div className="h-px flex-1 bg-border/60" aria-hidden />
-                  </div>
-                  {isBranchContextOpen ? (
-                    <>
-                      {hiddenBranchContextCount > 0 ? (
-                        <div className="flex justify-center">
-                          <Button size="xs" variant="ghost-muted" onClick={showAllBranchContext}>
-                            {gt`Show earlier (${{ count: hiddenBranchContextCount }})`}
-                          </Button>
-                        </div>
-                      ) : null}
-                      <div className="mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) flex-col gap-5 opacity-80">
-                        {visibleBranchContext.map(({ kind, turn, message, replies }) => {
-                          const completedReplies = replies.filter(
-                            (reply) =>
-                              reply.step?.status === "completed" &&
-                              typeof reply.step.result === "string" &&
-                              reply.step.result.trim().length > 0 &&
-                              reply.step.result.trim() !== DISCUSSION_PASS,
-                          );
-                          return (
-                            <div key={turn} className="flex min-w-0 flex-col gap-4">
-                              <div className="ml-auto w-fit max-w-[85%] space-y-1">
-                                <div className="flex items-center justify-end gap-1 text-2xs text-muted-foreground/80">
-                                  {kind === "independent" ? (
-                                    <Columns2Icon className="size-3 shrink-0" aria-hidden />
-                                  ) : (
-                                    <MessagesSquareIcon className="size-3 shrink-0" aria-hidden />
-                                  )}
-                                  <span>
-                                    {kind === "independent"
-                                      ? gt`Independent answer · ${{ name: privateMemberName }} only`
-                                      : gt`Public discussion`}
-                                  </span>
-                                </div>
-                                <div
-                                  dir="auto"
-                                  data-discussion-quote-source={discussionMessageStep(turn)}
-                                  data-discussion-quote-author=""
-                                  className="rounded-2xl bg-message/70 px-4 py-2.5 text-sm leading-relaxed wrap-anywhere whitespace-pre-wrap text-message-foreground/90"
-                                >
-                                  {byId.get(discussionMessageStep(turn))?.text ?? message.question}
-                                </div>
-                              </div>
-                              {completedReplies.map(({ member, step, name }) => {
-                                const author = members[member];
-                                if (!author || typeof step?.result !== "string") return null;
-                                const provider = providers.find(
-                                  (item) => item.instanceId === author.instanceId,
-                                );
-                                const model = message.models[member]?.model ?? author.model;
-                                const modelName =
-                                  options
-                                    .get(author.instanceId)
-                                    ?.find((option) => option.slug === model)?.name ?? model;
-                                return (
-                                  <article key={name} className="flex items-start gap-2.5 text-sm">
-                                    {provider ? (
-                                      <ProviderInstanceIcon
-                                        {...provider}
-                                        className="mt-0.5 size-4 shrink-0"
-                                        iconClassName="size-4"
-                                      />
+            <DiscussionMentionMembersContext value={members}>
+              <div className="flex min-h-full w-full min-w-0 flex-col gap-6 py-4">
+                {audience !== null && branchContext.length > 0 ? (
+                  <div className="mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) flex-col gap-5">
+                    <div className="flex w-full min-w-0 items-center gap-3">
+                      <div className="h-px flex-1 bg-border/60" aria-hidden />
+                      <button
+                        type="button"
+                        aria-expanded={isBranchContextOpen}
+                        className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-full border border-border/60 bg-muted/30 px-3 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                        onClick={toggleBranchContext}
+                      >
+                        <GitBranchIcon className="size-3.5 shrink-0" aria-hidden />
+                        <span className="truncate">{branchContextSummary}</span>
+                        {isBranchContextOpen ? (
+                          <ChevronDownIcon className="size-3.5 shrink-0" aria-hidden />
+                        ) : (
+                          <ChevronRightIcon className="size-3.5 shrink-0" aria-hidden />
+                        )}
+                      </button>
+                      <div className="h-px flex-1 bg-border/60" aria-hidden />
+                    </div>
+                    {isBranchContextOpen ? (
+                      <>
+                        {hiddenBranchContextCount > 0 ? (
+                          <div className="flex justify-center">
+                            <Button size="xs" variant="ghost-muted" onClick={showAllBranchContext}>
+                              {gt`Show earlier (${{ count: hiddenBranchContextCount }})`}
+                            </Button>
+                          </div>
+                        ) : null}
+                        <div className="mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) flex-col gap-5 opacity-80">
+                          {visibleBranchContext.map(({ kind, turn, message, replies }) => {
+                            const completedReplies = replies.filter(
+                              (reply) =>
+                                reply.step?.status === "completed" &&
+                                typeof reply.step.result === "string" &&
+                                reply.step.result.trim().length > 0 &&
+                                reply.step.result.trim() !== DISCUSSION_PASS,
+                            );
+                            return (
+                              <div key={turn} className="flex min-w-0 flex-col gap-4">
+                                <div className="ml-auto w-fit max-w-[85%] space-y-1">
+                                  <div className="flex items-center justify-end gap-1 text-2xs text-muted-foreground/80">
+                                    {kind === "independent" ? (
+                                      <Columns2Icon className="size-3 shrink-0" aria-hidden />
                                     ) : (
-                                      <MessagesSquareIcon
-                                        className="mt-0.5 size-4 shrink-0 text-muted-foreground"
-                                        aria-hidden
-                                      />
+                                      <MessagesSquareIcon className="size-3 shrink-0" aria-hidden />
                                     )}
-                                    <div className="min-w-0 flex-1 space-y-1">
-                                      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                                        <span className="font-medium text-foreground/90">
-                                          {author.name}
-                                        </span>
-                                        {removedMemberSet.has(member) ? (
-                                          <span className="rounded bg-muted/70 px-1.5 py-0.5 text-3xs font-normal text-muted-foreground">
-                                            <T context="removed discussion member badge">Removed</T>
-                                          </span>
-                                        ) : null}
-                                        <span className="text-xs wrap-anywhere text-muted-foreground">
-                                          {modelName}
-                                        </span>
-                                      </div>
-                                      <div
-                                        data-discussion-quote-source={name}
-                                        data-discussion-quote-author={author.name}
-                                        data-discussion-quote-member={String(member)}
-                                      >
-                                        <ChatMarkdown
-                                          text={step.result}
-                                          cwd={undefined}
-                                          environmentId={discussionStepEnvironmentId(
-                                            step.environmentId,
-                                            environmentId,
-                                          )}
-                                          className="text-sm leading-relaxed text-foreground/85"
+                                    <span>
+                                      {kind === "independent"
+                                        ? gt`Independent answer · ${{ name: privateMemberName }} only`
+                                        : gt`Public discussion`}
+                                    </span>
+                                  </div>
+                                  <div
+                                    dir="auto"
+                                    data-discussion-quote-source={discussionMessageStep(turn)}
+                                    data-discussion-quote-author=""
+                                    className="rounded-2xl bg-message/70 px-4 py-2.5 text-sm leading-relaxed wrap-anywhere whitespace-pre-wrap text-message-foreground/90"
+                                  >
+                                    <DiscussionMemberMentionText
+                                      text={
+                                        byId.get(discussionMessageStep(turn))?.text ??
+                                        message.question
+                                      }
+                                      members={members}
+                                    />
+                                  </div>
+                                </div>
+                                {completedReplies.map(({ member, step, name }) => {
+                                  const author = members[member];
+                                  if (!author || typeof step?.result !== "string") return null;
+                                  const provider = providers.find(
+                                    (item) => item.instanceId === author.instanceId,
+                                  );
+                                  const model = message.models[member]?.model ?? author.model;
+                                  const modelName =
+                                    options
+                                      .get(author.instanceId)
+                                      ?.find((option) => option.slug === model)?.name ?? model;
+                                  return (
+                                    <article
+                                      key={name}
+                                      className="flex items-start gap-2.5 text-sm"
+                                    >
+                                      {provider ? (
+                                        <ProviderInstanceIcon
+                                          {...provider}
+                                          className="mt-0.5 size-4 shrink-0"
+                                          iconClassName="size-4"
                                         />
+                                      ) : (
+                                        <MessagesSquareIcon
+                                          className="mt-0.5 size-4 shrink-0 text-muted-foreground"
+                                          aria-hidden
+                                        />
+                                      )}
+                                      <div className="min-w-0 flex-1 space-y-1">
+                                        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                                          <span className="font-medium text-foreground/90">
+                                            {author.name}
+                                          </span>
+                                          {removedMemberSet.has(member) ? (
+                                            <span className="rounded bg-muted/70 px-1.5 py-0.5 text-3xs font-normal text-muted-foreground">
+                                              <T context="removed discussion member badge">
+                                                Removed
+                                              </T>
+                                            </span>
+                                          ) : null}
+                                          <span className="text-xs wrap-anywhere text-muted-foreground">
+                                            {modelName}
+                                          </span>
+                                        </div>
+                                        <div
+                                          data-discussion-quote-source={name}
+                                          data-discussion-quote-author={author.name}
+                                          data-discussion-quote-member={String(member)}
+                                        >
+                                          <ChatMarkdown
+                                            text={step.result}
+                                            cwd={undefined}
+                                            environmentId={discussionStepEnvironmentId(
+                                              step.environmentId,
+                                              environmentId,
+                                            )}
+                                            className="text-sm leading-relaxed text-foreground/85"
+                                          />
+                                        </div>
                                       </div>
-                                    </div>
-                                  </article>
-                                );
-                              })}
-                            </div>
-                          );
-                        })}
-                      </div>
-                      <div className="flex w-full min-w-0 items-center gap-3">
-                        <div className="h-px flex-1 bg-border/60" aria-hidden />
-                        <span className="inline-flex min-w-0 items-center gap-1.5 text-2xs text-muted-foreground/80">
-                          <LockKeyholeIcon className="size-3 shrink-0" aria-hidden />
-                          <span className="truncate">
-                            <T>Inherited context above · messages below stay private</T>
+                                    </article>
+                                  );
+                                })}
+                              </div>
+                            );
+                          })}
+                        </div>
+                        <div className="flex w-full min-w-0 items-center gap-3">
+                          <div className="h-px flex-1 bg-border/60" aria-hidden />
+                          <span className="inline-flex min-w-0 items-center gap-1.5 text-2xs text-muted-foreground/80">
+                            <LockKeyholeIcon className="size-3 shrink-0" aria-hidden />
+                            <span className="truncate">
+                              <T>Inherited context above · messages below stay private</T>
+                            </span>
                           </span>
-                        </span>
-                        <div className="h-px flex-1 bg-border/60" aria-hidden />
-                      </div>
-                    </>
-                  ) : null}
-                </div>
-              ) : null}
-              {audience !== null && viewTimeline.length === 0 && !isBranchContextOpen ? (
-                <div className="mx-auto flex w-full max-w-md flex-col items-center gap-1.5 py-8 text-center text-xs text-muted-foreground">
-                  <LockKeyholeIcon className="size-4 text-muted-foreground/60" aria-hidden />
-                  <p className="leading-relaxed">
-                    {branchContext.length > 0 ? (
-                      <T>
-                        This view inherits the context shown above. Messages here stay private to
-                        you and the selected members and will not flow back into the public
-                        discussion.
-                      </T>
-                    ) : (
-                      <T>
-                        No prior context inherited yet. Messages here stay private to you and the
-                        selected members and will not flow back into the public discussion.
-                      </T>
-                    )}
-                  </p>
-                </div>
-              ) : null}
-              {timeline.map((turnItem) => {
-                const { turn, message, replies } = turnItem;
-                const Icon = discussionIcons[message.visibility];
-                const quoteIds =
-                  message.visibility === "independent"
-                    ? replies
-                        .filter(
-                          ({ step }) =>
-                            step?.status === "completed" &&
-                            typeof step.result === "string" &&
-                            step.result.trim(),
+                          <div className="h-px flex-1 bg-border/60" aria-hidden />
+                        </div>
+                      </>
+                    ) : null}
+                  </div>
+                ) : null}
+                {audience !== null && viewTimeline.length === 0 && !isBranchContextOpen ? (
+                  <div className="mx-auto flex w-full max-w-md flex-col items-center gap-1.5 py-8 text-center text-xs text-muted-foreground">
+                    <LockKeyholeIcon className="size-4 text-muted-foreground/60" aria-hidden />
+                    <p className="leading-relaxed">
+                      {branchContext.length > 0 ? (
+                        <T>
+                          This view inherits the context shown above. Messages here stay private to
+                          you and the selected members and will not flow back into the public
+                          discussion.
+                        </T>
+                      ) : (
+                        <T>
+                          No prior context inherited yet. Messages here stay private to you and the
+                          selected members and will not flow back into the public discussion.
+                        </T>
+                      )}
+                    </p>
+                  </div>
+                ) : null}
+                {timeline.map((turnItem) => {
+                  const { turn, message, replies } = turnItem;
+                  const Icon = discussionIcons[message.visibility];
+                  const quoteIds =
+                    message.visibility === "independent"
+                      ? replies
+                          .filter(
+                            ({ step }) =>
+                              step?.status === "completed" &&
+                              typeof step.result === "string" &&
+                              step.result.trim(),
+                          )
+                          .map((reply) => reply.name)
+                      : [];
+                  const questionRowId = discussionMessageStep(turn);
+                  const question = byId.get(questionRowId);
+                  const isQuestionFindActive = findActive && activeFindMatch?.id === questionRowId;
+                  const scope = message.audience;
+                  const sharedCount =
+                    message.visibility === "independent"
+                      ? replies.filter(({ name }) =>
+                          allTimeline.some(
+                            ({ turn: nextTurn, message: next }) =>
+                              nextTurn > turn &&
+                              next.visibility === "public" &&
+                              (next.quotes.includes(name) || next.shares?.includes(name)),
+                          ),
+                        ).length
+                      : 0;
+                  const state =
+                    message.visibility === "independent"
+                      ? independentTurnState(
+                          replies,
+                          sharedCount,
+                          viewTimeline.some((item) => item.turn > turn),
                         )
-                        .map((reply) => reply.name)
+                      : null;
+                  const collapse = state !== null && state.collapsed;
+                  const isOpen = cardOpen.get(turn) ?? !collapse;
+                  const isCompare =
+                    message.visibility === "independent" &&
+                    isOpen &&
+                    replies.length >= 2 &&
+                    compareTurns.has(turn);
+                  const summaryInfo = discussionTurnSummary(data.steps, turn, stepByName);
+                  const hasCompletedSummary =
+                    summaryInfo.status === "completed" && summaryInfo.summary !== null;
+                  const isTurnRunning = isDiscussionTurnRunning({
+                    turn,
+                    message,
+                    replies,
+                    stepNames: stepByName,
+                    summaryStatus: summaryInfo.status,
+                    latestAllTurn,
+                    runEnded: data.run.endedAt !== null,
+                    runStatus: data.run.status,
+                  });
+                  const completedReplies = replies.filter(
+                    ({ step }) =>
+                      step?.status === "completed" &&
+                      typeof step.result === "string" &&
+                      step.result.trim().length > 0 &&
+                      step.result.trim() !== DISCUSSION_PASS,
+                  );
+                  const hasCollapsibleProcess =
+                    message.visibility !== "independent" && replies.length >= 2;
+                  const processCollapsedByDefault = discussionProcessCollapseDefault({
+                    turn,
+                    latestTurnInView,
+                    visibility: message.visibility,
+                    automatic: message.automatic,
+                    replyCount: replies.length,
+                    hasCompletedSummary,
+                    isRunning: isTurnRunning,
+                  });
+                  const isProcessExpanded =
+                    !hasCollapsibleProcess ||
+                    isTurnRunning ||
+                    (processOpenOverrides.get(turn) ?? !processCollapsedByDefault);
+                  const processReplyCount =
+                    completedReplies.length > 0 ? completedReplies.length : replies.length;
+                  const replyChain = hasCollapsibleProcess
+                    ? discussionReplyChainPreview(replies, members)
                     : [];
-                const questionRowId = discussionMessageStep(turn);
-                const question = byId.get(questionRowId);
-                const isQuestionFindActive = findActive && activeFindMatch?.id === questionRowId;
-                const scope = message.audience;
-                const sharedCount =
-                  message.visibility === "independent"
-                    ? replies.filter(({ name }) =>
-                        allTimeline.some(
-                          ({ turn: nextTurn, message: next }) =>
-                            nextTurn > turn &&
-                            next.visibility === "public" &&
-                            (next.quotes.includes(name) || next.shares?.includes(name)),
+                  const participatingMembers = hasCollapsibleProcess
+                    ? [
+                        ...new Set(
+                          (completedReplies.length > 0 ? completedReplies : replies).map(
+                            ({ member }) => member,
+                          ),
                         ),
-                      ).length
-                    : 0;
-                const state =
-                  message.visibility === "independent"
-                    ? independentTurnState(
-                        replies,
-                        sharedCount,
-                        viewTimeline.some((item) => item.turn > turn),
-                      )
-                    : null;
-                const collapse = state !== null && state.collapsed;
-                const isOpen = cardOpen.get(turn) ?? !collapse;
-                const isCompare =
-                  message.visibility === "independent" &&
-                  isOpen &&
-                  replies.length >= 2 &&
-                  compareTurns.has(turn);
-                const summaryInfo = discussionTurnSummary(data.steps, turn, stepByName);
-                const hasCompletedSummary =
-                  summaryInfo.status === "completed" && summaryInfo.summary !== null;
-                const isTurnRunning = isDiscussionTurnRunning({
-                  turn,
-                  message,
-                  replies,
-                  stepNames: stepByName,
-                  summaryStatus: summaryInfo.status,
-                  latestAllTurn,
-                  runEnded: data.run.endedAt !== null,
-                  runStatus: data.run.status,
-                });
-                const completedReplies = replies.filter(
-                  ({ step }) =>
-                    step?.status === "completed" &&
-                    typeof step.result === "string" &&
-                    step.result.trim().length > 0 &&
-                    step.result.trim() !== DISCUSSION_PASS,
-                );
-                const hasCollapsibleProcess =
-                  message.visibility !== "independent" && replies.length >= 2;
-                const processCollapsedByDefault = discussionProcessCollapseDefault({
-                  turn,
-                  latestTurnInView,
-                  visibility: message.visibility,
-                  automatic: message.automatic,
-                  replyCount: replies.length,
-                  hasCompletedSummary,
-                  isRunning: isTurnRunning,
-                });
-                const isProcessExpanded =
-                  !hasCollapsibleProcess ||
-                  isTurnRunning ||
-                  (processOpenOverrides.get(turn) ?? !processCollapsedByDefault);
-                const processReplyCount =
-                  completedReplies.length > 0 ? completedReplies.length : replies.length;
-                const replyChain = hasCollapsibleProcess
-                  ? discussionReplyChainPreview(replies, members)
-                  : [];
-                const participatingMembers = hasCollapsibleProcess
-                  ? [
-                      ...new Set(
-                        (completedReplies.length > 0 ? completedReplies : replies).map(
-                          ({ member }) => member,
-                        ),
-                      ),
-                    ]
-                  : [];
-                const turnMemberCount =
-                  message.members?.length ?? (message.models.length || members.length);
-                const turnFullAudience = discussionAudienceOf(message, turnMemberCount);
-                const turnAudienceMembers = turnFullAudience.filter(
-                  (index) => !removedMemberSet.has(index),
-                );
-                const defaultSummaryMember = discussionDefaultSummaryMember(
-                  turnItem,
-                  members.length,
-                  removedMemberSet,
-                );
-                const summaryOptionCount = (summaryModel ? 1 : 0) + turnAudienceMembers.length;
-                const isSummaryBusy = summarizingTurns?.has(turn) ?? false;
-                const canSummarizeTurn =
-                  canReply &&
-                  !isTurnRunning &&
-                  completedReplies.length >= 2 &&
-                  onSummarize !== undefined;
-                const isEligibleForWrapUp =
-                  (message.visibility === "public" || message.visibility === "group") &&
-                  !isTurnRunning &&
-                  replies.length >= 2 &&
-                  completedReplies.length > 0 &&
-                  canReply;
-                const showSummarizeAction =
-                  isEligibleForWrapUp &&
-                  completedReplies.length >= 2 &&
-                  !summaryInfo.step &&
-                  onSummarize !== undefined;
-                const showContinueAction =
-                  isEligibleForWrapUp &&
-                  turn === latestTurnInView &&
-                  message.automatic &&
-                  Boolean(canContinue) &&
-                  onContinueOpenFloor !== undefined &&
-                  summaryInfo.status !== "running";
-                const summaryRowId = discussionSummaryStep(turn);
-                const isSummaryFindActive = findActive && activeFindMatch?.id === summaryRowId;
-                const shouldRenderReplies =
-                  message.visibility === "independent" ? isOpen : isProcessExpanded;
+                      ]
+                    : [];
+                  const turnMemberCount =
+                    message.members?.length ?? (message.models.length || members.length);
+                  const turnFullAudience = discussionAudienceOf(message, turnMemberCount);
+                  const turnAudienceMembers = turnFullAudience.filter(
+                    (index) => !removedMemberSet.has(index),
+                  );
+                  const defaultSummaryMember = discussionDefaultSummaryMember(
+                    turnItem,
+                    members.length,
+                    removedMemberSet,
+                  );
+                  const summaryOptionCount = (summaryModel ? 1 : 0) + turnAudienceMembers.length;
+                  const isSummaryBusy = summarizingTurns?.has(turn) ?? false;
+                  const canSummarizeTurn =
+                    canReply &&
+                    !isTurnRunning &&
+                    completedReplies.length >= 2 &&
+                    onSummarize !== undefined;
+                  const isEligibleForWrapUp =
+                    (message.visibility === "public" || message.visibility === "group") &&
+                    !isTurnRunning &&
+                    replies.length >= 2 &&
+                    completedReplies.length > 0 &&
+                    canReply;
+                  const showSummarizeAction =
+                    isEligibleForWrapUp &&
+                    completedReplies.length >= 2 &&
+                    !summaryInfo.step &&
+                    onSummarize !== undefined;
+                  const showContinueAction =
+                    isEligibleForWrapUp &&
+                    turn === latestTurnInView &&
+                    message.automatic &&
+                    Boolean(canContinue) &&
+                    onContinueOpenFloor !== undefined &&
+                    summaryInfo.status !== "running";
+                  const summaryRowId = discussionSummaryStep(turn);
+                  const isSummaryFindActive = findActive && activeFindMatch?.id === summaryRowId;
+                  const shouldRenderReplies =
+                    message.visibility === "independent" ? isOpen : isProcessExpanded;
 
-                const renderedReplies = shouldRenderReplies ? (
-                  <div
-                    className={
-                      isCompare
-                        ? replies.length === 2
-                          ? "grid grid-cols-1 gap-3 @2xl/compare-card:grid-cols-2"
-                          : "grid grid-cols-1 gap-3 @2xl/compare-card:grid-cols-2 @5xl/compare-card:grid-cols-3"
-                        : message.visibility === "independent"
-                          ? "divide-y divide-border/60"
-                          : hasCollapsibleProcess
-                            ? "space-y-6"
-                            : "contents"
-                    }
-                  >
-                    {replies.map(({ member, name, step }) => {
-                      const author = members[member];
-                      if (!author) return null;
-                      const isRemovedMember = removedMemberSet.has(member);
-                      const provider = providers.find(
-                        (item) => item.instanceId === author.instanceId,
-                      );
-                      const model = message.models[member]?.model ?? author.model;
-                      const modelName =
-                        options.get(author.instanceId)?.find((option) => option.slug === model)
-                          ?.name ?? model;
-                      const hasReply = typeof step?.result === "string" && step.result.trim();
-                      const canCollapseReply =
-                        message.visibility !== "independent" &&
-                        step?.status === "completed" &&
-                        typeof step.result === "string" &&
-                        Boolean(hasReply);
-                      const isReplyCollapsed = canCollapseReply && collapsedReplies.has(name);
-                      const target =
-                        step?.threadId && step.turnId
-                          ? {
-                              threadId: step.threadId,
-                              turnId: step.turnId,
-                              environmentId: discussionStepEnvironmentId(
-                                step.environmentId,
-                                environmentId,
-                              ),
-                            }
-                          : null;
-                      const live =
-                        target !== null && step?.status === "running" && data.run.endedAt === null;
-                      const source = byId.get(name);
-                      const pass = Number(name.match(/reply-\d+-(\d+)-/)?.[1] ?? 0);
-                      const replyTo = discussionReplyTo(
-                        { member, name, step },
-                        pass,
-                        replies,
-                        members,
-                      );
-                      const showActions =
-                        message.visibility !== "independent" ||
-                        isCompare ||
-                        expandedReplies.has(name);
-                      const isAlreadyPrivateWithMember =
-                        audience !== null && audience.length === 1 && audience[0] === member;
-                      const isReplyFindActive = findActive && activeFindMatch?.id === name;
+                  const renderedReplies = shouldRenderReplies ? (
+                    <div
+                      className={
+                        isCompare
+                          ? replies.length === 2
+                            ? "grid grid-cols-1 gap-3 @2xl/compare-card:grid-cols-2"
+                            : "grid grid-cols-1 gap-3 @2xl/compare-card:grid-cols-2 @5xl/compare-card:grid-cols-3"
+                          : message.visibility === "independent"
+                            ? "divide-y divide-border/60"
+                            : hasCollapsibleProcess
+                              ? "space-y-6"
+                              : "contents"
+                      }
+                    >
+                      {replies.map(({ member, name, step }) => {
+                        const author = members[member];
+                        if (!author) return null;
+                        const isRemovedMember = removedMemberSet.has(member);
+                        const provider = providers.find(
+                          (item) => item.instanceId === author.instanceId,
+                        );
+                        const model = message.models[member]?.model ?? author.model;
+                        const modelName =
+                          options.get(author.instanceId)?.find((option) => option.slug === model)
+                            ?.name ?? model;
+                        const hasReply = typeof step?.result === "string" && step.result.trim();
+                        const canCollapseReply =
+                          message.visibility !== "independent" &&
+                          step?.status === "completed" &&
+                          typeof step.result === "string" &&
+                          Boolean(hasReply);
+                        const isReplyCollapsed = canCollapseReply && collapsedReplies.has(name);
+                        const target =
+                          step?.threadId && step.turnId
+                            ? {
+                                threadId: step.threadId,
+                                turnId: step.turnId,
+                                environmentId: discussionStepEnvironmentId(
+                                  step.environmentId,
+                                  environmentId,
+                                ),
+                              }
+                            : null;
+                        const live =
+                          target !== null &&
+                          step?.status === "running" &&
+                          data.run.endedAt === null;
+                        const source = byId.get(name);
+                        const pass = Number(name.match(/reply-\d+-(\d+)-/)?.[1] ?? 0);
+                        const replyTo = discussionReplyTo(
+                          { member, name, step },
+                          pass,
+                          replies,
+                          members,
+                        );
+                        const replyToIndex = findDiscussionMemberIndexByName(members, replyTo);
+                        const showActions =
+                          message.visibility !== "independent" ||
+                          isCompare ||
+                          expandedReplies.has(name);
+                        const isAlreadyPrivateWithMember =
+                          audience !== null && audience.length === 1 && audience[0] === member;
+                        const isReplyFindActive = findActive && activeFindMatch?.id === name;
 
-                      if (isReplyCollapsed && typeof step?.result === "string") {
-                        return (
-                          <article
-                            key={name}
-                            data-timeline-row-id={name}
-                            data-find-active={isReplyFindActive ? "true" : undefined}
-                            className={cn(
-                              "min-w-0 transition-shadow duration-300 data-[jump-highlight=true]:rounded-xl data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background",
-                              isReplyFindActive &&
-                                "-mx-2 rounded-xl px-2 py-1 ring-2 ring-primary/40",
-                            )}
+                        if (isReplyCollapsed && typeof step?.result === "string") {
+                          return (
+                            <article
+                              key={name}
+                              data-timeline-row-id={name}
+                              data-find-active={isReplyFindActive ? "true" : undefined}
+                              className={cn(
+                                "min-w-0 transition-shadow duration-300 data-[jump-highlight=true]:rounded-xl data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background",
+                                isReplyFindActive &&
+                                  "-mx-2 rounded-xl px-2 py-1 ring-2 ring-primary/40",
+                              )}
+                            >
+                              <button
+                                type="button"
+                                aria-expanded={false}
+                                onClick={() =>
+                                  setCollapsedReplies((previous) => {
+                                    const next = new Set(previous);
+                                    next.delete(name);
+                                    return next;
+                                  })
+                                }
+                                className="flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                              >
+                                <span className="shrink-0">
+                                  {provider ? (
+                                    <ProviderInstanceIcon
+                                      {...provider}
+                                      className="size-4"
+                                      iconClassName="size-4"
+                                    />
+                                  ) : (
+                                    <MessagesSquareIcon className="size-4" aria-hidden />
+                                  )}
+                                </span>
+                                <span className="shrink-0 font-medium text-foreground/85">
+                                  {author.name}
+                                </span>
+                                {isRemovedMember ? (
+                                  <span className="shrink-0 rounded bg-muted/70 px-1 py-px text-3xs font-normal text-muted-foreground">
+                                    <T context="removed discussion member badge">Removed</T>
+                                  </span>
+                                ) : null}
+                                {pass > 0 ? (
+                                  <span className="inline-flex shrink-0 items-center gap-1 text-muted-foreground/80">
+                                    <ReplyIcon className="size-3 shrink-0" aria-hidden />
+                                    <span
+                                      className={
+                                        replyToIndex >= 0
+                                          ? cn(
+                                              "font-medium",
+                                              discussionMemberMentionTextClass(replyToIndex),
+                                            )
+                                          : undefined
+                                      }
+                                    >
+                                      {replyTo ?? gt`You`}
+                                    </span>
+                                  </span>
+                                ) : null}
+                                <span
+                                  data-thread-find-text="true"
+                                  className="min-w-0 flex-1 truncate"
+                                >
+                                  {discussionPlainSummary(step.result)}
+                                </span>
+                                <ChevronRightIcon className="size-4 shrink-0" aria-hidden />
+                              </button>
+                            </article>
+                          );
+                        }
+
+                        const memberIcon = provider ? (
+                          <ProviderInstanceIcon
+                            {...provider}
+                            className={isCompare ? "mt-0.5 size-4" : "mt-1 size-4"}
+                            iconClassName="size-4"
+                          />
+                        ) : (
+                          <MessagesSquareIcon
+                            className={isCompare ? "mt-0.5 size-4" : "mt-1 size-4"}
+                          />
+                        );
+                        const iconButton = isAlreadyPrivateWithMember ? (
+                          <span className="shrink-0 self-start">{memberIcon}</span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="shrink-0 self-start"
+                            disabled={!canReply}
+                            aria-label={gt`Private chat with ${{ name: author.name }}`}
+                            onClick={() => onReply(member)}
                           >
-                            <button
-                              type="button"
-                              aria-expanded={false}
+                            {memberIcon}
+                          </button>
+                        );
+                        const collapseButton =
+                          !isCompare &&
+                          message.visibility === "independent" &&
+                          expandedReplies.has(name) ? (
+                            <Button
+                              size="icon-xs"
+                              variant="ghost-muted"
+                              className="shrink-0"
+                              aria-expanded={true}
+                              aria-label={gt`Collapse reply`}
                               onClick={() =>
-                                setCollapsedReplies((previous) => {
+                                setExpandedReplies((previous) => {
                                   const next = new Set(previous);
                                   next.delete(name);
                                   return next;
                                 })
                               }
-                              className="flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                             >
-                              <span className="shrink-0">
-                                {provider ? (
-                                  <ProviderInstanceIcon
-                                    {...provider}
-                                    className="size-4"
-                                    iconClassName="size-4"
-                                  />
-                                ) : (
-                                  <MessagesSquareIcon className="size-4" aria-hidden />
-                                )}
-                              </span>
-                              <span className="shrink-0 font-medium text-foreground/85">
-                                {author.name}
-                              </span>
-                              {isRemovedMember ? (
-                                <span className="shrink-0 rounded bg-muted/70 px-1 py-px text-3xs font-normal text-muted-foreground">
-                                  <T context="removed discussion member badge">Removed</T>
-                                </span>
-                              ) : null}
-                              {pass > 0 ? (
-                                <span className="inline-flex shrink-0 items-center gap-1 text-muted-foreground/80">
-                                  <ReplyIcon className="size-3 shrink-0" aria-hidden />
-                                  <span>{replyTo ?? gt`You`}</span>
-                                </span>
-                              ) : null}
-                              <span
-                                data-thread-find-text="true"
-                                className="min-w-0 flex-1 truncate"
-                              >
-                                {discussionPlainSummary(step.result)}
-                              </span>
-                              <ChevronRightIcon className="size-4 shrink-0" aria-hidden />
-                            </button>
-                          </article>
-                        );
-                      }
-
-                      const memberIcon = provider ? (
-                        <ProviderInstanceIcon
-                          {...provider}
-                          className={isCompare ? "mt-0.5 size-4" : "mt-1 size-4"}
-                          iconClassName="size-4"
-                        />
-                      ) : (
-                        <MessagesSquareIcon
-                          className={isCompare ? "mt-0.5 size-4" : "mt-1 size-4"}
-                        />
-                      );
-                      const iconButton = isAlreadyPrivateWithMember ? (
-                        <span className="shrink-0 self-start">{memberIcon}</span>
-                      ) : (
-                        <button
-                          type="button"
-                          className="shrink-0 self-start"
-                          disabled={!canReply}
-                          aria-label={gt`Private chat with ${{ name: author.name }}`}
-                          onClick={() => onReply(member)}
-                        >
-                          {memberIcon}
-                        </button>
-                      );
-                      const collapseButton =
-                        !isCompare &&
-                        message.visibility === "independent" &&
-                        expandedReplies.has(name) ? (
-                          <Button
-                            size="icon-xs"
-                            variant="ghost-muted"
-                            className="shrink-0"
-                            aria-expanded={true}
-                            aria-label={gt`Collapse reply`}
-                            onClick={() =>
-                              setExpandedReplies((previous) => {
-                                const next = new Set(previous);
-                                next.delete(name);
-                                return next;
-                              })
-                            }
-                          >
-                            <ChevronDownIcon />
-                          </Button>
-                        ) : canCollapseReply ? (
-                          <Button
-                            size="icon-xs"
-                            variant="ghost-muted"
-                            className="shrink-0"
-                            aria-expanded={true}
-                            aria-label={gt`Collapse reply`}
-                            onClick={() =>
-                              setCollapsedReplies((previous) => {
-                                const next = new Set(previous);
-                                next.add(name);
-                                return next;
-                              })
-                            }
-                          >
-                            <ChevronDownIcon />
-                          </Button>
-                        ) : null;
-                      const replyActions =
-                        canReply && hasReply && showActions ? (
-                          <div
-                            className={cn(
-                              "flex flex-wrap items-center gap-0.5 transition-opacity pointer-fine:opacity-0 pointer-fine:group-focus-within/reply:opacity-100 pointer-fine:group-hover/reply:opacity-100",
-                              isCompare ? "pt-0.5" : "mt-1",
-                            )}
-                          >
-                            {source ? (
-                              <Button
-                                size="xs"
-                                variant="ghost-muted"
-                                onClick={() => onShare(source)}
-                              >
-                                <ShareIcon />
-                                <T>Share</T>
-                              </Button>
-                            ) : null}
-                            <Button
-                              size="xs"
-                              variant="ghost-muted"
-                              onClick={() => {
-                                if (
-                                  typeof step?.result !== "string" ||
-                                  !navigator.clipboard?.writeText
-                                ) {
-                                  return;
-                                }
-                                void navigator.clipboard
-                                  .writeText(step.result)
-                                  .then(() => {
-                                    setCopied(name);
-                                    setTimeout(() => setCopied(null), 1200);
-                                  })
-                                  .catch(() => {});
-                              }}
-                            >
-                              {copied === name ? <CheckIcon /> : <CopyIcon />}
-                              {copied === name ? gt`Copied` : gt`Copy`}
+                              <ChevronDownIcon />
                             </Button>
-                            {source && onReplyQuote && !quoteIds.includes(name) ? (
-                              <Button
-                                size="xs"
-                                variant="ghost-muted"
-                                onClick={() => onReplyQuote(source.id)}
-                              >
-                                <QuoteIcon />
-                                <T context="verb, quotes a discussion reply in the composer">
-                                  Quote
-                                </T>
-                              </Button>
-                            ) : null}
-                            {!isAlreadyPrivateWithMember ? (
-                              <Button
-                                size="xs"
-                                variant="ghost-muted"
-                                onClick={() => onReply(member, source?.id)}
-                              >
-                                <ReplyIcon />
-                                {labels.single}
-                              </Button>
-                            ) : null}
-                            {quoteIds.includes(name) && !selectedQuotes.includes(name) ? (
-                              <Button
-                                variant="ghost-muted"
-                                size="xs"
-                                onClick={() => onQuote([name])}
-                              >
-                                <QuoteIcon />
-                                <T>Quote publicly</T>
-                              </Button>
-                            ) : null}
-                          </div>
-                        ) : null;
-                      const headerContent = (
-                        <>
-                          {isAlreadyPrivateWithMember ? (
-                            <span className="font-medium">{author.name}</span>
-                          ) : (
-                            <button
-                              type="button"
-                              className="font-medium hover:underline"
-                              disabled={!canReply}
-                              onClick={() => onReply(member)}
-                            >
-                              {author.name}
-                            </button>
-                          )}
-                          {isRemovedMember ? (
-                            <span className="rounded bg-muted/70 px-1.5 py-0.5 text-3xs font-normal text-muted-foreground">
-                              <T context="removed discussion member badge">Removed</T>
-                            </span>
-                          ) : null}
-                          <span className="text-xs wrap-anywhere text-muted-foreground">
-                            {modelName}
-                          </span>
-                          {message.visibility === "independent" ? (
-                            <span className="text-xs text-muted-foreground">
-                              {step?.status === "running"
-                                ? gt`Replying…`
-                                : step?.status === "failed"
-                                  ? step.detail?.includes("interrupted")
-                                    ? gt`Stopped`
-                                    : gt`Failed`
-                                  : hasReply
-                                    ? gt`Completed`
-                                    : gt`Waiting for reply…`}
-                            </span>
-                          ) : null}
-                          {target && step?.status !== "running" && showActions ? (
+                          ) : canCollapseReply ? (
                             <Button
-                              size="xs"
+                              size="icon-xs"
                               variant="ghost-muted"
-                              aria-expanded={activity === name}
-                              onClick={() => setActivity(activity === name ? null : name)}
-                            >
-                              {gt`Activity`}
-                            </Button>
-                          ) : null}
-                          {pass > 0 ? (
-                            <span className="flex items-center gap-1 text-xs text-muted-foreground">
-                              <ReplyIcon className="size-3" />
-                              {gt`Replying to ${replyTo ?? gt`You`}`}
-                            </span>
-                          ) : null}
-                        </>
-                      );
-                      const turnView =
-                        target && (live || activity === name) ? (
-                          <DiscussionTurn
-                            key={target.turnId}
-                            environmentId={target.environmentId}
-                            runId={data.run.runId}
-                            threadId={target.threadId}
-                            turnId={target.turnId}
-                            running={live}
-                            memberName={author.name}
-                          />
-                        ) : null;
-                      const statusFallback = (
-                        <p className="text-sm text-muted-foreground">
-                          {step?.status === "failed"
-                            ? step.detail?.includes("interrupted") ||
-                              step.detail === "Discussion turn stopped."
-                              ? gt`Stopped`
-                              : (step.detail ?? gt`Failed`)
-                            : step?.status === "completed" || data.run.endedAt !== null
-                              ? gt`No reply`
-                              : step?.status === "running"
-                                ? gt`Replying…`
-                                : gt`Waiting for reply…`}
-                        </p>
-                      );
-                      return isCompare ? (
-                        <article
-                          key={name}
-                          data-timeline-row-id={name}
-                          data-find-active={isReplyFindActive ? "true" : undefined}
-                          className={cn(
-                            "group/reply flex min-w-0 flex-col gap-2 rounded-lg border border-border/60 bg-background/80 p-3 transition-shadow duration-300 data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background",
-                            isReplyFindActive && "ring-2 ring-primary/40",
-                          )}
-                        >
-                          <div className="flex min-w-0 items-start gap-2 text-sm">
-                            {iconButton}
-                            <div className="flex min-h-6 min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
-                              {headerContent}
-                            </div>
-                            {collapseButton}
-                          </div>
-                          <div className="min-w-0 flex-1 max-h-[26rem] overflow-y-auto space-y-2">
-                            {turnView}
-                            {typeof step?.result === "string" && hasReply ? (
-                              <div
-                                data-thread-find-text="true"
-                                data-discussion-quote-source={name}
-                                data-discussion-quote-author={author.name}
-                                data-discussion-quote-member={String(member)}
-                              >
-                                <ChatMarkdown
-                                  text={step.result}
-                                  cwd={undefined}
-                                  environmentId={discussionStepEnvironmentId(
-                                    step.environmentId,
-                                    environmentId,
-                                  )}
-                                  className="text-sm leading-relaxed"
-                                />
-                              </div>
-                            ) : live ? null : (
-                              statusFallback
-                            )}
-                          </div>
-                          {replyActions}
-                        </article>
-                      ) : (
-                        <article
-                          key={name}
-                          data-timeline-row-id={name}
-                          data-find-active={isReplyFindActive ? "true" : undefined}
-                          className={cn(
-                            message.visibility === "independent"
-                              ? "group/reply grid grid-cols-[1.25rem_minmax(0,1fr)] gap-x-2 gap-y-1 py-2.5 first:pt-1 last:pb-1"
-                              : "group/reply grid grid-cols-[1.25rem_minmax(0,1fr)] gap-x-2 gap-y-1",
-                            "transition-shadow duration-300 data-[jump-highlight=true]:rounded-xl data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background",
-                            isReplyFindActive &&
-                              "-mx-2 rounded-xl px-2 py-1.5 ring-2 ring-primary/40",
-                          )}
-                        >
-                          {iconButton}
-                          <div className="flex min-w-0 items-start gap-x-2 text-sm">
-                            <div className="flex min-h-6 min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
-                              {headerContent}
-                            </div>
-                            {collapseButton}
-                          </div>
-                          <div className="col-start-2 min-w-0">
-                            {turnView}
-                            {message.visibility === "independent" &&
-                            typeof step?.result === "string" &&
-                            hasReply ? (
-                              <>
-                                {!expandedReplies.has(name) ? (
-                                  <button
-                                    type="button"
-                                    className="-mx-2 flex w-[calc(100%+1rem)] min-w-0 items-center gap-2 rounded-lg px-2 py-1 text-left text-xs text-muted-foreground hover:bg-muted/50 hover:text-foreground"
-                                    aria-expanded={expandedReplies.has(name)}
-                                    onClick={() =>
-                                      setExpandedReplies((previous) => {
-                                        const next = new Set(previous);
-                                        if (next.has(name)) next.delete(name);
-                                        else next.add(name);
-                                        return next;
-                                      })
-                                    }
-                                  >
-                                    <span
-                                      data-thread-find-text="true"
-                                      className="min-w-0 flex-1 truncate"
-                                    >
-                                      {discussionPlainSummary(step.result)}
-                                    </span>
-                                    <ChevronRightIcon className="size-4 shrink-0" />
-                                  </button>
-                                ) : null}
-                                {expandedReplies.has(name) ? (
-                                  <div
-                                    data-thread-find-text="true"
-                                    data-discussion-quote-source={name}
-                                    data-discussion-quote-author={author.name}
-                                    data-discussion-quote-member={String(member)}
-                                  >
-                                    <ChatMarkdown
-                                      text={step.result}
-                                      cwd={undefined}
-                                      environmentId={discussionStepEnvironmentId(
-                                        step.environmentId,
-                                        environmentId,
-                                      )}
-                                      className="pt-1 text-sm leading-relaxed"
-                                    />
-                                  </div>
-                                ) : null}
-                              </>
-                            ) : typeof step?.result === "string" && hasReply ? (
-                              <div
-                                data-thread-find-text="true"
-                                data-discussion-quote-source={name}
-                                data-discussion-quote-author={author.name}
-                                data-discussion-quote-member={String(member)}
-                              >
-                                <ChatMarkdown
-                                  text={step.result}
-                                  cwd={undefined}
-                                  environmentId={discussionStepEnvironmentId(
-                                    step.environmentId,
-                                    environmentId,
-                                  )}
-                                  className="text-sm leading-relaxed"
-                                />
-                              </div>
-                            ) : live ? null : (
-                              statusFallback
-                            )}
-                            {replyActions}
-                          </div>
-                        </article>
-                      );
-                    })}
-                  </div>
-                ) : null;
-
-                const summaryCard =
-                  summaryInfo.step && summaryInfo.status ? (
-                    <div
-                      className={
-                        message.visibility === "independent"
-                          ? "mx-auto w-full min-w-0 max-w-(--chat-content-max-width)"
-                          : undefined
-                      }
-                    >
-                      <DiscussionRoundSummaryCard
-                        turn={turn}
-                        step={summaryInfo.step}
-                        status={summaryInfo.status}
-                        summary={summaryInfo.summary}
-                        members={members}
-                        audienceMembers={turnAudienceMembers}
-                        defaultMemberIndex={defaultSummaryMember}
-                        providers={providers}
-                        options={options}
-                        summaryModel={summaryModel}
-                        canSummarize={canSummarizeTurn}
-                        busy={isSummaryBusy}
-                        findActive={isSummaryFindActive}
-                        onSummarize={
-                          onSummarize ? (memberIndex) => onSummarize(turn, memberIndex) : undefined
-                        }
-                      />
-                    </div>
-                  ) : null;
-
-                const wrapUpRow =
-                  showSummarizeAction || showContinueAction ? (
-                    <div className="flex flex-wrap items-center gap-2 pt-1 text-xs text-muted-foreground">
-                      {showSummarizeAction && message.automatic ? (
-                        <span className="min-w-0 truncate">
-                          {gt`${plural(
-                            { count: processReplyCount },
-                            {
-                              one: part`Open floor ended · ${{ count: processReplyCount }} reply`,
-                              other: part`Open floor ended · ${{ count: processReplyCount }} replies`,
-                            },
-                          )}`}
-                        </span>
-                      ) : null}
-                      <div
-                        className={cn(
-                          "flex flex-wrap items-center gap-2",
-                          showSummarizeAction && message.automatic && "ml-auto",
-                        )}
-                      >
-                        {showSummarizeAction && onSummarize ? (
-                          <Group>
-                            <Button
-                              size="xs"
-                              variant="outline"
-                              disabled={isSummaryBusy || summaryOptionCount === 0}
+                              className="shrink-0"
+                              aria-expanded={true}
+                              aria-label={gt`Collapse reply`}
                               onClick={() =>
-                                onSummarize(turn, summaryModel ? undefined : defaultSummaryMember)
+                                setCollapsedReplies((previous) => {
+                                  const next = new Set(previous);
+                                  next.add(name);
+                                  return next;
+                                })
                               }
                             >
-                              <MergeIcon />
-                              <T>Summarize this round</T>
+                              <ChevronDownIcon />
                             </Button>
-                            {summaryOptionCount > 1 ? (
-                              <>
-                                <GroupSeparator />
-                                <Popover
-                                  open={summaryPickerTurn === turn}
-                                  onOpenChange={(open) => setSummaryPickerTurn(open ? turn : null)}
+                          ) : null;
+                        const replyActions =
+                          canReply && hasReply && showActions ? (
+                            <div
+                              className={cn(
+                                "flex flex-wrap items-center gap-0.5 transition-opacity pointer-fine:opacity-0 pointer-fine:group-focus-within/reply:opacity-100 pointer-fine:group-hover/reply:opacity-100",
+                                isCompare ? "pt-0.5" : "mt-1",
+                              )}
+                            >
+                              {source ? (
+                                <Button
+                                  size="xs"
+                                  variant="ghost-muted"
+                                  onClick={() => onShare(source)}
                                 >
-                                  <PopoverTrigger
-                                    render={
-                                      <Button
-                                        size="icon-xs"
-                                        variant="outline"
-                                        disabled={isSummaryBusy}
-                                        aria-label={gt`Choose model to summarize`}
-                                      />
-                                    }
-                                  >
-                                    <ChevronDownIcon />
-                                  </PopoverTrigger>
-                                  <PopoverPopup
-                                    side="bottom"
-                                    align="end"
-                                    collisionAvoidance={{ side: "shift", align: "shift" }}
-                                    padding="compact"
-                                  >
-                                    <DiscussionSummaryMemberList
-                                      audienceMembers={turnAudienceMembers}
-                                      members={members}
-                                      providers={providers}
-                                      options={options}
-                                      summaryModel={summaryModel}
-                                      activeMember={summaryModel ? undefined : defaultSummaryMember}
-                                      isConfiguredActive={summaryModel != null}
-                                      onSelect={(memberIndex) => {
-                                        setSummaryPickerTurn(null);
-                                        onSummarize(turn, memberIndex);
-                                      }}
-                                    />
-                                  </PopoverPopup>
-                                </Popover>
-                              </>
+                                  <ShareIcon />
+                                  <T>Share</T>
+                                </Button>
+                              ) : null}
+                              <Button
+                                size="xs"
+                                variant="ghost-muted"
+                                onClick={() => {
+                                  if (
+                                    typeof step?.result !== "string" ||
+                                    !navigator.clipboard?.writeText
+                                  ) {
+                                    return;
+                                  }
+                                  void navigator.clipboard
+                                    .writeText(step.result)
+                                    .then(() => {
+                                      setCopied(name);
+                                      setTimeout(() => setCopied(null), 1200);
+                                    })
+                                    .catch(() => {});
+                                }}
+                              >
+                                {copied === name ? <CheckIcon /> : <CopyIcon />}
+                                {copied === name ? gt`Copied` : gt`Copy`}
+                              </Button>
+                              {source && onReplyQuote && !quoteIds.includes(name) ? (
+                                <Button
+                                  size="xs"
+                                  variant="ghost-muted"
+                                  onClick={() => onReplyQuote(source.id)}
+                                >
+                                  <QuoteIcon />
+                                  <T context="verb, quotes a discussion reply in the composer">
+                                    Quote
+                                  </T>
+                                </Button>
+                              ) : null}
+                              {!isAlreadyPrivateWithMember ? (
+                                <Button
+                                  size="xs"
+                                  variant="ghost-muted"
+                                  onClick={() => onReply(member, source?.id)}
+                                >
+                                  <ReplyIcon />
+                                  {labels.single}
+                                </Button>
+                              ) : null}
+                              {quoteIds.includes(name) && !selectedQuotes.includes(name) ? (
+                                <Button
+                                  variant="ghost-muted"
+                                  size="xs"
+                                  onClick={() => onQuote([name])}
+                                >
+                                  <QuoteIcon />
+                                  <T>Quote publicly</T>
+                                </Button>
+                              ) : null}
+                            </div>
+                          ) : null;
+                        const headerContent = (
+                          <>
+                            {isAlreadyPrivateWithMember ? (
+                              <span className="font-medium">{author.name}</span>
+                            ) : (
+                              <button
+                                type="button"
+                                className="font-medium hover:underline"
+                                disabled={!canReply}
+                                onClick={() => onReply(member)}
+                              >
+                                {author.name}
+                              </button>
+                            )}
+                            {isRemovedMember ? (
+                              <span className="rounded bg-muted/70 px-1.5 py-0.5 text-3xs font-normal text-muted-foreground">
+                                <T context="removed discussion member badge">Removed</T>
+                              </span>
                             ) : null}
-                          </Group>
-                        ) : null}
-                        {showContinueAction && onContinueOpenFloor ? (
-                          <Button
-                            size="xs"
-                            variant="ghost-muted"
-                            onClick={() => onContinueOpenFloor(turnItem)}
+                            <span className="text-xs wrap-anywhere text-muted-foreground">
+                              {modelName}
+                            </span>
+                            {message.visibility === "independent" ? (
+                              <span className="text-xs text-muted-foreground">
+                                {step?.status === "running"
+                                  ? gt`Replying…`
+                                  : step?.status === "failed"
+                                    ? step.detail?.includes("interrupted")
+                                      ? gt`Stopped`
+                                      : gt`Failed`
+                                    : hasReply
+                                      ? gt`Completed`
+                                      : gt`Waiting for reply…`}
+                              </span>
+                            ) : null}
+                            {target && step?.status !== "running" && showActions ? (
+                              <Button
+                                size="xs"
+                                variant="ghost-muted"
+                                aria-expanded={activity === name}
+                                onClick={() => setActivity(activity === name ? null : name)}
+                              >
+                                {gt`Activity`}
+                              </Button>
+                            ) : null}
+                            {pass > 0 ? (
+                              <span className="flex items-center gap-1 text-xs text-muted-foreground">
+                                <ReplyIcon className="size-3" />
+                                <span>
+                                  {renderColoredReplyTo(
+                                    gt`Replying to ${replyToIndex >= 0 ? REPLY_TO_MARKER : (replyTo ?? gt`You`)}`,
+                                    replyTo,
+                                    replyToIndex,
+                                  )}
+                                </span>
+                              </span>
+                            ) : null}
+                          </>
+                        );
+                        const turnView =
+                          target && (live || activity === name) ? (
+                            <DiscussionTurn
+                              key={target.turnId}
+                              environmentId={target.environmentId}
+                              runId={data.run.runId}
+                              threadId={target.threadId}
+                              turnId={target.turnId}
+                              running={live}
+                              memberName={author.name}
+                            />
+                          ) : null;
+                        const statusFallback = (
+                          <p className="text-sm text-muted-foreground">
+                            {step?.status === "failed"
+                              ? step.detail?.includes("interrupted") ||
+                                step.detail === "Discussion turn stopped."
+                                ? gt`Stopped`
+                                : (step.detail ?? gt`Failed`)
+                              : step?.status === "completed" || data.run.endedAt !== null
+                                ? gt`No reply`
+                                : step?.status === "running"
+                                  ? gt`Replying…`
+                                  : gt`Waiting for reply…`}
+                          </p>
+                        );
+                        return isCompare ? (
+                          <article
+                            key={name}
+                            data-timeline-row-id={name}
+                            data-find-active={isReplyFindActive ? "true" : undefined}
+                            className={cn(
+                              "group/reply flex min-w-0 flex-col gap-2 rounded-lg border border-border/60 bg-background/80 p-3 transition-shadow duration-300 data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background",
+                              isReplyFindActive && "ring-2 ring-primary/40",
+                            )}
                           >
-                            <MessagesSquareIcon />
-                            <T>Continue discussion</T>
-                          </Button>
-                        ) : null}
-                      </div>
+                            <div className="flex min-w-0 items-start gap-2 text-sm">
+                              {iconButton}
+                              <div className="flex min-h-6 min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
+                                {headerContent}
+                              </div>
+                              {collapseButton}
+                            </div>
+                            <div className="min-w-0 flex-1 max-h-[26rem] overflow-y-auto space-y-2">
+                              {turnView}
+                              {typeof step?.result === "string" && hasReply ? (
+                                <div
+                                  data-thread-find-text="true"
+                                  data-discussion-quote-source={name}
+                                  data-discussion-quote-author={author.name}
+                                  data-discussion-quote-member={String(member)}
+                                >
+                                  <ChatMarkdown
+                                    text={step.result}
+                                    cwd={undefined}
+                                    environmentId={discussionStepEnvironmentId(
+                                      step.environmentId,
+                                      environmentId,
+                                    )}
+                                    className="text-sm leading-relaxed"
+                                  />
+                                </div>
+                              ) : live ? null : (
+                                statusFallback
+                              )}
+                            </div>
+                            {replyActions}
+                          </article>
+                        ) : (
+                          <article
+                            key={name}
+                            data-timeline-row-id={name}
+                            data-find-active={isReplyFindActive ? "true" : undefined}
+                            className={cn(
+                              message.visibility === "independent"
+                                ? "group/reply grid grid-cols-[1.25rem_minmax(0,1fr)] gap-x-2 gap-y-1 py-2.5 first:pt-1 last:pb-1"
+                                : "group/reply grid grid-cols-[1.25rem_minmax(0,1fr)] gap-x-2 gap-y-1",
+                              "transition-shadow duration-300 data-[jump-highlight=true]:rounded-xl data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background",
+                              isReplyFindActive &&
+                                "-mx-2 rounded-xl px-2 py-1.5 ring-2 ring-primary/40",
+                            )}
+                          >
+                            {iconButton}
+                            <div className="flex min-w-0 items-start gap-x-2 text-sm">
+                              <div className="flex min-h-6 min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
+                                {headerContent}
+                              </div>
+                              {collapseButton}
+                            </div>
+                            <div className="col-start-2 min-w-0">
+                              {turnView}
+                              {message.visibility === "independent" &&
+                              typeof step?.result === "string" &&
+                              hasReply ? (
+                                <>
+                                  {!expandedReplies.has(name) ? (
+                                    <button
+                                      type="button"
+                                      className="-mx-2 flex w-[calc(100%+1rem)] min-w-0 items-center gap-2 rounded-lg px-2 py-1 text-left text-xs text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+                                      aria-expanded={expandedReplies.has(name)}
+                                      onClick={() =>
+                                        setExpandedReplies((previous) => {
+                                          const next = new Set(previous);
+                                          if (next.has(name)) next.delete(name);
+                                          else next.add(name);
+                                          return next;
+                                        })
+                                      }
+                                    >
+                                      <span
+                                        data-thread-find-text="true"
+                                        className="min-w-0 flex-1 truncate"
+                                      >
+                                        {discussionPlainSummary(step.result)}
+                                      </span>
+                                      <ChevronRightIcon className="size-4 shrink-0" />
+                                    </button>
+                                  ) : null}
+                                  {expandedReplies.has(name) ? (
+                                    <div
+                                      data-thread-find-text="true"
+                                      data-discussion-quote-source={name}
+                                      data-discussion-quote-author={author.name}
+                                      data-discussion-quote-member={String(member)}
+                                    >
+                                      <ChatMarkdown
+                                        text={step.result}
+                                        cwd={undefined}
+                                        environmentId={discussionStepEnvironmentId(
+                                          step.environmentId,
+                                          environmentId,
+                                        )}
+                                        className="pt-1 text-sm leading-relaxed"
+                                      />
+                                    </div>
+                                  ) : null}
+                                </>
+                              ) : typeof step?.result === "string" && hasReply ? (
+                                <div
+                                  data-thread-find-text="true"
+                                  data-discussion-quote-source={name}
+                                  data-discussion-quote-author={author.name}
+                                  data-discussion-quote-member={String(member)}
+                                >
+                                  <ChatMarkdown
+                                    text={step.result}
+                                    cwd={undefined}
+                                    environmentId={discussionStepEnvironmentId(
+                                      step.environmentId,
+                                      environmentId,
+                                    )}
+                                    className="text-sm leading-relaxed"
+                                  />
+                                </div>
+                              ) : live ? null : (
+                                statusFallback
+                              )}
+                              {replyActions}
+                            </div>
+                          </article>
+                        );
+                      })}
                     </div>
                   ) : null;
 
-                return (
-                  <div
-                    key={turn}
-                    data-discussion-turn={turn}
-                    className={cn(
-                      message.visibility === "independent"
-                        ? "w-full min-w-0 space-y-4"
-                        : "mx-auto w-full min-w-0 max-w-(--chat-content-max-width) space-y-6",
-                      "transition-shadow duration-300 data-[jump-highlight=true]:rounded-xl data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background",
-                    )}
-                  >
-                    {message.visibility === "independent" ? (
-                      <>
-                        <div className="mx-auto w-full min-w-0 max-w-(--chat-content-max-width)">
+                  const summaryCard =
+                    summaryInfo.step && summaryInfo.status ? (
+                      <div
+                        className={
+                          message.visibility === "independent"
+                            ? "mx-auto w-full min-w-0 max-w-(--chat-content-max-width)"
+                            : undefined
+                        }
+                      >
+                        <DiscussionRoundSummaryCard
+                          turn={turn}
+                          step={summaryInfo.step}
+                          status={summaryInfo.status}
+                          summary={summaryInfo.summary}
+                          members={members}
+                          audienceMembers={turnAudienceMembers}
+                          defaultMemberIndex={defaultSummaryMember}
+                          providers={providers}
+                          options={options}
+                          summaryModel={summaryModel}
+                          canSummarize={canSummarizeTurn}
+                          busy={isSummaryBusy}
+                          findActive={isSummaryFindActive}
+                          onSummarize={
+                            onSummarize
+                              ? (memberIndex) => onSummarize(turn, memberIndex)
+                              : undefined
+                          }
+                        />
+                      </div>
+                    ) : null;
+
+                  const wrapUpRow =
+                    showSummarizeAction || showContinueAction ? (
+                      <div className="flex flex-wrap items-center gap-2 pt-1 text-xs text-muted-foreground">
+                        {showSummarizeAction && message.automatic ? (
+                          <span className="min-w-0 truncate">
+                            {gt`${plural(
+                              { count: processReplyCount },
+                              {
+                                one: part`Open floor ended · ${{ count: processReplyCount }} reply`,
+                                other: part`Open floor ended · ${{ count: processReplyCount }} replies`,
+                              },
+                            )}`}
+                          </span>
+                        ) : null}
+                        <div
+                          className={cn(
+                            "flex flex-wrap items-center gap-2",
+                            showSummarizeAction && message.automatic && "ml-auto",
+                          )}
+                        >
+                          {showSummarizeAction && onSummarize ? (
+                            <Group>
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                disabled={isSummaryBusy || summaryOptionCount === 0}
+                                onClick={() =>
+                                  onSummarize(turn, summaryModel ? undefined : defaultSummaryMember)
+                                }
+                              >
+                                <MergeIcon />
+                                <T>Summarize this round</T>
+                              </Button>
+                              {summaryOptionCount > 1 ? (
+                                <>
+                                  <GroupSeparator />
+                                  <Popover
+                                    open={summaryPickerTurn === turn}
+                                    onOpenChange={(open) =>
+                                      setSummaryPickerTurn(open ? turn : null)
+                                    }
+                                  >
+                                    <PopoverTrigger
+                                      render={
+                                        <Button
+                                          size="icon-xs"
+                                          variant="outline"
+                                          disabled={isSummaryBusy}
+                                          aria-label={gt`Choose model to summarize`}
+                                        />
+                                      }
+                                    >
+                                      <ChevronDownIcon />
+                                    </PopoverTrigger>
+                                    <PopoverPopup
+                                      side="bottom"
+                                      align="end"
+                                      collisionAvoidance={{ side: "shift", align: "shift" }}
+                                      padding="compact"
+                                    >
+                                      <DiscussionSummaryMemberList
+                                        audienceMembers={turnAudienceMembers}
+                                        members={members}
+                                        providers={providers}
+                                        options={options}
+                                        summaryModel={summaryModel}
+                                        activeMember={
+                                          summaryModel ? undefined : defaultSummaryMember
+                                        }
+                                        isConfiguredActive={summaryModel != null}
+                                        onSelect={(memberIndex) => {
+                                          setSummaryPickerTurn(null);
+                                          onSummarize(turn, memberIndex);
+                                        }}
+                                      />
+                                    </PopoverPopup>
+                                  </Popover>
+                                </>
+                              ) : null}
+                            </Group>
+                          ) : null}
+                          {showContinueAction && onContinueOpenFloor ? (
+                            <Button
+                              size="xs"
+                              variant="ghost-muted"
+                              onClick={() => onContinueOpenFloor(turnItem)}
+                            >
+                              <MessagesSquareIcon />
+                              <T>Continue discussion</T>
+                            </Button>
+                          ) : null}
+                        </div>
+                      </div>
+                    ) : null;
+
+                  return (
+                    <div
+                      key={turn}
+                      data-discussion-turn={turn}
+                      className={cn(
+                        message.visibility === "independent"
+                          ? "w-full min-w-0 space-y-4"
+                          : "mx-auto w-full min-w-0 max-w-(--chat-content-max-width) space-y-6",
+                        "transition-shadow duration-300 data-[jump-highlight=true]:rounded-xl data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background",
+                      )}
+                    >
+                      {message.visibility === "independent" ? (
+                        <>
+                          <div className="mx-auto w-full min-w-0 max-w-(--chat-content-max-width)">
+                            <div className="ml-auto w-fit max-w-[85%] space-y-1.5">
+                              <div className="flex items-center justify-end gap-1.5 text-xs text-muted-foreground">
+                                {canReply && question ? (
+                                  <Button
+                                    size="xs"
+                                    variant="ghost-muted"
+                                    onClick={() => onShare(question)}
+                                  >
+                                    <ShareIcon />
+                                    <T>Share</T>
+                                  </Button>
+                                ) : null}
+                              </div>
+                              <DiscussionUserBubble
+                                rowId={questionRowId}
+                                findActive={isQuestionFindActive}
+                                message={message}
+                                text={question?.text ?? message.question}
+                                byId={byId}
+                                quotes={quotes}
+                                members={members}
+                              />
+                            </div>
+                          </div>
+                          <div
+                            className={
+                              isCompare
+                                ? "@container/compare-card mx-auto w-full min-w-0 max-w-6xl rounded-xl border border-border/70 bg-card/70 p-3.5"
+                                : "mx-auto w-full min-w-0 max-w-(--chat-content-max-width) rounded-xl border border-border/70 bg-card/70 p-3.5"
+                            }
+                          >
+                            <div className="flex w-full min-w-0 items-center gap-2">
+                              <button
+                                type="button"
+                                className="flex min-w-0 flex-1 items-center gap-2 text-left text-sm font-medium"
+                                aria-expanded={isOpen}
+                                onClick={() =>
+                                  setCardOpen((previous) => new Map(previous).set(turn, !isOpen))
+                                }
+                              >
+                                <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
+                                  <Columns2Icon className="size-4 shrink-0" />
+                                  <T>Independent answers</T>
+                                  <span className="text-xs font-normal text-muted-foreground">
+                                    {message.includeHistory
+                                      ? gt`Includes prior discussion`
+                                      : gt`Question only`}
+                                  </span>
+                                </span>
+                                <span className="flex shrink-0 items-center gap-1.5">
+                                  {state ? (
+                                    <span className="text-xs text-muted-foreground">
+                                      {state.finished
+                                        ? sharedCount
+                                          ? gt`${sharedCount} replies shared publicly`
+                                          : gt`${state.completed} replies`
+                                        : gt`Completed ${state.completed} / ${state.total}`}
+                                    </span>
+                                  ) : null}
+                                  {!isOpen
+                                    ? replies.slice(0, 4).map(({ member: memberIndex }) => {
+                                        const member = members[memberIndex];
+                                        if (!member) return null;
+                                        const provider = providers.find(
+                                          (item) => item.instanceId === member.instanceId,
+                                        );
+                                        return provider ? (
+                                          <ProviderInstanceIcon
+                                            key={`${memberIndex}:${member.name}`}
+                                            {...provider}
+                                            className="size-4"
+                                            iconClassName="size-4"
+                                          />
+                                        ) : null;
+                                      })
+                                    : null}
+                                  {!isOpen && replies.length > 4 ? (
+                                    <span className="shrink-0 text-xs text-muted-foreground">
+                                      +{replies.length - 4}
+                                    </span>
+                                  ) : null}
+                                  <ChevronDownIcon
+                                    className={isOpen ? "size-4 rotate-180" : "size-4"}
+                                  />
+                                </span>
+                              </button>
+                              {isOpen && replies.length >= 2 ? (
+                                <Button
+                                  size="xs"
+                                  variant={isCompare ? "secondary" : "ghost-muted"}
+                                  className="hidden shrink-0 @2xl/discussion-scroll:inline-flex"
+                                  onClick={() => {
+                                    const nextCompare = !compareTurns.has(turn);
+                                    setCompareTurns((previous) => {
+                                      const next = new Set(previous);
+                                      if (nextCompare) next.add(turn);
+                                      else next.delete(turn);
+                                      return next;
+                                    });
+                                    if (nextCompare) {
+                                      setExpandedReplies((previous) => {
+                                        const next = new Set(previous);
+                                        for (const reply of replies) {
+                                          if (
+                                            typeof reply.step?.result === "string" &&
+                                            reply.step.result.trim()
+                                          ) {
+                                            next.add(reply.name);
+                                          }
+                                        }
+                                        return next;
+                                      });
+                                    }
+                                  }}
+                                >
+                                  {isCompare ? (
+                                    <>
+                                      <ListIcon />
+                                      <T>List</T>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Columns2Icon />
+                                      <T>Compare</T>
+                                    </>
+                                  )}
+                                </Button>
+                              ) : null}
+                            </div>
+                            {isOpen ? (
+                              <div className="mt-2.5">
+                                {renderedReplies}
+                                {canReply && quoteIds.length ? (
+                                  <div
+                                    className={
+                                      isCompare
+                                        ? "mt-2 flex flex-wrap items-center gap-1.5 border-t border-border/50 pt-2.5"
+                                        : "mt-2 flex flex-wrap items-center gap-1.5 border-t border-border/50 pt-2.5 pl-7"
+                                    }
+                                  >
+                                    <Button
+                                      size="xs"
+                                      variant="outline"
+                                      onClick={() => onQuote(quoteIds)}
+                                    >
+                                      <QuoteIcon />
+                                      <T>Share all publicly</T>
+                                    </Button>
+                                    {question ? (
+                                      <Button
+                                        size="xs"
+                                        variant="ghost-muted"
+                                        onClick={() => onShare(question)}
+                                      >
+                                        <ShareIcon />
+                                        <T>Choose to share</T>
+                                      </Button>
+                                    ) : null}
+                                  </div>
+                                ) : null}
+                              </div>
+                            ) : null}
+                          </div>
+                          {summaryCard}
+                          {wrapUpRow}
+                        </>
+                      ) : (
+                        <>
                           <div className="ml-auto w-fit max-w-[85%] space-y-1.5">
-                            <div className="flex items-center justify-end gap-1.5 text-xs text-muted-foreground">
+                            <div className="flex flex-wrap items-center justify-end gap-1.5 text-xs text-muted-foreground">
                               {canReply && question ? (
                                 <Button
                                   size="xs"
@@ -1870,6 +2102,49 @@ export function DiscussionMessages({
                                   <T>Share</T>
                                 </Button>
                               ) : null}
+                              {audience === null ? (
+                                <>
+                                  <Icon className="size-3.5" />
+                                  {labels[message.visibility]}
+                                </>
+                              ) : null}
+                              {audience === null && scope ? (
+                                <span className="flex items-center gap-1">
+                                  <LockKeyholeIcon className="size-3" />
+                                  {scope.map((i) => members[i]?.name).join(", ")}
+                                </span>
+                              ) : null}
+                              {message.shareOnly ? (
+                                <T>Share only</T>
+                              ) : message.recipients.length ===
+                                (scope?.length ?? turnFullAudience.length) ? null : (
+                                <span className="inline-flex flex-wrap items-center gap-1">
+                                  <span aria-hidden="true">·</span>
+                                  {message.recipients
+                                    .filter((i) => Boolean(members[i]?.name))
+                                    .map((i, idx) => (
+                                      <span
+                                        key={`${i}:${members[i]!.name}`}
+                                        className="inline-flex items-center"
+                                      >
+                                        {idx > 0 ? (
+                                          <span className="mr-1 text-muted-foreground">,</span>
+                                        ) : null}
+                                        <span
+                                          className={cn(
+                                            "font-medium",
+                                            discussionMemberMentionTextClass(i),
+                                          )}
+                                        >
+                                          @{members[i]!.name}
+                                        </span>
+                                      </span>
+                                    ))}
+                                </span>
+                              )}
+                              {message.automatic
+                                ? " · " + (message.followUps ? gt`Open floor` : gt`Auto follow-up`)
+                                : null}
                             </div>
                             <DiscussionUserBubble
                               rowId={questionRowId}
@@ -1881,322 +2156,133 @@ export function DiscussionMessages({
                               members={members}
                             />
                           </div>
-                        </div>
-                        <div
-                          className={
-                            isCompare
-                              ? "@container/compare-card mx-auto w-full min-w-0 max-w-6xl rounded-xl border border-border/70 bg-card/70 p-3.5"
-                              : "mx-auto w-full min-w-0 max-w-(--chat-content-max-width) rounded-xl border border-border/70 bg-card/70 p-3.5"
-                          }
-                        >
-                          <div className="flex w-full min-w-0 items-center gap-2">
-                            <button
-                              type="button"
-                              className="flex min-w-0 flex-1 items-center gap-2 text-left text-sm font-medium"
-                              aria-expanded={isOpen}
-                              onClick={() =>
-                                setCardOpen((previous) => new Map(previous).set(turn, !isOpen))
-                              }
-                            >
-                              <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
-                                <Columns2Icon className="size-4 shrink-0" />
-                                <T>Independent answers</T>
-                                <span className="text-xs font-normal text-muted-foreground">
-                                  {message.includeHistory
-                                    ? gt`Includes prior discussion`
-                                    : gt`Question only`}
-                                </span>
-                              </span>
-                              <span className="flex shrink-0 items-center gap-1.5">
-                                {state ? (
-                                  <span className="text-xs text-muted-foreground">
-                                    {state.finished
-                                      ? sharedCount
-                                        ? gt`${sharedCount} replies shared publicly`
-                                        : gt`${state.completed} replies`
-                                      : gt`Completed ${state.completed} / ${state.total}`}
-                                  </span>
-                                ) : null}
-                                {!isOpen
-                                  ? replies.slice(0, 4).map(({ member: memberIndex }) => {
-                                      const member = members[memberIndex];
-                                      if (!member) return null;
-                                      const provider = providers.find(
-                                        (item) => item.instanceId === member.instanceId,
-                                      );
-                                      return provider ? (
-                                        <ProviderInstanceIcon
-                                          key={`${memberIndex}:${member.name}`}
-                                          {...provider}
-                                          className="size-4"
-                                          iconClassName="size-4"
-                                        />
-                                      ) : null;
-                                    })
-                                  : null}
-                                {!isOpen && replies.length > 4 ? (
-                                  <span className="shrink-0 text-xs text-muted-foreground">
-                                    +{replies.length - 4}
-                                  </span>
-                                ) : null}
-                                <ChevronDownIcon
-                                  className={isOpen ? "size-4 rotate-180" : "size-4"}
-                                />
-                              </span>
-                            </button>
-                            {isOpen && replies.length >= 2 ? (
-                              <Button
-                                size="xs"
-                                variant={isCompare ? "secondary" : "ghost-muted"}
-                                className="hidden shrink-0 @2xl/discussion-scroll:inline-flex"
+                          {hasCollapsibleProcess && !isProcessExpanded ? (
+                            <>
+                              <button
+                                type="button"
+                                data-discussion-process-toggle={turn}
+                                aria-expanded={false}
                                 onClick={() => {
-                                  const nextCompare = !compareTurns.has(turn);
-                                  setCompareTurns((previous) => {
-                                    const next = new Set(previous);
-                                    if (nextCompare) next.add(turn);
-                                    else next.delete(turn);
-                                    return next;
-                                  });
-                                  if (nextCompare) {
-                                    setExpandedReplies((previous) => {
-                                      const next = new Set(previous);
-                                      for (const reply of replies) {
-                                        if (
-                                          typeof reply.step?.result === "string" &&
-                                          reply.step.result.trim()
-                                        ) {
-                                          next.add(reply.name);
-                                        }
-                                      }
-                                      return next;
-                                    });
-                                  }
+                                  cancelCollapseAnchor();
+                                  updateProcessOpenOverrides((previous) =>
+                                    previous.get(turn) === true
+                                      ? previous
+                                      : new Map(previous).set(turn, true),
+                                  );
                                 }}
+                                className="flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-xl border border-border/60 bg-muted/25 px-3 py-2 text-left text-xs text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                               >
-                                {isCompare ? (
-                                  <>
-                                    <ListIcon />
-                                    <T>List</T>
-                                  </>
-                                ) : (
-                                  <>
-                                    <Columns2Icon />
-                                    <T>Compare</T>
-                                  </>
-                                )}
-                              </Button>
-                            ) : null}
-                          </div>
-                          {isOpen ? (
-                            <div className="mt-2.5">
-                              {renderedReplies}
-                              {canReply && quoteIds.length ? (
-                                <div
-                                  className={
-                                    isCompare
-                                      ? "mt-2 flex flex-wrap items-center gap-1.5 border-t border-border/50 pt-2.5"
-                                      : "mt-2 flex flex-wrap items-center gap-1.5 border-t border-border/50 pt-2.5 pl-7"
-                                  }
-                                >
-                                  <Button
-                                    size="xs"
-                                    variant="outline"
-                                    onClick={() => onQuote(quoteIds)}
-                                  >
-                                    <QuoteIcon />
-                                    <T>Share all publicly</T>
-                                  </Button>
-                                  {question ? (
-                                    <Button
-                                      size="xs"
-                                      variant="ghost-muted"
-                                      onClick={() => onShare(question)}
-                                    >
-                                      <ShareIcon />
-                                      <T>Choose to share</T>
-                                    </Button>
-                                  ) : null}
-                                </div>
-                              ) : null}
-                            </div>
-                          ) : null}
-                        </div>
-                        {summaryCard}
-                        {wrapUpRow}
-                      </>
-                    ) : (
-                      <>
-                        <div className="ml-auto w-fit max-w-[85%] space-y-1.5">
-                          <div className="flex flex-wrap items-center justify-end gap-1.5 text-xs text-muted-foreground">
-                            {canReply && question ? (
-                              <Button
-                                size="xs"
-                                variant="ghost-muted"
-                                onClick={() => onShare(question)}
-                              >
-                                <ShareIcon />
-                                <T>Share</T>
-                              </Button>
-                            ) : null}
-                            {audience === null ? (
-                              <>
-                                <Icon className="size-3.5" />
-                                {labels[message.visibility]}
-                              </>
-                            ) : null}
-                            {audience === null && scope ? (
-                              <span className="flex items-center gap-1">
-                                <LockKeyholeIcon className="size-3" />
-                                {scope.map((i) => members[i]?.name).join(", ")}
-                              </span>
-                            ) : null}
-                            {message.shareOnly ? (
-                              <T>Share only</T>
-                            ) : message.recipients.length ===
-                              (scope?.length ?? turnFullAudience.length) ? null : (
-                              " · " +
-                              message.recipients.map((i) => "@" + members[i]?.name).join(", ")
-                            )}
-                            {message.automatic
-                              ? " · " + (message.followUps ? gt`Open floor` : gt`Auto follow-up`)
-                              : null}
-                          </div>
-                          <DiscussionUserBubble
-                            rowId={questionRowId}
-                            findActive={isQuestionFindActive}
-                            message={message}
-                            text={question?.text ?? message.question}
-                            byId={byId}
-                            quotes={quotes}
-                            members={members}
-                          />
-                        </div>
-                        {hasCollapsibleProcess && !isProcessExpanded ? (
-                          <>
-                            <button
-                              type="button"
-                              data-discussion-process-toggle={turn}
-                              aria-expanded={false}
-                              onClick={() => {
-                                cancelCollapseAnchor();
-                                updateProcessOpenOverrides((previous) =>
-                                  previous.get(turn) === true
-                                    ? previous
-                                    : new Map(previous).set(turn, true),
-                                );
-                              }}
-                              className="flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-xl border border-border/60 bg-muted/25 px-3 py-2 text-left text-xs text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                            >
-                              <span className="flex shrink-0 items-center -space-x-1">
-                                {participatingMembers.slice(0, 4).map((memberIndex) => {
-                                  const member = members[memberIndex];
-                                  if (!member) return null;
-                                  const provider = providers.find(
-                                    (item) => item.instanceId === member.instanceId,
-                                  );
-                                  return (
-                                    <span
-                                      key={member.name}
-                                      className="inline-flex size-4.5 items-center justify-center rounded-full border border-background bg-muted"
-                                    >
-                                      {provider ? (
-                                        <ProviderInstanceIcon
-                                          {...provider}
-                                          className="size-3"
-                                          iconClassName="size-3"
-                                        />
-                                      ) : (
-                                        <MessagesSquareIcon className="size-2.5" aria-hidden />
-                                      )}
-                                    </span>
-                                  );
-                                })}
-                              </span>
-                              <span className="shrink-0 font-medium text-foreground/85">
-                                {gt`${plural(
-                                  { count: processReplyCount },
-                                  {
-                                    one: part`Show full discussion (${{ count: processReplyCount }} reply)`,
-                                    other: part`Show full discussion (${{ count: processReplyCount }} replies)`,
-                                  },
-                                )}`}
-                              </span>
-                              {replyChain.length > 0 ? (
-                                <span className="min-w-0 flex-1 truncate text-muted-foreground">
-                                  {replyChain.join(" → ")}
+                                <span className="flex shrink-0 items-center -space-x-1">
+                                  {participatingMembers.slice(0, 4).map((memberIndex) => {
+                                    const member = members[memberIndex];
+                                    if (!member) return null;
+                                    const provider = providers.find(
+                                      (item) => item.instanceId === member.instanceId,
+                                    );
+                                    return (
+                                      <span
+                                        key={member.name}
+                                        className="inline-flex size-4.5 items-center justify-center rounded-full border border-background bg-muted"
+                                      >
+                                        {provider ? (
+                                          <ProviderInstanceIcon
+                                            {...provider}
+                                            className="size-3"
+                                            iconClassName="size-3"
+                                          />
+                                        ) : (
+                                          <MessagesSquareIcon className="size-2.5" aria-hidden />
+                                        )}
+                                      </span>
+                                    );
+                                  })}
                                 </span>
-                              ) : (
-                                <span className="min-w-0 flex-1" />
-                              )}
-                              <ChevronRightIcon className="size-4 shrink-0" aria-hidden />
-                            </button>
-                            {summaryCard}
-                            {wrapUpRow}
-                          </>
-                        ) : hasCollapsibleProcess ? (
-                          <div className="space-y-3">
-                            <div
-                              data-discussion-process-header={turn}
-                              className={cn(
-                                "sticky top-0 z-10 -mx-2 flex min-w-0 items-center justify-between gap-2 border-b border-border/40 bg-background/92 px-2 py-1.5 text-xs text-muted-foreground backdrop-blur-xs",
-                                findOpen &&
-                                  "@2xl/discussion-pane:justify-start @2xl/discussion-pane:gap-3 @2xl/discussion-pane:pr-74",
-                              )}
-                            >
-                              <span className="min-w-0 truncate">
-                                {message.automatic
-                                  ? gt`${plural(
-                                      { count: processReplyCount },
-                                      {
-                                        one: part`Open floor · ${{ count: processReplyCount }} reply`,
-                                        other: part`Open floor · ${{ count: processReplyCount }} replies`,
-                                      },
-                                    )}`
-                                  : message.visibility === "group"
+                                <span className="shrink-0 font-medium text-foreground/85">
+                                  {gt`${plural(
+                                    { count: processReplyCount },
+                                    {
+                                      one: part`Show full discussion (${{ count: processReplyCount }} reply)`,
+                                      other: part`Show full discussion (${{ count: processReplyCount }} replies)`,
+                                    },
+                                  )}`}
+                                </span>
+                                {replyChain.length > 0 ? (
+                                  <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                                    {replyChain.join(" → ")}
+                                  </span>
+                                ) : (
+                                  <span className="min-w-0 flex-1" />
+                                )}
+                                <ChevronRightIcon className="size-4 shrink-0" aria-hidden />
+                              </button>
+                              {summaryCard}
+                              {wrapUpRow}
+                            </>
+                          ) : hasCollapsibleProcess ? (
+                            <div className="space-y-3">
+                              <div
+                                data-discussion-process-header={turn}
+                                className={cn(
+                                  "sticky top-0 z-10 -mx-2 flex min-w-0 items-center justify-between gap-2 border-b border-border/40 bg-background/92 px-2 py-1.5 text-xs text-muted-foreground backdrop-blur-xs",
+                                  findOpen &&
+                                    "@2xl/discussion-pane:justify-start @2xl/discussion-pane:gap-3 @2xl/discussion-pane:pr-74",
+                                )}
+                              >
+                                <span className="min-w-0 truncate">
+                                  {message.automatic
                                     ? gt`${plural(
                                         { count: processReplyCount },
                                         {
-                                          one: part`Group discussion · ${{ count: processReplyCount }} reply`,
-                                          other: part`Group discussion · ${{ count: processReplyCount }} replies`,
+                                          one: part`Open floor · ${{ count: processReplyCount }} reply`,
+                                          other: part`Open floor · ${{ count: processReplyCount }} replies`,
                                         },
                                       )}`
-                                    : gt`${plural(
-                                        { count: processReplyCount },
-                                        {
-                                          one: part`Public discussion · ${{ count: processReplyCount }} reply`,
-                                          other: part`Public discussion · ${{ count: processReplyCount }} replies`,
-                                        },
-                                      )}`}
-                              </span>
-                              {!isTurnRunning ? (
-                                <Button
-                                  size="xs"
-                                  variant="ghost-muted"
-                                  aria-expanded={true}
-                                  onClick={() => handleCollapseProcess(turn)}
-                                >
-                                  <ChevronDownIcon />
-                                  <T>Collapse discussion</T>
-                                </Button>
-                              ) : null}
+                                    : message.visibility === "group"
+                                      ? gt`${plural(
+                                          { count: processReplyCount },
+                                          {
+                                            one: part`Group discussion · ${{ count: processReplyCount }} reply`,
+                                            other: part`Group discussion · ${{ count: processReplyCount }} replies`,
+                                          },
+                                        )}`
+                                      : gt`${plural(
+                                          { count: processReplyCount },
+                                          {
+                                            one: part`Public discussion · ${{ count: processReplyCount }} reply`,
+                                            other: part`Public discussion · ${{ count: processReplyCount }} replies`,
+                                          },
+                                        )}`}
+                                </span>
+                                {!isTurnRunning ? (
+                                  <Button
+                                    size="xs"
+                                    variant="ghost-muted"
+                                    aria-expanded={true}
+                                    onClick={() => handleCollapseProcess(turn)}
+                                  >
+                                    <ChevronDownIcon />
+                                    <T>Collapse discussion</T>
+                                  </Button>
+                                ) : null}
+                              </div>
+                              {renderedReplies}
+                              {summaryCard}
+                              {wrapUpRow}
                             </div>
-                            {renderedReplies}
-                            {summaryCard}
-                            {wrapUpRow}
-                          </div>
-                        ) : (
-                          <>
-                            {renderedReplies}
-                            {summaryCard}
-                            {wrapUpRow}
-                          </>
-                        )}
-                      </>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+                          ) : (
+                            <>
+                              {renderedReplies}
+                              {summaryCard}
+                              {wrapUpRow}
+                            </>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </DiscussionMentionMembersContext>
           </MarkdownFindContext>
         </div>
         {canReply && (onCiteSelection || onCiteSelectionInPrivate) ? (

@@ -13676,6 +13676,8 @@
   "609898483e9020e2": "Copy summary",
   "7dca7796e9398d04": "Summarize with",
   "92eea95c709d7d62": "Regenerate summary",
+  "643a4e5e7965e0ff": "Rozwiń podsumowanie",
+  "25ef2167ada3b652": "Zwiń podsumowanie",
   "716169708ce840af": "Summarizing this round…",
   "b81f1db5c1e20749": "Synthesizing conclusions and open points from the replies.",
   "f830d842e61b19db": "Round summary failed",
@@ -13691,6 +13693,55 @@
   "cceb6f6bd15a7b69": ["Jump to ", ["name"]],
   "82799be7ff5b373b": "Jump to round summary",
   "aa3bff7876b58849": "Summary",
+  "c89eb034946ca061": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Pokaż całą dyskusję (", ["count"], " odpowiedź)"],
+        "few": ["Pokaż całą dyskusję (", ["count"], " odpowiedzi)"],
+        "many": ["Pokaż całą dyskusję (", ["count"], " odpowiedzi)"],
+        "other": ["Pokaż całą dyskusję (", ["count"], " odpowiedzi)"]
+      }
+    ]
+  ],
+  "996b1e1d70c37efd": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Swobodna dyskusja · ", ["count"], " odpowiedź"],
+        "few": ["Swobodna dyskusja · ", ["count"], " odpowiedzi"],
+        "many": ["Swobodna dyskusja · ", ["count"], " odpowiedzi"],
+        "other": ["Swobodna dyskusja · ", ["count"], " odpowiedzi"]
+      }
+    ]
+  ],
+  "3265e79025fb41a1": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Dyskusja grupowa · ", ["count"], " odpowiedź"],
+        "few": ["Dyskusja grupowa · ", ["count"], " odpowiedzi"],
+        "many": ["Dyskusja grupowa · ", ["count"], " odpowiedzi"],
+        "other": ["Dyskusja grupowa · ", ["count"], " odpowiedzi"]
+      }
+    ]
+  ],
+  "197959a9e849a959": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Dyskusja publiczna · ", ["count"], " odpowiedź"],
+        "few": ["Dyskusja publiczna · ", ["count"], " odpowiedzi"],
+        "many": ["Dyskusja publiczna · ", ["count"], " odpowiedzi"],
+        "other": ["Dyskusja publiczna · ", ["count"], " odpowiedzi"]
+      }
+    ]
+  ],
+  "3be1b5d0275750e5": "Zwiń dyskusję",
   "cd841add2ef467f5": "Hide activity",
   "0bafa884c6e1da4f": "View activity",
   "21854fc30594825e": ["Mention @", ["name"]],
@@ -13703,6 +13754,7 @@
   "bc1af5d1ae2d2cf0": "Expand reply",
   "748b606d16d86702": "Collapse reply",
   "062eab016ec29a18": "This member failed to reply.",
+  "d2ce87c11ba17277": "Zwiń",
   "b73b5c977e149972": "Summarizing…",
   "78bffa16bdeaa5ce": "Summarize round",
   "824642fbc41a4234": "Waiting for reply…",

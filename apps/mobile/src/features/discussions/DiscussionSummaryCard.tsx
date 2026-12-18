@@ -1,4 +1,6 @@
 import {
+  annotateDiscussionMemberMentionsMarkdown,
+  discussionPlainSummary,
   discussionStepEnvironmentId,
   discussionSummaryMarkdown,
   resolveDiscussionSummaryAttribution,
@@ -11,6 +13,7 @@ import type {
   ServerProvider,
 } from "@t3tools/contracts";
 import type { MenuAction } from "@react-native-menu/menu";
+import * as Haptics from "expo-haptics";
 import { T, useGT } from "gt-react-native";
 import { useState } from "react";
 import { Pressable, View } from "react-native";
@@ -25,6 +28,10 @@ import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
 import { tryOpenWebLink } from "../../lib/openExternalUrl";
 import { SelectableMarkdownText } from "../../native/SelectableMarkdownText";
 import { useMarkdownPreviewStyles } from "../files/FileMarkdownPreview";
+import {
+  createDiscussionMentionLinkCustomization,
+  handleDiscussionMarkdownLinkPress,
+} from "./discussionMemberColors";
 import { DiscussionMemberRequests } from "./DiscussionMemberRequests";
 
 export interface DiscussionSummaryCardProps {
@@ -38,6 +45,8 @@ export interface DiscussionSummaryCardProps {
   readonly canSummarize: boolean;
   readonly busy?: boolean;
   readonly flush?: boolean;
+  readonly collapsed?: boolean;
+  readonly onToggleCollapse?: () => void;
   readonly onSummarize: (memberIndex?: number) => void;
 }
 
@@ -45,6 +54,7 @@ export function DiscussionSummaryCard(props: DiscussionSummaryCardProps) {
   const gt = useGT();
   const markdownStyles = useMarkdownPreviewStyles();
   const [copied, setCopied] = useState(false);
+  const [localCollapsed, setLocalCollapsed] = useState(false);
 
   const { summaryState } = props;
   if (summaryState.status === null) return null;
@@ -82,6 +92,7 @@ export function DiscussionSummaryCard(props: DiscussionSummaryCardProps) {
             turnId={summaryStep?.turnId}
             isLatestTurnForThread
             memberName={gt`Round summary`}
+            members={props.members}
             showSubscriptionError
           />
         ) : null}
@@ -142,6 +153,10 @@ export function DiscussionSummaryCard(props: DiscussionSummaryCardProps) {
     disagreements: gt`Open disagreements`,
     decisions: gt`Needs your decision`,
   });
+  const mentionLinkCustomization = createDiscussionMentionLinkCustomization(props.members);
+  const annotatedMarkdown = markdown
+    ? annotateDiscussionMemberMentionsMarkdown(markdown, props.members)
+    : "";
 
   const summaryMenuActions: MenuAction[] = [
     ...(props.summaryModel
@@ -165,6 +180,19 @@ export function DiscussionSummaryCard(props: DiscussionSummaryCardProps) {
       ];
     }),
   ];
+
+  const isCollapsed = props.collapsed ?? localCollapsed;
+  const collapsedSnippet =
+    markdown && isCollapsed ? discussionPlainSummary(markdown) || markdown : null;
+
+  const handleToggleCollapse = () => {
+    void Haptics.selectionAsync();
+    if (props.onToggleCollapse) {
+      props.onToggleCollapse();
+    } else {
+      setLocalCollapsed((previous) => !previous);
+    }
+  };
 
   const handleCopy = () => {
     if (!markdown) return;
@@ -203,13 +231,13 @@ export function DiscussionSummaryCard(props: DiscussionSummaryCardProps) {
           ) : null}
         </View>
 
-        <View className="flex-row items-center gap-1">
+        <View className="shrink-0 flex-row items-center gap-2">
           {markdown ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={copied ? gt`Copied summary` : gt`Copy summary`}
               onPress={handleCopy}
-              hitSlop={8}
+              hitSlop={{ top: 8, bottom: 8, left: 3, right: 3 }}
               className="size-8 items-center justify-center rounded-full active:opacity-60"
             >
               <SymbolView
@@ -243,15 +271,47 @@ export function DiscussionSummaryCard(props: DiscussionSummaryCardProps) {
               </View>
             </Menu>
           ) : null}
+          {markdown ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={isCollapsed ? gt`Expand summary` : gt`Collapse summary`}
+              accessibilityState={{ expanded: !isCollapsed }}
+              hitSlop={{ top: 8, bottom: 8, left: 3, right: 8 }}
+              onPress={handleToggleCollapse}
+              className="size-8 shrink-0 items-center justify-center rounded-full active:opacity-60"
+            >
+              <SymbolView
+                name={isCollapsed ? "chevron.right" : "chevron.down"}
+                size={14}
+                tintColorClassName="accent-icon-muted"
+              />
+            </Pressable>
+          ) : null}
         </View>
       </View>
 
-      {markdown ? (
-        <SelectableMarkdownText
-          markdown={markdown}
-          textStyle={markdownStyles.nativeTextStyle}
-          onLinkPress={(href) => void tryOpenWebLink(href)}
-        />
+      {annotatedMarkdown ? (
+        isCollapsed ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={gt`Expand summary`}
+            onPress={handleToggleCollapse}
+            className="active:opacity-70"
+          >
+            <Text numberOfLines={1} className="text-sm text-foreground-muted">
+              {collapsedSnippet}
+            </Text>
+          </Pressable>
+        ) : (
+          <SelectableMarkdownText
+            markdown={annotatedMarkdown}
+            textStyle={markdownStyles.nativeTextStyle}
+            linkCustomization={mentionLinkCustomization}
+            onLinkPress={(href) =>
+              handleDiscussionMarkdownLinkPress(href, (url) => void tryOpenWebLink(url))
+            }
+          />
+        )
       ) : null}
     </View>
   );

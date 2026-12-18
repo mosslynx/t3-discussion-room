@@ -2,9 +2,13 @@ import {
   discussionDefaultSummaryMember,
   discussionMentions,
   discussionMessageAudience,
+  discussionProcessCollapseDefault,
+  discussionReplyChainPreview,
   discussionStepEnvironmentId,
   discussionTurnItems,
+  discussionTurnSummary,
   discussionWorkLabel,
+  isDiscussionTurnRunning,
   isTypingLeadingDiscussionMention,
   type DiscussionTimeline,
   type DiscussionTurnSummaryState,
@@ -54,6 +58,7 @@ import {
   type SidebarProjectGroupingMode,
   type WorkflowRun,
   type WorkflowRunDetail,
+  type WorkflowStep,
 } from "@t3tools/contracts";
 import { msg, type M } from "gt-react-native";
 
@@ -1319,6 +1324,26 @@ export type DiscussionFeedRow =
       readonly turn: DiscussionTurn;
       readonly isLatestTurn: boolean;
       readonly activeIndependentMember: DiscussionIndependentTabSelection;
+      readonly processCollapsed: boolean;
+    }
+  | {
+      readonly kind: "process-collapsed";
+      readonly key: string;
+      readonly turnIndex: number;
+      readonly turn: DiscussionTurn;
+      readonly replyCount: number;
+      readonly participatingMembers: ReadonlyArray<number>;
+      readonly replyChain: ReadonlyArray<string>;
+      readonly isLatestTurn: boolean;
+    }
+  | {
+      readonly kind: "process-header";
+      readonly key: string;
+      readonly turnIndex: number;
+      readonly turn: DiscussionTurn;
+      readonly replyCount: number;
+      readonly isTurnRunning: boolean;
+      readonly isLatestTurn: boolean;
     }
   | {
       readonly kind: "reply";
@@ -1329,6 +1354,13 @@ export type DiscussionFeedRow =
       readonly replyIndex: number;
       readonly isLatestTurn: boolean;
       readonly isLastReplyInTurn: boolean;
+    }
+  | {
+      readonly kind: "process-footer";
+      readonly key: string;
+      readonly turnIndex: number;
+      readonly turn: DiscussionTurn;
+      readonly isLatestTurn: boolean;
     }
   | {
       readonly kind: "turn-summary";
@@ -1359,12 +1391,31 @@ export function discussionPromptRowKey(turn: number): string {
   return `turn-prompt:${turn}`;
 }
 
+export function discussionProcessCollapsedRowKey(turn: number): string {
+  return `process-collapsed:${turn}`;
+}
+
+export function discussionProcessHeaderRowKey(turn: number): string {
+  return `process-header:${turn}`;
+}
+
+export function discussionProcessFooterRowKey(turn: number): string {
+  return `process-footer:${turn}`;
+}
+
 export function discussionReplyRowKey(turn: number, replyName: string): string {
   return `reply:${turn}:${replyName}`;
 }
 
 export function discussionSummaryRowKey(turn: number): string {
   return `turn-summary:${turn}`;
+}
+
+export function parseDiscussionReplyRowKeyTurn(rowKey: string): number | null {
+  const match = /^reply:(\d+):/.exec(rowKey);
+  if (!match) return null;
+  const parsed = Number(match[1]);
+  return Number.isInteger(parsed) ? parsed : null;
 }
 
 export function isVisibleDiscussionReply(reply: DiscussionMemberReply): boolean {
@@ -1409,6 +1460,16 @@ export function resolveIndependentTabSelection(input: {
 
 export interface BuildDiscussionFeedRowsInput {
   readonly turns: DiscussionTimeline;
+  readonly members?: ReadonlyArray<{ readonly name: string }> | undefined;
+  readonly steps?: ReadonlyArray<WorkflowStep> | undefined;
+  readonly stepByName?: ReadonlyMap<string, WorkflowStep> | undefined;
+  readonly latestAllTurn?: number | undefined;
+  readonly runEnded?: boolean | undefined;
+  readonly runStatus?: WorkflowRun["status"] | undefined;
+  readonly processOpenOverrides?:
+    | ReadonlyMap<number, boolean>
+    | Readonly<Record<number, boolean>>
+    | undefined;
   readonly independentTabByTurn?:
     | ReadonlyMap<number, DiscussionIndependentTabSelection>
     | Readonly<Record<number, DiscussionIndependentTabSelection>>
@@ -1441,12 +1502,59 @@ export function buildDiscussionFeedRows(
 ): ReadonlyArray<DiscussionFeedRow> {
   const rows: DiscussionFeedRow[] = [];
   const lastIndex = input.turns.length - 1;
+  const latestTurnInView = input.turns.at(-1)?.turn ?? -1;
+  const latestAllTurn = input.latestAllTurn ?? latestTurnInView;
+  const steps = input.steps ?? [];
+  const stepByName = input.stepByName ?? new Map(steps.map((step) => [step.name, step]));
+  const runEnded = input.runEnded ?? false;
+  const runStatus = input.runStatus ?? "waiting";
+  const members = input.members ?? [];
 
   for (let index = 0; index < input.turns.length; index += 1) {
     const turn = input.turns[index]!;
     const turnIndex = turn.turn;
     const isLatestTurn = index === lastIndex;
     const visibleReplies = turn.replies.filter(isVisibleDiscussionReply);
+    const completedReplies = visibleReplies.filter(
+      ({ step }) =>
+        step?.status === "completed" &&
+        typeof step.result === "string" &&
+        step.result.trim().length > 0 &&
+        step.result.trim() !== DISCUSSION_PASS,
+    );
+    const summaryState = discussionTurnSummary(steps, turnIndex, stepByName);
+    const isTurnRunning = isDiscussionTurnRunning({
+      turn: turnIndex,
+      message: turn.message,
+      replies: turn.replies,
+      stepNames: stepByName,
+      summaryStatus: summaryState.status,
+      latestAllTurn,
+      runEnded,
+      runStatus,
+    });
+    const hasCollapsibleProcess =
+      turn.message.visibility !== "independent" &&
+      turn.replies.length >= 2 &&
+      visibleReplies.length > 0;
+    const processCollapsedByDefault = discussionProcessCollapseDefault({
+      turn: turnIndex,
+      latestTurnInView,
+      visibility: turn.message.visibility,
+      automatic: turn.message.automatic,
+      replyCount: turn.replies.length,
+      hasCompletedSummary: isTurnSummaryComplete(summaryState),
+      isRunning: isTurnRunning,
+    });
+    const processOpenOverride = lookupTurnRecord(input.processOpenOverrides, turnIndex);
+    const isProcessExpanded =
+      !hasCollapsibleProcess ||
+      isTurnRunning ||
+      (processOpenOverride ?? !processCollapsedByDefault);
+    const processCollapsed = hasCollapsibleProcess && !isProcessExpanded;
+    const processReplyCount =
+      completedReplies.length > 0 ? completedReplies.length : visibleReplies.length;
+
     const pendingMemberIndices = lookupTurnRecord(input.pendingMembersByTurn, turnIndex);
     const selectedTab = lookupTurnRecord(input.independentTabByTurn, turnIndex);
     const activeIndependentMember = resolveIndependentTabSelection({
@@ -1462,27 +1570,71 @@ export function buildDiscussionFeedRows(
       turn,
       isLatestTurn,
       activeIndependentMember,
+      processCollapsed,
     });
 
-    const emittedReplies =
-      turn.message.visibility === "independent" &&
-      visibleReplies.length >= 2 &&
-      activeIndependentMember !== "all"
-        ? visibleReplies.filter((reply) => reply.member === activeIndependentMember)
-        : visibleReplies;
-
-    for (let replyIndex = 0; replyIndex < emittedReplies.length; replyIndex += 1) {
-      const reply = emittedReplies[replyIndex]!;
+    if (processCollapsed) {
+      const participatingMembers = [
+        ...new Set(
+          (completedReplies.length > 0 ? completedReplies : visibleReplies).map(
+            ({ member }) => member,
+          ),
+        ),
+      ];
+      const replyChain = discussionReplyChainPreview(visibleReplies, members);
       rows.push({
-        kind: "reply",
-        key: discussionReplyRowKey(turnIndex, reply.name),
+        kind: "process-collapsed",
+        key: discussionProcessCollapsedRowKey(turnIndex),
         turnIndex,
         turn,
-        reply,
-        replyIndex,
+        replyCount: processReplyCount,
+        participatingMembers,
+        replyChain,
         isLatestTurn,
-        isLastReplyInTurn: replyIndex === emittedReplies.length - 1,
       });
+    } else {
+      if (hasCollapsibleProcess) {
+        rows.push({
+          kind: "process-header",
+          key: discussionProcessHeaderRowKey(turnIndex),
+          turnIndex,
+          turn,
+          replyCount: processReplyCount,
+          isTurnRunning,
+          isLatestTurn,
+        });
+      }
+
+      const emittedReplies =
+        turn.message.visibility === "independent" &&
+        visibleReplies.length >= 2 &&
+        activeIndependentMember !== "all"
+          ? visibleReplies.filter((reply) => reply.member === activeIndependentMember)
+          : visibleReplies;
+
+      for (let replyIndex = 0; replyIndex < emittedReplies.length; replyIndex += 1) {
+        const reply = emittedReplies[replyIndex]!;
+        rows.push({
+          kind: "reply",
+          key: discussionReplyRowKey(turnIndex, reply.name),
+          turnIndex,
+          turn,
+          reply,
+          replyIndex,
+          isLatestTurn,
+          isLastReplyInTurn: replyIndex === emittedReplies.length - 1,
+        });
+      }
+
+      if (hasCollapsibleProcess && !isTurnRunning) {
+        rows.push({
+          kind: "process-footer",
+          key: discussionProcessFooterRowKey(turnIndex),
+          turnIndex,
+          turn,
+          isLatestTurn,
+        });
+      }
     }
 
     const includeSummary =
@@ -1576,4 +1728,34 @@ export function findFeedRowIndexByKey(
   rowKey: string,
 ): number {
   return rows.findIndex((row) => row.key === rowKey);
+}
+
+export interface DiscussionJumpPlan {
+  readonly targetRowKey: string;
+  readonly expandProcessTurn: number | null;
+  readonly expandReplyKey: string | null;
+  readonly immediateRowIndex: number;
+}
+
+export function resolveDiscussionJumpPlan(input: {
+  readonly rows: ReadonlyArray<Pick<DiscussionFeedRow, "key">>;
+  readonly rowKey: string;
+  readonly collapsedReplyKeys?: ReadonlySet<string> | undefined;
+}): DiscussionJumpPlan {
+  const immediateRowIndex = findFeedRowIndexByKey(input.rows, input.rowKey);
+  const replyTurn = parseDiscussionReplyRowKeyTurn(input.rowKey);
+  const expandReplyKey =
+    replyTurn !== null && input.collapsedReplyKeys?.has(input.rowKey) ? input.rowKey : null;
+  const expandProcessTurn =
+    immediateRowIndex < 0 &&
+    replyTurn !== null &&
+    findFeedRowIndexByKey(input.rows, discussionProcessCollapsedRowKey(replyTurn)) >= 0
+      ? replyTurn
+      : null;
+  return {
+    targetRowKey: input.rowKey,
+    expandProcessTurn,
+    expandReplyKey,
+    immediateRowIndex,
+  };
 }

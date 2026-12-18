@@ -114,6 +114,7 @@ import {
   createInitialComposerRoomState,
   deriveInitialDraftSelections,
   discussionDestructiveStateSnapshot,
+  discussionProcessCollapsedRowKey,
   discussionReplyRowKey,
   filterPendingRequestsForTurn,
   findFeedRowIndexByKey,
@@ -128,6 +129,7 @@ import {
   providerDisplayNamesMap,
   providerForInstance,
   reconcileComposerRoomState,
+  resolveDiscussionJumpPlan,
   resolveDiscussionRuntimeModeState,
   resolveFirstDiscussionRecipients,
   resolveRuntimeModeTargetSelections,
@@ -158,6 +160,9 @@ import {
   useDiscussionActions,
 } from "./discussionState";
 import {
+  DiscussionProcessCollapsedRow,
+  DiscussionProcessFooterRow,
+  DiscussionProcessHeaderRow,
   DiscussionReplyRow,
   DiscussionTurnPromptRow,
   DiscussionTurnSummaryRow,
@@ -173,6 +178,7 @@ const EMPTY_THREAD_ERROR_ATOM = Atom.make<string | null>(null).pipe(
 
 const COPY_TOAST_DURATION_MS = 1800;
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+const EMPTY_PROCESS_OVERRIDES: ReadonlyMap<number, boolean> = new Map();
 
 function LatestTurnReplyApprovalObserver(props: {
   readonly environmentId: EnvironmentId;
@@ -939,7 +945,10 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const composerBottomInset = useComposerBottomInset();
   const listRef = useRef<LegendListRef>(null);
   const composerInputRef = useRef<TextInputInstance | null>(null);
-  const pendingJumpRowKeyRef = useRef<string | null>(null);
+  const pendingJumpRef = useRef<{
+    readonly scopeKey: string;
+    readonly rowKey: string;
+  } | null>(null);
 
   const projects = useProjects();
   const rawConfig = useEnvironmentServerConfig(environmentId);
@@ -1059,6 +1068,10 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     readonly scopeKey: string;
     readonly keys: ReadonlySet<string>;
   }>(() => ({ scopeKey: "", keys: EMPTY_STRING_SET }));
+  const [processOpenOverridesState, setProcessOpenOverridesState] = useState<{
+    readonly scopeKey: string;
+    readonly overrides: ReadonlyMap<number, boolean>;
+  }>(() => ({ scopeKey: "", overrides: EMPTY_PROCESS_OVERRIDES }));
   const [pendingApprovalReplyKeys, setPendingApprovalReplyKeys] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -1132,6 +1145,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const selectAudience = (next: DiscussionAudience) => {
     setShowScrollToBottom(false);
     setActivityOpenState({ scopeKey: "", keys: EMPTY_STRING_SET });
+    setProcessOpenOverridesState({ scopeKey: "", overrides: EMPTY_PROCESS_OVERRIDES });
     setAudience(next);
   };
 
@@ -1167,9 +1181,13 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       : null;
 
   const scope = audienceScopeKey(audience);
-  const activityScopeKey = `${runKey}:${scope}`;
+  const viewScopeKey = `${runKey}:${scope}`;
   const activityOpenReplyKeys =
-    activityOpenState.scopeKey === activityScopeKey ? activityOpenState.keys : EMPTY_STRING_SET;
+    activityOpenState.scopeKey === viewScopeKey ? activityOpenState.keys : EMPTY_STRING_SET;
+  const processOpenOverrides =
+    processOpenOverridesState.scopeKey === viewScopeKey
+      ? processOpenOverridesState.overrides
+      : EMPTY_PROCESS_OVERRIDES;
   const currentPrompt = draftsByScope[scope] ?? "";
   const setPromptForScope = (targetScope: string, value: string) => {
     setDraftsByScope((previous) => ({ ...previous, [targetScope]: value }));
@@ -1406,6 +1424,13 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
 
   const feedRows = buildDiscussionFeedRows({
     turns: scopedTimeline,
+    members,
+    steps: data?.steps,
+    stepByName,
+    latestAllTurn,
+    runEnded: ended,
+    runStatus: run?.status ?? "waiting",
+    processOpenOverrides,
     independentTabByTurn,
     pendingMembersByTurn,
     shouldIncludeSummary: (turnItem) => {
@@ -1440,29 +1465,89 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     },
   });
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Scroll to an Independent-tab reply once LegendList commits the updated rows after switching tabs.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Scroll to a deferred target row once LegendList commits updated rows after tab switch or process expand/collapse.
   useEffect(() => {
-    const targetRowKey = pendingJumpRowKeyRef.current;
-    if (targetRowKey === null) return;
-    const index = findFeedRowIndexByKey(feedRows, targetRowKey);
+    const pending = pendingJumpRef.current;
+    if (pending === null) return;
+    if (pending.scopeKey !== viewScopeKey) {
+      pendingJumpRef.current = null;
+      return;
+    }
+    const index = findFeedRowIndexByKey(feedRows, pending.rowKey);
     if (index < 0 || index >= feedRows.length) return;
-    pendingJumpRowKeyRef.current = null;
+    pendingJumpRef.current = null;
     listRef.current?.scrollToIndex({ index, animated: true, viewOffset: 8 });
-  }, [feedRows, listRef, pendingJumpRowKeyRef]);
+  }, [feedRows, listRef, pendingJumpRef, viewScopeKey]);
+
+  const setProcessOpenOverride = (targetTurn: number, open: boolean) => {
+    setProcessOpenOverridesState((previous) => {
+      const base =
+        previous.scopeKey === viewScopeKey ? previous.overrides : EMPTY_PROCESS_OVERRIDES;
+      if (previous.scopeKey === viewScopeKey && base.get(targetTurn) === open) {
+        return previous;
+      }
+      const next = new Map(base);
+      next.set(targetTurn, open);
+      return { scopeKey: viewScopeKey, overrides: next };
+    });
+  };
+
+  const handleExpandProcess = (targetTurn: number) => {
+    pendingJumpRef.current = null;
+    setProcessOpenOverride(targetTurn, true);
+  };
+
+  const handleCollapseProcess = (targetTurn: number) => {
+    pendingJumpRef.current = {
+      scopeKey: viewScopeKey,
+      rowKey: discussionProcessCollapsedRowKey(targetTurn),
+    };
+    setProcessOpenOverride(targetTurn, false);
+  };
 
   const handleJumpToRow = (rowKey: string) => {
-    const index = findFeedRowIndexByKey(feedRows, rowKey);
-    if (index < 0 || index >= feedRows.length) return;
-    listRef.current?.scrollToIndex({ index, animated: true, viewOffset: 8 });
+    const plan = resolveDiscussionJumpPlan({
+      rows: feedRows,
+      rowKey,
+      collapsedReplyKeys,
+    });
+    if (plan.expandReplyKey !== null) {
+      setCollapsedReplyKeys((previous) => {
+        if (!previous.has(plan.expandReplyKey!)) return previous;
+        const next = new Set(previous);
+        next.delete(plan.expandReplyKey!);
+        return next;
+      });
+    }
+    if (plan.expandProcessTurn !== null) {
+      pendingJumpRef.current = { scopeKey: viewScopeKey, rowKey: plan.targetRowKey };
+      setProcessOpenOverride(plan.expandProcessTurn, true);
+      return;
+    }
+    if (plan.immediateRowIndex >= 0 && plan.immediateRowIndex < feedRows.length) {
+      pendingJumpRef.current = null;
+      listRef.current?.scrollToIndex({
+        index: plan.immediateRowIndex,
+        animated: true,
+        viewOffset: 8,
+      });
+    }
   };
 
   const handleJumpToPendingApproval = (target: DiscussionComposerPendingApprovalTarget) => {
-    setCollapsedReplyKeys((previous) => {
-      if (!previous.has(target.rowKey)) return previous;
-      const next = new Set(previous);
-      next.delete(target.rowKey);
-      return next;
+    const plan = resolveDiscussionJumpPlan({
+      rows: feedRows,
+      rowKey: target.rowKey,
+      collapsedReplyKeys,
     });
+    if (plan.expandReplyKey !== null) {
+      setCollapsedReplyKeys((previous) => {
+        if (!previous.has(plan.expandReplyKey!)) return previous;
+        const next = new Set(previous);
+        next.delete(plan.expandReplyKey!);
+        return next;
+      });
+    }
     if (
       latestScopedTurnItem !== null &&
       latestScopedTurnItem.turn === target.turn &&
@@ -1472,17 +1557,23 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         ...previous,
         [target.turn]: target.memberIndex,
       }));
+    } else if (plan.expandProcessTurn !== null) {
+      setProcessOpenOverride(plan.expandProcessTurn, true);
     }
-    const index = findFeedRowIndexByKey(feedRows, target.rowKey);
-    if (index >= 0 && index < feedRows.length) {
-      pendingJumpRowKeyRef.current = null;
-      listRef.current?.scrollToIndex({ index, animated: true, viewOffset: 8 });
+    if (plan.immediateRowIndex >= 0 && plan.immediateRowIndex < feedRows.length) {
+      pendingJumpRef.current = null;
+      listRef.current?.scrollToIndex({
+        index: plan.immediateRowIndex,
+        animated: true,
+        viewOffset: 8,
+      });
     } else {
-      pendingJumpRowKeyRef.current = target.rowKey;
+      pendingJumpRef.current = { scopeKey: viewScopeKey, rowKey: plan.targetRowKey };
     }
   };
 
-  const handleToggleReplyCollapse = (rowKey: string) => {
+  const handleToggleReplyCollapse = (rowKey: string, anchorToRow?: boolean) => {
+    const isCollapsing = !collapsedReplyKeys.has(rowKey);
     setCollapsedReplyKeys((previous) => {
       const next = new Set(previous);
       if (next.has(rowKey)) {
@@ -1492,18 +1583,26 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       }
       return next;
     });
+    if (anchorToRow && isCollapsing) {
+      const index = findFeedRowIndexByKey(feedRows, rowKey);
+      if (index >= 0 && index < feedRows.length) {
+        requestAnimationFrame(() => {
+          listRef.current?.scrollToIndex({ index, animated: true, viewOffset: 8 });
+        });
+      }
+    }
   };
 
   const handleToggleReplyActivity = (rowKey: string) => {
     setActivityOpenState((previous) => {
-      const base = previous.scopeKey === activityScopeKey ? previous.keys : EMPTY_STRING_SET;
+      const base = previous.scopeKey === viewScopeKey ? previous.keys : EMPTY_STRING_SET;
       const next = new Set(base);
       if (next.has(rowKey)) {
         next.delete(rowKey);
       } else {
         next.add(rowKey);
       }
-      return { scopeKey: activityScopeKey, keys: next };
+      return { scopeKey: viewScopeKey, keys: next };
     });
   };
 
@@ -1635,6 +1734,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       return;
     }
     attemptRef.current = null;
+    pendingJumpRef.current = null;
     setPromptForScope(scope, "");
     setShowScrollToBottom(false);
     listRef.current?.scrollToEnd({ animated: true });
@@ -2315,6 +2415,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         <DiscussionTurnPromptRow
           turnItem={row.turn}
           activeIndependentMember={row.activeIndependentMember}
+          processCollapsed={row.processCollapsed}
           members={members}
           steps={data.steps}
           pendingMemberIndices={isObservedTurn ? pendingMemberIndicesForLatestTurn : undefined}
@@ -2323,6 +2424,34 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
           onJumpToRow={handleJumpToRow}
         />
       );
+    }
+    if (row.kind === "process-collapsed") {
+      return (
+        <DiscussionProcessCollapsedRow
+          turn={row.turnIndex}
+          replyCount={row.replyCount}
+          participatingMembers={row.participatingMembers}
+          replyChain={row.replyChain}
+          members={members}
+          serverConfig={serverConfig}
+          onExpand={handleExpandProcess}
+        />
+      );
+    }
+    if (row.kind === "process-header") {
+      return (
+        <DiscussionProcessHeaderRow
+          turn={row.turnIndex}
+          visibility={row.turn.message.visibility}
+          automatic={row.turn.message.automatic}
+          replyCount={row.replyCount}
+          isTurnRunning={row.isTurnRunning}
+          onCollapse={handleCollapseProcess}
+        />
+      );
+    }
+    if (row.kind === "process-footer") {
+      return <DiscussionProcessFooterRow turn={row.turnIndex} onCollapse={handleCollapseProcess} />;
     }
     if (row.kind === "reply") {
       const rowKey = row.key;
@@ -2609,6 +2738,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                   activityOpenReplyKeys,
                   pendingApprovalReplyKeys,
                   independentTabByTurn,
+                  processOpenOverrides,
                 }}
                 estimatedItemSize={180}
                 className="flex-1"
