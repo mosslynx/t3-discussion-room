@@ -253,7 +253,11 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
   const shortcutLabel = props.keybindings
     ? shortcutLabelForCommand(props.keybindings, "modelPicker.toggle")
     : null;
+  const selectedEntryCounts = new Map<string, number>();
   const selectedEntries = props.selectedModels?.map((selection) => {
+    const baseKey = `${selection.instanceId}:${selection.model}`;
+    const occurrence = (selectedEntryCounts.get(baseKey) ?? 0) + 1;
+    selectedEntryCounts.set(baseKey, occurrence);
     const entry = props.instanceEntries.find(
       (candidate) => candidate.instanceId === selection.instanceId,
     );
@@ -264,6 +268,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     });
     return {
       ...selection,
+      iconKey: occurrence === 1 ? baseKey : `${baseKey}#${occurrence}`,
       entry,
       label: model
         ? withUnavailable(getTriggerDisplayModelName(model, entry?.driverKind), model.isUnavailable)
@@ -437,7 +442,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
                   .map((selection) =>
                     selection.entry ? (
                       <ProviderInstanceIcon
-                        key={`${selection.instanceId}:${selection.model}`}
+                        key={selection.iconKey}
                         driverKind={selection.entry.driverKind}
                         displayName={selection.entry.displayName}
                         accentColor={selection.entry.accentColor}

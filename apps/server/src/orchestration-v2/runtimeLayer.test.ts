@@ -4407,6 +4407,109 @@ it.layer(layerSharedApplicationDataPlaneTest)("workflow agent replies", (it) => 
   );
 
   it.effect(
+    "a discussion branch still forks natively after the source session detaches on idle",
+    () =>
+      Effect.gen(function* () {
+        const key = "discussion-fork-idle-detached";
+        const projectId = ProjectId.make(key);
+        yield* (yield* ProjectService.ProjectService).create({
+          commandId: CommandId.make(`${key}:project`),
+          projectId,
+          title: "Discussion",
+          workspaceRoot: `/tmp/${key}`,
+        });
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make(`${key}:source`);
+        const session = makeProviderSession(ProviderSessionId.make(key), now, {
+          capabilities: {
+            ...CodexProviderCapabilities,
+            threads: { ...CodexProviderCapabilities.threads, canForkThread: true },
+          },
+        });
+        const source = makeProviderThread(threadId, ProviderThreadId.make(key), now, {
+          providerSessionId: session.id,
+          nativeThreadRef: { driver, nativeId: key, strength: "strong" },
+        });
+        const run = makeRun(threadId, RunId.make(`${key}:turn`), now, {
+          providerThreadId: source.id,
+        });
+        const origin = { runId: key, workflow: DISCUSSION_WORKFLOW, step: "reply-1-0-0" };
+        const workflowRun = {
+          ...origin,
+          environmentId: EnvironmentId.make("runtime-layer-test"),
+          discussion: true,
+        } as const;
+        yield* (yield* EventSink.EventSinkV2).write({
+          events: [
+            threadCreatedEvent(
+              `${key}:created`,
+              makeThread(threadId, now, {
+                projectId,
+                activeProviderThreadId: source.id,
+                workflowRun: { ...workflowRun, step: "reply-0-0-0" },
+              }),
+            ),
+            {
+              id: EventId.make(`${key}:attached`),
+              type: "provider-session.attached",
+              threadId,
+              driver,
+              occurredAt: now,
+              payload: session,
+            },
+            providerThreadUpdatedEvent(`${key}:provider`, source),
+            runEvent(`${key}:completed`, "run.created", run),
+            {
+              id: EventId.make(`${key}:detached`),
+              type: "provider-session.detached",
+              threadId,
+              driver,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: {
+                providerSessionId: session.id,
+                detachedAt: now,
+                reason: "Idle thread unloaded from the shared provider session.",
+              },
+            },
+          ],
+        });
+        const branch = yield* (yield* WorkflowAgents).start({
+          key: `${key}/${origin.step}/0`,
+          origin,
+          title: "Private reply",
+          prompt: "Delta only",
+          model: modelSelection,
+          project: projectId,
+          outputSchema: undefined,
+          environment: undefined,
+          thread: undefined,
+          launch: {
+            discussion: true,
+            workspace: { type: "worktree", baseRef: "main" },
+            forkFrom: { threadId, turnId: run.id },
+            forkFallback: () => ({ brief: "Full transcript" }),
+          },
+        });
+        assert.isUndefined(branch.usedForkFallback);
+        const projection = yield* (yield* Orchestrator.OrchestratorV2).getThreadProjection(
+          ThreadId.make(branch.threadId),
+        );
+        assert.equal(projection.thread.lineage.parentThreadId, threadId);
+        assert.deepEqual(projection.thread.forkedFrom, {
+          type: "run",
+          threadId,
+          runId: run.id,
+        });
+        assert.equal(projection.providerThreads[0]?.forkedFrom?.providerThreadId, source.id);
+        assert.equal(
+          projection.messages.find((message) => message.runId === branch.turnId)?.text,
+          "Delta only",
+        );
+      }).pipe(Effect.provide(layerWorkflowAgentThreads)),
+  );
+
+  it.effect(
     "a discussion branch advances native fork across trailing completed /compact runs and falls back after failed runs",
     () =>
       Effect.gen(function* () {

@@ -6978,10 +6978,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
       }
       const resolvedSourceRun = sourceRun;
+      const resolvedSourceProviderThread = sourceProviderThread;
       const source = sourceProjection.thread;
-      const session = sourceProjection.providerSessions.find(
-        (candidate) => candidate.id === sourceProviderThread?.providerSessionId,
-      );
       if (
         !source.workflowRun?.discussion ||
         source.workflowRun.workflow !== DISCUSSION_WORKFLOW ||
@@ -6992,8 +6990,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (resolvedSourceRun.status !== "completed" && resolvedSourceRun.status !== "waiting") ||
         sourceProjection.runs.some((run) => run.ordinal > resolvedSourceRun.ordinal) ||
         resolvedSourceRun.providerInstanceId !== discussion.modelSelection.instanceId ||
-        sourceProviderThread?.nativeThreadRef?.strength !== "strong" ||
-        !session
+        resolvedSourceProviderThread?.nativeThreadRef?.strength !== "strong"
       ) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
@@ -7001,12 +6998,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: "No matching completed discussion turn to fork.",
         });
       }
+      const session = sourceProjection.providerSessions.find(
+        (candidate) =>
+          candidate.id === resolvedSourceProviderThread.providerSessionId &&
+          candidate.providerInstanceId === discussion.modelSelection.instanceId,
+      );
+      // Idle threads detach their shared session; fall back to adapter capabilities like turn dispatch.
+      const forkCapabilities =
+        session?.capabilities ??
+        (yield* providerAdapters.get(discussion.modelSelection.instanceId).pipe(
+          Effect.flatMap((adapter) => adapter.getCapabilities()),
+          Effect.mapError(
+            (cause) =>
+              new OrchestratorProviderAdapterError({
+                commandId: command.commandId,
+                providerInstanceId: discussion.modelSelection.instanceId,
+                cause,
+              }),
+          ),
+        ));
       yield* commandPolicy
         .ensureNativeFork({
           commandId: command.commandId,
           threadId: command.targetThreadId,
           providerInstanceId: discussion.modelSelection.instanceId,
-          capabilities: session.capabilities,
+          capabilities: forkCapabilities,
           fromSpecificTurn: false,
         })
         .pipe(mapDispatchError(command));
