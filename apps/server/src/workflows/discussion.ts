@@ -233,7 +233,8 @@ function recordedReply(step: StepRow | undefined) {
   const value = step?.result_json ? jsonValue(step.result_json) : null;
   if (step?.status === "completed" && thread && typeof value === "string")
     return { outcome: "done" as const, thread, value };
-  return { outcome: "failed" as const, stopped: true, thread };
+  // Replay follows recorded follow-up steps; marking an ordinary Pass 0 failure as stopped drops them.
+  return { outcome: "failed" as const, stopped: false, thread };
 }
 
 function recordedFollowUp(steps: Iterable<StepRow>, turn: number, pass: number) {

@@ -16,6 +16,8 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import { discussionTitle } from "../../../workflows/discussionMessage.ts";
+
 export const DISCUSSION_READ_DEFAULT_LIMIT = 10;
 export const DISCUSSION_READ_MAX_LIMIT = 50;
 export const DISCUSSION_READ_DEFAULT_MAX_CHARS = 1_200;
@@ -750,10 +752,18 @@ export const readPublicDiscussion = Effect.fn("WorkflowToolkit.readPublicDiscuss
       ? extractChatTurns(detail, roster.participants)
       : extractLegacyTurns(detail, roster.participants);
 
+  const isTurn0Public = detail.discussion.mode !== "chat" || publicTurns[0]?.turn === 0;
+  // Turn 0's question seeds `run.title`, so hide it when the opening turn is not public.
+  const title = isTurn0Public
+    ? detail.run.title
+    : publicTurns[0] !== undefined
+      ? discussionTitle(publicTurns[0].question) || "Multi-agent discussion"
+      : "Multi-agent discussion";
+
   const view: DiscussionReadView = input.view ?? "public";
   const base = fitEnvelopeTitle({
     runId: detail.run.runId,
-    title: detail.run.title,
+    title,
     status: detail.run.status,
     project: detail.discussion.project,
     participants,

@@ -706,9 +706,10 @@ function OpenCommandPaletteDialog(props: {
   const threads = filterSearchableThreads(useVisibleThreadShells());
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const providersByEnvironment = useEnvironmentProviders();
-  const activeThreadRefForSubagents = activeThread
-    ? scopeThreadRef(activeThread.environmentId, activeThread.id)
-    : null;
+  const activeThreadRefForSubagents =
+    !isDiscussionOpen && activeThread
+      ? scopeThreadRef(activeThread.environmentId, activeThread.id)
+      : null;
   const activeThreadProjection =
     useQuietThreadProjection(activeThreadRefForSubagents)?.projection ?? null;
   const activeDescendantSubagentShells = useDescendantSubagentShells(activeThreadRefForSubagents);
@@ -1268,9 +1269,10 @@ function OpenCommandPaletteDialog(props: {
   });
   // Recent means used recently: written in or opened, whichever is later. The
   // open thread would always lead that list, so it is left out.
-  const activeThreadValue = activeThread
-    ? `thread:${activeThread.environmentId}:${activeThread.id}`
-    : null;
+  const activeThreadValue =
+    !isDiscussionOpen && activeThread
+      ? `thread:${activeThread.environmentId}:${activeThread.id}`
+      : null;
   const recentThreadItems = allThreadItems
     .filter((item) => item.value !== activeThreadValue)
     .toSorted(
@@ -1976,11 +1978,12 @@ function OpenCommandPaletteDialog(props: {
 
   if (portForwardItem) actionItems.push(portForwardItem);
 
-  const promptLinkTarget = paletteRouteTarget
-    ? paletteRouteTarget.kind === "server"
-      ? paletteRouteTarget.threadRef
-      : paletteRouteTarget.draftId
-    : null;
+  const promptLinkTarget =
+    !isDiscussionOpen && paletteRouteTarget
+      ? paletteRouteTarget.kind === "server"
+        ? paletteRouteTarget.threadRef
+        : paletteRouteTarget.draftId
+      : null;
   const promptLinkProjectRef = activeThread ?? activeDraftThread;
   const promptLinkInput =
     promptLinkTarget === null
@@ -2056,6 +2059,7 @@ function OpenCommandPaletteDialog(props: {
   }
 
   if (
+    !isDiscussionOpen &&
     activeThread !== null &&
     threadPullRequestLinkMode(activeThreadServerConfig?.environment.capabilities) !== "unsupported"
   ) {
@@ -2085,7 +2089,7 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
-  if (activeThread != null) {
+  if (!isDiscussionOpen && activeThread != null) {
     const threadRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
     const hasSubagents =
       activeThread.pendingBackgroundTasks.some((task) => task.kind === "subagent") ||
@@ -2108,7 +2112,7 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
-  if (activeThread !== null && canShareActiveThreadWithGuest) {
+  if (!isDiscussionOpen && activeThread !== null && canShareActiveThreadWithGuest) {
     const threadRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
     actionItems.push({
       kind: "action",
@@ -2122,7 +2126,7 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
-  if (activeThread !== null) {
+  if (!isDiscussionOpen && activeThread !== null) {
     const thread = activeThread;
     actionItems.push({
       kind: "action",

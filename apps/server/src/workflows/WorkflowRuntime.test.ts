@@ -2655,7 +2655,7 @@ it.effect(
         question: "review the game",
       } as const;
       yield* Effect.gen(function* () {
-        const { runId, ready, send, cancel } = yield* openChat(
+        const { runId, ready, send, update, cancel } = yield* openChat(
           basePost,
           undefined,
           "fair",
@@ -2747,6 +2747,27 @@ it.effect(
         });
         yield* end(dm, "private ok");
         yield* ready(4);
+        yield* cancel;
+
+        // Reopening must replay Turn 1's recorded follow-ups despite Pass 0's single-member failure.
+        yield* update(0, { _tag: "reopen" });
+        yield* ready(4);
+        assert.equal(yield* Queue.size(starts), 0);
+
+        yield* send(4, {
+          ...manualBase,
+          visibility: "public",
+          recipients: [2],
+          automatic: false,
+          question: "after reopen",
+        });
+        const reopenedMember2 = yield* Queue.take(starts);
+        assert.equal(reopenedMember2.origin.step, "reply-4-0-2");
+        assert.include(reopenedMember2.prompt, "healthy-reply-1-1-0");
+        assert.include(reopenedMember2.prompt, "healthy-reply-1-2-1");
+        assert.include(reopenedMember2.prompt, "healthy-reply-1-3-3");
+        yield* end(reopenedMember2, "caught up");
+        yield* ready(5);
         yield* cancel;
       }).pipe(
         Effect.provide(runtime),

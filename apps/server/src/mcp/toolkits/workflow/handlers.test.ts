@@ -959,3 +959,69 @@ it.effect(
       });
     }),
 );
+
+it.effect("t3_discussion_read never exposes a private opening turn's question via run.title", () =>
+  Effect.gen(function* () {
+    const participants = makeParticipants(["Alice", "Bob"]);
+    const models = participants.map(({ model }) => ({ model }));
+    const secretOpening = "Top-secret HR compensation plan";
+
+    const privateOnly = {
+      run: {
+        ...makeRun("disc-private-open"),
+        workflow: DISCUSSION_WORKFLOW,
+        title: secretOpening,
+        status: "waiting" as const,
+      },
+      discussion: {
+        project: "project:core",
+        baseRef: "main",
+        question: secretOpening,
+        mode: "chat" as const,
+        chat: { visibility: "single" as const, recipients: [0], automatic: false, quotes: [] },
+        participants,
+      },
+      references: [],
+      questions: [],
+      steps: [makeStep("reply-0-0-0", "Private opening reply")],
+    } satisfies WorkflowRunDetail;
+
+    const withZeroPublic = (yield* callDiscussionRead({ runId: "disc-private-open" }).pipe(
+      Effect.provide(handlersWith({ get: () => Effect.succeed(privateOnly) }, { workflows: true })),
+    )) as DiscussionReadResult;
+
+    expect(withZeroPublic.title).toBe("Multi-agent discussion");
+    expect(withZeroPublic.turns).toEqual([]);
+    expect(JSON.stringify(withZeroPublic)).not.toContain(secretOpening);
+
+    const withLaterPublic = {
+      ...privateOnly,
+      steps: [
+        ...privateOnly.steps,
+        makeStep(
+          "message-1",
+          {
+            visibility: "public",
+            recipients: [0, 1],
+            automatic: false,
+            quotes: [],
+            question: "Public architecture review",
+            models,
+          },
+          { kind: "wait", threadId: null, turnId: undefined },
+        ),
+        makeStep("reply-1-0-0", "Public reply from Alice"),
+      ],
+    } satisfies WorkflowRunDetail;
+
+    const afterPublicTurn = (yield* callDiscussionRead({ runId: "disc-private-open" }).pipe(
+      Effect.provide(
+        handlersWith({ get: () => Effect.succeed(withLaterPublic) }, { workflows: true }),
+      ),
+    )) as DiscussionReadResult;
+
+    expect(afterPublicTurn.title).toBe("Public architecture review");
+    expect(afterPublicTurn.turns.map((turn) => turn.turn)).toEqual([1]);
+    expect(JSON.stringify(afterPublicTurn)).not.toContain(secretOpening);
+  }),
+);
