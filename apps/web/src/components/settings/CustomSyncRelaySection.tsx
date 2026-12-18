@@ -36,7 +36,7 @@ import { SettingsRow } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
 
 const DEFAULT_BRIDGE_PATH = "/_t3_bridge";
-const EXAMPLE_RELAY_URL = "https://t3.lwfmt.top";
+const EXAMPLE_RELAY_URL = "https://relay.example.com";
 const HTTPS_URL_EXAMPLE = "https://host[:port]";
 const WSS_URL_EXAMPLE = "wss://host[:port]/_t3_bridge";
 
