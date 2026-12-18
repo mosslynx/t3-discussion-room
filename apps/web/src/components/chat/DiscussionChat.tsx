@@ -528,6 +528,7 @@ export default function DiscussionChat(props: DiscussionProps) {
             visibleProviders={props.providers}
             options={new Map()}
             timeline={[]}
+            runStartedAt={data?.run.startedAt}
             runActive={data ? data.run.endedAt === null : false}
             isStarted={Boolean(data?.discussion)}
             canEditModels={false}

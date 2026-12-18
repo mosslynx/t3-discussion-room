@@ -2566,6 +2566,25 @@ export function discussionTimeline(input: DiscussionInput, steps: ReadonlyArray<
 
 export type DiscussionTimeline = ReturnType<typeof discussionTimeline>;
 
+export function discussionStepTimestamp(
+  step: Pick<WorkflowStep, "startedAt" | "endedAt"> | null | undefined,
+): string | null {
+  return step?.endedAt?.trim() || step?.startedAt?.trim() || null;
+}
+
+export function discussionTurnTimestamp(
+  turn: number,
+  steps: ReadonlyArray<WorkflowStep> | ReadonlyMap<string, WorkflowStep>,
+  runStartedAt?: string | null,
+): string | null {
+  const stepName = discussionMessageStep(turn);
+  const step =
+    "get" in steps ? steps.get(stepName) : steps.find((entry) => entry.name === stepName);
+  const stepTimestamp = discussionStepTimestamp(step);
+  if (stepTimestamp) return stepTimestamp;
+  return turn === 0 ? runStartedAt?.trim() || null : null;
+}
+
 const decodeRoundSummary = Schema.decodeUnknownOption(DiscussionRoundSummary);
 
 export interface DiscussionTurnSummaryState {

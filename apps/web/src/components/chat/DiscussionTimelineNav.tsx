@@ -1,5 +1,5 @@
-import { discussionSummaryStep, type DiscussionInput } from "@t3tools/contracts";
-import { T, useGT } from "gt-react";
+import { discussionSummaryStep, type DiscussionInput, type WorkflowStep } from "@t3tools/contracts";
+import { T, useGT, useMessages } from "gt-react";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -9,15 +9,24 @@ import {
   MessagesSquareIcon,
 } from "lucide-react";
 import { useState } from "react";
+import { useClientSettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
 import type { ProviderInstanceEntry } from "../../providerInstances";
-import type { DiscussionJumpTarget, DiscussionOutlineTurn } from "./discussion.logic";
+import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
+import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import {
+  discussionTurnTimestamp,
+  type DiscussionJumpTarget,
+  type DiscussionOutlineTurn,
+} from "./discussion.logic";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 
 export interface DiscussionTimelineNavProps {
   readonly turns: ReadonlyArray<DiscussionOutlineTurn>;
   readonly members: DiscussionInput["participants"];
   readonly providers: ReadonlyArray<ProviderInstanceEntry>;
+  readonly steps?: ReadonlyArray<WorkflowStep> | undefined;
+  readonly runStartedAt?: string | null | undefined;
   readonly activeScope: string;
   readonly activeTurn: number | null;
   readonly onJump: (target: DiscussionJumpTarget) => void;
@@ -28,15 +37,20 @@ export function DiscussionTimelineNav({
   turns,
   members,
   providers,
+  steps,
+  runStartedAt,
   activeScope,
   activeTurn,
   onJump,
   compact = false,
 }: DiscussionTimelineNavProps) {
   const gt = useGT();
+  const m = useMessages();
+  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
   const [expandedTurnOverrides, setExpandedTurnOverrides] = useState<ReadonlyMap<number, boolean>>(
     () => new Map(),
   );
+  const stepByName = steps ? new Map(steps.map((step) => [step.name, step])) : null;
 
   let defaultActiveTurn: number | null = null;
   if (
@@ -84,12 +98,22 @@ export function DiscussionTimelineNav({
                     .join(", ")
                 : gt({ context: "discussion timeline public room badge" })`Public`
               : null;
+          const turnTimestamp =
+            stepByName !== null || runStartedAt
+              ? discussionTurnTimestamp(item.turn, stepByName ?? [], runStartedAt)
+              : null;
+          const formattedTimestamp = turnTimestamp
+            ? formatDayAwareTimestamp(turnTimestamp, timestampFormat, undefined, undefined, m)
+            : "";
+          const tooltipTimestamp = turnTimestamp
+            ? formatChatTimestampTooltip(turnTimestamp, timestampFormat, m)
+            : "";
 
           return (
             <li key={item.turn} className="min-w-0">
               <div
                 className={cn(
-                  "flex min-w-0 items-center gap-0.5 rounded-lg transition-colors",
+                  "flex min-w-0 items-start gap-0.5 rounded-lg transition-colors",
                   isActive
                     ? "bg-accent/60 text-foreground"
                     : "text-foreground/80 hover:bg-muted/50",
@@ -109,7 +133,10 @@ export function DiscussionTimelineNav({
                         new Map(previous).set(item.turn, !isExpanded),
                       )
                     }
-                    className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                    className={cn(
+                      "inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                      compact ? "mt-0.5" : "mt-1",
+                    )}
                   >
                     {isExpanded ? (
                       <ChevronDownIcon className="size-3" aria-hidden />
@@ -118,7 +145,10 @@ export function DiscussionTimelineNav({
                     )}
                   </button>
                 ) : (
-                  <span className="size-5 shrink-0" aria-hidden />
+                  <span
+                    className={cn("size-5 shrink-0", compact ? "mt-0.5" : "mt-1")}
+                    aria-hidden
+                  />
                 )}
                 <button
                   type="button"
@@ -132,38 +162,72 @@ export function DiscussionTimelineNav({
                     })
                   }
                   className={cn(
-                    "flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md pe-1.5 text-left text-xs focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                    "flex min-w-0 flex-1 cursor-pointer items-start gap-1.5 rounded-md pe-1.5 text-left text-xs focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                     compact ? "py-1" : "py-1.5",
                   )}
                 >
-                  <span className="shrink-0 text-2xs font-medium tabular-nums text-muted-foreground">
-                    {item.turn + 1}
+                  <span className="flex h-4 shrink-0 items-center gap-1.5">
+                    <span className="shrink-0 text-2xs font-medium tabular-nums text-muted-foreground">
+                      {item.turn + 1}
+                    </span>
+                    <ModeIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
                   </span>
-                  <ModeIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
-                  <span className="min-w-0 flex-1 truncate font-medium" dir="auto">
-                    {item.title}
+                  <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <span className="flex w-full min-w-0 items-center gap-1.5">
+                      <span className="min-w-0 flex-1 truncate font-medium leading-4" dir="auto">
+                        {item.title}
+                      </span>
+                      {!formattedTimestamp && scopeBadge ? (
+                        <span className="max-w-18 shrink-0 truncate rounded bg-muted/70 px-1 py-px text-3xs font-normal text-muted-foreground">
+                          {scopeBadge}
+                        </span>
+                      ) : !formattedTimestamp &&
+                        item.automatic &&
+                        item.visibility !== "independent" ? (
+                        <span className="shrink-0 rounded bg-muted/60 px-1 py-px text-3xs font-normal text-muted-foreground">
+                          {gt({ context: "discussion timeline open floor short badge" })`Open`}
+                        </span>
+                      ) : null}
+                      {item.isRunning ? (
+                        <span
+                          data-timeline-running-dot=""
+                          className="size-1.5 shrink-0 rounded-full bg-info"
+                          aria-hidden="true"
+                        />
+                      ) : null}
+                      {item.replies.length > 0 ? (
+                        <span className="shrink-0 text-2xs font-normal tabular-nums text-muted-foreground">
+                          {item.replies.length}
+                        </span>
+                      ) : null}
+                    </span>
+                    {turnTimestamp && formattedTimestamp ? (
+                      <span className="flex w-full min-w-0 items-center gap-1.5 text-2xs leading-3.5 text-muted-foreground">
+                        <SharedTooltipTrigger
+                          render={
+                            <time
+                              dateTime={turnTimestamp}
+                              className="min-w-0 truncate tabular-nums"
+                            />
+                          }
+                          label={tooltipTimestamp}
+                          side="right"
+                          disabled={!tooltipTimestamp}
+                        >
+                          {formattedTimestamp}
+                        </SharedTooltipTrigger>
+                        {scopeBadge ? (
+                          <span className="max-w-20 shrink-0 truncate rounded bg-muted/70 px-1 py-px text-3xs font-normal text-muted-foreground">
+                            {scopeBadge}
+                          </span>
+                        ) : item.automatic && item.visibility !== "independent" ? (
+                          <span className="shrink-0 rounded bg-muted/60 px-1 py-px text-3xs font-normal text-muted-foreground">
+                            {gt({ context: "discussion timeline open floor short badge" })`Open`}
+                          </span>
+                        ) : null}
+                      </span>
+                    ) : null}
                   </span>
-                  {scopeBadge ? (
-                    <span className="max-w-18 shrink-0 truncate rounded bg-muted/70 px-1 py-px text-3xs font-normal text-muted-foreground">
-                      {scopeBadge}
-                    </span>
-                  ) : item.automatic && item.visibility !== "independent" ? (
-                    <span className="shrink-0 rounded bg-muted/60 px-1 py-px text-3xs font-normal text-muted-foreground">
-                      {gt({ context: "discussion timeline open floor short badge" })`Open`}
-                    </span>
-                  ) : null}
-                  {item.isRunning ? (
-                    <span
-                      data-timeline-running-dot=""
-                      className="size-1.5 shrink-0 rounded-full bg-info"
-                      aria-hidden="true"
-                    />
-                  ) : null}
-                  {item.replies.length > 0 ? (
-                    <span className="shrink-0 text-2xs font-normal tabular-nums text-muted-foreground">
-                      {item.replies.length}
-                    </span>
-                  ) : null}
                 </button>
               </div>
               {hasSummaryNode || isExpanded ? (

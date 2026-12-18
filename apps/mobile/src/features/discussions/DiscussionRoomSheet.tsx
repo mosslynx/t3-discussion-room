@@ -1,7 +1,10 @@
 import {
   discussionBranchSummaries,
   discussionMemberSummaries,
+  discussionOutlineTurns,
+  discussionPlainSummary,
   discussionRunningScopes,
+  discussionTurnTimestamp,
   type DiscussionTimeline,
 } from "@t3tools/client-runtime/discussion";
 import type {
@@ -9,9 +12,10 @@ import type {
   EnvironmentId,
   ModelSelection,
   ServerConfig,
+  WorkflowStep,
 } from "@t3tools/contracts";
 import * as Haptics from "expo-haptics";
-import { T, useGT } from "gt-react-native";
+import { part, plural, T, useGT } from "gt-react-native";
 import { useState } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 
@@ -37,12 +41,16 @@ import {
   validatePrivateGroupSelection,
 } from "./discussionHelpers";
 
-export type DiscussionRoomSheetTab = "channels" | "members";
+export type DiscussionRoomSheetTab = "channels" | "rounds" | "members";
 
 export interface DiscussionRoomSheetProps {
   readonly environmentId: EnvironmentId;
   readonly initialTab?: DiscussionRoomSheetTab;
   readonly timeline: DiscussionTimeline;
+  readonly scopedTimeline: DiscussionTimeline;
+  readonly steps: ReadonlyArray<WorkflowStep>;
+  readonly runStartedAt?: string | null;
+  readonly formatMessageTime?: (input: string) => string;
   readonly members: DiscussionInput["participants"];
   readonly activeMembers: ReadonlyArray<number>;
   readonly removedMembers: ReadonlyArray<number>;
@@ -51,12 +59,18 @@ export interface DiscussionRoomSheetProps {
   readonly audience: DiscussionAudience;
   readonly runActive: boolean;
   readonly summaryModel: ModelSelection | null;
+  readonly collapsibleTurnNumbers: ReadonlyArray<number>;
+  readonly runningTurnNumbers: ReadonlySet<number>;
+  readonly hasExpandedProcesses: boolean;
   readonly canEditModels: boolean;
   readonly canManageMembers: boolean;
   readonly memberManageDisabledReason: string | null;
   readonly canEditSummaryModel: boolean;
   readonly mutating: boolean;
   readonly onSelectAudience: (audience: DiscussionAudience) => void;
+  readonly onCollapseAllProcesses: () => void;
+  readonly onExpandAllProcesses: () => void;
+  readonly onJumpToTurn: (turn: number, target?: "prompt" | "summary") => void;
   readonly onEditMemberModel: (memberIndex: number) => void;
   readonly onAddMember: () => void;
   readonly onRemoveMember: (memberIndex: number) => void;
@@ -86,6 +100,8 @@ export function DiscussionRoomSheet(props: DiscussionRoomSheetProps) {
     props.runActive,
   );
   const branches = discussionBranchSummaries(props.timeline, props.members.length);
+  const outlineTurns = discussionOutlineTurns(props.scopedTimeline, props.steps, props.members);
+  const stepByName = new Map(props.steps.map((step) => [step.name, step]));
   const memberSummaries = discussionMemberSummaries(
     props.timeline,
     props.members,
@@ -143,6 +159,20 @@ export function DiscussionRoomSheet(props: DiscussionRoomSheetProps) {
     }
   };
 
+  const roundsTabLabel =
+    outlineTurns.length > 0
+      ? gt({
+          context: "discussion room sheet tab for rounds timeline with count",
+        })`Rounds (${{ count: outlineTurns.length }})`
+      : gt({ context: "discussion room sheet tab for rounds timeline" })`Rounds`;
+  const roundsCountLabel = gt`${plural(
+    { count: outlineTurns.length },
+    {
+      one: part`${{ count: outlineTurns.length }} round`,
+      other: part`${{ count: outlineTurns.length }} rounds`,
+    },
+  )}`;
+
   return (
     <Sheet title={gt`Room`} onClose={props.onClose} dismissDisabled={props.mutating}>
       <ScrollView
@@ -165,6 +195,7 @@ export function DiscussionRoomSheet(props: DiscussionRoomSheetProps) {
           }}
           options={[
             { value: "channels", label: gt`Channels` },
+            { value: "rounds", label: roundsTabLabel },
             { value: "members", label: gt`Members (${{ count: props.activeMembers.length }})` },
           ]}
         />
@@ -339,6 +370,234 @@ export function DiscussionRoomSheet(props: DiscussionRoomSheetProps) {
                 </View>
               )}
             </ListSection>
+          </View>
+        ) : tab === "rounds" ? (
+          <View className="gap-4">
+            {outlineTurns.length === 0 ? (
+              <ListSection>
+                <View className="items-center gap-1.5 bg-grouped-card px-4 py-8">
+                  <SymbolView
+                    name="list.bullet.indent"
+                    size={22}
+                    tintColorClassName="accent-icon-subtle"
+                  />
+                  <Text className="font-t3-medium text-sm text-foreground-muted">
+                    <T>No rounds yet.</T>
+                  </Text>
+                </View>
+              </ListSection>
+            ) : (
+              <ListSection
+                title={roundsCountLabel}
+                trailing={
+                  props.collapsibleTurnNumbers.length > 0 ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={
+                        props.hasExpandedProcesses
+                          ? gt`Collapse all discussions`
+                          : gt`Expand all discussions`
+                      }
+                      hitSlop={6}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        if (props.hasExpandedProcesses) {
+                          props.onCollapseAllProcesses();
+                        } else {
+                          props.onExpandAllProcesses();
+                        }
+                      }}
+                      className="flex-row items-center gap-1 rounded-full border border-border-subtle bg-grouped-card px-2.5 py-1 active:opacity-70"
+                    >
+                      <SymbolView
+                        name={
+                          props.hasExpandedProcesses
+                            ? "arrow.down.right.and.arrow.up.left"
+                            : "arrow.up.left.and.arrow.down.right"
+                        }
+                        size={12}
+                        tintColorClassName="accent-icon-muted"
+                      />
+                      <Text className="font-t3-medium text-2xs text-foreground-secondary">
+                        {props.hasExpandedProcesses
+                          ? gt({ context: "verb, collapses all discussion rounds" })`Collapse all`
+                          : gt({ context: "verb, expands all discussion rounds" })`Expand all`}
+                      </Text>
+                    </Pressable>
+                  ) : undefined
+                }
+              >
+                {outlineTurns.map((outlineTurn, index) => {
+                  const scopedTurn = props.scopedTimeline[index];
+                  const isLast = index === outlineTurns.length - 1;
+                  const isRunning =
+                    outlineTurn.isRunning || props.runningTurnNumbers.has(outlineTurn.turn);
+                  const hasFailed =
+                    !isRunning &&
+                    (outlineTurn.summary?.status === "failed" ||
+                      (scopedTurn?.replies.some(({ step }) => step?.status === "failed") ?? false));
+                  const hasCompletedSummary =
+                    outlineTurn.summary?.status === "completed" && outlineTurn.summary.hasContent;
+                  const isSummarizing = outlineTurn.summary?.status === "running";
+                  const promptSummary =
+                    discussionPlainSummary(outlineTurn.title) ||
+                    outlineTurn.title ||
+                    discussionPlainSummary(scopedTurn?.message.question ?? "") ||
+                    gt`Round ${{ number: index + 1 }}`;
+
+                  const modeLabel =
+                    outlineTurn.visibility === "independent"
+                      ? gt`Independent`
+                      : outlineTurn.visibility === "single"
+                        ? gt({
+                            context: "discussion round mode badge for 1:1 private chat",
+                          })`Private`
+                        : outlineTurn.visibility === "group"
+                          ? gt({
+                              context: "discussion round mode badge for private group channel",
+                            })`Group`
+                          : outlineTurn.automatic
+                            ? gt`Open floor`
+                            : null;
+                  const replyCount = outlineTurn.replies.length;
+                  const replyCountLabel =
+                    replyCount > 0
+                      ? gt`${plural(
+                          { count: replyCount },
+                          {
+                            one: part`${{ count: replyCount }} reply`,
+                            other: part`${{ count: replyCount }} replies`,
+                          },
+                        )}`
+                      : null;
+                  const statusLabel = isSummarizing
+                    ? gt`Summarizing…`
+                    : isRunning
+                      ? gt`Replying…`
+                      : hasFailed
+                        ? gt`Failed`
+                        : null;
+                  const rawTurnTimestamp = discussionTurnTimestamp(
+                    outlineTurn.turn,
+                    stepByName,
+                    props.runStartedAt,
+                  );
+                  const timeLabel =
+                    rawTurnTimestamp && props.formatMessageTime
+                      ? props.formatMessageTime(rawTurnTimestamp) || null
+                      : null;
+                  const subtitleParts = [modeLabel, replyCountLabel, statusLabel, timeLabel].filter(
+                    (entry): entry is string => Boolean(entry),
+                  );
+
+                  return (
+                    <View
+                      key={`round:${outlineTurn.turn}`}
+                      className={cn(
+                        "flex-row items-center gap-2.5 bg-grouped-card px-3.5 py-2.5",
+                        !isLast && "border-b border-border-subtle",
+                      )}
+                    >
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={gt`Jump to round ${{ number: index + 1 }}: ${{ summary: promptSummary }}`}
+                        onPress={() => {
+                          void Haptics.selectionAsync();
+                          props.onJumpToTurn(outlineTurn.turn, "prompt");
+                          props.onClose();
+                        }}
+                        className="min-w-0 flex-1 flex-row items-center gap-2.5 py-0.5 active:opacity-70"
+                      >
+                        <View className="relative size-6 shrink-0 items-center justify-center rounded-full bg-card">
+                          <Text className="font-t3-semibold text-xs tabular-nums text-foreground-secondary">
+                            {index + 1}
+                          </Text>
+                          {isRunning ? (
+                            <View className="absolute -right-0.5 -top-0.5 size-2 rounded-full border border-grouped-card bg-primary" />
+                          ) : hasFailed ? (
+                            <View className="absolute -right-0.5 -top-0.5 size-2 rounded-full border border-grouped-card bg-danger-foreground" />
+                          ) : null}
+                        </View>
+
+                        <View className="min-w-0 flex-1 gap-0.5">
+                          <Text
+                            numberOfLines={1}
+                            className="font-t3-medium text-sm text-foreground"
+                          >
+                            {promptSummary}
+                          </Text>
+                          {subtitleParts.length > 0 ? (
+                            <Text
+                              numberOfLines={1}
+                              className={cn(
+                                "text-xs tabular-nums",
+                                isRunning
+                                  ? "text-primary-text"
+                                  : hasFailed
+                                    ? "text-danger-foreground"
+                                    : "text-foreground-muted",
+                              )}
+                            >
+                              {subtitleParts.join(" · ")}
+                            </Text>
+                          ) : null}
+                        </View>
+
+                        {!hasCompletedSummary ? (
+                          <SymbolView
+                            name="chevron.right"
+                            size={14}
+                            tintColorClassName="accent-chevron"
+                          />
+                        ) : null}
+                      </Pressable>
+
+                      {hasCompletedSummary ? (
+                        <>
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={gt`Jump to round ${{ number: index + 1 }} summary`}
+                            hitSlop={6}
+                            onPress={() => {
+                              void Haptics.selectionAsync();
+                              props.onJumpToTurn(outlineTurn.turn, "summary");
+                              props.onClose();
+                            }}
+                            className="shrink-0 flex-row items-center gap-1 rounded-full border border-border-subtle bg-card px-2 py-1 active:opacity-70"
+                          >
+                            <SymbolView
+                              name="doc.text"
+                              size={11}
+                              tintColorClassName="accent-primary"
+                            />
+                            <Text className="font-t3-medium text-2xs text-foreground-secondary">
+                              {gt({ context: "jump chip to round summary" })`Summary`}
+                            </Text>
+                          </Pressable>
+                          <Pressable
+                            accessible={false}
+                            importantForAccessibility="no-hide-descendants"
+                            hitSlop={6}
+                            onPress={() => {
+                              void Haptics.selectionAsync();
+                              props.onJumpToTurn(outlineTurn.turn, "prompt");
+                              props.onClose();
+                            }}
+                            className="shrink-0 py-1 active:opacity-60"
+                          >
+                            <SymbolView
+                              name="chevron.right"
+                              size={14}
+                              tintColorClassName="accent-chevron"
+                            />
+                          </Pressable>
+                        </>
+                      ) : null}
+                    </View>
+                  );
+                })}
+              </ListSection>
+            )}
           </View>
         ) : (
           <View className="gap-4">

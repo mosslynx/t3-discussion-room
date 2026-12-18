@@ -6,7 +6,7 @@ import {
   type ProviderInstanceId,
   type WorkflowStep,
 } from "@t3tools/contracts";
-import { T, useGT } from "gt-react";
+import { T, useGT, useMessages } from "gt-react";
 import {
   AlertCircleIcon,
   CheckIcon,
@@ -16,12 +16,15 @@ import {
   RefreshCwIcon,
 } from "lucide-react";
 import { useState } from "react";
+import { useClientSettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
 import type { AppModelOption } from "../../modelSelection";
 import type { ProviderInstanceEntry } from "../../providerInstances";
+import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
 import ChatMarkdown from "../ChatMarkdown";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
+import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { discussionSummaryMarkdown, resolveDiscussionSummaryAttribution } from "./discussion.logic";
 
@@ -125,6 +128,7 @@ export function DiscussionRoundSummaryCard({
   step,
   status,
   summary,
+  timestamp,
   members,
   audienceMembers,
   defaultMemberIndex,
@@ -140,6 +144,7 @@ export function DiscussionRoundSummaryCard({
   readonly step: WorkflowStep;
   readonly status: WorkflowStep["status"];
   readonly summary: DiscussionRoundSummary | null;
+  readonly timestamp?: string | null | undefined;
   readonly members: DiscussionInput["participants"];
   readonly audienceMembers: readonly number[];
   readonly defaultMemberIndex: number;
@@ -152,9 +157,17 @@ export function DiscussionRoundSummaryCard({
   readonly onSummarize?: ((memberIndex?: number) => void) | undefined;
 }) {
   const gt = useGT();
+  const m = useMessages();
+  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
   const [copied, setCopied] = useState(false);
   const [resummarizeOpen, setResummarizeOpen] = useState(false);
   const rowId = discussionSummaryStep(turn);
+  const formattedTimestamp = timestamp
+    ? formatDayAwareTimestamp(timestamp, timestampFormat, undefined, undefined, m)
+    : "";
+  const tooltipTimestamp = timestamp
+    ? formatChatTimestampTooltip(timestamp, timestampFormat, m)
+    : "";
 
   if (status === "running") {
     return (
@@ -190,8 +203,22 @@ export function DiscussionRoundSummaryCard({
           <div className="flex min-w-0 flex-1 items-start gap-2.5">
             <AlertCircleIcon className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden />
             <div className="min-w-0 flex-1 space-y-0.5">
-              <div className="font-medium text-foreground">
-                <T>Round summary failed</T>
+              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                <span className="font-medium text-foreground">
+                  <T>Round summary failed</T>
+                </span>
+                {timestamp && formattedTimestamp ? (
+                  <span className="inline-flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+                    <span aria-hidden="true">·</span>
+                    <SharedTooltipTrigger
+                      render={<time dateTime={timestamp} className="tabular-nums" />}
+                      label={tooltipTimestamp}
+                      disabled={!tooltipTimestamp}
+                    >
+                      {formattedTimestamp}
+                    </SharedTooltipTrigger>
+                  </span>
+                ) : null}
               </div>
               {detail ? (
                 <p className="line-clamp-2 text-xs wrap-anywhere text-muted-foreground">{detail}</p>
@@ -266,6 +293,18 @@ export function DiscussionRoundSummaryCard({
               <span className="truncate" dir="auto">
                 {attribution.label}
               </span>
+            </span>
+          ) : null}
+          {timestamp && formattedTimestamp ? (
+            <span className="inline-flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+              <span aria-hidden="true">·</span>
+              <SharedTooltipTrigger
+                render={<time dateTime={timestamp} className="tabular-nums" />}
+                label={tooltipTimestamp}
+                disabled={!tooltipTimestamp}
+              >
+                {formattedTimestamp}
+              </SharedTooltipTrigger>
             </span>
           ) : null}
         </div>

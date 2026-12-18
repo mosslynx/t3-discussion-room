@@ -48,6 +48,7 @@ import {
   audienceScopeKey,
   buildDiscussionFeedRows,
   buildDiscussionMessagePayload,
+  buildDiscussionProcessToggleOverrides,
   buildRoundMemberJumpItems,
   canCreatePrivateGroup,
   canReopenDiscussion,
@@ -90,6 +91,8 @@ import {
   resolveDiscussionJumpPlan,
   resolveDiscussionRuntimeMode,
   resolveDiscussionRuntimeModeState,
+  resolveDiscussionTurnJumpRowKey,
+  resolveDiscussionViewCollapsibleProcesses,
   resolveFilteredProjectKeys,
   resolveFirstDiscussionRecipients,
   resolveIndependentTabSelection,
@@ -2375,5 +2378,209 @@ describe("discussionMemberColors", () => {
 
     expect(tappedMembers).toEqual([2]);
     expect(opened).toEqual(["https://t3.codes"]);
+  });
+});
+
+describe("rounds timeline collapsible processes and jump resolution", () => {
+  it("resolves collapsible turns, running turns, and default vs overridden expansion states", () => {
+    const olderAutomaticTurn = {
+      turn: 0,
+      message: {
+        visibility: "public",
+        recipients: [0, 1],
+        automatic: true,
+        quotes: [],
+        question: "First round",
+        models: [],
+      },
+      replies: [
+        { name: "reply-0-0-0", member: 0, step: { status: "completed", result: "Reply A" } },
+        { name: "reply-0-0-1", member: 1, step: { status: "completed", result: "Reply B" } },
+      ],
+    } as unknown as DiscussionTurn;
+
+    const independentTurn = {
+      turn: 1,
+      message: {
+        visibility: "independent",
+        recipients: [0, 1],
+        automatic: false,
+        quotes: [],
+        question: "Independent compare",
+        models: [],
+      },
+      replies: [
+        { name: "reply-1-0-0", member: 0, step: { status: "completed", result: "Ind A" } },
+        { name: "reply-1-0-1", member: 1, step: { status: "completed", result: "Ind B" } },
+      ],
+    } as unknown as DiscussionTurn;
+
+    const allPassTurn = {
+      turn: 2,
+      message: {
+        visibility: "public",
+        recipients: [0, 1],
+        automatic: true,
+        quotes: [],
+        question: "All passed",
+        models: [],
+      },
+      replies: [
+        { name: "reply-2-0-0", member: 0, step: { status: "completed", result: DISCUSSION_PASS } },
+        { name: "reply-2-0-1", member: 1, step: { status: "completed", result: DISCUSSION_PASS } },
+      ],
+    } as unknown as DiscussionTurn;
+
+    const latestCompletedTurn = {
+      turn: 3,
+      message: {
+        visibility: "public",
+        recipients: [0, 1],
+        automatic: true,
+        quotes: [],
+        question: "Latest finished round",
+        models: [],
+      },
+      replies: [
+        { name: "reply-3-0-0", member: 0, step: { status: "completed", result: "Done A" } },
+        { name: "reply-3-0-1", member: 1, step: { status: "completed", result: "Done B" } },
+      ],
+    } as unknown as DiscussionTurn;
+
+    const runningTurn = {
+      turn: 4,
+      message: {
+        visibility: "public",
+        recipients: [0, 1],
+        automatic: true,
+        quotes: [],
+        question: "Streaming round",
+        models: [],
+      },
+      replies: [
+        { name: "reply-4-0-0", member: 0, step: { status: "running", result: "Thinking..." } },
+        { name: "reply-4-0-1", member: 1, step: undefined },
+      ],
+    } as unknown as DiscussionTurn;
+
+    const initial = resolveDiscussionViewCollapsibleProcesses({
+      turns: [olderAutomaticTurn, independentTurn, allPassTurn, latestCompletedTurn, runningTurn],
+      latestAllTurn: 4,
+      runEnded: false,
+      runStatus: "running",
+    });
+
+    expect(initial.collapsibleTurnNumbers).toEqual([0, 3]);
+    expect(initial.expandedTurnNumbers).toEqual([]);
+    expect(initial.hasExpandedProcesses).toBe(false);
+    expect([...initial.runningTurnNumbers]).toEqual([4]);
+
+    const whenLatestFinished = resolveDiscussionViewCollapsibleProcesses({
+      turns: [olderAutomaticTurn, independentTurn, allPassTurn, latestCompletedTurn],
+      latestAllTurn: 3,
+      runEnded: false,
+      runStatus: "waiting",
+    });
+    expect(whenLatestFinished.collapsibleTurnNumbers).toEqual([0, 3]);
+    expect(whenLatestFinished.expandedTurnNumbers).toEqual([3]);
+    expect(whenLatestFinished.hasExpandedProcesses).toBe(true);
+
+    const collapsedOverrides = buildDiscussionProcessToggleOverrides({
+      previousScopeKey: "",
+      previousOverrides: new Map(),
+      targetScopeKey: "env-1:run-1:public",
+      collapsibleTurnNumbers: whenLatestFinished.collapsibleTurnNumbers,
+      expanded: false,
+    });
+    expect(collapsedOverrides).toEqual({
+      scopeKey: "env-1:run-1:public",
+      overrides: new Map([
+        [0, false],
+        [3, false],
+      ]),
+    });
+
+    const afterCollapseAll = resolveDiscussionViewCollapsibleProcesses({
+      turns: [olderAutomaticTurn, independentTurn, allPassTurn, latestCompletedTurn],
+      latestAllTurn: 3,
+      runEnded: false,
+      runStatus: "waiting",
+      processOpenOverrides: collapsedOverrides!.overrides,
+    });
+    expect(afterCollapseAll.expandedTurnNumbers).toEqual([]);
+    expect(afterCollapseAll.hasExpandedProcesses).toBe(false);
+
+    // Repeating Collapse all in the same scope is a no-op.
+    expect(
+      buildDiscussionProcessToggleOverrides({
+        previousScopeKey: collapsedOverrides!.scopeKey,
+        previousOverrides: collapsedOverrides!.overrides,
+        targetScopeKey: "env-1:run-1:public",
+        collapsibleTurnNumbers: whenLatestFinished.collapsibleTurnNumbers,
+        expanded: false,
+      }),
+    ).toBeNull();
+
+    // Expanding all flips every collapsible turn open.
+    const expandedOverrides = buildDiscussionProcessToggleOverrides({
+      previousScopeKey: collapsedOverrides!.scopeKey,
+      previousOverrides: collapsedOverrides!.overrides,
+      targetScopeKey: "env-1:run-1:public",
+      collapsibleTurnNumbers: whenLatestFinished.collapsibleTurnNumbers,
+      expanded: true,
+    });
+    expect(expandedOverrides).toEqual({
+      scopeKey: "env-1:run-1:public",
+      overrides: new Map([
+        [0, true],
+        [3, true],
+      ]),
+    });
+
+    // Switching scopes drops stale overrides from the previous channel.
+    const switchedScope = buildDiscussionProcessToggleOverrides({
+      previousScopeKey: "env-1:run-1:public",
+      previousOverrides: new Map([
+        [0, false],
+        [3, false],
+      ]),
+      targetScopeKey: "env-1:run-1:0,1",
+      collapsibleTurnNumbers: [5],
+      expanded: false,
+    });
+    expect(switchedScope).toEqual({
+      scopeKey: "env-1:run-1:0,1",
+      overrides: new Map([[5, false]]),
+    });
+
+    // Empty collapsible turns never emit an override map.
+    expect(
+      buildDiscussionProcessToggleOverrides({
+        previousScopeKey: "env-1:run-1:public",
+        previousOverrides: new Map(),
+        targetScopeKey: "env-1:run-1:public",
+        collapsibleTurnNumbers: [],
+        expanded: false,
+      }),
+    ).toBeNull();
+  });
+
+  it("resolves turn jump targets to summary when present and falls back to prompt otherwise", () => {
+    const rows = [
+      { key: discussionPromptRowKey(0) },
+      { key: discussionSummaryRowKey(0) },
+      { key: discussionPromptRowKey(1) },
+    ];
+
+    expect(resolveDiscussionTurnJumpRowKey({ rows, turn: 0 })).toBe(discussionPromptRowKey(0));
+    expect(resolveDiscussionTurnJumpRowKey({ rows, turn: 0, target: "prompt" })).toBe(
+      discussionPromptRowKey(0),
+    );
+    expect(resolveDiscussionTurnJumpRowKey({ rows, turn: 0, target: "summary" })).toBe(
+      discussionSummaryRowKey(0),
+    );
+    expect(resolveDiscussionTurnJumpRowKey({ rows, turn: 1, target: "summary" })).toBe(
+      discussionPromptRowKey(1),
+    );
   });
 });

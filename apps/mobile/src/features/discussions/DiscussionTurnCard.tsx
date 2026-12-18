@@ -3,7 +3,9 @@ import {
   discussionPlainSummary,
   discussionReplyTo,
   discussionStepEnvironmentId,
+  discussionStepTimestamp,
   discussionTurnSummary,
+  discussionTurnTimestamp,
   isDiscussionTurnRunning,
 } from "@t3tools/client-runtime/discussion";
 import {
@@ -117,6 +119,8 @@ export interface DiscussionTurnPromptRowProps {
   readonly processCollapsed?: boolean;
   readonly members: DiscussionInput["participants"];
   readonly steps: ReadonlyArray<WorkflowStep>;
+  readonly runStartedAt?: string | null;
+  readonly formatMessageTime?: (input: string) => string;
   readonly pendingMemberIndices?: ReadonlySet<number>;
   readonly pendingReplyNames?: ReadonlySet<string>;
   readonly onSelectIndependentTab: (
@@ -134,6 +138,11 @@ export function DiscussionTurnPromptRow(props: DiscussionTurnPromptRowProps) {
   const visibleReplies = replies.filter(isVisibleDiscussionReply);
   const stepByName = new Map(props.steps.map((step) => [step.name, step]));
   const summaryState = discussionTurnSummary(props.steps, turn, stepByName);
+  const rawTurnTimestamp = discussionTurnTimestamp(turn, stepByName, props.runStartedAt);
+  const turnTimestampLabel =
+    rawTurnTimestamp && props.formatMessageTime
+      ? props.formatMessageTime(rawTurnTimestamp) || null
+      : null;
 
   const visibilityBadge =
     message.visibility === "independent"
@@ -202,6 +211,12 @@ export function DiscussionTurnPromptRow(props: DiscussionTurnPromptRowProps) {
           onLinkPress={handlePromptLinkPress}
         />
       </View>
+
+      {turnTimestampLabel ? (
+        <Text className="self-end px-4 pt-1 text-3xs tabular-nums text-foreground-tertiary">
+          {turnTimestampLabel}
+        </Text>
+      ) : null}
 
       {/* Unified single strip below user prompt: Independent tabs OR Group/Normal jump strip */}
       {!props.processCollapsed && showStrip && jumpItems.length > 0 ? (
@@ -526,6 +541,7 @@ export interface DiscussionReplyRowProps {
   readonly latestReplyKeyByThreadMap: ReadonlyMap<string, string>;
   readonly members: DiscussionInput["participants"];
   readonly serverConfig: ServerConfig | null;
+  readonly formatMessageTime?: (input: string) => string;
   readonly collapsed: boolean;
   readonly activityOpen: boolean;
   readonly hasPendingApproval?: boolean;
@@ -669,6 +685,11 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
   const onDemandActivity =
     canInspectActivity && props.activityOpen && step?.threadId && step?.turnId
       ? { threadId: step.threadId, turnId: step.turnId }
+      : null;
+  const rawReplyTimestamp = discussionStepTimestamp(step);
+  const replyTimestampLabel =
+    rawReplyTimestamp && props.formatMessageTime
+      ? props.formatMessageTime(rawReplyTimestamp) || null
       : null;
 
   return (
@@ -856,6 +877,11 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
           <Text className="text-sm text-danger-foreground">
             {step.detail?.trim() || gt`This member failed to reply.`}
           </Text>
+          {replyTimestampLabel ? (
+            <Text className="text-3xs tabular-nums text-foreground-tertiary">
+              {replyTimestampLabel}
+            </Text>
+          ) : null}
         </View>
       ) : isPending ? (
         <Text className="text-sm text-foreground-muted">
@@ -893,11 +919,16 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
                 void Haptics.selectionAsync();
                 props.onToggleCollapse(rowKey);
               }}
-              className="active:opacity-70"
+              className="flex-row items-center gap-2 active:opacity-70"
             >
-              <Text numberOfLines={1} className="text-sm text-foreground-muted">
+              <Text numberOfLines={1} className="min-w-0 flex-1 text-sm text-foreground-muted">
                 {collapsedSnippet}
               </Text>
+              {replyTimestampLabel ? (
+                <Text className="shrink-0 text-3xs tabular-nums text-foreground-tertiary">
+                  {replyTimestampLabel}
+                </Text>
+              ) : null}
             </Pressable>
           ) : (
             <>
@@ -909,28 +940,37 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
                   handleDiscussionMarkdownLinkPress(href, (url) => void tryOpenWebLink(url))
                 }
               />
-              {completedText.length >= LONG_REPLY_COLLAPSE_THRESHOLD ? (
-                <View className="flex-row justify-end pt-0.5">
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityState={{ expanded: true }}
-                    accessibilityLabel={gt`Collapse reply`}
-                    hitSlop={8}
-                    onPress={() => {
-                      void Haptics.selectionAsync();
-                      props.onToggleCollapse(rowKey, true);
-                    }}
-                    className="flex-row items-center gap-1 rounded-full px-2 py-1 active:opacity-65"
-                  >
-                    <SymbolView
-                      name="chevron.up"
-                      size={12}
-                      tintColorClassName="accent-icon-muted"
-                    />
-                    <Text className="font-t3-medium text-2xs text-foreground-muted">
-                      {gt({ context: "verb, collapses a long discussion reply" })`Collapse`}
+              {replyTimestampLabel || completedText.length >= LONG_REPLY_COLLAPSE_THRESHOLD ? (
+                <View className="flex-row items-center justify-between gap-2 pt-0.5">
+                  {replyTimestampLabel ? (
+                    <Text className="text-3xs tabular-nums text-foreground-tertiary">
+                      {replyTimestampLabel}
                     </Text>
-                  </Pressable>
+                  ) : (
+                    <View />
+                  )}
+                  {completedText.length >= LONG_REPLY_COLLAPSE_THRESHOLD ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityState={{ expanded: true }}
+                      accessibilityLabel={gt`Collapse reply`}
+                      hitSlop={8}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        props.onToggleCollapse(rowKey, true);
+                      }}
+                      className="flex-row items-center gap-1 rounded-full px-2 py-1 active:opacity-65"
+                    >
+                      <SymbolView
+                        name="chevron.up"
+                        size={12}
+                        tintColorClassName="accent-icon-muted"
+                      />
+                      <Text className="font-t3-medium text-2xs text-foreground-muted">
+                        {gt({ context: "verb, collapses a long discussion reply" })`Collapse`}
+                      </Text>
+                    </Pressable>
+                  ) : null}
                 </View>
               ) : null}
             </>
@@ -952,6 +992,7 @@ export interface DiscussionTurnSummaryRowProps {
   readonly removedMembers: ReadonlySet<number>;
   readonly serverConfig: ServerConfig | null;
   readonly summaryModel: ModelSelection | null;
+  readonly formatMessageTime?: (input: string) => string;
   readonly canSummarize: boolean;
   readonly summarizing: boolean;
   readonly onSummarize: (turn: number, memberIndex?: number) => void;
@@ -963,6 +1004,11 @@ export function DiscussionTurnSummaryRow(props: DiscussionTurnSummaryRowProps) {
   const { turn, message, replies } = turnItem;
   const stepByName = new Map(props.steps.map((step) => [step.name, step]));
   const summaryState = discussionTurnSummary(props.steps, turn, stepByName);
+  const rawSummaryTimestamp = discussionStepTimestamp(summaryState.step);
+  const summaryTimestampLabel =
+    rawSummaryTimestamp && props.formatMessageTime
+      ? props.formatMessageTime(rawSummaryTimestamp) || null
+      : null;
   const turnRunning = isDiscussionTurnRunning({
     turn,
     message,
@@ -1011,6 +1057,7 @@ export function DiscussionTurnSummaryRow(props: DiscussionTurnSummaryRowProps) {
         defaultMemberIndex={summaryTarget.memberIndex ?? 0}
         providers={props.serverConfig?.providers ?? []}
         summaryModel={props.summaryModel}
+        timestampLabel={summaryTimestampLabel}
         canSummarize={props.canSummarize && summaryTarget.canSummarize}
         busy={props.summarizing}
         onSummarize={(memberIndex) => {

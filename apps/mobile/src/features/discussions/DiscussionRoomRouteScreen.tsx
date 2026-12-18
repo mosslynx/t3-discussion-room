@@ -93,6 +93,7 @@ import { vcsEnvironment } from "../../state/vcs";
 import { useWorkspaceState } from "../../state/workspace";
 import { useWorkspacePaneState } from "../layout/AdaptiveWorkspaceLayout";
 import { useWorkspaceBackNavigation } from "../layout/workspace/useAndroidWorkspaceNavigation";
+import { useMessageTimeFormatter } from "../threads/useMessageTimeFormatter";
 import type {
   DiscussionAudience,
   DiscussionResponseMode,
@@ -109,6 +110,7 @@ import {
   audienceScopeKey,
   buildDiscussionFeedRows,
   buildDiscussionMessagePayload,
+  buildDiscussionProcessToggleOverrides,
   canReopenDiscussion,
   createDraftMentionPin,
   createInitialComposerRoomState,
@@ -131,6 +133,8 @@ import {
   reconcileComposerRoomState,
   resolveDiscussionJumpPlan,
   resolveDiscussionRuntimeModeState,
+  resolveDiscussionTurnJumpRowKey,
+  resolveDiscussionViewCollapsibleProcesses,
   resolveFirstDiscussionRecipients,
   resolveRuntimeModeTargetSelections,
   resolveSourceThreadBaseRefCwd,
@@ -943,6 +947,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const navigation = useNavigation();
   const { panes } = useWorkspacePaneState();
   const composerBottomInset = useComposerBottomInset();
+  const formatMessageTime = useMessageTimeFormatter();
   const listRef = useRef<LegendListRef>(null);
   const composerInputRef = useRef<TextInputInstance | null>(null);
   const pendingJumpRef = useRef<{
@@ -1422,6 +1427,16 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     };
   }
 
+  const collapsibleProcessState = resolveDiscussionViewCollapsibleProcesses({
+    turns: scopedTimeline,
+    steps: data?.steps,
+    stepByName,
+    latestAllTurn,
+    runEnded: ended,
+    runStatus: run?.status ?? "waiting",
+    processOpenOverrides,
+  });
+
   const feedRows = buildDiscussionFeedRows({
     turns: scopedTimeline,
     members,
@@ -1505,6 +1520,20 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     setProcessOpenOverride(targetTurn, false);
   };
 
+  const setAllProcessOverrides = (expanded: boolean) => {
+    pendingJumpRef.current = null;
+    setProcessOpenOverridesState((previous) => {
+      const updated = buildDiscussionProcessToggleOverrides({
+        previousScopeKey: previous.scopeKey,
+        previousOverrides: previous.overrides,
+        targetScopeKey: viewScopeKey,
+        collapsibleTurnNumbers: collapsibleProcessState.collapsibleTurnNumbers,
+        expanded,
+      });
+      return updated ?? previous;
+    });
+  };
+
   const handleJumpToRow = (rowKey: string) => {
     const plan = resolveDiscussionJumpPlan({
       rows: feedRows,
@@ -1532,6 +1561,17 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         viewOffset: 8,
       });
     }
+  };
+
+  const handleJumpToTurn = (targetTurn: number, target: "prompt" | "summary" = "prompt") => {
+    setSheetOpen(false);
+    handleJumpToRow(
+      resolveDiscussionTurnJumpRowKey({
+        rows: feedRows,
+        turn: targetTurn,
+        target,
+      }),
+    );
   };
 
   const handleJumpToPendingApproval = (target: DiscussionComposerPendingApprovalTarget) => {
@@ -2157,6 +2197,13 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       other: part`${{ count: activeMembers.length }} members`,
     },
   )}`;
+  const roundsCountText = gt`${plural(
+    { count: scopedTimeline.length },
+    {
+      one: part`${{ count: scopedTimeline.length }} round`,
+      other: part`${{ count: scopedTimeline.length }} rounds`,
+    },
+  )}`;
 
   const headerSubtitle =
     input?.mode === "chat"
@@ -2234,6 +2281,20 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       });
     }
     titleMenuItems.push({
+      id: "rounds-timeline",
+      title: gt({
+        context: "discussion app bar menu item opening rounds timeline",
+      })`Discussion timeline`,
+      ...(scopedTimeline.length > 0 ? { subtitle: roundsCountText } : {}),
+      icon: "list.bullet.indent",
+      onPress: () => {
+        void Haptics.selectionAsync();
+        cancelPendingDiscussionModelPicker(ownerKey);
+        setSheetTab("rounds");
+        setSheetOpen(true);
+      },
+    });
+    titleMenuItems.push({
       id: "manage-channels",
       title: gt`Manage channels…`,
       icon: "slider.horizontal.3",
@@ -2294,6 +2355,19 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     });
   }
   if (input && input.mode === "chat") {
+    roomMenuItems.push({
+      id: "rounds-timeline",
+      title: gt({
+        context: "discussion app bar menu item opening rounds timeline",
+      })`Discussion timeline`,
+      icon: "list.bullet.indent",
+      onPress: () => {
+        void Haptics.selectionAsync();
+        cancelPendingDiscussionModelPicker(ownerKey);
+        setSheetTab("rounds");
+        setSheetOpen(true);
+      },
+    });
     roomMenuItems.push({
       id: "summarize-latest",
       title: gt`Summarize latest round`,
@@ -2418,6 +2492,8 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
           processCollapsed={row.processCollapsed}
           members={members}
           steps={data.steps}
+          runStartedAt={data.run.startedAt}
+          formatMessageTime={formatMessageTime}
           pendingMemberIndices={isObservedTurn ? pendingMemberIndicesForLatestTurn : undefined}
           pendingReplyNames={isObservedTurn ? pendingReplyNamesForLatestTurn : undefined}
           onSelectIndependentTab={handleSelectIndependentTab}
@@ -2466,6 +2542,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
           latestReplyKeyByThreadMap={latestReplyKeyMap}
           members={members}
           serverConfig={serverConfig}
+          formatMessageTime={formatMessageTime}
           collapsed={collapsedReplyKeys.has(rowKey)}
           activityOpen={activityOpenReplyKeys.has(rowKey)}
           hasPendingApproval={hasPending}
@@ -2497,6 +2574,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         removedMembers={removedMemberSet}
         serverConfig={serverConfig}
         summaryModel={summaryModel}
+        formatMessageTime={formatMessageTime}
         canSummarize={canSummarizeAnyTurn}
         summarizing={summarizingTurns.has(row.turn.turn)}
         onSummarize={(targetTurn, memberIndex) => void handleSummarize(targetTurn, memberIndex)}
@@ -2729,6 +2807,8 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 getItemType={(row) => row.kind}
                 extraData={{
                   stepsLength: data.steps.length,
+                  runStartedAt: data.run.startedAt,
+                  formatMessageTime,
                   latestAllTurn,
                   summarizingTurns,
                   summaryModel,
@@ -2872,12 +2952,16 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
               />
             ) : null}
 
-            {/* Channels & Members native Sheet */}
+            {/* Channels, Rounds & Members native Sheet */}
             {sheetOpen ? (
               <DiscussionRoomSheet
                 environmentId={environmentId}
                 initialTab={sheetTab}
                 timeline={timeline}
+                scopedTimeline={scopedTimeline}
+                steps={data.steps}
+                runStartedAt={data.run.startedAt}
+                formatMessageTime={formatMessageTime}
                 members={members}
                 activeMembers={activeMembers}
                 removedMembers={removedMembers}
@@ -2886,12 +2970,18 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 audience={audience}
                 runActive={!ended}
                 summaryModel={summaryModel}
+                collapsibleTurnNumbers={collapsibleProcessState.collapsibleTurnNumbers}
+                runningTurnNumbers={collapsibleProcessState.runningTurnNumbers}
+                hasExpandedProcesses={collapsibleProcessState.hasExpandedProcesses}
                 canEditModels={canEditModels}
                 canManageMembers={canManageMembers}
                 memberManageDisabledReason={memberManageDisabledReason}
                 canEditSummaryModel={canEditSummaryModel}
                 mutating={mutatingMembers}
                 onSelectAudience={selectAudience}
+                onCollapseAllProcesses={() => setAllProcessOverrides(false)}
+                onExpandAllProcesses={() => setAllProcessOverrides(true)}
+                onJumpToTurn={handleJumpToTurn}
                 onEditMemberModel={(memberIndex) => openEditMemberModelPicker(memberIndex, true)}
                 onAddMember={openAddMemberPicker}
                 onRemoveMember={(memberIndex) => {

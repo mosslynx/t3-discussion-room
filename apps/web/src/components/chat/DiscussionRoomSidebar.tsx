@@ -127,6 +127,7 @@ export interface DiscussionRoomSidebarProps {
   readonly effortDisplay?: EffortDisplay | undefined;
   readonly timeline: DiscussionTimeline;
   readonly steps?: ReadonlyArray<WorkflowStep> | undefined;
+  readonly runStartedAt?: string | null | undefined;
   readonly activeTurn?: number | null | undefined;
   readonly onJumpToTarget?: ((target: DiscussionJumpTarget) => void) | undefined;
   readonly collapsibleProcessCount?: number | undefined;
@@ -1815,6 +1816,8 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                       turns={outlineTurns}
                       members={props.members}
                       providers={props.providers}
+                      steps={props.steps}
+                      runStartedAt={props.runStartedAt}
                       activeScope={activeScope}
                       activeTurn={props.activeTurn ?? null}
                       onJump={(target) => {

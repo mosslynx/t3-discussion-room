@@ -42,6 +42,7 @@ export interface DiscussionSummaryCardProps {
   readonly defaultMemberIndex: number;
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly summaryModel: ModelSelection | null;
+  readonly timestampLabel?: string | null;
   readonly canSummarize: boolean;
   readonly busy?: boolean;
   readonly flush?: boolean;
@@ -127,6 +128,11 @@ export function DiscussionSummaryCard(props: DiscussionSummaryCardProps) {
             {detail ? (
               <Text numberOfLines={3} className="text-xs text-danger-foreground">
                 {detail}
+              </Text>
+            ) : null}
+            {props.timestampLabel ? (
+              <Text className="text-3xs tabular-nums text-foreground-tertiary">
+                {props.timestampLabel}
               </Text>
             ) : null}
           </View>
@@ -296,22 +302,38 @@ export function DiscussionSummaryCard(props: DiscussionSummaryCardProps) {
             accessibilityRole="button"
             accessibilityLabel={gt`Expand summary`}
             onPress={handleToggleCollapse}
-            className="active:opacity-70"
+            className="flex-row items-center gap-2 active:opacity-70"
           >
-            <Text numberOfLines={1} className="text-sm text-foreground-muted">
+            <Text numberOfLines={1} className="min-w-0 flex-1 text-sm text-foreground-muted">
               {collapsedSnippet}
             </Text>
+            {props.timestampLabel ? (
+              <Text className="shrink-0 text-3xs tabular-nums text-foreground-tertiary">
+                {props.timestampLabel}
+              </Text>
+            ) : null}
           </Pressable>
         ) : (
-          <SelectableMarkdownText
-            markdown={annotatedMarkdown}
-            textStyle={markdownStyles.nativeTextStyle}
-            linkCustomization={mentionLinkCustomization}
-            onLinkPress={(href) =>
-              handleDiscussionMarkdownLinkPress(href, (url) => void tryOpenWebLink(url))
-            }
-          />
+          <>
+            <SelectableMarkdownText
+              markdown={annotatedMarkdown}
+              textStyle={markdownStyles.nativeTextStyle}
+              linkCustomization={mentionLinkCustomization}
+              onLinkPress={(href) =>
+                handleDiscussionMarkdownLinkPress(href, (url) => void tryOpenWebLink(url))
+              }
+            />
+            {props.timestampLabel ? (
+              <Text className="text-3xs tabular-nums text-foreground-tertiary">
+                {props.timestampLabel}
+              </Text>
+            ) : null}
+          </>
         )
+      ) : props.timestampLabel ? (
+        <Text className="text-3xs tabular-nums text-foreground-tertiary">
+          {props.timestampLabel}
+        </Text>
       ) : null}
     </View>
   );

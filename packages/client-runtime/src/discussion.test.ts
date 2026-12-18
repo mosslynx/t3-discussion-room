@@ -60,10 +60,12 @@ import {
   discussionRunningScopes,
   discussionSendActionMode,
   discussionSources,
+  discussionStepTimestamp,
   discussionStreamText,
   discussionSummaryMarkdown,
   discussionTimeline,
   discussionTurnSummary,
+  discussionTurnTimestamp,
   discussionUnsupportedSlashCommand,
   discussionViewItems,
   discussionVisibleTurnFromRects,
@@ -1407,5 +1409,74 @@ describe("client-runtime discussion logic", () => {
         "[see [@Codex](t3-discussion-member:0)] and [@Codex](t3-discussion-member:0)",
       ].join("\n"),
     );
+  });
+
+  it("resolves step and turn timestamps for discussion rounds", () => {
+    expect(discussionStepTimestamp(null)).toBeNull();
+    expect(discussionStepTimestamp(undefined)).toBeNull();
+    expect(discussionStepTimestamp({ startedAt: "  ", endedAt: null })).toBeNull();
+    expect(
+      discussionStepTimestamp({
+        startedAt: "2026-06-01T10:00:00.000Z",
+        endedAt: null,
+      }),
+    ).toBe("2026-06-01T10:00:00.000Z");
+    expect(
+      discussionStepTimestamp({
+        startedAt: "2026-06-01T10:00:00.000Z",
+        endedAt: "   ",
+      }),
+    ).toBe("2026-06-01T10:00:00.000Z");
+    expect(
+      discussionStepTimestamp({
+        startedAt: "2026-06-01T10:00:00.000Z",
+        endedAt: " 2026-06-01T10:02:30.000Z ",
+      }),
+    ).toBe("2026-06-01T10:02:30.000Z");
+
+    const runStartedAt = "2026-06-01T09:55:00.000Z";
+    const steps: WorkflowStep[] = [
+      makeStep("message-1", null, null, {
+        kind: "wait",
+        startedAt: "2026-06-01T09:56:00.000Z",
+        endedAt: "2026-06-01T10:12:00.000Z",
+      }),
+      makeStep("message-2", null, null, {
+        kind: "wait",
+        status: "running",
+        startedAt: "2026-06-01T10:13:00.000Z",
+        endedAt: null,
+      }),
+    ];
+    const stepMap = new Map(steps.map((step) => [step.name, step]));
+
+    // Turn 0 uses runStartedAt when no message-0 step exists.
+    expect(discussionTurnTimestamp(0, steps, runStartedAt)).toBe(runStartedAt);
+    expect(discussionTurnTimestamp(0, stepMap, ` ${runStartedAt} `)).toBe(runStartedAt);
+    expect(discussionTurnTimestamp(0, steps, "   ")).toBeNull();
+    expect(discussionTurnTimestamp(0, steps)).toBeNull();
+
+    // If a message-0 step exists, prefer its timestamp over runStartedAt.
+    const withMessageZero = [
+      makeStep("message-0", null, null, {
+        kind: "wait",
+        startedAt: "2026-06-01T09:55:01.000Z",
+        endedAt: "2026-06-01T09:55:05.000Z",
+      }),
+      ...steps,
+    ];
+    expect(discussionTurnTimestamp(0, withMessageZero, runStartedAt)).toBe(
+      "2026-06-01T09:55:05.000Z",
+    );
+
+    // Turn >= 1 prefers message-N endedAt (submission time) over startedAt (when wait began).
+    expect(discussionTurnTimestamp(1, steps, runStartedAt)).toBe("2026-06-01T10:12:00.000Z");
+    expect(discussionTurnTimestamp(1, stepMap, runStartedAt)).toBe("2026-06-01T10:12:00.000Z");
+
+    // Running wait step falls back to startedAt; missing steps return null without leaking runStartedAt.
+    expect(discussionTurnTimestamp(2, steps, runStartedAt)).toBe("2026-06-01T10:13:00.000Z");
+    expect(discussionTurnTimestamp(2, stepMap, runStartedAt)).toBe("2026-06-01T10:13:00.000Z");
+    expect(discussionTurnTimestamp(3, steps, runStartedAt)).toBeNull();
+    expect(discussionTurnTimestamp(3, stepMap, runStartedAt)).toBeNull();
   });
 });

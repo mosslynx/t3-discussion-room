@@ -12335,11 +12335,22 @@
       }
     ]
   ],
+  "fd5643f413f3e4ad": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " round"],
+        "other": [["count"], " rounds"]
+      }
+    ]
+  ],
   "aaaff5fd06077879": "Main room · Replying…",
   "9fa3cea473ed66ce": ["Main room · ", ["members"]],
   "f9eba1788ff0818b": ["Private · ", ["channel"]],
   "cf1c7ed6ef652131": ["Group · ", ["channel"]],
   "5f638f6a56f95003": "Private chat with…",
+  "04cf25711682b837": "Discussion timeline",
   "17a42b543dfdf3ee": "Manage channels…",
   "7cbb077c92b90863": "Members",
   "336b8f7a3e276ea7": "Copy discussion link",
@@ -12389,6 +12400,8 @@
   "bca36da65e007bb1": "This channel includes a removed member and is read-only until restored.",
   "8e87a705b94895b2": "Running",
   "4d7d4a6112f85310": "Replied",
+  "ca2a2042c3cc4fd8": ["Rounds (", ["count"], ")"],
+  "17b828c9e99dbd92": "Rounds",
   "2cb8dac3fa962595": "Room",
   "7fade2c759adc13c": "Active now",
   "91fd906694862b26": [["count"], " active members"],
@@ -12399,6 +12412,13 @@
   "49051762b7b553d2": "Group channels",
   "8be6d10f8f322503": "Open channel",
   "620810484eeec7b5": "New group channel",
+  "5ee2df7385dad175": "Collapse all discussions",
+  "b55ce68c92447697": "Expand all discussions",
+  "659858149724f3a6": "Collapse all",
+  "cb22da3fe4d953ad": "Expand all",
+  "2ec998bfbb3b5aed": ["Round ", ["number"]],
+  "f64b0f53f20a88c2": "Private",
+  "4ca7f90d728be133": "Group",
   "322094beb588d468": "Active members",
   "964170d5e9680955": "Add member",
   "9a17857974ed70c3": "Summary model",
@@ -12407,6 +12427,7 @@
   "1a17602abeab9afb": "Select fewer than all members, or use the Main room instead.",
   "b5b80b90e91757d7": "Select at least 2 active members.",
   "f8a8b8e935dbffab": "Private group channels need at least 3 members in the room so they stay separate from the Main room.",
+  "499232e25ad693e0": "No rounds yet.",
   "c260b0c3cb14cdc2": "Untitled discussion",
   "0e6a58b9e117c095": "Try copying this discussion again.",
   "fdda526f4c99598b": "Copy discussion ID",
@@ -12468,6 +12489,18 @@
   "7dae67870e70a360": "Private chat",
   "3dc10a240e333142": "Group channel",
   "f65edcbdf432c929": "Open floor",
+  "bc8ccbc339c3b31e": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " reply"],
+        "other": [["count"], " replies"]
+      }
+    ]
+  ],
+  "6f8215ba3a4acb8a": ["Jump to round ", ["number"], ": ", ["summary"]],
+  "3efd6fc06ae5069a": ["Jump to round ", ["number"], " summary"],
   "5951d5ccef688a4c": "Show all independent answers",
   "45e26604fe3bd972": "All",
   "cceb6f6bd15a7b69": ["Jump to ", ["name"]],

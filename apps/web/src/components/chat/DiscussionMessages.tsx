@@ -13,7 +13,8 @@ import {
   type WorkflowStep,
   type WorkflowRunDetail,
 } from "@t3tools/contracts";
-import { part, plural, T, useGT } from "gt-react";
+import type { TimestampFormat } from "@t3tools/contracts/settings";
+import { part, plural, T, useGT, useMessages } from "gt-react";
 import {
   Columns2Icon,
   GitBranchIcon,
@@ -42,16 +43,19 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
+import { useClientSettings } from "../../hooks/useSettings";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { observeResize } from "../../lib/observeResize";
 import { useOwnerWindow } from "../../lib/ownerWindow";
 import { cn } from "../../lib/utils";
 import type { AppModelOption } from "../../modelSelection";
 import type { ProviderInstanceEntry } from "../../providerInstances";
+import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
 import ChatMarkdown from "../ChatMarkdown";
 import { Button } from "../ui/button";
 import { Group, GroupSeparator } from "../ui/group";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
+import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { useSidebar } from "../ui/sidebar";
 import { ChatCanvasTimelineContext } from "./ChatCanvasContext";
 import { MarkdownFindContext } from "./markdownFindContext";
@@ -67,7 +71,9 @@ import {
   discussionReplyTo,
   discussionRunningScopes,
   discussionStepEnvironmentId,
+  discussionStepTimestamp,
   discussionTurnSummary,
+  discussionTurnTimestamp,
   discussionVisibleTurnFromRects,
   independentTurnState,
   isDiscussionTurnRunning,
@@ -103,6 +109,21 @@ export const discussionIcons = {
 
 const BRANCH_CONTEXT_RECENT_LIMIT = 3;
 const REPLY_TO_MARKER = "\uE000";
+
+function formatDiscussionTimestamp(
+  timestamp: string | null | undefined,
+  timestampFormat: TimestampFormat,
+  messages: ReturnType<typeof useMessages>,
+): { readonly dateTime: string; readonly label: string; readonly tooltip: string } | null {
+  if (!timestamp) return null;
+  const label = formatDayAwareTimestamp(timestamp, timestampFormat, undefined, undefined, messages);
+  if (!label) return null;
+  return {
+    dateTime: timestamp,
+    label,
+    tooltip: formatChatTimestampTooltip(timestamp, timestampFormat, messages),
+  };
+}
 
 function renderColoredReplyTo(
   translatedLabel: string,
@@ -313,6 +334,8 @@ export function DiscussionMessages({
   anchorProcessCollapse?: RefObject<((turns: readonly number[] | null) => void) | null> | undefined;
 }) {
   const gt = useGT();
+  const m = useMessages();
+  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
   const ownerWindow = useOwnerWindow();
   const { isMobile, open, openMobile, toggleSidebar } = useSidebar();
   const sidebarVisible = isMobile ? openMobile : open;
@@ -1014,6 +1037,11 @@ export function DiscussionMessages({
                         ) : null}
                         <div className="mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) flex-col gap-5 opacity-80">
                           {visibleBranchContext.map(({ kind, turn, message, replies }) => {
+                            const contextTurnTs = formatDiscussionTimestamp(
+                              discussionTurnTimestamp(turn, stepByName, data.run.startedAt),
+                              timestampFormat,
+                              m,
+                            );
                             const completedReplies = replies.filter(
                               (reply) =>
                                 reply.step?.status === "completed" &&
@@ -1024,7 +1052,7 @@ export function DiscussionMessages({
                             return (
                               <div key={turn} className="flex min-w-0 flex-col gap-4">
                                 <div className="ml-auto w-fit max-w-[85%] space-y-1">
-                                  <div className="flex items-center justify-end gap-1 text-2xs text-muted-foreground/80">
+                                  <div className="flex flex-wrap items-center justify-end gap-1 text-2xs text-muted-foreground/80">
                                     {kind === "independent" ? (
                                       <Columns2Icon className="size-3 shrink-0" aria-hidden />
                                     ) : (
@@ -1035,6 +1063,23 @@ export function DiscussionMessages({
                                         ? gt`Independent answer · ${{ name: privateMemberName }} only`
                                         : gt`Public discussion`}
                                     </span>
+                                    {contextTurnTs ? (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <SharedTooltipTrigger
+                                          render={
+                                            <time
+                                              dateTime={contextTurnTs.dateTime}
+                                              className="tabular-nums"
+                                            />
+                                          }
+                                          label={contextTurnTs.tooltip}
+                                          disabled={!contextTurnTs.tooltip}
+                                        >
+                                          {contextTurnTs.label}
+                                        </SharedTooltipTrigger>
+                                      </>
+                                    ) : null}
                                   </div>
                                   <div
                                     dir="auto"
@@ -1062,6 +1107,11 @@ export function DiscussionMessages({
                                     options
                                       .get(author.instanceId)
                                       ?.find((option) => option.slug === model)?.name ?? model;
+                                  const contextReplyTs = formatDiscussionTimestamp(
+                                    discussionStepTimestamp(step),
+                                    timestampFormat,
+                                    m,
+                                  );
                                   return (
                                     <article
                                       key={name}
@@ -1094,6 +1144,20 @@ export function DiscussionMessages({
                                           <span className="text-xs wrap-anywhere text-muted-foreground">
                                             {modelName}
                                           </span>
+                                          {contextReplyTs ? (
+                                            <SharedTooltipTrigger
+                                              render={
+                                                <time
+                                                  dateTime={contextReplyTs.dateTime}
+                                                  className="shrink-0 text-xs text-muted-foreground tabular-nums"
+                                                />
+                                              }
+                                              label={contextReplyTs.tooltip}
+                                              disabled={!contextReplyTs.tooltip}
+                                            >
+                                              {contextReplyTs.label}
+                                            </SharedTooltipTrigger>
+                                          ) : null}
                                         </div>
                                         <div
                                           data-discussion-quote-source={name}
@@ -1167,6 +1231,11 @@ export function DiscussionMessages({
                       : [];
                   const questionRowId = discussionMessageStep(turn);
                   const question = byId.get(questionRowId);
+                  const turnTs = formatDiscussionTimestamp(
+                    discussionTurnTimestamp(turn, stepByName, data.run.startedAt),
+                    timestampFormat,
+                    m,
+                  );
                   const isQuestionFindActive = findActive && activeFindMatch?.id === questionRowId;
                   const scope = message.audience;
                   const sharedCount =
@@ -1348,6 +1417,11 @@ export function DiscussionMessages({
                         const isAlreadyPrivateWithMember =
                           audience !== null && audience.length === 1 && audience[0] === member;
                         const isReplyFindActive = findActive && activeFindMatch?.id === name;
+                        const replyTs = formatDiscussionTimestamp(
+                          discussionStepTimestamp(step),
+                          timestampFormat,
+                          m,
+                        );
 
                         if (isReplyCollapsed && typeof step?.result === "string") {
                           return (
@@ -1415,6 +1489,20 @@ export function DiscussionMessages({
                                 >
                                   {discussionPlainSummary(step.result)}
                                 </span>
+                                {replyTs ? (
+                                  <SharedTooltipTrigger
+                                    render={
+                                      <time
+                                        dateTime={replyTs.dateTime}
+                                        className="shrink-0 text-xs text-muted-foreground tabular-nums"
+                                      />
+                                    }
+                                    label={replyTs.tooltip}
+                                    disabled={!replyTs.tooltip}
+                                  >
+                                    {replyTs.label}
+                                  </SharedTooltipTrigger>
+                                ) : null}
                                 <ChevronRightIcon className="size-4 shrink-0" aria-hidden />
                               </button>
                             </article>
@@ -1579,6 +1667,20 @@ export function DiscussionMessages({
                             <span className="text-xs wrap-anywhere text-muted-foreground">
                               {modelName}
                             </span>
+                            {replyTs ? (
+                              <SharedTooltipTrigger
+                                render={
+                                  <time
+                                    dateTime={replyTs.dateTime}
+                                    className="shrink-0 text-xs text-muted-foreground tabular-nums"
+                                  />
+                                }
+                                label={replyTs.tooltip}
+                                disabled={!replyTs.tooltip}
+                              >
+                                {replyTs.label}
+                              </SharedTooltipTrigger>
+                            ) : null}
                             {message.visibility === "independent" ? (
                               <span className="text-xs text-muted-foreground">
                                 {step?.status === "running"
@@ -1795,6 +1897,7 @@ export function DiscussionMessages({
                           step={summaryInfo.step}
                           status={summaryInfo.status}
                           summary={summaryInfo.summary}
+                          timestamp={discussionStepTimestamp(summaryInfo.step)}
                           members={members}
                           audienceMembers={turnAudienceMembers}
                           defaultMemberIndex={defaultSummaryMember}
@@ -1923,7 +2026,7 @@ export function DiscussionMessages({
                         <>
                           <div className="mx-auto w-full min-w-0 max-w-(--chat-content-max-width)">
                             <div className="ml-auto w-fit max-w-[85%] space-y-1.5">
-                              <div className="flex items-center justify-end gap-1.5 text-xs text-muted-foreground">
+                              <div className="flex flex-wrap items-center justify-end gap-1.5 text-xs text-muted-foreground">
                                 {canReply && question ? (
                                   <Button
                                     size="xs"
@@ -1933,6 +2036,20 @@ export function DiscussionMessages({
                                     <ShareIcon />
                                     <T>Share</T>
                                   </Button>
+                                ) : null}
+                                {turnTs ? (
+                                  <SharedTooltipTrigger
+                                    render={
+                                      <time
+                                        dateTime={turnTs.dateTime}
+                                        className="shrink-0 text-xs text-muted-foreground tabular-nums"
+                                      />
+                                    }
+                                    label={turnTs.tooltip}
+                                    disabled={!turnTs.tooltip}
+                                  >
+                                    {turnTs.label}
+                                  </SharedTooltipTrigger>
                                 ) : null}
                               </div>
                               <DiscussionUserBubble
@@ -2145,6 +2262,29 @@ export function DiscussionMessages({
                               {message.automatic
                                 ? " · " + (message.followUps ? gt`Open floor` : gt`Auto follow-up`)
                                 : null}
+                              {turnTs ? (
+                                <>
+                                  {audience === null ||
+                                  message.shareOnly ||
+                                  message.recipients.length !==
+                                    (scope?.length ?? turnFullAudience.length) ||
+                                  message.automatic ? (
+                                    <span aria-hidden="true">·</span>
+                                  ) : null}
+                                  <SharedTooltipTrigger
+                                    render={
+                                      <time
+                                        dateTime={turnTs.dateTime}
+                                        className="shrink-0 text-xs text-muted-foreground tabular-nums"
+                                      />
+                                    }
+                                    label={turnTs.tooltip}
+                                    disabled={!turnTs.tooltip}
+                                  >
+                                    {turnTs.label}
+                                  </SharedTooltipTrigger>
+                                </>
+                              ) : null}
                             </div>
                             <DiscussionUserBubble
                               rowId={questionRowId}

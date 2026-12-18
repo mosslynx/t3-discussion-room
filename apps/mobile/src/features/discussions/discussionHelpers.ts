@@ -10,6 +10,7 @@ import {
   discussionWorkLabel,
   isDiscussionTurnRunning,
   isTypingLeadingDiscussionMention,
+  setDiscussionProcessOverrides,
   type DiscussionTimeline,
   type DiscussionTurnSummaryState,
 } from "@t3tools/client-runtime/discussion";
@@ -1497,6 +1498,165 @@ function lookupTurnRecord<T>(
   return isReadonlyTurnMap(source) ? source.get(turn) : source[turn];
 }
 
+interface DiscussionTurnProcessState {
+  readonly visibleReplies: ReadonlyArray<DiscussionMemberReply>;
+  readonly completedReplies: ReadonlyArray<DiscussionMemberReply>;
+  readonly summaryState: DiscussionTurnSummaryState;
+  readonly isTurnRunning: boolean;
+  readonly hasCollapsibleProcess: boolean;
+  readonly isProcessExpanded: boolean;
+  readonly processCollapsed: boolean;
+}
+
+function resolveTurnProcessState(input: {
+  readonly turn: DiscussionTurn;
+  readonly latestTurnInView: number;
+  readonly latestAllTurn: number;
+  readonly steps: ReadonlyArray<WorkflowStep>;
+  readonly stepByName: ReadonlyMap<string, WorkflowStep>;
+  readonly runEnded: boolean;
+  readonly runStatus: WorkflowRun["status"];
+  readonly processOpenOverrides:
+    | ReadonlyMap<number, boolean>
+    | Readonly<Record<number, boolean>>
+    | undefined;
+}): DiscussionTurnProcessState {
+  const { turn } = input;
+  const turnIndex = turn.turn;
+  const visibleReplies = turn.replies.filter(isVisibleDiscussionReply);
+  const completedReplies = visibleReplies.filter(
+    ({ step }) =>
+      step?.status === "completed" &&
+      typeof step.result === "string" &&
+      step.result.trim().length > 0 &&
+      step.result.trim() !== DISCUSSION_PASS,
+  );
+  const summaryState = discussionTurnSummary(input.steps, turnIndex, input.stepByName);
+  const isTurnRunning = isDiscussionTurnRunning({
+    turn: turnIndex,
+    message: turn.message,
+    replies: turn.replies,
+    stepNames: input.stepByName,
+    summaryStatus: summaryState.status,
+    latestAllTurn: input.latestAllTurn,
+    runEnded: input.runEnded,
+    runStatus: input.runStatus,
+  });
+  const hasCollapsibleProcess =
+    turn.message.visibility !== "independent" &&
+    turn.replies.length >= 2 &&
+    visibleReplies.length > 0;
+  const processCollapsedByDefault = discussionProcessCollapseDefault({
+    turn: turnIndex,
+    latestTurnInView: input.latestTurnInView,
+    visibility: turn.message.visibility,
+    automatic: turn.message.automatic,
+    replyCount: turn.replies.length,
+    hasCompletedSummary: isTurnSummaryComplete(summaryState),
+    isRunning: isTurnRunning,
+  });
+  const processOpenOverride = lookupTurnRecord(input.processOpenOverrides, turnIndex);
+  const isProcessExpanded =
+    !hasCollapsibleProcess || isTurnRunning || (processOpenOverride ?? !processCollapsedByDefault);
+  const processCollapsed = hasCollapsibleProcess && !isProcessExpanded;
+
+  return {
+    visibleReplies,
+    completedReplies,
+    summaryState,
+    isTurnRunning,
+    hasCollapsibleProcess,
+    isProcessExpanded,
+    processCollapsed,
+  };
+}
+
+export interface DiscussionViewCollapsibleProcessesInput {
+  readonly turns: DiscussionTimeline;
+  readonly steps?: ReadonlyArray<WorkflowStep> | undefined;
+  readonly stepByName?: ReadonlyMap<string, WorkflowStep> | undefined;
+  readonly latestAllTurn?: number | undefined;
+  readonly runEnded?: boolean | undefined;
+  readonly runStatus?: WorkflowRun["status"] | undefined;
+  readonly processOpenOverrides?:
+    | ReadonlyMap<number, boolean>
+    | Readonly<Record<number, boolean>>
+    | undefined;
+}
+
+export interface DiscussionViewCollapsibleProcesses {
+  readonly collapsibleTurnNumbers: ReadonlyArray<number>;
+  readonly expandedTurnNumbers: ReadonlyArray<number>;
+  readonly runningTurnNumbers: ReadonlySet<number>;
+  readonly hasExpandedProcesses: boolean;
+}
+
+export function resolveDiscussionViewCollapsibleProcesses(
+  input: DiscussionViewCollapsibleProcessesInput,
+): DiscussionViewCollapsibleProcesses {
+  const latestTurnInView = input.turns.at(-1)?.turn ?? -1;
+  const latestAllTurn = input.latestAllTurn ?? latestTurnInView;
+  const steps = input.steps ?? [];
+  const stepByName = input.stepByName ?? new Map(steps.map((step) => [step.name, step]));
+  const runEnded = input.runEnded ?? false;
+  const runStatus = input.runStatus ?? "waiting";
+
+  const collapsibleTurnNumbers: number[] = [];
+  const expandedTurnNumbers: number[] = [];
+  const runningTurnNumbers = new Set<number>();
+
+  for (const turn of input.turns) {
+    const state = resolveTurnProcessState({
+      turn,
+      latestTurnInView,
+      latestAllTurn,
+      steps,
+      stepByName,
+      runEnded,
+      runStatus,
+      processOpenOverrides: input.processOpenOverrides,
+    });
+    if (state.isTurnRunning) {
+      runningTurnNumbers.add(turn.turn);
+      continue;
+    }
+    if (!state.hasCollapsibleProcess) continue;
+    collapsibleTurnNumbers.push(turn.turn);
+    if (state.isProcessExpanded) {
+      expandedTurnNumbers.push(turn.turn);
+    }
+  }
+
+  return {
+    collapsibleTurnNumbers,
+    expandedTurnNumbers,
+    runningTurnNumbers,
+    hasExpandedProcesses: expandedTurnNumbers.length > 0,
+  };
+}
+
+export function buildDiscussionProcessToggleOverrides(input: {
+  readonly previousScopeKey: string;
+  readonly previousOverrides: ReadonlyMap<number, boolean>;
+  readonly targetScopeKey: string;
+  readonly collapsibleTurnNumbers: ReadonlyArray<number>;
+  readonly expanded: boolean;
+}): {
+  readonly scopeKey: string;
+  readonly overrides: ReadonlyMap<number, boolean>;
+} | null {
+  if (input.collapsibleTurnNumbers.length === 0) return null;
+  const base =
+    input.previousScopeKey === input.targetScopeKey
+      ? input.previousOverrides
+      : new Map<number, boolean>();
+  const next = setDiscussionProcessOverrides(base, input.collapsibleTurnNumbers, input.expanded);
+  if (input.previousScopeKey === input.targetScopeKey && next === base) {
+    return null;
+  }
+  return { scopeKey: input.targetScopeKey, overrides: next };
+}
+
 export function buildDiscussionFeedRows(
   input: BuildDiscussionFeedRowsInput,
 ): ReadonlyArray<DiscussionFeedRow> {
@@ -1514,44 +1674,22 @@ export function buildDiscussionFeedRows(
     const turn = input.turns[index]!;
     const turnIndex = turn.turn;
     const isLatestTurn = index === lastIndex;
-    const visibleReplies = turn.replies.filter(isVisibleDiscussionReply);
-    const completedReplies = visibleReplies.filter(
-      ({ step }) =>
-        step?.status === "completed" &&
-        typeof step.result === "string" &&
-        step.result.trim().length > 0 &&
-        step.result.trim() !== DISCUSSION_PASS,
-    );
-    const summaryState = discussionTurnSummary(steps, turnIndex, stepByName);
-    const isTurnRunning = isDiscussionTurnRunning({
-      turn: turnIndex,
-      message: turn.message,
-      replies: turn.replies,
-      stepNames: stepByName,
-      summaryStatus: summaryState.status,
+    const {
+      visibleReplies,
+      completedReplies,
+      isTurnRunning,
+      hasCollapsibleProcess,
+      processCollapsed,
+    } = resolveTurnProcessState({
+      turn,
+      latestTurnInView,
       latestAllTurn,
+      steps,
+      stepByName,
       runEnded,
       runStatus,
+      processOpenOverrides: input.processOpenOverrides,
     });
-    const hasCollapsibleProcess =
-      turn.message.visibility !== "independent" &&
-      turn.replies.length >= 2 &&
-      visibleReplies.length > 0;
-    const processCollapsedByDefault = discussionProcessCollapseDefault({
-      turn: turnIndex,
-      latestTurnInView,
-      visibility: turn.message.visibility,
-      automatic: turn.message.automatic,
-      replyCount: turn.replies.length,
-      hasCompletedSummary: isTurnSummaryComplete(summaryState),
-      isRunning: isTurnRunning,
-    });
-    const processOpenOverride = lookupTurnRecord(input.processOpenOverrides, turnIndex);
-    const isProcessExpanded =
-      !hasCollapsibleProcess ||
-      isTurnRunning ||
-      (processOpenOverride ?? !processCollapsedByDefault);
-    const processCollapsed = hasCollapsibleProcess && !isProcessExpanded;
     const processReplyCount =
       completedReplies.length > 0 ? completedReplies.length : visibleReplies.length;
 
@@ -1758,4 +1896,18 @@ export function resolveDiscussionJumpPlan(input: {
     expandReplyKey,
     immediateRowIndex,
   };
+}
+
+export function resolveDiscussionTurnJumpRowKey(input: {
+  readonly rows: ReadonlyArray<Pick<DiscussionFeedRow, "key">>;
+  readonly turn: number;
+  readonly target?: "prompt" | "summary" | undefined;
+}): string {
+  if (input.target === "summary") {
+    const summaryKey = discussionSummaryRowKey(input.turn);
+    if (findFeedRowIndexByKey(input.rows, summaryKey) >= 0) {
+      return summaryKey;
+    }
+  }
+  return discussionPromptRowKey(input.turn);
 }

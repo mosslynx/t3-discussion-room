@@ -2625,6 +2625,7 @@ export function DiscussionComposer({
               effortDisplay={settings.effortDisplay}
               timeline={timeline}
               steps={data?.steps}
+              runStartedAt={data?.run.startedAt}
               activeTurn={activeTurn}
               onJumpToTarget={handleJumpToTarget}
               collapsibleProcessCount={collapsibleProcessState.collapsibleTurns.length}
