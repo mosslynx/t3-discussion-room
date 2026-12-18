@@ -886,6 +886,7 @@ it.layer(testLayer)("OpenCodeAdapter", (it) => {
         const moved: Array<string> = [];
         const prompted: Array<string> = [];
         let n = 0;
+        let forkCount = 0;
         const c = yield* openHarness({
           suffix: "worktree-handoff",
           sdk: {
@@ -910,6 +911,13 @@ it.layer(testLayer)("OpenCodeAdapter", (it) => {
             },
             get: async ({ sessionID }: { sessionID: string }) =>
               ok(sess(sessionID, { directory: dirs.get(sessionID) })),
+            fork: async ({ sessionID }: { sessionID: string }) => {
+              forkCount += 1;
+              const id = `${sessionID}-fork-${forkCount}`;
+              const dir = forkCount === 2 ? "/workspace" : "/repo";
+              dirs.set(id, dir);
+              return ok(sess(id, { directory: dir }));
+            },
             promptAsync: async ({ sessionID }: { sessionID: string }) => (
               prompted.push(sessionID),
               ok(true)
@@ -918,8 +926,29 @@ it.layer(testLayer)("OpenCodeAdapter", (it) => {
         });
         assert.equal(dirs.get("root"), "/repo");
         yield* c.thread.resume({ runtimePolicy: c.policy });
+        const sourceThread = c.thread.currentProviderThread();
+        const relocatedFork = yield* c.session.forkThread({
+          sourceProviderThread: sourceThread,
+          targetThreadId: ThreadId.make("thread-opencode-fork-relocated"),
+          runtimePolicy: c.policy,
+        });
+        assert.equal(relocatedFork.nativeThreadRef?.nativeId, "root-fork-1");
+        assert.equal(dirs.get("root-fork-1"), "/workspace");
+        const sameDirFork = yield* c.session.forkThread({
+          sourceProviderThread: sourceThread,
+          targetThreadId: ThreadId.make("thread-opencode-fork-same-dir"),
+          runtimePolicy: c.policy,
+        });
+        assert.equal(sameDirFork.nativeThreadRef?.nativeId, "root-fork-2");
+        const overrideDirFork = yield* c.session.forkThread({
+          sourceProviderThread: sourceThread,
+          targetThreadId: ThreadId.make("thread-opencode-fork-override-dir"),
+          runtimePolicy: policyOf("full-access", { cwd: "/worktree-branch" }),
+        });
+        assert.equal(overrideDirFork.nativeThreadRef?.nativeId, "root-fork-3");
+        assert.equal(dirs.get("root-fork-3"), "/worktree-branch");
         yield* c.thread.startTurn("continue");
-        assert.deepEqual(moved, ["root"]);
+        assert.deepEqual(moved, ["root", "root-fork-1", "root-fork-3"]);
         assert.deepEqual(prompted, ["root"]);
         assert.deepEqual(
           prompted.map((id) => dirs.get(id)),

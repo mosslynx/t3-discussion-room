@@ -95,17 +95,21 @@ import * as EventSink from "./EventSink.ts";
 import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
 import * as EventStore from "./EventStore.ts";
 import {
+  makeMessage,
   makeProviderSession,
   makeProviderThread,
   makeRun,
   makeThread,
+  messageUpdatedEvent,
   providerThreadUpdatedEvent,
   runEvent,
   threadCreatedEvent,
 } from "../../testkit/PersistenceFixtures.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ProjectionReplay from "../../testkit/ProjectionReplay.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import { layerNoTaskFolders } from "../../testkit/ProviderTurnStartFixtures.ts";
 import * as RuntimeLayer from "./runtimeLayer.ts";
@@ -127,7 +131,7 @@ import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
-import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 const layerProjectSetupScriptRunnerNoScript = Layer.succeed(
   ProjectSetupScriptRunner.ProjectSetupScriptRunner,
@@ -4402,6 +4406,196 @@ it.layer(layerSharedApplicationDataPlaneTest)("workflow agent replies", (it) => 
       }).pipe(Effect.provide(layerWorkflowAgentThreads)),
   );
 
+  it.effect(
+    "a discussion branch advances native fork across trailing completed /compact runs and falls back after failed runs",
+    () =>
+      Effect.gen(function* () {
+        const projects = yield* ProjectService.ProjectService;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const agents = yield* WorkflowAgents;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const now = yield* DateTime.now;
+        const seedSource = (key: string, includeFailedTrailing: boolean) =>
+          Effect.gen(function* () {
+            const projectId = ProjectId.make(key);
+            yield* projects.create({
+              commandId: CommandId.make(`${key}:project`),
+              projectId,
+              title: "Discussion",
+              workspaceRoot: `/tmp/${key}`,
+            });
+            const threadId = ThreadId.make(`${key}:source`);
+            const session = makeProviderSession(ProviderSessionId.make(key), now, {
+              capabilities: {
+                ...CodexProviderCapabilities,
+                threads: { ...CodexProviderCapabilities.threads, canForkThread: true },
+              },
+            });
+            const preCompact = makeProviderThread(
+              threadId,
+              ProviderThreadId.make(`${key}:pt1`),
+              now,
+              {
+                providerSessionId: session.id,
+                nativeThreadRef: { driver, nativeId: `${key}:native-1`, strength: "strong" },
+              },
+            );
+            const postCompact = makeProviderThread(
+              threadId,
+              ProviderThreadId.make(`${key}:pt2`),
+              now,
+              {
+                providerSessionId: session.id,
+                nativeThreadRef: { driver, nativeId: `${key}:native-2`, strength: "strong" },
+              },
+            );
+            const turnRun = makeRun(threadId, RunId.make(`${key}:turn-1`), now, {
+              ordinal: 1,
+              providerThreadId: preCompact.id,
+              userMessageId: MessageId.make(`${key}:msg-1`),
+            });
+            const compactMessage = makeMessage(
+              threadId,
+              MessageId.make(`${key}:msg-compact`),
+              now,
+              {
+                runId: RunId.make(`${key}:turn-compact`),
+                role: "user",
+                text: "/compact",
+              },
+            );
+            const compactRun = makeRun(threadId, RunId.make(`${key}:turn-compact`), now, {
+              ordinal: 2,
+              providerThreadId: postCompact.id,
+              userMessageId: compactMessage.id,
+            });
+            const failedMessage = makeMessage(threadId, MessageId.make(`${key}:msg-failed`), now, {
+              runId: RunId.make(`${key}:turn-failed`),
+              role: "user",
+              text: "next public turn",
+            });
+            const failedRun = makeRun(threadId, RunId.make(`${key}:turn-failed`), now, {
+              ordinal: 3,
+              status: "failed",
+              providerThreadId: postCompact.id,
+              userMessageId: failedMessage.id,
+            });
+            const workflowRun = {
+              runId: key,
+              workflow: DISCUSSION_WORKFLOW,
+              step: "reply-0-0-0",
+              environmentId: EnvironmentId.make("runtime-layer-test"),
+              discussion: true,
+            } as const;
+            yield* eventSink.write({
+              events: [
+                threadCreatedEvent(
+                  `${key}:created`,
+                  makeThread(threadId, now, {
+                    projectId,
+                    activeProviderThreadId: postCompact.id,
+                    workflowRun,
+                  }),
+                ),
+                {
+                  id: EventId.make(`${key}:attached`),
+                  type: "provider-session.attached",
+                  threadId,
+                  driver,
+                  occurredAt: now,
+                  payload: session,
+                },
+                providerThreadUpdatedEvent(`${key}:pt1-ev`, preCompact),
+                providerThreadUpdatedEvent(`${key}:pt2-ev`, postCompact),
+                runEvent(`${key}:run-1`, "run.created", turnRun),
+                messageUpdatedEvent(`${key}:compact-msg`, compactMessage),
+                runEvent(`${key}:run-compact`, "run.created", compactRun),
+                ...(includeFailedTrailing
+                  ? [
+                      messageUpdatedEvent(`${key}:failed-msg`, failedMessage),
+                      runEvent(`${key}:run-failed`, "run.created", failedRun),
+                    ]
+                  : []),
+              ],
+            });
+            return { projectId, threadId, turnRun, compactRun, postCompact };
+          });
+
+        const compacted = yield* seedSource("discussion-fork-compact", false);
+        const compactedBranch = yield* agents.start({
+          key: "discussion-fork-compact/reply-1-0-0/0",
+          origin: {
+            runId: "discussion-fork-compact",
+            workflow: DISCUSSION_WORKFLOW,
+            step: "reply-1-0-0",
+          },
+          title: "Private reply",
+          prompt: "Delta only",
+          model: modelSelection,
+          project: compacted.projectId,
+          outputSchema: undefined,
+          environment: undefined,
+          thread: undefined,
+          launch: {
+            discussion: true,
+            workspace: { type: "worktree", baseRef: "main" },
+            forkFrom: { threadId: compacted.threadId, turnId: compacted.turnRun.id },
+            forkFallback: () => ({ brief: "Full transcript" }),
+          },
+        });
+        const compactedProjection = yield* orchestrator.getThreadProjection(
+          ThreadId.make(compactedBranch.threadId),
+        );
+        assert.equal(compactedProjection.thread.lineage.parentThreadId, compacted.threadId);
+        assert.deepEqual(compactedProjection.thread.forkedFrom, {
+          type: "run",
+          threadId: compacted.threadId,
+          runId: compacted.compactRun.id,
+        });
+        assert.equal(
+          compactedProjection.providerThreads[0]?.forkedFrom?.providerThreadId,
+          compacted.postCompact.id,
+        );
+        assert.equal(
+          compactedProjection.messages.find((message) => message.runId === compactedBranch.turnId)
+            ?.text,
+          "Delta only",
+        );
+
+        const dirty = yield* seedSource("discussion-fork-dirty", true);
+        const dirtyBranch = yield* agents.start({
+          key: "discussion-fork-dirty/reply-1-0-0/0",
+          origin: {
+            runId: "discussion-fork-dirty",
+            workflow: DISCUSSION_WORKFLOW,
+            step: "reply-1-0-0",
+          },
+          title: "Private reply",
+          prompt: "Delta only",
+          model: modelSelection,
+          project: dirty.projectId,
+          outputSchema: undefined,
+          environment: undefined,
+          thread: undefined,
+          launch: {
+            discussion: true,
+            workspace: { type: "worktree", baseRef: "main" },
+            forkFrom: { threadId: dirty.threadId, turnId: dirty.turnRun.id },
+            forkFallback: () => ({ brief: "Full transcript" }),
+          },
+        });
+        const dirtyProjection = yield* orchestrator.getThreadProjection(
+          ThreadId.make(dirtyBranch.threadId),
+        );
+        assert.isNull(dirtyProjection.thread.lineage.parentThreadId);
+        assert.isNull(dirtyProjection.thread.forkedFrom);
+        assert.equal(
+          dirtyProjection.messages.find((message) => message.runId === dirtyBranch.turnId)?.text,
+          "Full transcript",
+        );
+      }).pipe(Effect.provide(layerWorkflowAgentThreads)),
+  );
+
   it.effect("a discussion launch persists its restriction and refuses a linked environment", () =>
     Effect.gen(function* () {
       const projects = yield* ProjectService.ProjectService;
@@ -4670,6 +4864,196 @@ it.layer(layerSharedApplicationDataPlaneTest)("workflow agent replies", (it) => 
     }),
   );
 });
+
+it.effect(
+  "a discussion native fork failure settles the run failed instead of creating a portable summary handoff",
+  () =>
+    Effect.gen(function* () {
+      let forkCalls = 0;
+      let ensureCalls = 0;
+      let startTurnCalls = 0;
+      const adapter = {
+        instanceId: modelSelection.instanceId,
+        driver,
+        getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+        openSession: (openInput) =>
+          Effect.succeed({
+            instanceId: modelSelection.instanceId,
+            driver,
+            providerSessionId: openInput.providerSessionId,
+            providerSession: makeProviderSession(
+              openInput.providerSessionId,
+              DateTime.makeUnsafe("2026-03-24T00:00:00.000Z"),
+              {
+                capabilities: {
+                  ...CodexProviderCapabilities,
+                  threads: { ...CodexProviderCapabilities.threads, canForkThread: true },
+                },
+              },
+            ),
+            events: Stream.never,
+            ensureThread: () =>
+              Effect.sync(() => {
+                ensureCalls += 1;
+              }).pipe(Effect.andThen(Effect.die("discussion fork must not use portable ensure"))),
+            resumeThread: () => Effect.die("unused resumeThread"),
+            startTurn: () =>
+              Effect.sync(() => {
+                startTurnCalls += 1;
+              }).pipe(Effect.andThen(Effect.die("discussion fork must not start portable turn"))),
+            interruptTurn: () => Effect.void,
+            steerTurn: () => Effect.die("unused steerTurn"),
+            respondToRuntimeRequest: () => Effect.die("unused respondToRuntimeRequest"),
+            readThreadSnapshot: () => Effect.die("unused readThreadSnapshot"),
+            rollbackThread: () => Effect.die("unused rollbackThread"),
+            forkThread: (forkInput) =>
+              Effect.sync(() => {
+                forkCalls += 1;
+              }).pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new ProviderAdapter.ProviderAdapterForkThreadError({
+                      driver,
+                      providerThreadId: forkInput.sourceProviderThread.id,
+                      cause: "native session expired",
+                    }),
+                  ),
+                ),
+              ),
+          }),
+      } as ProviderAdapter.ProviderAdapter["Service"];
+      const layerDatabase = SqlitePersistence.layerMemory;
+      const layerForkFailure = Layer.mergeAll(
+        layerDatabase,
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "discussion-fork-failure" },
+          ProviderAdapterRegistry.layerFromAdapters([adapter]),
+          {
+            databaseLayer: layerDatabase,
+            runEffectWorker: false,
+            settings: ProviderReplayHarness.enabledInstanceSettings({ driver, modelSelection }),
+          },
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const now = yield* DateTime.now;
+        const projectId = ProjectId.make("discussion-fork-fail-project");
+        const sourceThreadId = ThreadId.make("discussion-fork-fail-source");
+        const targetThreadId = ThreadId.make("discussion-fork-fail-target");
+        const session = makeProviderSession(ProviderSessionId.make("disc-fail-session"), now, {
+          capabilities: {
+            ...CodexProviderCapabilities,
+            threads: { ...CodexProviderCapabilities.threads, canForkThread: true },
+          },
+        });
+        const sourceProviderThread = makeProviderThread(
+          sourceThreadId,
+          ProviderThreadId.make("disc-fail-pt"),
+          now,
+          {
+            providerSessionId: session.id,
+            nativeThreadRef: { driver, nativeId: "disc-fail-native", strength: "strong" },
+          },
+        );
+        const sourceMessage = makeMessage(sourceThreadId, MessageId.make("disc-fail-msg-1"), now, {
+          runId: RunId.make("disc-fail-run-1"),
+          role: "user",
+          text: "opening question",
+        });
+        const sourceRun = makeRun(sourceThreadId, RunId.make("disc-fail-run-1"), now, {
+          ordinal: 1,
+          providerThreadId: sourceProviderThread.id,
+          userMessageId: sourceMessage.id,
+        });
+        const workflowRun = {
+          runId: "disc-fail-wf",
+          workflow: DISCUSSION_WORKFLOW,
+          step: "reply-0-0-0",
+          environmentId: EnvironmentId.make("runtime-layer-test"),
+          discussion: true,
+        } as const;
+        yield* eventSink.write({
+          events: [
+            threadCreatedEvent(
+              "disc-fail:created",
+              makeThread(sourceThreadId, now, {
+                projectId,
+                activeProviderThreadId: sourceProviderThread.id,
+                workflowRun,
+              }),
+            ),
+            {
+              id: EventId.make("disc-fail:attached"),
+              type: "provider-session.attached",
+              threadId: sourceThreadId,
+              driver,
+              occurredAt: now,
+              payload: session,
+            },
+            providerThreadUpdatedEvent("disc-fail:pt", sourceProviderThread),
+            messageUpdatedEvent("disc-fail:msg", sourceMessage),
+            runEvent("disc-fail:run", "run.created", sourceRun),
+          ],
+        });
+        yield* orchestrator
+          .dispatch({
+            type: "thread.fork",
+            commandId: CommandId.make("disc-fail:fork"),
+            sourceThreadId,
+            sourcePoint: { type: "run", runId: sourceRun.id },
+            targetThreadId,
+            title: "Private reply",
+            createdBy: "system",
+            creationSource: "server",
+          })
+          .pipe(
+            Effect.provideService(Orchestrator.DiscussionFork, {
+              projectId,
+              modelSelection,
+              runtimeMode: "full-access",
+              workflowRun: { ...workflowRun, step: "reply-1-0-0" },
+            }),
+          );
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("disc-fail:send"),
+          threadId: targetThreadId,
+          messageId: MessageId.make("disc-fail:branch-msg"),
+          text: "Delta only",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "system",
+          creationSource: "server",
+        });
+        for (let step = 0; step < 8; step++) {
+          while (yield* worker.runOnce()) {}
+          if (
+            (yield* orchestrator.getThreadProjection(targetThreadId)).runs[0]?.status === "failed"
+          ) {
+            break;
+          }
+          yield* TestClock.adjust("1 second");
+        }
+        const after = yield* orchestrator.getThreadProjection(targetThreadId);
+        assert.equal(forkCalls, 5);
+        assert.equal(ensureCalls, 0);
+        assert.equal(startTurnCalls, 0);
+        assert.equal(after.runs[0]?.status, "failed");
+        assert.isEmpty(after.contextHandoffs);
+        assert.equal(after.contextTransfers[0]?.status, "pending");
+        assert.isTrue(
+          after.turnItems.some(
+            (item) => item.type === "error" && item.title === "Native fork failed",
+          ),
+        );
+      }).pipe(Effect.provide(layerForkFailure), Effect.scoped);
+    }),
+);
 
 it.layer(layerSharedApplicationDataPlaneTest)("pending provider interruption", (it) => {
   it.effect("a first prompt stopped before provider start keeps a thread-start checkpoint", () =>

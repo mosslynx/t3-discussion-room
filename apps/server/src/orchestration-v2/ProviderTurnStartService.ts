@@ -2335,6 +2335,15 @@ export const layer: Layer.Layer<
             if (forked._tag === "Success") return forked.success;
             if (input.willRetry === true) return yield* forked.failure;
             if (!(yield* isCurrentAttemptInStatus("starting"))) return undefined;
+            if (projection.thread.workflowRun?.discussion === true) {
+              // Discussion forks retry on a fresh branch via workflowAgent's forkFallback with raw materials intact.
+              yield* settleStartFailure({
+                signal: "native-fork-failed",
+                title: "Native fork failed",
+                error: forked.failure,
+              });
+              return undefined;
+            }
             // Retries are spent (e.g. the source's native session is gone): start fresh with portable history.
             yield* Effect.logWarning("Starting a native fork in a fresh native session", {
               driver: session.driver,
@@ -2355,6 +2364,18 @@ export const layer: Layer.Layer<
                 "attempts",
               ])),
             };
+          }
+          if (projection.thread.workflowRun?.discussion === true) {
+            if (!(yield* isCurrentAttemptInStatus("starting"))) return undefined;
+            yield* settleStartFailure({
+              signal: "native-fork-failed",
+              title: "Native fork failed",
+              error: new ProviderAdapter.ProviderAdapterProtocolError({
+                driver: session.driver,
+                detail: "Source discussion thread is busy or no longer natively forkable.",
+              }),
+            });
+            return undefined;
           }
           const nativeForkFailed = nativeForkFailure !== undefined;
           const sourceItems = yield* ContextHandoffService.readForkHistoryItems(

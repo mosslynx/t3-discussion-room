@@ -4582,6 +4582,29 @@ export const makeOpenCodeAdapter = Effect.fn("makeOpenCodeAdapter")(function* (
             ),
         );
 
+        // OpenCode 1.x runs a session, and publishes its events, in the directory it lives in.
+        // Shared by resumeThread and forkThread, which already own the enclosing operation spans.
+        const moveSessionIfNeeded = Effect.fnUntraced(function* (
+          nativeSession: OpenCodeSession,
+          targetCwd = cwd,
+        ) {
+          if (!nativeSession.directory || nativeSession.directory === targetCwd) return;
+          const directory =
+            targetCwd === cwd
+              ? unwrapData("path.get", yield* sdkCall("path.get", {}, () => client.path.get()))
+                  .directory
+              : targetCwd;
+          if (nativeSession.directory === directory) return;
+          const body = { sessionID: nativeSession.id, destination: { directory } };
+          // SDK 1.15 has no binding for this route (later ones: experimental.controlPlane.moveSession).
+          yield* sdkCall("session.move", body, () =>
+            client["client"].post({
+              url: "/experimental/control-plane/move-session",
+              body,
+            }),
+          );
+        });
+
         const runtimeSession: ProviderAdapter.ProviderAdapterSessionRuntime = {
           instanceId: options.instanceId,
           driver: OPENCODE_PROVIDER,
@@ -4651,22 +4674,7 @@ export const makeOpenCodeAdapter = Effect.fn("makeOpenCodeAdapter")(function* (
                 client.session.get({ sessionID: sessionId }),
               );
               const nativeSession = unwrapData("session.get", response);
-              // OpenCode 1.x runs a session, and publishes its events, in the directory it lives
-              // in, so a session left behind by a worktree handoff must follow this client.
-              if (nativeSession.directory !== cwd) {
-                const paths = yield* sdkCall("path.get", {}, () => client.path.get());
-                const directory = unwrapData("path.get", paths).directory;
-                if (nativeSession.directory !== directory) {
-                  const body = { sessionID: sessionId, destination: { directory } };
-                  // SDK 1.15 has no binding for this route (later ones: experimental.controlPlane.moveSession).
-                  yield* sdkCall("session.move", body, () =>
-                    client["client"].post({
-                      url: "/experimental/control-plane/move-session",
-                      body,
-                    }),
-                  );
-                }
-              }
+              yield* moveSessionIfNeeded(nativeSession);
               const resumedAt = yield* DateTime.now;
               const providerThread = {
                 ...threadInput.providerThread,
@@ -5402,6 +5410,8 @@ export const makeOpenCodeAdapter = Effect.fn("makeOpenCodeAdapter")(function* (
                 boundaryMessageId = openCodeBoundaryAfterProviderTurn(sourceTurns, selected.id);
               }
               const nativeSession = yield* forkAtBoundary(sourceSessionId, boundaryMessageId);
+              // Forks inherit the source worktree and skip resumeThread; relocate before starting.
+              yield* moveSessionIfNeeded(nativeSession, forkInput.runtimePolicy?.cwd ?? cwd);
               const forkedAt = yield* DateTime.now;
               const providerThread = makeProviderThread({
                 idAllocator,

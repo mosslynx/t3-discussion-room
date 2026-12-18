@@ -6916,7 +6916,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
 
-    const sourceRun = runForSourcePoint(sourceProjection, command.sourcePoint);
+    let sourceRun = runForSourcePoint(sourceProjection, command.sourcePoint);
 
     // A side chat may open during the parent's first turn; it starts from a digest instead.
     if (
@@ -6936,9 +6936,48 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: forkableSourceRunStatusError(sourceRun),
       });
     }
-    const sourceProviderThread =
+    let sourceProviderThread =
       sourceRun === null ? undefined : providerThreadForRun(sourceProjection, sourceRun);
     if (discussion) {
+      // Manual or idle `/compact` appends a newer run on the public thread; advance across
+      // trailing completed compactions so native fork targets the post-compaction head.
+      if (
+        sourceRun !== null &&
+        (sourceRun.status === "completed" || sourceRun.status === "waiting")
+      ) {
+        const baseOrdinal = sourceRun.ordinal;
+        const trailingRuns = sourceProjection.runs
+          .filter((run) => run.ordinal > baseOrdinal)
+          .toSorted((a, b) => a.ordinal - b.ordinal);
+        if (trailingRuns.length > 0 && trailingRuns.every((run) => run.status === "completed")) {
+          const trailingMessages = (yield* projectionStore
+            .getThreadRecords(command.sourceThreadId, ["messages"], {
+              messageIds: trailingRuns.map((run) => run.userMessageId),
+            })
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new OrchestratorProjectionError({
+                    threadId: command.sourceThreadId,
+                    cause,
+                  }),
+              ),
+            )).messages;
+          const messagesById = new Map(
+            trailingMessages.map((message) => [message.id, message] as const),
+          );
+          if (
+            trailingRuns.every((run) => {
+              const message = messagesById.get(run.userMessageId);
+              return message !== undefined && isCompactionCommandMessage(message);
+            })
+          ) {
+            sourceRun = trailingRuns.at(-1)!;
+            sourceProviderThread = providerThreadForRun(sourceProjection, sourceRun);
+          }
+        }
+      }
+      const resolvedSourceRun = sourceRun;
       const source = sourceProjection.thread;
       const session = sourceProjection.providerSessions.find(
         (candidate) => candidate.id === sourceProviderThread?.providerSessionId,
@@ -6949,10 +6988,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         source.workflowRun.runId !== discussion.workflowRun.runId ||
         source.workflowRun.environmentId !== discussion.workflowRun.environmentId ||
         source.projectId !== discussion.projectId ||
-        sourceRun === null ||
-        (sourceRun.status !== "completed" && sourceRun.status !== "waiting") ||
-        sourceProjection.runs.some((run) => run.ordinal > sourceRun.ordinal) ||
-        sourceRun.providerInstanceId !== discussion.modelSelection.instanceId ||
+        resolvedSourceRun === null ||
+        (resolvedSourceRun.status !== "completed" && resolvedSourceRun.status !== "waiting") ||
+        sourceProjection.runs.some((run) => run.ordinal > resolvedSourceRun.ordinal) ||
+        resolvedSourceRun.providerInstanceId !== discussion.modelSelection.instanceId ||
         sourceProviderThread?.nativeThreadRef?.strength !== "strong" ||
         !session
       ) {

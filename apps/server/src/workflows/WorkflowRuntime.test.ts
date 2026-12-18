@@ -1182,12 +1182,20 @@ const openChat = Effect.fn("openChat")(function* (
   message: DiscussionMessage,
   summaryModel?: DiscussionSummaryModel,
   idempotencyKey = "chat",
+  participants = discussionInput.participants,
 ) {
   const workflows = yield* Workflows.Workflows;
   const { question, models: _, ...chat } = message;
   const { runId } = yield* workflows.start(
     DISCUSSION_WORKFLOW,
-    { ...discussionInput, question, mode: "chat", chat, ...(summaryModel ? { summaryModel } : {}) },
+    {
+      ...discussionInput,
+      participants,
+      question,
+      mode: "chat",
+      chat,
+      ...(summaryModel ? { summaryModel } : {}),
+    },
     { idempotencyKey },
   );
   const update = (turn: number, action: DiscussionAction["action"]) =>
@@ -2595,6 +2603,234 @@ it.effect(
           );
           assert.equal(summary1?.status, "completed");
           assert.equal((yield* decodeSummary(summary1?.result)).markdown, "## Manual replacement");
+          yield* cancel;
+        }).pipe(Effect.provide(runtime), Effect.scoped),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "discussion Open Floor prevents 2-party mention starvation, matches longest prefix first, continues past single Pass 0 errors, and preserves completed trunk turns",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, take, end } = yield* discussionRuntime();
+      const fourMembers = [
+        { name: "MiniMax Code", instanceId: ProviderInstanceId.make("mm1"), model: "m1" },
+        { name: "MiniMax Code (2)", instanceId: ProviderInstanceId.make("mm2"), model: "m2" },
+        { name: "Antigravity", instanceId: ProviderInstanceId.make("agy"), model: "a1" },
+        { name: "Codex", instanceId: ProviderInstanceId.make("codex"), model: "c1" },
+      ] as const;
+      const fourModels = fourMembers.map(({ model }) => ({ model }));
+      const basePost = {
+        visibility: "public",
+        recipients: [0, 1, 2, 3],
+        automatic: true,
+        followUps: 5,
+        quotes: [],
+        models: fourModels,
+        question: "review the game",
+      } as const;
+      yield* Effect.gen(function* () {
+        const { runId, ready, send, cancel } = yield* openChat(
+          basePost,
+          undefined,
+          "fair",
+          fourMembers,
+        );
+        // Turn 0: Pass 0 all 4 succeed; follow-ups prevent 0 <-> 3 ping-pong and honor longest-name @mention.
+        for (const item of yield* take(4)) {
+          yield* end(item, `pass0-${item.origin.step}`);
+        }
+        const pass1 = yield* Queue.take(starts);
+        assert.equal(pass1.origin.step, "reply-0-1-0");
+        assert.include(
+          pass1.prompt,
+          "Respond to the peer replies so far in light of the user's question.",
+        );
+        yield* end(pass1, "@Codex check frame pacing");
+
+        const pass2 = yield* Queue.take(starts);
+        assert.equal(pass2.origin.step, "reply-0-2-3");
+        // Member 0 already spoke in follow-ups (attempts=1 > min=0), so @MiniMax Code is gated off.
+        yield* end(pass2, "@MiniMax Code agreed");
+
+        const pass3 = yield* Queue.take(starts);
+        assert.equal(pass3.origin.step, "reply-0-3-1");
+        // [[PASS]] still increments attempt count so member 1 does not loop ahead of silent member 2.
+        yield* end(pass3, "[[PASS]]");
+
+        const pass4 = yield* Queue.take(starts);
+        assert.equal(pass4.origin.step, "reply-0-4-2");
+        // All 4 members now have attempts=1; longest prefix matches member 1 ("MiniMax Code (2)"), not member 0.
+        yield* end(pass4, "@MiniMax Code (2) good catch");
+
+        const pass5 = yield* Queue.take(starts);
+        assert.equal(pass5.origin.step, "reply-0-5-1");
+        yield* end(pass5, "final note");
+        yield* ready(1);
+
+        // Turn 1: single Pass 0 failure (member 2) continues Open Floor over healthy [0, 1, 3].
+        yield* send(1, { ...basePost, question: "round 2", followUps: 3 });
+        const turn1Pass0 = yield* take(4);
+        const turn1Member0 = turn1Pass0[0]!;
+        yield* end(turn1Member0, "m0-r2");
+        yield* end(turn1Pass0[1]!, "m1-r2");
+        // Member 2 dies twice (initial + workflowAgent retry) without stop.
+        yield* end(turn1Pass0[2]!, "", "failed");
+        const member2Retry = yield* Queue.take(starts);
+        assert.equal(member2Retry.origin.step, "reply-1-0-2");
+        yield* end(member2Retry, "", "failed");
+        // Member 3 mentions failed member 2; scheduler ignores the failed target and cycles [0, 1, 3].
+        yield* end(turn1Pass0[3]!, "@Antigravity thoughts?");
+
+        const healthyOrder: string[] = [];
+        for (const expectedStep of ["reply-1-1-0", "reply-1-2-1", "reply-1-3-3"]) {
+          const next = yield* Queue.take(starts);
+          healthyOrder.push(next.origin.step);
+          assert.equal(next.origin.step, expectedStep);
+          yield* end(next, `healthy-${expectedStep}`);
+        }
+        assert.deepStrictEqual(healthyOrder, ["reply-1-1-0", "reply-1-2-1", "reply-1-3-3"]);
+        yield* ready(2);
+
+        // Turn 2: < 2 healthy members in Pass 0 breaks immediately, and member 0's failed turn does
+        // not overwrite trunk.thread.turnId.
+        yield* send(2, { ...basePost, question: "round 3", followUps: 2 });
+        const turn2Pass0 = yield* take(4);
+        yield* end(turn2Pass0[1]!, "only healthy");
+        for (const failedMember of [turn2Pass0[0]!, turn2Pass0[2]!, turn2Pass0[3]!]) {
+          yield* end(failedMember, "", "failed");
+        }
+        for (const retry of yield* take(3)) {
+          yield* end(retry, "", "failed");
+        }
+        yield* ready(3);
+        assert.equal(yield* Queue.size(starts), 0);
+
+        // Turn 3: DM to member 0 forks from Turn 1's last completed public turn, not Turn 2's failure.
+        const { followUps: _, ...manualBase } = basePost;
+        yield* send(3, {
+          ...manualBase,
+          visibility: "single",
+          recipients: [0],
+          automatic: false,
+          question: "private check",
+        });
+        const dm = yield* Queue.take(starts);
+        assert.deepStrictEqual(dm.launch?.forkFrom, {
+          threadId: turn1Member0.thread!,
+          turnId: `${runId}/reply-1-1-0/0`,
+        });
+        yield* end(dm, "private ok");
+        yield* ready(4);
+        yield* cancel;
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "discussion upgrade replay preserves legacy follow-up speakers and pre-upgrade Pass 0 failure exits without phantom turns",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, take, end, db } = yield* discussionRuntime();
+      const ticking = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+        Effect.raceFirst(effect, Effect.forever(TestClock.adjust("10 millis")));
+      const post = {
+        ...sharedPost,
+        recipients: [0, 1, 2],
+        automatic: true,
+        followUps: 2,
+      } as const;
+      const runId = yield* ticking(
+        Effect.gen(function* () {
+          const { runId, ready, send } = yield* openChat(post, undefined, "upgrade-open-floor");
+          for (const item of yield* take(3)) yield* end(item, `t0-${item.origin.step}`);
+          const p1 = yield* Queue.take(starts);
+          assert.equal(p1.origin.step, "reply-0-1-0");
+          // Routes to member 1 ("AGY"); after shutdown we rewrite the text to "@MiniMax Code" so
+          // fair scheduling would pick member 2 unless recorded reply-0-2-1 is preserved.
+          yield* end(p1, "@AGY check this");
+          const p2 = yield* Queue.take(starts);
+          assert.equal(p2.origin.step, "reply-0-2-1");
+          yield* end(p2, "done");
+          yield* ready(1);
+
+          // Turn 1: Pass 0 has 2 healthy + 1 failed; after shutdown we remove reply-1-1-0 so DB
+          // mirrors a pre-upgrade run that aborted Turn 1 on Pass 0 failure and moved to message-2.
+          yield* send(1, { ...post, question: "round 2", followUps: 1 });
+          const t1 = yield* take(3);
+          yield* end(t1[0]!, "t1-0");
+          yield* end(t1[1]!, "t1-1");
+          yield* end(t1[2]!, "", "failed");
+          yield* end(yield* Queue.take(starts), "", "failed");
+          const t1FollowUp = yield* Queue.take(starts);
+          assert.equal(t1FollowUp.origin.step, "reply-1-1-0");
+          yield* end(t1FollowUp, "t1-follow");
+          yield* ready(2);
+          return runId;
+        }).pipe(Effect.provide(runtime), Effect.scoped),
+      );
+      yield* db(
+        (sql) =>
+          sql`UPDATE workflow_steps SET result_json = REPLACE(result_json, '@AGY check this', '@MiniMax Code check this') WHERE run_id = ${runId}`,
+      );
+      yield* db(
+        (sql) =>
+          sql`UPDATE cluster_messages SET payload = REPLACE(payload, '@AGY check this', '@MiniMax Code check this')`,
+      );
+      yield* db(
+        (sql) =>
+          sql`UPDATE cluster_replies SET payload = REPLACE(payload, '@AGY check this', '@MiniMax Code check this')`,
+      );
+      yield* db(
+        (sql) => sql`DELETE FROM workflow_steps WHERE run_id = ${runId} AND name = 'reply-1-1-0'`,
+      );
+      const removedActivities = yield* db(
+        (sql) => sql<{ readonly n: number | bigint }>`
+          SELECT COUNT(*) AS n FROM cluster_messages
+          WHERE entity_type LIKE '%discussion/next-speaker%'
+            OR entity_id LIKE '%discussion/next-speaker%'
+            OR tag LIKE '%discussion/next-speaker%'
+            OR payload LIKE '%discussion/next-speaker%'
+        `,
+      );
+      assert.isAbove(Number(removedActivities[0]?.n ?? 0), 0);
+      yield* db(
+        (sql) => sql`
+          DELETE FROM cluster_replies WHERE request_id IN (
+            SELECT request_id FROM cluster_messages
+            WHERE entity_type LIKE '%discussion/next-speaker%'
+              OR entity_id LIKE '%discussion/next-speaker%'
+              OR tag LIKE '%discussion/next-speaker%'
+              OR payload LIKE '%discussion/next-speaker%'
+          )
+        `,
+      );
+      yield* db(
+        (sql) => sql`
+          DELETE FROM cluster_messages
+          WHERE entity_type LIKE '%discussion/next-speaker%'
+            OR entity_id LIKE '%discussion/next-speaker%'
+            OR tag LIKE '%discussion/next-speaker%'
+            OR payload LIKE '%discussion/next-speaker%'
+        `,
+      );
+
+      yield* ticking(
+        Effect.gen(function* () {
+          const { ready, send, cancel } = yield* openChat(post, undefined, "upgrade-open-floor");
+          yield* ready(2);
+          assert.equal(yield* Queue.size(starts), 0);
+          yield* send(2, { ...post, question: "post-upgrade", followUps: 1 });
+          for (const item of yield* take(3)) yield* end(item, `t2-${item.origin.step}`);
+          const followUp = yield* Queue.take(starts);
+          assert.equal(followUp.origin.step, "reply-2-1-0");
+          yield* end(followUp, "fresh post-upgrade follow-up");
+          yield* ready(3);
           yield* cancel;
         }).pipe(Effect.provide(runtime), Effect.scoped),
       );
