@@ -1,7 +1,7 @@
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-import { NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { NonNegativeInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { ChatAttachment, PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "./chatAttachment.ts";
 import { OrchestrationMessageContext } from "./composerContext.ts";
 import { IssueRef } from "./issue.ts";
@@ -143,12 +143,122 @@ const discussionAudience = Schema.Struct({
   runtimeMode: Schema.optionalKey(RuntimeMode),
   quotes: Schema.Array(TrimmedNonEmptyString),
 });
+export const DiscussionReviewTarget = Schema.Struct({
+  threadId: ThreadId,
+});
+export type DiscussionReviewTarget = typeof DiscussionReviewTarget.Type;
+
+export const DiscussionImplementationLink = Schema.Struct({
+  threadId: ThreadId,
+  turn: NonNegativeInt,
+  label: Schema.optionalKey(TrimmedNonEmptyString),
+  member: Schema.optionalKey(NonNegativeInt),
+  linkedAt: Schema.String,
+});
+export type DiscussionImplementationLink = typeof DiscussionImplementationLink.Type;
+
+export const DiscussionMemberSyncStatus = Schema.Literals([
+  "synced",
+  "skipped_dirty",
+  "failed",
+  "non_git",
+]);
+export type DiscussionMemberSyncStatus = typeof DiscussionMemberSyncStatus.Type;
+
+export const DiscussionReviewSnapshot = Schema.Struct({
+  threadId: ThreadId,
+  targetOid: Schema.NullOr(Schema.String),
+  compareBase: Schema.NullOr(Schema.String),
+  snapshotRef: Schema.NullOr(Schema.String),
+  branch: Schema.NullOr(Schema.String),
+  dirty: Schema.Boolean,
+  memberSync: Schema.Record(Schema.String, DiscussionMemberSyncStatus),
+  createdAt: Schema.String,
+});
+export type DiscussionReviewSnapshot = typeof DiscussionReviewSnapshot.Type;
+
+export const discussionImplStep = (seq: number) => `impl-${seq}`;
+export const discussionReviewStep = (turn: number) => `review-${turn}`;
+
+const decodeImplementationLink = Schema.decodeUnknownOption(DiscussionImplementationLink);
+const decodeReviewSnapshot = Schema.decodeUnknownOption(DiscussionReviewSnapshot);
+
+export function nextDiscussionImplementationSeq(
+  steps: ReadonlyArray<Pick<DiscussionStep, "name">>,
+): number {
+  let nextStepSeq = 0;
+  for (const step of steps) {
+    const match = /^impl-(\d+)$/.exec(step.name);
+    if (!match) continue;
+    const seq = Number(match[1]);
+    if (!Number.isSafeInteger(seq)) continue;
+    nextStepSeq = Math.max(nextStepSeq, seq + 1);
+  }
+  return nextStepSeq;
+}
+
+/**
+ * Completed implementation links recorded as `impl-<seq>` steps, ordered by step sequence and
+ * deduplicated on `(threadId, turn)` keeping the latest record so per-turn milestones stay intact.
+ */
+export function resolveDiscussionImplementations(
+  steps: ReadonlyArray<DiscussionStep>,
+): DiscussionImplementationLink[] {
+  const entries: Array<{ seq: number; link: DiscussionImplementationLink }> = [];
+  for (const step of steps) {
+    const match = /^impl-(\d+)$/.exec(step.name);
+    if (!match || step.status !== "completed") continue;
+    const seq = Number(match[1]);
+    if (!Number.isSafeInteger(seq)) continue;
+    const decoded = decodeImplementationLink(step.result);
+    if (Option.isSome(decoded)) entries.push({ seq, link: decoded.value });
+  }
+  entries.sort((left, right) => left.seq - right.seq);
+  const byThreadTurn = new Map<string, DiscussionImplementationLink>();
+  for (const { link } of entries) {
+    const key = `${link.threadId}\0${link.turn}`;
+    byThreadTurn.delete(key);
+    byThreadTurn.set(key, link);
+  }
+  return [...byThreadTurn.values()];
+}
+
+/**
+ * Unique implementation threads linked to a discussion, keeping the latest link metadata per
+ * `threadId` in ascending order of their latest link.
+ */
+export function resolveDiscussionImplementationThreads(
+  steps: ReadonlyArray<DiscussionStep>,
+): DiscussionImplementationLink[] {
+  const byThread = new Map<ThreadId, DiscussionImplementationLink>();
+  for (const link of resolveDiscussionImplementations(steps)) {
+    byThread.delete(link.threadId);
+    byThread.set(link.threadId, link);
+  }
+  return [...byThread.values()];
+}
+
+export function resolveDiscussionReviewSnapshot(
+  steps: ReadonlyArray<DiscussionStep>,
+  turn: number,
+): DiscussionReviewSnapshot | null {
+  const targetName = discussionReviewStep(turn);
+  let snapshot: DiscussionReviewSnapshot | null = null;
+  for (const step of steps) {
+    if (step.name !== targetName || step.status !== "completed") continue;
+    const decoded = decodeReviewSnapshot(step.result);
+    if (Option.isSome(decoded)) snapshot = decoded.value;
+  }
+  return snapshot;
+}
+
 export const DiscussionMessage = Schema.Struct({
   ...discussionAudience.fields,
   question,
   models: Schema.Array(discussionModel),
   members: Schema.optionalKey(Schema.Array(DiscussionParticipant)),
   removedMembers: Schema.optionalKey(Schema.Array(NonNegativeInt)),
+  reviewTarget: Schema.optionalKey(DiscussionReviewTarget),
 });
 export type DiscussionMessage = typeof DiscussionMessage.Type;
 export const discussionMessageStep = (turn: number) => `message-${turn}`;
@@ -234,6 +344,12 @@ export const DiscussionAction = Schema.Struct({
     Schema.TaggedStruct("addMember", { participant: DiscussionParticipant }),
     Schema.TaggedStruct("removeMember", { member: NonNegativeInt }),
     Schema.TaggedStruct("restoreMember", { member: NonNegativeInt }),
+    Schema.TaggedStruct("linkImplementation", {
+      threadId: ThreadId,
+      turn: NonNegativeInt,
+      label: Schema.optionalKey(TrimmedNonEmptyString),
+      member: Schema.optionalKey(NonNegativeInt),
+    }),
   ]),
 });
 export type DiscussionAction = typeof DiscussionAction.Type;

@@ -1,0 +1,161 @@
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { describe, expect, it } from "vite-plus/test";
+
+import { ThreadId } from "./baseSchemas.ts";
+import {
+  DiscussionAction,
+  DiscussionImplementationLink,
+  DiscussionMessage,
+  DiscussionReviewSnapshot,
+  discussionImplStep,
+  discussionReviewStep,
+  nextDiscussionImplementationSeq,
+  resolveDiscussionImplementationThreads,
+  resolveDiscussionImplementations,
+  resolveDiscussionReviewSnapshot,
+} from "./workflow.ts";
+
+const decodeAction = Schema.decodeSync(DiscussionAction);
+const decodeMessage = Schema.decodeSync(DiscussionMessage);
+const decodeSnapshot = Schema.decodeSync(DiscussionReviewSnapshot);
+const decodeSnapshotOption = Schema.decodeUnknownOption(DiscussionReviewSnapshot);
+
+describe("discussion implementation & review workflow contracts", () => {
+  it("decodes linkImplementation actions, reviewTarget messages, and review snapshots", () => {
+    const action = decodeAction({
+      runId: "run-1",
+      turn: 0,
+      action: {
+        _tag: "linkImplementation",
+        threadId: "thread-impl-1",
+        turn: 0,
+        label: "  Neon  ",
+        member: 1,
+      },
+    });
+    expect(action.action).toEqual({
+      _tag: "linkImplementation",
+      threadId: ThreadId.make("thread-impl-1"),
+      turn: 0,
+      label: "Neon",
+      member: 1,
+    });
+
+    const message = decodeMessage({
+      visibility: "public",
+      recipients: [0, 1],
+      automatic: true,
+      quotes: [],
+      question: "Review the patch",
+      models: [{ model: "gpt-5.4" }, { model: "gemini-4-neon" }],
+      reviewTarget: { threadId: "thread-impl-1" },
+    });
+    expect(message.reviewTarget).toEqual({ threadId: ThreadId.make("thread-impl-1") });
+
+    const snapshot = decodeSnapshot({
+      threadId: "thread-impl-1",
+      targetOid: "a".repeat(40),
+      compareBase: "b".repeat(40),
+      snapshotRef: "refs/t3/discussion-review/0123456789abcdef/turn-1",
+      branch: "feat/loop",
+      dirty: true,
+      memberSync: {
+        "0": "synced",
+        "1": "skipped_dirty",
+        "2": "failed",
+        "3": "non_git",
+      },
+      createdAt: "2026-06-01T10:00:00.000Z",
+    });
+    expect(snapshot.memberSync).toEqual({
+      "0": "synced",
+      "1": "skipped_dirty",
+      "2": "failed",
+      "3": "non_git",
+    });
+
+    expect(
+      Option.isNone(
+        decodeSnapshotOption({
+          ...snapshot,
+          memberSync: { "0": "invalid_status" },
+        }),
+      ),
+    ).toBe(true);
+  });
+
+  it("resolves implementation links per (threadId, turn), unique threads, and next sequence", () => {
+    const t1 = ThreadId.make("thread-1");
+    const t2 = ThreadId.make("thread-2");
+    const link0: DiscussionImplementationLink = {
+      threadId: t1,
+      turn: 0,
+      label: "Neon",
+      member: 1,
+      linkedAt: "2026-06-01T10:00:00.000Z",
+    };
+    const link0Updated: DiscussionImplementationLink = {
+      threadId: t1,
+      turn: 0,
+      label: "Neon (updated)",
+      member: 1,
+      linkedAt: "2026-06-01T10:01:00.000Z",
+    };
+    const link1Other: DiscussionImplementationLink = {
+      threadId: t2,
+      turn: 1,
+      label: "Codex",
+      member: 0,
+      linkedAt: "2026-06-01T10:02:00.000Z",
+    };
+    const link2Continue: DiscussionImplementationLink = {
+      threadId: t1,
+      turn: 2,
+      label: "Neon",
+      member: 1,
+      linkedAt: "2026-06-01T10:03:00.000Z",
+    };
+
+    const steps = [
+      { name: discussionImplStep(3), status: "completed", result: link2Continue },
+      { name: discussionImplStep(1), status: "completed", result: link0Updated },
+      { name: discussionImplStep(0), status: "completed", result: link0 },
+      { name: discussionImplStep(2), status: "completed", result: link1Other },
+      { name: discussionImplStep(4), status: "failed", result: link0 },
+      { name: discussionImplStep(5), status: "completed", result: { bad: true } },
+      { name: "reply-0-0-0", status: "completed", result: "hello" },
+    ];
+
+    expect(nextDiscussionImplementationSeq(steps)).toBe(6);
+    expect(resolveDiscussionImplementations(steps)).toEqual([
+      link0Updated,
+      link1Other,
+      link2Continue,
+    ]);
+    expect(resolveDiscussionImplementationThreads(steps)).toEqual([link1Other, link2Continue]);
+  });
+
+  it("resolves review snapshots for completed review-<turn> steps only", () => {
+    const snap: DiscussionReviewSnapshot = {
+      threadId: ThreadId.make("thread-impl"),
+      targetOid: "c".repeat(40),
+      compareBase: "d".repeat(40),
+      snapshotRef: null,
+      branch: "main",
+      dirty: false,
+      memberSync: { "0": "synced" },
+      createdAt: "2026-06-01T10:05:00.000Z",
+    };
+    const steps = [
+      { name: discussionReviewStep(1), status: "completed", result: snap },
+      { name: discussionReviewStep(2), status: "failed", result: snap },
+      { name: discussionReviewStep(3), status: "completed", result: { invalid: true } },
+    ];
+
+    expect(resolveDiscussionReviewSnapshot(steps, 1)).toEqual(snap);
+    expect(resolveDiscussionReviewSnapshot(steps, 2)).toBeNull();
+    expect(resolveDiscussionReviewSnapshot(steps, 3)).toBeNull();
+    expect(resolveDiscussionReviewSnapshot(steps, 4)).toBeNull();
+  });
+});

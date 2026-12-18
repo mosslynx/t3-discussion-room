@@ -47,6 +47,12 @@ import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import {
+  cleanupDiscussionReviewRefs,
+  discussionMemberBranchName,
+} from "./discussionImplementation.ts";
 import * as WorkflowAgentLinks from "./WorkflowAgentLinks.ts";
 import {
   discussionTranscript,
@@ -95,6 +101,8 @@ const make = Effect.gen(function* () {
   const linked = yield* WorkflowAgentLinks.make;
   const forge = yield* WorkflowForge;
   const threadIssues = yield* ThreadIssueService.ThreadIssueService;
+  const git = yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver);
+  const checkpoints = yield* Effect.serviceOption(CheckpointStore.CheckpointStore);
   const scope = yield* Effect.scope;
   // The step records its turn only once `start` returns, so a slow or down tracker must not
   // hold that up or cost the step its agent.
@@ -291,7 +299,7 @@ const make = Effect.gen(function* () {
       // A generated branch name would also send the question to the project's writing model.
       const workspaceStrategy =
         input.launch?.discussion && workspace?.type === "worktree" && !workspace.branch
-          ? { ...workspace, branch: `discussion-${id.slice(-16)}` }
+          ? { ...workspace, branch: discussionMemberBranchName(id) }
           : (workspace ?? ({ type: "root" } as const));
       const threadId = ThreadId.make(id);
       const launch = {
@@ -533,8 +541,9 @@ const make = Effect.gen(function* () {
       function* (runId, idempotencyKey) {
         // A retry replaces the step's pointer, but every fork retains its original owner.
         // Linked launches cannot create discussion threads. A peer can use the same run id.
-        const owned = yield* sql<{ thread_id: string }>`
-        SELECT thread_id FROM orchestration_v2_projection_threads
+        const owned = yield* sql<{ thread_id: string; project_id: string | null }>`
+        SELECT thread_id, json_extract(payload_json, '$.projectId') AS project_id
+        FROM orchestration_v2_projection_threads
         WHERE deleted_at IS NULL AND json_extract(payload_json, '$.lineage.workflowStep') = 1
           AND json_extract(payload_json, '$.workflowRun.workflow') = ${DISCUSSION_WORKFLOW}
           AND json_extract(payload_json, '$.workflowRun.runId') = ${runId}
@@ -543,6 +552,18 @@ const make = Effect.gen(function* () {
           NodeSqliteClient.readOnly,
           Effect.mapError(failed("Could not find discussion threads")),
         );
+        const projectFromRun = yield* sql<{ project: string | null }>`
+          SELECT json_extract(input_json, '$.project') AS project
+          FROM workflow_runs
+          WHERE run_id = ${runId} AND workflow = ${DISCUSSION_WORKFLOW}
+          LIMIT 1
+        `.pipe(
+          NodeSqliteClient.readOnly,
+          Effect.map((rows) => rows[0]?.project ?? null),
+          Effect.orElseSucceed(() => null),
+        );
+        const projectRef =
+          projectFromRun ?? owned.find((row) => row.project_id)?.project_id ?? null;
         for (const { thread_id } of owned) {
           const threadId = ThreadId.make(thread_id);
           yield* threads
@@ -584,6 +605,26 @@ const make = Effect.gen(function* () {
           Effect.provideContext(files),
           Effect.mapError(failed("Could not remove discussion files")),
         );
+        if (projectRef !== null) {
+          const workspaceRoot = isProjectPath(projectRef)
+            ? projectRef
+            : yield* projects.getById(ProjectId.make(projectRef)).pipe(
+                Effect.provideService(SqlClient.SafeIntegers, false),
+                Effect.map((found) => (Option.isSome(found) ? found.value.workspaceRoot : null)),
+                Effect.orElseSucceed(() => null),
+              );
+          if (workspaceRoot !== null) {
+            yield* cleanupDiscussionReviewRefs(workspaceRoot, runId).pipe(
+              Option.isSome(git)
+                ? Effect.provideService(GitVcsDriver.GitVcsDriver, git.value)
+                : (self) => self,
+              Option.isSome(checkpoints)
+                ? Effect.provideService(CheckpointStore.CheckpointStore, checkpoints.value)
+                : (self) => self,
+              Effect.ignore,
+            );
+          }
+        }
       },
     ),
     retainMaterials: Effect.fn("WorkflowAgentThreads.retainMaterials")(

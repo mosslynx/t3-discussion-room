@@ -1,5 +1,6 @@
 import {
   ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
+  discussionContextRecord,
   formatComposerContextReference,
   toKindScopedComposerContextId,
 } from "@t3tools/shared/composerContextReferences";
@@ -14,8 +15,10 @@ import {
   ProviderInstanceId,
   SourceControlProviderKind,
   ThreadId,
+  discussionImplStep,
   discussionMemberStep,
   discussionProjectTag,
+  type DiscussionImplementationLink,
   type DiscussionMessage,
   type ServerProvider,
   type WorkflowRun,
@@ -27,9 +30,13 @@ import {
   DISCUSSION_MEMBER_ACCENTS,
   DISCUSSION_MEMBER_MENTION_SCHEME,
   MAX_DISCUSSION_DRAFT_QUOTES,
+  MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS,
   annotateDiscussionMemberMentionsMarkdown,
   appendDiscussionDraftQuotes,
+  buildDiscussionImplementationPrompt,
+  buildDiscussionReviewDefaultPrompt,
   buildSidebarDiscussionMenuItems,
+  canUseDiscussionSwarmToggle,
   collectSidebarDiscussions,
   createDiscussionDraftQuote,
   discussionActiveMemberSummaries,
@@ -71,6 +78,7 @@ import {
   discussionVisibleTurnFromRects,
   discussionWorkLabel,
   findDiscussionMemberMentions,
+  findDiscussionSourceFromMessages,
   formatDiscussionMemberMentionHref,
   formatDiscussionQueuedScope,
   formatDiscussionQuotedSourcesQuestion,
@@ -85,6 +93,8 @@ import {
   parseDiscussionSearchParam,
   partitionSidebarDiscussionGroups,
   removeDiscussionDraftQuote,
+  resolveDiscussionLinkableImplementations,
+  resolveDiscussionReviewStagedState,
   resolveDiscussionSummaryAttribution,
   resolveNewDiscussionProjects,
   searchSidebarDiscussions,
@@ -94,6 +104,7 @@ import {
   sidebarDiscussionKey,
   toggleDiscussionModel,
   visibleArchivedSidebarDiscussions,
+  type DiscussionImplementationThreadShell,
 } from "./discussion.ts";
 import type { EnvironmentProject } from "./state/models.ts";
 
@@ -1478,5 +1489,274 @@ describe("client-runtime discussion logic", () => {
     expect(discussionTurnTimestamp(2, stepMap, runStartedAt)).toBe("2026-06-01T10:13:00.000Z");
     expect(discussionTurnTimestamp(3, steps, runStartedAt)).toBeNull();
     expect(discussionTurnTimestamp(3, stepMap, runStartedAt)).toBeNull();
+  });
+
+  it("builds discussion implementation prompts with strict /swarm gating, summary inlining, and continue delta semantics", () => {
+    const discussionRef = { environmentId: ENV_LOCAL, runId: "run-disc-1" };
+    const discussionTitle = "WAL persistence plan";
+    const expectedRecord = discussionContextRecord(discussionRef, discussionTitle);
+    const expectedRef = formatComposerContextReference(expectedRecord);
+
+    expect(canUseDiscussionSwarmToggle(ProviderDriverKind.make("antigravity"), "new")).toBe(true);
+    expect(canUseDiscussionSwarmToggle(ProviderDriverKind.make("antigravity"), "continue")).toBe(
+      false,
+    );
+    expect(canUseDiscussionSwarmToggle(ProviderDriverKind.make("codex"), "new")).toBe(false);
+    expect(canUseDiscussionSwarmToggle(null, "new")).toBe(false);
+
+    // Antigravity + new + useSwarm=true puts /swarm at index 0, inlines summary, and attaches DiscussionContextRecord.
+    const agySwarm = buildDiscussionImplementationPrompt({
+      mode: "new",
+      brief: "  Implement Slice 2  ",
+      summaryMarkdown: "### Summary\nUse WAL mode.",
+      discussionRef,
+      discussionTitle,
+      driverKind: ProviderDriverKind.make("antigravity"),
+      useSwarm: true,
+    });
+    expect(agySwarm.usedSwarm).toBe(true);
+    expect(agySwarm.text.startsWith("/swarm Implement Slice 2")).toBe(true);
+    expect(agySwarm.text).toContain("### Summary\nUse WAL mode.");
+    expect(agySwarm.text.endsWith(expectedRef)).toBe(true);
+    expect(agySwarm.context).toEqual({ version: 1, records: [expectedRecord] });
+
+    // Oversized summary is truncated cleanly <= 6 KB while keeping /swarm at index 0 and ref at end.
+    const hugeSummary = "x".repeat(MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS + 500);
+    const truncated = buildDiscussionImplementationPrompt({
+      mode: "new",
+      brief: "",
+      summaryMarkdown: hugeSummary,
+      discussionRef,
+      discussionTitle,
+      driverKind: ProviderDriverKind.make("antigravity"),
+      useSwarm: true,
+    });
+    expect(truncated.text.startsWith("/swarm ")).toBe(true);
+    expect(truncated.text).toContain("...[truncated]");
+    expect(truncated.text.length).toBeLessThanOrEqual(
+      "/swarm ".length +
+        MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS +
+        "\n\n".length +
+        expectedRef.length,
+    );
+
+    // Non-antigravity hard-strips leading /swarm even if passed in brief or useSwarm=true.
+    const codexNew = buildDiscussionImplementationPrompt({
+      mode: "new",
+      brief: " /swarm /SWARM Implement with Codex ",
+      summaryMarkdown: "### Consensus\nKeep it small.",
+      discussionRef,
+      discussionTitle,
+      driverKind: ProviderDriverKind.make("codex"),
+      useSwarm: true,
+    });
+    expect(codexNew.usedSwarm).toBe(false);
+    expect(codexNew.text.startsWith("Implement with Codex")).toBe(true);
+    expect(codexNew.text).not.toContain("/swarm");
+    expect(codexNew.text).not.toContain("/SWARM");
+    expect(codexNew.context?.records).toEqual([expectedRecord]);
+
+    // Does not duplicate summary or discussion ref when brief already contains them.
+    const alreadyIncluded = buildDiscussionImplementationPrompt({
+      mode: "new",
+      brief: `Plan:\n### Consensus\nKeep it small.\n\n${expectedRef}`,
+      summaryMarkdown: "### Consensus\nKeep it small.",
+      discussionRef,
+      discussionTitle,
+      driverKind: ProviderDriverKind.make("antigravity"),
+      useSwarm: false,
+    });
+    expect(alreadyIncluded.text.split("### Consensus").length - 1).toBe(1);
+    expect(alreadyIncluded.text.split(expectedRef).length - 1).toBe(1);
+
+    // Continue mode sends ONLY feedback delta without /swarm or duplicate DiscussionContextRecord.
+    const continued = buildDiscussionImplementationPrompt({
+      mode: "continue",
+      brief: "/swarm Fix the race in review-1",
+      summaryMarkdown: "### Consensus\nKeep it small.",
+      discussionRef,
+      discussionTitle,
+      driverKind: ProviderDriverKind.make("antigravity"),
+      useSwarm: true,
+    });
+    expect(continued).toEqual({
+      text: "Fix the race in review-1",
+      context: undefined,
+      records: [],
+      usedSwarm: false,
+    });
+  });
+
+  it("resolves linkable implementations, Step C staged review state, and 0-RTT discussion source from messages", () => {
+    const tLive = ThreadId.make("impl-live");
+    const tArchived = ThreadId.make("impl-archived");
+    const tSettled = ThreadId.make("impl-settled");
+    const tRunning = ThreadId.make("impl-running");
+    const tDeleted = ThreadId.make("impl-deleted");
+
+    const makeImplShell = (
+      id: ThreadId,
+      overrides: Partial<DiscussionImplementationThreadShell> = {},
+    ): DiscussionImplementationThreadShell => ({
+      id,
+      title: `Impl ${id}`,
+      branch: `feat/${id}`,
+      worktreePath: `/worktrees/${id}`,
+      deletedAt: null,
+      archivedAt: null,
+      settledOverride: null,
+      settledAt: null,
+      runtime: {
+        status: "idle",
+        activeRunId: null,
+        providerInstanceId: agy.instanceId,
+        providerName: "AGY",
+        lastError: null,
+      },
+      latestRun: { status: "completed" },
+      hasPendingApprovals: false,
+      hasPendingUserInput: false,
+      ...overrides,
+    });
+
+    const links: DiscussionImplementationLink[] = [
+      {
+        threadId: tDeleted,
+        turn: 0,
+        label: "AGY",
+        member: 1,
+        linkedAt: "2026-06-01T10:00:00.000Z",
+      },
+      {
+        threadId: tArchived,
+        turn: 0,
+        label: "AGY",
+        member: 1,
+        linkedAt: "2026-06-01T10:01:00.000Z",
+      },
+      {
+        threadId: tSettled,
+        turn: 0,
+        label: "AGY",
+        member: 1,
+        linkedAt: "2026-06-01T10:02:00.000Z",
+      },
+      { threadId: tLive, turn: 0, label: "AGY", member: 1, linkedAt: "2026-06-01T10:03:00.000Z" },
+      { threadId: tLive, turn: 1, label: "AGY", member: 1, linkedAt: "2026-06-01T10:04:00.000Z" },
+      {
+        threadId: tRunning,
+        turn: 1,
+        label: "Codex",
+        member: 0,
+        linkedAt: "2026-06-01T10:05:00.000Z",
+      },
+    ];
+    const steps: WorkflowStep[] = links.map((link, index) =>
+      makeStep(discussionImplStep(index), null, link, { kind: "step" }),
+    );
+    const threadsById = new Map<ThreadId, DiscussionImplementationThreadShell>([
+      [tDeleted, makeImplShell(tDeleted, { deletedAt: "2026-06-01T10:10:00.000Z" })],
+      [tArchived, makeImplShell(tArchived, { archivedAt: "2026-06-01T10:10:00.000Z" })],
+      [tSettled, makeImplShell(tSettled, { settledAt: "2026-06-01T10:10:00.000Z" })],
+      [tLive, makeImplShell(tLive)],
+      [
+        tRunning,
+        makeImplShell(tRunning, {
+          runtime: {
+            status: "running",
+            activeRunId: null,
+            providerInstanceId: codex.instanceId,
+            providerName: "Codex",
+            lastError: null,
+          },
+          hasPendingApprovals: true,
+        }),
+      ],
+    ]);
+
+    const resolved = resolveDiscussionLinkableImplementations({ steps, threadsById });
+    expect(resolved.continueCandidates.map((item) => item.link.threadId)).toEqual([
+      tLive,
+      tRunning,
+    ]);
+    expect(resolved.defaultContinueTarget?.link.threadId).toBe(tRunning);
+    expect(resolved.defaultContinueTarget?.status).toBe("needs_approval");
+    expect(resolved.byTurn.get(0)?.map((item) => item.link.threadId)).toEqual([
+      tDeleted,
+      tArchived,
+      tSettled,
+      tLive,
+    ]);
+    expect(resolved.byTurn.get(1)?.map((item) => item.link.threadId)).toEqual([tLive, tRunning]);
+
+    // Guard #3: explicit preferredMember=1 routes to AGY's live thread, and preferredMember=2 falls back to New (null).
+    expect(
+      resolveDiscussionLinkableImplementations({ steps, threadsById, preferredMember: 1 })
+        .defaultContinueTarget?.link.threadId,
+    ).toBe(tLive);
+    expect(
+      resolveDiscussionLinkableImplementations({ steps, threadsById, preferredMember: 2 })
+        .defaultContinueTarget,
+    ).toBeNull();
+
+    // Step C staged review preserves existing draft, detects dirty root workspace & ended discussion.
+    const defaultPrompt = buildDiscussionReviewDefaultPrompt({
+      implementerLabel: "Neon",
+      branch: "feat/loop",
+      dirty: true,
+    });
+    expect(defaultPrompt).toContain("Neon's implementation");
+    expect(defaultPrompt).toContain("feat/loop (including uncommitted changes)");
+
+    const stagedWithDraft = resolveDiscussionReviewStagedState({
+      thread: makeImplShell(tLive, { worktreePath: null }),
+      existingDraft: "Focus on lock contention",
+      discussionEnded: true,
+      dirty: true,
+      implementerLabel: "Neon",
+    })!;
+    expect(stagedWithDraft.preservedExistingDraft).toBe(true);
+    expect(stagedWithDraft.nextDraft).toBe("Focus on lock contention");
+    expect(stagedWithDraft.isDirtyRootWorkspace).toBe(true);
+    expect(stagedWithDraft.requiresReopen).toBe(true);
+    expect(stagedWithDraft.reviewTarget).toEqual({ threadId: tLive });
+
+    const stagedEmptyDraft = resolveDiscussionReviewStagedState({
+      thread: makeImplShell(tLive),
+      existingDraft: "   ",
+      discussionEnded: false,
+      dirty: false,
+      implementerLabel: "Neon",
+    })!;
+    expect(stagedEmptyDraft.preservedExistingDraft).toBe(false);
+    expect(stagedEmptyDraft.nextDraft).toContain("Neon's implementation");
+    expect(stagedEmptyDraft.isDirtyRootWorkspace).toBe(false);
+    expect(
+      resolveDiscussionReviewStagedState({
+        thread: threadsById.get(tDeleted)!,
+        existingDraft: "",
+        discussionEnded: false,
+      }),
+    ).toBeNull();
+
+    // 0-RTT Impl Thread -> Discussion source lookup from messages.
+    const discRecord = discussionContextRecord(
+      { environmentId: ENV_LOCAL, runId: "run-disc-42" },
+      "Cache architecture",
+    );
+    expect(
+      findDiscussionSourceFromMessages([
+        { role: "assistant", context: { records: [discRecord] } },
+        { role: "user", context: { records: [discRecord] } },
+      ]),
+    ).toEqual({
+      environmentId: ENV_LOCAL,
+      runId: "run-disc-42",
+      title: "Cache architecture",
+      record: discRecord,
+    });
+    expect(
+      findDiscussionSourceFromMessages([{ role: "user", context: { records: [] } }]),
+    ).toBeNull();
   });
 });

@@ -35,6 +35,8 @@ import {
   DISCUSSION_WORKFLOW,
   type DiscussionAction,
   discussionAudienceOf,
+  type DiscussionImplementationLink,
+  discussionImplStep,
   DiscussionInput,
   type DiscussionMaterials,
   type DiscussionMemberChange,
@@ -44,6 +46,8 @@ import {
   discussionSummaryConfigStep,
   discussionSummaryStep,
   isDiscussionArchived,
+  nextDiscussionImplementationSeq,
+  resolveDiscussionImplementations,
   resolveDiscussionRoster,
   type PullRequestListCursors,
   type WorkflowRunProgress,
@@ -52,6 +56,9 @@ import {
 } from "@t3tools/contracts";
 
 import { checkOutput, rejectionText } from "../orchestration-v2/runOutput.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import { validateDiscussionImplementationThread } from "./discussionImplementation.ts";
 import { discussionMessageProblem, discussionStopKey } from "./discussionMessage.ts";
 import {
   discussionSummaryAgent,
@@ -188,6 +195,18 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   const messages = yield* Effect.serviceOption(MessageStorage.MessageStorage);
   const sharding = yield* Effect.serviceOption(Sharding.Sharding);
   const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  const threadManagement = yield* Effect.serviceOption(ThreadManagement.ThreadManagementService);
+  const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
+  const provideDiscussionImplServices = <A, E>(effect: Effect.Effect<A, E>) =>
+    effect.pipe(
+      Option.isSome(threadManagement)
+        ? Effect.provideService(ThreadManagement.ThreadManagementService, threadManagement.value)
+        : (self) => self,
+      Option.isSome(projectService)
+        ? Effect.provideService(ProjectService.ProjectService, projectService.value)
+        : (self) => self,
+      Effect.provideService(SqlClient.SafeIntegers, false),
+    );
   // The engine reads its own tables as BigInts. The rest of the server's queries must not.
   const plain =
     <Args extends ReadonlyArray<unknown>, A, E>(call: (...args: Args) => Effect.Effect<A, E>) =>
@@ -1792,6 +1811,15 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       roster.removedMembers,
     );
     if (problem) return yield* new WorkflowInputError({ problem });
+    if (stamped.reviewTarget !== undefined) {
+      yield* validateDiscussionImplementationThread({
+        discussionProject: first.project,
+        threadId: stamped.reviewTarget.threadId,
+      }).pipe(
+        provideDiscussionImplServices,
+        Effect.mapError((error) => new WorkflowInputError({ problem: error.reason })),
+      );
+    }
     const waiting = yield* store.waitAt(address);
     if (!waiting && !(yield* store.discussionCanQueue(runId, turn)))
       return yield* new WorkflowInputError({
@@ -1955,6 +1983,40 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       if (action._tag === "send") {
         const id = WorkflowStore.jsonText(["discussion", runId, turn, action.id]);
         yield* sendDiscussion(runId, turn, input, action.message, { id }, action.interrupt);
+        return;
+      }
+      if (action._tag === "linkImplementation") {
+        yield* validateDiscussionImplementationThread({
+          discussionProject: input.project,
+          threadId: action.threadId,
+        }).pipe(
+          provideDiscussionImplServices,
+          Effect.mapError((error) => new WorkflowInputError({ problem: error.reason })),
+        );
+        const implSteps = yield* store.steps(runId);
+        const existing = resolveDiscussionImplementations(
+          implSteps
+            .filter((step) => step.name.startsWith("impl-"))
+            .map(({ name, status, result_json }) => ({
+              name,
+              status,
+              result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
+            })),
+        );
+        if (
+          existing.some((item) => item.threadId === action.threadId && item.turn === action.turn)
+        ) {
+          return;
+        }
+        const nextStepSeq = nextDiscussionImplementationSeq(implSteps);
+        const implLink: DiscussionImplementationLink = {
+          threadId: action.threadId,
+          turn: action.turn,
+          ...(action.label === undefined ? {} : { label: action.label }),
+          ...(action.member === undefined ? {} : { member: action.member }),
+          linkedAt: DateTime.formatIso(yield* DateTime.now),
+        };
+        yield* store.recordDiscussionChange(runId, discussionImplStep(nextStepSeq), implLink);
         return;
       }
       const steps = yield* store.steps(runId);

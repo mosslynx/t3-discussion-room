@@ -19,11 +19,17 @@ import {
   discussionSummaryStep,
   isDiscussionArchived,
   isDiscussionPinned,
+  resolveDiscussionImplementationThreads,
+  resolveDiscussionImplementations,
   resolveDiscussionRoster,
   type ComposerContextRecord,
   type ContextMenuItem,
+  type DiscussionContextRecord,
+  type DiscussionImplementationLink,
   type DiscussionInput,
+  type DiscussionReviewTarget,
   type ModelSelection,
+  type OrchestrationMessageContext,
   type ProviderDriverKind,
   type ProviderInstanceId,
   type ResponseContextRecord,
@@ -38,9 +44,12 @@ import {
 import { renderCodexDirectivesForCopy } from "@t3tools/shared/codexMarkdownDirectives";
 import {
   collectComposerContextReferences,
+  discussionContextRecord,
+  formatComposerContextReference,
   isAttachmentOnlyBootstrapPrompt,
   replaceComposerContextReferences,
 } from "@t3tools/shared/composerContextReferences";
+import type { DiscussionLinkRef } from "@t3tools/shared/discussionLinks";
 import { composerFileLinksToPlainText } from "@t3tools/shared/composerInlineTokens";
 import { parseSideChatCommand } from "@t3tools/shared/composerTrigger";
 import {
@@ -57,7 +66,12 @@ import { countThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
 import { isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
 
 import { scopeProjectRef } from "./environment/scoped.ts";
-import type { EnvironmentProject } from "./state/models.ts";
+import {
+  threadRuntimeIsActive,
+  type EnvironmentProject,
+  type ThreadRunSummary,
+  type ThreadStructureRuntime,
+} from "./state/models.ts";
 import { SCRATCH_PROJECT_TITLE } from "./state/projectGrouping.ts";
 import { isScratchProject } from "./state/projects.ts";
 import { workflowAnswer } from "./workflows.ts";
@@ -5305,4 +5319,380 @@ export function annotateDiscussionMemberMentionsMarkdown(
     cursor = match.end;
   }
   return out + markdown.slice(cursor);
+}
+
+export const MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS = 6_000;
+const DISCUSSION_SUMMARY_TRUNCATION_SUFFIX = "\n...[truncated]";
+const LEADING_SWARM_COMMAND = /^\s*\/swarm(?:\s+|$)/i;
+
+export type DiscussionImplementationMode = "new" | "continue";
+
+export function canUseDiscussionSwarmToggle(
+  driverKind: ProviderDriverKind | string | null | undefined,
+  mode: DiscussionImplementationMode,
+): boolean {
+  return driverKind === "antigravity" && mode === "new";
+}
+
+export function stripLeadingDiscussionSwarmCommand(text: string): string {
+  let rest = text;
+  while (LEADING_SWARM_COMMAND.test(rest)) {
+    rest = rest.replace(LEADING_SWARM_COMMAND, "");
+  }
+  return rest;
+}
+
+function truncateDiscussionImplementationSummary(summary: string): string {
+  if (summary.length <= MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS) return summary;
+  let end =
+    MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS - DISCUSSION_SUMMARY_TRUNCATION_SUFFIX.length;
+  const prevCode = summary.charCodeAt(end - 1);
+  if (end > 0 && prevCode >= 0xd800 && prevCode <= 0xdbff) {
+    end -= 1;
+  }
+  return `${summary.slice(0, end).trimEnd()}${DISCUSSION_SUMMARY_TRUNCATION_SUFFIX}`;
+}
+
+export interface BuildDiscussionImplementationPromptInput {
+  readonly mode: DiscussionImplementationMode;
+  readonly brief: string;
+  readonly summaryMarkdown?: string | null | undefined;
+  readonly discussionRef: DiscussionLinkRef;
+  readonly discussionTitle: string;
+  readonly driverKind: ProviderDriverKind | string | null | undefined;
+  readonly useSwarm?: boolean | undefined;
+}
+
+export interface BuiltDiscussionImplementationPrompt {
+  readonly text: string;
+  readonly context: OrchestrationMessageContext | undefined;
+  readonly records: ReadonlyArray<DiscussionContextRecord>;
+  readonly usedSwarm: boolean;
+}
+
+export function buildDiscussionImplementationPrompt(
+  input: BuildDiscussionImplementationPromptInput,
+): BuiltDiscussionImplementationPrompt {
+  const cleanedBrief = stripLeadingDiscussionSwarmCommand(input.brief).trim();
+  const usedSwarm =
+    canUseDiscussionSwarmToggle(input.driverKind, input.mode) && input.useSwarm === true;
+
+  if (input.mode === "continue") {
+    return {
+      text: cleanedBrief,
+      context: undefined,
+      records: [],
+      usedSwarm: false,
+    };
+  }
+
+  const record = discussionContextRecord(input.discussionRef, input.discussionTitle);
+  const refToken = formatComposerContextReference(record);
+  const rawSummary = input.summaryMarkdown?.trim() ?? "";
+  const truncatedSummary = rawSummary ? truncateDiscussionImplementationSummary(rawSummary) : "";
+  const alreadyIncludesSummary =
+    truncatedSummary.length > 0 &&
+    (cleanedBrief.includes(truncatedSummary) || cleanedBrief.includes(rawSummary));
+
+  const parts: string[] = [];
+  if (cleanedBrief.length > 0) parts.push(cleanedBrief);
+  if (truncatedSummary.length > 0 && !alreadyIncludesSummary) parts.push(truncatedSummary);
+
+  const combined = parts.join("\n\n");
+  const alreadyHasDiscussionRef = collectComposerContextReferences(combined).some(
+    (occurrence) => occurrence.kind === "discussion" && occurrence.contextId === record.contextId,
+  );
+  if (!alreadyHasDiscussionRef) parts.push(refToken);
+
+  const body = parts.join("\n\n");
+  const text = usedSwarm ? (body ? `/swarm ${body}` : "/swarm") : body;
+  return {
+    text,
+    context: { version: 1, records: [record] },
+    records: [record],
+    usedSwarm,
+  };
+}
+
+export interface BuildDiscussionReviewDefaultPromptInput {
+  readonly implementerLabel?: string | null | undefined;
+  readonly branch?: string | null | undefined;
+  readonly dirty?: boolean | undefined;
+}
+
+export function buildDiscussionReviewDefaultPrompt(
+  input: BuildDiscussionReviewDefaultPromptInput,
+  resolve: M = mSource,
+): string {
+  const implementer = input.implementerLabel?.trim();
+  const branch = input.branch?.trim();
+  if (implementer && branch) {
+    return input.dirty
+      ? resolve(
+          msg`Review ${{ implementer }}'s implementation on ${{ branch }} (including uncommitted changes). Check correctness, edge cases, regressions, and alignment with our discussion.`,
+        )
+      : resolve(
+          msg`Review ${{ implementer }}'s implementation on ${{ branch }}. Check correctness, edge cases, regressions, and alignment with our discussion.`,
+        );
+  }
+  if (implementer) {
+    return input.dirty
+      ? resolve(
+          msg`Review ${{ implementer }}'s implementation (including uncommitted changes). Check correctness, edge cases, regressions, and alignment with our discussion.`,
+        )
+      : resolve(
+          msg`Review ${{ implementer }}'s implementation. Check correctness, edge cases, regressions, and alignment with our discussion.`,
+        );
+  }
+  if (branch) {
+    return input.dirty
+      ? resolve(
+          msg`Review the implementation on ${{ branch }} (including uncommitted changes). Check correctness, edge cases, regressions, and alignment with our discussion.`,
+        )
+      : resolve(
+          msg`Review the implementation on ${{ branch }}. Check correctness, edge cases, regressions, and alignment with our discussion.`,
+        );
+  }
+  return input.dirty
+    ? resolve(
+        msg(
+          "Review the implementation (including uncommitted changes). Check correctness, edge cases, regressions, and alignment with our discussion.",
+        ),
+      )
+    : resolve(
+        msg(
+          "Review the implementation. Check correctness, edge cases, regressions, and alignment with our discussion.",
+        ),
+      );
+}
+
+export type DiscussionImplementationThreadStatus =
+  | "implementing"
+  | "needs_approval"
+  | "failed"
+  | "ready"
+  | "unavailable";
+
+export interface DiscussionImplementationThreadShell {
+  readonly id: ThreadId;
+  readonly title: string;
+  readonly branch: string | null;
+  readonly worktreePath: string | null;
+  readonly deletedAt: string | null;
+  readonly archivedAt: string | null;
+  readonly settledOverride: "settled" | "active" | null;
+  readonly settledAt: string | null;
+  readonly runtime: ThreadStructureRuntime | null;
+  readonly latestRun?: Pick<ThreadRunSummary, "status"> | null | undefined;
+  readonly hasPendingApprovals?: boolean | undefined;
+  readonly hasPendingUserInput?: boolean | undefined;
+}
+
+export interface DiscussionLinkableImplementation {
+  readonly link: DiscussionImplementationLink;
+  readonly thread: DiscussionImplementationThreadShell | null;
+  readonly status: DiscussionImplementationThreadStatus;
+  readonly isLive: boolean;
+  readonly isRunning: boolean;
+  readonly isSettled: boolean;
+  readonly canContinue: boolean;
+  readonly canReview: boolean;
+}
+
+export interface ResolveDiscussionLinkableImplementationsInput {
+  readonly steps: ReadonlyArray<Pick<WorkflowStep, "name" | "status" | "result">>;
+  readonly threadsById: ReadonlyMap<ThreadId, DiscussionImplementationThreadShell>;
+  readonly preferredMember?: number | null | undefined;
+}
+
+export interface ResolvedDiscussionLinkableImplementations {
+  readonly implementations: ReadonlyArray<DiscussionLinkableImplementation>;
+  readonly continueCandidates: ReadonlyArray<DiscussionLinkableImplementation>;
+  readonly defaultContinueTarget: DiscussionLinkableImplementation | null;
+  readonly byTurn: ReadonlyMap<number, ReadonlyArray<DiscussionLinkableImplementation>>;
+}
+
+function isImplementationThreadSettled(thread: DiscussionImplementationThreadShell): boolean {
+  return (
+    thread.settledOverride === "settled" ||
+    (thread.settledOverride !== "active" && thread.settledAt !== null)
+  );
+}
+
+function describeDiscussionImplementation(
+  link: DiscussionImplementationLink,
+  thread: DiscussionImplementationThreadShell | null,
+): DiscussionLinkableImplementation {
+  const isSettled = thread !== null && isImplementationThreadSettled(thread);
+  const isDeleted = thread === null || thread.deletedAt !== null;
+  const isArchived = thread !== null && thread.archivedAt !== null;
+  const isLive = !isDeleted && !isArchived && !isSettled;
+  const isRunning = !isDeleted && threadRuntimeIsActive(thread.runtime);
+  const needsApproval =
+    !isDeleted && (thread.hasPendingApprovals === true || thread.hasPendingUserInput === true);
+  const isFailed =
+    !isDeleted &&
+    !isRunning &&
+    (thread.runtime?.status === "failed" || thread.latestRun?.status === "failed");
+
+  let status: DiscussionImplementationThreadStatus;
+  if (isDeleted) {
+    status = "unavailable";
+  } else if (needsApproval) {
+    status = "needs_approval";
+  } else if (isRunning) {
+    status = "implementing";
+  } else if (isFailed) {
+    status = "failed";
+  } else {
+    status = "ready";
+  }
+
+  return {
+    link,
+    thread,
+    status,
+    isLive,
+    isRunning,
+    isSettled,
+    canContinue: isLive,
+    canReview: !isDeleted,
+  };
+}
+
+export function resolveDiscussionLinkableImplementations(
+  input: ResolveDiscussionLinkableImplementationsInput,
+): ResolvedDiscussionLinkableImplementations {
+  const allLinks = resolveDiscussionImplementations(input.steps);
+  const uniqueLinks = resolveDiscussionImplementationThreads(input.steps);
+
+  const implementations = uniqueLinks.map((link) =>
+    describeDiscussionImplementation(link, input.threadsById.get(link.threadId) ?? null),
+  );
+  const continueCandidates = implementations.filter((item) => item.canContinue);
+
+  let defaultContinueTarget: DiscussionLinkableImplementation | null = null;
+  for (let index = continueCandidates.length - 1; index >= 0; index -= 1) {
+    const candidate = continueCandidates[index]!;
+    if (
+      input.preferredMember !== undefined &&
+      input.preferredMember !== null &&
+      candidate.link.member !== input.preferredMember
+    ) {
+      continue;
+    }
+    defaultContinueTarget = candidate;
+    break;
+  }
+
+  const byTurn = new Map<number, DiscussionLinkableImplementation[]>();
+  for (const link of allLinks) {
+    const described = describeDiscussionImplementation(
+      link,
+      input.threadsById.get(link.threadId) ?? null,
+    );
+    const list = byTurn.get(link.turn);
+    if (list) list.push(described);
+    else byTurn.set(link.turn, [described]);
+  }
+
+  return {
+    implementations,
+    continueCandidates,
+    defaultContinueTarget,
+    byTurn,
+  };
+}
+
+export interface ResolveDiscussionReviewStagedStateInput {
+  readonly thread: DiscussionImplementationThreadShell | null;
+  readonly link?: DiscussionImplementationLink | null | undefined;
+  readonly existingDraft: string;
+  readonly discussionEnded: boolean;
+  readonly dirty?: boolean | undefined;
+  readonly implementerLabel?: string | null | undefined;
+}
+
+export interface DiscussionReviewStagedState {
+  readonly threadId: ThreadId;
+  readonly title: string;
+  readonly branch: string | null;
+  readonly isRootWorkspace: boolean;
+  readonly dirty: boolean;
+  readonly isDirtyRootWorkspace: boolean;
+  readonly isRunning: boolean;
+  readonly requiresReopen: boolean;
+  readonly nextDraft: string;
+  readonly preservedExistingDraft: boolean;
+  readonly reviewTarget: DiscussionReviewTarget;
+}
+
+export function resolveDiscussionReviewStagedState(
+  input: ResolveDiscussionReviewStagedStateInput,
+): DiscussionReviewStagedState | null {
+  if (input.thread === null || input.thread.deletedAt !== null) return null;
+  const isRootWorkspace = input.thread.worktreePath === null;
+  const dirty = input.dirty === true;
+  const preservedExistingDraft = input.existingDraft.trim().length > 0;
+  const nextDraft = preservedExistingDraft
+    ? input.existingDraft
+    : buildDiscussionReviewDefaultPrompt({
+        implementerLabel: input.implementerLabel ?? input.link?.label,
+        branch: input.thread.branch,
+        dirty,
+      });
+
+  return {
+    threadId: input.thread.id,
+    title: input.thread.title,
+    branch: input.thread.branch,
+    isRootWorkspace,
+    dirty,
+    isDirtyRootWorkspace: isRootWorkspace && dirty,
+    isRunning: threadRuntimeIsActive(input.thread.runtime),
+    requiresReopen: input.discussionEnded,
+    nextDraft,
+    preservedExistingDraft,
+    reviewTarget: { threadId: input.thread.id },
+  };
+}
+
+export interface DiscussionSourceFromMessages {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly title: string;
+  readonly record: DiscussionContextRecord;
+}
+
+function isDiscussionContextRecord(
+  record: ComposerContextRecord,
+): record is DiscussionContextRecord {
+  return record.kind === "discussion" && "runId" in record && "environmentId" in record;
+}
+
+export function findDiscussionSourceFromMessages(
+  messages: ReadonlyArray<{
+    readonly role: string;
+    readonly context?:
+      | { readonly records: ReadonlyArray<ComposerContextRecord> }
+      | null
+      | undefined;
+  }>,
+): DiscussionSourceFromMessages | null {
+  for (const message of messages) {
+    if (message.role !== "user") continue;
+    const records = message.context?.records;
+    if (!records?.length) continue;
+    for (const record of records) {
+      if (isDiscussionContextRecord(record)) {
+        return {
+          environmentId: record.environmentId,
+          runId: record.runId,
+          title: record.title,
+          record,
+        };
+      }
+    }
+  }
+  return null;
 }
