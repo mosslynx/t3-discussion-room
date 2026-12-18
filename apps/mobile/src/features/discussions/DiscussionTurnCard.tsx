@@ -1,16 +1,12 @@
-import { useAtomValue } from "@effect/atom-react";
 import {
   discussionPlainSummary,
   discussionReplyTo,
   discussionStepEnvironmentId,
-  discussionStreamText,
   discussionTurnSummary,
   isDiscussionTurnRunning,
 } from "@t3tools/client-runtime/discussion";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   DISCUSSION_PASS,
-  ThreadId,
   type DiscussionInput,
   type EnvironmentId,
   type ModelSelection,
@@ -20,8 +16,7 @@ import {
 } from "@t3tools/contracts";
 import type { MenuAction } from "@react-native-menu/menu";
 import * as Haptics from "expo-haptics";
-import { T, useGT, useMessages } from "gt-react-native";
-import { useState } from "react";
+import { T, useGT } from "gt-react-native";
 import { Pressable, ScrollView, View } from "react-native";
 
 import { ProviderIcon } from "../../components/ProviderIcon";
@@ -34,16 +29,12 @@ import { cn } from "../../lib/cn";
 import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
 import { tryOpenWebLink } from "../../lib/openExternalUrl";
 import { SelectableMarkdownText } from "../../native/SelectableMarkdownText";
-import { environmentThreadDetails } from "../../state/threads";
 import { useMarkdownPreviewStyles } from "../files/FileMarkdownPreview";
 import {
   buildRoundMemberJumpItems,
-  discussionContinuationTurnItems,
   discussionReplyRowKey,
   discussionSummaryCandidateMembers,
   discussionSummaryRowKey,
-  expandRestartContinuationRunIds,
-  extractMemberWorkLogEntries,
   isVisibleDiscussionReply,
   modelDisplayLabel,
   providerForInstance,
@@ -53,179 +44,9 @@ import {
   type DiscussionRoundMemberStatus,
   type DiscussionTurn,
 } from "./discussionHelpers";
+import { DiscussionMemberActivity } from "./DiscussionMemberActivity";
 import { DiscussionMemberRequests } from "./DiscussionMemberRequests";
 import { DiscussionSummaryCard } from "./DiscussionSummaryCard";
-
-function StreamingAssistantText(props: {
-  readonly environmentId: EnvironmentId;
-  readonly threadId: string;
-  readonly itemId: string;
-}) {
-  const markdownStyles = useMarkdownPreviewStyles();
-  const ref = scopeThreadRef(props.environmentId, ThreadId.make(props.threadId));
-  const rawText = useAtomValue(
-    environmentThreadDetails.assistantMessageTextAtom(ref, props.itemId),
-  );
-  const text = discussionStreamText(rawText ?? "");
-  if (!text) return null;
-  return (
-    <SelectableMarkdownText
-      markdown={text}
-      textStyle={markdownStyles.nativeTextStyle}
-      onLinkPress={(href) => void tryOpenWebLink(href)}
-    />
-  );
-}
-
-function LiveMemberTurnBody(props: {
-  readonly environmentId: EnvironmentId;
-  readonly runId: string;
-  readonly threadId: string;
-  readonly turnId: string;
-  readonly isLatestTurnForThread: boolean;
-  readonly memberName: string;
-  readonly running: boolean;
-}) {
-  const gt = useGT();
-  const m = useMessages();
-  const [activityExpanded, setActivityExpanded] = useState(false);
-  const ref = scopeThreadRef(props.environmentId, ThreadId.make(props.threadId));
-  const quietThread = useAtomValue(environmentThreadDetails.quietThreadAtom(ref));
-  const rows = useAtomValue(environmentThreadDetails.quietVisibleTurnItemsAtom(ref));
-  const error = useAtomValue(environmentThreadDetails.errorAtom(ref));
-
-  const projection = quietThread?.projection;
-  const cwd = projection?.thread.worktreePath ?? undefined;
-
-  if (
-    !projection ||
-    projection.thread.id !== props.threadId ||
-    !projection.thread.workflowRun?.discussion ||
-    projection.thread.workflowRun.runId !== props.runId
-  ) {
-    return (
-      <View className="gap-1.5 py-1">
-        {error ? (
-          <Text accessibilityRole="alert" className="text-sm text-danger-foreground">
-            {error}
-          </Text>
-        ) : (
-          <View className="flex-row items-center gap-2">
-            <AppActivityIndicator colorClassName="accent-foreground-muted" />
-            <Text className="text-sm text-foreground-muted">
-              {props.running ? gt`Waiting for reply…` : gt`Loading…`}
-            </Text>
-          </View>
-        )}
-      </View>
-    );
-  }
-
-  const matchedTurnIds = expandRestartContinuationRunIds(props.turnId, projection.runs);
-  const scopedItems = discussionContinuationTurnItems(rows, props.threadId, matchedTurnIds);
-  const assistantMessages = scopedItems.flatMap(({ item }) =>
-    item.type === "assistant_message" ? [item] : [],
-  );
-  const workEntries = extractMemberWorkLogEntries({
-    rows,
-    threadId: props.threadId,
-    turnId: props.turnId,
-    turnIds: matchedTurnIds,
-    cwd,
-    resolve: m,
-  });
-  const latestWork =
-    workEntries.findLast((entry) => entry.inProgress) ?? workEntries.at(-1) ?? null;
-
-  return (
-    <View className="gap-2">
-      {error ? (
-        <Text accessibilityRole="alert" className="text-sm text-danger-foreground">
-          {error}
-        </Text>
-      ) : null}
-
-      <DiscussionMemberRequests
-        environmentId={props.environmentId}
-        threadId={props.threadId}
-        turnId={props.turnId}
-        isLatestTurnForThread={props.isLatestTurnForThread}
-        memberName={props.memberName}
-      />
-
-      {latestWork ? (
-        <View className="gap-1 rounded-xl bg-subtle px-3 py-2">
-          <Pressable
-            accessibilityRole="button"
-            accessibilityState={{ expanded: activityExpanded }}
-            onPress={() => setActivityExpanded((open) => !open)}
-            className="flex-row items-center gap-2 active:opacity-70"
-          >
-            {latestWork.inProgress ? (
-              <AppActivityIndicator colorClassName="accent-primary" />
-            ) : (
-              <SymbolView
-                name={latestWork.failed ? "exclamationmark.circle" : "wrench.and.screwdriver"}
-                size={13}
-                tintColorClassName={
-                  latestWork.failed ? "accent-danger-foreground" : "accent-icon-muted"
-                }
-              />
-            )}
-            <Text numberOfLines={1} className="min-w-0 flex-1 text-xs text-foreground-secondary">
-              {latestWork.label}
-            </Text>
-            {workEntries.length > 1 ? (
-              <SymbolView
-                name={activityExpanded ? "chevron.down" : "chevron.right"}
-                size={12}
-                tintColorClassName="accent-icon-muted"
-              />
-            ) : null}
-          </Pressable>
-          {activityExpanded && workEntries.length > 1 ? (
-            <View className="gap-1 border-t border-border-subtle pt-1.5">
-              {workEntries.map((entry) => (
-                <Text
-                  key={entry.id}
-                  numberOfLines={2}
-                  className={cn(
-                    "text-2xs",
-                    entry.failed ? "text-danger-foreground" : "text-foreground-muted",
-                  )}
-                >
-                  {entry.label}
-                </Text>
-              ))}
-            </View>
-          ) : null}
-        </View>
-      ) : null}
-
-      {props.running && assistantMessages.length === 0 && workEntries.length === 0 ? (
-        <View className="flex-row items-center gap-2 py-0.5">
-          <AppActivityIndicator colorClassName="accent-foreground-muted" />
-          <Text className="text-sm text-foreground-muted">
-            {scopedItems.some(({ item }) => item.type === "reasoning")
-              ? gt`Thinking…`
-              : gt`Working…`}
-          </Text>
-        </View>
-      ) : null}
-
-      {props.running
-        ? assistantMessages.map((item) => (
-            <StreamingAssistantText
-              key={item.id}
-              environmentId={props.environmentId}
-              threadId={props.threadId}
-              itemId={item.id}
-            />
-          ))
-        : null}
-    </View>
-  );
-}
 
 function RoundMemberStatusGlyph(props: {
   readonly status: DiscussionRoundMemberStatus;
@@ -492,10 +313,12 @@ export interface DiscussionReplyRowProps {
   readonly members: DiscussionInput["participants"];
   readonly serverConfig: ServerConfig | null;
   readonly collapsed: boolean;
+  readonly activityOpen: boolean;
   readonly hasPendingApproval?: boolean;
   readonly canEditModels: boolean;
   readonly canPrivateChat: boolean;
   readonly onToggleCollapse: (rowKey: string) => void;
+  readonly onToggleActivity: (rowKey: string) => void;
   readonly onMentionMember: (memberName: string) => void;
   readonly onPrivateChatMember: (memberIndex: number) => void;
   readonly onEditMemberModel: (memberIndex: number) => void;
@@ -543,8 +366,18 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
   const isFailed = step?.status === "failed";
   const isPending = step === undefined && !props.runEnded;
   const canCollapse = completedText !== null && completedText.length > 0;
+  const canInspectActivity = !isRunning && Boolean(step?.threadId && step?.turnId);
 
   const headerMenuActions: MenuAction[] = [
+    ...(canInspectActivity
+      ? [
+          {
+            id: "toggle-activity",
+            title: props.activityOpen ? gt`Hide activity` : gt`View activity`,
+            image: "list.bullet.indent",
+          },
+        ]
+      : []),
     {
       id: "mention",
       title: gt`Mention @${{ name: memberName }}`,
@@ -581,6 +414,9 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
 
   const handleHeaderMenuAction = (actionId: string) => {
     switch (actionId) {
+      case "toggle-activity":
+        props.onToggleActivity(rowKey);
+        break;
       case "mention":
         props.onMentionMember(memberName);
         break;
@@ -603,11 +439,15 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
 
   const collapsedSnippet =
     canCollapse && props.collapsed ? discussionPlainSummary(completedText) || completedText : null;
+  const onDemandActivity =
+    canInspectActivity && props.activityOpen && step?.threadId && step?.turnId
+      ? { threadId: step.threadId, turnId: step.turnId }
+      : null;
 
   return (
     <View className="gap-2 border-b border-border-subtle bg-screen px-3.5 py-3">
-      {/* Fat-thumb safe header: left cluster opens native Menu, right edge has separate collapse button */}
-      <View className="flex-row items-center justify-between gap-2">
+      {/* Fat-thumb safe header: left cluster opens native Menu, right edge has Activity toggle + collapse chevron */}
+      <View className="flex-row items-center justify-between gap-1.5">
         <View className="min-w-0 flex-1">
           <Menu
             title={memberName}
@@ -622,7 +462,10 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
                 <SymbolView name="robot" size={16} tintColorClassName="accent-icon-muted" />
               )}
               <View className="min-w-0 flex-1 flex-row items-center gap-1.5">
-                <Text numberOfLines={1} className="shrink font-t3-semibold text-sm text-foreground">
+                <Text
+                  numberOfLines={1}
+                  className="max-w-[60%] shrink-0 font-t3-semibold text-sm text-foreground"
+                >
                   {memberName}
                 </Text>
                 {modelLabel ? (
@@ -631,7 +474,10 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
                   </Text>
                 ) : null}
                 {replyTo ? (
-                  <Text numberOfLines={1} className="shrink text-2xs text-foreground-tertiary">
+                  <Text
+                    numberOfLines={1}
+                    className="min-w-0 shrink text-2xs text-foreground-tertiary"
+                  >
                     {gt`to @${{ name: replyTo }}`}
                   </Text>
                 ) : null}
@@ -655,29 +501,68 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
           </Menu>
         </View>
 
-        {canCollapse ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={props.collapsed ? gt`Expand reply` : gt`Collapse reply`}
-            accessibilityState={{ expanded: !props.collapsed }}
-            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-            onPress={() => {
-              void Haptics.selectionAsync();
-              props.onToggleCollapse(rowKey);
-            }}
-            className="size-8 shrink-0 items-center justify-center rounded-full active:opacity-60"
-          >
-            <SymbolView
-              name={props.collapsed ? "chevron.right" : "chevron.down"}
-              size={14}
-              tintColorClassName="accent-icon-muted"
-            />
-          </Pressable>
+        {canInspectActivity || canCollapse ? (
+          <View className="shrink-0 flex-row items-center gap-2">
+            {canInspectActivity ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={props.activityOpen ? gt`Hide activity` : gt`View activity`}
+                accessibilityState={{ expanded: props.activityOpen }}
+                hitSlop={{ top: 8, bottom: 8, left: 6, right: 2 }}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  props.onToggleActivity(rowKey);
+                }}
+                className={cn(
+                  "flex-row items-center gap-1 rounded-full px-2 py-1 active:opacity-70",
+                  props.activityOpen ? "border border-border bg-subtle" : "bg-transparent",
+                )}
+              >
+                <SymbolView
+                  name="list.bullet.indent"
+                  size={12}
+                  tintColorClassName={props.activityOpen ? "accent-primary" : "accent-icon-muted"}
+                />
+                <Text
+                  numberOfLines={1}
+                  className={cn(
+                    "font-t3-medium text-2xs",
+                    props.activityOpen ? "text-primary-text" : "text-foreground-muted",
+                  )}
+                >
+                  {gt`Activity`}
+                </Text>
+                {props.activityOpen ? (
+                  <SymbolView name="chevron.down" size={10} tintColorClassName="accent-primary" />
+                ) : null}
+              </Pressable>
+            ) : null}
+
+            {canCollapse ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={props.collapsed ? gt`Expand reply` : gt`Collapse reply`}
+                accessibilityState={{ expanded: !props.collapsed }}
+                hitSlop={{ top: 10, bottom: 10, left: 2, right: 10 }}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  props.onToggleCollapse(rowKey);
+                }}
+                className="size-8 shrink-0 items-center justify-center rounded-full active:opacity-60"
+              >
+                <SymbolView
+                  name={props.collapsed ? "chevron.right" : "chevron.down"}
+                  size={14}
+                  tintColorClassName="accent-icon-muted"
+                />
+              </Pressable>
+            ) : null}
+          </View>
         ) : null}
       </View>
 
       {isRunning && step.threadId && step.turnId ? (
-        <LiveMemberTurnBody
+        <DiscussionMemberActivity
           environmentId={stepEnvironmentId}
           runId={props.runId}
           threadId={step.threadId}
@@ -685,6 +570,7 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
           isLatestTurnForThread={isLatestTurnForThread}
           memberName={memberName}
           running
+          showRequests
         />
       ) : isRunning ? (
         <View className="gap-1.5 py-0.5">
@@ -706,9 +592,22 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
           </View>
         </View>
       ) : isFailed ? (
-        <Text className="text-sm text-danger-foreground">
-          {step.detail?.trim() || gt`This member failed to reply.`}
-        </Text>
+        <View className="gap-2">
+          {onDemandActivity ? (
+            <DiscussionMemberActivity
+              environmentId={stepEnvironmentId}
+              runId={props.runId}
+              threadId={onDemandActivity.threadId}
+              turnId={onDemandActivity.turnId}
+              isLatestTurnForThread={isLatestTurnForThread}
+              memberName={memberName}
+              running={false}
+            />
+          ) : null}
+          <Text className="text-sm text-danger-foreground">
+            {step.detail?.trim() || gt`This member failed to reply.`}
+          </Text>
+        </View>
       ) : isPending ? (
         <Text className="text-sm text-foreground-muted">
           <T>Queued to reply…</T>
@@ -722,6 +621,17 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
               turnId={step.turnId}
               isLatestTurnForThread={isLatestTurnForThread}
               memberName={memberName}
+            />
+          ) : null}
+          {onDemandActivity ? (
+            <DiscussionMemberActivity
+              environmentId={stepEnvironmentId}
+              runId={props.runId}
+              threadId={onDemandActivity.threadId}
+              turnId={onDemandActivity.turnId}
+              isLatestTurnForThread={isLatestTurnForThread}
+              memberName={memberName}
+              running={false}
             />
           ) : null}
           {props.collapsed ? (

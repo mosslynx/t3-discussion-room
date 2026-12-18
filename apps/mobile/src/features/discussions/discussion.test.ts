@@ -12,23 +12,28 @@ import {
   DISCUSSION_ARCHIVED_TAG,
   DISCUSSION_PASS,
   EnvironmentId,
+  MessageId,
   NodeId,
   ProjectId,
   ProviderInstanceId,
   RunId,
   RuntimeRequestId,
   ThreadId,
+  TurnItemId,
   type DiscussionInput,
   type DiscussionMessage,
   type ModelSelection,
   type OrchestrationV2ExecutionNode,
+  type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2Run,
   type OrchestrationV2RuntimeRequest,
+  type OrchestrationV2TurnItem,
   type ServerConfig,
   type ServerProvider,
   type WorkflowRunDetail,
 } from "@t3tools/contracts";
 import type { NavigationState, PartialState } from "@react-navigation/native";
+import * as DateTime from "effect/DateTime";
 import { mSource } from "gt-react-native";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -57,10 +62,12 @@ import {
   ensureLockedSelectedModelOption,
   expandRestartContinuationRunIds,
   extractLeadingMentionQuery,
+  extractMemberActivities,
   filterDiscussionPickerModels,
   filterPendingRequestsForTurn,
   findFeedRowIndexByKey,
   formatAudienceLabel,
+  formatMemberActivityLabel,
   formatModelEffortSummary,
   hasUnrestorableQueuedPayload,
   insertMemberMention,
@@ -1871,5 +1878,196 @@ describe("discussionHelpers", () => {
         availableOptions,
       }),
     ).toEqual(store[envId]);
+  });
+});
+
+describe("extractMemberActivities and formatMemberActivityLabel", () => {
+  const threadId = ThreadId.make("thread-member-1");
+  const otherThreadId = ThreadId.make("thread-member-2");
+  const run1 = RunId.make("run-1");
+  const run2 = RunId.make("run-2");
+  const unrelatedRun = RunId.make("run-other");
+  const at = DateTime.makeUnsafe("2026-12-18T10:00:00.000Z");
+
+  function projectedRow(
+    item: OrchestrationV2TurnItem,
+    position: number,
+  ): OrchestrationV2ProjectedTurnItem {
+    return {
+      position,
+      visibility: "local",
+      sourceThreadId: item.threadId,
+      sourceItemId: item.id,
+      item,
+    };
+  }
+
+  function baseItem(id: string, itemRunId: RunId, ordinal: number, itemThreadId = threadId) {
+    return {
+      id: TurnItemId.make(id),
+      threadId: itemThreadId,
+      runId: itemRunId,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal,
+      status: "completed" as const,
+      title: null,
+      startedAt: at,
+      completedAt: at,
+      updatedAt: at,
+    };
+  }
+
+  it("preserves chronological reasoning, tool calls, and errors across restart continuations while excluding messages", () => {
+    const rows: ReadonlyArray<OrchestrationV2ProjectedTurnItem> = [
+      projectedRow(
+        {
+          ...baseItem("user-1", run1, 1),
+          type: "user_message",
+          messageId: MessageId.make("msg-u1"),
+          createdBy: "user",
+          creationSource: "mobile",
+          inputIntent: "turn_start",
+          text: "Inspect parser",
+          attachments: [],
+        },
+        0,
+      ),
+      projectedRow(
+        {
+          ...baseItem("reason-1", run1, 2),
+          type: "reasoning",
+          text: "Checking the discussion parser first.\nLooking for edge cases.",
+          streaming: false,
+        },
+        1,
+      ),
+      projectedRow(
+        {
+          ...baseItem("cmd-1", run1, 3),
+          type: "command_execution",
+          input: "git status /repo/worktrees/discussion-1/src/index.ts",
+          output: "",
+          outputOmitted: true,
+        },
+        2,
+      ),
+      projectedRow(
+        {
+          ...baseItem("reason-omitted", run2, 4),
+          type: "reasoning",
+          text: "",
+          textOmitted: true,
+          streaming: false,
+        },
+        3,
+      ),
+      projectedRow(
+        {
+          ...baseItem("err-1", run2, 5),
+          type: "error",
+          status: "failed",
+          failure: {
+            class: "provider_error",
+            code: "boom",
+            message: "Tool runner timed out",
+            retryable: true,
+          },
+        },
+        4,
+      ),
+      projectedRow(
+        {
+          ...baseItem("assistant-1", run2, 6),
+          type: "assistant_message",
+          messageId: MessageId.make("msg-a1"),
+          text: "Final reply text",
+          streaming: false,
+        },
+        5,
+      ),
+      projectedRow(
+        {
+          ...baseItem("other-turn-reason", unrelatedRun, 7),
+          type: "reasoning",
+          text: "Should be filtered out",
+          streaming: false,
+        },
+        6,
+      ),
+      projectedRow(
+        {
+          ...baseItem("other-thread-reason", run1, 8, otherThreadId),
+          type: "reasoning",
+          text: "Different thread",
+          streaming: false,
+        },
+        7,
+      ),
+    ];
+
+    const turnIds = expandRestartContinuationRunIds(run1, [
+      { id: run1 },
+      { id: run2, restartContinuationOfRunId: run1 },
+    ]);
+    const activities = extractMemberActivities({
+      rows,
+      threadId,
+      turnId: run1,
+      turnIds,
+      resolve: mSource,
+    });
+
+    expect(activities.map((activity) => activity.projectedItem.item.id)).toEqual([
+      TurnItemId.make("reason-1"),
+      TurnItemId.make("cmd-1"),
+      TurnItemId.make("reason-omitted"),
+      TurnItemId.make("err-1"),
+    ]);
+
+    const [inlineReasoning, commandActivity, omittedReasoning] = activities;
+    expect(inlineReasoning?.canExpand).toBe(true);
+    expect(inlineReasoning?.fetchesDetail).toBe(false);
+    expect(formatMemberActivityLabel(inlineReasoning!, false, undefined, mSource)).toBe(
+      "Checking the discussion parser first. Looking for edge cases.",
+    );
+    expect(formatMemberActivityLabel(inlineReasoning!, true, undefined, mSource)).toBe("Thought");
+
+    expect(commandActivity?.canExpand).toBe(true);
+    expect(commandActivity?.fetchesDetail).toBe(true);
+    expect(
+      formatMemberActivityLabel(commandActivity!, false, "/repo/worktrees/discussion-1", mSource),
+    ).toBe("git status src/index.ts");
+
+    expect(omittedReasoning?.canExpand).toBe(true);
+    expect(omittedReasoning?.fetchesDetail).toBe(true);
+    expect(formatMemberActivityLabel(omittedReasoning!, false, undefined, mSource)).toBe("Thought");
+  });
+
+  it("labels an in-progress reasoning item without text yet as Thinking", () => {
+    const runningReasoning = projectedRow(
+      {
+        ...baseItem("reason-live", run1, 1),
+        type: "reasoning",
+        status: "running",
+        completedAt: null,
+        text: "",
+        streaming: true,
+      },
+      0,
+    );
+    const activities = extractMemberActivities({
+      rows: [runningReasoning],
+      threadId,
+      turnId: run1,
+      resolve: mSource,
+    });
+    expect(activities).toHaveLength(1);
+    expect(activities[0]?.lifecycleStatus).toBe("inProgress");
+    expect(formatMemberActivityLabel(activities[0]!, false, undefined, mSource)).toBe("Thinking");
+    expect(formatMemberActivityLabel(activities[0]!, true, undefined, mSource)).toBe("Thinking");
   });
 });

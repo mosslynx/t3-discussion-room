@@ -172,6 +172,7 @@ const EMPTY_THREAD_ERROR_ATOM = Atom.make<string | null>(null).pipe(
 );
 
 const COPY_TOAST_DURATION_MS = 1800;
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 
 function LatestTurnReplyApprovalObserver(props: {
   readonly environmentId: EnvironmentId;
@@ -1054,6 +1055,10 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const [collapsedReplyKeys, setCollapsedReplyKeys] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  const [activityOpenState, setActivityOpenState] = useState<{
+    readonly scopeKey: string;
+    readonly keys: ReadonlySet<string>;
+  }>(() => ({ scopeKey: "", keys: EMPTY_STRING_SET }));
   const [pendingApprovalReplyKeys, setPendingApprovalReplyKeys] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -1126,6 +1131,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
 
   const selectAudience = (next: DiscussionAudience) => {
     setShowScrollToBottom(false);
+    setActivityOpenState({ scopeKey: "", keys: EMPTY_STRING_SET });
     setAudience(next);
   };
 
@@ -1161,6 +1167,9 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       : null;
 
   const scope = audienceScopeKey(audience);
+  const activityScopeKey = `${runKey}:${scope}`;
+  const activityOpenReplyKeys =
+    activityOpenState.scopeKey === activityScopeKey ? activityOpenState.keys : EMPTY_STRING_SET;
   const currentPrompt = draftsByScope[scope] ?? "";
   const setPromptForScope = (targetScope: string, value: string) => {
     setDraftsByScope((previous) => ({ ...previous, [targetScope]: value }));
@@ -1482,6 +1491,19 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         next.add(rowKey);
       }
       return next;
+    });
+  };
+
+  const handleToggleReplyActivity = (rowKey: string) => {
+    setActivityOpenState((previous) => {
+      const base = previous.scopeKey === activityScopeKey ? previous.keys : EMPTY_STRING_SET;
+      const next = new Set(base);
+      if (next.has(rowKey)) {
+        next.delete(rowKey);
+      } else {
+        next.add(rowKey);
+      }
+      return { scopeKey: activityScopeKey, keys: next };
     });
   };
 
@@ -2316,12 +2338,14 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
           members={members}
           serverConfig={serverConfig}
           collapsed={collapsedReplyKeys.has(rowKey)}
+          activityOpen={activityOpenReplyKeys.has(rowKey)}
           hasPendingApproval={hasPending}
           canEditModels={canEditModels}
           canPrivateChat={
             !removedMemberSet.has(row.reply.member) && !sameAudience(audience, [row.reply.member])
           }
           onToggleCollapse={handleToggleReplyCollapse}
+          onToggleActivity={handleToggleReplyActivity}
           onMentionMember={handleMentionMember}
           onPrivateChatMember={(memberIndex) => {
             void Haptics.selectionAsync();
@@ -2582,6 +2606,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                   canUpdate,
                   runStatus: run?.status,
                   collapsedReplyKeys,
+                  activityOpenReplyKeys,
                   pendingApprovalReplyKeys,
                   independentTabByTurn,
                 }}

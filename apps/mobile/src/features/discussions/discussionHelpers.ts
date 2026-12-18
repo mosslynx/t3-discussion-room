@@ -16,7 +16,6 @@ import {
 import type {
   EnvironmentProject,
   ThreadStructureTurnItem,
-  ThreadStructureVisibleTurnItem,
 } from "@t3tools/client-runtime/state/models";
 import type {
   PendingUserInputDraftAnswer,
@@ -27,8 +26,11 @@ import {
   type ThreadPendingApproval,
   type ThreadPendingUserInput,
 } from "@t3tools/client-runtime/state/thread-requests";
-import { isCompleteTurnItemRow } from "@t3tools/client-runtime/state/threads";
-import { buildThreadFeed, workEntryRowLabel } from "@t3tools/client-runtime/work-log/thread-feed";
+import {
+  buildThreadFeed,
+  workEntryRowLabel,
+  type ThreadFeedActivity,
+} from "@t3tools/client-runtime/work-log/thread-feed";
 import {
   clampManagedRuntimeMode,
   DISCUSSION_PASS,
@@ -40,6 +42,7 @@ import {
   type EnvironmentId,
   type ModelSelection,
   type OrchestrationV2ExecutionNode,
+  type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2Run,
   type OrchestrationV2RuntimeRequest,
   type ProjectId,
@@ -1238,46 +1241,52 @@ export function resolveFilteredProjectKeys(input: {
   return keys;
 }
 
-export interface MemberWorkLogRow {
-  readonly id: string;
-  readonly label: string;
-  readonly inProgress: boolean;
-  readonly failed: boolean;
-}
-
-export function extractMemberWorkLogEntries(input: {
-  readonly rows: ReadonlyArray<ThreadStructureVisibleTurnItem>;
+export function extractMemberActivities(input: {
+  readonly rows: ReadonlyArray<OrchestrationV2ProjectedTurnItem>;
   readonly threadId: string;
   readonly turnId: string;
   readonly turnIds?: ReadonlySet<string> | undefined;
-  readonly cwd: string | undefined;
   readonly resolve: M;
-}): ReadonlyArray<MemberWorkLogRow> {
+}): ReadonlyArray<ThreadFeedActivity> {
   const scoped = input.turnIds
     ? discussionContinuationTurnItems(input.rows, input.threadId, input.turnIds)
     : discussionTurnItems(input.rows, input.threadId, input.turnId);
-  const completeRows = scoped.filter(isCompleteTurnItemRow);
-  if (completeRows.length === 0) return [];
-  const feed = buildThreadFeed(completeRows, { resolve: input.resolve });
-  const result: MemberWorkLogRow[] = [];
+  if (scoped.length === 0) return [];
+  const feed = buildThreadFeed(scoped, { resolve: input.resolve });
+  const result: ThreadFeedActivity[] = [];
   for (const entry of feed) {
     if (entry.type !== "activity-group") continue;
     for (const activity of entry.activities) {
-      if (activity.workEntry.tone !== "tool" && activity.workEntry.itemType !== "error") {
-        continue;
+      const itemType = activity.projectedItem.item.type;
+      if (
+        activity.workEntry.tone === "thinking" ||
+        activity.workEntry.tone === "tool" ||
+        itemType === "error" ||
+        activity.workEntry.questionAnswer !== undefined ||
+        itemType === "proposed_plan"
+      ) {
+        result.push(activity);
       }
-      const rawLabel = workEntryRowLabel(activity.workEntry, false, input.resolve);
-      const label = discussionWorkLabel(rawLabel, input.cwd);
-      if (!label) continue;
-      result.push({
-        id: activity.id,
-        label,
-        inProgress: activity.lifecycleStatus === "inProgress",
-        failed: activity.status === "failure",
-      });
     }
   }
   return result;
+}
+
+export function formatMemberActivityLabel(
+  activity: ThreadFeedActivity,
+  expanded: boolean,
+  cwd: string | undefined,
+  resolve: M,
+): string {
+  const item = activity.projectedItem.item;
+  if (item.type === "reasoning") {
+    if (expanded || !activity.workEntry.detail?.trim()) {
+      return workEntryRowLabel(activity.workEntry, true, resolve);
+    }
+    return workEntryRowLabel(activity.workEntry, false, resolve);
+  }
+  const rawLabel = workEntryRowLabel(activity.workEntry, expanded, resolve);
+  return discussionWorkLabel(rawLabel, cwd) || activity.summary;
 }
 
 export function isTurnSummaryComplete(state: DiscussionTurnSummaryState): boolean {
