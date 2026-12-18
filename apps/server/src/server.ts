@@ -145,6 +145,7 @@ import * as Keybindings from "./keybindings.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
 import * as ServerOwnership from "./serverOwnership.ts";
 import * as AgentAwarenessRelay from "./relay/AgentAwarenessRelay.ts";
+import * as CustomSyncRelayService from "./relay/CustomSyncRelayService.ts";
 import { hasCloudPublicConfig } from "./cloud/publicConfig.ts";
 import * as ServerSettings from "./serverSettings.ts";
 import * as ManagedLimits from "./policy/managedLimits.ts";
@@ -1107,6 +1108,7 @@ const layerMakeServer = Layer.unwrap(
     const tailscaleParked = yield* Deferred.make<void>();
     const tailscaleServePublished = yield* Deferred.make<boolean>();
     const cloudLinkParked = yield* Deferred.make<void>();
+    const customSyncRelayParked = yield* Deferred.make<void>();
     const routesReady = yield* Deferred.make<void>();
     const layerLauncher = ServiceLauncherClient.layer;
 
@@ -1402,6 +1404,22 @@ const layerMakeServer = Layer.unwrap(
         yield* Deferred.succeed(cloudLinkParked, undefined).pipe(Effect.orDie);
       }),
     );
+    const layerCustomSyncRelayStartup = Layer.effectDiscard(
+      Effect.gen(function* () {
+        const customSyncRelay = yield* CustomSyncRelayService.CustomSyncRelayService;
+        yield* ServerActivation.forkParked(
+          Effect.gen(function* () {
+            yield* Effect.addFinalizer(() => customSyncRelay.stop);
+            const server = yield* HttpServer.HttpServer;
+            const address = server.address;
+            if (typeof address === "string" || !("port" in address)) return;
+            const localOrigin = `http://${loopbackUrlHostForAddress(address)}:${address.port}`;
+            yield* customSyncRelay.start(localOrigin);
+          }),
+        );
+        yield* Deferred.succeed(customSyncRelayParked, undefined).pipe(Effect.orDie);
+      }),
+    );
 
     const layerRuntimeServices = ServerRuntimeStartup.layerWithOptions({
       activate: Deferred.succeed(activation, undefined).pipe(Effect.asVoid),
@@ -1411,6 +1429,7 @@ const layerMakeServer = Layer.unwrap(
         [
           Deferred.await(runtimeStateParked),
           Deferred.await(cloudLinkParked),
+          Deferred.await(customSyncRelayParked),
           Deferred.await(routesReady),
           ...(config.tailscaleServeEnabled ? [Deferred.await(tailscaleParked)] : []),
         ],
@@ -1434,10 +1453,12 @@ const layerMakeServer = Layer.unwrap(
       layerDesktopReadySignal,
       layerRuntimeState.pipe(Layer.provide(layerLauncher)),
       layerCloudDesiredLinkReconcile,
+      layerCustomSyncRelayStartup,
       HeapSnapshot.layer,
     );
 
     return layerServerApplication.pipe(
+      Layer.provide(CustomSyncRelayService.layer),
       Layer.provide(CloudLink.layer.pipe(Layer.provideMerge(ConnectReachability.layer))),
       Layer.provideMerge(layerRuntimeServices),
       // Serve and session recovery can shut down together while the HTTP listener still owns its port.

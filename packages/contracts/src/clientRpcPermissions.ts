@@ -7,6 +7,8 @@ import {
   AuthOrchestrationReadScope,
   AuthPreviewOperateScope,
   AuthProvidersManageScope,
+  AuthRelayConfigureScope,
+  AuthRelayWriteScope,
   AuthSettingsWriteScope,
   AuthSourceControlWriteScope,
   AuthTerminalOperateScope,
@@ -115,6 +117,8 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.threadHandoffAdopt]: AuthOrchestrationOperateScope,
   // Send stores and sends a report from a thread's turn: the bar of running that thread.
   [WS_METHODS.agentFeedbackAnswerRequest]: AuthOrchestrationOperateScope,
+  [WS_METHODS.customSyncRelayConfigure]: AuthRelayConfigureScope,
+  [WS_METHODS.customSyncRelayReconnect]: AuthRelayWriteScope,
 } as const;
 export type ClientGuardedRpcTag = keyof typeof CLIENT_GUARDED_RPC_SCOPES;
 
@@ -150,6 +154,9 @@ export function clientRpcRequiredScopes(
   // Checking a secret source resolves a caller-named reference and applies it to providers.
   if (method === WS_METHODS.serverCheckSecretSource) {
     return [AuthSettingsWriteScope, AuthProvidersManageScope];
+  }
+  if (method === WS_METHODS.customSyncRelayConfigure) {
+    return [AuthRelayConfigureScope, AuthRelayWriteScope];
   }
   return Object.hasOwn(CLIENT_GUARDED_RPC_SCOPES, method)
     ? [CLIENT_GUARDED_RPC_SCOPES[method as ClientGuardedRpcTag]]

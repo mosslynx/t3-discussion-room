@@ -308,6 +308,11 @@ import {
   RelayClientStatusSchema,
 } from "./relayClient.ts";
 import {
+  CustomSyncRelayConfigError,
+  CustomSyncRelayConfigureInput,
+  CustomSyncRelayStatus,
+} from "./customSyncRelay.ts";
+import {
   ORCHESTRATION_V2_WS_METHODS,
   OrchestrationGetWorkflowScriptError,
   OrchestrationV2GetNativeChildWorkError,
@@ -718,6 +723,11 @@ export const WS_METHODS = {
 
   cloudGetRelayClientStatus: "cloud.getRelayClientStatus",
   cloudInstallRelayClient: "cloud.installRelayClient",
+
+  customSyncRelayGetStatus: "customSyncRelay.getStatus",
+  customSyncRelaySubscribeStatus: "customSyncRelay.subscribeStatus",
+  customSyncRelayConfigure: "customSyncRelay.configure",
+  customSyncRelayReconnect: "customSyncRelay.reconnect",
 
   pullRequestsList: "pullRequests.list",
   pullRequestsListStats: "pullRequests.listStats",
@@ -1359,6 +1369,31 @@ const WsCloudInstallRelayClientRpc = Rpc.make(WS_METHODS.cloudInstallRelayClient
   success: RelayClientInstallProgressEventSchema,
   error: Schema.Union([RelayClientInstallFailedError, EnvironmentAuthorizationError]),
   stream: true,
+});
+
+const WsCustomSyncRelayGetStatusRpc = Rpc.make(WS_METHODS.customSyncRelayGetStatus, {
+  payload: Schema.Struct({}),
+  success: CustomSyncRelayStatus,
+  error: EnvironmentAuthorizationError,
+});
+
+const WsCustomSyncRelaySubscribeStatusRpc = Rpc.make(WS_METHODS.customSyncRelaySubscribeStatus, {
+  payload: Schema.Struct({}),
+  success: CustomSyncRelayStatus,
+  error: EnvironmentAuthorizationError,
+  stream: true,
+});
+
+const WsCustomSyncRelayConfigureRpc = Rpc.make(WS_METHODS.customSyncRelayConfigure, {
+  payload: CustomSyncRelayConfigureInput,
+  success: CustomSyncRelayStatus,
+  error: Schema.Union([CustomSyncRelayConfigError, EnvironmentAuthorizationError]),
+});
+
+const WsCustomSyncRelayReconnectRpc = Rpc.make(WS_METHODS.customSyncRelayReconnect, {
+  payload: Schema.Struct({}),
+  success: CustomSyncRelayStatus,
+  error: Schema.Union([CustomSyncRelayConfigError, EnvironmentAuthorizationError]),
 });
 
 const WsServerReportClientActivityRpc = Rpc.make(WS_METHODS.serverReportClientActivity, {
@@ -2846,6 +2881,10 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerReportClientActivityRpc,
   WsCloudGetRelayClientStatusRpc,
   WsCloudInstallRelayClientRpc,
+  WsCustomSyncRelayGetStatusRpc,
+  WsCustomSyncRelaySubscribeStatusRpc,
+  WsCustomSyncRelayConfigureRpc,
+  WsCustomSyncRelayReconnectRpc,
   WsPullRequestsListRpc,
   WsPullRequestsListStatsRpc,
   WsPullRequestsFilterOptionsRpc,

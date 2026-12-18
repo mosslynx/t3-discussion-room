@@ -1621,6 +1621,13 @@ const SETTINGS_SEARCH_ITEMS = [
     cloudOnly: true,
   },
   {
+    id: "custom-sync-relay",
+    title: msg("Custom Sync Relay"),
+    to: "/settings/access",
+    targetId: "connections-environment",
+    searchTerms: [msg("self-hosted custom sync relay bridge tunnel reverse proxy https wss")],
+  },
+  {
     id: "mcp-url",
     localEnvironmentOnly: true,
     title: msg("MCP URL"),

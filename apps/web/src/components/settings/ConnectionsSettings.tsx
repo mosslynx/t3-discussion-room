@@ -19,6 +19,7 @@ import {
   type AuthPairingLink,
   type AuthPairingCredentialResult,
   type AdvertisedEndpoint,
+  type CustomSyncRelayStatus,
   type DesktopServerExposureState,
   type DesktopWslState,
   EnvironmentId,
@@ -31,6 +32,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
 
 import { isPinnedSectionBoundary } from "../../hooks/useEnvironmentPin";
 import { isLocalEnvironmentDisabled } from "../../localEnvironment";
@@ -108,7 +110,8 @@ import {
   useEnvironmentScope,
   useEnvironmentSessionState,
 } from "~/state/session";
-import { useEnvironmentQuery } from "~/state/query";
+import { useEnvironmentQuery, useEnvironmentQuerySelector } from "~/state/query";
+import { customSyncRelayStatusAtom } from "~/state/customSyncRelay";
 import {
   desktopNetworkAccessStateAtom,
   refreshDesktopNetworkAccessState,
@@ -162,6 +165,7 @@ import {
   type ConnectDeviceRevokeRequest,
   RevokeConnectDeviceDialog,
 } from "./RevokeConnectDeviceDialog";
+import { CustomSyncRelaySection } from "./CustomSyncRelaySection";
 
 // Sessions T3 Connect minted for a device signed in to the linked account.
 const CLOUD_CONNECT_SESSION_SUBJECT = "cloud-connect";
@@ -171,6 +175,13 @@ const EMPTY_ADVERTISED_ENDPOINTS: ReadonlyArray<AdvertisedEndpoint> = [];
 // Colons are invalid in distro names, keeping picker sentinels collision-free.
 const BACKEND_VALUE_DEFAULT_WSL = "backend:default-wsl";
 const BACKEND_VALUE_WSL_OFF = "backend:wsl-off";
+
+function selectConnectedCustomSyncRelayOrigin(
+  result: AsyncResult.AsyncResult<CustomSyncRelayStatus, unknown>,
+): string | null {
+  const status = AsyncResult.getOrElse(result, () => null);
+  return status?.state === "connected" ? status.publicOrigin : null;
+}
 
 // Subscribes on its own so desktop download progress does not re-render the page.
 function LocalVersionStatusLabel() {
@@ -453,6 +464,15 @@ function ConnectionsSettingsContent({
   const canManageRelay = useEnvironmentScope(accessEnvironmentId, AuthRelayWriteScope);
   const canManageLocalBackend = isPrimaryAccess && !isLocalEnvironmentDisabled() && canMaintain;
   const showsAccess = view === "access";
+  const accessServerConfig = accessEnvironment?.serverConfig ?? null;
+  const supportsCustomSyncRelay =
+    accessServerConfig?.environment.capabilities.customSyncRelay === true;
+  const customSyncRelayPublicOrigin = useEnvironmentQuerySelector(
+    showsAccess && supportsCustomSyncRelay && canReadRelay && accessEnvironmentId !== null
+      ? customSyncRelayStatusAtom(accessEnvironmentId)
+      : null,
+    selectConnectedCustomSyncRelayOrigin,
+  );
   const authAccessChanges = useEnvironmentQuery(
     showsAccess && canReadAccess && accessEnvironmentId !== null
       ? authEnvironment.accessChanges({
@@ -859,22 +879,43 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
     }
   };
   const tailscaleHttpsEndpoint = desktopAdvertisedEndpoints.find(isTailscaleHttpsEndpoint) ?? null;
+  const customSyncRelayEndpoint: AdvertisedEndpoint | null = customSyncRelayPublicOrigin
+    ? {
+        id: `custom-sync-relay:${customSyncRelayPublicOrigin}`,
+        label: gt`Custom Sync Relay`,
+        provider: {
+          id: "custom-sync-relay",
+          // oxlint-disable-next-line t3code/no-untranslated-copy -- internal provider identifier metadata
+          label: "Custom Sync Relay",
+          kind: "tunnel",
+          isAddon: false,
+        },
+        httpBaseUrl: customSyncRelayPublicOrigin,
+        wsBaseUrl: customSyncRelayPublicOrigin.replace(/^https:/u, "wss:"),
+        reachability: "public",
+        compatibility: { hostedHttpsApp: "unknown", desktopApp: "compatible" },
+        source: "server",
+        status: "available",
+      }
+    : null;
   const visibleDesktopNetworkAdvertisedEndpoints = isLocalBackendNetworkAccessible
     ? desktopAdvertisedEndpoints.filter((endpoint) => !isTailscaleHttpsEndpoint(endpoint))
     : [];
-  const visibleDesktopAdvertisedEndpoints = tailscaleHttpsEndpoint
-    ? [...visibleDesktopNetworkAdvertisedEndpoints, tailscaleHttpsEndpoint]
-    : visibleDesktopNetworkAdvertisedEndpoints;
+  const extraAdvertisedEndpoints = [
+    ...(tailscaleHttpsEndpoint ? [tailscaleHttpsEndpoint] : []),
+    ...(customSyncRelayEndpoint ? [customSyncRelayEndpoint] : []),
+  ];
+  const visibleDesktopAdvertisedEndpoints = [
+    ...visibleDesktopNetworkAdvertisedEndpoints,
+    ...extraAdvertisedEndpoints,
+  ];
   const defaultDesktopNetworkAdvertisedEndpoint = selectPairingEndpoint(
     visibleDesktopNetworkAdvertisedEndpoints,
     defaultAdvertisedEndpointKey,
   );
   const defaultDesktopAdvertisedEndpoint =
     defaultDesktopNetworkAdvertisedEndpoint ??
-    selectPairingEndpoint(
-      tailscaleHttpsEndpoint ? [tailscaleHttpsEndpoint] : [],
-      defaultAdvertisedEndpointKey,
-    );
+    selectPairingEndpoint(extraAdvertisedEndpoints, defaultAdvertisedEndpointKey);
   const defaultDesktopAdvertisedEndpointKey = defaultDesktopAdvertisedEndpoint
     ? endpointDefaultPreferenceKey(defaultDesktopAdvertisedEndpoint)
     : null;
@@ -1289,7 +1330,6 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
     />
   );
 
-  const accessServerConfig = accessEnvironment?.serverConfig ?? null;
   const renameDialog = renameEnvironment ? (
     <RenameEnvironmentDialog
       open
@@ -1451,6 +1491,9 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
                       }
                 }
               />
+            ) : null}
+            {supportsCustomSyncRelay && (canReadRelay || canManageRelay) ? (
+              <CustomSyncRelaySection environmentId={accessEnvironmentId} />
             ) : null}
             {isPrimaryAccess && accessEnvironment ? (
               <LocalEnvironmentMcpUrlRow entry={accessEnvironment.entry} />

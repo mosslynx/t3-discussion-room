@@ -15844,6 +15844,7 @@
     " をこのデバイスから削除しますか？\nここに保存されているペアリング、資格情報、キャッシュされたスレッドが削除されます。保存したままにするには、代わりにオフにしてください。"
   ],
   "9601411b66e0e2a4": "他のすべてのクライアントを取り消しますか？",
+  "ef9386e81fd5c7f7": "Custom Sync Relay",
   "f9c7065f2fcf5c40": "ネットワークアクセスを有効にする",
   "22bc67cd349cb76e": "WSL バックエンドを更新できませんでした。",
   "51ea846864fce77a": "WSL バックエンドを変更できませんでした",
@@ -15956,6 +15957,132 @@
   "b1137657751dd7f0": "コピー元…",
   "5bcce79726ce6ad8": "カスタムオプションはありません。入力欄はプロバイダーのデフォルトオプションを使用します。",
   "b584f8e39d1179c7": "カスタムオプション",
+  "4c568723a7341c93": "To view or edit Custom Sync Relay settings, pair this connection with relay read permission.",
+  "27ab780c4b5cac62": "Connected",
+  "a7d72f1a1d8d9a87": "Connecting",
+  "20b7da9d2a99339b": "Replaced",
+  "b2d07b301262e4d3": "Error",
+  "0a041618fced411e": "Disconnected",
+  "80674ddec4314caa": "Disabled",
+  "fca0264b4cbbf94d": "Enter a bridge token for the new relay URL",
+  "fc13d36a5c27b009": "Leave blank to keep the saved token",
+  "ae67469a28912f4a": "Enter your relay bridge token",
+  "f2afa3acffad180a": "Custom Sync Relay saved",
+  "28c7838dbe91a354": "Custom Sync Relay disabled",
+  "8eaadf280197f05a": ["Connecting to ", ["origin"], "."],
+  "4118bb8ef99bb6b9": "Custom Sync Relay settings saved.",
+  "1c91f94a5cce6622": "Failed to save Custom Sync Relay settings.",
+  "11970aaba92ae957": "Could not save Custom Sync Relay",
+  "0a8135f9dbe2a9ed": "Relay URL must be a valid https:// or wss:// URL without credentials, query parameters, or fragments.",
+  "1658157d47bb7b78": "Enter a relay URL before enabling Custom Sync Relay.",
+  "9029a3a0a57ed7e9": "Enter a bridge token when changing the relay URL.",
+  "987de7a9978f313b": "Enter a bridge token before enabling Custom Sync Relay.",
+  "6a5f99561a7b3032": "Reconnecting Custom Sync Relay",
+  "4183ad6046bc06c2": ["Reconnecting to ", ["origin"], "."],
+  "77bdb68677b72dca": "Restarting the relay bridge.",
+  "e316647988672a4b": "Failed to reconnect Custom Sync Relay.",
+  "ab8129eea621ac7e": "Could not reconnect Custom Sync Relay",
+  "d0c61212c14a33cf": "Connect this machine to your self-hosted sync relay for remote web and mobile access. Connects on startup and disconnects cleanly on exit.",
+  "29b2da13fa18992d": "Enable Custom Sync Relay",
+  "8d4f1e9bfebb6233": "Optional path to a local PEM CA file",
+  "b83cd6a02ab4049e": "Save",
+  "f470b4d7e64e337a": "Loading relay status…",
+  "8e0683fd9561481a": [
+    "Connected via",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "de0d1d329f396369": "Connected to the relay server.",
+  "50546871eaf7dd41": [
+    "Connecting to",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    " ",
+    "(attempt ",
+    {
+      "i": 3,
+      "v": "v"
+    },
+    ")…"
+  ],
+  "fa91979d10385d81": [
+    "Connecting to",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    "…"
+  ],
+  "c89d6acc4ef8e6f1": "Another bridge connected to this relay with the same token, so automatic reconnecting paused. Stop the other bridge, then click Reconnect.",
+  "cf30aafd28ac82c0": "Could not connect to the relay server.",
+  "b51eb4dacdb348b4": "Disconnected. Waiting to connect to the relay server.",
+  "d1bd09917a100935": [
+    "Disabled. Saved relay:",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "4aa2ecebba56ab37": "Disabled. Enter a relay URL and bridge token to connect.",
+  "f1c8f9cc222a29f7": "Relay URL",
+  "892d46e4d8ed9f81": [
+    "Accepts",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    " ",
+    "or",
+    " ",
+    {
+      "t": "code",
+      "i": 3,
+      "c": {
+        "i": 4,
+        "v": "v"
+      }
+    },
+    "."
+  ],
+  "661e4d40a0756221": "Bridge token",
+  "807ccd88b8044e43": "Saved",
+  "dfd31b997a0cb083": "Will clear on save",
+  "8e59744a7c603395": "Keep saved token",
+  "4e9a7fa9dff6bf67": "Clear token",
+  "7b3b675b60015de9": "Relay URL changed. Enter the bridge token for the new server before saving.",
+  "8cd59f606c1fbfa7": "Advanced (self-signed CA)",
+  "b5fa23c93f0b1826": "Custom CA certificate path",
+  "d5a432edfc8e5c88": "Leave blank for standard HTTPS certificates such as Let's Encrypt. Set a local PEM CA file only for a self-signed relay server.",
+  "c2d3bdca96e57cb0": "Edit the relay URL, bridge token, or CA certificate on the host desktop.",
   "eb7bc66b7b9b37bf": "データベース",
   "42753134eeeb6c33": "解放されたデータベース領域を回収",
   "28a7fc63df8afd24": "これらのデータベースには、履歴のクリーンアップで解放された領域がまだ残っています。",
@@ -20592,6 +20719,7 @@
   "e40a92cba662a890": "serve MagicDNS エンドポイント リモート 安全 ネットワーク tailscale",
   "da569a02e37e8e7a": "Windows Subsystem for Linux ディストリビューション 2 つ目のサーバー プロジェクト 停止 Windows バックエンド 再起動 WSL のみ wsl",
   "8e35418e7d8df684": "マネージドトンネル クラウド 他のデバイス リモート トンネル 上限 T3 Chat tunnel",
+  "b5a6ae4f8083d5f2": "self-hosted custom sync relay bridge tunnel reverse proxy https wss",
   "cbd886a9eb4918dc": "MCP URL",
   "7d0153532b939385": "外部 エージェント chatgpt claude codex ホスト型 ボット oauth サーバー アドレス コピー",
   "837fdf5088c8882a": "T3 Connect デバイス 承認 拒否 信頼 取り消し ペアリングコード セキュリティ アカウント devices",

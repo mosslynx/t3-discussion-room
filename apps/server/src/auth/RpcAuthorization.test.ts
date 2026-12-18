@@ -3,6 +3,9 @@ import {
   AuthDiagnosticsReadScope,
   AuthFilesystemReadScope,
   AuthProvidersManageScope,
+  AuthRelayConfigureScope,
+  AuthRelayReadScope,
+  AuthRelayWriteScope,
   AuthSettingsWriteScope,
   AuthAccessWriteScope,
   DEFAULT_SERVER_SETTINGS,
@@ -959,5 +962,96 @@ it.effect("requires provider management to send /logout through chat", () =>
       "kept-attachments-edit",
       "manager",
     ]);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("restricts custom sync relay configuration to relay configure and write scopes", () =>
+  Effect.gen(function* () {
+    const tested = [
+      WS_METHODS.customSyncRelayGetStatus,
+      WS_METHODS.customSyncRelayReconnect,
+      WS_METHODS.customSyncRelayConfigure,
+    ] as const;
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof tested)[number]> =>
+          !(tested as ReadonlyArray<string>).includes(tag),
+      ),
+    );
+    const status = {
+      state: "disabled" as const,
+      enabled: false,
+      relayUrl: null,
+      publicOrigin: null,
+      caCertPath: null,
+      hasToken: false,
+      connectedAt: null,
+      lastError: null,
+      retryAttempt: 0,
+    };
+    const handled: string[] = [];
+    const handlers = Layer.mergeAll(
+      group.toLayerHandler(WS_METHODS.customSyncRelayGetStatus, () => Effect.succeed(status)),
+      group.toLayerHandler(WS_METHODS.customSyncRelayReconnect, () =>
+        Effect.sync(() => {
+          handled.push("reconnect");
+          return status;
+        }),
+      ),
+      group.toLayerHandler(WS_METHODS.customSyncRelayConfigure, () =>
+        Effect.sync(() => {
+          handled.push("configure");
+          return status;
+        }),
+      ),
+    );
+
+    const standardClient = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(
+        Layer.merge(handlers, RpcAuthorization.layer([AuthRelayReadScope, AuthRelayWriteScope])),
+      ),
+    );
+    expect(yield* standardClient[WS_METHODS.customSyncRelayGetStatus]({})).toEqual(status);
+    expect(yield* standardClient[WS_METHODS.customSyncRelayReconnect]({})).toEqual(status);
+    expect(
+      yield* standardClient[WS_METHODS.customSyncRelayConfigure]({
+        enabled: false,
+        relayUrl: "",
+      }).pipe(Effect.flip),
+    ).toMatchObject({
+      _tag: "EnvironmentAuthorizationError",
+      requiredPermission: AuthRelayConfigureScope,
+    });
+    expect(handled).toEqual(["reconnect"]);
+
+    const configureOnlyClient = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(Layer.merge(handlers, RpcAuthorization.layer([AuthRelayConfigureScope]))),
+    );
+    expect(
+      yield* configureOnlyClient[WS_METHODS.customSyncRelayConfigure]({
+        enabled: false,
+        relayUrl: "",
+      }).pipe(Effect.flip),
+    ).toMatchObject({
+      _tag: "EnvironmentAuthorizationError",
+      requiredPermission: AuthRelayWriteScope,
+    });
+
+    const hostClient = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(
+        Layer.merge(
+          handlers,
+          RpcAuthorization.layer([
+            AuthRelayReadScope,
+            AuthRelayWriteScope,
+            AuthRelayConfigureScope,
+          ]),
+        ),
+      ),
+    );
+    expect(
+      yield* hostClient[WS_METHODS.customSyncRelayConfigure]({ enabled: false, relayUrl: "" }),
+    ).toEqual(status);
+    expect(handled).toEqual(["reconnect", "configure"]);
   }).pipe(Effect.scoped),
 );
