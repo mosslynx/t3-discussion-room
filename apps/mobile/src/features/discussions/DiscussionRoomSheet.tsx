@@ -37,8 +37,11 @@ import {
   validatePrivateGroupSelection,
 } from "./discussionHelpers";
 
+export type DiscussionRoomSheetTab = "channels" | "members";
+
 export interface DiscussionRoomSheetProps {
   readonly environmentId: EnvironmentId;
+  readonly initialTab?: DiscussionRoomSheetTab;
   readonly timeline: DiscussionTimeline;
   readonly members: DiscussionInput["participants"];
   readonly activeMembers: ReadonlyArray<number>;
@@ -63,12 +66,17 @@ export interface DiscussionRoomSheetProps {
   readonly onClose: () => void;
 }
 
-type SheetTab = "channels" | "members";
-
 export function DiscussionRoomSheet(props: DiscussionRoomSheetProps) {
   const gt = useGT();
   const bottomInset = useSheetContentBottomInset();
-  const [tab, setTab] = useState<SheetTab>("channels");
+  const [tab, setTab] = useState<DiscussionRoomSheetTab>(props.initialTab ?? "channels");
+  const [trackedInitialTab, setTrackedInitialTab] = useState(props.initialTab);
+  if (props.initialTab !== trackedInitialTab) {
+    setTrackedInitialTab(props.initialTab);
+    if (props.initialTab !== undefined) {
+      setTab(props.initialTab);
+    }
+  }
   const [creatingGroup, setCreatingGroup] = useState(false);
   const [groupDraft, setGroupDraft] = useState<ReadonlyArray<number>>([]);
 

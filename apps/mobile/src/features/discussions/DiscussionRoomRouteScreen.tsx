@@ -9,19 +9,23 @@ import {
   discussionQueuedCancelDraftRestore,
   discussionRunningScopes,
   discussionSendActionMode,
+  discussionStepEnvironmentId,
   discussionTimeline,
   discussionTurnSummary,
   discussionViewItems,
   isDiscussionTurnRunning,
   nextDiscussionMemberName,
   resolveNewDiscussionProjects,
+  shouldShowDiscussionScrollToBottom,
 } from "@t3tools/client-runtime/discussion";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadStructure } from "@t3tools/client-runtime/state/models";
 import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
+import { discussionChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
 import {
   DISCUSSION_PASS,
   DISCUSSION_WORKFLOW,
+  ThreadId,
   discussionMessageStep,
   discussionScope,
   isDiscussionArchived,
@@ -32,7 +36,6 @@ import {
   type ModelSelection,
   type ProviderOptionSelection,
   type RuntimeMode,
-  type ThreadId,
   type WorkflowRunDetail,
 } from "@t3tools/contracts";
 import { LegendList, type LegendListRef } from "@legendapp/list/react-native";
@@ -44,9 +47,15 @@ import {
 } from "@react-navigation/native";
 import { Atom } from "effect/reactivity";
 import * as Haptics from "expo-haptics";
-import { T, useGT, useMessages } from "gt-react-native";
+import { part, plural, T, useGT, useMessages } from "gt-react-native";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Pressable, ScrollView, View } from "react-native";
+import {
+  Pressable,
+  View,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
+  type TextInputInstance,
+} from "react-native";
 import { KeyboardStickyView } from "react-native-keyboard-controller";
 
 import { useComposerBottomInset } from "../../components/ComposerSurface";
@@ -56,16 +65,16 @@ import type { AppBarAction, AppBarMenu, AppBarMenuItem } from "../../components/
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
-import { Chip } from "../../components/ui/Chip";
 import * as Dialog from "../../components/ui/Dialog";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { ErrorBanner } from "../../components/ui/ErrorBanner";
-import { ListActionRow } from "../../components/ui/ListActionRow";
-import { ListSection } from "../../components/ui/ListSection";
 import { ScreenContent } from "../../components/ui/ScreenContent";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
+import { Toast } from "../../components/ui/Toast";
 import { useHardwareBack } from "../../lib/backHandler";
-import { serverConfigForCwd } from "../../lib/modelOptions";
+import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
+import { copyThreadReference } from "../../lib/copyThreadReference";
+import { buildModelOptions, serverConfigForCwd } from "../../lib/modelOptions";
 import { uuidv4 } from "../../lib/uuid";
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
 import { appAtomRegistry } from "../../state/atom-registry";
@@ -82,6 +91,7 @@ import { environmentThreadDetails, environmentThreads } from "../../state/thread
 import { useAtomCommand } from "../../state/use-atom-command";
 import { vcsEnvironment } from "../../state/vcs";
 import { useWorkspaceState } from "../../state/workspace";
+import { useWorkspacePaneState } from "../layout/AdaptiveWorkspaceLayout";
 import { useWorkspaceBackNavigation } from "../layout/workspace/useAndroidWorkspaceNavigation";
 import type {
   DiscussionAudience,
@@ -89,18 +99,27 @@ import type {
   DiscussionRoomViewProps,
   DiscussionRouteParams,
 } from "./contracts";
-import { DiscussionComposer } from "./DiscussionComposer";
+import {
+  DiscussionComposer,
+  type DiscussionComposerPendingApprovalTarget,
+  type DiscussionComposerRunningProgress,
+} from "./DiscussionComposer";
 import {
   areDraftMentionTargetsStale,
   audienceScopeKey,
+  buildDiscussionFeedRows,
   buildDiscussionMessagePayload,
   canReopenDiscussion,
   createDraftMentionPin,
   createInitialComposerRoomState,
   deriveInitialDraftSelections,
   discussionDestructiveStateSnapshot,
+  discussionReplyRowKey,
+  filterPendingRequestsForTurn,
+  findFeedRowIndexByKey,
   formatAudienceLabel,
   hasUnrestorableQueuedPayload,
+  insertMemberMention,
   isDestructiveSnapshotUnchanged,
   isDiscussionRunActiveForArchive,
   latestReplyKeyByThread,
@@ -120,12 +139,16 @@ import {
   updateDraftMentionPinOnPromptChange,
   type DiscussionComposerRoomState,
   type DiscussionDestructiveSnapshot,
+  type DiscussionFeedRow,
+  type DiscussionIndependentTabSelection,
   type DiscussionProviderLimitsState,
+  type DiscussionTurn,
   type DraftDiscussionMember,
   type DraftMentionPin,
 } from "./discussionHelpers";
 import { validateDiscussionRouteParams } from "./discussionLinking";
-import { DiscussionRoomSheet } from "./DiscussionRoomSheet";
+import { loadSavedDiscussionLineup, saveDiscussionLineup } from "./discussionPrefs";
+import { DiscussionRoomSheet, type DiscussionRoomSheetTab } from "./DiscussionRoomSheet";
 import {
   cancelPendingDiscussionModelPicker,
   clearDiscussionModelPickerSessionsForOwner,
@@ -134,7 +157,12 @@ import {
   scheduleDiscussionModelPicker,
   useDiscussionActions,
 } from "./discussionState";
-import { DiscussionTurnCard } from "./DiscussionTurnCard";
+import {
+  DiscussionReplyRow,
+  DiscussionTurnPromptRow,
+  DiscussionTurnSummaryRow,
+} from "./DiscussionTurnCard";
+import { DiscussionTurnOptionsSheet } from "./DiscussionTurnOptionsSheet";
 
 const EMPTY_THREAD_STRUCTURE_ATOM = Atom.make<EnvironmentThreadStructure | null>(null).pipe(
   Atom.withLabel("mobile-discussion:empty-thread-structure"),
@@ -142,6 +170,43 @@ const EMPTY_THREAD_STRUCTURE_ATOM = Atom.make<EnvironmentThreadStructure | null>
 const EMPTY_THREAD_ERROR_ATOM = Atom.make<string | null>(null).pipe(
   Atom.withLabel("mobile-discussion:empty-thread-error"),
 );
+
+const COPY_TOAST_DURATION_MS = 1800;
+
+function LatestTurnReplyApprovalObserver(props: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: string;
+  readonly turnId: string | undefined;
+  readonly isLatestTurnForThread: boolean;
+  readonly replyKey: string;
+  readonly onPendingChange: (replyKey: string, hasPending: boolean) => void;
+}) {
+  const threadRef = scopeThreadRef(props.environmentId, ThreadId.make(props.threadId));
+  const pending = useAtomValue(environmentThreadDetails.pendingRequestsAtom(threadRef));
+  const quietThread = useAtomValue(environmentThreadDetails.quietThreadAtom(threadRef));
+  const scoped = filterPendingRequestsForTurn({
+    approvals: pending?.approvals ?? [],
+    userInputs: pending?.userInputs ?? [],
+    turnItems: quietThread?.projection.turnItems,
+    runs: quietThread?.projection.runs,
+    runtimeRequests: quietThread?.projection.runtimeRequests,
+    nodes: quietThread?.projection.nodes,
+    turnId: props.turnId,
+    isLatestTurnForThread: props.isLatestTurnForThread,
+  });
+  const hasPending = scoped.approvals.length > 0 || scoped.userInputs.length > 0;
+  const { onPendingChange, replyKey } = props;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Propagate active-turn approval state from observed member thread atoms into parent badges.
+  useEffect(() => {
+    onPendingChange(replyKey, hasPending);
+    return () => {
+      onPendingChange(replyKey, false);
+    };
+  }, [hasPending, onPendingChange, replyKey]);
+
+  return null;
+}
 
 function DiscussionNewView(props: {
   readonly environmentId: EnvironmentId;
@@ -154,6 +219,7 @@ function DiscussionNewView(props: {
   const navigation = useNavigation();
   const goBack = useWorkspaceBackNavigation();
   const composerBottomInset = useComposerBottomInset();
+  const composerInputRef = useRef<TextInputInstance | null>(null);
   const projects = useProjects();
   const serverConfigs = useServerConfigs();
   const rawConfig = useEnvironmentServerConfig(props.environmentId);
@@ -173,6 +239,14 @@ function DiscussionNewView(props: {
       clearDiscussionModelPickerSessionsForOwner(ownerKey);
     };
   }, [ownerKey]);
+
+  useFocusEffect(
+    useCallback(() => {
+      return () => {
+        cancelPendingDiscussionModelPicker(ownerKey);
+      };
+    }, [ownerKey]),
+  );
 
   const live = useEnvironmentQuery(
     serverEnvironment.workflowsLive({ environmentId: props.environmentId, input: {} }),
@@ -295,22 +369,75 @@ function DiscussionNewView(props: {
     }),
   );
 
+  const lineupScopeKey = `${props.environmentId}:${project?.id ?? ""}`;
+  const [loadedSavedLineup, setLoadedSavedLineup] = useState<{
+    readonly key: string;
+    readonly selections: ReadonlyArray<DraftDiscussionMember>;
+    readonly summaryModel: ModelSelection | null;
+  } | null>(null);
   const [customDraftMembers, setCustomDraftMembers] =
     useState<ReadonlyArray<DraftDiscussionMember> | null>(null);
-  const draftMembers = customDraftMembers ?? defaultDraftMembers;
+  const [customSummaryModel, setCustomSummaryModel] = useState<ModelSelection | null | undefined>(
+    undefined,
+  );
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Hydrate the last-used discussion lineup from local preferences once available models resolve.
+  useEffect(() => {
+    if (!serverConfig) return;
+    const availableModelOptions = buildModelOptions(
+      serverConfig,
+      null,
+      undefined,
+      project?.id ?? null,
+    );
+    if (availableModelOptions.length === 0) return;
+    let cancelled = false;
+    void loadSavedDiscussionLineup({
+      environmentId: props.environmentId,
+      projectId: project?.id ?? null,
+      availableOptions: availableModelOptions,
+    }).then((saved) => {
+      if (cancelled || !saved) return;
+      setLoadedSavedLineup({
+        key: lineupScopeKey,
+        selections: saved.selections.map((selection, index) => ({
+          draftId: `saved:${index}:${selection.instanceId}:${selection.model}`,
+          selection,
+        })),
+        summaryModel: saved.summaryModel,
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [lineupScopeKey, project?.id, props.environmentId, serverConfig]);
+
+  const activeSavedLineup = loadedSavedLineup?.key === lineupScopeKey ? loadedSavedLineup : null;
+  const baseDraftMembers = activeSavedLineup?.selections ?? defaultDraftMembers;
+  const draftMembers = customDraftMembers ?? baseDraftMembers;
   const selections = draftMembers.map((entry) => entry.selection);
   const previewMembers = discussionMembers(selections, names);
+  const draftSummaryModel =
+    customSummaryModel !== undefined
+      ? customSummaryModel
+      : (activeSavedLineup?.summaryModel ?? null);
 
-  const [draftSummaryModel, setDraftSummaryModel] = useState<ModelSelection | null>(null);
   const [prompt, setPrompt] = useState("");
   const [pinnedMention, setPinnedMention] = useState<DraftMentionPin | null>(null);
   const [responseMode, setResponseMode] = useState<DiscussionResponseMode>("free");
   const [followUps, setFollowUps] = useState(3);
   const [autoSummarize, setAutoSummarize] = useState(false);
   const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>("approval-required");
+  const [optionsSheetOpen, setOptionsSheetOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const attemptRef = useRef<{ readonly payload: string; readonly id: string } | null>(null);
+
+  useHardwareBack(optionsSheetOpen, () => {
+    cancelPendingDiscussionModelPicker(ownerKey);
+    setOptionsSheetOpen(false);
+    return true;
+  });
 
   const handlePromptChange = (nextPrompt: string) => {
     setPrompt(nextPrompt);
@@ -386,7 +513,7 @@ function DiscussionNewView(props: {
       runtimeMode: effectiveRuntimeMode,
       onSelectModel: (selection) => {
         setCustomDraftMembers((current) => [
-          ...(current ?? defaultDraftMembers),
+          ...(current ?? baseDraftMembers),
           { draftId: uuidv4(), selection },
         ]);
       },
@@ -407,13 +534,13 @@ function DiscussionNewView(props: {
       runtimeMode: effectiveRuntimeMode,
       onSelectModel: (selection) => {
         setCustomDraftMembers((prev) => {
-          const base = prev ?? defaultDraftMembers;
+          const base = prev ?? baseDraftMembers;
           return base.map((item, i) => (i === index ? { ...item, selection } : item));
         });
       },
       onUpdateOptionSelections: (options) => {
         setCustomDraftMembers((prev) => {
-          const base = prev ?? defaultDraftMembers;
+          const base = prev ?? baseDraftMembers;
           return base.map((item, i) =>
             i === index ? { ...item, selection: { ...item.selection, options } } : item,
           );
@@ -423,24 +550,30 @@ function DiscussionNewView(props: {
     });
   };
 
-  const openSummaryModelPicker = () => {
-    openDiscussionModelPicker(navigation, {
-      ownerKey,
-      environmentId: props.environmentId,
-      projectId: project?.id ?? null,
-      cwd: effectiveCwd,
-      selectedModel: draftSummaryModel,
-      runtimeMode: effectiveRuntimeMode,
-      onSelectModel: (selection) => setDraftSummaryModel(selection),
-      onUpdateOptionSelections: (options) =>
-        setDraftSummaryModel((current) => (current ? { ...current, options } : current)),
+  const openSummaryModelPickerFromSheet = () => {
+    setOptionsSheetOpen(false);
+    scheduleDiscussionModelPicker(ownerKey, () => {
+      openDiscussionModelPicker(navigation, {
+        ownerKey,
+        environmentId: props.environmentId,
+        projectId: project?.id ?? null,
+        cwd: effectiveCwd,
+        selectedModel: draftSummaryModel,
+        runtimeMode: effectiveRuntimeMode,
+        onSelectModel: (selection) => setCustomSummaryModel(selection),
+        onUpdateOptionSelections: (options) =>
+          setCustomSummaryModel((current) => {
+            const base = current !== undefined ? current : draftSummaryModel;
+            return base ? { ...base, options } : base;
+          }),
+      });
     });
   };
 
   const removeDraftMember = (index: number) => {
     void Haptics.selectionAsync();
     setCustomDraftMembers((prev) => {
-      const base = prev ?? defaultDraftMembers;
+      const base = prev ?? baseDraftMembers;
       return base.filter((_, i) => i !== index);
     });
   };
@@ -549,6 +682,12 @@ function DiscussionNewView(props: {
       return;
     }
     attemptRef.current = null;
+    void saveDiscussionLineup({
+      environmentId: props.environmentId,
+      projectId: project.id,
+      selections,
+      summaryModel: draftSummaryModel,
+    });
     navigation.dispatch(
       StackActions.replace("Discussion", {
         environmentId: String(props.environmentId),
@@ -556,6 +695,19 @@ function DiscussionNewView(props: {
       }),
     );
   };
+
+  const gitStatusBannerMessage =
+    project === null
+      ? isResolvingProject
+        ? gt`Connecting to environment…`
+        : !hasExplicitTarget
+          ? gt`Choose a project with Workflows enabled.`
+          : null
+      : effectiveBaseRef === null && !sourceWorktreeFailed
+        ? isResolvingSourceWorktree || vcsStatus.isPending
+          ? gt`Resolving Git base commit…`
+          : gt`Requires a Git repository with at least one commit.`
+        : null;
 
   return (
     <View className="flex-1 bg-screen">
@@ -567,11 +719,83 @@ function DiscussionNewView(props: {
 
       <ScreenContent surface="screen">
         <View className="flex-1">
+          {/* Compact tappable Member Pill Row */}
+          <View className="border-b border-border-subtle px-3.5 py-2.5">
+            <View className="flex-row flex-wrap items-center gap-1.5">
+              {draftMembers.map((draftMember, index) => {
+                const { selection } = draftMember;
+                const memberName = previewMembers[index]?.name ?? selection.model;
+                const provider = providerForInstance(serverConfig, selection.instanceId);
+                return (
+                  <View
+                    key={draftMember.draftId}
+                    className="max-w-full flex-row items-center gap-1 rounded-full border border-border-subtle bg-card py-1 pl-2.5 pr-1.5"
+                  >
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={gt`Edit model for ${{ name: memberName }}`}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        openEditModelPicker(index);
+                      }}
+                      className="min-w-0 shrink flex-row items-center gap-1.5 active:opacity-70"
+                    >
+                      {provider ? (
+                        <ProviderIcon
+                          provider={provider.driver}
+                          iconUrl={provider.iconUrl}
+                          size={14}
+                        />
+                      ) : (
+                        <SymbolView name="robot" size={14} tintColorClassName="accent-icon-muted" />
+                      )}
+                      <Text
+                        numberOfLines={1}
+                        className="shrink font-t3-medium text-xs text-foreground"
+                      >
+                        {memberName}
+                      </Text>
+                      <Text
+                        numberOfLines={1}
+                        className="max-w-28 shrink text-2xs text-foreground-muted"
+                      >
+                        {`· ${modelDisplayLabel(serverConfig, selection)}`}
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={gt`Remove ${{ name: memberName }}`}
+                      hitSlop={6}
+                      onPress={() => removeDraftMember(index)}
+                      className="size-6 items-center justify-center rounded-full active:opacity-60"
+                    >
+                      <SymbolView name="xmark" size={11} tintColorClassName="accent-icon-muted" />
+                    </Pressable>
+                  </View>
+                );
+              })}
+
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={gt`Add model`}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  openAddModelPicker();
+                }}
+                className="flex-row items-center gap-1 rounded-full border border-border bg-subtle px-2.5 py-1.5 active:opacity-70"
+              >
+                <SymbolView name="plus" size={12} tintColorClassName="accent-icon-muted" />
+                <Text className="font-t3-medium text-xs text-foreground-secondary">{gt`Add`}</Text>
+              </Pressable>
+            </View>
+          </View>
+
+          {/* Open canvas */}
           <ScreenScrollView
             contentInsetAdjustmentBehavior="automatic"
             keyboardDismissMode="on-drag"
             keyboardShouldPersistTaps="handled"
-            contentContainerClassName="gap-4 px-4 pb-6 pt-3"
+            contentContainerClassName="flex-grow gap-3 px-4 pb-6 pt-4"
           >
             {error ? <ErrorBanner message={error} /> : null}
             {live.error ? <ErrorBanner message={live.error} /> : null}
@@ -599,6 +823,11 @@ function DiscussionNewView(props: {
                 message={gt`The requested project could not be found in this environment.`}
               />
             ) : null}
+            {gitStatusBannerMessage ? (
+              <View className="rounded-2xl border border-border-subtle bg-card px-3.5 py-2.5">
+                <Text className="text-xs text-foreground-muted">{gitStatusBannerMessage}</Text>
+              </View>
+            ) : null}
             {mentionsStale ? (
               <View className="flex-row items-center justify-between gap-3 rounded-2xl border border-warning-border bg-warning px-3.5 py-2.5">
                 <Text className="min-w-0 flex-1 text-xs text-warning-foreground">
@@ -616,131 +845,18 @@ function DiscussionNewView(props: {
               </View>
             ) : null}
 
-            {/* Project & base commit summary */}
-            <ListSection title={gt`Workspace`}>
-              <View className="gap-1 bg-grouped-card px-4 py-3">
-                <Text className="font-t3-medium text-base text-foreground">
-                  {project?.title ??
-                    (isResolvingProject
-                      ? gt`Loading project…`
-                      : hasExplicitTarget
-                        ? gt`Project not found`
-                        : gt`No project selected`)}
-                </Text>
-                <Text className="text-xs text-foreground-muted">
-                  {effectiveBaseRef
-                    ? gt`Base commit ${{ sha: effectiveBaseRef.slice(0, 8) }}`
-                    : sourceWorktreeFailed
-                      ? gt`Source thread branch could not be verified.`
-                      : isResolvingProject || isResolvingSourceWorktree
-                        ? gt`Connecting to environment…`
-                        : vcsStatus.isPending
-                          ? gt`Resolving base commit…`
-                          : gt`Requires a Git repository with at least one commit.`}
-                </Text>
-              </View>
-            </ListSection>
-
-            {/* Participants */}
-            <ListSection
-              title={gt`Members (${{ count: selections.length }})`}
-              footer={gt`Tap any member to switch its model or reasoning effort.`}
-            >
-              {draftMembers.map((draftMember, index) => {
-                const { selection } = draftMember;
-                const memberName = previewMembers[index]?.name ?? selection.model;
-                const provider = providerForInstance(serverConfig, selection.instanceId);
-                return (
-                  <View
-                    key={draftMember.draftId}
-                    className="flex-row items-center gap-3 border-b border-border-subtle bg-grouped-card px-4 py-3"
-                  >
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() => openEditModelPicker(index)}
-                      className="min-w-0 flex-1 flex-row items-center gap-3 active:opacity-70"
-                    >
-                      <View className="size-7 items-center justify-center rounded-full bg-card">
-                        {provider ? (
-                          <ProviderIcon
-                            provider={provider.driver}
-                            iconUrl={provider.iconUrl}
-                            size={18}
-                          />
-                        ) : (
-                          <SymbolView
-                            name="robot"
-                            size={18}
-                            tintColorClassName="accent-icon-muted"
-                          />
-                        )}
-                      </View>
-                      <View className="min-w-0 flex-1 gap-0.5">
-                        <Text
-                          numberOfLines={1}
-                          className="font-t3-medium text-base text-foreground"
-                        >
-                          {memberName}
-                        </Text>
-                        <Text numberOfLines={1} className="text-xs text-foreground-muted">
-                          {modelDisplayLabel(serverConfig, selection)}
-                        </Text>
-                      </View>
-                      <SymbolView
-                        name="chevron.right"
-                        size={14}
-                        tintColorClassName="accent-chevron"
-                      />
-                    </Pressable>
-
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={gt`Remove ${{ name: memberName }}`}
-                      onPress={() => removeDraftMember(index)}
-                      hitSlop={8}
-                      className="size-8 items-center justify-center rounded-full active:opacity-60"
-                    >
-                      <SymbolView
-                        name="xmark.circle"
-                        size={18}
-                        tintColorClassName="accent-icon-muted"
-                      />
-                    </Pressable>
-                  </View>
-                );
-              })}
-
-              <ListActionRow
-                icon="person.badge.plus"
-                label={gt`Add model`}
-                onPress={openAddModelPicker}
+            <View className="flex-1 items-center justify-center gap-2 py-8">
+              <SymbolView
+                name="bubble.left.and.bubble.right"
+                size={28}
+                tintColorClassName="accent-icon-subtle"
               />
-            </ListSection>
-
-            {/* Optional summary model */}
-            <ListSection title={gt`Round summary model`}>
-              <ListActionRow
-                icon="doc.text"
-                label={
-                  draftSummaryModel
-                    ? modelDisplayLabel(serverConfig, draftSummaryModel)
-                    : gt`Automatic`
-                }
-                description={
-                  draftSummaryModel
-                    ? gt`Dedicated summary model`
-                    : gt`Uses the latest active speaker in each round`
-                }
-                onPress={openSummaryModelPicker}
+              <EmptyState
+                variant="plain"
+                title={gt`Start a discussion`}
+                detail={gt`Tap any member pill above to switch models, or ask your question below.`}
               />
-              {draftSummaryModel ? (
-                <ListActionRow
-                  icon="arrow.uturn.backward"
-                  label={gt`Reset to automatic`}
-                  onPress={() => setDraftSummaryModel(null)}
-                />
-              ) : null}
-            </ListSection>
+            </View>
           </ScreenScrollView>
 
           <KeyboardStickyView offset={{ closed: 0, opened: Math.max(0, composerBottomInset - 8) }}>
@@ -748,6 +864,41 @@ function DiscussionNewView(props: {
               prompt={prompt}
               onChangePrompt={handlePromptChange}
               placeholder={gt`Ask the room a question…`}
+              inputRef={composerInputRef}
+              responseMode={responseMode}
+              canUseMultiMemberModes
+              followUps={followUps}
+              autoSummarize={autoSummarize}
+              includeHistory={false}
+              priorRoundCount={0}
+              runtimeMode={effectiveRuntimeMode}
+              runtimeModeChoices={runtimeModeState.choices}
+              onOpenOptions={() => {
+                cancelPendingDiscussionModelPicker(ownerKey);
+                setOptionsSheetOpen(true);
+              }}
+              mentionMembers={previewMembers.map((member, index) => {
+                const provider = providerForInstance(serverConfig, member.instanceId);
+                return {
+                  index,
+                  name: member.name,
+                  ...(provider
+                    ? { provider: { driver: provider.driver, iconUrl: provider.iconUrl } }
+                    : {}),
+                };
+              })}
+              allMembers={previewMembers}
+              queuedMessage={null}
+              canStop={false}
+              busy={busy}
+              disabledReason={disabledReason}
+              onSend={() => void handleStart()}
+              bottomInset={composerBottomInset}
+            />
+          </KeyboardStickyView>
+
+          {optionsSheetOpen ? (
+            <DiscussionTurnOptionsSheet
               responseMode={responseMode}
               onChangeResponseMode={setResponseMode}
               canUseMultiMemberModes
@@ -761,19 +912,16 @@ function DiscussionNewView(props: {
               runtimeMode={effectiveRuntimeMode}
               runtimeModeChoices={runtimeModeState.choices}
               onChangeRuntimeMode={setRuntimeMode}
-              mentionMembers={previewMembers.map((member, index) => ({
-                index,
-                name: member.name,
-              }))}
-              allMembers={previewMembers}
-              queuedMessage={null}
-              canStop={false}
+              showSummaryModelRow
+              summaryModel={draftSummaryModel}
+              serverConfig={serverConfig}
+              canEditSummaryModel
+              onEditSummaryModel={openSummaryModelPickerFromSheet}
+              onClearSummaryModel={() => setCustomSummaryModel(null)}
               busy={busy}
-              disabledReason={disabledReason}
-              onSend={() => void handleStart()}
-              bottomInset={composerBottomInset}
+              onClose={() => setOptionsSheetOpen(false)}
             />
-          </KeyboardStickyView>
+          ) : null}
         </View>
       </ScreenContent>
     </View>
@@ -786,8 +934,11 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const m = useMessages();
   const goBack = useWorkspaceBackNavigation();
   const navigation = useNavigation();
+  const { panes } = useWorkspacePaneState();
   const composerBottomInset = useComposerBottomInset();
   const listRef = useRef<LegendListRef>(null);
+  const composerInputRef = useRef<TextInputInstance | null>(null);
+  const pendingJumpRowKeyRef = useRef<string | null>(null);
 
   const projects = useProjects();
   const rawConfig = useEnvironmentServerConfig(environmentId);
@@ -897,14 +1048,45 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const [memberSelectionOverrides, setMemberSelectionOverrides] = useState<
     ReadonlyMap<number, ModelSelection>
   >(() => new Map());
+  const [independentTabByTurn, setIndependentTabByTurn] = useState<
+    Readonly<Record<number, DiscussionIndependentTabSelection>>
+  >({});
+  const [collapsedReplyKeys, setCollapsedReplyKeys] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [pendingApprovalReplyKeys, setPendingApprovalReplyKeys] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+  const [copyToast, setCopyToast] = useState<{
+    readonly id: number;
+    readonly message: string;
+  } | null>(null);
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [sheetTab, setSheetTab] = useState<DiscussionRoomSheetTab>("channels");
+  const [optionsSheetOpen, setOptionsSheetOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [mutatingMembers, setMutatingMembers] = useState(false);
   const [summarizingTurns, setSummarizingTurns] = useState<ReadonlySet<number>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
   const attemptRef = useRef<{ readonly payload: string; readonly id: string } | null>(null);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Cancel pending picker transitions and clear orphaned model picker sessions on unmount.
+  const showCopyToast = (message: string) => {
+    setCopyToast((previous) => ({ id: (previous?.id ?? 0) + 1, message }));
+  };
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Auto-dismiss the transient copy confirmation toast after a short delay.
+  useEffect(() => {
+    if (!copyToast) return;
+    const timer = setTimeout(() => {
+      setCopyToast((current) => (current?.id === copyToast.id ? null : current));
+    }, COPY_TOAST_DURATION_MS);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [copyToast]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Cancel pending picker transitions and clear orphaned picker sessions on unmount.
   useEffect(() => {
     return () => {
       clearDiscussionModelPickerSessionsForOwner(ownerKey);
@@ -919,11 +1101,33 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     }, [ownerKey]),
   );
 
-  useHardwareBack(sheetOpen, () => {
+  useHardwareBack(sheetOpen || optionsSheetOpen, () => {
     cancelPendingDiscussionModelPicker(ownerKey);
-    setSheetOpen(false);
+    if (optionsSheetOpen) {
+      setOptionsSheetOpen(false);
+    } else {
+      setSheetOpen(false);
+    }
     return true;
   });
+
+  const handlePendingApprovalChange = useCallback((replyKey: string, hasPending: boolean) => {
+    setPendingApprovalReplyKeys((previous) => {
+      if (previous.has(replyKey) === hasPending) return previous;
+      const next = new Set(previous);
+      if (hasPending) {
+        next.add(replyKey);
+      } else {
+        next.delete(replyKey);
+      }
+      return next;
+    });
+  }, []);
+
+  const selectAudience = (next: DiscussionAudience) => {
+    setShowScrollToBottom(false);
+    setAudience(next);
+  };
 
   const selections: ReadonlyArray<ModelSelection> = roster
     ? roster.participants.map((participant, index) => {
@@ -1016,6 +1220,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const effectiveRuntimeMode = runtimeModeState.effectiveMode;
 
   const canStop = run !== null && !ended && !ready && !busy && canUpdate && turn > 0;
+  const canResume = Boolean(run && run.status === "paused" && !ended && canUpdate && !run.retired);
   const canMutateQueue = Boolean(run && !ended && run.status !== "paused" && canUpdate && !busy);
   const queueDisabledReason = !canUpdate
     ? gt`You do not have permission to update this discussion.`
@@ -1038,6 +1243,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
             ? gt`Updating members…`
             : gt`Wait for the current round to finish before changing members.`;
   const canEditSummaryModel = !ended && run?.status !== "paused" && canUpdate;
+  const canEditModels = !ended && canUpdate;
 
   const composerDisabledReason = !canUpdate
     ? gt`You do not have permission to update this discussion.`
@@ -1095,16 +1301,216 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         summaryModel,
       })
     : ({ canSummarize: false, memberIndex: undefined } as const);
+  const canSummarizeAnyTurn = Boolean(run && !ended && run.status !== "paused" && canUpdate);
   const canSummarizeLatest =
-    run !== null &&
-    !ended &&
-    run.status !== "paused" &&
-    canUpdate &&
+    canSummarizeAnyTurn &&
     latestScopedTurnItem !== null &&
     !latestScopedRunning &&
     latestScopedHasReplies &&
     latestSummaryTarget.canSummarize &&
     !summarizingTurns.has(latestScopedTurnItem.turn);
+
+  // Observe thread approval requests ONLY for the latest/active turn's 2–5 members (never historical turns).
+  const observedLatestReplies: Array<{
+    readonly replyKey: string;
+    readonly replyName: string;
+    readonly rowKey: string;
+    readonly turn: number;
+    readonly memberIndex: number;
+    readonly memberName: string;
+    readonly stepEnvironmentId: EnvironmentId;
+    readonly threadId: string;
+    readonly turnId: string | undefined;
+    readonly isLatestTurnForThread: boolean;
+  }> = [];
+  if (!ended && latestScopedTurnItem !== null) {
+    const candidateByMember = new Map<number, DiscussionTurn["replies"][number]>();
+    for (const reply of latestScopedTurnItem.replies) {
+      if (!reply.step?.threadId) continue;
+      const existing = candidateByMember.get(reply.member);
+      if (!existing || reply.step.status === "running" || existing.step?.status !== "running") {
+        candidateByMember.set(reply.member, reply);
+      }
+    }
+    for (const [memberIndex, reply] of candidateByMember) {
+      const step = reply.step;
+      if (!step?.threadId) continue;
+      const stepEnvironmentId = discussionStepEnvironmentId(step.environmentId, environmentId);
+      const stepThreadKey = `${stepEnvironmentId}:${step.threadId}`;
+      const isLatestTurnForThread = latestReplyKeyMap.get(stepThreadKey) === reply.name;
+      const rowKey = discussionReplyRowKey(latestScopedTurnItem.turn, reply.name);
+      observedLatestReplies.push({
+        replyKey: rowKey,
+        replyName: reply.name,
+        rowKey,
+        turn: latestScopedTurnItem.turn,
+        memberIndex,
+        memberName: members[memberIndex]?.name ?? gt`Member ${{ index: memberIndex + 1 }}`,
+        stepEnvironmentId,
+        threadId: step.threadId,
+        turnId: step.turnId,
+        isLatestTurnForThread,
+      });
+    }
+  }
+
+  const activePendingObserved = observedLatestReplies.filter((entry) =>
+    pendingApprovalReplyKeys.has(entry.replyKey),
+  );
+  const pendingMemberIndicesForLatestTurn = new Set(
+    activePendingObserved.map((entry) => entry.memberIndex),
+  );
+  const pendingReplyNamesForLatestTurn = new Set(
+    activePendingObserved.map((entry) => entry.replyName),
+  );
+  const pendingMembersByTurn =
+    latestScopedTurnItem !== null && pendingMemberIndicesForLatestTurn.size > 0
+      ? new Map<number, ReadonlySet<number>>([
+          [latestScopedTurnItem.turn, pendingMemberIndicesForLatestTurn],
+        ])
+      : undefined;
+  const firstPendingObserved = activePendingObserved[0] ?? null;
+  const pendingApprovalTarget: DiscussionComposerPendingApprovalTarget | null = firstPendingObserved
+    ? {
+        memberName: firstPendingObserved.memberName,
+        rowKey: firstPendingObserved.rowKey,
+        turn: firstPendingObserved.turn,
+        memberIndex: firstPendingObserved.memberIndex,
+      }
+    : null;
+
+  let runningProgress: DiscussionComposerRunningProgress | null = null;
+  if (latestScopedTurnItem !== null && latestScopedRunning) {
+    const roundMembers = new Set(latestScopedTurnItem.replies.map((reply) => reply.member));
+    const runningMembers = new Set(
+      latestScopedTurnItem.replies
+        .filter((reply) => reply.step?.status === "running")
+        .map((reply) => reply.member),
+    );
+    runningProgress = {
+      activeCount: runningMembers.size,
+      totalCount:
+        roundMembers.size > 0 ? roundMembers.size : latestScopedTurnItem.message.recipients.length,
+      summarizing: latestScopedSummary?.status === "running",
+    };
+  }
+
+  const feedRows = buildDiscussionFeedRows({
+    turns: scopedTimeline,
+    independentTabByTurn,
+    pendingMembersByTurn,
+    shouldIncludeSummary: (turnItem) => {
+      const summaryState = discussionTurnSummary(data?.steps ?? [], turnItem.turn, stepByName);
+      if (summaryState.status !== null) return true;
+      if (!canSummarizeAnyTurn) return false;
+      const turnRunning = isDiscussionTurnRunning({
+        turn: turnItem.turn,
+        message: turnItem.message,
+        replies: turnItem.replies,
+        stepNames: stepByName,
+        summaryStatus: null,
+        latestAllTurn,
+        runEnded: ended,
+        runStatus: run?.status ?? "waiting",
+      });
+      if (turnRunning) return false;
+      const hasCompletedReply = turnItem.replies.some(
+        ({ step }) =>
+          step?.status === "completed" &&
+          typeof step.result === "string" &&
+          step.result.trim().length > 0 &&
+          step.result.trim() !== DISCUSSION_PASS,
+      );
+      if (!hasCompletedReply) return false;
+      return resolveTurnSummaryTarget({
+        turnItem,
+        members,
+        removedMembers: removedMemberSet,
+        summaryModel,
+      }).canSummarize;
+    },
+  });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Scroll to an Independent-tab reply once LegendList commits the updated rows after switching tabs.
+  useEffect(() => {
+    const targetRowKey = pendingJumpRowKeyRef.current;
+    if (targetRowKey === null) return;
+    const index = findFeedRowIndexByKey(feedRows, targetRowKey);
+    if (index < 0 || index >= feedRows.length) return;
+    pendingJumpRowKeyRef.current = null;
+    listRef.current?.scrollToIndex({ index, animated: true, viewOffset: 8 });
+  }, [feedRows, listRef, pendingJumpRowKeyRef]);
+
+  const handleJumpToRow = (rowKey: string) => {
+    const index = findFeedRowIndexByKey(feedRows, rowKey);
+    if (index < 0 || index >= feedRows.length) return;
+    listRef.current?.scrollToIndex({ index, animated: true, viewOffset: 8 });
+  };
+
+  const handleJumpToPendingApproval = (target: DiscussionComposerPendingApprovalTarget) => {
+    setCollapsedReplyKeys((previous) => {
+      if (!previous.has(target.rowKey)) return previous;
+      const next = new Set(previous);
+      next.delete(target.rowKey);
+      return next;
+    });
+    if (
+      latestScopedTurnItem !== null &&
+      latestScopedTurnItem.turn === target.turn &&
+      latestScopedTurnItem.message.visibility === "independent"
+    ) {
+      setIndependentTabByTurn((previous) => ({
+        ...previous,
+        [target.turn]: target.memberIndex,
+      }));
+    }
+    const index = findFeedRowIndexByKey(feedRows, target.rowKey);
+    if (index >= 0 && index < feedRows.length) {
+      pendingJumpRowKeyRef.current = null;
+      listRef.current?.scrollToIndex({ index, animated: true, viewOffset: 8 });
+    } else {
+      pendingJumpRowKeyRef.current = target.rowKey;
+    }
+  };
+
+  const handleToggleReplyCollapse = (rowKey: string) => {
+    setCollapsedReplyKeys((previous) => {
+      const next = new Set(previous);
+      if (next.has(rowKey)) {
+        next.delete(rowKey);
+      } else {
+        next.add(rowKey);
+      }
+      return next;
+    });
+  };
+
+  const handleSelectIndependentTab = (
+    targetTurn: number,
+    selection: DiscussionIndependentTabSelection,
+  ) => {
+    setIndependentTabByTurn((previous) => ({ ...previous, [targetTurn]: selection }));
+  };
+
+  const handleMentionMember = (memberName: string) => {
+    void Haptics.selectionAsync();
+    setDraftsByScope((previous) => ({
+      ...previous,
+      [scope]: insertMemberMention(previous[scope] ?? "", memberName),
+    }));
+    composerInputRef.current?.focus();
+  };
+
+  const handleListScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
+    const nextShow = shouldShowDiscussionScrollToBottom({
+      scrollHeight: contentSize.height,
+      scrollTop: contentOffset.y,
+      clientHeight: layoutMeasurement.height,
+      following: false,
+    });
+    setShowScrollToBottom((previous) => (previous === nextShow ? previous : nextShow));
+  };
 
   const handleSummarize = async (targetTurn: number, memberIndex?: number) => {
     if (
@@ -1208,6 +1614,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     }
     attemptRef.current = null;
     setPromptForScope(scope, "");
+    setShowScrollToBottom(false);
     listRef.current?.scrollToEnd({ animated: true });
     detail.refresh();
   };
@@ -1533,11 +1940,11 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     scheduleDiscussionModelPicker(ownerKey, open);
   };
 
-  const openEditMemberModelPicker = (memberIndex: number) => {
+  const openEditMemberModelPicker = (memberIndex: number, fromSheet = true) => {
     const member = members[memberIndex];
     const currentSelection = selections[memberIndex];
     if (!member || !currentSelection) return;
-    openPickerAfterClosingSheet(() => {
+    const launch = () => {
       openDiscussionModelPicker(navigation, {
         ownerKey,
         environmentId,
@@ -1573,7 +1980,12 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         },
         onUpdateRuntimeMode: setRuntimeMode,
       });
-    });
+    };
+    if (fromSheet) {
+      openPickerAfterClosingSheet(launch);
+    } else {
+      launch();
+    }
   };
 
   const openAddMemberPicker = () => {
@@ -1616,30 +2028,161 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const title = run ? discussionDisplayTitle(run.title) || gt`Discussion` : gt`Discussion`;
   const scopeLabel = formatAudienceLabel(audience, members, gt`Main room`);
 
+  const memberCountText = gt`${plural(
+    { count: activeMembers.length },
+    {
+      one: part`${{ count: activeMembers.length }} member`,
+      other: part`${{ count: activeMembers.length }} members`,
+    },
+  )}`;
+
+  const headerSubtitle =
+    input?.mode === "chat"
+      ? audience === null
+        ? runningProgress && runningProgress.activeCount > 0 && runningProgress.totalCount > 0
+          ? gt`${{ active: runningProgress.activeCount }}/${{ total: runningProgress.totalCount }} replying`
+          : runningScopes.has("public")
+            ? gt`Main room · Replying…`
+            : gt`Main room · ${{ members: memberCountText }}`
+        : audience.length === 1
+          ? gt`Private · ${{ channel: scopeLabel }}`
+          : gt`Group · ${{ channel: scopeLabel }}`
+      : undefined;
+
+  // Keep titleMenu item ids stable so AndroidAnchoredMenu never remounts mid-stream and iOS stays steady.
+  const titleMenuItems: AppBarMenuItem[] = [];
+  if (input && input.mode === "chat") {
+    titleMenuItems.push({
+      id: "scope:public",
+      title: gt`Main room`,
+      subtitle: runningScopes.has("public") ? gt`Replying…` : memberCountText,
+      icon: "bubble.left.and.bubble.right",
+      selected: audience === null,
+      onPress: () => {
+        void Haptics.selectionAsync();
+        selectAudience(null);
+      },
+    });
+    for (const branch of branches) {
+      const branchKey = audienceScopeKey(branch.audience);
+      const branchLabel = formatAudienceLabel(branch.audience, members, gt`Main room`);
+      titleMenuItems.push({
+        id: `scope:${branchKey}`,
+        title: branchLabel,
+        ...(runningScopes.has(branchKey) ? { subtitle: gt`Replying…` } : {}),
+        icon: branch.audience.length === 1 ? "person.fill" : "person.2",
+        selected: sameAudience(audience, branch.audience),
+        onPress: () => {
+          void Haptics.selectionAsync();
+          selectAudience(branch.audience);
+        },
+      });
+    }
+    if (audience !== null && !branches.some((branch) => sameAudience(branch.audience, audience))) {
+      titleMenuItems.push({
+        id: `scope:${scope}`,
+        title: scopeLabel,
+        icon: audience.length === 1 ? "person.fill" : "person.2",
+        selected: true,
+        onPress: () => {},
+      });
+    }
+    const dmSubItems: AppBarMenuItem[] = activeMembers.flatMap((memberIndex) => {
+      const member = members[memberIndex];
+      if (!member) return [];
+      return [
+        {
+          id: `dm:${memberIndex}`,
+          title: member.name,
+          icon: "person.fill",
+          selected: sameAudience(audience, [memberIndex]),
+          onPress: () => {
+            void Haptics.selectionAsync();
+            selectAudience([memberIndex]);
+          },
+        },
+      ];
+    });
+    if (dmSubItems.length > 0) {
+      titleMenuItems.push({
+        id: "private-chat-menu",
+        title: gt`Private chat with…`,
+        icon: "person.fill",
+        items: dmSubItems,
+      });
+    }
+    titleMenuItems.push({
+      id: "manage-channels",
+      title: gt`Manage channels…`,
+      icon: "slider.horizontal.3",
+      onPress: () => {
+        void Haptics.selectionAsync();
+        cancelPendingDiscussionModelPicker(ownerKey);
+        setSheetTab("channels");
+        setSheetOpen(true);
+      },
+    });
+  }
+
+  // Max 2 trailing chrome items: person.2 (Members) + ellipsis menu (freeing ~48dp for the title).
   const appBarActions: AppBarAction[] = [];
   if (input && input.mode === "chat") {
     appBarActions.push({
-      accessibilityLabel: gt`Channels and members`,
+      accessibilityLabel: gt`Members`,
       icon: "person.2",
       onPress: () => {
         void Haptics.selectionAsync();
         cancelPendingDiscussionModelPicker(ownerKey);
+        setSheetTab("members");
         setSheetOpen(true);
       },
     });
-    appBarActions.push({
-      accessibilityLabel: gt`Summarize latest round`,
+  }
+
+  const roomMenuItems: AppBarMenuItem[] = [];
+  if (run) {
+    roomMenuItems.push({
+      id: "copy-link",
+      title: gt`Copy discussion link`,
+      icon: "link",
+      onPress: () => {
+        const target = discussionChipCopyTarget(
+          { environmentId, runId: run.runId },
+          run.title,
+          undefined,
+          m,
+        );
+        void copyThreadReference(target).then((didCopy) => {
+          if (didCopy) {
+            showCopyToast(gt`Copied discussion link`);
+          } else {
+            Dialog.alert(target.failureTitle, gt`Try copying this discussion again.`);
+          }
+        });
+      },
+    });
+    roomMenuItems.push({
+      id: "copy-id",
+      title: gt`Copy discussion ID`,
+      icon: "doc.on.doc",
+      onPress: () => {
+        copyTextWithHaptic(run.runId, { target: "discussion-id" });
+        showCopyToast(gt`Copied discussion ID`);
+      },
+    });
+  }
+  if (input && input.mode === "chat") {
+    roomMenuItems.push({
+      id: "summarize-latest",
+      title: gt`Summarize latest round`,
       icon: "doc.text",
       disabled: !canSummarizeLatest,
-      loading: latestScopedTurnItem !== null && summarizingTurns.has(latestScopedTurnItem.turn),
       onPress: () => {
         if (!latestScopedTurnItem || !latestSummaryTarget.canSummarize) return;
         void handleSummarize(latestScopedTurnItem.turn, latestSummaryTarget.memberIndex);
       },
     });
   }
-
-  const roomMenuItems: AppBarMenuItem[] = [];
   if (run && canUpdate) {
     roomMenuItems.push({
       id: "rename",
@@ -1736,15 +2279,106 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       ? [{ title: gt`Discussion options`, icon: "ellipsis", items: roomMenuItems }]
       : [];
 
+  const runningBackgroundBranch =
+    audience === null
+      ? (branches.find((branch) => runningScopes.has(audienceScopeKey(branch.audience))) ?? null)
+      : null;
+
+  const renderFeedRow = ({ item: row }: { readonly item: DiscussionFeedRow }) => {
+    if (!data) return null;
+    if (row.kind === "turn-prompt") {
+      const isObservedTurn =
+        latestScopedTurnItem !== null && row.turn.turn === latestScopedTurnItem.turn;
+      return (
+        <DiscussionTurnPromptRow
+          turnItem={row.turn}
+          activeIndependentMember={row.activeIndependentMember}
+          members={members}
+          steps={data.steps}
+          pendingMemberIndices={isObservedTurn ? pendingMemberIndicesForLatestTurn : undefined}
+          pendingReplyNames={isObservedTurn ? pendingReplyNamesForLatestTurn : undefined}
+          onSelectIndependentTab={handleSelectIndependentTab}
+          onJumpToRow={handleJumpToRow}
+        />
+      );
+    }
+    if (row.kind === "reply") {
+      const rowKey = row.key;
+      const hasPending = pendingApprovalReplyKeys.has(rowKey);
+      return (
+        <DiscussionReplyRow
+          environmentId={environmentId}
+          runId={runId}
+          runEnded={ended}
+          turnItem={row.turn}
+          reply={row.reply}
+          latestReplyKeyByThreadMap={latestReplyKeyMap}
+          members={members}
+          serverConfig={serverConfig}
+          collapsed={collapsedReplyKeys.has(rowKey)}
+          hasPendingApproval={hasPending}
+          canEditModels={canEditModels}
+          canPrivateChat={
+            !removedMemberSet.has(row.reply.member) && !sameAudience(audience, [row.reply.member])
+          }
+          onToggleCollapse={handleToggleReplyCollapse}
+          onMentionMember={handleMentionMember}
+          onPrivateChatMember={(memberIndex) => {
+            void Haptics.selectionAsync();
+            selectAudience([memberIndex]);
+          }}
+          onEditMemberModel={(memberIndex) => openEditMemberModelPicker(memberIndex, false)}
+          onCopiedReply={() => showCopyToast(gt`Copied reply`)}
+        />
+      );
+    }
+    return (
+      <DiscussionTurnSummaryRow
+        environmentId={environmentId}
+        runStatus={run?.status ?? "waiting"}
+        runEnded={ended}
+        latestAllTurn={latestAllTurn}
+        turnItem={row.turn}
+        steps={data.steps}
+        members={members}
+        removedMembers={removedMemberSet}
+        serverConfig={serverConfig}
+        summaryModel={summaryModel}
+        canSummarize={canSummarizeAnyTurn}
+        summarizing={summarizingTurns.has(row.turn.turn)}
+        onSummarize={(targetTurn, memberIndex) => void handleSummarize(targetTurn, memberIndex)}
+      />
+    );
+  };
+
   return (
     <View className="flex-1 bg-screen">
       <AppBar
         title={title}
-        subtitle={input?.mode === "chat" ? scopeLabel : undefined}
+        titleMenu={
+          titleMenuItems.length > 0
+            ? { items: titleMenuItems, paneWidth: panes.contentPaneWidth }
+            : undefined
+        }
+        subtitle={headerSubtitle}
+        subtitleAccent={audience !== null}
         onBackToList={goBack}
         actions={appBarActions}
         menus={appBarMenus}
       />
+
+      {/* Lightweight headless approval observers for ONLY the latest turn's 2–5 member threads */}
+      {observedLatestReplies.map((entry) => (
+        <LatestTurnReplyApprovalObserver
+          key={`${entry.stepEnvironmentId}:${entry.threadId}:${entry.replyKey}`}
+          environmentId={entry.stepEnvironmentId}
+          threadId={entry.threadId}
+          turnId={entry.turnId}
+          isLatestTurnForThread={entry.isLatestTurnForThread}
+          replyKey={entry.replyKey}
+          onPendingChange={handlePendingApprovalChange}
+        />
+      ))}
 
       <ScreenContent surface="screen">
         {!data ? (
@@ -1776,74 +2410,63 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
           </View>
         ) : (
           <View className="flex-1">
-            {/* Scope switcher pills */}
-            <View className="border-b border-border-subtle bg-screen px-3 py-2">
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerClassName="flex-row items-center gap-1.5"
+            {/* Conditional 32dp contextual strip: 0dp in Main room unless a background channel is running */}
+            {audience !== null ? (
+              <View className="flex-row items-center justify-between gap-2 border-b border-border-subtle bg-subtle/40 px-3.5 py-1.5">
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={gt`Back to Main room`}
+                  hitSlop={6}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    selectAudience(null);
+                  }}
+                  className="flex-row items-center gap-1.5 active:opacity-70"
+                >
+                  <SymbolView name="arrow.left" size={13} tintColorClassName="accent-primary" />
+                  <Text className="font-t3-medium text-xs text-primary-text">{gt`Main room`}</Text>
+                  {runningScopes.has("public") ? (
+                    <View className="size-1.5 rounded-full bg-primary" />
+                  ) : null}
+                </Pressable>
+                <Text numberOfLines={1} className="shrink text-2xs text-foreground-muted">
+                  {gt`Keeps main room context`}
+                </Text>
+              </View>
+            ) : runningBackgroundBranch ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={gt`Jump to active channel`}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  selectAudience(runningBackgroundBranch.audience);
+                }}
+                className="flex-row items-center justify-between gap-2 border-b border-border-subtle bg-subtle/40 px-3.5 py-1.5 active:opacity-75"
               >
-                <Chip
-                  size="small"
-                  selected={audience === null}
-                  icon={
-                    runningScopes.has("public") ? "circle.fill" : "bubble.left.and.bubble.right"
-                  }
-                  label={gt`Main room`}
-                  onPress={() => {
-                    void Haptics.selectionAsync();
-                    setAudience(null);
-                  }}
-                />
-                {branches.map((branch) => {
-                  const branchKey = audienceScopeKey(branch.audience);
-                  const branchLabel = formatAudienceLabel(branch.audience, members, gt`Main room`);
-                  const branchRunning = runningScopes.has(branchKey);
-                  return (
-                    <Chip
-                      key={branchKey}
-                      size="small"
-                      selected={sameAudience(audience, branch.audience)}
-                      icon={
-                        branchRunning
-                          ? "circle.fill"
-                          : branch.audience.length === 1
-                            ? "person.fill"
-                            : "person.2"
-                      }
-                      label={branchLabel}
-                      onPress={() => {
-                        void Haptics.selectionAsync();
-                        setAudience(branch.audience);
-                      }}
-                    />
-                  );
-                })}
-                {audience !== null &&
-                !branches.some((branch) => sameAudience(branch.audience, audience)) ? (
-                  <Chip
-                    size="small"
-                    selected
-                    icon={audience.length === 1 ? "person.fill" : "person.2"}
-                    label={scopeLabel}
-                  />
-                ) : null}
-                <Chip
-                  size="small"
-                  icon="plus"
-                  label={gt`Channels`}
-                  onPress={() => {
-                    void Haptics.selectionAsync();
-                    cancelPendingDiscussionModelPicker(ownerKey);
-                    setSheetOpen(true);
-                  }}
-                />
-              </ScrollView>
-            </View>
+                <View className="min-w-0 flex-1 flex-row items-center gap-1.5">
+                  <View className="size-1.5 rounded-full bg-primary" />
+                  <Text
+                    numberOfLines={1}
+                    className="min-w-0 shrink font-t3-medium text-xs text-foreground-secondary"
+                  >
+                    {gt`${{
+                      channel: formatAudienceLabel(
+                        runningBackgroundBranch.audience,
+                        members,
+                        gt`Main room`,
+                      ),
+                    }} is replying…`}
+                  </Text>
+                </View>
+                <Text className="shrink-0 font-t3-medium text-xs text-primary-text">
+                  {gt({ context: "verb, jump to active channel" })`Open`}
+                </Text>
+              </Pressable>
+            ) : null}
 
             {/* Status banners */}
             {live.error || detail.error ? (
-              <View className="px-4 pt-2">
+              <View className="px-3.5 pt-2">
                 <ErrorBanner
                   message={
                     live.error ??
@@ -1855,13 +2478,13 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
             ) : null}
 
             {error ? (
-              <View className="px-4 pt-2">
+              <View className="px-3.5 pt-2">
                 <ErrorBanner message={error} />
               </View>
             ) : null}
 
             {archived ? (
-              <View className="mx-4 mt-2 flex-row items-center justify-between gap-3 rounded-2xl border border-border bg-card px-3.5 py-2.5">
+              <View className="mx-3.5 mt-2 flex-row items-center justify-between gap-3 rounded-2xl border border-border bg-card px-3.5 py-2.5">
                 <Text className="min-w-0 flex-1 text-xs text-foreground-secondary">
                   <T>This discussion is archived. Sending a message unarchives it automatically.</T>
                 </Text>
@@ -1882,7 +2505,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
             ) : null}
 
             {ended ? (
-              <View className="mx-4 mt-2 flex-row items-center justify-between gap-3 rounded-2xl border border-border bg-card px-3.5 py-2.5">
+              <View className="mx-3.5 mt-2 flex-row items-center justify-between gap-3 rounded-2xl border border-border bg-card px-3.5 py-2.5">
                 <Text className="min-w-0 flex-1 text-xs text-foreground-secondary">
                   {allowReopen ? (
                     <T>This discussion has ended.</T>
@@ -1909,11 +2532,11 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
             ) : null}
 
             {run && run.status === "paused" && !ended ? (
-              <View className="mx-4 mt-2 gap-2 rounded-2xl border border-danger-border bg-danger p-3.5">
+              <View className="mx-3.5 mt-2 gap-2 rounded-2xl border border-danger-border bg-danger p-3.5">
                 <Text className="font-t3-semibold text-sm text-danger-foreground">
                   {run.detail?.trim() || gt`This discussion paused after a step failed.`}
                 </Text>
-                {canUpdate && !run.retired ? (
+                {canResume ? (
                   <Button
                     tone="primary"
                     size="compact"
@@ -1926,7 +2549,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
             ) : null}
 
             {removedInAudience.length > 0 ? (
-              <View className="mx-4 mt-2 flex-row items-center justify-between gap-3 rounded-2xl border border-warning-border bg-warning px-3.5 py-2.5">
+              <View className="mx-3.5 mt-2 flex-row items-center justify-between gap-3 rounded-2xl border border-warning-border bg-warning px-3.5 py-2.5">
                 <Text className="min-w-0 flex-1 text-xs text-warning-foreground">
                   <T>This channel includes a removed member and is read-only until restored.</T>
                 </Text>
@@ -1940,61 +2563,79 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
               </View>
             ) : null}
 
-            {/* Scrollable transcript */}
-            <LegendList
-              ref={listRef}
-              renderScrollComponent={NativeScrollView}
-              data={scopedTimeline}
-              keyExtractor={(item) => `turn:${item.turn}`}
-              extraData={{
-                stepsLength: data.steps.length,
-                latestAllTurn,
-                summarizingSize: summarizingTurns.size,
-                summaryModel,
-                canUpdate,
-                runStatus: run?.status,
-              }}
-              estimatedItemSize={260}
-              className="flex-1"
-              contentInsetAdjustmentBehavior="automatic"
-              keyboardDismissMode="on-drag"
-              keyboardShouldPersistTaps="handled"
-              contentContainerStyle={{ paddingBottom: 16, paddingTop: 4 }}
-              ListEmptyComponent={
-                <View className="px-4 pt-12">
-                  <EmptyState
-                    variant="plain"
-                    title={gt`No messages in ${{ channel: scopeLabel }}`}
-                    detail={
-                      audience === null
-                        ? gt`Send a message below to kick off the next round.`
-                        : gt`Start a private side conversation with ${{ channel: scopeLabel }}. They keep context from the main room.`
-                    }
+            {/* Flattened scrollable transcript + floating scroll-to-bottom button */}
+            <View className="relative flex-1">
+              <LegendList
+                ref={listRef}
+                renderScrollComponent={NativeScrollView}
+                recycleItems={false}
+                scrollsChildToFocus={false}
+                maintainVisibleContentPosition
+                data={feedRows}
+                keyExtractor={(row) => row.key}
+                getItemType={(row) => row.kind}
+                extraData={{
+                  stepsLength: data.steps.length,
+                  latestAllTurn,
+                  summarizingTurns,
+                  summaryModel,
+                  canUpdate,
+                  runStatus: run?.status,
+                  collapsedReplyKeys,
+                  pendingApprovalReplyKeys,
+                  independentTabByTurn,
+                }}
+                estimatedItemSize={180}
+                className="flex-1"
+                contentInsetAdjustmentBehavior="automatic"
+                keyboardDismissMode="on-drag"
+                keyboardShouldPersistTaps="handled"
+                contentContainerStyle={{ paddingBottom: 20, paddingTop: 4 }}
+                onScroll={handleListScroll}
+                scrollEventThrottle={64}
+                ListEmptyComponent={
+                  <View className="px-4 pt-12">
+                    <EmptyState
+                      variant="plain"
+                      title={gt`No messages in ${{ channel: scopeLabel }}`}
+                      detail={
+                        audience === null
+                          ? gt`Send a message below to kick off the next round.`
+                          : gt`Start a private side conversation with ${{ channel: scopeLabel }}. They keep context from the main room.`
+                      }
+                    />
+                  </View>
+                }
+                renderItem={renderFeedRow}
+              />
+
+              {showScrollToBottom && feedRows.length > 0 ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={gt`Scroll to bottom`}
+                  hitSlop={6}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    listRef.current?.scrollToEnd({ animated: true });
+                    setShowScrollToBottom(false);
+                  }}
+                  className="absolute bottom-3 right-3 size-10 items-center justify-center rounded-full border border-border bg-card shadow-sm active:opacity-75"
+                >
+                  <SymbolView name="arrow.down" size={16} tintColorClassName="accent-foreground" />
+                </Pressable>
+              ) : null}
+
+              {copyToast ? (
+                <View pointerEvents="box-none" className="absolute inset-x-3 bottom-3">
+                  <Toast
+                    singleLine
+                    tone="success"
+                    message={copyToast.message}
+                    onDismiss={() => setCopyToast(null)}
                   />
                 </View>
-              }
-              renderItem={({ item: turnItem }) => (
-                <DiscussionTurnCard
-                  environmentId={environmentId}
-                  runId={runId}
-                  runStatus={run?.status ?? "waiting"}
-                  runEnded={ended}
-                  latestAllTurn={latestAllTurn}
-                  latestReplyKeyByThreadMap={latestReplyKeyMap}
-                  turnItem={turnItem}
-                  steps={data.steps}
-                  members={members}
-                  removedMembers={removedMemberSet}
-                  serverConfig={serverConfig}
-                  summaryModel={summaryModel}
-                  canSummarize={Boolean(run && !ended && run.status !== "paused" && canUpdate)}
-                  summarizing={summarizingTurns.has(turnItem.turn)}
-                  onSummarize={(targetTurn, memberIndex) =>
-                    void handleSummarize(targetTurn, memberIndex)
-                  }
-                />
-              )}
-            />
+              ) : null}
+            </View>
 
             {/* Composer pinned above keyboard */}
             <KeyboardStickyView
@@ -2008,6 +2649,56 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                     ? gt`Message the room…`
                     : gt`Message ${{ channel: scopeLabel }}…`
                 }
+                inputRef={composerInputRef}
+                responseMode={effectiveResponseMode}
+                canUseMultiMemberModes={canUseMultiMemberModes}
+                followUps={followUps}
+                autoSummarize={autoSummarize}
+                includeHistory={includeHistory}
+                priorRoundCount={priorRoundCount}
+                runtimeMode={effectiveRuntimeMode}
+                runtimeModeChoices={runtimeModeState.choices}
+                onOpenOptions={() => {
+                  cancelPendingDiscussionModelPicker(ownerKey);
+                  setOptionsSheetOpen(true);
+                }}
+                mentionMembers={activeEligible.flatMap((index) => {
+                  const member = members[index];
+                  if (!member) return [];
+                  const provider = providerForInstance(serverConfig, member.instanceId);
+                  return [
+                    {
+                      index,
+                      name: member.name,
+                      ...(provider
+                        ? { provider: { driver: provider.driver, iconUrl: provider.iconUrl } }
+                        : {}),
+                    },
+                  ];
+                })}
+                allMembers={members}
+                queuedMessage={queuedDiscussion?.message ?? null}
+                canMutateQueue={canMutateQueue}
+                queueDisabledReason={queueDisabledReason}
+                onSendQueuedNow={() => void handleSendQueuedNow()}
+                onCancelQueued={handleCancelQueued}
+                canStop={canStop}
+                onStop={handleStop}
+                canResume={canResume}
+                onResume={() => void handleResumeRun()}
+                pendingApprovalTarget={pendingApprovalTarget}
+                onPressPendingApproval={handleJumpToPendingApproval}
+                runningProgress={runningProgress}
+                busy={busy}
+                disabledReason={composerDisabledReason}
+                onSend={(opts) => void handleSend(opts)}
+                bottomInset={composerBottomInset}
+              />
+            </KeyboardStickyView>
+
+            {/* Turn options native Sheet */}
+            {optionsSheetOpen ? (
+              <DiscussionTurnOptionsSheet
                 responseMode={effectiveResponseMode}
                 onChangeResponseMode={setResponseMode}
                 canUseMultiMemberModes={canUseMultiMemberModes}
@@ -2021,29 +2712,16 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 runtimeMode={effectiveRuntimeMode}
                 runtimeModeChoices={runtimeModeState.choices}
                 onChangeRuntimeMode={setRuntimeMode}
-                mentionMembers={activeEligible.flatMap((index) => {
-                  const member = members[index];
-                  return member ? [{ index, name: member.name }] : [];
-                })}
-                allMembers={members}
-                queuedMessage={queuedDiscussion?.message ?? null}
-                canMutateQueue={canMutateQueue}
-                queueDisabledReason={queueDisabledReason}
-                onSendQueuedNow={() => void handleSendQueuedNow()}
-                onCancelQueued={handleCancelQueued}
-                canStop={canStop}
-                onStop={handleStop}
                 busy={busy}
-                disabledReason={composerDisabledReason}
-                onSend={(opts) => void handleSend(opts)}
-                bottomInset={composerBottomInset}
+                onClose={() => setOptionsSheetOpen(false)}
               />
-            </KeyboardStickyView>
+            ) : null}
 
             {/* Channels & Members native Sheet */}
             {sheetOpen ? (
               <DiscussionRoomSheet
                 environmentId={environmentId}
+                initialTab={sheetTab}
                 timeline={timeline}
                 members={members}
                 activeMembers={activeMembers}
@@ -2053,13 +2731,13 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 audience={audience}
                 runActive={!ended}
                 summaryModel={summaryModel}
-                canEditModels={!ended && canUpdate}
+                canEditModels={canEditModels}
                 canManageMembers={canManageMembers}
                 memberManageDisabledReason={memberManageDisabledReason}
                 canEditSummaryModel={canEditSummaryModel}
                 mutating={mutatingMembers}
-                onSelectAudience={setAudience}
-                onEditMemberModel={openEditMemberModelPicker}
+                onSelectAudience={selectAudience}
+                onEditMemberModel={(memberIndex) => openEditMemberModelPicker(memberIndex, true)}
                 onAddMember={openAddMemberPicker}
                 onRemoveMember={(memberIndex) => {
                   const memberName = members[memberIndex]?.name ?? "";

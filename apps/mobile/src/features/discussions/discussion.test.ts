@@ -10,6 +10,7 @@ import type {
 } from "@t3tools/client-runtime/state/thread-requests";
 import {
   DISCUSSION_ARCHIVED_TAG,
+  DISCUSSION_PASS,
   EnvironmentId,
   NodeId,
   ProjectId,
@@ -36,21 +37,29 @@ import type { DiscussionModelPickerSession } from "./contracts";
 import {
   areDraftMentionTargetsStale,
   audienceScopeKey,
+  buildDiscussionFeedRows,
   buildDiscussionMessagePayload,
+  buildRoundMemberJumpItems,
   canCreatePrivateGroup,
   canReopenDiscussion,
   clearPickerSessionForOwner,
   clearPickerSessionIfMatch,
+  completeLeadingMemberMention,
   createDraftMentionPin,
   createInitialComposerRoomState,
   deriveDiscussionComposerDefaults,
   discussionContinuationTurnItems,
   discussionDestructiveStateSnapshot,
+  discussionPromptRowKey,
+  discussionReplyRowKey,
   discussionSummaryCandidateMembers,
+  discussionSummaryRowKey,
   ensureLockedSelectedModelOption,
   expandRestartContinuationRunIds,
+  extractLeadingMentionQuery,
   filterDiscussionPickerModels,
   filterPendingRequestsForTurn,
+  findFeedRowIndexByKey,
   formatAudienceLabel,
   formatModelEffortSummary,
   hasUnrestorableQueuedPayload,
@@ -60,6 +69,7 @@ import {
   isQueuedDiscussionUnchanged,
   isValidBaseRefSha,
   latestReplyKeyByThread,
+  matchesLeadingMentionQuery,
   providerDisplayNamesMap,
   queuedDiscussionFingerprint,
   reconcileComposerRoomState,
@@ -67,6 +77,7 @@ import {
   resolveDiscussionRuntimeModeState,
   resolveFilteredProjectKeys,
   resolveFirstDiscussionRecipients,
+  resolveIndependentTabSelection,
   resolveRuntimeModeTargetSelections,
   resolveSourceThreadBaseRefCwd,
   resolveTurnSummaryTarget,
@@ -76,8 +87,13 @@ import {
   shouldRedirectDiscussionToWorkflowRun,
   updateDraftMentionPinOnPromptChange,
   validatePrivateGroupSelection,
+  type DiscussionTurn,
   type DraftDiscussionMember,
 } from "./discussionHelpers";
+import {
+  resolveSavedDiscussionLineupFromStore,
+  validateSavedDiscussionLineup,
+} from "./discussionPrefs";
 import {
   isActiveDiscussionRoute,
   redirectDiscussionQueryLink,
@@ -1494,5 +1510,366 @@ describe("discussionHelpers", () => {
       {},
     );
     expect(seeded.q1?.selectedOptionValues).toEqual(["yes"]);
+  });
+
+  it("completes and extracts leading @mentions cleanly without mid-sentence triggers or prefix collisions", () => {
+    const members = [
+      { name: "Codex" },
+      { name: "Claude" },
+      { name: "MiniMax Code" },
+      { name: "MiniMax Code (2)" },
+    ];
+    const multiWordOnlyMembers = [{ name: "Codex" }, { name: "MiniMax Code (2)" }];
+
+    // Leading @ query extraction triggers only on leading mentions, never mid-sentence or multiline.
+    expect(extractLeadingMentionQuery("@", members)).toBe("");
+    expect(extractLeadingMentionQuery("@co", members)).toBe("co");
+    expect(extractLeadingMentionQuery("  @Co", members)).toBe("Co");
+    expect(extractLeadingMentionQuery("@Claude @co", members)).toBe("co");
+    expect(extractLeadingMentionQuery("@MiniMax Code", multiWordOnlyMembers)).toBe("MiniMax Code");
+    expect(extractLeadingMentionQuery("foo @co", members)).toBeNull();
+    expect(extractLeadingMentionQuery("@Claude foo @co", members)).toBeNull();
+    expect(extractLeadingMentionQuery("@Codex check this", members)).toBeNull();
+    expect(extractLeadingMentionQuery("@co\nnext line", members)).toBeNull();
+    expect(extractLeadingMentionQuery("@nomatch", members)).toBeNull();
+
+    // 1-arg form without members still handles simple leading @tokens and rejects mid-sentence @.
+    expect(extractLeadingMentionQuery("@")).toBe("");
+    expect(extractLeadingMentionQuery("@co")).toBe("co");
+    expect(extractLeadingMentionQuery("foo @co")).toBeNull();
+    expect(extractLeadingMentionQuery("@Codex check this")).toBeNull();
+
+    expect(matchesLeadingMentionQuery("MiniMax Code (2)", "MiniMax Code")).toBe(true);
+    expect(matchesLeadingMentionQuery("Codex", "co")).toBe(true);
+    expect(matchesLeadingMentionQuery("Claude", "co")).toBe(false);
+
+    // Replaces incomplete leading @query cleanly (fixing "@co" -> "@Codex @co").
+    expect(completeLeadingMemberMention("@", "Codex")).toBe("@Codex ");
+    expect(completeLeadingMemberMention("@co", "Codex")).toBe("@Codex ");
+    expect(completeLeadingMemberMention("  @Co", "Codex")).toBe("@Codex ");
+    expect(completeLeadingMemberMention("@Claude @co", "Codex", members)).toBe("@Claude @Codex ");
+    expect(completeLeadingMemberMention("@Codex @co", "Codex", members)).toBe("@Codex ");
+
+    // Mid-sentence @ and non-matching leading mentions prepend safely without overwriting.
+    expect(completeLeadingMemberMention("foo @co", "Codex")).toBe("@Codex foo @co");
+    expect(completeLeadingMemberMention("@Claude check this", "Codex")).toBe(
+      "@Codex @Claude check this",
+    );
+    expect(completeLeadingMemberMention("@Codex check this", "Codex")).toBe("@Codex check this");
+    expect(completeLeadingMemberMention("", "Codex")).toBe("@Codex ");
+
+    // Multi-word member names with numbered suffixes avoid prefix collisions.
+    expect(completeLeadingMemberMention("@MiniMax Code", "MiniMax Code (2)")).toBe(
+      "@MiniMax Code (2) ",
+    );
+    expect(
+      completeLeadingMemberMention("@MiniMax Code", "MiniMax Code (2)", multiWordOnlyMembers),
+    ).toBe("@MiniMax Code (2) ");
+    expect(
+      completeLeadingMemberMention("@MiniMax Code (2) check this", "MiniMax Code", members),
+    ).toBe("@MiniMax Code @MiniMax Code (2) check this");
+    expect(completeLeadingMemberMention("@MiniMax Code (2) check this", "MiniMax Code")).toBe(
+      "@MiniMax Code @MiniMax Code (2) check this",
+    );
+    expect(
+      completeLeadingMemberMention("@MiniMax Code (2) check this", "MiniMax Code (2)", members),
+    ).toBe("@MiniMax Code (2) check this");
+  });
+
+  it("flattens discussion turns into LegendList rows and resolves Independent mode tabs by priority", () => {
+    const groupTurn = {
+      turn: 0,
+      message: {
+        visibility: "public",
+        recipients: [0, 1],
+        automatic: true,
+        quotes: [],
+        question: "Discuss architecture",
+        models: [],
+      },
+      replies: [
+        {
+          name: "reply-0-0-0",
+          member: 0,
+          step: { status: "completed", result: "Answer from A" },
+        },
+        {
+          name: "reply-0-0-1",
+          member: 1,
+          step: { status: "completed", result: DISCUSSION_PASS },
+        },
+        {
+          name: "reply-0-1-1",
+          member: 1,
+          step: { status: "completed", result: "Follow-up from B" },
+        },
+      ],
+    } as unknown as DiscussionTurn;
+
+    const independentTurn = {
+      turn: 2,
+      message: {
+        visibility: "independent",
+        recipients: [0, 1, 2],
+        automatic: false,
+        quotes: [],
+        question: "Compare independently",
+        models: [],
+      },
+      replies: [
+        {
+          name: "reply-2-0-0",
+          member: 0,
+          step: { status: "completed", result: "Answer 0" },
+        },
+        {
+          name: "reply-2-0-1",
+          member: 1,
+          step: { status: "running" },
+        },
+        {
+          name: "reply-2-0-2",
+          member: 2,
+          step: { status: "completed", result: "Answer 2" },
+        },
+      ],
+    } as unknown as DiscussionTurn;
+
+    // Priority: pending-approval -> running -> first reply's member.
+    expect(
+      resolveIndependentTabSelection({
+        turn: independentTurn,
+        pendingMemberIndices: new Set([2]),
+      }),
+    ).toBe(2);
+    expect(resolveIndependentTabSelection({ turn: independentTurn })).toBe(1);
+    const allCompletedIndependent = {
+      ...independentTurn,
+      replies: independentTurn.replies.map((reply) => ({
+        ...reply,
+        step: { status: "completed", result: `Done ${reply.member}` },
+      })),
+    } as unknown as DiscussionTurn;
+    expect(resolveIndependentTabSelection({ turn: allCompletedIndependent })).toBe(0);
+    expect(
+      resolveIndependentTabSelection({
+        turn: independentTurn,
+        selectedTab: "all",
+        pendingMemberIndices: new Set([2]),
+      }),
+    ).toBe("all");
+
+    // Flattening emits prompt -> filtered replies -> summary (skipping DISCUSSION_PASS).
+    const defaultRows = buildDiscussionFeedRows({
+      turns: [groupTurn, independentTurn],
+      pendingMembersByTurn: { 2: new Set([2]) },
+    });
+    expect(defaultRows.map((row) => row.key)).toEqual([
+      discussionPromptRowKey(0),
+      discussionReplyRowKey(0, "reply-0-0-0"),
+      discussionReplyRowKey(0, "reply-0-1-1"),
+      discussionSummaryRowKey(0),
+      discussionPromptRowKey(2),
+      discussionReplyRowKey(2, "reply-2-0-2"),
+      discussionSummaryRowKey(2),
+    ]);
+    expect(defaultRows[0]?.kind === "turn-prompt" && defaultRows[0].activeIndependentMember).toBe(
+      "all",
+    );
+    expect(defaultRows[2]?.kind === "reply" && defaultRows[2].isLastReplyInTurn).toBe(true);
+    expect(defaultRows[4]?.kind === "turn-prompt" && defaultRows[4].activeIndependentMember).toBe(
+      2,
+    );
+    expect(defaultRows[5]?.kind === "reply" && defaultRows[5].isLatestTurn).toBe(true);
+    expect(findFeedRowIndexByKey(defaultRows, discussionReplyRowKey(2, "reply-2-0-2"))).toBe(5);
+    expect(findFeedRowIndexByKey(defaultRows, "reply:99:missing")).toBe(-1);
+
+    // Toggling Independent round to "all" stacks all 3 replies under turn-prompt.
+    const stackedRows = buildDiscussionFeedRows({
+      turns: [independentTurn],
+      independentTabByTurn: { 2: "all" },
+      shouldIncludeSummary: () => false,
+    });
+    expect(stackedRows.map((row) => row.key)).toEqual([
+      discussionPromptRowKey(2),
+      discussionReplyRowKey(2, "reply-2-0-0"),
+      discussionReplyRowKey(2, "reply-2-0-1"),
+      discussionReplyRowKey(2, "reply-2-0-2"),
+    ]);
+  });
+
+  it("deduplicates 3-AI x 3-pass replies into 3 unique round jump chips with pending -> running -> first priority", () => {
+    const turn = {
+      turn: 4,
+      message: {
+        visibility: "public",
+        recipients: [0, 1, 2],
+        automatic: true,
+        followUps: 6,
+        quotes: [],
+        question: "Deep debate",
+        models: [],
+      },
+      replies: [
+        // Pass 0
+        { name: "reply-4-0-0", member: 0, step: { status: "completed", result: "A0" } },
+        { name: "reply-4-0-1", member: 1, step: { status: "completed", result: "B0" } },
+        { name: "reply-4-0-2", member: 2, step: { status: "completed", result: "C0" } },
+        // Pass 1
+        { name: "reply-4-1-0", member: 0, step: { status: "completed", result: "A1" } },
+        { name: "reply-4-1-1", member: 1, step: { status: "running" } },
+        { name: "reply-4-1-2", member: 2, step: { status: "completed", result: "C1" } },
+        // Pass 2
+        { name: "reply-4-2-0", member: 0, step: { status: "completed", result: "A2" } },
+        { name: "reply-4-2-1", member: 1, step: { status: "completed", result: "B2" } },
+        { name: "reply-4-2-2", member: 2, step: { status: "running" } },
+      ],
+    } as unknown as DiscussionTurn;
+
+    const items = buildRoundMemberJumpItems(turn, new Set([2]));
+    expect(items).toEqual([
+      {
+        member: 0,
+        rowKey: discussionReplyRowKey(4, "reply-4-0-0"),
+        replyName: "reply-4-0-0",
+        status: "completed",
+        hasPendingApproval: false,
+        isRunning: false,
+        replyCount: 3,
+      },
+      {
+        member: 1,
+        rowKey: discussionReplyRowKey(4, "reply-4-1-1"),
+        replyName: "reply-4-1-1",
+        status: "running",
+        hasPendingApproval: false,
+        isRunning: true,
+        replyCount: 3,
+      },
+      {
+        member: 2,
+        rowKey: discussionReplyRowKey(4, "reply-4-2-2"),
+        replyName: "reply-4-2-2",
+        status: "pending-approval",
+        hasPendingApproval: true,
+        isRunning: true,
+        replyCount: 3,
+      },
+    ]);
+
+    // Exact pendingReplyNames override targets the exact pass holding the approval.
+    const targeted = buildRoundMemberJumpItems(turn, new Set([0]), new Set(["reply-4-2-0"]));
+    expect(targeted[0]?.rowKey).toBe(discussionReplyRowKey(4, "reply-4-2-0"));
+    expect(targeted[0]?.status).toBe("pending-approval");
+  });
+
+  it("validates saved discussion lineups against available options and falls back from project to environment scope", () => {
+    const envId = EnvironmentId.make("env-1");
+    const projA = ProjectId.make("proj-a");
+    const projB = ProjectId.make("proj-b");
+    const codexId = ProviderInstanceId.make("codex");
+    const claudeId = ProviderInstanceId.make("claude");
+    const retiredId = ProviderInstanceId.make("old");
+
+    const availableOptions = [
+      {
+        key: "codex:gpt-5.4",
+        slug: "gpt-5.4",
+        providerDriver: "codex",
+        capabilities: null,
+        selection: { instanceId: codexId, model: "gpt-5.4" },
+      },
+      {
+        key: "claude:claude-opus-4-6",
+        slug: "claude-opus-4-6",
+        providerDriver: "claudeAgent",
+        capabilities: null,
+        selection: { instanceId: claudeId, model: "claude-opus-4-6" },
+      },
+      {
+        key: "old:retired-1",
+        slug: "retired-1",
+        providerDriver: "custom",
+        isRetired: true,
+        capabilities: null,
+        selection: { instanceId: retiredId, model: "retired-1" },
+      },
+    ] as unknown as ReadonlyArray<ModelOption>;
+
+    // Drops retired models and returns null if fewer than 2 valid models remain.
+    expect(
+      validateSavedDiscussionLineup(
+        {
+          selections: [
+            { instanceId: codexId, model: "gpt-5.4" },
+            { instanceId: retiredId, model: "retired-1" },
+          ],
+          summaryModel: null,
+        },
+        availableOptions,
+      ),
+    ).toBeNull();
+
+    // Keeps valid >=2 lineup and clears an unavailable summaryModel back to null.
+    const validated = validateSavedDiscussionLineup(
+      {
+        selections: [
+          {
+            instanceId: codexId,
+            model: "gpt-5.4",
+            options: [{ id: "reasoningEffort", value: "high" }],
+          },
+          { instanceId: claudeId, model: "claude-opus-4-6" },
+          { instanceId: retiredId, model: "retired-1" },
+        ],
+        summaryModel: { instanceId: retiredId, model: "retired-1" },
+      },
+      availableOptions,
+    );
+    expect(validated).toEqual({
+      selections: [
+        {
+          instanceId: codexId,
+          model: "gpt-5.4",
+          options: [{ id: "reasoningEffort", value: "high" }],
+        },
+        { instanceId: claudeId, model: "claude-opus-4-6" },
+      ],
+      summaryModel: null,
+    });
+
+    // Resolves project scope first and falls back to environment scope on a different project.
+    const store = {
+      [`${envId}:${projA}`]: {
+        selections: [
+          { instanceId: claudeId, model: "claude-opus-4-6" },
+          { instanceId: claudeId, model: "claude-opus-4-6" },
+        ],
+        summaryModel: { instanceId: codexId, model: "gpt-5.4" },
+      },
+      [envId]: {
+        selections: [
+          { instanceId: codexId, model: "gpt-5.4" },
+          { instanceId: claudeId, model: "claude-opus-4-6" },
+        ],
+        summaryModel: null,
+      },
+    };
+    expect(
+      resolveSavedDiscussionLineupFromStore({
+        byScope: store,
+        environmentId: envId,
+        projectId: projA,
+        availableOptions,
+      }),
+    ).toEqual(store[`${envId}:${projA}`]);
+    expect(
+      resolveSavedDiscussionLineupFromStore({
+        byScope: store,
+        environmentId: envId,
+        projectId: projB,
+        availableOptions,
+      }),
+    ).toEqual(store[envId]);
   });
 });

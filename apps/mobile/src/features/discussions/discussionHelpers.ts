@@ -5,6 +5,7 @@ import {
   discussionStepEnvironmentId,
   discussionTurnItems,
   discussionWorkLabel,
+  isTypingLeadingDiscussionMention,
   type DiscussionTimeline,
   type DiscussionTurnSummaryState,
 } from "@t3tools/client-runtime/discussion";
@@ -30,6 +31,7 @@ import { isCompleteTurnItemRow } from "@t3tools/client-runtime/state/threads";
 import { buildThreadFeed, workEntryRowLabel } from "@t3tools/client-runtime/work-log/thread-feed";
 import {
   clampManagedRuntimeMode,
+  DISCUSSION_PASS,
   discussionAudienceOf,
   isDiscussionArchived,
   PROVIDER_DISPLAY_NAMES,
@@ -313,11 +315,127 @@ export function insertMemberMention(prompt: string, memberName: string): string 
   if (!trimmedName) return prompt;
   const mention = `@${trimmedName}`;
   const trimmedStart = prompt.trimStart();
-  const escaped = trimmedName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  if (new RegExp(`^@${escaped}(?:$|[\\s,:，：])`, "i").test(trimmedStart)) {
+  if (startsWithMemberMention(trimmedStart, trimmedName)) {
     return prompt;
   }
   if (trimmedStart.length === 0) return `${mention} `;
+  return `${mention} ${trimmedStart}`;
+}
+
+function startsWithMemberMention(trimmedStart: string, memberName: string): boolean {
+  if (!trimmedStart.startsWith("@")) return false;
+  if (trimmedStart.slice(1, memberName.length + 1).toLowerCase() !== memberName.toLowerCase()) {
+    return false;
+  }
+  const after = trimmedStart.slice(memberName.length + 1);
+  if (after.length > 0 && !/^[\s,:，：]/.test(after)) return false;
+  return !hasNumberedSuffixAfterName(memberName, after);
+}
+
+function scanLeadingMentions(
+  trimmedStart: string,
+  members: ReadonlyArray<{ readonly name: string }>,
+): {
+  readonly prefix: string;
+  readonly rest: string;
+  readonly matchedNames: ReadonlyArray<string>;
+} {
+  const names = members
+    .map(({ name }) => name.trim())
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  let offset = 0;
+  const matchedNames: string[] = [];
+  while (trimmedStart[offset] === "@") {
+    const slice = trimmedStart.slice(offset);
+    const found = names.find((name) => startsWithMemberMention(slice, name));
+    if (!found) break;
+    matchedNames.push(found.toLowerCase());
+    offset += found.length + 1;
+    while (offset < trimmedStart.length && /[\s,:，：]/.test(trimmedStart[offset]!)) {
+      offset += 1;
+    }
+  }
+  return {
+    prefix: trimmedStart.slice(0, offset),
+    rest: trimmedStart.slice(offset),
+    matchedNames,
+  };
+}
+
+function matchesRawMentionQuery(rawQuery: string, memberName: string): boolean {
+  const normalizedName = memberName.trim().toLowerCase();
+  if (!normalizedName) return false;
+  const query = rawQuery.toLowerCase();
+  if (query === "") return true;
+  return /\s/.test(query) ? normalizedName.startsWith(query) : normalizedName.includes(query);
+}
+
+export function matchesLeadingMentionQuery(memberName: string, query: string): boolean {
+  return matchesRawMentionQuery(query.trim(), memberName);
+}
+
+export function extractLeadingMentionQuery(
+  prompt: string,
+  members?: ReadonlyArray<{ readonly name: string }>,
+  activeEligible?: ReadonlyArray<number>,
+): string | null {
+  if (members !== undefined) {
+    const eligible = activeEligible ?? members.map((_, index) => index);
+    if (eligible.length === 0) return null;
+    if (!isTypingLeadingDiscussionMention(prompt, members, eligible)) return null;
+    const { rest } = scanLeadingMentions(prompt.trimStart(), members);
+    if (!rest.startsWith("@") || /[\r\n]/.test(rest)) return null;
+    return rest.slice(1).trim();
+  }
+  const trimmedStart = prompt.trimStart();
+  if (!trimmedStart.startsWith("@") || /[\r\n]/.test(trimmedStart)) return null;
+  const afterAt = trimmedStart.slice(1);
+  if (/[\s,:，：]/.test(afterAt)) return null;
+  return afterAt.trim();
+}
+
+export function completeLeadingMemberMention(
+  prompt: string,
+  memberName: string,
+  members?: ReadonlyArray<{ readonly name: string }>,
+): string {
+  const trimmedName = memberName.trim();
+  if (!trimmedName) return prompt;
+  const mention = `@${trimmedName}`;
+  const trimmedStart = prompt.trimStart();
+  if (trimmedStart.length === 0) return `${mention} `;
+
+  if (members !== undefined && members.length > 0) {
+    const { prefix, rest, matchedNames } = scanLeadingMentions(trimmedStart, members);
+    const alreadyMentioned = matchedNames.includes(trimmedName.toLowerCase());
+    if (
+      rest.startsWith("@") &&
+      !/[\r\n]/.test(rest) &&
+      matchesRawMentionQuery(rest.slice(1), trimmedName)
+    ) {
+      if (alreadyMentioned) {
+        return prefix.endsWith(" ") ? prefix : `${prefix} `;
+      }
+      const sep = prefix.length > 0 && !/\s$/.test(prefix) ? " " : "";
+      return `${prefix}${sep}${mention} `;
+    }
+    if (alreadyMentioned || startsWithMemberMention(trimmedStart, trimmedName)) {
+      return prompt;
+    }
+    return `${mention} ${trimmedStart}`;
+  }
+
+  if (startsWithMemberMention(trimmedStart, trimmedName)) {
+    return prompt;
+  }
+  if (
+    trimmedStart.startsWith("@") &&
+    !/[\r\n]/.test(trimmedStart) &&
+    matchesRawMentionQuery(trimmedStart.slice(1), trimmedName)
+  ) {
+    return `${mention} `;
+  }
   return `${mention} ${trimmedStart}`;
 }
 
@@ -1178,4 +1296,275 @@ export function clearPickerSessionForOwner(
   ownerKey: string,
 ): DiscussionModelPickerSession | null {
   return current?.ownerKey === ownerKey ? null : current;
+}
+
+export type DiscussionTurn = DiscussionTimeline[number];
+export type DiscussionMemberReply = DiscussionTurn["replies"][number];
+export type DiscussionIndependentTabSelection = number | "all";
+
+export type DiscussionFeedRow =
+  | {
+      readonly kind: "turn-prompt";
+      readonly key: string;
+      readonly turnIndex: number;
+      readonly turn: DiscussionTurn;
+      readonly isLatestTurn: boolean;
+      readonly activeIndependentMember: DiscussionIndependentTabSelection;
+    }
+  | {
+      readonly kind: "reply";
+      readonly key: string;
+      readonly turnIndex: number;
+      readonly turn: DiscussionTurn;
+      readonly reply: DiscussionMemberReply;
+      readonly replyIndex: number;
+      readonly isLatestTurn: boolean;
+      readonly isLastReplyInTurn: boolean;
+    }
+  | {
+      readonly kind: "turn-summary";
+      readonly key: string;
+      readonly turnIndex: number;
+      readonly turn: DiscussionTurn;
+      readonly isLatestTurn: boolean;
+    };
+
+export type DiscussionRoundMemberStatus =
+  | "pending-approval"
+  | "running"
+  | "failed"
+  | "completed"
+  | "queued";
+
+export interface DiscussionRoundMemberJumpItem {
+  readonly member: number;
+  readonly rowKey: string;
+  readonly replyName: string;
+  readonly status: DiscussionRoundMemberStatus;
+  readonly hasPendingApproval: boolean;
+  readonly isRunning: boolean;
+  readonly replyCount: number;
+}
+
+export function discussionPromptRowKey(turn: number): string {
+  return `turn-prompt:${turn}`;
+}
+
+export function discussionReplyRowKey(turn: number, replyName: string): string {
+  return `reply:${turn}:${replyName}`;
+}
+
+export function discussionSummaryRowKey(turn: number): string {
+  return `turn-summary:${turn}`;
+}
+
+export function isVisibleDiscussionReply(reply: DiscussionMemberReply): boolean {
+  const step = reply.step;
+  return !(
+    step?.status === "completed" &&
+    typeof step.result === "string" &&
+    step.result.trim() === DISCUSSION_PASS
+  );
+}
+
+function toMemberIndexSet(
+  indices: ReadonlySet<number> | ReadonlyArray<number> | undefined,
+): ReadonlySet<number> {
+  if (indices === undefined) return new Set<number>();
+  return indices instanceof Set ? indices : new Set(indices);
+}
+
+export function resolveIndependentTabSelection(input: {
+  readonly turn: DiscussionTurn;
+  readonly selectedTab?: DiscussionIndependentTabSelection | undefined;
+  readonly pendingMemberIndices?: ReadonlySet<number> | ReadonlyArray<number> | undefined;
+}): DiscussionIndependentTabSelection {
+  const visibleReplies = input.turn.replies.filter(isVisibleDiscussionReply);
+  if (input.turn.message.visibility !== "independent" || visibleReplies.length < 2) {
+    return "all";
+  }
+  if (input.selectedTab === "all") return "all";
+  if (
+    typeof input.selectedTab === "number" &&
+    visibleReplies.some((reply) => reply.member === input.selectedTab)
+  ) {
+    return input.selectedTab;
+  }
+  const pendingSet = toMemberIndexSet(input.pendingMemberIndices);
+  const pendingReply = visibleReplies.find((reply) => pendingSet.has(reply.member));
+  if (pendingReply !== undefined) return pendingReply.member;
+  const runningReply = visibleReplies.find((reply) => reply.step?.status === "running");
+  if (runningReply !== undefined) return runningReply.member;
+  return visibleReplies[0]!.member;
+}
+
+export interface BuildDiscussionFeedRowsInput {
+  readonly turns: DiscussionTimeline;
+  readonly independentTabByTurn?:
+    | ReadonlyMap<number, DiscussionIndependentTabSelection>
+    | Readonly<Record<number, DiscussionIndependentTabSelection>>
+    | undefined;
+  readonly pendingMembersByTurn?:
+    | ReadonlyMap<number, ReadonlySet<number> | ReadonlyArray<number>>
+    | Readonly<Record<number, ReadonlySet<number> | ReadonlyArray<number>>>
+    | undefined;
+  readonly shouldIncludeSummary?:
+    | ((turn: DiscussionTurn, isLatestTurn: boolean) => boolean)
+    | undefined;
+}
+
+function isReadonlyTurnMap<T>(
+  source: ReadonlyMap<number, T> | Readonly<Record<number, T>>,
+): source is ReadonlyMap<number, T> {
+  return source instanceof Map;
+}
+
+function lookupTurnRecord<T>(
+  source: ReadonlyMap<number, T> | Readonly<Record<number, T>> | undefined,
+  turn: number,
+): T | undefined {
+  if (source === undefined) return undefined;
+  return isReadonlyTurnMap(source) ? source.get(turn) : source[turn];
+}
+
+export function buildDiscussionFeedRows(
+  input: BuildDiscussionFeedRowsInput,
+): ReadonlyArray<DiscussionFeedRow> {
+  const rows: DiscussionFeedRow[] = [];
+  const lastIndex = input.turns.length - 1;
+
+  for (let index = 0; index < input.turns.length; index += 1) {
+    const turn = input.turns[index]!;
+    const turnIndex = turn.turn;
+    const isLatestTurn = index === lastIndex;
+    const visibleReplies = turn.replies.filter(isVisibleDiscussionReply);
+    const pendingMemberIndices = lookupTurnRecord(input.pendingMembersByTurn, turnIndex);
+    const selectedTab = lookupTurnRecord(input.independentTabByTurn, turnIndex);
+    const activeIndependentMember = resolveIndependentTabSelection({
+      turn,
+      selectedTab,
+      pendingMemberIndices,
+    });
+
+    rows.push({
+      kind: "turn-prompt",
+      key: discussionPromptRowKey(turnIndex),
+      turnIndex,
+      turn,
+      isLatestTurn,
+      activeIndependentMember,
+    });
+
+    const emittedReplies =
+      turn.message.visibility === "independent" &&
+      visibleReplies.length >= 2 &&
+      activeIndependentMember !== "all"
+        ? visibleReplies.filter((reply) => reply.member === activeIndependentMember)
+        : visibleReplies;
+
+    for (let replyIndex = 0; replyIndex < emittedReplies.length; replyIndex += 1) {
+      const reply = emittedReplies[replyIndex]!;
+      rows.push({
+        kind: "reply",
+        key: discussionReplyRowKey(turnIndex, reply.name),
+        turnIndex,
+        turn,
+        reply,
+        replyIndex,
+        isLatestTurn,
+        isLastReplyInTurn: replyIndex === emittedReplies.length - 1,
+      });
+    }
+
+    const includeSummary =
+      input.shouldIncludeSummary !== undefined
+        ? input.shouldIncludeSummary(turn, isLatestTurn)
+        : true;
+    if (includeSummary) {
+      rows.push({
+        kind: "turn-summary",
+        key: discussionSummaryRowKey(turnIndex),
+        turnIndex,
+        turn,
+        isLatestTurn,
+      });
+    }
+  }
+
+  return rows;
+}
+
+export function buildRoundMemberJumpItems(
+  turn: DiscussionTurn,
+  pendingMemberIndices?: ReadonlySet<number> | ReadonlyArray<number>,
+  pendingReplyNames?: ReadonlySet<string>,
+): ReadonlyArray<DiscussionRoundMemberJumpItem> {
+  const visibleReplies = turn.replies.filter(isVisibleDiscussionReply);
+  if (visibleReplies.length === 0) return [];
+
+  const pendingSet = toMemberIndexSet(pendingMemberIndices);
+  const repliesByMember = new Map<number, DiscussionMemberReply[]>();
+  for (const reply of visibleReplies) {
+    const existing = repliesByMember.get(reply.member);
+    if (existing) {
+      existing.push(reply);
+    } else {
+      repliesByMember.set(reply.member, [reply]);
+    }
+  }
+
+  const items: DiscussionRoundMemberJumpItem[] = [];
+  for (const [member, memberReplies] of repliesByMember) {
+    const exactPendingReply = pendingReplyNames
+      ? memberReplies.find((reply) => pendingReplyNames.has(reply.name))
+      : undefined;
+    const runningReply = memberReplies.find((reply) => reply.step?.status === "running");
+    const hasPendingApproval = exactPendingReply !== undefined || pendingSet.has(member);
+    const isRunning = runningReply !== undefined;
+    const hasFailed = memberReplies.some((reply) => reply.step?.status === "failed");
+    const hasCompleted = memberReplies.some((reply) => reply.step?.status === "completed");
+
+    let targetReply: DiscussionMemberReply;
+    if (exactPendingReply !== undefined) {
+      targetReply = exactPendingReply;
+    } else if (hasPendingApproval) {
+      targetReply =
+        runningReply ??
+        memberReplies.findLast((reply) => reply.step !== undefined) ??
+        memberReplies[0]!;
+    } else if (runningReply !== undefined) {
+      targetReply = runningReply;
+    } else {
+      targetReply = memberReplies[0]!;
+    }
+
+    const status: DiscussionRoundMemberStatus = hasPendingApproval
+      ? "pending-approval"
+      : isRunning
+        ? "running"
+        : hasFailed
+          ? "failed"
+          : hasCompleted
+            ? "completed"
+            : "queued";
+
+    items.push({
+      member,
+      rowKey: discussionReplyRowKey(turn.turn, targetReply.name),
+      replyName: targetReply.name,
+      status,
+      hasPendingApproval,
+      isRunning,
+      replyCount: memberReplies.length,
+    });
+  }
+
+  return items;
+}
+
+export function findFeedRowIndexByKey(
+  rows: ReadonlyArray<Pick<DiscussionFeedRow, "key">>,
+  rowKey: string,
+): number {
+  return rows.findIndex((row) => row.key === rowKey);
 }

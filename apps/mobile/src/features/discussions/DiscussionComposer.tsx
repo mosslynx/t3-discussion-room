@@ -3,41 +3,62 @@ import {
   discussionSendActionMode,
   formatDiscussionQueuedScope,
 } from "@t3tools/client-runtime/discussion";
-import type { DiscussionMessage, RuntimeMode } from "@t3tools/contracts";
-import type { MenuAction } from "@react-native-menu/menu";
+import type { DiscussionMessage, ProviderDriverKind, RuntimeMode } from "@t3tools/contracts";
 import * as Haptics from "expo-haptics";
 import { useGT, useMessages } from "gt-react-native";
-import { Pressable, ScrollView, View } from "react-native";
+import { useState, type RefObject } from "react";
+import { Pressable, ScrollView, type TextInputInstance, View } from "react-native";
 
+import { ProviderIcon } from "../../components/ProviderIcon";
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text, AppTextInput as TextInput } from "../../components/ui/AppText";
-import { Button } from "../../components/ui/Button";
-import { Chip } from "../../components/ui/Chip";
-import { Menu } from "../../components/ui/Menu";
 import { cn } from "../../lib/cn";
 import type { RuntimeModeChoice } from "../threads/thread-settings-options";
 import type { DiscussionResponseMode } from "./contracts";
-import { insertMemberMention } from "./discussionHelpers";
+import {
+  completeLeadingMemberMention,
+  extractLeadingMentionQuery,
+  matchesLeadingMentionQuery,
+} from "./discussionHelpers";
+
+export interface DiscussionComposerMentionMember {
+  readonly index: number;
+  readonly name: string;
+  readonly provider?: {
+    readonly driver: ProviderDriverKind;
+    readonly iconUrl?: string | undefined;
+  };
+}
+
+export interface DiscussionComposerPendingApprovalTarget {
+  readonly memberName: string;
+  readonly rowKey: string;
+  readonly turn: number;
+  readonly memberIndex: number;
+}
+
+export interface DiscussionComposerRunningProgress {
+  readonly activeCount: number;
+  readonly totalCount: number;
+  readonly summarizing?: boolean;
+}
 
 export interface DiscussionComposerProps {
   readonly prompt: string;
   readonly onChangePrompt: (value: string) => void;
   readonly placeholder: string;
+  readonly inputRef?: RefObject<TextInputInstance | null>;
   readonly responseMode: DiscussionResponseMode;
-  readonly onChangeResponseMode: (mode: DiscussionResponseMode) => void;
   readonly canUseMultiMemberModes: boolean;
   readonly followUps: number;
-  readonly onChangeFollowUps: (count: number) => void;
   readonly autoSummarize: boolean;
-  readonly onChangeAutoSummarize: (enabled: boolean) => void;
   readonly includeHistory: boolean;
-  readonly onChangeIncludeHistory: (enabled: boolean) => void;
   readonly priorRoundCount: number;
   readonly runtimeMode: RuntimeMode;
   readonly runtimeModeChoices: ReadonlyArray<RuntimeModeChoice>;
-  readonly onChangeRuntimeMode: (mode: RuntimeMode) => void;
-  readonly mentionMembers: ReadonlyArray<{ readonly index: number; readonly name: string }>;
+  readonly onOpenOptions: () => void;
+  readonly mentionMembers: ReadonlyArray<DiscussionComposerMentionMember>;
   readonly allMembers: ReadonlyArray<{ readonly name: string }>;
   readonly queuedMessage: DiscussionMessage | null;
   readonly canMutateQueue?: boolean;
@@ -46,17 +67,22 @@ export interface DiscussionComposerProps {
   readonly onCancelQueued?: () => void;
   readonly canStop: boolean;
   readonly onStop?: () => void;
+  readonly canResume?: boolean;
+  readonly onResume?: () => void;
+  readonly pendingApprovalTarget?: DiscussionComposerPendingApprovalTarget | null;
+  readonly onPressPendingApproval?: (target: DiscussionComposerPendingApprovalTarget) => void;
+  readonly runningProgress?: DiscussionComposerRunningProgress | null;
   readonly busy: boolean;
   readonly disabledReason: string | null;
   readonly onSend: (options?: { readonly interrupt?: boolean }) => void;
   readonly bottomInset: number;
 }
 
-const FOLLOW_UP_CHOICES = [2, 3, 6] as const;
-
-export function DiscussionComposer(props: DiscussionComposerProps) {
+export function DiscussionComposer({ inputRef, ...props }: DiscussionComposerProps) {
   const gt = useGT();
   const m = useMessages();
+  const [mentionTrayManualOpen, setMentionTrayManualOpen] = useState(false);
+  const [dismissedMentionPrompt, setDismissedMentionPrompt] = useState<string | null>(null);
 
   const hasPrompt = props.prompt.trim().length > 0;
   const hasQueued = props.queuedMessage !== null;
@@ -69,35 +95,34 @@ export function DiscussionComposer(props: DiscussionComposerProps) {
   const isIndependent = props.canUseMultiMemberModes && props.responseMode === "independent";
   const isOpenFloor = props.canUseMultiMemberModes && props.responseMode === "free";
 
-  const followUpLabel = isOpenFloor
-    ? gt`Follow-ups: ${{ count: props.followUps }}`
-    : gt`Follow-ups: Off`;
-
-  const followUpMenuActions: MenuAction[] = [
-    {
-      id: "off",
-      title: gt`Off (1 reply each)`,
-      state: !isOpenFloor ? "on" : "off",
-    },
-    ...FOLLOW_UP_CHOICES.map((count) => ({
-      id: String(count),
-      title: gt`${{ count }} follow-ups`,
-      state: isOpenFloor && props.followUps === count ? ("on" as const) : ("off" as const),
-    })),
-  ];
-
   const activeRuntimeChoice =
     props.runtimeModeChoices.find((choice) => choice.mode === props.runtimeMode) ??
     props.runtimeModeChoices[0];
-  const runtimeModeLabel = activeRuntimeChoice ? m(activeRuntimeChoice.label) : gt`Supervised`;
+  const runtimeModeLabel = activeRuntimeChoice ? m(activeRuntimeChoice.label) : null;
 
-  const runtimeModeMenuActions: MenuAction[] = props.runtimeModeChoices.map((choice) => ({
-    id: choice.mode,
-    title: m(choice.label),
-    ...(choice.disabledReason ? { subtitle: choice.disabledReason } : {}),
-    state: props.runtimeMode === choice.mode ? "on" : "off",
-    ...(choice.disabledReason ? { attributes: { disabled: true } } : {}),
-  }));
+  const modeSummaryLabel = props.canUseMultiMemberModes
+    ? isIndependent
+      ? runtimeModeLabel
+        ? props.includeHistory && props.priorRoundCount > 0
+          ? gt`Independent · History · ${{ mode: runtimeModeLabel }}`
+          : gt`Independent · ${{ mode: runtimeModeLabel }}`
+        : props.includeHistory && props.priorRoundCount > 0
+          ? gt`Independent · History`
+          : gt`Independent`
+      : isOpenFloor
+        ? runtimeModeLabel
+          ? props.autoSummarize
+            ? gt`Open · ${{ count: props.followUps }}r · Auto · ${{ mode: runtimeModeLabel }}`
+            : gt`Open · ${{ count: props.followUps }}r · ${{ mode: runtimeModeLabel }}`
+          : props.autoSummarize
+            ? gt`Open · ${{ count: props.followUps }}r · Auto`
+            : gt`Open · ${{ count: props.followUps }}r`
+        : runtimeModeLabel
+          ? gt`1 reply · ${{ mode: runtimeModeLabel }}`
+          : gt`1 reply each`
+    : runtimeModeLabel
+      ? gt`Private · ${{ mode: runtimeModeLabel }}`
+      : gt`Options`;
 
   const queueButtonsDisabled = props.busy || props.canMutateQueue === false;
   const canTapSend =
@@ -105,49 +130,113 @@ export function DiscussionComposer(props: DiscussionComposerProps) {
     !props.busy &&
     props.disabledReason === null &&
     sendActionMode !== "blocked-by-queue";
+  const canTapInterrupt =
+    hasPrompt && !props.busy && props.disabledReason === null && props.canStop && !hasQueued;
+
+  const activeEligibleIndices = props.mentionMembers.map((member) => member.index);
+  const leadingMentionQuery =
+    props.mentionMembers.length > 1
+      ? extractLeadingMentionQuery(props.prompt, props.allMembers, activeEligibleIndices)
+      : null;
+  const autoOpenMentionTray =
+    leadingMentionQuery !== null && dismissedMentionPrompt !== props.prompt;
+  const mentionTrayOpen =
+    props.mentionMembers.length > 1 && (mentionTrayManualOpen || autoOpenMentionTray);
+  const filteredMentionMembers =
+    leadingMentionQuery !== null
+      ? props.mentionMembers.filter((member) =>
+          matchesLeadingMentionQuery(member.name, leadingMentionQuery),
+        )
+      : props.mentionMembers;
+
+  const handleToggleMentionTray = () => {
+    void Haptics.selectionAsync();
+    if (mentionTrayOpen) {
+      setMentionTrayManualOpen(false);
+      if (leadingMentionQuery !== null) {
+        setDismissedMentionPrompt(props.prompt);
+      }
+      return;
+    }
+    setDismissedMentionPrompt(null);
+    setMentionTrayManualOpen(true);
+    inputRef?.current?.focus();
+  };
+
+  const handlePickMentionMember = (memberName: string) => {
+    void Haptics.selectionAsync();
+    props.onChangePrompt(completeLeadingMemberMention(props.prompt, memberName, props.allMembers));
+    setMentionTrayManualOpen(false);
+    setDismissedMentionPrompt(null);
+    inputRef?.current?.focus();
+  };
+
+  const showInterruptUtility = props.canStop && hasPrompt && !hasQueued;
+  const showResumeUtility = !showInterruptUtility && Boolean(props.canResume && props.onResume);
+  const showPendingApprovalUtility =
+    !showInterruptUtility && !showResumeUtility && props.pendingApprovalTarget != null;
+  const showRunningUtility =
+    !showInterruptUtility &&
+    !showResumeUtility &&
+    !showPendingApprovalUtility &&
+    (props.canStop || props.runningProgress != null);
 
   return (
     <View
-      className="gap-2 border-t border-border-subtle bg-composer-panel px-3 pt-2"
+      className="gap-1.5 border-t border-border-subtle bg-composer-panel px-3 pt-2"
       style={{ paddingBottom: Math.max(props.bottomInset, 10) }}
     >
-      {/* Queued message banner */}
+      {/* Compact 1-line queued message strip */}
       {props.queuedMessage ? (
-        <View className="gap-2 rounded-2xl border border-border bg-card px-3 py-2.5">
+        <View className="gap-1 rounded-2xl border border-border bg-card px-3 py-2">
           <View className="flex-row items-center gap-2">
-            <SymbolView name="clock" size={14} tintColorClassName="accent-primary" />
-            <Text
-              numberOfLines={1}
-              className="min-w-0 flex-1 font-t3-medium text-xs text-foreground"
-            >
-              {formatDiscussionQueuedScope(props.queuedMessage, props.allMembers, m)}
+            <SymbolView name="clock" size={13} tintColorClassName="accent-primary" />
+            <Text numberOfLines={1} className="min-w-0 flex-1 text-xs text-foreground">
+              {gt`${{ scope: formatDiscussionQueuedScope(props.queuedMessage, props.allMembers, m) }}: ${{ summary: discussionQueuedSummary(props.queuedMessage, m) }}`}
             </Text>
-          </View>
-          <Text numberOfLines={2} className="text-xs text-foreground-muted">
-            {discussionQueuedSummary(props.queuedMessage, m)}
-          </Text>
-          <View className="flex-row items-center gap-2">
             {props.onSendQueuedNow ? (
-              <Button
-                tone="primary"
-                size="compact"
-                label={gt`Send now`}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={gt`Send now`}
                 disabled={queueButtonsDisabled}
-                onPress={props.onSendQueuedNow}
-              />
+                hitSlop={6}
+                onPress={() => {
+                  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                  props.onSendQueuedNow?.();
+                }}
+                className={cn(
+                  "shrink-0 rounded-full bg-primary px-2.5 py-1 active:opacity-75",
+                  queueButtonsDisabled && "opacity-45",
+                )}
+              >
+                <Text className="font-t3-semibold text-2xs text-primary-foreground">
+                  {gt`Send now`}
+                </Text>
+              </Pressable>
             ) : null}
             {props.onCancelQueued ? (
-              <Button
-                tone="secondary"
-                size="compact"
-                label={gt`Cancel`}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={gt`Cancel queued message`}
                 disabled={queueButtonsDisabled}
-                onPress={props.onCancelQueued}
-              />
+                hitSlop={6}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  props.onCancelQueued?.();
+                }}
+                className={cn(
+                  "shrink-0 rounded-full bg-secondary px-2.5 py-1 active:opacity-75",
+                  queueButtonsDisabled && "opacity-45",
+                )}
+              >
+                <Text className="font-t3-medium text-2xs text-secondary-foreground">
+                  {gt`Cancel`}
+                </Text>
+              </Pressable>
             ) : null}
           </View>
           {props.canMutateQueue === false && props.queueDisabledReason ? (
-            <Text className="text-xs text-warning-foreground">{props.queueDisabledReason}</Text>
+            <Text className="text-2xs text-warning-foreground">{props.queueDisabledReason}</Text>
           ) : null}
         </View>
       ) : null}
@@ -157,129 +246,183 @@ export function DiscussionComposer(props: DiscussionComposerProps) {
         <Text className="px-1 text-xs text-warning-foreground">{props.disabledReason}</Text>
       ) : null}
 
-      {/* Mode, follow-ups, runtimeMode & @member controls */}
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        keyboardShouldPersistTaps="handled"
-        contentContainerClassName="flex-row items-center gap-1.5"
-      >
-        {props.canUseMultiMemberModes ? (
-          <>
-            <Chip
-              size="small"
-              selected={!isIndependent}
-              label={gt`Group discussion`}
-              onPress={() => {
-                void Haptics.selectionAsync();
-                props.onChangeResponseMode("free");
-              }}
-            />
-            <Chip
-              size="small"
-              selected={isIndependent}
-              label={gt`Independent answers`}
-              onPress={() => {
-                void Haptics.selectionAsync();
-                props.onChangeResponseMode("independent");
-              }}
-            />
-            {!isIndependent ? (
-              <Menu
-                title={gt`Follow-up rounds`}
-                actions={followUpMenuActions}
-                accessibilityLabel={followUpLabel}
-                onPressAction={({ nativeEvent }) => {
-                  void Haptics.selectionAsync();
-                  if (nativeEvent.event === "off") {
-                    props.onChangeResponseMode("normal");
-                  } else {
-                    const count = Number(nativeEvent.event);
-                    if (Number.isInteger(count) && count > 0) {
-                      props.onChangeFollowUps(count);
-                      props.onChangeResponseMode("free");
-                    }
-                  }
-                }}
-              >
-                <Chip
-                  size="small"
-                  selected={isOpenFloor}
-                  label={followUpLabel}
-                  trailingIcon="chevron.down"
-                />
-              </Menu>
-            ) : null}
-            {isOpenFloor ? (
-              <Chip
-                size="small"
-                selected={props.autoSummarize}
-                icon="doc.text"
-                label={gt`Auto-summarize`}
-                onPress={() => {
-                  void Haptics.selectionAsync();
-                  props.onChangeAutoSummarize(!props.autoSummarize);
-                }}
-              />
-            ) : null}
-            {isIndependent && props.priorRoundCount > 0 ? (
-              <Chip
-                size="small"
-                selected={props.includeHistory}
-                label={gt`History (${{ count: props.priorRoundCount }})`}
-                onPress={() => {
-                  void Haptics.selectionAsync();
-                  props.onChangeIncludeHistory(!props.includeHistory);
-                }}
-              />
-            ) : null}
-          </>
-        ) : null}
-
-        {props.runtimeModeChoices.length > 0 ? (
-          <Menu
-            title={gt`Permission mode`}
-            actions={runtimeModeMenuActions}
-            accessibilityLabel={runtimeModeLabel}
-            onPressAction={({ nativeEvent }) => {
-              const picked = props.runtimeModeChoices.find(
-                (choice) => choice.mode === nativeEvent.event,
-              );
-              if (!picked || picked.disabledReason !== undefined) return;
-              void Haptics.selectionAsync();
-              props.onChangeRuntimeMode(picked.mode);
-            }}
+      {/* Single non-scrolling utility row */}
+      <View className="flex-row items-center justify-between gap-2">
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={gt`Discussion options: ${{ summary: modeSummaryLabel }}`}
+          disabled={props.busy}
+          hitSlop={6}
+          onPress={() => {
+            void Haptics.selectionAsync();
+            props.onOpenOptions();
+          }}
+          className={cn(
+            "min-w-0 shrink flex-row items-center gap-1.5 rounded-full bg-grouped-card px-2.5 py-1.5 active:opacity-70",
+            props.busy && "opacity-50",
+          )}
+        >
+          <SymbolView name="slider.horizontal.3" size={13} tintColorClassName="accent-icon-muted" />
+          <Text
+            numberOfLines={1}
+            className="min-w-0 shrink font-t3-medium text-xs text-foreground-secondary"
           >
-            <Chip
-              size="small"
-              icon="exclamationmark.shield"
-              label={runtimeModeLabel}
-              trailingIcon="chevron.down"
+            {modeSummaryLabel}
+          </Text>
+          <SymbolView name="chevron.down" size={11} tintColorClassName="accent-icon-muted" />
+        </Pressable>
+
+        {showInterruptUtility ? (
+          <View className="shrink-0 flex-row items-center gap-1.5">
+            <Text className="text-2xs text-foreground-muted">{gt`Queues`}</Text>
+            <Text className="text-2xs text-foreground-tertiary">·</Text>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={gt`Interrupt and send now`}
+              disabled={!canTapInterrupt}
+              hitSlop={6}
+              onPress={() => {
+                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                setMentionTrayManualOpen(false);
+                props.onSend({ interrupt: true });
+              }}
+              className={cn(
+                "rounded-full bg-primary px-2.5 py-1 active:opacity-75",
+                !canTapInterrupt && "opacity-45",
+              )}
+            >
+              <Text className="font-t3-semibold text-2xs text-primary-foreground">
+                {gt`Send now`}
+              </Text>
+            </Pressable>
+          </View>
+        ) : showResumeUtility ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={gt`Resume`}
+            disabled={props.busy}
+            hitSlop={6}
+            onPress={() => {
+              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+              props.onResume?.();
+            }}
+            className={cn(
+              "shrink-0 flex-row items-center gap-1 rounded-full bg-primary px-2.5 py-1 active:opacity-75",
+              props.busy && "opacity-45",
+            )}
+          >
+            <SymbolView name="play.fill" size={10} tintColorClassName="accent-primary-foreground" />
+            <Text className="font-t3-semibold text-2xs text-primary-foreground">{gt`Resume`}</Text>
+          </Pressable>
+        ) : showPendingApprovalUtility && props.pendingApprovalTarget ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={gt`${{ name: props.pendingApprovalTarget.memberName }} needs approval`}
+            hitSlop={6}
+            onPress={() => {
+              void Haptics.selectionAsync();
+              if (props.pendingApprovalTarget) {
+                props.onPressPendingApproval?.(props.pendingApprovalTarget);
+              }
+            }}
+            className="max-w-[52%] shrink-0 flex-row items-center gap-1 rounded-full border border-warning-border bg-warning px-2.5 py-1 active:opacity-75"
+          >
+            <SymbolView
+              name="exclamationmark.triangle"
+              size={12}
+              tintColorClassName="accent-warning-foreground"
             />
-          </Menu>
+            <Text
+              numberOfLines={1}
+              className="shrink font-t3-semibold text-2xs text-warning-foreground"
+            >
+              {gt`${{ name: props.pendingApprovalTarget.memberName }} needs approval`}
+            </Text>
+          </Pressable>
+        ) : showRunningUtility ? (
+          <View className="shrink-0 flex-row items-center gap-1.5 rounded-full bg-subtle px-2.5 py-1">
+            <View className="size-1.5 rounded-full bg-primary" />
+            <Text className="font-t3-medium text-2xs text-primary-text">
+              {props.runningProgress &&
+              props.runningProgress.activeCount > 0 &&
+              props.runningProgress.totalCount > 0
+                ? gt`${{ active: props.runningProgress.activeCount }}/${{ total: props.runningProgress.totalCount }} replying`
+                : props.runningProgress?.summarizing
+                  ? gt`Summarizing…`
+                  : gt`Replying…`}
+            </Text>
+          </View>
+        ) : null}
+      </View>
+
+      {/* In-flow @mention tray inside KeyboardStickyView so Android touches never clip */}
+      {mentionTrayOpen && filteredMentionMembers.length > 0 ? (
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          keyboardShouldPersistTaps="always"
+          contentContainerClassName="flex-row items-center gap-1.5 py-0.5"
+        >
+          {filteredMentionMembers.map((member) => (
+            <Pressable
+              key={`mention:${member.index}`}
+              accessibilityRole="button"
+              accessibilityLabel={gt`Mention ${{ name: member.name }}`}
+              onPress={() => handlePickMentionMember(member.name)}
+              className="flex-row items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-1.5 active:opacity-70"
+            >
+              {member.provider ? (
+                <ProviderIcon
+                  provider={member.provider.driver}
+                  iconUrl={member.provider.iconUrl}
+                  size={14}
+                />
+              ) : null}
+              <Text className="font-t3-medium text-xs text-foreground">{`@${member.name}`}</Text>
+            </Pressable>
+          ))}
+        </ScrollView>
+      ) : null}
+
+      {/* Clean 1-row input capsule */}
+      <View className="flex-row items-end gap-1.5 rounded-3xl border border-composer-border bg-composer-surface px-2.5 py-1.5">
+        {props.mentionMembers.length > 1 ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={gt`Mention a member`}
+            accessibilityState={{ expanded: mentionTrayOpen }}
+            disabled={props.busy}
+            hitSlop={6}
+            onPress={handleToggleMentionTray}
+            className={cn(
+              "mb-0.5 size-9 items-center justify-center rounded-full active:opacity-70",
+              mentionTrayOpen ? "bg-update" : "bg-transparent",
+              props.busy && "opacity-45",
+            )}
+          >
+            <Text
+              className={cn(
+                "font-t3-semibold text-base",
+                mentionTrayOpen ? "text-primary-text" : "text-foreground-muted",
+              )}
+            >
+              @
+            </Text>
+          </Pressable>
         ) : null}
 
-        {props.mentionMembers.length > 1
-          ? props.mentionMembers.map((member) => (
-              <Chip
-                key={`mention:${member.index}`}
-                size="small"
-                label={`@${member.name}`}
-                accessibilityLabel={gt`Mention ${{ name: member.name }}`}
-                onPress={() => {
-                  void Haptics.selectionAsync();
-                  props.onChangePrompt(insertMemberMention(props.prompt, member.name));
-                }}
-              />
-            ))
-          : null}
-      </ScrollView>
-
-      {/* Input bar + send/stop/queue buttons */}
-      <View className="flex-row items-end gap-2 rounded-3xl border border-composer-border bg-composer-surface px-3 py-1.5">
         <TextInput
+          ref={inputRef}
           value={props.prompt}
-          onChangeText={props.onChangePrompt}
+          onChangeText={(nextValue) => {
+            if (mentionTrayManualOpen && nextValue !== props.prompt) {
+              setMentionTrayManualOpen(false);
+            }
+            if (dismissedMentionPrompt !== null && nextValue !== dismissedMentionPrompt) {
+              setDismissedMentionPrompt(null);
+            }
+            props.onChangePrompt(nextValue);
+          }}
           placeholder={props.placeholder}
           editable={!props.busy}
           multiline
@@ -323,6 +466,7 @@ export function DiscussionComposer(props: DiscussionComposerProps) {
               disabled={!canTapSend}
               onPress={() => {
                 void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                setMentionTrayManualOpen(false);
                 props.onSend();
               }}
               className={cn(

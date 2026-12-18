@@ -37,6 +37,7 @@ export interface DiscussionSummaryCardProps {
   readonly summaryModel: ModelSelection | null;
   readonly canSummarize: boolean;
   readonly busy?: boolean;
+  readonly flush?: boolean;
   readonly onSummarize: (memberIndex?: number) => void;
 }
 
@@ -56,7 +57,13 @@ export function DiscussionSummaryCard(props: DiscussionSummaryCardProps) {
 
   if (summaryState.status === "running") {
     return (
-      <View className="gap-2.5 rounded-2xl border border-border bg-card-alt p-3.5">
+      <View
+        className={
+          props.flush
+            ? "gap-2.5 border-b border-border-subtle border-l-2 border-l-primary bg-card/60 px-3.5 py-3"
+            : "gap-2.5 rounded-2xl border border-border bg-card-alt p-3.5"
+        }
+      >
         <View className="flex-row items-center gap-3">
           <AppActivityIndicator colorClassName="accent-primary" />
           <View className="min-w-0 flex-1 gap-0.5">
@@ -89,7 +96,13 @@ export function DiscussionSummaryCard(props: DiscussionSummaryCardProps) {
       !props.busy &&
       (props.summaryModel !== null || props.audienceMembers.length > 0);
     return (
-      <View className="gap-2.5 rounded-2xl border border-danger-border bg-danger p-3.5">
+      <View
+        className={
+          props.flush
+            ? "gap-2.5 border-b border-border-subtle border-l-2 border-l-danger-border bg-danger px-3.5 py-3"
+            : "gap-2.5 rounded-2xl border border-danger-border bg-danger p-3.5"
+        }
+      >
         <View className="flex-row items-start gap-2.5">
           <SymbolView
             name="exclamationmark.circle"
@@ -161,7 +174,13 @@ export function DiscussionSummaryCard(props: DiscussionSummaryCardProps) {
   };
 
   return (
-    <View className="gap-2.5 rounded-2xl border border-border bg-card-alt p-3.5">
+    <View
+      className={
+        props.flush
+          ? "gap-2.5 border-b border-border-subtle border-l-2 border-l-primary bg-card/60 px-3.5 py-3"
+          : "gap-2.5 rounded-2xl border border-border bg-card-alt p-3.5"
+      }
+    >
       <View className="flex-row items-center justify-between gap-2">
         <View className="min-w-0 flex-1 flex-row items-center gap-2">
           <SymbolView name="doc.text" size={16} tintColorClassName="accent-primary" />
