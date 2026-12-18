@@ -156,6 +156,7 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
         config: {
           environmentId,
           threadId: scope.thread.threadId,
+          ...(request.toolsDisabled ? { toolsDisabled: true } : {}),
           providerSessionId,
           providerInstanceId: scope.thread.providerInstanceId,
           endpoint,

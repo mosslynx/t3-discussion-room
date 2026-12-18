@@ -109,6 +109,31 @@ it.effect("always grants pull-requests and gates browser and device access indep
   }),
 );
 
+it.effect("propagates toolsDisabled onto both the issued session config and resolved scope", () =>
+  Effect.gen(function* () {
+    const registry = yield* makeRegistry(() => 1_000);
+    const disabled = yield* registry.issue({
+      threadId: ThreadId.make("thread-tools-disabled"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      toolsDisabled: true,
+    });
+    const enabled = yield* registry.issue({
+      threadId: ThreadId.make("thread-tools-enabled"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+    });
+    expect(disabled.config.toolsDisabled).toBe(true);
+    expect(enabled.config.toolsDisabled).toBeUndefined();
+    const disabledScope = yield* registry.resolve(
+      disabled.config.authorizationHeader.replace(/^Bearer\s+/, ""),
+    );
+    const enabledScope = yield* registry.resolve(
+      enabled.config.authorizationHeader.replace(/^Bearer\s+/, ""),
+    );
+    expect(disabledScope?.thread.toolsDisabled).toBe(true);
+    expect(enabledScope?.thread.toolsDisabled).toBeUndefined();
+  }),
+);
+
 // regression: #3114 use bound host for MCP endpoint
 it.effect("builds MCP endpoints from the bound server host", () =>
   Effect.gen(function* () {

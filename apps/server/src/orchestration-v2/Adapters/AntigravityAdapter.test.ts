@@ -2892,6 +2892,41 @@ describe("AntigravityAdapter session system prompt", () => {
         assert.isUndefined(agy.controller().attachedInput().sessionMeta?.(agyInit("1.5.1")));
       }).pipe(Effect.provide(layerSession)),
   );
+
+  it.effect(
+    "omits t3-code instructions, PR linking sessionMeta, and eager t3-code server when toolsDisabled is true",
+    () =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("antigravity");
+        const threadId = ThreadId.make("thread-agy-tools-disabled");
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        yield* mcpSessions.set({
+          environmentId: EnvironmentId.make("env-agy-tools-disabled"),
+          threadId,
+          toolsDisabled: true,
+          providerSessionId: "mcp-session-agy-tools-disabled",
+          providerInstanceId: instanceId,
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer antigravity-disabled-token",
+          browserToolsAvailable: true,
+          capabilities: new Set(["preview", "device"]),
+        });
+        const agy = yield* openAgyHarness({ instanceId, threadId });
+        yield* agy.thread.turn("Critique the architecture.");
+        const attached = agy.controller().attachedInput();
+        assert.deepEqual(attached.mcpServers ?? [], []);
+        assert.deepEqual(attached.httpMcpServers ?? [], []);
+        assert.isUndefined(attached.sessionMeta?.(agyInit()));
+        const sent = encodeJson(agy.controller().prompts()[0]?.prompt);
+        assert.include(sent, "Critique the architecture.");
+        assert.notInclude(sent, "<t3_code_instructions>");
+        assert.notInclude(sent, "<user_request>");
+        assert.notInclude(sent, "orchestrator_capabilities");
+        assert.notInclude(sent, "acp-mcp-call");
+        assert.notInclude(sent, "<pull_request_linking>");
+        assert.notInclude(sent, "link_pull_request");
+      }).pipe(Effect.provide(layerSession)),
+  );
 });
 
 describe("AntigravityAdapter update_steps checklist", () => {

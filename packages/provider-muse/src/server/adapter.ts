@@ -360,6 +360,7 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
       let thread: OrchestrationV2ProviderThread | undefined;
       let hasT3Mcp = false;
       let hasBrowserTools = false;
+      let toolsDisabled = false;
       let active: ActiveTurn | undefined;
       let lastProviderTurn: OrchestrationV2ProviderTurn | undefined;
       let latestSubscriptionUsage: MuseSubscriptionUsage | undefined;
@@ -1963,19 +1964,22 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
         return yield* Effect.gen(function* () {
           nativeSessionId = requestedId ?? host.connection.mintCommandId();
           const mcpSession = yield* mcpSessions.read(args.threadId);
-          if (mcpSession && !host.initializeResult.grantedCapabilities.includes("sessionMcp"))
+          const t3McpSession = McpProviderSession.hasT3McpTools(mcpSession)
+            ? mcpSession
+            : undefined;
+          if (t3McpSession && !host.initializeResult.grantedCapabilities.includes("sessionMcp"))
             return yield* protocolError(
               "Update Muse Code to a version that supports session MCP servers",
             );
-          const config = mcpSession
+          const config = t3McpSession
             ? {
                 mcpServers: {
                   // Muse's required default fails runs if T3 tools are unreachable; make them optional.
                   "t3-code": {
                     transport: "streamableHttp",
                     mode: "optional",
-                    url: mcpSession.endpoint,
-                    headers: { Authorization: mcpSession.authorizationHeader },
+                    url: t3McpSession.endpoint,
+                    headers: { Authorization: t3McpSession.authorizationHeader },
                   },
                 },
               }
@@ -2046,8 +2050,9 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
                 createdAt,
                 updatedAt: createdAt,
               };
-          hasT3Mcp = mcpSession !== undefined;
-          hasBrowserTools = mcpSession?.capabilities?.has("preview") === true;
+          hasT3Mcp = t3McpSession !== undefined;
+          hasBrowserTools = t3McpSession?.capabilities?.has("preview") === true;
+          toolsDisabled = mcpSession?.toolsDisabled === true;
           session = {
             ...session,
             model: result.session.modelId ?? args.modelSelection.model,
@@ -2231,6 +2236,7 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
                         harness: "Muse Code",
                         model: session.model ?? undefined,
                         reasoningEffort: effort,
+                        pullRequestLinking: !toolsDisabled,
                         runtimePolicy: turnInput.runtimePolicy,
                       }) +
                       (hasBrowserTools ? `\n${T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()}\n` : ""),

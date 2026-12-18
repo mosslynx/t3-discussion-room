@@ -1587,6 +1587,30 @@ describe("CursorAdapter", () => {
         headers: { Authorization: "Bearer secret-cursor-mcp-token" },
       },
     });
+    assert.isUndefined(cursorMcpServers({ ...mcpSession, toolsDisabled: true }));
+    assert.deepEqual(
+      cursorMcpServers({
+        ...mcpSession,
+        toolsDisabled: true,
+        tools: {
+          servers: [
+            {
+              name: "linear",
+              transport: { type: "http", url: "https://mcp.linear.app/mcp", headers: [] },
+            },
+          ],
+          disabledSkills: [],
+          fingerprint: "linear",
+        },
+      }),
+      {
+        linear: {
+          type: "http",
+          url: "https://mcp.linear.app/mcp",
+          headers: {},
+        },
+      },
+    );
     const options = makeCursorAgentOptions({
       apiKey: "secret-cursor-api-key",
       modelSelection: { instanceId: CURSOR_INSTANCE, model: "composer-2.5" },

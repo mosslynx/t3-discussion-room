@@ -63,6 +63,7 @@ import * as Stream from "effect/Stream";
 import { brokenVersionDetail } from "@t3tools/provider-core/server/compatibility";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
+import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import {
@@ -1321,20 +1322,25 @@ export const makeOpenCodeAdapter = Effect.fn("makeOpenCodeAdapter")(function* (
         });
 
         const mcpSession = yield* mcpSessions.read(input.threadId);
-        const hasT3Mcp = mcpSession !== undefined && !connection.external;
+        const toolsDisabled = mcpSession?.toolsDisabled === true;
+        const t3McpSession =
+          !connection.external && McpProviderSession.hasT3McpTools(mcpSession)
+            ? mcpSession
+            : undefined;
+        const hasT3Mcp = t3McpSession !== undefined;
         const orchestrationSystemPrompt = t3OrchestrationSystemPrompt(
           hasT3Mcp,
-          mcpSession?.capabilities?.has("device") === true,
-          mcpSession?.capabilities?.has("preview") === true,
+          t3McpSession?.capabilities?.has("device") === true,
+          t3McpSession?.capabilities?.has("preview") === true,
         );
-        if (hasT3Mcp) {
+        if (t3McpSession !== undefined) {
           yield* OpenCodeRuntime.runOpenCodeSdk("mcp.add", () =>
             client.mcp.add({
               name: "t3-code",
               config: {
                 type: "remote",
-                url: mcpSession.endpoint,
-                headers: { Authorization: mcpSession.authorizationHeader },
+                url: t3McpSession.endpoint,
+                headers: { Authorization: t3McpSession.authorizationHeader },
                 oauth: false,
               },
             }),
@@ -3859,6 +3865,7 @@ export const makeOpenCodeAdapter = Effect.fn("makeOpenCodeAdapter")(function* (
                 harness: "OpenCode",
                 model: turn.modelSelection.model,
                 agentFeedback: hasT3Mcp ? turn.agentFeedback : "off",
+                pullRequestLinking: !toolsDisabled,
                 runtimePolicy: turn.runtimePolicy,
               }),
             ]

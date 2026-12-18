@@ -271,6 +271,7 @@ const setMcpSession = Effect.fn("setMcpSession")(function* (opts: {
   readonly endpoint?: string;
   readonly token?: string;
   readonly browserToolsAvailable?: boolean;
+  readonly toolsDisabled?: boolean;
   readonly capabilities?: ReadonlySet<string>;
   readonly tools?: Parameters<
     McpProviderSessions.McpProviderSessions["Service"]["set"]
@@ -279,6 +280,7 @@ const setMcpSession = Effect.fn("setMcpSession")(function* (opts: {
   yield* (yield* McpProviderSessions.McpProviderSessions).set({
     environmentId: EnvironmentId.make(`env-${opts.id}`),
     threadId: opts.threadId,
+    ...(opts.toolsDisabled ? { toolsDisabled: true } : {}),
     providerSessionId: `mcp-session-${opts.id}`,
     providerInstanceId: opts.instanceId,
     endpoint: opts.endpoint ?? "http://127.0.0.1:43123/mcp",
@@ -2418,6 +2420,56 @@ describe("AcpAdapter", () => {
             level: "warning" as const,
           })),
         );
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "suppresses T3 orchestration instructions and t3-code MCP injection when toolsDisabled is true",
+    () =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("acp-test-tools-disabled");
+        const threadId = ThreadId.make("thread-acp-tools-disabled");
+        yield* setMcpSession({
+          id: "tools-disabled",
+          threadId,
+          instanceId,
+          toolsDisabled: true,
+          capabilities: new Set(["preview", "device"]),
+          tools: {
+            servers: [
+              {
+                name: "local",
+                transport: { type: "stdio" as const, command: "/bin/true", args: [], env: [] },
+              },
+            ],
+            disabledSkills: [],
+            fingerprint: "tools-disabled",
+          },
+        });
+        const acp = yield* openAcpHarness({ instanceId, threadId });
+        yield* acp.thread.turn("Share your perspective on the design.");
+        const attached = acp.controller().attachedInput();
+        assert.deepEqual(
+          (attached.mcpServers ?? []).map((server) => server.name),
+          ["local"],
+        );
+        assert.deepEqual(attached.acpMcpServers ?? [], []);
+        assert.isTrue(attached.toolsDisabled);
+        assert.deepEqual(attached.processEnvironment, { T3CODE_THREAD_ID: threadId });
+        assert.isUndefined(attached.processEnvironment?.T3_ACP_MCP_NODE);
+        const prompt = promptText(acp.controller().prompts().at(-1));
+        assert.include(prompt, "Share your perspective on the design.");
+        assert.notInclude(prompt, "<t3_code_instructions>");
+        assert.notInclude(prompt, "<user_request>");
+        assert.notInclude(prompt, "T3 Code interaction mode:");
+        assert.notInclude(prompt, "## T3 Code orchestration");
+        assert.notInclude(prompt, "orchestrator_capabilities");
+        assert.notInclude(prompt, "acp-mcp-call");
+        assert.notInclude(prompt, "## T3 Code browser");
+        assert.notInclude(prompt, "## T3 Code devices");
+        assert.notInclude(prompt, "<pull_request_linking>");
+        assert.notInclude(prompt, "link_pull_request");
+        assert.notInclude(prompt, "pull_request_create");
       }).pipe(Effect.provide(layerTest)),
   );
 

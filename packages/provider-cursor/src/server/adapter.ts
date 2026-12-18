@@ -225,6 +225,10 @@ export function cursorMcpServers(
     return undefined;
   }
   const servers = session.tools?.servers ?? [];
+  const hasT3Mcp = McpProviderSession.hasT3McpTools(session);
+  if (!hasT3Mcp && servers.length === 0) {
+    return undefined;
+  }
   return {
     ...Object.fromEntries(
       servers.map((server): [string, McpServerConfig] => [
@@ -243,13 +247,17 @@ export function cursorMcpServers(
             },
       ]),
     ),
-    [T3_MCP_SERVER]: {
-      type: "http",
-      url: session.endpoint,
-      headers: {
-        Authorization: session.authorizationHeader,
-      },
-    },
+    ...(hasT3Mcp
+      ? {
+          [T3_MCP_SERVER]: {
+            type: "http",
+            url: session.endpoint,
+            headers: {
+              Authorization: session.authorizationHeader,
+            },
+          },
+        }
+      : {}),
   };
 }
 
@@ -2976,9 +2984,10 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
         });
         const resolveUserMessage = Effect.fnUntraced(function* (
           turnInput: ProviderAdapter.ProviderAdapterTurnInput,
-          mcpServers: Record<string, McpServerConfig> | undefined,
+          hasT3Mcp: boolean,
           hasDeviceTools: boolean,
           hasBrowserTools: boolean,
+          pullRequestLinking: boolean,
           delivered: {
             readonly orchestration: boolean;
             readonly device: boolean;
@@ -3002,7 +3011,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
               resolveAttachmentPath: host.resolveAttachmentPath,
               resolveExtractedTextPath: host.resolveExtractedTextPath,
             }),
-            hasT3Mcp: mcpServers !== undefined,
+            hasT3Mcp,
             hasDeviceTools,
             hasBrowserTools,
             orchestrationDelivered: delivered.orchestration,
@@ -3051,9 +3060,10 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
             });
           }
           const runtimeInstructions = buildRuntimeInstructions({
-            agentFeedback: mcpServers === undefined ? "off" : (turnInput.agentFeedback ?? "off"),
+            agentFeedback: hasT3Mcp ? (turnInput.agentFeedback ?? "off") : "off",
             harness: "Cursor",
             model: turnInput.modelSelection.model,
+            pullRequestLinking,
             runtimePolicy: turnInput.runtimePolicy,
           });
           // Resend only on a new/compacted/rewound conversation or when the instructions change.
@@ -3134,13 +3144,13 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
             let starting = true;
             // The message depends on which servers run, so a retry without blocked servers rebuilds it.
             const sendWithout = Effect.fnUntraced(function* (blocked: ReadonlySet<string>) {
-              const mcpServers = blocked.has(T3_MCP_SERVER)
-                ? undefined
-                : cursorMcpServers(mcpSession);
-              const hasDeviceTools =
-                mcpServers !== undefined && mcpSession?.capabilities?.has("device") === true;
-              const hasBrowserTools =
-                mcpServers !== undefined && mcpSession?.capabilities?.has("preview") === true;
+              const mcpServers = cursorMcpServers(mcpSession);
+              const hasT3Mcp =
+                !blocked.has(T3_MCP_SERVER) &&
+                mcpServers !== undefined &&
+                Object.hasOwn(mcpServers, T3_MCP_SERVER);
+              const hasDeviceTools = hasT3Mcp && mcpSession?.capabilities?.has("device") === true;
+              const hasBrowserTools = hasT3Mcp && mcpSession?.capabilities?.has("preview") === true;
               // A replay resends the stopped request as written, T3 instructions included.
               const { message, prompt, runtimeInstructions } =
                 resume === "native"
@@ -3160,9 +3170,10 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
                       }
                     : yield* resolveUserMessage(
                         turnInput,
-                        mcpServers,
+                        hasT3Mcp,
                         hasDeviceTools,
                         hasBrowserTools,
+                        mcpSession?.toolsDisabled !== true,
                         delivered,
                         dropped?.text,
                       );
@@ -3204,7 +3215,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
                 .pipe(Effect.mapError(classifyCursorModelRejection(turnInput.modelSelection)));
               return {
                 sdkRun,
-                mcpServers,
+                hasT3Mcp,
                 hasDeviceTools,
                 hasBrowserTools,
                 message,
@@ -3218,7 +3229,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
             const skipped = yield* Ref.get(blockedMcpServers);
             const {
               sdkRun,
-              mcpServers,
+              hasT3Mcp,
               hasDeviceTools,
               hasBrowserTools,
               message,
@@ -3258,11 +3269,10 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
             if (resume === undefined) {
               yield* Ref.set(told, {
                 agent: agent.nativeThreadId,
-                orchestration: !compacted && (delivered.orchestration || mcpServers !== undefined),
+                orchestration: !compacted && (delivered.orchestration || hasT3Mcp),
                 device: !compacted && hasDeviceTools,
                 browser: !compacted && hasBrowserTools,
-                backgroundWait:
-                  !compacted && (delivered.backgroundWait || mcpServers !== undefined),
+                backgroundWait: !compacted && (delivered.backgroundWait || hasT3Mcp),
                 runtime: compacted ? undefined : delivered.runtime,
               });
             }

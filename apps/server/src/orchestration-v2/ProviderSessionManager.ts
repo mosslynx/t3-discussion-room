@@ -898,7 +898,8 @@ export const layerWithOptions = (
                   resolved.capabilities.has("background-wait") === backgroundWait.value) &&
                 // A credential issued while the lineage read failed is replaced once it works.
                 (resolved.thread.subagent === true) === subagent &&
-                (resolved.thread.toolsDisabled === true) === toolsDisabled
+                (resolved.thread.toolsDisabled === true) === toolsDisabled &&
+                (existing.toolsDisabled === true) === toolsDisabled
               ) {
                 // The credential stays; the user's tools are re-read on
                 // every prepare so a reopened process picks up an edit. Routing reads the
@@ -948,6 +949,7 @@ export const layerWithOptions = (
             yield* mcpSessions.set({
               ...credential.config,
               subagent,
+              ...(toolsDisabled ? { toolsDisabled: true } : {}),
               mcpProject,
               ...gatewaySignInRequiredFor(threadId),
               tools: yield* routeThroughGateway(

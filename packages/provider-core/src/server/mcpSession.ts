@@ -59,6 +59,8 @@ export interface McpProviderSessionConfig {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly subagent?: boolean;
+  /** True when T3's own MCP tools are withheld for this thread (e.g. discussion members). */
+  readonly toolsDisabled?: boolean;
   readonly providerSessionId: string;
   readonly providerInstanceId: ProviderInstanceId;
   readonly endpoint: string;
@@ -79,6 +81,12 @@ export interface McpProviderSessionConfig {
    * Only then should Settings offer sign-in for a failed startup.
    */
   readonly gatewaySignInRequired?: (server: string) => Effect.Effect<boolean>;
+}
+
+export function hasT3McpTools(
+  session: McpProviderSessionConfig | undefined,
+): session is McpProviderSessionConfig {
+  return session !== undefined && session.toolsDisabled !== true;
 }
 
 export function withAgentDeviceEnvironment(

@@ -4878,10 +4878,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       const directory = turnInput.runtimePolicy.cwd ?? host.paths.cwd;
       const name = yield* mcpServerNameFor(turnInput.threadId);
       // An external server may not reach T3's MCP endpoint, as with 1.x.
+      const t3McpSession =
+        !connection.external && McpProviderSession.hasT3McpTools(mcpSession)
+          ? mcpSession
+          : undefined;
       const wanted =
-        mcpSession === undefined || connection.external
+        t3McpSession === undefined
           ? undefined
-          : { name, directory, credential: mcpSession.authorizationHeader };
+          : { name, directory, credential: t3McpSession.authorizationHeader };
       if (
         state.mcp !== undefined &&
         (wanted === undefined ||
@@ -4894,7 +4898,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       // Idle Location eviction drops runtime MCP servers without clearing T3's cache.
       // Re-adding an unchanged config keeps its existing connection.
       let mcpAvailable = false;
-      if (wanted !== undefined) {
+      if (wanted !== undefined && t3McpSession !== undefined) {
         const fresh = state.mcp === undefined;
         mcpAvailable = yield* client.mcp
           .add({
@@ -4902,7 +4906,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             location: { directory },
             config: new Mcp.RemoteConfig({
               type: "remote",
-              url: mcpSession!.endpoint,
+              url: t3McpSession.endpoint,
               headers: { Authorization: wanted.credential },
               oauth: false,
             }),
@@ -4928,12 +4932,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           agentFeedback: mcpAvailable ? (turnInput.agentFeedback ?? "off") : "off",
           harness: "OpenCode",
           model: turnInput.modelSelection.model,
+          pullRequestLinking: mcpSession?.toolsDisabled !== true,
           runtimePolicy: turnInput.runtimePolicy,
         }),
         t3OrchestrationSystemPrompt(
           mcpAvailable,
-          mcpSession?.capabilities?.has("device") === true,
-          mcpSession?.capabilities?.has("preview") === true,
+          mcpAvailable && mcpSession?.capabilities?.has("device") === true,
+          mcpAvailable && mcpSession?.capabilities?.has("preview") === true,
         ),
         mcpAvailable
           ? 'To wait for a background shell you started (tests, a build), call `t3_background_wait` with `taskIds: ["<shellId>"]` before you end your turn. If it ends only after the user acts, such as approving a sign-in link you sent, also pass `needsUserAction: true`. Do not mark work you leave running, or PRs.'

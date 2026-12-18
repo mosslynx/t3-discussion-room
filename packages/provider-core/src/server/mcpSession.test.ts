@@ -1,5 +1,29 @@
+import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
-import { withAgentDeviceEnvironment } from "./mcpSession.ts";
+import {
+  hasT3McpTools,
+  type McpProviderSessionConfig,
+  withAgentDeviceEnvironment,
+} from "./mcpSession.ts";
+
+const baseSession: McpProviderSessionConfig = {
+  environmentId: EnvironmentId.make("environment-1"),
+  threadId: ThreadId.make("thread-1"),
+  providerSessionId: "provider-session-1",
+  providerInstanceId: ProviderInstanceId.make("codex"),
+  endpoint: "http://127.0.0.1:43123/mcp",
+  authorizationHeader: "Bearer test-token",
+  browserToolsAvailable: true,
+};
+
+describe("hasT3McpTools", () => {
+  it("returns false for absent sessions or sessions with toolsDisabled", () => {
+    expect(hasT3McpTools(undefined)).toBe(false);
+    expect(hasT3McpTools({ ...baseSession, toolsDisabled: true })).toBe(false);
+    expect(hasT3McpTools(baseSession)).toBe(true);
+    expect(hasT3McpTools({ ...baseSession, toolsDisabled: false })).toBe(true);
+  });
+});
 
 describe("device CLI environment", () => {
   it("preserves provider credentials and commands while routing devices to the owned daemon", () => {

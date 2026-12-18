@@ -50,6 +50,50 @@ describe("acpMcpContext", () => {
       url: `${endpoint}/up/notes`,
     });
   });
+
+  it("omits t3-code servers, bridge credentials, and ACP fallback env when toolsDisabled is true while preserving user servers", () => {
+    const endpoint = "http://127.0.0.1:3773/mcp";
+    const context = acpMcpContext(
+      {
+        environmentId: EnvironmentId.make("environment"),
+        threadId: ThreadId.make("thread-discussion"),
+        toolsDisabled: true,
+        providerSessionId: "session",
+        providerInstanceId: ProviderInstanceId.make("fx"),
+        endpoint,
+        authorizationHeader: "Bearer session",
+        browserToolsAvailable: true,
+        capabilities: new Set(["preview", "device"]),
+        tools: {
+          servers: [
+            {
+              name: McpServerName.make("notes"),
+              transport: {
+                type: "http",
+                url: `${endpoint}/up/notes`,
+                headers: [{ name: "Authorization", value: "Bearer session", sensitive: true }],
+              },
+            },
+          ],
+          disabledSkills: [],
+          fingerprint: "",
+        },
+      },
+      { command: "/usr/bin/t3", entrypoint: "/app/bin.mjs" },
+      true,
+      "proxy",
+      "C:\\state\\acp\\acp-mcp-call.cmd",
+    );
+    expect(context.servers.map((server) => server.name)).toEqual(["notes"]);
+    expect(context.acpServers).toEqual([]);
+    expect(context.httpServers.map((server) => server.name)).toEqual(["notes"]);
+    expect(context.toolsDisabled).toBe(true);
+    expect(context.endpoint).toBeUndefined();
+    expect(context.authorization).toBeUndefined();
+    expect(context.bridgeToolExposure).toBeUndefined();
+    expect(context.processEnvironment).toEqual({ T3CODE_THREAD_ID: "thread-discussion" });
+    expect(context.processEnvironment?.T3_ACP_MCP_NODE).toBeUndefined();
+  });
 });
 
 describe("acpUnnamedTextEndsInsideCode", () => {

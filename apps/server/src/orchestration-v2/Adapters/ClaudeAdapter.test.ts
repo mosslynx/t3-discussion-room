@@ -883,6 +883,66 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
     assert.notEqual(clearedKey, initialKey);
   });
 
+  it("omits t3-code server, pre-approvals, and orchestration prompt when toolsDisabled is true while preserving user servers", () => {
+    const mcpSession = makeMcpSession(ThreadId.make("thread-claude-tools-disabled"), {
+      toolsDisabled: true,
+      tools: {
+        servers: [
+          {
+            name: "supabase",
+            transport: {
+              type: "stdio",
+              command: "npx",
+              args: ["-y", "@supabase/mcp-server-supabase"],
+              env: [],
+            },
+          },
+        ],
+        disabledSkills: ["grill-me"],
+        fingerprint: "disabled",
+      },
+    });
+    const overrides = ClaudeAdapter.claudeMcpQueryOverrides({
+      mcpSession,
+      readOnlySandbox: false,
+      allowedTools: ["Read"],
+    });
+    assert.deepEqual<unknown>(overrides, {
+      allowedTools: ["Read"],
+      mcpServers: {
+        supabase: {
+          type: "stdio",
+          command: "npx",
+          args: ["-y", "@supabase/mcp-server-supabase"],
+          env: {},
+        },
+      },
+      sdkSettings: { skillOverrides: { "grill-me": "off" } },
+    });
+    const options = ClaudeAdapter.makeClaudeQueryOptions({
+      modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+      nativeThreadId: "native-thread-claude-tools-disabled",
+      resume: false,
+      cwd: "/workspace",
+      allowedTools: overrides.allowedTools ?? [],
+      mcpServers: overrides.mcpServers ?? {},
+      toolsDisabled: true,
+      browserToolsAvailable: true,
+      deviceToolsAvailable: true,
+      agentFeedback: "auto",
+    });
+    const append =
+      typeof options.systemPrompt === "object" && "append" in options.systemPrompt
+        ? (options.systemPrompt.append ?? "")
+        : "";
+    assert.notInclude(append, "## T3 Code orchestration");
+    assert.notInclude(append, "## T3 Code devices");
+    assert.notInclude(append, "<pull_request_linking>");
+    assert.notInclude(append, "link_pull_request");
+    assert.notInclude(append, "t3_feedback");
+    assert.isUndefined(options.hooks);
+  });
+
   it("redacts MCP credentials and --settings values in logged query options", () => {
     const overrides = ClaudeAdapter.claudeMcpQueryOverrides({
       mcpSession: makeMcpSession(ThreadId.make("thread-claude-mcp")),

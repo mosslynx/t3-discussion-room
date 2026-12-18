@@ -7,11 +7,12 @@ import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 export const layer = Layer.succeed(
   McpSessionRegistry.McpSessionRegistry,
   McpSessionRegistry.McpSessionRegistry.of({
-    issue: ({ threadId, providerInstanceId }) =>
+    issue: ({ threadId, providerInstanceId, toolsDisabled }) =>
       Effect.succeed({
         config: {
           environmentId: EnvironmentId.make("environment:mcp-test"),
           threadId,
+          ...(toolsDisabled ? { toolsDisabled: true } : {}),
           providerSessionId: `mcp-test:${threadId}`,
           providerInstanceId,
           endpoint: "http://127.0.0.1/mcp",

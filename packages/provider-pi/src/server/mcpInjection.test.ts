@@ -106,6 +106,19 @@ describe("pi T3 MCP injection", () => {
       permissionOnly.env[T3_PI_MCP_EXTENSION_PATH_ENV],
       "/tmp/cache/pi-t3-mcp-extension.ts",
     );
+
+    const toolsDisabled = buildPiRpcLaunch({
+      launchArgs: [],
+      environment: {},
+      mcpSession: { ...mcpSession, toolsDisabled: true },
+      extensionPath: "/tmp/cache/pi-t3-mcp-extension.ts",
+      runtimeMode: "approval-required",
+    });
+    assert.include(toolsDisabled.args, "/tmp/cache/pi-t3-mcp-extension.ts");
+    assert.isUndefined(toolsDisabled.env[T3_MCP_URL_ENV]);
+    assert.isUndefined(toolsDisabled.env[T3_MCP_BEARER_ENV]);
+    assert.isUndefined(toolsDisabled.env[T3_MCP_BROWSER_TOOLS_ENV]);
+    assert.equal(toolsDisabled.env[T3_PI_RUNTIME_MODE_ENV], "approval-required");
   });
 
   it("forces tools and user extensions off for unattended text generation", () => {

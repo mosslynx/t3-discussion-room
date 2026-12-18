@@ -1648,6 +1648,62 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
+  it.effect(
+    "omits t3-code MCP servers and orchestration additionalContext when toolsDisabled is true while preserving user servers",
+    () =>
+      Effect.gen(function* () {
+        const scenario = "tools-disabled-mcp";
+        yield* (yield* McpProviderSessions.McpProviderSessions).set({
+          environmentId: EnvironmentId.make("environment-codex-tools-disabled"),
+          threadId: ThreadId.make(`thread-${scenario}`),
+          toolsDisabled: true,
+          providerSessionId: `provider-session-${scenario}`,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer secret-codex-token",
+          browserToolsAvailable: true,
+          capabilities: new Set(["preview", "device"]),
+          tools: {
+            servers: [
+              {
+                name: "linear",
+                transport: {
+                  type: "http",
+                  url: "https://mcp.linear.app/mcp",
+                  headers: [{ name: "Authorization", value: "Bearer lin", sensitive: true }],
+                },
+              },
+            ],
+            disabledSkills: ["grill-me"],
+            fingerprint: "tools-disabled",
+          },
+        });
+        const { controller, thread } = yield* openCodexHarness({ scenario });
+        const startParams = controller
+          .requests()
+          .find((request) => request.method === "thread/start")?.params as {
+          readonly config?: Record<string, unknown>;
+        };
+        const config = startParams?.config ?? {};
+        assert.equal(config[T3_THREAD_ENV_KEY], `thread-${scenario}`);
+        assert.isUndefined(config["mcp_servers.t3-code"]);
+        assert.isUndefined(config["mcp_servers.t3-code-direct"]);
+        assert.deepEqual(config["mcp_servers.linear"], {
+          url: "https://mcp.linear.app/mcp",
+          http_headers: { Authorization: "Bearer lin" },
+        });
+        assert.deepEqual(config.skills, { config: [{ name: "grill-me", enabled: false }] });
+
+        yield* thread.turn("Review the implementation.");
+        const turnStart = controller.requests().find((request) => request.method === "turn/start")
+          ?.params as {
+          readonly additionalContext?: Record<string, unknown>;
+        };
+        assert.isUndefined(turnStart?.additionalContext?.["t3_code_orchestration_01"]);
+        assert.isUndefined(turnStart?.additionalContext?.["t3_code_tools"]);
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
   it.effect("waits for native start before interrupting an acknowledged queued turn", () =>
     Effect.gen(function* () {
       let interruptSent = false;

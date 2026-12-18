@@ -1920,6 +1920,7 @@ it.effect(
         assert.isDefined(token);
         const resolved = yield* registry.resolve(token!);
         assert.equal(resolved?.thread.threadId, threadId);
+        assert.isNotTrue(captured?.toolsDisabled);
         assert.isNotTrue(resolved?.thread.toolsDisabled);
         assert.deepEqual(
           resolved?.capabilities,
@@ -1979,6 +1980,7 @@ it.effect("discussion threads keep their T3 tool restriction when reopened", () 
         yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
         const config = yield* sessions.read(threadId);
         assert.isDefined(config);
+        assert.isTrue(config?.toolsDisabled);
         const scope = yield* registry.resolve(config!.authorizationHeader.slice("Bearer ".length));
         assert.isTrue(scope?.thread.toolsDisabled);
         yield* manager.close(providerSessionId);
