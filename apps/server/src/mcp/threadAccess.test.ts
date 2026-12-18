@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   CommandId,
+  DISCUSSION_WORKFLOW,
   EnvironmentId,
   ProjectId,
   ProviderInstanceId,
@@ -21,7 +22,11 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import { liveThreadShell } from "./McpToolAccess.testkit.ts";
-import { assertTargetWithinLimits, readThread } from "./threadAccess.ts";
+import {
+  assertNotInternalDiscussionThread,
+  assertTargetWithinLimits,
+  readThread,
+} from "./threadAccess.ts";
 
 const bareId = ThreadId.make("5d0b4a3e-8c1f-4a52-9d37-2f6c7e1b9a04");
 const claudeCode: McpInvocationContext.McpClientCaller = {
@@ -138,5 +143,41 @@ it.effect("tells callers when an environmentId was passed as threadId", () =>
     expect(error.message).toContain("this environment's id, not a thread id");
     expect(error.message).toContain("t3-thread://v2/<environmentId>/<threadId>");
     expect(error.message).not.toContain("t3_environment_links");
+  }),
+);
+
+it.effect("refuses thread callers reading internal discussion member threads", () =>
+  Effect.gen(function* () {
+    const callerId = ThreadId.make("thread:caller");
+    const memberId = ThreadId.make("thread:discussion-member");
+    const threadScope: McpInvocationContext.McpInvocationScope = {
+      ...client,
+      client: undefined,
+      thread: {
+        threadId: callerId,
+        providerSessionId: "provider:caller",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+      },
+    };
+    const memberShell = {
+      id: memberId,
+      workflowRun: {
+        environmentId: client.environmentId,
+        runId: "disc-99",
+        workflow: DISCUSSION_WORKFLOW,
+        step: "reply-0-0-0",
+        discussion: true as const,
+      },
+    };
+
+    const refused = yield* assertNotInternalDiscussionThread(threadScope, memberShell).pipe(
+      Effect.flip,
+    );
+    expect(refused.code).toBe("invalid_request");
+    expect(refused.message).toContain("t3_discussion_read");
+    expect(refused.message).toContain("disc-99");
+
+    yield* assertNotInternalDiscussionThread(client, memberShell);
+    yield* assertNotInternalDiscussionThread(threadScope, { ...memberShell, id: callerId });
   }),
 );

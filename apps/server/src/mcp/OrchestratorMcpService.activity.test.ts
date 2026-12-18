@@ -1,5 +1,6 @@
 import { expect, it } from "@effect/vitest";
 import {
+  DISCUSSION_WORKFLOW,
   EnvironmentId,
   MessageId,
   NodeId,
@@ -98,6 +99,7 @@ function makeShell(input: {
   readonly pullRequests?: ReadonlyArray<ThreadPullRequestLink>;
   readonly status?: OrchestrationV2ThreadShell["status"];
   readonly activeRunId?: RunId | null;
+  readonly workflowRun?: OrchestrationV2ThreadShell["workflowRun"];
 }): OrchestrationV2ThreadShell {
   return {
     ...liveThreadShell(input.threadId, {
@@ -116,6 +118,7 @@ function makeShell(input: {
     interactionMode: "default",
     branch: null,
     worktreePath: null,
+    ...(input.workflowRun === undefined ? {} : { workflowRun: input.workflowRun }),
     lineage: input.lineage ?? {
       parentThreadId: null,
       relationshipToParent: null,
@@ -1475,5 +1478,93 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
         expect(sends).toEqual([delegatedChildId]);
       }).pipe(Effect.provide(layer));
     }),
+  );
+
+  it.effect(
+    "readThread blocks thread callers from reading internal discussion member threads while preserving outside callers",
+    () =>
+      Effect.gen(function* () {
+        const discussionMemberId = ThreadId.make("thread-mcp-discussion-member");
+        const normalWorkflowId = ThreadId.make("thread-mcp-normal-workflow");
+        const callerShell = makeShell({
+          threadId: parentThreadId,
+          title: "Caller",
+          status: "running",
+          activeRunId,
+        });
+        const discussionShell = makeShell({
+          threadId: discussionMemberId,
+          title: "Discussion · Alice",
+          creationSource: "server",
+          workflowRun: {
+            environmentId,
+            runId: "disc-run-42",
+            workflow: DISCUSSION_WORKFLOW,
+            step: "reply-0-0-0",
+            discussion: true,
+          },
+        });
+        const workflowShell = makeShell({
+          threadId: normalWorkflowId,
+          title: "Review step",
+          creationSource: "server",
+          workflowRun: {
+            environmentId,
+            runId: "review-run-1",
+            workflow: "review",
+            step: "check",
+          },
+        });
+        const shells = new Map<ThreadId, OrchestrationV2ThreadShell>([
+          [parentThreadId, callerShell],
+          [discussionMemberId, discussionShell],
+          [normalWorkflowId, workflowShell],
+        ]);
+        const projection = (threadId: ThreadId) =>
+          makeProjection(shells.get(threadId)!, {
+            runs: [
+              makeRun({
+                id: activeRunId,
+                threadId,
+                ordinal: 1,
+                status: threadId === parentThreadId ? "running" : "completed",
+              }),
+            ],
+          });
+
+        const layer = layerService({
+          getThreadShell: (threadId) => Effect.succeed(shells.get(threadId) ?? null),
+          getThreadRecords: (threadId) => Effect.succeed(projection(threadId)),
+          getProjectThreadRecords: (input) => Effect.succeed(projection(input.threadId)),
+          getTimelinePage: () =>
+            Effect.succeed({ items: [], totalItems: 0, hasMore: false, hasEarlier: false }),
+          getRunCount: () => Effect.succeed(1),
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const blocked = yield* service
+            .readThread(makeScope(), { threadId: discussionMemberId })
+            .pipe(Effect.flip);
+          expect(blocked.code).toBe("invalid_request");
+          expect(blocked.message).toContain("t3_discussion_read");
+          expect(blocked.message).toContain("disc-run-42");
+
+          const allowedNonDiscussion = yield* service.readThread(makeScope(), {
+            threadId: normalWorkflowId,
+          });
+          expect(allowedNonDiscussion.thread.threadId).toBe(normalWorkflowId);
+
+          const outsideScope: McpInvocationContext.McpInvocationScope = {
+            ...makeScope(),
+            thread: undefined,
+            client: { sessionId: "cli-1", label: "t3 CLI", access: "full-access" },
+          };
+          const allowedOutside = yield* service.readThread(outsideScope, {
+            threadId: discussionMemberId,
+          });
+          expect(allowedOutside.thread.threadId).toBe(discussionMemberId);
+        }).pipe(Effect.provide(layer));
+      }),
   );
 });

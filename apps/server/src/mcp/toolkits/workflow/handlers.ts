@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Workflows from "../../../workflows/Workflows.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import { readPublicDiscussion } from "./discussionRead.ts";
 import { WORKFLOW_READ_ACTIONS, WorkflowToolkit } from "./tools.ts";
 
 const invalid = (message: string) =>
@@ -16,6 +17,21 @@ const required = <A>(value: A | undefined, name: string) =>
 const refused = (error: Workflows.WorkflowError) => invalid(error.message);
 const isRead = (action: string): action is (typeof WORKFLOW_READ_ACTIONS)[number] =>
   (WORKFLOW_READ_ACTIONS as ReadonlyArray<string>).includes(action);
+
+// The tool is hidden while the setting is off. A call that still arrives is refused here too.
+const workflowsOn = McpInvocationContext.McpInvocationContext.pipe(
+  Effect.flatMap((scope) =>
+    scope.workflows === true
+      ? Effect.void
+      : Effect.fail(
+          new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message:
+              "Workflows is off on this machine. The user can turn it on in its Settings → Labs.",
+          }),
+        ),
+  ),
+);
 
 export const layer = McpToolAccess.toLayer(WorkflowToolkit, {
   t3_workflow: McpToolAccess.either(
@@ -144,5 +160,13 @@ export const layer = McpToolAccess.toLayer(WorkflowToolkit, {
         return yield* workflows.get(runId).pipe(Effect.mapError(refused));
       }),
     ),
+  ),
+  t3_discussion_read: McpToolAccess.readsHistory((input) =>
+    Effect.gen(function* () {
+      yield* workflowsOn;
+      const workflows = yield* Workflows.Workflows;
+      const detail = yield* workflows.get(input.runId).pipe(Effect.mapError(refused));
+      return yield* readPublicDiscussion(detail, input);
+    }),
   ),
 });

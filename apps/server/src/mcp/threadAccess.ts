@@ -346,6 +346,22 @@ const resolveThreadId = (context: Caller, threadId: ThreadId | undefined) =>
           }),
         );
 
+/** Internal discussion member threads hold private side chats; thread agents must use `t3_discussion_read`. */
+export const assertNotInternalDiscussionThread = (
+  scope: McpInvocationContext.McpInvocationScope,
+  shell: Pick<OrchestrationV2ThreadShell, "id" | "workflowRun">,
+) =>
+  scope.thread !== undefined &&
+  shell.workflowRun?.discussion === true &&
+  shell.id !== scope.thread.threadId
+    ? Effect.fail(
+        new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: `Thread ${shell.id} is an internal discussion member thread and cannot be read directly. Use \`t3_discussion_read\` with runId \`${shell.workflowRun.runId}\` to read public discussion turns instead.`,
+        }),
+      )
+    : Effect.void;
+
 export const readThread = Effect.fn("mcp.readThread")(function* <
   K extends ProjectionRecordField = never,
 >(threadId?: ThreadId, fields: ReadonlyArray<K> = [], filter?: ProjectionRecordFilter) {
@@ -360,6 +376,7 @@ export const readThread = Effect.fn("mcp.readThread")(function* <
       "The thread was not found.",
     );
   }
+  yield* assertNotInternalDiscussionThread(context.scope, shell);
   const projection = yield* context.threads
     .getProjectThreadRecords({ projectId: shell.projectId, threadId: targetId }, fields, {
       turnItemTypes: ["user_input_request"],

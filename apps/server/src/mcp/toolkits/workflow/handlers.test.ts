@@ -1,6 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
 import {
+  DISCUSSION_PASS,
   DISCUSSION_WORKFLOW,
   type DiscussionAction,
   EnvironmentId,
@@ -8,6 +9,8 @@ import {
   ThreadId,
   type WorkflowHook,
   type WorkflowRun,
+  type WorkflowRunDetail,
+  type WorkflowStep,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -15,11 +18,13 @@ import type * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { McpSchema, McpServer } from "effect/ai";
 
+import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as Workflows from "../../../workflows/Workflows.ts";
 import * as McpHttpServer from "../../McpHttpServer.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as McpToolAccessTestkit from "../../McpToolAccess.testkit.ts";
+import { DISCUSSION_READ_RESULT_MAX_BYTES, type DiscussionReadResult } from "./discussionRead.ts";
 import * as WorkflowHandlers from "./handlers.ts";
 import { WorkflowToolkit } from "./tools.ts";
 
@@ -339,4 +344,618 @@ it.effect("a paged list asks for one run more than its limit to say whether more
       { result: "preview" },
     ]);
   }),
+);
+
+const callDiscussionRead = (input: WorkflowCallInput) =>
+  Effect.gen(function* () {
+    const toolkit = yield* WorkflowToolkit;
+    return yield* toolkit.handle("t3_discussion_read", input).pipe(
+      Stream.unwrap,
+      Stream.runCollect,
+      Effect.map((parts) => parts.at(-1)?.result),
+    );
+  });
+
+const makeStep = (
+  name: string,
+  result: Schema.Json,
+  overrides: Partial<WorkflowStep> = {},
+): WorkflowStep => ({
+  name,
+  kind: "agent",
+  status: "completed",
+  attempts: 1,
+  detail: null,
+  threadId: `thread-secret-${name}`,
+  turnId: `turn-secret-${name}`,
+  environmentId: null,
+  result,
+  said: null,
+  startedAt: "2026-11-20T00:00:00.000Z",
+  endedAt: "2026-11-20T00:00:01.000Z",
+  ...overrides,
+});
+
+const makeParticipants = (names: ReadonlyArray<string>) =>
+  names.map((name, index) => ({
+    name,
+    instanceId: ProviderInstanceId.make("codex"),
+    model: `model-${index}`,
+  }));
+
+it.effect(
+  "t3_discussion_read returns only public turns, summaries, and published quotes without leaking private chats or thread ids",
+  () =>
+    Effect.gen(function* () {
+      const participants = makeParticipants(["Alice", "Bob", "Carol"]);
+      const dave = {
+        name: "Dave",
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "model-dave",
+      };
+      const models = participants.map(({ model }) => ({ model }));
+      const turn4Members = [...participants, dave];
+      const turn4Models = turn4Members.map(({ model }) => ({ model }));
+
+      const detail = {
+        run: {
+          ...makeRun("disc-1"),
+          workflow: DISCUSSION_WORKFLOW,
+          title: "Sync protocol room",
+          status: "waiting" as const,
+        },
+        discussion: {
+          project: "project:core",
+          baseRef: "main",
+          question: "Design the sync protocol",
+          mode: "chat",
+          chat: {
+            visibility: "public",
+            recipients: [0, 1, 2],
+            automatic: true,
+            followUps: 2,
+            quotes: [],
+          },
+          participants,
+        },
+        queuedDiscussion: {
+          turn: 5,
+          message: {
+            visibility: "single",
+            recipients: [0],
+            automatic: false,
+            quotes: [],
+            question: "Queued private secret",
+            models: turn4Models,
+          },
+        },
+        references: [
+          {
+            kind: "thread",
+            key: "thread-ref-secret",
+            address: { threadId: "thread-ref-secret" },
+            title: "Discussion · Alice",
+            url: null,
+            state: null,
+            steps: ["reply-0-0-0"],
+            origin: "step",
+          },
+        ],
+        questions: [],
+        steps: [
+          makeStep("reply-0-0-0", "Alice public opening"),
+          makeStep("reply-0-0-1", "Bob public opening"),
+          makeStep("reply-0-1-0", DISCUSSION_PASS),
+          makeStep("reply-0-1-1", "Bob public follow-up"),
+          makeStep("summary-0", {
+            member: 0,
+            instanceId: ProviderInstanceId.make("codex"),
+            author: "Alice",
+            model: "model-0",
+            headline: "Protocol consensus",
+            conclusions: [],
+            disagreements: [],
+            decisions: [],
+            markdown: "## Consensus\nUse cursor-based sync.",
+          }),
+          makeStep(
+            "message-1",
+            {
+              visibility: "single",
+              recipients: [0],
+              automatic: false,
+              quotes: [],
+              question: "Private DM secret",
+              models,
+            },
+            { kind: "wait", threadId: null, turnId: undefined },
+          ),
+          makeStep("reply-1-0-0", "Shared private Alice answer"),
+          makeStep("summary-1", {
+            author: "Alice",
+            model: "model-0",
+            headline: "Private summary secret",
+            conclusions: [],
+            disagreements: [],
+            decisions: [],
+            markdown: "Private summary body secret",
+          }),
+          makeStep(
+            "message-2",
+            {
+              visibility: "group",
+              audience: [0, 1],
+              recipients: [0, 1],
+              automatic: true,
+              quotes: [],
+              question: "Group side chat secret",
+              models,
+            },
+            { kind: "wait", threadId: null, turnId: undefined },
+          ),
+          makeStep("reply-2-0-0", "Group Alice secret"),
+          makeStep("summary-2", {
+            author: "Bob",
+            model: "model-1",
+            headline: "Group summary secret",
+            conclusions: [],
+            disagreements: [],
+            decisions: [],
+            markdown: "Group summary body secret",
+          }),
+          makeStep(
+            "message-3",
+            {
+              visibility: "independent",
+              recipients: [0, 1],
+              automatic: false,
+              quotes: [],
+              question: "Independent question secret",
+              models,
+            },
+            { kind: "wait", threadId: null, turnId: undefined },
+          ),
+          makeStep("reply-3-0-0", "Published independent insight"),
+          makeStep("reply-3-0-1", "Unshared independent secret"),
+          makeStep(
+            "member-0",
+            { _tag: "add", participant: dave },
+            { kind: "step", threadId: null, turnId: undefined },
+          ),
+          makeStep(
+            "member-1",
+            { _tag: "remove", member: 2 },
+            { kind: "step", threadId: null, turnId: undefined },
+          ),
+          makeStep(
+            "message-4",
+            {
+              visibility: "public",
+              recipients: [0, 3],
+              automatic: false,
+              quotes: ["reply-3-0-0"],
+              shares: ["reply-1-0-0"],
+              question: "Bring those into the public room",
+              models: turn4Models,
+              members: turn4Members,
+              removedMembers: [2],
+            },
+            { kind: "wait", threadId: null, turnId: undefined },
+          ),
+          makeStep("reply-4-0-3", "Dave public synthesis"),
+          makeStep("summary-4", {
+            author: "Dave",
+            model: "model-dave",
+            headline: "Legacy structured summary",
+            conclusions: [{ text: "Adopt v2", members: ["Alice", "Dave"] }],
+            disagreements: [],
+            decisions: ["Ship milestone 1"],
+          }),
+        ],
+      } satisfies WorkflowRunDetail;
+
+      const layer = handlersWith({ get: () => Effect.succeed(detail) }, { workflows: true });
+
+      const publicResult = (yield* callDiscussionRead({ runId: "disc-1" }).pipe(
+        Effect.provide(layer),
+      )) as DiscussionReadResult;
+
+      expect(publicResult.runId).toBe("disc-1");
+      expect(publicResult.title).toBe("Sync protocol room");
+      expect(publicResult.project).toBe("project:core");
+      expect(publicResult.view).toBe("public");
+      expect(publicResult.totalPublicTurns).toBe(2);
+      expect(publicResult.hasMore).toBe(false);
+      expect(publicResult.nextAfterTurn).toBeNull();
+      expect(publicResult.participants).toEqual([
+        { name: "Alice", model: "model-0" },
+        { name: "Bob", model: "model-1" },
+        { name: "Carol", model: "model-2", removed: true },
+        { name: "Dave", model: "model-dave" },
+      ]);
+      expect(publicResult.turns.map((turn) => turn.turn)).toEqual([0, 4]);
+      expect(
+        publicResult.turns[0]?.replies?.map((reply) => [reply.step, reply.pass, reply.author]),
+      ).toEqual([
+        ["reply-0-0-0", 0, "Alice"],
+        ["reply-0-0-1", 0, "Bob"],
+        ["reply-0-1-1", 1, "Bob"],
+      ]);
+      expect(publicResult.turns[0]?.summary).toMatchObject({
+        step: "summary-0",
+        author: "Alice",
+        headline: "Protocol consensus",
+        text: "## Consensus\nUse cursor-based sync.",
+      });
+      expect(publicResult.turns[1]?.quotes).toEqual([
+        {
+          step: "reply-3-0-0",
+          author: "Alice",
+          text: "Published independent insight",
+          textTruncated: false,
+        },
+        {
+          step: "reply-1-0-0",
+          author: "Alice",
+          text: "Shared private Alice answer",
+          textTruncated: false,
+        },
+      ]);
+      expect(publicResult.turns[1]?.summary?.text).toContain("Adopt v2 (Alice, Dave)");
+      expect(publicResult.turns[1]?.summary?.text).toContain("Ship milestone 1");
+
+      const serialized = JSON.stringify(publicResult);
+      for (const secret of [
+        "Private DM secret",
+        "Private summary",
+        "Group side chat secret",
+        "Group Alice secret",
+        "Group summary",
+        "Independent question secret",
+        "Unshared independent secret",
+        "Queued private secret",
+        "thread-secret",
+        "turn-secret",
+        "thread-ref-secret",
+        DISCUSSION_PASS,
+      ]) {
+        expect(serialized).not.toContain(secret);
+      }
+
+      const summaryView = (yield* callDiscussionRead({
+        runId: "disc-1",
+        view: "summary",
+      }).pipe(Effect.provide(layer))) as DiscussionReadResult;
+      expect(summaryView.turns.map((turn) => [turn.turn, turn.replyCount, turn.replies])).toEqual([
+        [0, 3, undefined],
+        [4, 1, undefined],
+      ]);
+      expect(summaryView.turns[0]?.summary?.headline).toBe("Protocol consensus");
+
+      const publishedQuoteStep = (yield* callDiscussionRead({
+        runId: "disc-1",
+        step: "reply-3-0-0",
+      }).pipe(Effect.provide(layer))) as DiscussionReadResult;
+      expect(publishedQuoteStep.step).toMatchObject({
+        step: "reply-3-0-0",
+        turn: 4,
+        kind: "quote",
+        text: "Published independent insight",
+      });
+
+      for (const forbidden of [
+        { runId: "disc-1", turn: 1 },
+        { runId: "disc-1", turn: 2 },
+        { runId: "disc-1", turn: 3 },
+        { runId: "disc-1", step: "reply-3-0-1" },
+        { runId: "disc-1", step: "reply-2-0-0" },
+        { runId: "disc-1", step: "summary-2" },
+        { runId: "disc-1", step: "message-1" },
+      ]) {
+        expect(yield* callDiscussionRead(forbidden).pipe(Effect.provide(layer))).toMatchObject({
+          code: "invalid_request",
+        });
+      }
+    }),
+);
+
+it.effect(
+  "t3_discussion_read enforces the 30 KB UTF-8 budget, pages public turns, and slices long steps safely across surrogate pairs",
+  () =>
+    Effect.gen(function* () {
+      const participants = makeParticipants(["Alice", "Bob"]);
+      const models = participants.map(({ model }) => ({ model }));
+      const longReply = "你好🔥".repeat(4_000);
+      const makePublicMessage = (question: string) => ({
+        visibility: "public" as const,
+        recipients: [0, 1],
+        automatic: false,
+        quotes: [],
+        question,
+        models,
+      });
+
+      const steps: Array<WorkflowStep> = [
+        makeStep("reply-0-0-0", longReply),
+        makeStep("reply-0-0-1", "测".repeat(5_000)),
+      ];
+      for (let turn = 1; turn <= 4; turn++) {
+        steps.push(
+          makeStep(`message-${turn}`, makePublicMessage(`Turn ${turn} question`), {
+            kind: "wait",
+            threadId: null,
+            turnId: undefined,
+          }),
+          makeStep(`reply-${turn}-0-0`, `Turn ${turn} ` + "汉".repeat(4_000)),
+          makeStep(`reply-${turn}-0-1`, `Turn ${turn} ` + "字".repeat(4_000)),
+        );
+      }
+
+      const detail = {
+        run: {
+          ...makeRun("disc-big"),
+          workflow: DISCUSSION_WORKFLOW,
+          title: "Large CJK discussion",
+          status: "waiting" as const,
+        },
+        discussion: {
+          project: "project:core",
+          baseRef: "main",
+          question: "Turn 0 question",
+          mode: "chat" as const,
+          chat: { visibility: "public" as const, recipients: [0, 1], automatic: false, quotes: [] },
+          participants,
+        },
+        references: [],
+        questions: [],
+        steps,
+      } satisfies WorkflowRunDetail;
+      const layer = handlersWith({ get: () => Effect.succeed(detail) }, { workflows: true });
+
+      const seenTurns: Array<number> = [];
+      let afterTurn: number | undefined;
+      for (let pageIndex = 0; pageIndex < 10; pageIndex++) {
+        const page = (yield* callDiscussionRead({
+          runId: "disc-big",
+          maxCharsPerReply: 5_000,
+          ...(afterTurn === undefined ? {} : { afterTurn }),
+        }).pipe(Effect.provide(layer))) as DiscussionReadResult;
+
+        expect(Buffer.byteLength(JSON.stringify(page), "utf8")).toBeLessThanOrEqual(
+          DISCUSSION_READ_RESULT_MAX_BYTES,
+        );
+        expect(page.turns.length).toBeGreaterThan(0);
+        seenTurns.push(...page.turns.map((turn) => turn.turn));
+        if (!page.hasMore) {
+          expect(page.nextAfterTurn).toBeNull();
+          break;
+        }
+        expect(page.nextAfterTurn).toBe(page.turns.at(-1)?.turn);
+        afterTurn = page.nextAfterTurn!;
+      }
+      expect(seenTurns).toEqual([0, 1, 2, 3, 4]);
+
+      let reconstructed = "";
+      let textOffset = 0;
+      let chunks = 0;
+      while (chunks < 10) {
+        chunks++;
+        const chunk = (yield* callDiscussionRead({
+          runId: "disc-big",
+          step: "reply-0-0-0",
+          textOffset,
+        }).pipe(Effect.provide(layer))) as DiscussionReadResult;
+
+        expect(Buffer.byteLength(JSON.stringify(chunk), "utf8")).toBeLessThanOrEqual(
+          DISCUSSION_READ_RESULT_MAX_BYTES,
+        );
+        expect(chunk.step?.text.isWellFormed()).toBe(true);
+        reconstructed += chunk.step?.text ?? "";
+        if (!chunk.step?.textTruncated) {
+          expect(chunk.nextTextOffset).toBeUndefined();
+          break;
+        }
+        expect(chunk.nextTextOffset).toBe(chunk.step.nextTextOffset);
+        textOffset = chunk.nextTextOffset!;
+      }
+      expect(chunks).toBeGreaterThan(1);
+      expect(reconstructed).toBe(longReply);
+    }),
+);
+
+it.effect(
+  "t3_discussion_read enforces workflows gating, rejects non-discussions, stays callable by threads while t3_workflow stays hidden, and forwards remote environmentId",
+  () =>
+    Effect.gen(function* () {
+      let localGets = 0;
+      const nonDiscussionLayer = handlersWith(
+        {
+          get: () =>
+            Effect.sync(() => {
+              localGets++;
+              return emptyRun;
+            }),
+        },
+        { workflows: true },
+      );
+
+      expect(
+        yield* callDiscussionRead({ runId: "run-1" }).pipe(Effect.provide(nonDiscussionLayer)),
+      ).toMatchObject({ code: "invalid_request" });
+      expect(localGets).toBe(1);
+
+      expect(
+        yield* callDiscussionRead({ runId: "run-1" }).pipe(
+          Effect.provide(
+            handlersWith(
+              {
+                get: () => Effect.die("must not query workflows while setting is off"),
+              },
+              { workflows: false },
+            ),
+          ),
+        ),
+      ).toMatchObject({ code: "capability_denied" });
+
+      const forwarded: Array<{ readonly target: EnvironmentId; readonly params: unknown }> = [];
+      const remoteEnv = EnvironmentId.make("environment:remote-peer");
+      const remoteResult: DiscussionReadResult = {
+        runId: "disc-remote",
+        title: "Remote room",
+        status: "waiting",
+        project: "project:remote",
+        participants: [{ name: "Alice", model: "m0" }],
+        view: "public",
+        totalPublicTurns: 0,
+        turns: [],
+        hasMore: false,
+        nextAfterTurn: null,
+      };
+      const forwardingLayer = handlersWith(
+        { get: () => Effect.die("remote environmentId should not hit local workflows") },
+        { workflows: true },
+      ).pipe(
+        Layer.provide(
+          Layer.succeed(
+            PeerForwarding.PeerForwarding,
+            PeerForwarding.PeerForwarding.of({
+              call: (_scope, _tool, target, params) =>
+                Effect.sync(() => {
+                  forwarded.push({ target, params });
+                  return remoteResult as never;
+                }),
+              readThread: () => Effect.die("unused"),
+              interruptThread: () => Effect.die("unused"),
+              waitForThread: () => Effect.die("unused"),
+              links: () => Effect.die("unused"),
+            }),
+          ),
+        ),
+      );
+      expect(
+        yield* callDiscussionRead({
+          runId: "disc-remote",
+          environmentId: remoteEnv,
+        }).pipe(Effect.provide(forwardingLayer)),
+      ).toEqual(remoteResult);
+      expect(forwarded).toEqual([
+        { target: remoteEnv, params: { runId: "disc-remote", environmentId: remoteEnv } },
+      ]);
+
+      const discussionDetail = {
+        run: {
+          ...makeRun("disc-live"),
+          workflow: DISCUSSION_WORKFLOW,
+          title: "Live room",
+          status: "waiting" as const,
+        },
+        discussion: {
+          project: "project:core",
+          baseRef: "main",
+          question: "Hello",
+          mode: "chat" as const,
+          chat: { visibility: "public" as const, recipients: [0, 1], automatic: false, quotes: [] },
+          participants: makeParticipants(["Alice", "Bob"]),
+        },
+        references: [],
+        questions: [],
+        steps: [makeStep("reply-0-0-0", "Hi from Alice")],
+      } satisfies WorkflowRunDetail;
+
+      const baseScope: McpInvocationContext.McpInvocationScope = {
+        environmentId: EnvironmentId.make("environment:workflow"),
+        requestNamespace: "thread:caller",
+        thread: {
+          threadId: ThreadId.make("thread:caller"),
+          providerSessionId: "provider:caller",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration" as const]),
+        issuedAt: 0,
+      };
+
+      const serverChecks = yield* Effect.gen(function* () {
+        const server = yield* McpServer.McpServer;
+        const invoke = (
+          name: string,
+          args: Record<string, unknown>,
+          scope: McpInvocationContext.McpInvocationScope,
+        ) =>
+          server.callTool({ name, arguments: args }).pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+            Effect.provideService(
+              McpSchema.McpServerClient,
+              McpSchema.McpServerClient.of({
+                clientId: 1,
+                protocolVersion: "2025-06-18",
+                clientCapabilities: {},
+                clientInfo: { name: "workflow-test", version: "1" },
+                initializePayload: {
+                  protocolVersion: "2025-06-18",
+                  capabilities: {},
+                  clientInfo: { name: "workflow-test", version: "1" },
+                },
+                getClient: Effect.die("unused"),
+              }),
+            ),
+          );
+
+        const offRefusal = yield* invoke(
+          "t3_discussion_read",
+          { runId: "disc-live" },
+          { ...baseScope, workflows: false },
+        ).pipe(Effect.flip);
+        const workflowRefusal = yield* invoke(
+          "t3_workflow",
+          { action: "read", runId: "disc-live" },
+          { ...baseScope, workflows: true },
+        ).pipe(Effect.flip);
+        const threadRead = yield* invoke(
+          "t3_discussion_read",
+          { runId: "disc-live" },
+          { ...baseScope, workflows: true },
+        );
+        const readOnlyClientRead = yield* invoke(
+          "t3_discussion_read",
+          { runId: "disc-live" },
+          {
+            ...baseScope,
+            thread: undefined,
+            client: { sessionId: "ro-1", label: "Reader", access: "read-only" },
+            workflows: true,
+          },
+        );
+        return {
+          offMessage: offRefusal.message,
+          workflowMessage: workflowRefusal.message,
+          threadReadError: threadRead.isError,
+          readOnlyError: readOnlyClientRead.isError,
+        };
+      }).pipe(
+        Effect.provide(
+          McpHttpServer.toolkitRegistration(WorkflowToolkit, WorkflowHandlers.layer).pipe(
+            Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+            Layer.provide(NodeCrypto.layer),
+            Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+            Layer.provide(
+              Layer.succeed(
+                Workflows.Workflows,
+                Workflows.Workflows.of({
+                  ...Workflows.disabled,
+                  get: () => Effect.succeed(discussionDetail),
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      expect(serverChecks).toEqual({
+        offMessage: "Tool 't3_discussion_read' not found",
+        workflowMessage: "Tool 't3_workflow' not found",
+        threadReadError: false,
+        readOnlyError: false,
+      });
+    }),
 );

@@ -1,5 +1,7 @@
 import {
   DiscussionAction,
+  NonNegativeInt,
+  OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
   TrimmedNonEmptyString,
   WorkflowHook,
@@ -13,6 +15,12 @@ import * as ThreadManagementService from "../../../orchestration-v2/ThreadManage
 import * as Workflows from "../../../workflows/Workflows.ts";
 import { WorkflowRun, WorkflowRunStatus, WorkflowStep } from "../../../workflows/WorkflowStore.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import {
+  DISCUSSION_READ_MAX_CHARS,
+  DISCUSSION_READ_MAX_LIMIT,
+  DiscussionReadResult,
+  DiscussionReadView,
+} from "./discussionRead.ts";
 
 export const WORKFLOW_READ_ACTIONS = ["list", "read", "questions", "store"] as const;
 
@@ -91,4 +99,34 @@ const WorkflowTool = Tool.make("t3_workflow", {
   // CLI, so the tool costs no thread any context.
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromThreads);
 
-export const WorkflowToolkit = Toolkit.make(WorkflowTool);
+const DiscussionReadTool = Tool.make("t3_discussion_read", {
+  description:
+    "Read a multi-agent discussion's public turns by `runId` (excludes private, group, and unshared replies). View `public` (default) or `summary`. Page with `afterTurn=nextAfterTurn` and `limit`. Drill down with `turn`, or read cut-off text with `step` and `textOffset=nextTextOffset`.",
+  parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    runId: TrimmedNonEmptyString,
+    view: Schema.optional(DiscussionReadView),
+    afterTurn: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(-1))),
+    limit: Schema.optional(
+      Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: DISCUSSION_READ_MAX_LIMIT })),
+    ),
+    maxCharsPerReply: Schema.optional(
+      Schema.Int.check(Schema.isBetween({ minimum: 100, maximum: DISCUSSION_READ_MAX_CHARS })),
+    ),
+    turn: Schema.optional(NonNegativeInt),
+    step: Schema.optional(TrimmedNonEmptyString),
+    textOffset: Schema.optional(NonNegativeInt),
+  }),
+  success: DiscussionReadResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return" as const,
+  dependencies: [McpInvocationContext.McpInvocationContext, Workflows.Workflows],
+})
+  .annotate(Tool.Title, "Read a discussion")
+  .annotate(Tool.Strict, true)
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWhileWorkflowsOff);
+
+export const WorkflowToolkit = Toolkit.make(WorkflowTool, DiscussionReadTool);
