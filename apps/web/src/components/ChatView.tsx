@@ -1818,16 +1818,6 @@ export default function ChatView(props: ChatViewProps) {
         return environment ? [environment] : [];
       })
     : EMPTY_AUTO_UPDATE_ENVIRONMENTS;
-  const systemComposerBannerItems = useSystemComposerBanners({
-    activeEnvironment,
-    activeEnvironmentUnavailable,
-    activeEnvironmentUnavailableState,
-    activeThreadEnvironmentId: activeThread?.environmentId ?? null,
-    serverConfig,
-    hasMultipleRegisteredEnvironments: environments.length > 1,
-    automaticEnvironment,
-    autoUpdateEnvironments,
-  });
   const providerInstanceEntries = providerInstanceEntriesFor(
     providerStatuses,
     settings,
@@ -3316,6 +3306,30 @@ export default function ChatView(props: ChatViewProps) {
     messages,
   );
   const threadHandoffBannerItem = useThreadHandoffBannerItem(activeThreadShell);
+  const systemComposerBannerItems = useSystemComposerBanners({
+    activeEnvironment,
+    activeEnvironmentUnavailable,
+    activeEnvironmentUnavailableState,
+    activeThreadEnvironmentId: activeThread?.environmentId ?? null,
+    serverConfig,
+    hasMultipleRegisteredEnvironments: environments.length > 1,
+    automaticEnvironment,
+    autoUpdateEnvironments,
+    discussionBackLink:
+      isServerThread &&
+      !openDiscussion &&
+      activeThreadShell !== null &&
+      !activeThreadShell.workflowRun?.discussion &&
+      serverProjection !== null
+        ? {
+            thread: activeThreadShell,
+            messages: serverProjection.messages,
+            isWorking,
+            hasWorkingTreeChanges: gitStatusQuery.data?.hasWorkingTreeChanges === true,
+            handleNewThread,
+          }
+        : null,
+  });
   const composerBannerItems = (() => {
     const handoffItems = threadHandoffBannerItem === null ? [] : [threadHandoffBannerItem];
     const fallbackSelection = draftFallback?.selection;

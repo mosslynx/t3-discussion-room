@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
+  canUseDiscussionSwarmToggle,
   discussionBranchSummaries,
   discussionDisplayTitle,
   discussionIndependentPriorRoundCount,
@@ -10,13 +11,17 @@ import {
   discussionRunningScopes,
   discussionSendActionMode,
   discussionStepEnvironmentId,
+  discussionSummaryMarkdown,
   discussionTimeline,
   discussionTurnSummary,
   discussionViewItems,
   isDiscussionTurnRunning,
   nextDiscussionMemberName,
+  resolveDiscussionLinkableImplementations,
+  resolveDiscussionPublicTitle,
   resolveNewDiscussionProjects,
   shouldShowDiscussionScrollToBottom,
+  type DiscussionLinkableImplementation,
 } from "@t3tools/client-runtime/discussion";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadStructure } from "@t3tools/client-runtime/state/models";
@@ -45,7 +50,7 @@ import {
   useNavigation,
   type StaticScreenProps,
 } from "@react-navigation/native";
-import { Atom } from "effect/reactivity";
+import { AsyncResult, Atom } from "effect/reactivity";
 import * as Haptics from "expo-haptics";
 import { part, plural, T, useGT, useMessages } from "gt-react-native";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -71,6 +76,7 @@ import { ErrorBanner } from "../../components/ui/ErrorBanner";
 import { ScreenContent } from "../../components/ui/ScreenContent";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { Toast } from "../../components/ui/Toast";
+import { useBarOverlap } from "../../components/ui/useBarInset";
 import { useHardwareBack } from "../../lib/backHandler";
 import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
 import { copyThreadReference } from "../../lib/copyThreadReference";
@@ -93,6 +99,7 @@ import { vcsEnvironment } from "../../state/vcs";
 import { useWorkspaceState } from "../../state/workspace";
 import { useWorkspacePaneState } from "../layout/AdaptiveWorkspaceLayout";
 import { useWorkspaceBackNavigation } from "../layout/workspace/useAndroidWorkspaceNavigation";
+import { useNewTaskProjectDefaults } from "../threads/use-new-task-project-defaults";
 import { useMessageTimeFormatter } from "../threads/useMessageTimeFormatter";
 import type {
   DiscussionAudience,
@@ -109,6 +116,7 @@ import {
   areDraftMentionTargetsStale,
   audienceScopeKey,
   buildDiscussionFeedRows,
+  buildDiscussionImplementDefaultBrief,
   buildDiscussionMessagePayload,
   buildDiscussionProcessToggleOverrides,
   canReopenDiscussion,
@@ -121,9 +129,11 @@ import {
   filterPendingRequestsForTurn,
   findFeedRowIndexByKey,
   formatAudienceLabel,
+  formatDiscussionImplementationLabel,
   hasUnrestorableQueuedPayload,
   insertMemberMention,
   isDestructiveSnapshotUnchanged,
+  isDiscussionPublicTurn,
   isDiscussionRunActiveForArchive,
   latestReplyKeyByThread,
   modelDisplayLabel,
@@ -131,8 +141,12 @@ import {
   providerDisplayNamesMap,
   providerForInstance,
   reconcileComposerRoomState,
+  resolveDiscussionImplementationRuntimeMode,
+  resolveDiscussionImplementSheetDefaults,
   resolveDiscussionJumpPlan,
+  resolveDiscussionPublicTurns,
   resolveDiscussionRuntimeModeState,
+  resolveDiscussionTopStrip,
   resolveDiscussionTurnJumpRowKey,
   resolveDiscussionViewCollapsibleProcesses,
   resolveFirstDiscussionRecipients,
@@ -140,6 +154,7 @@ import {
   resolveSourceThreadBaseRefCwd,
   resolveTurnSummaryTarget,
   sameAudience,
+  selectDiscussionImplementationTargetTurn,
   sharedRuntimeModeLimitsInstance,
   shouldRedirectDiscussionToWorkflowRun,
   updateDraftMentionPinOnPromptChange,
@@ -152,16 +167,31 @@ import {
   type DraftDiscussionMember,
   type DraftMentionPin,
 } from "./discussionHelpers";
+import {
+  dispatchDiscussionImplementation,
+  reopenAndStageDiscussionReview,
+} from "./discussionImplementationActions";
+import {
+  DiscussionImplementSheet,
+  type DiscussionImplementDraft,
+} from "./DiscussionImplementSheet";
 import { validateDiscussionRouteParams } from "./discussionLinking";
 import { loadSavedDiscussionLineup, saveDiscussionLineup } from "./discussionPrefs";
 import { DiscussionRoomSheet, type DiscussionRoomSheetTab } from "./DiscussionRoomSheet";
 import {
   cancelPendingDiscussionModelPicker,
   clearDiscussionModelPickerSessionsForOwner,
+  clearStagedDiscussionReview,
   fetchFreshDiscussionDetail,
   openDiscussionModelPicker,
+  openImplementationThreadRoute,
   scheduleDiscussionModelPicker,
+  setDiscussionDraftForScope,
+  updateDiscussionDraftsForRun,
   useDiscussionActions,
+  useDiscussionDraftsForRun,
+  useDiscussionImplementationThreads,
+  useStagedDiscussionReview,
 } from "./discussionState";
 import {
   DiscussionProcessCollapsedRow,
@@ -946,6 +976,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const goBack = useWorkspaceBackNavigation();
   const navigation = useNavigation();
   const { panes } = useWorkspacePaneState();
+  const barOverlap = useBarOverlap();
   const composerBottomInset = useComposerBottomInset();
   const formatMessageTime = useMessageTimeFormatter();
   const listRef = useRef<LegendListRef>(null);
@@ -994,8 +1025,16 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
           candidate.environmentId === environmentId && String(candidate.id) === input.project,
       ) ?? null)
     : null;
+  const projectDefaults = useNewTaskProjectDefaults(project);
   const serverConfig = serverConfigForCwd(rawConfig, project?.workspaceRoot ?? null);
   const names = providerDisplayNamesMap(serverConfig?.providers ?? []);
+  const implThreadsById = useDiscussionImplementationThreads(environmentId, data?.steps ?? []);
+  const resolvedImplementations = resolveDiscussionLinkableImplementations({
+    steps: data?.steps ?? [],
+    threadsById: implThreadsById,
+  });
+  const hasLiveImplementation = resolvedImplementations.continueCandidates.length > 0;
+  const stagedReview = useStagedDiscussionReview(environmentId, runId);
 
   const roster = input && data ? resolveDiscussionRoster(input.participants, data.steps) : null;
   const members = roster?.participants ?? [];
@@ -1004,6 +1043,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const removedMemberSet = new Set(removedMembers);
 
   const timeline = input && data ? discussionTimeline(input, data.steps) : [];
+  const publicTurns = resolveDiscussionPublicTurns(timeline, members.length);
   const latest = timeline.at(-1)?.message;
   const turn = timeline.length;
   const latestAllTurn = timeline.at(-1)?.turn ?? -1;
@@ -1059,7 +1099,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const setRuntimeMode = (next: RuntimeMode) =>
     setRawComposerState((prev) => ({ ...prev, initializedFromDetail: true, runtimeMode: next }));
 
-  const [draftsByScope, setDraftsByScope] = useState<Readonly<Record<string, string>>>({});
+  const draftsByScope = useDiscussionDraftsForRun(environmentId, runId);
   const [memberSelectionOverrides, setMemberSelectionOverrides] = useState<
     ReadonlyMap<number, ModelSelection>
   >(() => new Map());
@@ -1088,11 +1128,17 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const [sheetOpen, setSheetOpen] = useState(false);
   const [sheetTab, setSheetTab] = useState<DiscussionRoomSheetTab>("channels");
   const [optionsSheetOpen, setOptionsSheetOpen] = useState(false);
+  const [implementDraft, setImplementDraft] = useState<DiscussionImplementDraft | null>(null);
+  const [implementSheetOpen, setImplementSheetOpen] = useState(false);
+  const [implementSubmitting, setImplementSubmitting] = useState(false);
+  const [implementError, setImplementError] = useState<string | null>(null);
+  const [consumedReviewStagedAt, setConsumedReviewStagedAt] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [mutatingMembers, setMutatingMembers] = useState(false);
   const [summarizingTurns, setSummarizingTurns] = useState<ReadonlySet<number>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
   const attemptRef = useRef<{ readonly payload: string; readonly id: string } | null>(null);
+  const reopenImplementSheetOnFocusRef = useRef(false);
 
   const showCopyToast = (message: string) => {
     setCopyToast((previous) => ({ id: (previous?.id ?? 0) + 1, message }));
@@ -1118,15 +1164,23 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
 
   useFocusEffect(
     useCallback(() => {
+      if (reopenImplementSheetOnFocusRef.current) {
+        reopenImplementSheetOnFocusRef.current = false;
+        setImplementSheetOpen(true);
+      }
       return () => {
         cancelPendingDiscussionModelPicker(ownerKey);
       };
     }, [ownerKey]),
   );
 
-  useHardwareBack(sheetOpen || optionsSheetOpen, () => {
+  useHardwareBack(sheetOpen || optionsSheetOpen || implementSheetOpen, () => {
     cancelPendingDiscussionModelPicker(ownerKey);
-    if (optionsSheetOpen) {
+    if (implementSheetOpen) {
+      if (!implementSubmitting) {
+        setImplementSheetOpen(false);
+      }
+    } else if (optionsSheetOpen) {
       setOptionsSheetOpen(false);
     } else {
       setSheetOpen(false);
@@ -1151,8 +1205,19 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     setShowScrollToBottom(false);
     setActivityOpenState({ scopeKey: "", keys: EMPTY_STRING_SET });
     setProcessOpenOverridesState({ scopeKey: "", overrides: EMPTY_PROCESS_OVERRIDES });
+    if (next !== null) {
+      clearStagedDiscussionReview(environmentId, runId);
+    }
     setAudience(next);
   };
+
+  if (stagedReview !== null && hasChatDetail && consumedReviewStagedAt !== stagedReview.stagedAt) {
+    setConsumedReviewStagedAt(stagedReview.stagedAt);
+    setShowScrollToBottom(false);
+    setActivityOpenState({ scopeKey: "", keys: EMPTY_STRING_SET });
+    setProcessOpenOverridesState({ scopeKey: "", overrides: EMPTY_PROCESS_OVERRIDES });
+    setRawComposerState((prev) => ({ ...prev, initializedFromDetail: true, audience: null }));
+  }
 
   const selections: ReadonlyArray<ModelSelection> = roster
     ? roster.participants.map((participant, index) => {
@@ -1195,7 +1260,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       : EMPTY_PROCESS_OVERRIDES;
   const currentPrompt = draftsByScope[scope] ?? "";
   const setPromptForScope = (targetScope: string, value: string) => {
-    setDraftsByScope((previous) => ({ ...previous, [targetScope]: value }));
+    setDiscussionDraftForScope(environmentId, runId, targetScope, value);
   };
 
   const eligible = audience ?? activeMembers;
@@ -1276,6 +1341,17 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
             : gt`Wait for the current round to finish before changing members.`;
   const canEditSummaryModel = !ended && run?.status !== "paused" && canUpdate;
   const canEditModels = !ended && canUpdate;
+  const canImplement = Boolean(
+    run &&
+    input?.mode === "chat" &&
+    audience === null &&
+    !ended &&
+    canUpdate &&
+    project !== null &&
+    publicTurns.length > 0,
+  );
+  const canStageReview = Boolean(run && input?.mode === "chat" && !ended && canUpdate);
+  const canReopenForReview = Boolean(run && ended && allowReopen && canUpdate);
 
   const composerDisabledReason = !canUpdate
     ? gt`You do not have permission to update this discussion.`
@@ -1451,7 +1527,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     shouldIncludeSummary: (turnItem) => {
       const summaryState = discussionTurnSummary(data?.steps ?? [], turnItem.turn, stepByName);
       if (summaryState.status !== null) return true;
-      if (!canSummarizeAnyTurn) return false;
+      if ((resolvedImplementations.byTurn.get(turnItem.turn)?.length ?? 0) > 0) return true;
       const turnRunning = isDiscussionTurnRunning({
         turn: turnItem.turn,
         message: turnItem.message,
@@ -1471,6 +1547,8 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
           step.result.trim() !== DISCUSSION_PASS,
       );
       if (!hasCompletedReply) return false;
+      if (canImplement && isDiscussionPublicTurn(turnItem, members.length)) return true;
+      if (!canSummarizeAnyTurn) return false;
       return resolveTurnSummaryTarget({
         turnItem,
         members,
@@ -1655,7 +1733,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
 
   const handleMentionMember = (memberName: string) => {
     void Haptics.selectionAsync();
-    setDraftsByScope((previous) => ({
+    updateDiscussionDraftsForRun(environmentId, runId, (previous) => ({
       ...previous,
       [scope]: insertMemberMention(previous[scope] ?? "", memberName),
     }));
@@ -1745,6 +1823,10 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       includeHistory: includeHistory && priorRoundCount > 0,
       runtimeMode: effectiveRuntimeMode,
       selections,
+      reviewTarget:
+        audience === null && stagedReview !== null
+          ? { threadId: stagedReview.threadId }
+          : undefined,
     });
     const payloadKey = JSON.stringify([turn, interrupt, message]);
     const id = attemptRef.current?.payload === payloadKey ? attemptRef.current.id : uuidv4();
@@ -1775,6 +1857,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     }
     attemptRef.current = null;
     pendingJumpRef.current = null;
+    clearStagedDiscussionReview(environmentId, runId);
     setPromptForScope(scope, "");
     setShowScrollToBottom(false);
     listRef.current?.scrollToEnd({ animated: true });
@@ -1923,7 +2006,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       }
       return;
     }
-    setDraftsByScope((previous) => {
+    updateDiscussionDraftsForRun(environmentId, runId, (previous) => {
       const queuedScope = discussionScope(queuedMessage, members.length);
       const restored = discussionQueuedCancelDraftRestore({
         queued: queuedMessage,
@@ -2188,6 +2271,278 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   };
 
   const title = run ? discussionDisplayTitle(run.title) || gt`Discussion` : gt`Discussion`;
+  const publicDiscussionTitle = run
+    ? resolveDiscussionPublicTitle({
+        mode: input?.mode,
+        runTitle: discussionDisplayTitle(run.title) || run.title,
+        publicTurns: publicTurns.map((item) => ({
+          turn: item.turn,
+          question: item.message.question,
+        })),
+        fallbackTitle: gt`Multi-agent discussion`,
+      })
+    : gt`Multi-agent discussion`;
+
+  const openImplementSheet = (options?: {
+    readonly turn?: number;
+    readonly summaryMarkdown?: string | null;
+    readonly preferredMember?: number | null;
+  }) => {
+    if (!canImplement || !data) return;
+    const targetTurn = selectDiscussionImplementationTargetTurn({
+      publicTurns,
+      requestedTurn: options?.turn,
+    });
+    if (targetTurn === null) return;
+    let summaryMarkdown: string | null = options?.summaryMarkdown ?? null;
+    if (options?.summaryMarkdown === undefined) {
+      const turnSummary = discussionTurnSummary(data.steps, targetTurn, stepByName);
+      if (turnSummary.status === "completed" && turnSummary.summary !== null) {
+        summaryMarkdown = discussionSummaryMarkdown(turnSummary.summary, {
+          conclusions: gt`Key conclusions`,
+          disagreements: gt`Open disagreements`,
+          decisions: gt`Needs your decision`,
+        });
+      }
+    }
+    const resolvedForSheet = resolveDiscussionLinkableImplementations({
+      steps: data.steps,
+      threadsById: implThreadsById,
+      preferredMember: options?.preferredMember,
+    });
+    const defaults = resolveDiscussionImplementSheetDefaults({
+      resolved: resolvedForSheet,
+      activeMembers,
+      preferredMember: options?.preferredMember,
+    });
+    const brief = buildDiscussionImplementDefaultBrief({
+      mode: defaults.mode,
+      summaryMarkdown,
+      newInstruction: gt`Implement the agreed plan from this discussion.`,
+      continueInstruction: gt`Apply the latest feedback from this discussion.`,
+    });
+    setImplementDraft({
+      turn: targetTurn,
+      summaryMarkdown,
+      mode: defaults.mode,
+      targetThreadId: defaults.targetThreadId,
+      selectedMemberIndex: defaults.selectedMemberIndex,
+      customModelSelection: null,
+      workspaceMode: "worktree",
+      useSwarm: false,
+      brief,
+      briefEditedByUser: false,
+      briefIncludesSummarySeed: defaults.mode === "new" && Boolean(summaryMarkdown?.trim()),
+    });
+    setImplementError(null);
+    setImplementSheetOpen(true);
+  };
+
+  const handleOpenImplementOtherModelPicker = () => {
+    if (!implementDraft) return;
+    const currentSelection =
+      implementDraft.customModelSelection ??
+      (implementDraft.selectedMemberIndex !== null
+        ? (selections[implementDraft.selectedMemberIndex] ?? null)
+        : null);
+    const implRuntimeMode = resolveDiscussionImplementationRuntimeMode({
+      defaultRuntimeMode: projectDefaults.projectSettings.settings.defaultRuntimeMode,
+      serverConfig,
+      instanceId: currentSelection?.instanceId,
+    });
+    reopenImplementSheetOnFocusRef.current = true;
+    setImplementSheetOpen(false);
+    scheduleDiscussionModelPicker(ownerKey, () => {
+      openDiscussionModelPicker(navigation, {
+        ownerKey,
+        environmentId,
+        projectId: project?.id ?? null,
+        cwd: project?.workspaceRoot ?? null,
+        selectedModel: currentSelection,
+        runtimeMode: implRuntimeMode,
+        onSelectModel: (selection) => {
+          const nextDriver =
+            providerForInstance(serverConfig, selection.instanceId)?.driver ?? null;
+          setImplementDraft((current) =>
+            current
+              ? {
+                  ...current,
+                  customModelSelection: selection,
+                  useSwarm: canUseDiscussionSwarmToggle(nextDriver, "new")
+                    ? current.useSwarm
+                    : false,
+                }
+              : current,
+          );
+        },
+        onUpdateOptionSelections: (options) => {
+          setImplementDraft((current) => {
+            if (!current) return current;
+            const base =
+              current.customModelSelection ??
+              (current.selectedMemberIndex !== null
+                ? (selections[current.selectedMemberIndex] ?? null)
+                : null);
+            if (!base) return current;
+            return {
+              ...current,
+              customModelSelection: { ...base, options },
+            };
+          });
+        },
+      });
+    });
+  };
+
+  const handleSubmitImplementation = async () => {
+    if (!implementDraft || !run || !project || implementSubmitting) return;
+    const effectiveMode = implementDraft.mode;
+
+    setImplementSubmitting(true);
+    setImplementError(null);
+
+    if (effectiveMode === "continue") {
+      const targetImpl =
+        implementDraft.targetThreadId !== null
+          ? (resolvedImplementations.continueCandidates.find(
+              (item) => item.link.threadId === implementDraft.targetThreadId,
+            ) ?? null)
+          : null;
+      const targetShell = targetImpl
+        ? (implThreadsById.get(targetImpl.link.threadId) ?? null)
+        : null;
+      if (!targetImpl || !targetShell) {
+        setImplementSubmitting(false);
+        setImplementError(
+          gt`Selected thread is no longer active. Pick another target or switch to New thread.`,
+        );
+        return;
+      }
+      const targetDriver =
+        providerForInstance(serverConfig, targetShell.modelSelection.instanceId)?.driver ?? null;
+      const result = await dispatchDiscussionImplementation({
+        mode: "continue",
+        environmentId,
+        runId: run.runId,
+        turn: implementDraft.turn,
+        projectId: project.id,
+        discussionTitle: publicDiscussionTitle,
+        brief: implementDraft.brief,
+        targetThread: targetShell,
+        targetIsRunning: targetImpl.isRunning,
+        driverKind: targetDriver,
+        label: formatDiscussionImplementationLabel(targetImpl, members, gt`Implementation`),
+        ...(targetImpl.link.member !== undefined ? { member: targetImpl.link.member } : {}),
+        resolve: m,
+      });
+      setImplementSubmitting(false);
+      if (!result.ok) {
+        if (!result.interrupted && result.error) {
+          setImplementError(result.error);
+        }
+        return;
+      }
+      setImplementSheetOpen(false);
+      setImplementDraft(null);
+      openImplementationThreadRoute(navigation, environmentId, result.threadId);
+      return;
+    }
+
+    const memberIndex =
+      implementDraft.customModelSelection === null ? implementDraft.selectedMemberIndex : null;
+    const modelSelection =
+      implementDraft.customModelSelection ??
+      (memberIndex !== null ? (selections[memberIndex] ?? null) : null);
+    if (!modelSelection) {
+      setImplementSubmitting(false);
+      setImplementError(gt`Choose a model before starting implementation.`);
+      return;
+    }
+    const selectedProvider = providerForInstance(serverConfig, modelSelection.instanceId);
+    const driverKind = selectedProvider?.driver ?? null;
+    const implRuntimeMode = resolveDiscussionImplementationRuntimeMode({
+      defaultRuntimeMode: projectDefaults.projectSettings.settings.defaultRuntimeMode,
+      serverConfig,
+      instanceId: modelSelection.instanceId,
+    });
+    const label =
+      memberIndex !== null
+        ? (members[memberIndex]?.name ?? modelDisplayLabel(serverConfig, modelSelection))
+        : modelDisplayLabel(serverConfig, modelSelection);
+
+    const result = await dispatchDiscussionImplementation({
+      mode: "new",
+      environmentId,
+      runId: run.runId,
+      turn: implementDraft.turn,
+      projectId: project.id,
+      projectCwd: project.workspaceRoot,
+      discussionTitle: publicDiscussionTitle,
+      brief: implementDraft.brief,
+      summaryMarkdown: implementDraft.briefIncludesSummarySeed
+        ? undefined
+        : implementDraft.summaryMarkdown,
+      modelSelection,
+      runtimeMode: implRuntimeMode,
+      driverKind,
+      workspaceMode: implementDraft.workspaceMode,
+      useSwarm: canUseDiscussionSwarmToggle(driverKind, "new") && implementDraft.useSwarm,
+      label,
+      ...(memberIndex !== null ? { member: memberIndex } : {}),
+      resolve: m,
+    });
+    setImplementSubmitting(false);
+    if (!result.ok) {
+      if (!result.interrupted && result.error) {
+        setImplementError(result.error);
+      }
+      return;
+    }
+    setImplementSheetOpen(false);
+    setImplementDraft(null);
+    openImplementationThreadRoute(navigation, environmentId, result.threadId);
+  };
+
+  const handleOpenImplementationThread = (threadId: ThreadId) => {
+    openImplementationThreadRoute(navigation, environmentId, threadId);
+  };
+
+  const handleStageReviewForImplementation = async (impl: DiscussionLinkableImplementation) => {
+    if (!run) return;
+    if (ended && !allowReopen) {
+      setError(gt`This legacy discussion has ended and cannot be reopened.`);
+      return;
+    }
+    const implLabel = formatDiscussionImplementationLabel(impl, members, gt`Implementation`);
+    // Read cached VCS status synchronously if available (ZERO eager git.status polling).
+    const cachedCwd = impl.thread?.worktreePath ?? project?.workspaceRoot ?? null;
+    const cachedVcs = cachedCwd
+      ? AsyncResult.getOrElse(
+          appAtomRegistry.get(
+            vcsEnvironment.status({
+              environmentId,
+              input: { cwd: cachedCwd },
+            }),
+          ),
+          () => null,
+        )
+      : null;
+    const result = await reopenAndStageDiscussionReview({
+      environmentId,
+      runId: run.runId,
+      threadId: impl.link.threadId,
+      discussionEnded: ended,
+      implementerLabel: implLabel,
+      branch: impl.thread?.branch ?? null,
+      isRootWorkspace: impl.thread ? impl.thread.worktreePath === null : false,
+      dirty: cachedVcs?.hasWorkingTreeChanges === true,
+      resolve: m,
+    });
+    if (!result.ok && !result.interrupted && result.error) {
+      setError(result.error);
+    }
+  };
+
   const scopeLabel = formatAudienceLabel(audience, members, gt`Main room`);
 
   const memberCountText = gt`${plural(
@@ -2368,6 +2723,17 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         setSheetOpen(true);
       },
     });
+    if (canImplement) {
+      roomMenuItems.push({
+        id: "implement",
+        title: hasLiveImplementation ? gt`Send revisions…` : gt`Implement…`,
+        icon: "hammer",
+        onPress: () => {
+          void Haptics.selectionAsync();
+          openImplementSheet();
+        },
+      });
+    }
     roomMenuItems.push({
       id: "summarize-latest",
       title: gt`Summarize latest round`,
@@ -2479,6 +2845,12 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     audience === null
       ? (branches.find((branch) => runningScopes.has(audienceScopeKey(branch.audience))) ?? null)
       : null;
+  const topStrip = resolveDiscussionTopStrip({
+    implementations: resolvedImplementations.implementations,
+    steps: data?.steps ?? [],
+    audience,
+    runningBackgroundBranch,
+  });
 
   const renderFeedRow = ({ item: row }: { readonly item: DiscussionFeedRow }) => {
     if (!data) return null;
@@ -2558,10 +2930,19 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
             selectAudience([memberIndex]);
           }}
           onEditMemberModel={(memberIndex) => openEditMemberModelPicker(memberIndex, false)}
+          onImplementWithMember={
+            canImplement &&
+            isDiscussionPublicTurn(row.turn, members.length) &&
+            !removedMemberSet.has(row.reply.member)
+              ? (targetTurn, memberIndex) =>
+                  openImplementSheet({ turn: targetTurn, preferredMember: memberIndex })
+              : undefined
+          }
           onCopiedReply={() => showCopyToast(gt`Copied reply`)}
         />
       );
     }
+    const canImplementTurn = canImplement && isDiscussionPublicTurn(row.turn, members.length);
     return (
       <DiscussionTurnSummaryRow
         environmentId={environmentId}
@@ -2578,6 +2959,19 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         canSummarize={canSummarizeAnyTurn}
         summarizing={summarizingTurns.has(row.turn.turn)}
         onSummarize={(targetTurn, memberIndex) => void handleSummarize(targetTurn, memberIndex)}
+        canImplement={canImplementTurn}
+        hasLiveImplementation={hasLiveImplementation}
+        canStageReview={canStageReview}
+        canReopenForReview={canReopenForReview}
+        turnImplementations={resolvedImplementations.byTurn.get(row.turn.turn)}
+        onImplement={
+          canImplementTurn
+            ? (targetTurn, summaryMarkdown) =>
+                openImplementSheet({ turn: targetTurn, summaryMarkdown })
+            : undefined
+        }
+        onOpenImplementation={handleOpenImplementationThread}
+        onReviewImplementation={(impl) => void handleStageReviewForImplementation(impl)}
       />
     );
   };
@@ -2641,58 +3035,187 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
           </View>
         ) : (
           <View className="flex-1">
-            {/* Conditional 32dp contextual strip: 0dp in Main room unless a background channel is running */}
-            {audience !== null ? (
-              <View className="flex-row items-center justify-between gap-2 border-b border-border-subtle bg-subtle/40 px-3.5 py-1.5">
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={gt`Back to Main room`}
-                  hitSlop={6}
-                  onPress={() => {
-                    void Haptics.selectionAsync();
-                    selectAudience(null);
-                  }}
-                  className="flex-row items-center gap-1.5 active:opacity-70"
-                >
-                  <SymbolView name="arrow.left" size={13} tintColorClassName="accent-primary" />
-                  <Text className="font-t3-medium text-xs text-primary-text">{gt`Main room`}</Text>
-                  {runningScopes.has("public") ? (
-                    <View className="size-1.5 rounded-full bg-primary" />
-                  ) : null}
-                </Pressable>
-                <Text numberOfLines={1} className="shrink text-2xs text-foreground-muted">
-                  {gt`Keeps main room context`}
-                </Text>
-              </View>
-            ) : runningBackgroundBranch ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={gt`Jump to active channel`}
-                onPress={() => {
-                  void Haptics.selectionAsync();
-                  selectAudience(runningBackgroundBranch.audience);
-                }}
-                className="flex-row items-center justify-between gap-2 border-b border-border-subtle bg-subtle/40 px-3.5 py-1.5 active:opacity-75"
-              >
-                <View className="min-w-0 flex-1 flex-row items-center gap-1.5">
-                  <View className="size-1.5 rounded-full bg-primary" />
-                  <Text
-                    numberOfLines={1}
-                    className="min-w-0 shrink font-t3-medium text-xs text-foreground-secondary"
+            {/* Single conditional 32dp top strip (never stacked): Needs approval > Private back > Implementing / Ready > Background branch */}
+            {topStrip !== null ? (
+              <View style={barOverlap > 0 ? { marginTop: barOverlap } : undefined}>
+                {topStrip.kind === "impl-needs-approval" ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={gt`Open implementation needing approval`}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      handleOpenImplementationThread(topStrip.implementation.link.threadId);
+                    }}
+                    className="h-8 flex-row items-center justify-between gap-2 border-b border-warning-border bg-warning px-3.5 active:opacity-75"
                   >
-                    {gt`${{
-                      channel: formatAudienceLabel(
-                        runningBackgroundBranch.audience,
-                        members,
-                        gt`Main room`,
-                      ),
-                    }} is replying…`}
-                  </Text>
-                </View>
-                <Text className="shrink-0 font-t3-medium text-xs text-primary-text">
-                  {gt({ context: "verb, jump to active channel" })`Open`}
-                </Text>
-              </Pressable>
+                    <View className="min-w-0 flex-1 flex-row items-center gap-1.5">
+                      <SymbolView
+                        name="exclamationmark.triangle"
+                        size={13}
+                        tintColorClassName="accent-warning-foreground"
+                      />
+                      <Text
+                        numberOfLines={1}
+                        className="min-w-0 shrink font-t3-semibold text-xs text-warning-foreground"
+                      >
+                        {gt`${{
+                          label: formatDiscussionImplementationLabel(
+                            topStrip.implementation,
+                            members,
+                            gt`Implementation`,
+                          ),
+                        }} needs approval`}
+                      </Text>
+                    </View>
+                    <Text className="shrink-0 font-t3-semibold text-xs text-warning-foreground">
+                      {gt({ context: "verb, opens the implementation thread" })`Open`}
+                    </Text>
+                  </Pressable>
+                ) : topStrip.kind === "private-back" ? (
+                  <View className="h-8 flex-row items-center justify-between gap-2 border-b border-border-subtle bg-subtle/40 px-3.5">
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={gt`Back to Main room`}
+                      hitSlop={6}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        selectAudience(null);
+                      }}
+                      className="flex-row items-center gap-1.5 active:opacity-70"
+                    >
+                      <SymbolView name="arrow.left" size={13} tintColorClassName="accent-primary" />
+                      <Text className="font-t3-medium text-xs text-primary-text">{gt`Main room`}</Text>
+                      {runningScopes.has("public") ? (
+                        <View className="size-1.5 rounded-full bg-primary" />
+                      ) : null}
+                    </Pressable>
+                    <Text numberOfLines={1} className="shrink text-2xs text-foreground-muted">
+                      {gt`Keeps main room context`}
+                    </Text>
+                  </View>
+                ) : topStrip.kind === "impl-running" ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={gt`Open running implementation`}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      handleOpenImplementationThread(topStrip.implementation.link.threadId);
+                    }}
+                    className="h-8 flex-row items-center justify-between gap-2 border-b border-border-subtle bg-subtle/40 px-3.5 active:opacity-75"
+                  >
+                    <View className="min-w-0 flex-1 flex-row items-center gap-1.5">
+                      <View className="size-1.5 shrink-0 rounded-full bg-primary" />
+                      <Text
+                        numberOfLines={1}
+                        className="min-w-0 shrink font-t3-medium text-xs text-foreground-secondary"
+                      >
+                        {gt`${{
+                          label: formatDiscussionImplementationLabel(
+                            topStrip.implementation,
+                            members,
+                            gt`Implementation`,
+                          ),
+                        }} · Implementing…`}
+                      </Text>
+                    </View>
+                    <Text className="shrink-0 font-t3-medium text-xs text-primary-text">
+                      {gt({ context: "verb, opens the implementation thread" })`Open`}
+                    </Text>
+                  </Pressable>
+                ) : topStrip.kind === "impl-ready" ? (
+                  <View className="h-8 flex-row items-center justify-between gap-2 border-b border-border-subtle bg-subtle/40 px-3.5">
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={gt`Open ready implementation`}
+                      hitSlop={6}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        handleOpenImplementationThread(topStrip.implementation.link.threadId);
+                      }}
+                      className="min-w-0 flex-1 flex-row items-center gap-1.5 active:opacity-70"
+                    >
+                      <View className="size-1.5 shrink-0 rounded-full bg-adaptive-emerald-600-400" />
+                      <Text
+                        numberOfLines={1}
+                        className="min-w-0 shrink font-t3-medium text-xs text-foreground"
+                      >
+                        {gt`${{
+                          label: formatDiscussionImplementationLabel(
+                            topStrip.implementation,
+                            members,
+                            gt`Implementation`,
+                          ),
+                        }} · Ready`}
+                      </Text>
+                    </Pressable>
+                    <View className="shrink-0 flex-row items-center gap-2">
+                      {canStageReview || canReopenForReview ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={ended ? gt`Reopen and review` : gt`Review changes`}
+                          hitSlop={6}
+                          onPress={() => {
+                            void Haptics.selectionAsync();
+                            void handleStageReviewForImplementation(topStrip.implementation);
+                          }}
+                          className="h-6 items-center justify-center rounded-full bg-primary px-2.5 py-0 active:opacity-75"
+                        >
+                          <Text className="font-t3-semibold text-2xs leading-none text-primary-foreground">
+                            {ended
+                              ? gt`Reopen & review`
+                              : gt({
+                                  context: "verb, stage implementation for discussion review",
+                                })`Review`}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={gt`Open implementation thread`}
+                        hitSlop={6}
+                        onPress={() => {
+                          void Haptics.selectionAsync();
+                          handleOpenImplementationThread(topStrip.implementation.link.threadId);
+                        }}
+                        className="active:opacity-70"
+                      >
+                        <Text className="font-t3-medium text-xs text-primary-text">
+                          {gt({ context: "verb, opens the implementation thread" })`Open`}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                ) : (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={gt`Jump to active channel`}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      selectAudience(topStrip.branch.audience);
+                    }}
+                    className="h-8 flex-row items-center justify-between gap-2 border-b border-border-subtle bg-subtle/40 px-3.5 active:opacity-75"
+                  >
+                    <View className="min-w-0 flex-1 flex-row items-center gap-1.5">
+                      <View className="size-1.5 rounded-full bg-primary" />
+                      <Text
+                        numberOfLines={1}
+                        className="min-w-0 shrink font-t3-medium text-xs text-foreground-secondary"
+                      >
+                        {gt`${{
+                          channel: formatAudienceLabel(
+                            topStrip.branch.audience,
+                            members,
+                            gt`Main room`,
+                          ),
+                        }} is replying…`}
+                      </Text>
+                    </View>
+                    <Text className="shrink-0 font-t3-medium text-xs text-primary-text">
+                      {gt({ context: "verb, jump to active channel" })`Open`}
+                    </Text>
+                  </Pressable>
+                )}
+              </View>
             ) : null}
 
             {/* Status banners */}
@@ -2819,6 +3342,9 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                   pendingApprovalReplyKeys,
                   independentTabByTurn,
                   processOpenOverrides,
+                  canImplement,
+                  hasLiveImplementation,
+                  implementations: resolvedImplementations.implementations,
                 }}
                 estimatedItemSize={180}
                 className="flex-1"
@@ -2924,6 +3450,8 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 pendingApprovalTarget={pendingApprovalTarget}
                 onPressPendingApproval={handleJumpToPendingApproval}
                 runningProgress={runningProgress}
+                stagedReview={audience === null && !ended ? stagedReview : null}
+                onClearStagedReview={() => clearStagedDiscussionReview(environmentId, runId)}
                 busy={busy}
                 disabledReason={composerDisabledReason}
                 onSend={(opts) => void handleSend(opts)}
@@ -2997,7 +3525,36 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 onRestoreMember={(memberIndex) => void handleRestoreMembers([memberIndex])}
                 onEditSummaryModel={openSummaryModelPicker}
                 onClearSummaryModel={() => void handleSetSummaryModel(null)}
+                implementations={resolvedImplementations.implementations}
+                canStageReview={canStageReview}
+                canReopenForReview={canReopenForReview}
+                onOpenImplementation={handleOpenImplementationThread}
+                onReviewImplementation={(impl) => void handleStageReviewForImplementation(impl)}
                 onClose={() => setSheetOpen(false)}
+              />
+            ) : null}
+
+            {/* Implement native Sheet (Main room only) */}
+            {implementSheetOpen && implementDraft !== null ? (
+              <DiscussionImplementSheet
+                draft={implementDraft}
+                members={members}
+                activeMembers={activeMembers}
+                selections={selections}
+                serverConfig={serverConfig}
+                continueCandidates={resolvedImplementations.continueCandidates}
+                submitting={implementSubmitting}
+                error={implementError}
+                onChangeDraft={(updater) =>
+                  setImplementDraft((current) => (current ? updater(current) : current))
+                }
+                onOpenOtherModelPicker={handleOpenImplementOtherModelPicker}
+                onSubmit={() => void handleSubmitImplementation()}
+                onClose={() => {
+                  if (!implementSubmitting) {
+                    setImplementSheetOpen(false);
+                  }
+                }}
               />
             ) : null}
           </View>

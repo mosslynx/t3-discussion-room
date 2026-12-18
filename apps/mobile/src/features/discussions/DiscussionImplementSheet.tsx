@@ -1,0 +1,570 @@
+import {
+  canUseDiscussionSwarmToggle,
+  type DiscussionImplementationMode,
+  type DiscussionLinkableImplementation,
+} from "@t3tools/client-runtime/discussion";
+import type { DiscussionInput, ModelSelection, ServerConfig, ThreadId } from "@t3tools/contracts";
+import * as Haptics from "expo-haptics";
+import { useGT } from "gt-react-native";
+import { Pressable, ScrollView, View } from "react-native";
+
+import { ProviderIcon } from "../../components/ProviderIcon";
+import { SymbolView } from "../../components/ui/AppSymbol";
+import { AppText as Text, AppTextInput as TextInput } from "../../components/ui/AppText";
+import { Button } from "../../components/ui/Button";
+import { ErrorBanner } from "../../components/ui/ErrorBanner";
+import { SegmentedControl } from "../../components/ui/SegmentedControl";
+import { Sheet } from "../../components/ui/Sheet";
+import { SheetScrollView } from "../../components/ui/SheetScrollView";
+import { ThemedSwitch } from "../../components/ui/ThemedSwitch";
+import { cn } from "../../lib/cn";
+import {
+  buildDiscussionImplementDefaultBrief,
+  formatDiscussionImplementationLabel,
+  modelDisplayLabel,
+  providerForInstance,
+} from "./discussionHelpers";
+
+export interface DiscussionImplementDraft {
+  readonly turn: number;
+  readonly summaryMarkdown: string | null;
+  readonly mode: DiscussionImplementationMode;
+  readonly targetThreadId: ThreadId | null;
+  readonly selectedMemberIndex: number | null;
+  readonly customModelSelection: ModelSelection | null;
+  readonly workspaceMode: "worktree" | "local";
+  readonly useSwarm: boolean;
+  readonly brief: string;
+  readonly briefEditedByUser: boolean;
+  readonly briefIncludesSummarySeed: boolean;
+}
+
+export interface DiscussionImplementSheetProps {
+  readonly draft: DiscussionImplementDraft;
+  readonly members: DiscussionInput["participants"];
+  readonly activeMembers: ReadonlyArray<number>;
+  readonly selections: ReadonlyArray<ModelSelection>;
+  readonly serverConfig: ServerConfig | null;
+  readonly continueCandidates: ReadonlyArray<DiscussionLinkableImplementation>;
+  readonly submitting: boolean;
+  readonly error: string | null;
+  readonly onChangeDraft: (
+    updater: (current: DiscussionImplementDraft) => DiscussionImplementDraft,
+  ) => void;
+  readonly onOpenOtherModelPicker: () => void;
+  readonly onSubmit: () => void;
+  readonly onClose: () => void;
+}
+
+export function DiscussionImplementSheet(props: DiscussionImplementSheetProps) {
+  const gt = useGT();
+  const { draft, continueCandidates, members, activeMembers, selections, serverConfig } = props;
+  const disabled = props.submitting;
+  const effectiveMode: DiscussionImplementationMode = draft.mode;
+  const showTargetSection = continueCandidates.length > 0 || effectiveMode === "continue";
+
+  const selectedContinueTarget =
+    effectiveMode === "continue" && draft.targetThreadId !== null
+      ? (continueCandidates.find((item) => item.link.threadId === draft.targetThreadId) ?? null)
+      : null;
+  const continueTargetStale = effectiveMode === "continue" && selectedContinueTarget === null;
+
+  const activeMemberSelection =
+    draft.selectedMemberIndex !== null ? (selections[draft.selectedMemberIndex] ?? null) : null;
+  const activeModelSelection = draft.customModelSelection ?? activeMemberSelection;
+  const activeProvider = activeModelSelection
+    ? providerForInstance(serverConfig, activeModelSelection.instanceId)
+    : undefined;
+  const activeDriverKind = activeProvider?.driver ?? null;
+
+  const showSwarmToggle = canUseDiscussionSwarmToggle(activeDriverKind, effectiveMode);
+  const effectiveUseSwarm = showSwarmToggle && draft.useSwarm;
+
+  const fallbackImplLabel = gt`Implementation`;
+  const primaryContinueTarget = continueTargetStale
+    ? null
+    : (selectedContinueTarget ?? continueCandidates.at(-1) ?? null);
+  const continueTargetLabel = primaryContinueTarget
+    ? primaryContinueTarget.thread?.title?.trim() ||
+      formatDiscussionImplementationLabel(primaryContinueTarget, members, fallbackImplLabel)
+    : gt`Thread`;
+
+  const newDefaultInstruction = gt`Implement the agreed plan from this discussion.`;
+  const continueDefaultInstruction = gt`Apply the latest feedback from this discussion.`;
+
+  const handleSelectMode = (nextMode: DiscussionImplementationMode) => {
+    if (disabled || nextMode === effectiveMode) return;
+    void Haptics.selectionAsync();
+    props.onChangeDraft((current) => {
+      const nextDriver = nextMode === "new" ? (activeDriverKind ?? null) : null;
+      const nextUseSwarm = canUseDiscussionSwarmToggle(nextDriver, nextMode)
+        ? current.useSwarm
+        : false;
+      const nextBrief = current.briefEditedByUser
+        ? current.brief
+        : buildDiscussionImplementDefaultBrief({
+            mode: nextMode,
+            summaryMarkdown: current.summaryMarkdown,
+            newInstruction: newDefaultInstruction,
+            continueInstruction: continueDefaultInstruction,
+          });
+      const nextBriefIncludesSummarySeed =
+        nextMode === "new" &&
+        !current.briefEditedByUser &&
+        Boolean(current.summaryMarkdown?.trim());
+      const currentTargetIsLive =
+        current.targetThreadId !== null &&
+        continueCandidates.some((candidate) => candidate.link.threadId === current.targetThreadId);
+      return {
+        ...current,
+        mode: nextMode,
+        targetThreadId:
+          nextMode === "continue"
+            ? currentTargetIsLive
+              ? current.targetThreadId
+              : (continueCandidates.at(-1)?.link.threadId ?? null)
+            : current.targetThreadId,
+        useSwarm: nextUseSwarm,
+        brief: nextBrief,
+        briefIncludesSummarySeed: current.briefEditedByUser
+          ? current.briefIncludesSummarySeed
+          : nextBriefIncludesSummarySeed,
+      };
+    });
+  };
+
+  const handleSelectMember = (memberIndex: number) => {
+    if (disabled) return;
+    void Haptics.selectionAsync();
+    const memberSelection = selections[memberIndex];
+    const nextDriver = memberSelection
+      ? (providerForInstance(serverConfig, memberSelection.instanceId)?.driver ?? null)
+      : null;
+    props.onChangeDraft((current) => ({
+      ...current,
+      selectedMemberIndex: memberIndex,
+      customModelSelection: null,
+      useSwarm: canUseDiscussionSwarmToggle(nextDriver, "new") ? current.useSwarm : false,
+    }));
+  };
+
+  const handleSelectWorkspaceMode = (workspaceMode: "worktree" | "local") => {
+    if (disabled || draft.workspaceMode === workspaceMode) return;
+    void Haptics.selectionAsync();
+    props.onChangeDraft((current) => ({ ...current, workspaceMode }));
+  };
+
+  const canSubmit =
+    !disabled &&
+    draft.brief.trim().length > 0 &&
+    (effectiveMode === "continue"
+      ? selectedContinueTarget !== null
+      : activeModelSelection !== null);
+
+  const submitLabel =
+    effectiveMode === "continue"
+      ? selectedContinueTarget?.isRunning
+        ? gt`Queue revisions`
+        : gt`Send revisions`
+      : effectiveUseSwarm
+        ? gt`Implement with /swarm`
+        : gt`Start implementation`;
+
+  const selectedModelSummary = activeModelSelection
+    ? [
+        activeProvider?.displayName?.trim() || activeProvider?.driver,
+        modelDisplayLabel(serverConfig, activeModelSelection),
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : gt`Select a model`;
+
+  return (
+    <Sheet
+      title={effectiveMode === "continue" ? gt`Send revisions` : gt`Implement`}
+      onClose={props.onClose}
+      dismissDisabled={disabled}
+    >
+      <SheetScrollView
+        keyboardShouldPersistTaps="handled"
+        contentContainerStyle={{
+          paddingHorizontal: 16,
+          paddingTop: 12,
+          gap: 14,
+        }}
+      >
+        {props.error ? <ErrorBanner message={props.error} /> : null}
+
+        {/* 1. Target (shown ONLY when continueCandidates.length > 0 or user is in continue mode) */}
+        {showTargetSection ? (
+          <View className="gap-2">
+            <SegmentedControl
+              size="compact"
+              role="button"
+              selected={effectiveMode}
+              onSelect={handleSelectMode}
+              options={[
+                {
+                  value: "continue",
+                  label: gt`Continue in ${{ thread: continueTargetLabel }}`,
+                },
+                { value: "new", label: gt`New thread` },
+              ]}
+            />
+
+            {effectiveMode === "continue" &&
+            (continueCandidates.length > 1 ||
+              (continueTargetStale && continueCandidates.length > 0)) ? (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
+                contentContainerClassName="flex-row items-center gap-1.5"
+              >
+                {continueCandidates.map((candidate) => {
+                  const selected =
+                    selectedContinueTarget?.link.threadId === candidate.link.threadId;
+                  const pillLabel =
+                    candidate.thread?.title?.trim() ||
+                    formatDiscussionImplementationLabel(candidate, members, fallbackImplLabel);
+                  return (
+                    <Pressable
+                      key={`impl-target:${candidate.link.threadId}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected }}
+                      disabled={disabled}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        props.onChangeDraft((current) => ({
+                          ...current,
+                          targetThreadId: candidate.link.threadId,
+                        }));
+                      }}
+                      className={cn(
+                        "max-w-52 flex-row items-center gap-1.5 rounded-full border px-2.5 py-1.5 active:opacity-75",
+                        selected
+                          ? "border-primary bg-primary"
+                          : "border-border-subtle bg-grouped-card",
+                      )}
+                    >
+                      <View
+                        className={cn(
+                          "size-1.5 shrink-0 rounded-full",
+                          selected
+                            ? "bg-primary-foreground"
+                            : candidate.status === "needs_approval"
+                              ? "bg-warning-foreground"
+                              : candidate.isRunning
+                                ? "bg-primary"
+                                : "bg-adaptive-emerald-600-400",
+                        )}
+                      />
+                      <Text
+                        numberOfLines={1}
+                        className={cn(
+                          "shrink font-t3-medium text-xs",
+                          selected ? "text-primary-foreground" : "text-foreground-secondary",
+                        )}
+                      >
+                        {pillLabel}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            ) : null}
+
+            {continueTargetStale ? (
+              <View className="flex-row items-center gap-2 rounded-xl border border-warning-border bg-warning px-3 py-2">
+                <SymbolView
+                  name="exclamationmark.triangle"
+                  size={13}
+                  tintColorClassName="accent-warning-foreground"
+                />
+                <Text className="min-w-0 flex-1 text-xs text-warning-foreground">
+                  {gt`Selected thread is no longer active. Pick another target or switch to New thread.`}
+                </Text>
+              </View>
+            ) : null}
+
+            {effectiveMode === "continue" && selectedContinueTarget ? (
+              <View className="gap-1 rounded-xl border border-border-subtle bg-grouped-card px-3 py-2">
+                <View className="flex-row items-center gap-1.5">
+                  <SymbolView
+                    name={selectedContinueTarget.thread?.branch ? "arrow.branch" : "folder"}
+                    size={12}
+                    tintColorClassName="accent-icon-muted"
+                  />
+                  <Text
+                    numberOfLines={1}
+                    className="min-w-0 flex-1 font-t3-medium text-xs text-foreground"
+                  >
+                    {selectedContinueTarget.thread?.branch ?? gt`Current workspace`}
+                  </Text>
+                </View>
+                {selectedContinueTarget.isRunning ? (
+                  <View className="flex-row items-center gap-1.5">
+                    <SymbolView
+                      name="clock"
+                      size={12}
+                      tintColorClassName="accent-warning-foreground"
+                    />
+                    <Text className="min-w-0 flex-1 text-2xs text-warning-foreground">
+                      {gt`Thread is running. Revisions will queue behind the active turn.`}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+          </View>
+        ) : null}
+
+        {/* 2. Implementer (when mode === "new") */}
+        {effectiveMode === "new" ? (
+          <View className="gap-2">
+            <View className="flex-row items-center justify-between gap-2">
+              <Text className="font-t3-semibold text-xs text-foreground-secondary">
+                {gt`Implementer`}
+              </Text>
+              <Text numberOfLines={1} className="min-w-0 shrink text-2xs text-foreground-muted">
+                {selectedModelSummary}
+              </Text>
+            </View>
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              keyboardShouldPersistTaps="handled"
+              contentContainerClassName="flex-row items-center gap-1.5"
+            >
+              {activeMembers.map((memberIndex) => {
+                const member = members[memberIndex];
+                const selection = selections[memberIndex];
+                if (!member || !selection) return null;
+                const selected =
+                  draft.customModelSelection === null && draft.selectedMemberIndex === memberIndex;
+                const provider = providerForInstance(serverConfig, selection.instanceId);
+                return (
+                  <Pressable
+                    key={`impl-member:${memberIndex}`}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected }}
+                    disabled={disabled}
+                    onPress={() => handleSelectMember(memberIndex)}
+                    className={cn(
+                      "flex-row items-center gap-1.5 rounded-full border px-3 py-1.5 active:opacity-75",
+                      selected
+                        ? "border-primary bg-primary"
+                        : "border-border-subtle bg-grouped-card",
+                    )}
+                  >
+                    {provider ? (
+                      <ProviderIcon
+                        provider={provider.driver}
+                        iconUrl={provider.iconUrl}
+                        size={14}
+                      />
+                    ) : (
+                      <SymbolView
+                        name="robot"
+                        size={14}
+                        tintColorClassName={
+                          selected ? "accent-primary-foreground" : "accent-icon-muted"
+                        }
+                      />
+                    )}
+                    <Text
+                      numberOfLines={1}
+                      className={cn(
+                        "font-t3-medium text-xs",
+                        selected ? "text-primary-foreground" : "text-foreground",
+                      )}
+                    >
+                      {member.name}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ selected: draft.customModelSelection !== null }}
+                disabled={disabled}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  props.onOpenOtherModelPicker();
+                }}
+                className={cn(
+                  "flex-row items-center gap-1.5 rounded-full border px-3 py-1.5 active:opacity-75",
+                  draft.customModelSelection !== null
+                    ? "border-primary bg-primary"
+                    : "border-border bg-card",
+                )}
+              >
+                <SymbolView
+                  name="slider.horizontal.3"
+                  size={13}
+                  tintColorClassName={
+                    draft.customModelSelection !== null
+                      ? "accent-primary-foreground"
+                      : "accent-icon-muted"
+                  }
+                />
+                <Text
+                  numberOfLines={1}
+                  className={cn(
+                    "font-t3-medium text-xs",
+                    draft.customModelSelection !== null
+                      ? "text-primary-foreground"
+                      : "text-foreground-secondary",
+                  )}
+                >
+                  {gt`Other model…`}
+                </Text>
+              </Pressable>
+            </ScrollView>
+          </View>
+        ) : null}
+
+        {/* 3. Workspace + /swarm (1 compact row when mode === "new") */}
+        {effectiveMode === "new" ? (
+          <View className="flex-row flex-wrap items-center justify-between gap-2">
+            <View className="flex-row items-center gap-1.5">
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ selected: draft.workspaceMode === "worktree" }}
+                disabled={disabled}
+                onPress={() => handleSelectWorkspaceMode("worktree")}
+                className={cn(
+                  "flex-row items-center gap-1 rounded-full border px-2.5 py-1.5 active:opacity-75",
+                  draft.workspaceMode === "worktree"
+                    ? "border-primary bg-update"
+                    : "border-border-subtle bg-grouped-card",
+                )}
+              >
+                <SymbolView
+                  name="arrow.branch"
+                  size={12}
+                  tintColorClassName={
+                    draft.workspaceMode === "worktree" ? "accent-primary" : "accent-icon-muted"
+                  }
+                />
+                <Text
+                  className={cn(
+                    "font-t3-medium text-xs",
+                    draft.workspaceMode === "worktree"
+                      ? "text-update-foreground"
+                      : "text-foreground-secondary",
+                  )}
+                >
+                  {gt`New worktree`}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ selected: draft.workspaceMode === "local" }}
+                disabled={disabled}
+                onPress={() => handleSelectWorkspaceMode("local")}
+                className={cn(
+                  "flex-row items-center gap-1 rounded-full border px-2.5 py-1.5 active:opacity-75",
+                  draft.workspaceMode === "local"
+                    ? "border-primary bg-update"
+                    : "border-border-subtle bg-grouped-card",
+                )}
+              >
+                <SymbolView
+                  name="folder"
+                  size={12}
+                  tintColorClassName={
+                    draft.workspaceMode === "local" ? "accent-primary" : "accent-icon-muted"
+                  }
+                />
+                <Text
+                  className={cn(
+                    "font-t3-medium text-xs",
+                    draft.workspaceMode === "local"
+                      ? "text-update-foreground"
+                      : "text-foreground-secondary",
+                  )}
+                >
+                  {gt`Current workspace`}
+                </Text>
+              </Pressable>
+            </View>
+
+            {showSwarmToggle ? (
+              <View className="flex-row items-center gap-1.5 rounded-full border border-border-subtle bg-grouped-card py-0.5 pl-2.5 pr-1">
+                <SymbolView
+                  name="bolt.circle"
+                  size={13}
+                  tintColorClassName={effectiveUseSwarm ? "accent-primary" : "accent-icon-muted"}
+                />
+                <Text
+                  className={cn(
+                    "font-t3-medium text-xs",
+                    effectiveUseSwarm ? "text-primary-text" : "text-foreground-secondary",
+                  )}
+                >
+                  {"/swarm"}
+                </Text>
+                <ThemedSwitch
+                  accessibilityLabel={gt`Run with /swarm`}
+                  disabled={disabled}
+                  value={effectiveUseSwarm}
+                  onValueChange={(nextValue) => {
+                    void Haptics.selectionAsync();
+                    props.onChangeDraft((current) => ({ ...current, useSwarm: nextValue }));
+                  }}
+                />
+              </View>
+            ) : null}
+          </View>
+        ) : null}
+
+        {/* 4. Editable Brief */}
+        <View className="gap-1.5">
+          <Text className="font-t3-semibold text-xs text-foreground-secondary">
+            {effectiveMode === "continue" ? gt`Revision instructions` : gt`Brief`}
+          </Text>
+          <TextInput
+            value={draft.brief}
+            onChangeText={(nextText) =>
+              props.onChangeDraft((current) => ({
+                ...current,
+                brief: nextText,
+                briefEditedByUser: true,
+              }))
+            }
+            placeholder={
+              effectiveMode === "continue"
+                ? gt`Describe the changes or fixes to apply…`
+                : gt`Describe what to implement…`
+            }
+            editable={!disabled}
+            multiline
+            textAlignVertical="top"
+            className="max-h-48 min-h-28 rounded-2xl border border-input-border bg-input px-3 py-2.5 text-sm text-foreground"
+          />
+          <Text numberOfLines={2} className="px-0.5 text-2xs text-foreground-muted">
+            {effectiveMode === "new"
+              ? gt`Public discussion is linked via t3_discussion_read (private chats excluded).`
+              : gt`Sends only these follow-up instructions to the linked thread.`}
+          </Text>
+        </View>
+
+        <Button
+          tone="primary"
+          fullWidth
+          icon="hammer"
+          label={submitLabel}
+          loading={props.submitting}
+          disabled={!canSubmit}
+          onPress={() => {
+            void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+            props.onSubmit();
+          }}
+        />
+      </SheetScrollView>
+    </Sheet>
+  );
+}

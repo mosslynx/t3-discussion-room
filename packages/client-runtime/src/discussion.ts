@@ -5670,6 +5670,76 @@ function isDiscussionContextRecord(
   return record.kind === "discussion" && "runId" in record && "environmentId" in record;
 }
 
+function formatDiscussionPublicQuestionTitle(question: string, maxChars = 48): string {
+  const plain = replaceComposerContextReferences(question, (entry) => entry.label);
+  const firstLine = plain.split(/\r?\n/).find((line) => line.trim()) ?? "";
+  const normalized = firstLine.replace(/\s+/g, " ").trim();
+  const body = normalized.replace(/^(?:@[\p{L}\p{N}_.-]+[\s,:，：]*)+/u, "").trim() || normalized;
+  const chars = Array.from(body);
+  if (chars.length <= maxChars) return body;
+  const sentenceEnd = chars.findIndex((char) => /[。？！?!]/.test(char));
+  if (sentenceEnd >= 11 && sentenceEnd + 1 <= maxChars) {
+    return chars.slice(0, sentenceEnd + 1).join("");
+  }
+  let shortened = chars.slice(0, Math.max(0, maxChars - 1)).join("");
+  const lastSpace = shortened.lastIndexOf(" ");
+  if (lastSpace >= 12) shortened = shortened.slice(0, lastSpace);
+  return `${shortened.trimEnd()}…`;
+}
+
+/**
+ * Mirrors server `discussionRead.ts`: turn 0's question seeds `run.title`, so never expose it
+ * in public/implementation contexts when chat mode started in a private or independent turn.
+ */
+export function resolveDiscussionPublicTitle(input: {
+  readonly mode?: DiscussionInput["mode"] | null | undefined;
+  readonly runTitle: string;
+  readonly publicTurns: ReadonlyArray<{ readonly turn: number; readonly question: string }>;
+  readonly fallbackTitle?: string | undefined;
+}): string {
+  const fallback = input.fallbackTitle?.trim() || "Multi-agent discussion";
+  const firstPublicTurn = input.publicTurns[0];
+  const isTurn0Public = input.mode !== "chat" || firstPublicTurn?.turn === 0;
+  if (isTurn0Public) {
+    return input.runTitle.trim() || fallback;
+  }
+  if (firstPublicTurn !== undefined) {
+    return formatDiscussionPublicQuestionTitle(firstPublicTurn.question) || fallback;
+  }
+  return fallback;
+}
+
+export function findDiscussionSourcesFromMessages(
+  messages: ReadonlyArray<{
+    readonly role: string;
+    readonly context?:
+      | { readonly records: ReadonlyArray<ComposerContextRecord> }
+      | null
+      | undefined;
+  }>,
+): ReadonlyArray<DiscussionSourceFromMessages> {
+  const seen = new Set<string>();
+  const results: DiscussionSourceFromMessages[] = [];
+  for (const message of messages) {
+    if (message.role !== "user") continue;
+    const records = message.context?.records;
+    if (!records?.length) continue;
+    for (const record of records) {
+      if (!isDiscussionContextRecord(record)) continue;
+      const key = `${record.environmentId}\0${record.runId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      results.push({
+        environmentId: record.environmentId,
+        runId: record.runId,
+        title: record.title,
+        record,
+      });
+    }
+  }
+  return results;
+}
+
 export function findDiscussionSourceFromMessages(
   messages: ReadonlyArray<{
     readonly role: string;
@@ -5679,20 +5749,5 @@ export function findDiscussionSourceFromMessages(
       | undefined;
   }>,
 ): DiscussionSourceFromMessages | null {
-  for (const message of messages) {
-    if (message.role !== "user") continue;
-    const records = message.context?.records;
-    if (!records?.length) continue;
-    for (const record of records) {
-      if (isDiscussionContextRecord(record)) {
-        return {
-          environmentId: record.environmentId,
-          runId: record.runId,
-          title: record.title,
-          record,
-        };
-      }
-    }
-  }
-  return null;
+  return findDiscussionSourcesFromMessages(messages)[0] ?? null;
 }

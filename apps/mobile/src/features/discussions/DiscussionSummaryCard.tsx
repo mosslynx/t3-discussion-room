@@ -49,6 +49,8 @@ export interface DiscussionSummaryCardProps {
   readonly collapsed?: boolean;
   readonly onToggleCollapse?: () => void;
   readonly onSummarize: (memberIndex?: number) => void;
+  readonly implementLabel?: string;
+  readonly onImplement?: () => void;
 }
 
 export function DiscussionSummaryCard(props: DiscussionSummaryCardProps) {
@@ -323,17 +325,53 @@ export function DiscussionSummaryCard(props: DiscussionSummaryCardProps) {
                 handleDiscussionMarkdownLinkPress(href, (url) => void tryOpenWebLink(url))
               }
             />
-            {props.timestampLabel ? (
-              <Text className="text-3xs tabular-nums text-foreground-tertiary">
-                {props.timestampLabel}
-              </Text>
+            {props.timestampLabel || props.onImplement ? (
+              <View className="flex-row items-center justify-between gap-2 pt-1">
+                {props.timestampLabel ? (
+                  <Text className="text-3xs tabular-nums text-foreground-tertiary">
+                    {props.timestampLabel}
+                  </Text>
+                ) : (
+                  <View />
+                )}
+                {props.onImplement ? (
+                  <Button
+                    tone="primary"
+                    size="compact"
+                    icon="hammer"
+                    label={props.implementLabel ?? gt`Implement…`}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      props.onImplement?.();
+                    }}
+                  />
+                ) : null}
+              </View>
             ) : null}
           </>
         )
-      ) : props.timestampLabel ? (
-        <Text className="text-3xs tabular-nums text-foreground-tertiary">
-          {props.timestampLabel}
-        </Text>
+      ) : props.timestampLabel || props.onImplement ? (
+        <View className="flex-row items-center justify-between gap-2 pt-1">
+          {props.timestampLabel ? (
+            <Text className="text-3xs tabular-nums text-foreground-tertiary">
+              {props.timestampLabel}
+            </Text>
+          ) : (
+            <View />
+          )}
+          {props.onImplement ? (
+            <Button
+              tone="primary"
+              size="compact"
+              icon="hammer"
+              label={props.implementLabel ?? gt`Implement…`}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                props.onImplement?.();
+              }}
+            />
+          ) : null}
+        </View>
       ) : null}
     </View>
   );

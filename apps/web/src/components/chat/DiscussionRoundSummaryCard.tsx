@@ -13,6 +13,7 @@ import {
   CopyIcon,
   MergeIcon,
   MessagesSquareIcon,
+  PlayIcon,
   RefreshCwIcon,
 } from "lucide-react";
 import { useState } from "react";
@@ -139,6 +140,9 @@ export function DiscussionRoundSummaryCard({
   busy = false,
   findActive = false,
   onSummarize,
+  canImplement = false,
+  hasContinueTarget = false,
+  onImplement,
 }: {
   readonly turn: number;
   readonly step: WorkflowStep;
@@ -155,6 +159,9 @@ export function DiscussionRoundSummaryCard({
   readonly busy?: boolean;
   readonly findActive?: boolean;
   readonly onSummarize?: ((memberIndex?: number) => void) | undefined;
+  readonly canImplement?: boolean | undefined;
+  readonly hasContinueTarget?: boolean | undefined;
+  readonly onImplement?: ((summaryMarkdown: string) => void) | undefined;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -359,6 +366,14 @@ export function DiscussionRoundSummaryCard({
           className="mt-3 min-w-0"
         >
           <ChatMarkdown text={markdown} cwd={undefined} className="text-sm leading-relaxed" />
+        </div>
+      ) : null}
+      {canImplement && onImplement ? (
+        <div className="mt-3 flex flex-wrap items-center justify-end gap-2 border-t border-border/50 pt-3">
+          <Button size="xs" variant="default" onClick={() => onImplement(markdown)}>
+            <PlayIcon aria-hidden />
+            {hasContinueTarget ? <T>Send revisions…</T> : <T>Implement…</T>}
+          </Button>
         </div>
       ) : null}
     </section>

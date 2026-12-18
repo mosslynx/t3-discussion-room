@@ -1,0 +1,798 @@
+import { useAtomValue } from "@effect/atom-react";
+import {
+  buildDiscussionReviewDefaultPrompt,
+  resolveDiscussionLinkableImplementations,
+  type DiscussionImplementationThreadShell,
+  type ResolvedDiscussionLinkableImplementations,
+} from "@t3tools/client-runtime/discussion";
+import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/models";
+import {
+  isAtomCommandInterrupted,
+  runAtomCommand,
+  squashAtomCommandFailure,
+} from "@t3tools/client-runtime/state/runtime";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import {
+  AuthOrchestrationOperateScope,
+  EnvironmentId,
+  ProjectId,
+  ThreadId,
+  resolveDiscussionImplementationThreads,
+  type ModelSelection,
+  type OrchestrationMessageContext,
+  type RuntimeMode,
+  type WorkflowRunDetail,
+  type WorkflowStep,
+} from "@t3tools/contracts";
+import type { AnyRouter } from "@tanstack/react-router";
+import { AsyncResult, Atom } from "effect/reactivity";
+import * as Option from "effect/Option";
+import { getMessages, msg, type M } from "gt-react";
+import { useSyncExternalStore } from "react";
+
+import { useComposerDraftStore } from "../../composerDraftStore";
+import type { NewThreadHandler } from "../../hooks/useHandleNewThread";
+import { newMessageId, newThreadId } from "../../lib/utils";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
+import { readThreadShell } from "../../state/entities";
+import { readEnvironmentScope } from "../../state/session";
+import { serverEnvironment } from "../../state/server";
+import { environmentThreadShells, threadEnvironment } from "../../state/threads";
+import { buildThreadRouteParams } from "../../threadRoutes";
+import { DEFAULT_INTERACTION_MODE } from "../../types";
+import { ensureWorktreeLayoutApproved } from "../../worktreeLayoutApproval";
+import { openProjectDiscussion } from "../sidebar/discussionNavigation";
+import { stackedThreadToast, toastManager } from "../ui/toast";
+
+export interface StagedDiscussionReview {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly threadId: ThreadId;
+  readonly stagedAt: number;
+  readonly dirty: boolean;
+  readonly implementerLabel: string | null;
+}
+
+export interface DiscussionImplementMenuController {
+  readonly canImplement: boolean;
+  readonly hasContinueTarget: boolean;
+  readonly openImplement: () => void;
+}
+
+export interface RememberedDiscussionImplementationSource {
+  readonly environmentId: EnvironmentId;
+  readonly projectId: ProjectId;
+  readonly runId: string;
+  readonly title: string;
+  readonly label: string | null;
+}
+
+const rememberedSourcesByThreadKey = new Map<string, RememberedDiscussionImplementationSource>();
+
+function implThreadKey(environmentId: EnvironmentId, threadId: ThreadId): string {
+  return `${environmentId}\0${threadId}`;
+}
+
+export function rememberDiscussionImplementationSource(input: {
+  readonly environmentId: EnvironmentId;
+  readonly projectId: ProjectId;
+  readonly threadId: ThreadId;
+  readonly runId: string;
+  readonly title: string;
+  readonly label?: string | null | undefined;
+}): void {
+  rememberedSourcesByThreadKey.set(implThreadKey(input.environmentId, input.threadId), {
+    environmentId: input.environmentId,
+    projectId: input.projectId,
+    runId: input.runId,
+    title: input.title,
+    label: input.label?.trim() || null,
+  });
+}
+
+export function readRememberedDiscussionImplementationSource(
+  environmentId: EnvironmentId | null,
+  threadId: ThreadId | null,
+): RememberedDiscussionImplementationSource | null {
+  if (environmentId === null || threadId === null) return null;
+  return rememberedSourcesByThreadKey.get(implThreadKey(environmentId, threadId)) ?? null;
+}
+
+function discussionScopeKey(environmentId: EnvironmentId, runId: string): string {
+  return `${environmentId}\0${runId}`;
+}
+
+export function discussionMainRoomDraftKey(runId: string): string {
+  return `meeting-${runId}-public-chat`;
+}
+
+export function discussionMainRoomDraftTarget(environmentId: EnvironmentId, runId: string) {
+  return scopeThreadRef(environmentId, ThreadId.make(discussionMainRoomDraftKey(runId)));
+}
+
+let nextStagedReviewToken = 0;
+const stagedReviews = new Map<string, StagedDiscussionReview>();
+const stagedReviewListeners = new Set<() => void>();
+
+function notifyStagedReviewListeners() {
+  for (const listener of stagedReviewListeners) listener();
+}
+
+function subscribeStagedReviews(listener: () => void): () => void {
+  stagedReviewListeners.add(listener);
+  return () => {
+    stagedReviewListeners.delete(listener);
+  };
+}
+
+export function readStagedDiscussionReview(
+  environmentId: EnvironmentId | null,
+  runId: string | null,
+): StagedDiscussionReview | null {
+  if (environmentId === null || runId === null) return null;
+  return stagedReviews.get(discussionScopeKey(environmentId, runId)) ?? null;
+}
+
+export function stageDiscussionReview(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly threadId: ThreadId;
+  readonly dirty?: boolean | undefined;
+  readonly implementerLabel?: string | null | undefined;
+}): StagedDiscussionReview {
+  const entry: StagedDiscussionReview = {
+    environmentId: input.environmentId,
+    runId: input.runId,
+    threadId: input.threadId,
+    stagedAt: (nextStagedReviewToken += 1),
+    dirty: input.dirty === true,
+    implementerLabel: input.implementerLabel?.trim() || null,
+  };
+  stagedReviews.set(discussionScopeKey(input.environmentId, input.runId), entry);
+  notifyStagedReviewListeners();
+  return entry;
+}
+
+export function clearStagedDiscussionReview(
+  environmentId: EnvironmentId | null,
+  runId: string | null,
+): void {
+  if (environmentId === null || runId === null) return;
+  if (stagedReviews.delete(discussionScopeKey(environmentId, runId))) {
+    notifyStagedReviewListeners();
+  }
+}
+
+export function useStagedDiscussionReview(
+  environmentId: EnvironmentId | null,
+  runId: string | null,
+): StagedDiscussionReview | null {
+  return useSyncExternalStore(
+    subscribeStagedReviews,
+    () => readStagedDiscussionReview(environmentId, runId),
+    () => readStagedDiscussionReview(environmentId, runId),
+  );
+}
+
+export function prefillDiscussionReviewDraftIfEmpty(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly implementerLabel?: string | null | undefined;
+  readonly branch?: string | null | undefined;
+  readonly dirty?: boolean | undefined;
+  readonly resolve: M;
+}): { readonly prefilled: boolean; readonly prompt: string } {
+  const target = discussionMainRoomDraftTarget(input.environmentId, input.runId);
+  const store = useComposerDraftStore.getState();
+  const existing = store.getComposerDraft(target)?.prompt ?? "";
+  if (existing.trim().length > 0) {
+    return { prefilled: false, prompt: existing };
+  }
+  const prompt = buildDiscussionReviewDefaultPrompt(
+    {
+      implementerLabel: input.implementerLabel,
+      branch: input.branch,
+      dirty: input.dirty === true,
+    },
+    input.resolve,
+  );
+  store.setPrompt(target, prompt);
+  return { prefilled: true, prompt };
+}
+
+export async function stageDiscussionReviewAndOpen(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly threadId: ThreadId;
+  readonly discussionEnded: boolean;
+  readonly dirty?: boolean | undefined;
+  readonly implementerLabel?: string | null | undefined;
+  readonly branch?: string | null | undefined;
+  readonly projectId?: ProjectId | null | undefined;
+  readonly router?: AnyRouter | undefined;
+  readonly handleNewThread?: NewThreadHandler | undefined;
+  readonly onReopened?: (() => void) | undefined;
+}): Promise<{ readonly ok: boolean; readonly prefilled: boolean; readonly prompt: string }> {
+  const m = await getMessages();
+  if (input.discussionEnded) {
+    const reopenResult = await runAtomCommand(
+      appAtomRegistry,
+      serverEnvironment.updateDiscussion,
+      {
+        environmentId: input.environmentId,
+        input: { runId: input.runId, turn: 0, action: { _tag: "reopen" } },
+      },
+      { reportFailure: false },
+    );
+    if (reopenResult._tag === "Failure") {
+      if (!isAtomCommandInterrupted(reopenResult)) {
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: m(msg("Could not reopen discussion")),
+            description:
+              thrownErrorMessage(squashAtomCommandFailure(reopenResult), m) ??
+              m(msg("An error occurred.")),
+          }),
+        );
+      }
+      return { ok: false, prefilled: false, prompt: "" };
+    }
+    appAtomRegistry.refresh(
+      serverEnvironment.workflowRun({
+        environmentId: input.environmentId,
+        input: { runId: input.runId },
+      }),
+    );
+    input.onReopened?.();
+  }
+
+  const shell = readThreadShell(scopeThreadRef(input.environmentId, input.threadId));
+  const resolvedBranch = input.branch !== undefined ? input.branch : (shell?.branch ?? null);
+  let resolvedLabel = input.implementerLabel?.trim() || null;
+  if (resolvedLabel === null) {
+    const cachedDetail = Option.getOrUndefined(
+      AsyncResult.value(
+        appAtomRegistry.get(
+          serverEnvironment.workflowRun({
+            environmentId: input.environmentId,
+            input: { runId: input.runId },
+          }),
+        ),
+      ),
+    );
+    if (cachedDetail) {
+      resolvedLabel =
+        resolveDiscussionImplementationThreads(cachedDetail.steps)
+          .find((link) => link.threadId === input.threadId)
+          ?.label?.trim() || null;
+    }
+  }
+  if (resolvedLabel === null) {
+    resolvedLabel =
+      readRememberedDiscussionImplementationSource(input.environmentId, input.threadId)?.label ??
+      null;
+  }
+  const { prefilled, prompt } = prefillDiscussionReviewDraftIfEmpty({
+    environmentId: input.environmentId,
+    runId: input.runId,
+    implementerLabel: resolvedLabel,
+    branch: resolvedBranch,
+    dirty: input.dirty,
+    resolve: m,
+  });
+
+  stageDiscussionReview({
+    environmentId: input.environmentId,
+    runId: input.runId,
+    threadId: input.threadId,
+    dirty: input.dirty,
+    implementerLabel: resolvedLabel,
+  });
+
+  if (input.router) {
+    if (input.projectId && input.handleNewThread) {
+      await openProjectDiscussion({
+        router: input.router,
+        handleNewThread: input.handleNewThread,
+        projectRef: scopeProjectRef(input.environmentId, input.projectId),
+        runId: input.runId,
+      });
+    } else {
+      await input.router.navigate({
+        to: "/discussions/$environmentId/$runId",
+        params: { environmentId: input.environmentId, runId: input.runId },
+      });
+    }
+  }
+
+  return { ok: true, prefilled, prompt };
+}
+
+const implementControllers = new Map<string, DiscussionImplementMenuController>();
+const implementControllerListeners = new Set<() => void>();
+
+function notifyImplementControllerListeners() {
+  for (const listener of implementControllerListeners) listener();
+}
+
+function subscribeImplementControllers(listener: () => void): () => void {
+  implementControllerListeners.add(listener);
+  return () => {
+    implementControllerListeners.delete(listener);
+  };
+}
+
+export function registerDiscussionImplementController(
+  environmentId: EnvironmentId,
+  runId: string,
+  controller: DiscussionImplementMenuController,
+): () => void {
+  const key = discussionScopeKey(environmentId, runId);
+  implementControllers.set(key, controller);
+  notifyImplementControllerListeners();
+  return () => {
+    if (implementControllers.get(key) === controller) {
+      implementControllers.delete(key);
+      notifyImplementControllerListeners();
+    }
+  };
+}
+
+export function useDiscussionImplementController(
+  environmentId: EnvironmentId,
+  runId: string | null,
+): DiscussionImplementMenuController | null {
+  return useSyncExternalStore(
+    subscribeImplementControllers,
+    () =>
+      runId ? (implementControllers.get(discussionScopeKey(environmentId, runId)) ?? null) : null,
+    () =>
+      runId ? (implementControllers.get(discussionScopeKey(environmentId, runId)) ?? null) : null,
+  );
+}
+
+export function toDiscussionImplementationThreadShell(
+  shell: EnvironmentThreadShell,
+): DiscussionImplementationThreadShell {
+  return {
+    id: shell.id,
+    title: shell.title,
+    branch: shell.branch,
+    worktreePath: shell.worktreePath,
+    deletedAt: null,
+    archivedAt: shell.archivedAt,
+    settledOverride: shell.settledOverride,
+    settledAt: shell.settledAt,
+    runtime: shell.runtime,
+    latestRun: shell.latestRun,
+    hasPendingApprovals: shell.hasPendingApprovals,
+    hasPendingUserInput: shell.hasPendingUserInput,
+  };
+}
+
+const EMPTY_IMPLEMENTATION_SHELLS: ReadonlyMap<ThreadId, DiscussionImplementationThreadShell> =
+  new Map();
+const EMPTY_IMPLEMENTATION_SHELLS_ATOM = Atom.make(EMPTY_IMPLEMENTATION_SHELLS).pipe(
+  Atom.withLabel("web-discussion-impl-shells:empty"),
+);
+
+const implementationThreadShellsAtomFamily = Atom.family((key: string) => {
+  const [rawEnvId, ...rawThreadIds] = key.split("\n");
+  const environmentId = EnvironmentId.make(rawEnvId!);
+  const threadIds = rawThreadIds.filter(Boolean).map((id) => ThreadId.make(id));
+  let previousRaw = new Map<ThreadId, EnvironmentThreadShell | null>();
+  let previousMap: ReadonlyMap<ThreadId, DiscussionImplementationThreadShell> =
+    EMPTY_IMPLEMENTATION_SHELLS;
+
+  return Atom.make((get) => {
+    let changed = previousRaw.size !== threadIds.length;
+    const nextRaw = new Map<ThreadId, EnvironmentThreadShell | null>();
+    for (const threadId of threadIds) {
+      const shell = get(
+        environmentThreadShells.quietThreadShellAtom(scopeThreadRef(environmentId, threadId)),
+      );
+      nextRaw.set(threadId, shell);
+      if (!changed && previousRaw.get(threadId) !== shell) {
+        changed = true;
+      }
+    }
+    if (!changed) return previousMap;
+    previousRaw = nextRaw;
+    const nextMap = new Map<ThreadId, DiscussionImplementationThreadShell>();
+    for (const [threadId, shell] of nextRaw) {
+      if (shell !== null) {
+        nextMap.set(threadId, toDiscussionImplementationThreadShell(shell));
+      }
+    }
+    previousMap = nextMap;
+    return nextMap;
+  }).pipe(Atom.withLabel(`web-discussion-impl-shells:${key}`));
+});
+
+export function useDiscussionImplementationShells(
+  environmentId: EnvironmentId,
+  steps: ReadonlyArray<Pick<WorkflowStep, "name" | "status" | "result">> | undefined,
+  extraThreadId?: ThreadId | null | undefined,
+): ReadonlyMap<ThreadId, DiscussionImplementationThreadShell> {
+  const threadIdSet = new Set<ThreadId>();
+  if (steps && steps.length > 0) {
+    for (const link of resolveDiscussionImplementationThreads(steps)) {
+      threadIdSet.add(link.threadId);
+    }
+  }
+  if (extraThreadId) {
+    threadIdSet.add(extraThreadId);
+  }
+  const sortedIds = [...threadIdSet].sort();
+  const key = sortedIds.length > 0 ? `${environmentId}\n${sortedIds.join("\n")}` : null;
+  return useAtomValue(
+    key === null ? EMPTY_IMPLEMENTATION_SHELLS_ATOM : implementationThreadShellsAtomFamily(key),
+  );
+}
+
+export function useDiscussionLinkableImplementations(
+  environmentId: EnvironmentId,
+  steps: ReadonlyArray<Pick<WorkflowStep, "name" | "status" | "result">> | undefined,
+  preferredMember?: number | null | undefined,
+): ResolvedDiscussionLinkableImplementations {
+  const threadsById = useDiscussionImplementationShells(environmentId, steps);
+  return resolveDiscussionLinkableImplementations({
+    steps: steps ?? [],
+    threadsById,
+    ...(preferredMember !== undefined ? { preferredMember } : {}),
+  });
+}
+
+const MAX_CANDIDATE_DISCUSSION_RUNS = 6;
+const EMPTY_DISCUSSION_RUN_DETAILS: ReadonlyMap<
+  string,
+  AsyncResult.AsyncResult<WorkflowRunDetail, unknown>
+> = new Map();
+const EMPTY_DISCUSSION_RUN_DETAILS_ATOM = Atom.make(EMPTY_DISCUSSION_RUN_DETAILS).pipe(
+  Atom.withLabel("web-discussion-run-details:empty"),
+);
+
+const discussionWorkflowRunDetailsAtomFamily = Atom.family((key: string) => {
+  const [rawEnvId, ...rawRunIds] = key.split("\n");
+  const environmentId = EnvironmentId.make(rawEnvId!);
+  const runIds = rawRunIds.filter(Boolean);
+  let previousMap: ReadonlyMap<
+    string,
+    AsyncResult.AsyncResult<WorkflowRunDetail, unknown>
+  > = EMPTY_DISCUSSION_RUN_DETAILS;
+
+  return Atom.make((get) => {
+    let changed = previousMap.size !== runIds.length;
+    const nextMap = new Map<string, AsyncResult.AsyncResult<WorkflowRunDetail, unknown>>();
+    for (const runId of runIds) {
+      const result = get(
+        serverEnvironment.workflowRun({
+          environmentId,
+          input: { runId },
+        }),
+      );
+      nextMap.set(runId, result);
+      if (!changed && previousMap.get(runId) !== result) {
+        changed = true;
+      }
+    }
+    if (!changed) return previousMap;
+    previousMap = nextMap;
+    return nextMap;
+  }).pipe(Atom.withLabel(`web-discussion-run-details:${key}`));
+});
+
+export function useDiscussionWorkflowRunDetails(
+  environmentId: EnvironmentId | null,
+  runIds: ReadonlyArray<string>,
+): ReadonlyMap<string, AsyncResult.AsyncResult<WorkflowRunDetail, unknown>> {
+  const uniqueIds = [...new Set(runIds.filter(Boolean))]
+    .slice(0, MAX_CANDIDATE_DISCUSSION_RUNS)
+    .sort();
+  const key =
+    environmentId !== null && uniqueIds.length > 0
+      ? `${environmentId}\n${uniqueIds.join("\n")}`
+      : null;
+  return useAtomValue(
+    key === null ? EMPTY_DISCUSSION_RUN_DETAILS_ATOM : discussionWorkflowRunDetailsAtomFamily(key),
+  );
+}
+
+const LINK_IMPLEMENTATION_MAX_ATTEMPTS = 2;
+const LINK_IMPLEMENTATION_RETRY_DELAY_MS = 250;
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+async function linkImplementationNonUnmounting(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly turn: number;
+  readonly threadId: ThreadId;
+  readonly label?: string | undefined;
+  readonly member?: number | undefined;
+  readonly errorTitle: string;
+  readonly onLinked?: (() => void) | undefined;
+}): Promise<boolean> {
+  const m = await getMessages();
+  const trimmedLabel = input.label?.trim() || undefined;
+  let lastFailureDescription: string | null = null;
+
+  for (let attempt = 1; attempt <= LINK_IMPLEMENTATION_MAX_ATTEMPTS; attempt += 1) {
+    const result = await runAtomCommand(
+      appAtomRegistry,
+      serverEnvironment.updateDiscussion,
+      {
+        environmentId: input.environmentId,
+        input: {
+          runId: input.runId,
+          turn: input.turn,
+          action: {
+            _tag: "linkImplementation",
+            threadId: input.threadId,
+            turn: input.turn,
+            ...(trimmedLabel !== undefined ? { label: trimmedLabel } : {}),
+            ...(input.member !== undefined ? { member: input.member } : {}),
+          },
+        },
+      },
+      { reportFailure: false },
+    );
+    if (result._tag === "Success") {
+      appAtomRegistry.refresh(
+        serverEnvironment.workflowRun({
+          environmentId: input.environmentId,
+          input: { runId: input.runId },
+        }),
+      );
+      input.onLinked?.();
+      return true;
+    }
+    lastFailureDescription =
+      thrownErrorMessage(squashAtomCommandFailure(result), m) ?? m(msg("An error occurred."));
+    if (attempt < LINK_IMPLEMENTATION_MAX_ATTEMPTS) {
+      await delayMs(LINK_IMPLEMENTATION_RETRY_DELAY_MS);
+    }
+  }
+
+  toastManager.add(
+    stackedThreadToast({
+      type: "error",
+      title: input.errorTitle,
+      description: lastFailureDescription ?? m(msg("An error occurred.")),
+    }),
+  );
+  return false;
+}
+
+export type DispatchDiscussionImplementationResult =
+  | { readonly ok: true; readonly threadId: ThreadId }
+  | { readonly ok: false; readonly cancelled?: true; readonly error?: string };
+
+export async function dispatchNewDiscussionImplementation(input: {
+  readonly environmentId: EnvironmentId;
+  readonly projectId: ProjectId;
+  readonly projectTitle: string;
+  readonly projectWorkspaceRoot: string;
+  readonly baseRef: string | null;
+  readonly runId: string;
+  readonly discussionTitle: string;
+  readonly turn: number;
+  readonly titleSeed: string;
+  readonly text: string;
+  readonly context: OrchestrationMessageContext | undefined;
+  readonly modelSelection: ModelSelection;
+  readonly runtimeMode: RuntimeMode;
+  readonly workspace: "worktree" | "root";
+  readonly label?: string | undefined;
+  readonly member?: number | undefined;
+  readonly router: AnyRouter;
+  readonly onLinked?: (() => void) | undefined;
+}): Promise<DispatchDiscussionImplementationResult> {
+  const m = await getMessages();
+  if (!readEnvironmentScope(input.environmentId, AuthOrchestrationOperateScope)) {
+    return {
+      ok: false,
+      error: m(msg("This connection cannot change threads or projects.")),
+    };
+  }
+  if (input.workspace === "worktree") {
+    const approval = await ensureWorktreeLayoutApproved({
+      environmentId: input.environmentId,
+      projectId: input.projectId,
+      projectTitle: input.projectTitle,
+    });
+    if (approval.status === "cancelled") {
+      return { ok: false, cancelled: true };
+    }
+    if (approval.status === "blocked") {
+      return { ok: false, error: approval.message };
+    }
+  }
+
+  const threadId = newThreadId();
+  const messageId = newMessageId();
+  const createdAt = new Date().toISOString();
+  const worktreeBaseRef = input.baseRef?.trim() || "HEAD";
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    threadEnvironment.startTurn,
+    {
+      environmentId: input.environmentId,
+      input: {
+        threadId,
+        message: {
+          messageId,
+          role: "user",
+          attachments: [],
+          text: input.text,
+          ...(input.context ? { context: input.context } : {}),
+        },
+        modelSelection: input.modelSelection,
+        titleSeed: input.titleSeed,
+        runtimeMode: input.runtimeMode,
+        interactionMode: DEFAULT_INTERACTION_MODE,
+        bootstrap: {
+          createThread: {
+            projectId: input.projectId,
+            title: input.titleSeed,
+            modelSelection: input.modelSelection,
+            runtimeMode: input.runtimeMode,
+            interactionMode: DEFAULT_INTERACTION_MODE,
+            branch: input.workspace === "worktree" ? (input.baseRef ?? null) : null,
+            worktreePath: null,
+            createdAt,
+          },
+          ...(input.workspace === "worktree"
+            ? {
+                prepareWorktree: {
+                  projectCwd: input.projectWorkspaceRoot,
+                  baseBranch: worktreeBaseRef,
+                  requireWorktree: true,
+                },
+                runSetupScript: true,
+              }
+            : {}),
+        },
+        createdAt,
+      },
+    },
+    { reportFailure: false },
+  );
+
+  if (result._tag === "Failure") {
+    if (isAtomCommandInterrupted(result)) {
+      return { ok: false, cancelled: true };
+    }
+    return {
+      ok: false,
+      error:
+        thrownErrorMessage(squashAtomCommandFailure(result), m) ??
+        m(msg("Could not start implementation thread.")),
+    };
+  }
+
+  const linked = await linkImplementationNonUnmounting({
+    environmentId: input.environmentId,
+    runId: input.runId,
+    turn: input.turn,
+    threadId,
+    label: input.label,
+    member: input.member,
+    errorTitle: m(msg("Implementation started, but could not link to discussion")),
+    onLinked: input.onLinked,
+  });
+
+  if (linked) {
+    rememberDiscussionImplementationSource({
+      environmentId: input.environmentId,
+      projectId: input.projectId,
+      threadId,
+      runId: input.runId,
+      title: input.discussionTitle,
+      label: input.label,
+    });
+  }
+
+  await input.router.navigate({
+    to: "/$environmentId/$threadId",
+    params: buildThreadRouteParams(scopeThreadRef(input.environmentId, threadId)),
+    search: {},
+  });
+  return { ok: true, threadId };
+}
+
+export async function dispatchContinueDiscussionImplementation(input: {
+  readonly environmentId: EnvironmentId;
+  readonly projectId: ProjectId;
+  readonly runId: string;
+  readonly discussionTitle: string;
+  readonly turn: number;
+  readonly threadId: ThreadId;
+  readonly isRunning: boolean;
+  readonly text: string;
+  readonly fallbackRuntimeMode: RuntimeMode;
+  readonly label?: string | undefined;
+  readonly member?: number | undefined;
+  readonly router: AnyRouter;
+  readonly onLinked?: (() => void) | undefined;
+}): Promise<DispatchDiscussionImplementationResult> {
+  const m = await getMessages();
+  if (!readEnvironmentScope(input.environmentId, AuthOrchestrationOperateScope)) {
+    return {
+      ok: false,
+      error: m(msg("This connection cannot change threads or projects.")),
+    };
+  }
+  const liveShell = readThreadShell(scopeThreadRef(input.environmentId, input.threadId));
+  const liveIsRunning = input.isRunning || threadRuntimeIsActive(liveShell?.runtime);
+  const runtimeMode = liveShell?.runtimeMode ?? input.fallbackRuntimeMode;
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    threadEnvironment.startTurn,
+    {
+      environmentId: input.environmentId,
+      input: {
+        threadId: input.threadId,
+        message: {
+          messageId: newMessageId(),
+          role: "user",
+          attachments: [],
+          text: input.text,
+        },
+        runtimeMode,
+        interactionMode: DEFAULT_INTERACTION_MODE,
+        dispatchMode: liveIsRunning ? "queue" : "auto",
+        createdAt: new Date().toISOString(),
+      },
+    },
+    { reportFailure: false },
+  );
+
+  if (result._tag === "Failure") {
+    if (isAtomCommandInterrupted(result)) {
+      return { ok: false, cancelled: true };
+    }
+    return {
+      ok: false,
+      error:
+        thrownErrorMessage(squashAtomCommandFailure(result), m) ??
+        m(msg("Could not send follow-up to implementation thread.")),
+    };
+  }
+
+  const linked = await linkImplementationNonUnmounting({
+    environmentId: input.environmentId,
+    runId: input.runId,
+    turn: input.turn,
+    threadId: input.threadId,
+    label: input.label,
+    member: input.member,
+    errorTitle: m(msg("Follow-up sent, but could not update discussion link")),
+    onLinked: input.onLinked,
+  });
+
+  if (linked) {
+    rememberDiscussionImplementationSource({
+      environmentId: input.environmentId,
+      projectId: input.projectId,
+      threadId: input.threadId,
+      runId: input.runId,
+      title: input.discussionTitle,
+      label: input.label,
+    });
+  }
+
+  await input.router.navigate({
+    to: "/$environmentId/$threadId",
+    params: buildThreadRouteParams(scopeThreadRef(input.environmentId, input.threadId)),
+    search: {},
+  });
+  return { ok: true, threadId: input.threadId };
+}

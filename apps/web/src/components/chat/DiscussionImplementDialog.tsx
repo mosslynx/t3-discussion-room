@@ -1,0 +1,832 @@
+import {
+  buildDiscussionImplementationPrompt,
+  canUseDiscussionSwarmToggle,
+  discussionDisplayTitle,
+  resolveDiscussionLinkableImplementations,
+  type DiscussionImplementationMode,
+  type DiscussionImplementationThreadShell,
+} from "@t3tools/client-runtime/discussion";
+import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import {
+  clampManagedRuntimeMode,
+  type DiscussionInput,
+  type EnvironmentId,
+  type ModelSelection,
+  type ProjectId,
+  type ProviderInstanceId,
+  type ThreadId,
+  type WorkflowStep,
+} from "@t3tools/contracts";
+import { createModelSelection } from "@t3tools/shared/model";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import { useRouter } from "@tanstack/react-router";
+import { T, useGT, useMessages, Var } from "gt-react";
+import {
+  AlertTriangleIcon,
+  ChevronDownIcon,
+  Clock3Icon,
+  FolderIcon,
+  GitBranchIcon,
+  InfoIcon,
+  PlayIcon,
+  UsersIcon,
+} from "lucide-react";
+import { useState } from "react";
+
+import { useEnvironmentSettings } from "../../hooks/useSettings";
+import { cn } from "../../lib/utils";
+import type { AppModelOption } from "../../modelSelection";
+import { isProviderInstancePickerReady, type ProviderInstanceEntry } from "../../providerInstances";
+import { useProject } from "../../state/entities";
+import { useManagedPolicy } from "../../state/managedPolicy";
+import { formatOutgoingPrompt, getAntigravitySendBlockReason } from "../ChatView.logic";
+import { Button } from "../ui/button";
+import { Checkbox } from "../ui/checkbox";
+import {
+  Dialog,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "../ui/dialog";
+import { PopoverTrigger } from "../ui/popover";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+import { Textarea } from "../ui/textarea";
+import { ComposerEffortColumn, ComposerModelTraitsFooter } from "./ComposerModelEffort";
+import { getComposerPromptInjectionState, getComposerProviderState } from "./composerProviderState";
+import { formatDiscussionImplementationInitialBrief } from "./discussion.logic";
+import {
+  dispatchContinueDiscussionImplementation,
+  dispatchNewDiscussionImplementation,
+} from "./discussionLoopState";
+import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
+import { ProviderModelPicker } from "./ProviderModelPicker";
+import {
+  draftSupportedRuntimeModes,
+  resolveCompatibleRuntimeMode,
+  runtimeModeDenial,
+} from "./runtimeModeConfig";
+import type { TraitsSelectionInput } from "./TraitsPicker";
+
+export interface DiscussionImplementDialogRequest {
+  readonly turn: number;
+  readonly preferredMember?: number | null | undefined;
+  readonly summaryMarkdown?: string | null | undefined;
+}
+
+export interface DiscussionImplementDialogProps {
+  readonly environmentId: EnvironmentId;
+  readonly projectId: ProjectId;
+  readonly gitCwd: string | null;
+  readonly baseRef: string | null;
+  readonly runId: string;
+  readonly discussionTitle: string;
+  readonly request: DiscussionImplementDialogRequest;
+  readonly steps: ReadonlyArray<WorkflowStep>;
+  readonly threadsById: ReadonlyMap<ThreadId, DiscussionImplementationThreadShell>;
+  readonly members: DiscussionInput["participants"];
+  readonly activeMemberIndices: ReadonlyArray<number>;
+  readonly selections: ReadonlyArray<ModelSelection>;
+  readonly providers: ReadonlyArray<ProviderInstanceEntry>;
+  readonly visibleProviders: ReadonlyArray<ProviderInstanceEntry>;
+  readonly options: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>;
+  readonly pickerOptions: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>;
+  readonly onOpenProviderSetup?: ((instanceId: ProviderInstanceId) => void) | undefined;
+  readonly onLinked?: (() => void) | undefined;
+  readonly onClose: () => void;
+}
+
+function modelDisplayName(
+  selection: ModelSelection,
+  providers: ReadonlyArray<ProviderInstanceEntry>,
+  options: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>,
+): string {
+  const provider = providers.find((item) => item.instanceId === selection.instanceId);
+  return (
+    options.get(selection.instanceId)?.find((option) => option.slug === selection.model)?.name ??
+    provider?.models.find((option) => option.slug === selection.model)?.name ??
+    provider?.snapshot.models.find((option) => option.slug === selection.model)?.name ??
+    selection.model
+  );
+}
+
+export function DiscussionImplementDialog(props: DiscussionImplementDialogProps) {
+  const gt = useGT();
+  const m = useMessages();
+  const router = useRouter();
+  const settings = useEnvironmentSettings(props.environmentId);
+  const managedPolicy = useManagedPolicy(props.environmentId);
+  const projectRecord = useProject(scopeProjectRef(props.environmentId, props.projectId));
+
+  const resolved = resolveDiscussionLinkableImplementations({
+    steps: props.steps,
+    threadsById: props.threadsById,
+    preferredMember: props.request.preferredMember,
+  });
+  const { continueCandidates, defaultContinueTarget } = resolved;
+
+  const readyProviders = props.providers.filter(isProviderInstancePickerReady);
+  const firstReadyProvider = readyProviders[0] ?? null;
+  const fallbackModelForProvider = (provider: ProviderInstanceEntry): string =>
+    props.options.get(provider.instanceId)?.find((item) => !item.isUnavailable)?.slug ??
+    provider.models[0]?.slug ??
+    "";
+
+  const preferredMemberActive =
+    props.request.preferredMember != null &&
+    props.activeMemberIndices.includes(props.request.preferredMember) &&
+    props.members[props.request.preferredMember] !== undefined
+      ? props.request.preferredMember
+      : null;
+
+  const initialMemberIndex = (() => {
+    if (preferredMemberActive !== null) return preferredMemberActive;
+    const readyMember = props.activeMemberIndices.find((index) => {
+      const selection = props.selections[index];
+      const member = props.members[index];
+      const instanceId = selection?.instanceId ?? member?.instanceId;
+      return instanceId !== undefined && readyProviders.some((p) => p.instanceId === instanceId);
+    });
+    if (readyMember !== undefined) return readyMember;
+    return props.activeMemberIndices[0] ?? null;
+  })();
+
+  const initialMode: DiscussionImplementationMode =
+    defaultContinueTarget !== null ? "continue" : "new";
+  const defaultNewInstruction = gt`Implement the agreed approach from the discussion.`;
+  const defaultContinueInstruction = gt`Apply the latest revisions from the discussion.`;
+
+  const initialBriefState = formatDiscussionImplementationInitialBrief({
+    mode: initialMode,
+    defaultNewInstruction,
+    defaultContinueInstruction,
+    summaryMarkdown: props.request.summaryMarkdown,
+  });
+
+  const [mode, setMode] = useState<DiscussionImplementationMode>(initialMode);
+  const [selectedContinueThreadId, setSelectedContinueThreadId] = useState<ThreadId | null>(() =>
+    initialMode === "continue"
+      ? (defaultContinueTarget?.link.threadId ?? null)
+      : (defaultContinueTarget?.link.threadId ?? continueCandidates.at(-1)?.link.threadId ?? null),
+  );
+  const [selectedMemberIndex, setSelectedMemberIndex] = useState<number | null>(initialMemberIndex);
+  const [customSelection, setCustomSelection] = useState<ModelSelection | null>(() => {
+    if (initialMemberIndex !== null || !firstReadyProvider) return null;
+    const slug = fallbackModelForProvider(firstReadyProvider);
+    return slug ? { instanceId: firstReadyProvider.instanceId, model: slug } : null;
+  });
+  const [otherModelPickerOpen, setOtherModelPickerOpen] = useState(false);
+  const [workspace, setWorkspace] = useState<"worktree" | "root">("worktree");
+  const [useSwarm, setUseSwarm] = useState(false);
+  const [brief, setBrief] = useState(initialBriefState.brief);
+  const [briefTouched, setBriefTouched] = useState(false);
+  const [summaryPrepopulated, setSummaryPrepopulated] = useState(initialBriefState.includesSummary);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const selectedContinueCandidate =
+    selectedContinueThreadId !== null
+      ? (continueCandidates.find((item) => item.link.threadId === selectedContinueThreadId) ?? null)
+      : null;
+  const isContinueTargetStale = mode === "continue" && selectedContinueCandidate === null;
+  const showTargetSection = continueCandidates.length > 0 || mode === "continue";
+  const showContinueSelect =
+    mode === "continue" &&
+    (continueCandidates.length > 1 || (isContinueTargetStale && continueCandidates.length > 0));
+
+  const memberSelection =
+    selectedMemberIndex !== null
+      ? (props.selections[selectedMemberIndex] ??
+        (props.members[selectedMemberIndex]
+          ? {
+              instanceId: props.members[selectedMemberIndex]!.instanceId,
+              model: props.members[selectedMemberIndex]!.model,
+              ...(props.members[selectedMemberIndex]!.options
+                ? { options: props.members[selectedMemberIndex]!.options }
+                : {}),
+            }
+          : null))
+      : null;
+  const activeSelection = selectedMemberIndex !== null ? memberSelection : customSelection;
+  const activeProvider = activeSelection
+    ? (props.providers.find((item) => item.instanceId === activeSelection.instanceId) ?? null)
+    : null;
+  const activeDriverKind = activeProvider?.driverKind ?? null;
+  const showSwarmToggle = canUseDiscussionSwarmToggle(activeDriverKind, mode);
+  const effectiveUseSwarm = showSwarmToggle && useSwarm;
+
+  const pickerAnchorProvider =
+    (selectedMemberIndex === null && activeProvider ? activeProvider : null) ??
+    firstReadyProvider ??
+    props.visibleProviders[0] ??
+    null;
+  const customTraits: TraitsSelectionInput | null =
+    selectedMemberIndex === null && customSelection && activeProvider
+      ? {
+          provider: activeProvider.driverKind,
+          instanceId: activeProvider.instanceId,
+          models: activeProvider.snapshot.models,
+          model: customSelection.model,
+          modelOptions: customSelection.options,
+          allowPromptInjectedEffort: false,
+          onModelOptionsChange: (nextOptions) => {
+            setCustomSelection({
+              instanceId: customSelection.instanceId,
+              model: customSelection.model,
+              ...(nextOptions && nextOptions.length > 0 ? { options: nextOptions } : {}),
+            });
+          },
+        }
+      : null;
+
+  const handleModeChange = (nextMode: DiscussionImplementationMode) => {
+    if (nextMode === "continue" && continueCandidates.length === 0) return;
+    setMode(nextMode);
+    setError(null);
+    if (nextMode === "continue") {
+      setUseSwarm(false);
+      if (selectedContinueCandidate === null) {
+        setSelectedContinueThreadId(
+          defaultContinueTarget?.link.threadId ?? continueCandidates.at(-1)?.link.threadId ?? null,
+        );
+      }
+    }
+    if (!briefTouched) {
+      const nextBriefState = formatDiscussionImplementationInitialBrief({
+        mode: nextMode,
+        defaultNewInstruction,
+        defaultContinueInstruction,
+        summaryMarkdown: props.request.summaryMarkdown,
+      });
+      setBrief(nextBriefState.brief);
+      setSummaryPrepopulated(nextBriefState.includesSummary);
+    }
+  };
+
+  const handleSelectMember = (memberIndex: number) => {
+    setSelectedMemberIndex(memberIndex);
+    setError(null);
+    const member = props.members[memberIndex];
+    const provider = member
+      ? props.providers.find((item) => item.instanceId === member.instanceId)
+      : undefined;
+    if (!canUseDiscussionSwarmToggle(provider?.driverKind, mode)) {
+      setUseSwarm(false);
+    }
+  };
+
+  const handleSelectCustomModel = (instanceId: ProviderInstanceId, model: string) => {
+    setSelectedMemberIndex(null);
+    setCustomSelection((previous) =>
+      previous && previous.instanceId === instanceId && previous.model === model
+        ? previous
+        : { instanceId, model },
+    );
+    setError(null);
+    const provider = props.providers.find((item) => item.instanceId === instanceId);
+    if (!canUseDiscussionSwarmToggle(provider?.driverKind, mode)) {
+      setUseSwarm(false);
+    }
+  };
+
+  const projectDefaultRuntimeMode = resolveProjectSettings(settings, props.projectId).settings
+    .defaultRuntimeMode;
+
+  const handleSubmit = async () => {
+    if (submitting) return;
+    const trimmedBrief = brief.trim();
+    if (!trimmedBrief) {
+      setError(gt`Enter implementation instructions before dispatching.`);
+      return;
+    }
+
+    if (mode === "continue") {
+      if (!selectedContinueCandidate) {
+        setError(gt`The selected implementation thread is no longer active.`);
+        return;
+      }
+      const built = buildDiscussionImplementationPrompt({
+        mode: "continue",
+        brief: trimmedBrief,
+        discussionRef: { environmentId: props.environmentId, runId: props.runId },
+        discussionTitle: props.discussionTitle,
+        driverKind: null,
+        useSwarm: false,
+      });
+      if (!built.text.trim()) {
+        setError(gt`Enter follow-up instructions before sending.`);
+        return;
+      }
+      setSubmitting(true);
+      setError(null);
+      const outcome = await dispatchContinueDiscussionImplementation({
+        environmentId: props.environmentId,
+        projectId: props.projectId,
+        runId: props.runId,
+        discussionTitle: props.discussionTitle,
+        turn: props.request.turn,
+        threadId: selectedContinueCandidate.link.threadId,
+        isRunning: selectedContinueCandidate.isRunning,
+        text: built.text,
+        fallbackRuntimeMode: projectDefaultRuntimeMode,
+        label: selectedContinueCandidate.link.label,
+        member: selectedContinueCandidate.link.member,
+        router,
+        onLinked: props.onLinked,
+      });
+      setSubmitting(false);
+      if (!outcome.ok) {
+        if (!outcome.cancelled && outcome.error) setError(outcome.error);
+        return;
+      }
+      props.onClose();
+      return;
+    }
+
+    if (!activeSelection || !activeProvider || !isProviderInstancePickerReady(activeProvider)) {
+      setError(gt`Choose an available model to implement with.`);
+      return;
+    }
+    const antigravityBlock = getAntigravitySendBlockReason(
+      activeProvider.snapshot,
+      activeSelection.model,
+      m,
+    );
+    if (antigravityBlock) {
+      setError(antigravityBlock);
+      return;
+    }
+    const { modes: supportedModes, mode: providerCompatibleMode } = resolveCompatibleRuntimeMode(
+      projectDefaultRuntimeMode,
+      draftSupportedRuntimeModes(
+        activeProvider.snapshot.supportedRuntimeModes,
+        [activeSelection],
+        props.providers.map((item) => item.snapshot),
+      ),
+    );
+    const resolvedRuntimeMode =
+      clampManagedRuntimeMode(managedPolicy, providerCompatibleMode, supportedModes) ??
+      providerCompatibleMode;
+    const denial = runtimeModeDenial(managedPolicy, resolvedRuntimeMode, m);
+    if (denial) {
+      setError(denial);
+      return;
+    }
+    const workspaceRoot = projectRecord?.workspaceRoot ?? props.gitCwd;
+    if (workspace === "worktree" && !workspaceRoot) {
+      setError(gt`This project workspace is not available for creating a worktree.`);
+      return;
+    }
+
+    const built = buildDiscussionImplementationPrompt({
+      mode: "new",
+      brief: trimmedBrief,
+      summaryMarkdown: summaryPrepopulated ? undefined : props.request.summaryMarkdown,
+      discussionRef: { environmentId: props.environmentId, runId: props.runId },
+      discussionTitle: props.discussionTitle,
+      driverKind: activeProvider.driverKind,
+      useSwarm: effectiveUseSwarm,
+    });
+    const providerState = getComposerProviderState({
+      provider: activeProvider.driverKind,
+      model: activeSelection.model,
+      models: activeProvider.models,
+      modelOptions: activeSelection.options,
+      promptInjectionState: getComposerPromptInjectionState(built.text),
+    });
+    const effectiveModelSelection = createModelSelection(
+      activeSelection.instanceId,
+      activeSelection.model,
+      providerState.modelOptionsForDispatch,
+    );
+    const outgoingText = formatOutgoingPrompt({
+      provider: activeProvider.driverKind,
+      model: activeSelection.model,
+      models: activeProvider.models,
+      effort: providerState.promptEffort,
+      text: built.text,
+    });
+    const selectedMember =
+      selectedMemberIndex !== null ? props.members[selectedMemberIndex] : undefined;
+    const linkLabel =
+      selectedMember?.name ?? modelDisplayName(activeSelection, props.providers, props.options);
+    const titleSeed =
+      discussionDisplayTitle(props.discussionTitle) ||
+      trimmedBrief.split(/\r?\n/, 1)[0]?.slice(0, 80) ||
+      gt`Implementation`;
+
+    setSubmitting(true);
+    setError(null);
+    const outcome = await dispatchNewDiscussionImplementation({
+      environmentId: props.environmentId,
+      projectId: props.projectId,
+      projectTitle: projectRecord?.title ?? gt`Project`,
+      projectWorkspaceRoot: workspaceRoot ?? "",
+      baseRef: props.baseRef,
+      runId: props.runId,
+      discussionTitle: props.discussionTitle,
+      turn: props.request.turn,
+      titleSeed,
+      text: outgoingText,
+      context: built.context,
+      modelSelection: effectiveModelSelection,
+      runtimeMode: resolvedRuntimeMode,
+      workspace,
+      label: linkLabel,
+      member: selectedMemberIndex !== null ? selectedMemberIndex : undefined,
+      router,
+      onLinked: props.onLinked,
+    });
+    setSubmitting(false);
+    if (!outcome.ok) {
+      if (!outcome.cancelled && outcome.error) setError(outcome.error);
+      return;
+    }
+    props.onClose();
+  };
+
+  const singleContinueCandidate =
+    continueCandidates.length === 1 && !isContinueTargetStale ? continueCandidates[0]! : null;
+  const singleContinueLabel = singleContinueCandidate
+    ? singleContinueCandidate.thread?.title.trim() ||
+      singleContinueCandidate.link.label ||
+      gt`Implementation`
+    : gt`Implementation`;
+  const otherModelLabel =
+    selectedMemberIndex === null && customSelection
+      ? modelDisplayName(customSelection, props.providers, props.options)
+      : gt`Other model…`;
+  const confirmLabel =
+    mode === "continue"
+      ? selectedContinueCandidate?.isRunning
+        ? gt`Queue revisions`
+        : gt`Send revisions`
+      : gt`Start implementation`;
+
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open && !submitting) props.onClose();
+      }}
+    >
+      <DialogPopup className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>
+            {mode === "continue" ? (
+              <T>Send revisions to implementation</T>
+            ) : (
+              <T>Implement from discussion</T>
+            )}
+          </DialogTitle>
+          <DialogDescription>
+            {mode === "continue" ? (
+              <T>
+                Send follow-up revisions to a linked implementation thread or start a fresh one.
+              </T>
+            ) : (
+              <T>Launch an implementation thread with context from this discussion.</T>
+            )}
+          </DialogDescription>
+        </DialogHeader>
+        <DialogPanel>
+          <div className="grid gap-4">
+            {showTargetSection ? (
+              <div className="grid gap-2">
+                <span className="text-xs font-medium text-muted-foreground">
+                  <T>Target</T>
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    size="xs"
+                    variant={mode === "continue" ? "secondary" : "outline"}
+                    disabled={
+                      submitting || (mode !== "continue" && continueCandidates.length === 0)
+                    }
+                    aria-pressed={mode === "continue"}
+                    onClick={() => handleModeChange("continue")}
+                  >
+                    <GitBranchIcon aria-hidden />
+                    <span className="max-w-56 truncate" dir="auto">
+                      {singleContinueCandidate
+                        ? gt`Continue in ${{ thread: singleContinueLabel }}`
+                        : gt`Continue in thread`}
+                    </span>
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant={mode === "new" ? "secondary" : "outline"}
+                    disabled={submitting}
+                    aria-pressed={mode === "new"}
+                    onClick={() => handleModeChange("new")}
+                  >
+                    <PlayIcon aria-hidden />
+                    <T>New thread</T>
+                  </Button>
+                </div>
+                {isContinueTargetStale ? (
+                  <p
+                    role="alert"
+                    className="flex items-center gap-1.5 rounded-lg border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive"
+                  >
+                    <AlertTriangleIcon className="size-3.5 shrink-0" aria-hidden />
+                    <span>
+                      {continueCandidates.length > 0 ? (
+                        <T>
+                          The selected implementation thread is no longer active. Choose another
+                          active thread or switch to New thread.
+                        </T>
+                      ) : (
+                        <T>
+                          The selected implementation thread is no longer active. Switch to New
+                          thread to dispatch.
+                        </T>
+                      )}
+                    </span>
+                  </p>
+                ) : null}
+                {showContinueSelect ? (
+                  <Select
+                    value={selectedContinueCandidate?.link.threadId ?? ""}
+                    onValueChange={(value) => {
+                      if (value) {
+                        setSelectedContinueThreadId(value as ThreadId);
+                        setError(null);
+                      }
+                    }}
+                    disabled={submitting}
+                  >
+                    <SelectTrigger aria-label={gt`Implementation thread`}>
+                      <SelectValue>
+                        {selectedContinueCandidate
+                          ? [
+                              selectedContinueCandidate.link.label ??
+                                selectedContinueCandidate.thread?.title ??
+                                gt`Implementation`,
+                              selectedContinueCandidate.thread?.branch,
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")
+                          : gt`Choose an active thread`}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup>
+                      {continueCandidates.map((candidate) => {
+                        const display = [
+                          candidate.link.label ?? candidate.thread?.title ?? gt`Implementation`,
+                          candidate.thread?.branch,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ");
+                        return (
+                          <SelectItem key={candidate.link.threadId} value={candidate.link.threadId}>
+                            {display}
+                          </SelectItem>
+                        );
+                      })}
+                    </SelectPopup>
+                  </Select>
+                ) : null}
+                {mode === "continue" && selectedContinueCandidate?.isRunning ? (
+                  <p
+                    role="status"
+                    className="flex items-center gap-1.5 rounded-lg border border-border/60 bg-muted/35 px-2.5 py-1.5 text-xs text-muted-foreground"
+                  >
+                    <Clock3Icon className="size-3.5 shrink-0 text-info" aria-hidden />
+                    <span>
+                      <T>
+                        This thread is running now. Your message will queue behind the current turn.
+                      </T>
+                    </span>
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
+
+            {mode === "new" ? (
+              <>
+                <div className="grid gap-2">
+                  <span className="text-xs font-medium text-muted-foreground">
+                    <T>Implementer</T>
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {props.activeMemberIndices.map((memberIndex) => {
+                      const member = props.members[memberIndex];
+                      if (!member) return null;
+                      const provider = props.providers.find(
+                        (item) => item.instanceId === member.instanceId,
+                      );
+                      const selection = props.selections[memberIndex];
+                      const modelName = selection
+                        ? modelDisplayName(selection, props.providers, props.options)
+                        : member.model;
+                      const isSelected = selectedMemberIndex === memberIndex;
+                      const memberReady =
+                        provider !== undefined && isProviderInstancePickerReady(provider);
+                      return (
+                        <Button
+                          key={`${memberIndex}:${member.name}`}
+                          size="xs"
+                          variant={isSelected ? "secondary" : "outline"}
+                          disabled={submitting || !memberReady}
+                          aria-pressed={isSelected}
+                          title={`${member.name} · ${modelName}`}
+                          onClick={() => handleSelectMember(memberIndex)}
+                        >
+                          {provider ? (
+                            <ProviderInstanceIcon
+                              {...provider}
+                              className="size-3.5 shrink-0"
+                              iconClassName="size-3.5"
+                            />
+                          ) : null}
+                          <span className="max-w-36 truncate" dir="auto">
+                            {member.name}
+                          </span>
+                        </Button>
+                      );
+                    })}
+                    {pickerAnchorProvider ? (
+                      <ProviderModelPicker
+                        environmentId={props.environmentId}
+                        workspaceCwd={props.gitCwd}
+                        activeInstanceId={pickerAnchorProvider.instanceId}
+                        model={selectedMemberIndex === null ? (customSelection?.model ?? "") : ""}
+                        {...(selectedMemberIndex !== null ? { selectedModels: [] } : {})}
+                        instanceEntries={props.visibleProviders}
+                        modelOptionsByInstance={props.pickerOptions}
+                        lockedProvider={null}
+                        open={otherModelPickerOpen}
+                        onOpenChange={setOtherModelPickerOpen}
+                        disabled={submitting}
+                        onInstanceModelChange={(instanceId, model) => {
+                          handleSelectCustomModel(instanceId, model);
+                        }}
+                        {...(props.onOpenProviderSetup
+                          ? { onOpenProviderSetup: props.onOpenProviderSetup }
+                          : {})}
+                        popupSide="bottom"
+                        popupAlign="start"
+                        {...(customTraits
+                          ? {
+                              effortColumn: <ComposerEffortColumn traits={customTraits} />,
+                              footer: <ComposerModelTraitsFooter traits={customTraits} />,
+                            }
+                          : {})}
+                        trigger={
+                          <PopoverTrigger
+                            render={
+                              <Button
+                                size="xs"
+                                variant={selectedMemberIndex === null ? "secondary" : "outline"}
+                                disabled={submitting}
+                                aria-pressed={selectedMemberIndex === null}
+                              />
+                            }
+                          >
+                            {selectedMemberIndex === null && activeProvider ? (
+                              <ProviderInstanceIcon
+                                {...activeProvider}
+                                className="size-3.5 shrink-0"
+                                iconClassName="size-3.5"
+                              />
+                            ) : null}
+                            <span className="max-w-40 truncate" dir="auto">
+                              {otherModelLabel}
+                            </span>
+                            <ChevronDownIcon aria-hidden />
+                          </PopoverTrigger>
+                        }
+                      />
+                    ) : null}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div
+                    role="group"
+                    aria-label={gt`Workspace`}
+                    className="inline-flex items-center rounded-lg bg-muted/40 p-0.5 text-xs"
+                  >
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      aria-pressed={workspace === "worktree"}
+                      onClick={() => setWorkspace("worktree")}
+                      className={cn(
+                        "inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md px-2.5 transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60",
+                        workspace === "worktree"
+                          ? "bg-background font-medium text-foreground shadow-xs"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      <GitBranchIcon className="size-3.5 shrink-0" aria-hidden />
+                      <T>New worktree</T>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      aria-pressed={workspace === "root"}
+                      onClick={() => setWorkspace("root")}
+                      className={cn(
+                        "inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md px-2.5 transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60",
+                        workspace === "root"
+                          ? "bg-background font-medium text-foreground shadow-xs"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      <FolderIcon className="size-3.5 shrink-0" aria-hidden />
+                      <T>Current workspace</T>
+                    </button>
+                  </div>
+
+                  {showSwarmToggle ? (
+                    <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
+                      <Checkbox
+                        checked={effectiveUseSwarm}
+                        disabled={submitting}
+                        onCheckedChange={(checked) => setUseSwarm(checked === true)}
+                      />
+                      <span className="inline-flex items-center gap-1 font-mono text-xs">
+                        <UsersIcon className="size-3.5 text-muted-foreground" aria-hidden />
+                        /swarm
+                      </span>
+                    </label>
+                  ) : null}
+                </div>
+              </>
+            ) : null}
+
+            <div className="grid gap-1.5">
+              <label
+                htmlFor="discussion-implement-brief"
+                className="text-xs font-medium text-muted-foreground"
+              >
+                <T>Brief</T>
+              </label>
+              <Textarea
+                id="discussion-implement-brief"
+                dir="auto"
+                rows={6}
+                disabled={submitting}
+                value={brief}
+                placeholder={
+                  mode === "continue"
+                    ? gt`Describe the revisions to send…`
+                    : gt`Describe what to implement…`
+                }
+                onChange={(event) => {
+                  setBrief(event.target.value);
+                  setBriefTouched(true);
+                  if (error) setError(null);
+                }}
+              />
+              <p className="flex items-center gap-1.5 text-2xs text-muted-foreground">
+                <InfoIcon className="size-3 shrink-0" aria-hidden />
+                <span>
+                  {mode === "new" ? (
+                    <T>
+                      Public discussion is linked via{" "}
+                      <code className="font-mono">
+                        <Var>{"t3_discussion_read"}</Var>
+                      </code>{" "}
+                      (private chats excluded).
+                    </T>
+                  ) : (
+                    <T>
+                      Sends a delta follow-up to the existing thread (public discussion stays
+                      readable via{" "}
+                      <code className="font-mono">
+                        <Var>{"t3_discussion_read"}</Var>
+                      </code>
+                      ).
+                    </T>
+                  )}
+                </span>
+              </p>
+            </div>
+
+            {error ? (
+              <p role="alert" className="text-xs text-destructive">
+                {error}
+              </p>
+            ) : null}
+          </div>
+        </DialogPanel>
+        <DialogFooter>
+          <Button variant="ghost" disabled={submitting} onClick={props.onClose}>
+            <T>Cancel</T>
+          </Button>
+          <Button
+            disabled={submitting || !brief.trim() || isContinueTargetStale}
+            onClick={() => void handleSubmit()}
+          >
+            {submitting ? gt`Dispatching…` : confirmLabel}
+          </Button>
+        </DialogFooter>
+      </DialogPopup>
+    </Dialog>
+  );
+}

@@ -4,17 +4,21 @@ import {
   discussionReplyTo,
   discussionStepEnvironmentId,
   discussionStepTimestamp,
+  discussionSummaryMarkdown,
   discussionTurnSummary,
   discussionTurnTimestamp,
   isDiscussionTurnRunning,
+  type DiscussionLinkableImplementation,
 } from "@t3tools/client-runtime/discussion";
 import {
   DISCUSSION_PASS,
+  resolveDiscussionReviewSnapshot,
   type DiscussionInput,
   type DiscussionMessage,
   type EnvironmentId,
   type ModelSelection,
   type ServerConfig,
+  type ThreadId,
   type WorkflowRun,
   type WorkflowStep,
 } from "@t3tools/contracts";
@@ -39,10 +43,13 @@ import {
   discussionReplyRowKey,
   discussionSummaryCandidateMembers,
   discussionSummaryRowKey,
+  formatDiscussionImplementationLabel,
+  isDiscussionImplementationReviewed,
   isVisibleDiscussionReply,
   modelDisplayLabel,
   providerForInstance,
   resolveTurnSummaryTarget,
+  summarizeDiscussionReviewSync,
   type DiscussionIndependentTabSelection,
   type DiscussionMemberReply,
   type DiscussionRoundMemberStatus,
@@ -143,6 +150,28 @@ export function DiscussionTurnPromptRow(props: DiscussionTurnPromptRowProps) {
     rawTurnTimestamp && props.formatMessageTime
       ? props.formatMessageTime(rawTurnTimestamp) || null
       : null;
+  const reviewSnapshot = resolveDiscussionReviewSnapshot(props.steps, turn);
+  const reviewSyncSummary = reviewSnapshot
+    ? summarizeDiscussionReviewSync(reviewSnapshot, props.members)
+    : null;
+  const unsyncedMemberList = reviewSyncSummary
+    ? reviewSyncSummary.unsyncedMembers.map((entry) => entry.name).join(", ")
+    : "";
+  const reviewSyncLabel = reviewSyncSummary
+    ? reviewSyncSummary.kind === "synced" && reviewSyncSummary.shortSha
+      ? reviewSyncSummary.dirty
+        ? gt`Synced ${{ sha: reviewSyncSummary.shortSha }} (uncommitted)`
+        : gt`Synced ${{ sha: reviewSyncSummary.shortSha }}`
+      : reviewSyncSummary.totalMembers > 0 && reviewSyncSummary.syncedCount === 0
+        ? unsyncedMemberList
+          ? gt`Not synced: ${{ members: unsyncedMemberList }} using inline diff`
+          : gt`Not synced: using inline diff`
+        : reviewSyncSummary.shortSha && unsyncedMemberList
+          ? gt`Synced ${{ sha: reviewSyncSummary.shortSha }} · Inline diff: ${{ members: unsyncedMemberList }}`
+          : unsyncedMemberList
+            ? gt`Not synced: ${{ members: unsyncedMemberList }} using inline diff`
+            : gt`Inline diff only`
+    : null;
 
   const visibilityBadge =
     message.visibility === "independent"
@@ -216,6 +245,40 @@ export function DiscussionTurnPromptRow(props: DiscussionTurnPromptRowProps) {
         <Text className="self-end px-4 pt-1 text-3xs tabular-nums text-foreground-tertiary">
           {turnTimestampLabel}
         </Text>
+      ) : null}
+
+      {reviewSyncSummary && reviewSyncLabel ? (
+        <View
+          className={cn(
+            "mx-3.5 mt-1.5 max-w-[92%] self-end flex-row items-center gap-1 rounded-full border px-2.5 py-0.5",
+            reviewSyncSummary.kind === "warning"
+              ? "border-warning-border bg-warning"
+              : "border-border-subtle bg-grouped-card",
+          )}
+        >
+          <SymbolView
+            name={
+              reviewSyncSummary.kind === "warning" ? "exclamationmark.triangle" : "checkmark.circle"
+            }
+            size={11}
+            tintColorClassName={
+              reviewSyncSummary.kind === "warning"
+                ? "accent-warning-foreground"
+                : "accent-adaptive-emerald-600-400"
+            }
+          />
+          <Text
+            numberOfLines={1}
+            className={cn(
+              "shrink font-t3-medium text-3xs",
+              reviewSyncSummary.kind === "warning"
+                ? "text-warning-foreground"
+                : "text-foreground-secondary",
+            )}
+          >
+            {reviewSyncLabel}
+          </Text>
+        </View>
       ) : null}
 
       {/* Unified single strip below user prompt: Independent tabs OR Group/Normal jump strip */}
@@ -552,6 +615,7 @@ export interface DiscussionReplyRowProps {
   readonly onMentionMember: (memberName: string) => void;
   readonly onPrivateChatMember: (memberIndex: number) => void;
   readonly onEditMemberModel: (memberIndex: number) => void;
+  readonly onImplementWithMember?: (turn: number, memberIndex: number) => void;
   readonly onCopiedReply?: () => void;
 }
 
@@ -624,6 +688,15 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
           },
         ]
       : []),
+    ...(props.onImplementWithMember
+      ? [
+          {
+            id: "implement-with-member",
+            title: gt`Implement with ${{ name: memberName }}…`,
+            image: "hammer",
+          },
+        ]
+      : []),
     ...(canCollapse
       ? [
           {
@@ -662,6 +735,9 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
         break;
       case "private-chat":
         props.onPrivateChatMember(member);
+        break;
+      case "implement-with-member":
+        props.onImplementWithMember?.(turn, member);
         break;
       case "copy-reply":
         if (completedText) {
@@ -996,6 +1072,14 @@ export interface DiscussionTurnSummaryRowProps {
   readonly canSummarize: boolean;
   readonly summarizing: boolean;
   readonly onSummarize: (turn: number, memberIndex?: number) => void;
+  readonly canImplement?: boolean;
+  readonly hasLiveImplementation?: boolean;
+  readonly canStageReview?: boolean;
+  readonly canReopenForReview?: boolean;
+  readonly turnImplementations?: ReadonlyArray<DiscussionLinkableImplementation>;
+  readonly onImplement?: (turn: number, summaryMarkdown: string | null) => void;
+  readonly onOpenImplementation?: (threadId: ThreadId) => void;
+  readonly onReviewImplementation?: (impl: DiscussionLinkableImplementation) => void;
 }
 
 export function DiscussionTurnSummaryRow(props: DiscussionTurnSummaryRowProps) {
@@ -1045,45 +1129,205 @@ export function DiscussionTurnSummaryRow(props: DiscussionTurnSummaryRowProps) {
     props.canSummarize &&
     validCompletedRepliesCount > 0 &&
     summaryTarget.canSummarize;
+  const showManualImplement =
+    summaryState.status === null &&
+    !turnRunning &&
+    props.canImplement === true &&
+    props.onImplement !== undefined &&
+    validCompletedRepliesCount > 0;
+  const turnImplementations = props.turnImplementations ?? [];
 
-  if (summaryState.status !== null) {
-    return (
-      <DiscussionSummaryCard
-        flush
-        environmentId={props.environmentId}
-        summaryState={summaryState}
-        members={props.members}
-        audienceMembers={audienceMembers}
-        defaultMemberIndex={summaryTarget.memberIndex ?? 0}
-        providers={props.serverConfig?.providers ?? []}
-        summaryModel={props.summaryModel}
-        timestampLabel={summaryTimestampLabel}
-        canSummarize={props.canSummarize && summaryTarget.canSummarize}
-        busy={props.summarizing}
-        onSummarize={(memberIndex) => {
-          if (props.summaryModel === null && memberIndex === undefined) return;
-          props.onSummarize(turn, memberIndex);
-        }}
-      />
-    );
-  }
+  const summaryMarkdown =
+    summaryState.status === "completed" && summaryState.summary !== null
+      ? discussionSummaryMarkdown(summaryState.summary, {
+          conclusions: gt`Key conclusions`,
+          disagreements: gt`Open disagreements`,
+          decisions: gt`Needs your decision`,
+        })
+      : null;
+  const implementLabel = props.hasLiveImplementation ? gt`Send revisions…` : gt`Implement…`;
+  const fallbackImplLabel = gt`Implementation`;
 
-  if (!showManualSummarize) return null;
+  const hasSummaryOrChips =
+    summaryState.status !== null || showManualSummarize || showManualImplement;
+  if (!hasSummaryOrChips && turnImplementations.length === 0) return null;
 
   return (
-    <View className="border-b border-border-subtle px-3.5 py-2">
-      <View className="self-start">
-        <Chip
-          size="small"
-          icon="doc.text"
-          label={props.summarizing ? gt`Summarizing…` : gt`Summarize round`}
-          disabled={props.summarizing}
-          onPress={() => {
-            if (!summaryTarget.canSummarize) return;
-            props.onSummarize(turn, summaryTarget.memberIndex);
+    <View>
+      {summaryState.status !== null ? (
+        <DiscussionSummaryCard
+          flush
+          environmentId={props.environmentId}
+          summaryState={summaryState}
+          members={props.members}
+          audienceMembers={audienceMembers}
+          defaultMemberIndex={summaryTarget.memberIndex ?? 0}
+          providers={props.serverConfig?.providers ?? []}
+          summaryModel={props.summaryModel}
+          timestampLabel={summaryTimestampLabel}
+          canSummarize={props.canSummarize && summaryTarget.canSummarize}
+          busy={props.summarizing}
+          implementLabel={implementLabel}
+          onImplement={
+            props.canImplement === true && props.onImplement !== undefined
+              ? () => props.onImplement?.(turn, summaryMarkdown)
+              : undefined
+          }
+          onSummarize={(memberIndex) => {
+            if (props.summaryModel === null && memberIndex === undefined) return;
+            props.onSummarize(turn, memberIndex);
           }}
         />
-      </View>
+      ) : showManualSummarize || showManualImplement ? (
+        <View className="flex-row flex-wrap items-center gap-2 border-b border-border-subtle px-3.5 py-2">
+          {showManualSummarize ? (
+            <Chip
+              size="small"
+              icon="doc.text"
+              label={props.summarizing ? gt`Summarizing…` : gt`Summarize round`}
+              disabled={props.summarizing}
+              onPress={() => {
+                if (!summaryTarget.canSummarize) return;
+                props.onSummarize(turn, summaryTarget.memberIndex);
+              }}
+            />
+          ) : null}
+          {showManualImplement ? (
+            <Chip
+              size="small"
+              icon="hammer"
+              label={implementLabel}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                props.onImplement?.(turn, null);
+              }}
+            />
+          ) : null}
+        </View>
+      ) : null}
+
+      {turnImplementations.map((impl) => {
+        const implLabel = formatDiscussionImplementationLabel(
+          impl,
+          props.members,
+          fallbackImplLabel,
+        );
+        const reviewed =
+          impl.status === "ready" && isDiscussionImplementationReviewed(impl, props.steps);
+        const isNeedsApproval = impl.status === "needs_approval";
+        const isImplementing = impl.status === "implementing";
+        const isFailed = impl.status === "failed";
+        const isUnavailable = impl.status === "unavailable";
+        const canOfferReview =
+          impl.canReview &&
+          !impl.isRunning &&
+          impl.status === "ready" &&
+          !reviewed &&
+          props.onReviewImplementation !== undefined &&
+          (props.canStageReview === true || (props.runEnded && props.canReopenForReview === true));
+
+        const statusText = isNeedsApproval
+          ? gt`${{ label: implLabel }} · Needs approval`
+          : isImplementing
+            ? gt`${{ label: implLabel }} · Implementing…`
+            : isFailed
+              ? gt`${{ label: implLabel }} · Failed`
+              : isUnavailable
+                ? gt`${{ label: implLabel }} · Unavailable`
+                : reviewed
+                  ? gt`Reviewed · ${{ label: implLabel }}`
+                  : gt`${{ label: implLabel }} · Ready`;
+
+        return (
+          <View
+            key={`impl-milestone:${turn}:${impl.link.threadId}`}
+            className={cn(
+              "flex-row items-center justify-between gap-2 border-b border-border-subtle px-3.5 py-2",
+              isNeedsApproval ? "bg-warning" : isFailed ? "bg-danger" : "bg-grouped-card/70",
+            )}
+          >
+            <View className="min-w-0 flex-1 flex-row items-center gap-1.5">
+              {isNeedsApproval ? (
+                <SymbolView
+                  name="exclamationmark.triangle"
+                  size={13}
+                  tintColorClassName="accent-warning-foreground"
+                />
+              ) : isImplementing ? (
+                <View className="size-2 shrink-0 rounded-full bg-primary" />
+              ) : isFailed ? (
+                <SymbolView
+                  name="exclamationmark.circle"
+                  size={13}
+                  tintColorClassName="accent-danger-foreground"
+                />
+              ) : reviewed ? (
+                <SymbolView
+                  name="checkmark.circle"
+                  size={13}
+                  tintColorClassName="accent-adaptive-emerald-600-400"
+                />
+              ) : isUnavailable ? (
+                <View className="size-2 shrink-0 rounded-full bg-icon-subtle" />
+              ) : (
+                <View className="size-2 shrink-0 rounded-full bg-adaptive-emerald-600-400" />
+              )}
+              <Text
+                numberOfLines={1}
+                className={cn(
+                  "min-w-0 shrink font-t3-medium text-xs",
+                  isNeedsApproval
+                    ? "text-warning-foreground"
+                    : isFailed
+                      ? "text-danger-foreground"
+                      : isUnavailable
+                        ? "text-foreground-muted"
+                        : "text-foreground",
+                )}
+              >
+                {statusText}
+              </Text>
+            </View>
+
+            {!isUnavailable ? (
+              <View className="shrink-0 flex-row items-center gap-1.5">
+                {canOfferReview ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={props.runEnded ? gt`Reopen and review` : gt`Review changes`}
+                    hitSlop={6}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      props.onReviewImplementation?.(impl);
+                    }}
+                    className="rounded-full bg-primary px-2.5 py-1 active:opacity-75"
+                  >
+                    <Text className="font-t3-semibold text-2xs text-primary-foreground">
+                      {props.runEnded ? gt`Reopen & review` : gt`Review changes`}
+                    </Text>
+                  </Pressable>
+                ) : null}
+                {props.onOpenImplementation ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={gt`Open implementation thread`}
+                    hitSlop={6}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      props.onOpenImplementation?.(impl.link.threadId);
+                    }}
+                    className="rounded-full border border-border bg-card px-2.5 py-1 active:opacity-75"
+                  >
+                    <Text className="font-t3-medium text-2xs text-foreground-secondary">
+                      {gt({ context: "verb, opens the implementation thread" })`Open`}
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            ) : null}
+          </View>
+        );
+      })}
     </View>
   );
 }

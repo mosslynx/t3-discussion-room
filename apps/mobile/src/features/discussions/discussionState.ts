@@ -1,33 +1,44 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import {
+  buildDiscussionReviewDefaultPrompt,
   discussionDisplayTitle,
+  findDiscussionSourcesFromMessages,
+  resolveDiscussionReviewStagedState,
   resolveNewDiscussionProjects,
+  type DiscussionImplementationThreadShell,
   type NewDiscussionProjectOption,
 } from "@t3tools/client-runtime/discussion";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
   executeAtomQuery,
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   AuthOrchestrationOperateScope,
   DISCUSSION_WORKFLOW,
   isDiscussionArchived,
   isDiscussionPinned,
+  resolveDiscussionImplementationThreads,
+  type ComposerContextRecord,
   type DiscussionAction,
   type DiscussionInput,
   type EnvironmentId,
+  type ProjectId,
   type SidebarProjectGroupingMode,
+  type ThreadId,
   type WorkflowRun,
   type WorkflowRunDetail,
   type WorkflowRunsSnapshot,
+  type WorkflowStep,
 } from "@t3tools/contracts";
 import { CommonActions, StackActions, useNavigation } from "@react-navigation/native";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 import * as Haptics from "expo-haptics";
-import { useGT, useMessages } from "gt-react-native";
+import { msg, useGT, useMessages, type M } from "gt-react-native";
 import { useContext, useState } from "react";
 
 import * as Dialog from "../../components/ui/Dialog";
@@ -38,6 +49,7 @@ import { useProjects, useServerConfigs } from "../../state/entities";
 import { formatEnvironmentQueryError } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { readEnvironmentScope } from "../../state/session";
+import { environmentThreadShells, startOpeningEnvironmentThread } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { vcsEnvironment } from "../../state/vcs";
 import { useWorkspaceEnvironments } from "../../state/workspace";
@@ -51,7 +63,10 @@ import {
   isDiscussionRunActiveForArchive,
   normalizeBaseRefSha,
   resolveFilteredProjectKeys,
+  selectDiscussionSourceCandidates,
+  verifyDiscussionImplementationSource,
   type DiscussionDestructiveSnapshot,
+  type VerifiedDiscussionImplementationSource,
 } from "./discussionHelpers";
 import { isActiveDiscussionRoute } from "./discussionLinking";
 
@@ -123,6 +138,437 @@ export function openDiscussionModelPicker(
   startDiscussionModelPickerSession({ ...session, sessionId });
   navigation.dispatch(StackActions.push("DiscussionModelPicker", { sessionId }));
   return sessionId;
+}
+
+export const discussionRunStoreKey = (environmentId: EnvironmentId, runId: string): string =>
+  `${environmentId}\0${runId}`;
+
+const discussionThreadStoreKey = (environmentId: EnvironmentId, threadId: ThreadId): string =>
+  `${environmentId}\0${threadId}`;
+
+const EMPTY_SCOPE_DRAFTS: Readonly<Record<string, string>> = Object.freeze({});
+
+export const discussionDraftsByRunAtom = Atom.make<
+  ReadonlyMap<string, Readonly<Record<string, string>>>
+>(new Map()).pipe(Atom.keepAlive, Atom.withLabel("mobile:discussion-drafts-by-run"));
+
+const discussionDraftsForRunAtom = Atom.family((key: string) =>
+  Atom.make((get) => get(discussionDraftsByRunAtom).get(key) ?? EMPTY_SCOPE_DRAFTS).pipe(
+    Atom.withLabel(`mobile:discussion-drafts:${key}`),
+  ),
+);
+
+export function readDiscussionDraftsForRun(
+  environmentId: EnvironmentId,
+  runId: string,
+): Readonly<Record<string, string>> {
+  return (
+    appAtomRegistry
+      .get(discussionDraftsByRunAtom)
+      .get(discussionRunStoreKey(environmentId, runId)) ?? EMPTY_SCOPE_DRAFTS
+  );
+}
+
+export function updateDiscussionDraftsForRun(
+  environmentId: EnvironmentId,
+  runId: string,
+  updater: (previous: Readonly<Record<string, string>>) => Readonly<Record<string, string>>,
+): void {
+  const key = discussionRunStoreKey(environmentId, runId);
+  const current = appAtomRegistry.get(discussionDraftsByRunAtom);
+  const previous = current.get(key) ?? EMPTY_SCOPE_DRAFTS;
+  const updated = updater(previous);
+  if (updated === previous) return;
+  const next = new Map(current);
+  next.set(key, updated);
+  appAtomRegistry.set(discussionDraftsByRunAtom, next);
+}
+
+export function setDiscussionDraftForScope(
+  environmentId: EnvironmentId,
+  runId: string,
+  scope: string,
+  value: string,
+): void {
+  updateDiscussionDraftsForRun(environmentId, runId, (previous) => {
+    if ((previous[scope] ?? "") === value) return previous;
+    return { ...previous, [scope]: value };
+  });
+}
+
+export function useDiscussionDraftsForRun(
+  environmentId: EnvironmentId,
+  runId: string,
+): Readonly<Record<string, string>> {
+  return useAtomValue(discussionDraftsForRunAtom(discussionRunStoreKey(environmentId, runId)));
+}
+
+export interface StagedDiscussionReviewEntry {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly threadId: ThreadId;
+  readonly label: string;
+  readonly branch: string | null;
+  readonly isDirtyRootWorkspace: boolean;
+  readonly stagedAt: number;
+}
+
+export const stagedDiscussionReviewByRunAtom = Atom.make<
+  ReadonlyMap<string, StagedDiscussionReviewEntry>
+>(new Map()).pipe(Atom.keepAlive, Atom.withLabel("mobile:discussion-staged-review"));
+
+const stagedDiscussionReviewForRunAtom = Atom.family((key: string) =>
+  Atom.make((get) => get(stagedDiscussionReviewByRunAtom).get(key) ?? null).pipe(
+    Atom.withLabel(`mobile:discussion-staged-review:${key}`),
+  ),
+);
+
+let nextStagedReviewToken = 1;
+
+export function stageDiscussionReviewHandoff(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly threadId: ThreadId;
+  readonly implementerLabel?: string | null | undefined;
+  readonly branch?: string | null | undefined;
+  readonly isRootWorkspace?: boolean | undefined;
+  readonly dirty?: boolean | undefined;
+  readonly resolve: M;
+}): boolean {
+  const liveShell = appAtomRegistry.get(
+    environmentThreadShells.threadShellAtom(scopeThreadRef(input.environmentId, input.threadId)),
+  );
+  const label =
+    input.implementerLabel?.trim() ||
+    liveShell?.title?.trim() ||
+    input.resolve(msg("Implementation"));
+  const shellForStaging: DiscussionImplementationThreadShell = liveShell ?? {
+    id: input.threadId,
+    title: label,
+    branch: input.branch ?? null,
+    worktreePath: input.isRootWorkspace ? null : "worktree",
+    deletedAt: null,
+    archivedAt: null,
+    settledOverride: null,
+    settledAt: null,
+    runtime: null,
+  };
+  const dirty = input.dirty === true;
+  const existingPublicDraft =
+    readDiscussionDraftsForRun(input.environmentId, input.runId)["public"] ?? "";
+  const staged = resolveDiscussionReviewStagedState({
+    thread: shellForStaging,
+    existingDraft: existingPublicDraft,
+    discussionEnded: false,
+    dirty,
+    implementerLabel: label,
+  });
+  if (staged === null) return false;
+
+  if (!staged.preservedExistingDraft) {
+    const localizedPrompt = buildDiscussionReviewDefaultPrompt(
+      {
+        implementerLabel: label,
+        branch: staged.branch,
+        dirty: staged.dirty,
+      },
+      input.resolve,
+    );
+    setDiscussionDraftForScope(input.environmentId, input.runId, "public", localizedPrompt);
+  }
+
+  const key = discussionRunStoreKey(input.environmentId, input.runId);
+  const current = appAtomRegistry.get(stagedDiscussionReviewByRunAtom);
+  const next = new Map(current);
+  next.set(key, {
+    environmentId: input.environmentId,
+    runId: input.runId,
+    threadId: staged.threadId,
+    label,
+    branch: staged.branch,
+    isDirtyRootWorkspace: staged.isDirtyRootWorkspace,
+    stagedAt: nextStagedReviewToken++,
+  });
+  appAtomRegistry.set(stagedDiscussionReviewByRunAtom, next);
+  return true;
+}
+
+export function clearStagedDiscussionReview(environmentId: EnvironmentId, runId: string): void {
+  const key = discussionRunStoreKey(environmentId, runId);
+  const current = appAtomRegistry.get(stagedDiscussionReviewByRunAtom);
+  if (!current.has(key)) return;
+  const next = new Map(current);
+  next.delete(key);
+  appAtomRegistry.set(stagedDiscussionReviewByRunAtom, next);
+}
+
+export function useStagedDiscussionReview(
+  environmentId: EnvironmentId,
+  runId: string,
+): StagedDiscussionReviewEntry | null {
+  return useAtomValue(
+    stagedDiscussionReviewForRunAtom(discussionRunStoreKey(environmentId, runId)),
+  );
+}
+
+export interface RememberedDiscussionImplementationSource {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly projectId: ProjectId;
+  readonly title: string;
+  readonly linking: boolean;
+  readonly rememberedAt: number;
+}
+
+export const rememberedDiscussionSourceByThreadAtom = Atom.make<
+  ReadonlyMap<string, RememberedDiscussionImplementationSource>
+>(new Map()).pipe(Atom.keepAlive, Atom.withLabel("mobile:discussion-remembered-impl-source"));
+
+const rememberedDiscussionSourceForThreadAtom = Atom.family((key: string) =>
+  Atom.make((get) => get(rememberedDiscussionSourceByThreadAtom).get(key) ?? null).pipe(
+    Atom.withLabel(`mobile:discussion-remembered-impl-source:${key}`),
+  ),
+);
+
+const EMPTY_REMEMBERED_SOURCE_ATOM = Atom.make<RememberedDiscussionImplementationSource | null>(
+  null,
+).pipe(Atom.withLabel("mobile:discussion-remembered-impl-source:empty"));
+
+export function rememberDiscussionImplementationSource(
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  source: Omit<RememberedDiscussionImplementationSource, "rememberedAt">,
+): void {
+  const key = discussionThreadStoreKey(environmentId, threadId);
+  const current = appAtomRegistry.get(rememberedDiscussionSourceByThreadAtom);
+  const next = new Map(current);
+  next.set(key, { ...source, rememberedAt: Date.now() });
+  appAtomRegistry.set(rememberedDiscussionSourceByThreadAtom, next);
+}
+
+export function markRememberedDiscussionImplementationLinked(
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  runId: string,
+): void {
+  const key = discussionThreadStoreKey(environmentId, threadId);
+  const current = appAtomRegistry.get(rememberedDiscussionSourceByThreadAtom);
+  const existing = current.get(key);
+  if (!existing || existing.runId !== runId || !existing.linking) return;
+  const next = new Map(current);
+  next.set(key, { ...existing, linking: false });
+  appAtomRegistry.set(rememberedDiscussionSourceByThreadAtom, next);
+}
+
+export function clearRememberedDiscussionImplementationSource(
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  runId?: string,
+): void {
+  const key = discussionThreadStoreKey(environmentId, threadId);
+  const current = appAtomRegistry.get(rememberedDiscussionSourceByThreadAtom);
+  const existing = current.get(key);
+  if (!existing) return;
+  if (runId !== undefined && existing.runId !== runId) return;
+  const next = new Map(current);
+  next.delete(key);
+  appAtomRegistry.set(rememberedDiscussionSourceByThreadAtom, next);
+}
+
+interface DiscussionSourceCandidateQueryResult {
+  readonly runId: string;
+  readonly detail: WorkflowRunDetail | null;
+  readonly pending: boolean;
+}
+
+const EMPTY_SOURCE_CANDIDATE_RESULTS: ReadonlyArray<DiscussionSourceCandidateQueryResult> = [];
+const EMPTY_SOURCE_CANDIDATES_ATOM = Atom.make(EMPTY_SOURCE_CANDIDATE_RESULTS).pipe(
+  Atom.withLabel("mobile-discussion:empty-source-candidates"),
+);
+
+const discussionSourceCandidatesAtom = Atom.family((key: string) => {
+  const [environmentId, runIds] = JSON.parse(key) as [EnvironmentId, ReadonlyArray<string>];
+  return Atom.make((get): ReadonlyArray<DiscussionSourceCandidateQueryResult> =>
+    runIds.map((runId) => {
+      const result = get(serverEnvironment.workflowRun({ environmentId, input: { runId } }));
+      return {
+        runId,
+        detail: AsyncResult.getOrElse(result, () => null),
+        pending: result.waiting,
+      };
+    }),
+  ).pipe(Atom.withLabel(`mobile-discussion:source-candidates:${key}`));
+});
+
+/**
+ * Authoritatively verifies whether a thread is linked as a discussion implementation target:
+ * does ZERO queries on non-discussion threads; verifies same environment, matching project,
+ * and a real `impl-*` step in `workflowRun` detail (eliminating pasted-link false positives).
+ */
+export function useVerifiedDiscussionImplementationSource(
+  thread: Pick<EnvironmentThreadShell, "id" | "environmentId" | "projectId"> | null,
+  messages:
+    | ReadonlyArray<{
+        readonly role: string;
+        readonly context?:
+          | { readonly records: ReadonlyArray<ComposerContextRecord> }
+          | null
+          | undefined;
+      }>
+    | null
+    | undefined,
+): VerifiedDiscussionImplementationSource | null {
+  const gt = useGT();
+  const rememberedSource = useAtomValue(
+    thread !== null
+      ? rememberedDiscussionSourceForThreadAtom(
+          discussionThreadStoreKey(thread.environmentId, thread.id),
+        )
+      : EMPTY_REMEMBERED_SOURCE_ATOM,
+  );
+  const messageSources =
+    thread !== null && messages && messages.length > 0
+      ? findDiscussionSourcesFromMessages(messages)
+      : [];
+  const candidates =
+    thread !== null
+      ? selectDiscussionSourceCandidates({
+          threadEnvironmentId: thread.environmentId,
+          rememberedSource,
+          messageSources,
+        })
+      : [];
+
+  const candidateResults = useAtomValue(
+    thread !== null && candidates.length > 0
+      ? discussionSourceCandidatesAtom(
+          JSON.stringify([thread.environmentId, candidates.map((candidate) => candidate.runId)]),
+        )
+      : EMPTY_SOURCE_CANDIDATES_ATOM,
+  );
+
+  if (thread === null || candidates.length === 0) return null;
+
+  const fallbackTitle = gt`Discussion`;
+  for (let index = 0; index < candidates.length; index += 1) {
+    const candidate = candidates[index]!;
+    const queryResult = candidateResults[index];
+    const verified = verifyDiscussionImplementationSource({
+      candidate,
+      threadId: thread.id,
+      threadEnvironmentId: thread.environmentId,
+      threadProjectId: thread.projectId,
+      detail: queryResult?.detail ?? null,
+      detailPending: queryResult?.pending ?? true,
+      fallbackTitle,
+    });
+    if (verified !== null) {
+      return verified;
+    }
+  }
+  return null;
+}
+
+const EMPTY_IMPL_THREADS_MAP: ReadonlyMap<ThreadId, EnvironmentThreadShell> = new Map();
+const EMPTY_IMPL_THREADS_ATOM = Atom.make(EMPTY_IMPL_THREADS_MAP).pipe(
+  Atom.withLabel("mobile-discussion:empty-impl-threads"),
+);
+
+const discussionImplementationThreadsAtom = Atom.family((key: string) => {
+  const [environmentId, threadIds] = JSON.parse(key) as [EnvironmentId, ReadonlyArray<ThreadId>];
+  return Atom.make((get): ReadonlyMap<ThreadId, EnvironmentThreadShell> => {
+    const map = new Map<ThreadId, EnvironmentThreadShell>();
+    for (const threadId of threadIds) {
+      const shell = get(
+        environmentThreadShells.threadShellAtom(scopeThreadRef(environmentId, threadId)),
+      );
+      if (shell !== null) {
+        map.set(threadId, shell);
+      }
+    }
+    return map;
+  }).pipe(Atom.withLabel(`mobile-discussion:impl-threads:${key}`));
+});
+
+/**
+ * Subscribes only to the live shells of threads explicitly linked to this discussion so
+ * unrelated workspace thread streams never re-render the discussion room.
+ */
+export function useDiscussionImplementationThreads(
+  environmentId: EnvironmentId,
+  steps: ReadonlyArray<Pick<WorkflowStep, "name" | "status" | "result">>,
+): ReadonlyMap<ThreadId, EnvironmentThreadShell> {
+  const uniqueIds = resolveDiscussionImplementationThreads(steps)
+    .map((link) => link.threadId)
+    .sort((left, right) => left.localeCompare(right));
+  const key = uniqueIds.length > 0 ? JSON.stringify([environmentId, uniqueIds]) : null;
+  return useAtomValue(
+    key !== null ? discussionImplementationThreadsAtom(key) : EMPTY_IMPL_THREADS_ATOM,
+  );
+}
+
+interface StackLikeNavigation {
+  readonly dispatch: (
+    action: ReturnType<typeof StackActions.push> | ReturnType<typeof StackActions.pop>,
+  ) => void;
+  readonly getState?: () =>
+    | {
+        readonly index: number;
+        readonly routes: ReadonlyArray<{
+          readonly name: string;
+          readonly params?: object | undefined;
+        }>;
+      }
+    | undefined;
+}
+
+export function openImplementationThreadRoute(
+  navigation: StackLikeNavigation,
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+): void {
+  startOpeningEnvironmentThread(environmentId, threadId);
+  const state = navigation.getState?.();
+  const previous = state && state.index > 0 ? state.routes[state.index - 1] : undefined;
+  const prevParams = previous?.params as Readonly<Record<string, unknown>> | undefined;
+  if (
+    previous?.name === "Thread" &&
+    prevParams?.environmentId === String(environmentId) &&
+    prevParams?.threadId === String(threadId)
+  ) {
+    navigation.dispatch(StackActions.pop());
+    return;
+  }
+  navigation.dispatch(
+    StackActions.push("Thread", {
+      environmentId: String(environmentId),
+      threadId: String(threadId),
+    }),
+  );
+}
+
+export function openSourceDiscussionRoute(
+  navigation: StackLikeNavigation,
+  environmentId: EnvironmentId,
+  runId: string,
+): void {
+  const state = navigation.getState?.();
+  const previous = state && state.index > 0 ? state.routes[state.index - 1] : undefined;
+  const prevParams = previous?.params as Readonly<Record<string, unknown>> | undefined;
+  if (
+    previous?.name === "Discussion" &&
+    prevParams?.environmentId === String(environmentId) &&
+    prevParams?.runId === runId
+  ) {
+    navigation.dispatch(StackActions.pop());
+    return;
+  }
+  navigation.dispatch(
+    StackActions.push("Discussion", {
+      environmentId: String(environmentId),
+      runId,
+    }),
+  );
 }
 
 export interface WorkflowSubscriptionError {

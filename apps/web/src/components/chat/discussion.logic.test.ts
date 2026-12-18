@@ -13,8 +13,11 @@ import {
   ThreadId,
   discussionMemberStep,
   discussionProjectTag,
+  discussionReviewStep,
+  discussionSummaryStep,
   resolveDiscussionRoster,
   type DiscussionMessage,
+  type DiscussionReviewSnapshot,
   type ServerProvider,
   type WorkflowRun,
   type WorkflowStep,
@@ -25,9 +28,13 @@ import { formatInlineContextReference } from "../../lib/composerContextReference
 import { deriveProviderInstanceEntries } from "../../providerInstances";
 import {
   DISCUSSION_NEW_PARAM,
+  MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS,
   appendDiscussionDraftQuotes,
+  collectDiscussionPublicTurns,
+  collectLatestReviewedTurnByThreadId,
   collectSidebarDiscussions,
   createDiscussionDraftQuote,
+  describeDiscussionReviewSnapshot,
   discussionActiveMemberSummaries,
   discussionBranchContext,
   discussionCollapsibleProcessState,
@@ -59,6 +66,7 @@ import {
   discussionStreamText,
   discussionSources,
   discussionUnsupportedSlashCommand,
+  formatDiscussionImplementationInitialBrief,
   formatDiscussionQueuedScope,
   formatDiscussionQuotedSourceQuestion,
   formatDiscussionQuotedSourcesQuestion,
@@ -71,8 +79,10 @@ import {
   parseDiscussionSearchParam,
   removeDiscussionDraftQuote,
   resolveDiscussionCompareLayout,
+  resolveDiscussionPublicTitle,
   resolveDiscussionSummaryAttribution,
   searchSidebarDiscussions,
+  selectDiscussionImplementationTargetTurn,
   selectDiscussionSearchParam,
   setDiscussionProcessOverrides,
   shareSelection,
@@ -80,6 +90,7 @@ import {
   sidebarDiscussionKey,
   discussionRounds,
   toggleDiscussionModel,
+  truncateDiscussionSummaryForBrief,
   discussionViewItems,
   discussionPublicBackground,
   discussionBranchSummaries,
@@ -3725,5 +3736,248 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
     expect(discussionBranchContext(timeline, [0, 1]).map((item) => item.turn)).toEqual([0]);
     // Summary target for historical group turn stays restricted to [0, 1] even after restore/add.
     expect(discussionDefaultSummaryMember(timeline[1]!, roster.participants.length)).toBe(1);
+  });
+
+  it("formats discussion implementation briefs, tracks latest review turns, describes review snapshots, and picks latest Main-room target", () => {
+    const emojiSummary = "🚀".repeat(4_000);
+    const truncated = truncateDiscussionSummaryForBrief(emojiSummary);
+    expect(truncated.length).toBeLessThanOrEqual(MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS);
+    expect(truncated.endsWith("\n...[truncated]")).toBe(true);
+    expect(
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(truncated),
+    ).toBe(false);
+
+    expect(
+      formatDiscussionImplementationInitialBrief({
+        mode: "new",
+        defaultNewInstruction: "Implement agreed changes.",
+        defaultContinueInstruction: "Apply revisions.",
+        summaryMarkdown: "## Summary\nUse approach A.",
+      }),
+    ).toEqual({
+      brief: "Implement agreed changes.\n\n## Summary\nUse approach A.",
+      includesSummary: true,
+    });
+
+    expect(
+      formatDiscussionImplementationInitialBrief({
+        mode: "continue",
+        defaultNewInstruction: "Implement agreed changes.",
+        defaultContinueInstruction: "Apply revisions.",
+        summaryMarkdown: "## Summary\nUse approach A.",
+      }),
+    ).toEqual({
+      brief: "Apply revisions.",
+      includesSummary: false,
+    });
+
+    const implA = ThreadId.make("impl-a");
+    const implB = ThreadId.make("impl-b");
+    const snapshot1: DiscussionReviewSnapshot = {
+      threadId: implA,
+      targetOid: "1234567890abcdef1234567890abcdef12345678",
+      compareBase: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      snapshotRef: null,
+      branch: "feat/loop",
+      dirty: true,
+      memberSync: { "0": "synced", "1": "skipped_dirty", "2": "failed" },
+      createdAt: "2026-12-18T12:00:00.000Z",
+    };
+    const snapshot2: DiscussionReviewSnapshot = {
+      ...snapshot1,
+      branch: "feat/loop-v2",
+      dirty: false,
+      memberSync: { "0": "synced", "1": "synced" },
+    };
+    const reviewSteps: WorkflowStep[] = [
+      step(discussionReviewStep(1), null, snapshot1),
+      step(discussionReviewStep(3), null, snapshot2),
+      {
+        ...step(discussionReviewStep(4), null, { ...snapshot1, threadId: implB }),
+        status: "running",
+      },
+    ];
+    expect(collectLatestReviewedTurnByThreadId(reviewSteps)).toEqual(new Map([[implA, 3]]));
+
+    expect(describeDiscussionReviewSnapshot(snapshot1, input.participants)).toEqual({
+      branch: "feat/loop",
+      shortSha: "1234567",
+      dirty: true,
+      totalMembers: 3,
+      syncedCount: 1,
+      allUnsynced: false,
+      affectedMembers: ["AGY", "Codex (2)"],
+      dirtyMembers: ["AGY"],
+      failedMembers: ["Codex (2)"],
+      nonGitMembers: [],
+      hasWarnings: true,
+    });
+    expect(describeDiscussionReviewSnapshot(snapshot2, input.participants)).toEqual({
+      branch: "feat/loop-v2",
+      shortSha: "1234567",
+      dirty: false,
+      totalMembers: 2,
+      syncedCount: 2,
+      allUnsynced: false,
+      affectedMembers: [],
+      dirtyMembers: [],
+      failedMembers: [],
+      nonGitMembers: [],
+      hasWarnings: false,
+    });
+    expect(
+      describeDiscussionReviewSnapshot(
+        {
+          ...snapshot1,
+          memberSync: { "0": "skipped_dirty", "1": "failed", "2": "non_git" },
+        },
+        input.participants,
+      ),
+    ).toEqual({
+      branch: "feat/loop",
+      shortSha: "1234567",
+      dirty: true,
+      totalMembers: 3,
+      syncedCount: 0,
+      allUnsynced: true,
+      affectedMembers: ["Codex", "AGY", "Codex (2)"],
+      dirtyMembers: ["Codex"],
+      failedMembers: ["AGY"],
+      nonGitMembers: ["Codex (2)"],
+      hasWarnings: true,
+    });
+
+    const models = participants.map(({ model }) => ({ model }));
+    const summaryResult = {
+      model: codex.model,
+      headline: "Agreed plan",
+      conclusions: [],
+      disagreements: [],
+      decisions: [],
+      markdown: "## Plan\nShip step 1.",
+    };
+    const roomSteps: WorkflowStep[] = [
+      step("reply-0-0-0", "t0-0", "public reply"),
+      step(discussionSummaryStep(0), null, summaryResult),
+      step("message-1", null, {
+        visibility: "single",
+        audience: [0],
+        recipients: [0],
+        automatic: false,
+        quotes: [],
+        question: "Private side note",
+        models,
+      }),
+      step("reply-1-0-0", "t1-0", "private reply"),
+      step("message-2", null, {
+        visibility: "independent",
+        audience: [0, 1, 2],
+        recipients: [0, 1, 2],
+        automatic: false,
+        quotes: [],
+        question: "Independent poll should not be dispatched",
+        models,
+      }),
+      step("reply-2-0-0", "t2-0", "independent reply"),
+    ];
+    const roomTimeline = discussionTimeline(
+      {
+        ...input,
+        mode: "chat",
+        chat: { visibility: "public", recipients: [0, 1, 2], automatic: false, quotes: [] },
+      },
+      roomSteps,
+    );
+    expect(selectDiscussionImplementationTargetTurn(roomTimeline, roomSteps)).toEqual({
+      turn: 0,
+      summary: summaryResult,
+    });
+
+    // Private or independent-only discussions have no public implementation target and redact private turn-0 titles.
+    const privateStartSteps: WorkflowStep[] = [
+      step("reply-0-0-0", "t0-0", "private reply 0"),
+      step("message-1", null, {
+        visibility: "independent",
+        audience: [0, 1, 2],
+        recipients: [0, 1, 2],
+        automatic: false,
+        quotes: [],
+        question: "Independent check",
+        models,
+      }),
+      step("reply-1-0-0", "t1-0", "independent reply 1"),
+    ];
+    const privateOnlyTimeline = discussionTimeline(
+      {
+        ...input,
+        mode: "chat",
+        question: "Secret private turn 0",
+        chat: {
+          visibility: "single",
+          audience: [0],
+          recipients: [0],
+          automatic: false,
+          quotes: [],
+        },
+      },
+      privateStartSteps,
+    );
+    expect(collectDiscussionPublicTurns(privateOnlyTimeline)).toEqual([]);
+    expect(selectDiscussionImplementationTargetTurn(privateOnlyTimeline, privateStartSteps)).toBe(
+      null,
+    );
+    expect(
+      resolveDiscussionPublicTitle({
+        mode: "chat",
+        runTitle: "Secret private turn 0",
+        publicTurns: collectDiscussionPublicTurns(privateOnlyTimeline),
+        fallbackTitle: "Multi-agent discussion",
+      }),
+    ).toBe("Multi-agent discussion");
+
+    const laterPublicSteps: WorkflowStep[] = [
+      ...privateStartSteps,
+      step("message-2", null, {
+        visibility: "public",
+        recipients: [0, 1, 2],
+        automatic: false,
+        quotes: [],
+        question: "Public API design plan",
+        models,
+      }),
+      step("reply-2-0-0", "t2-0", "public reply 2"),
+    ];
+    const laterPublicTimeline = discussionTimeline(
+      {
+        ...input,
+        mode: "chat",
+        question: "Secret private turn 0",
+        chat: {
+          visibility: "single",
+          audience: [0],
+          recipients: [0],
+          automatic: false,
+          quotes: [],
+        },
+      },
+      laterPublicSteps,
+    );
+    expect(collectDiscussionPublicTurns(laterPublicTimeline)).toEqual([
+      { turn: 2, question: "Public API design plan" },
+    ]);
+    expect(selectDiscussionImplementationTargetTurn(laterPublicTimeline, laterPublicSteps)).toEqual(
+      {
+        turn: 2,
+        summary: null,
+      },
+    );
+    expect(
+      resolveDiscussionPublicTitle({
+        mode: "chat",
+        runTitle: "Secret private turn 0",
+        publicTurns: collectDiscussionPublicTurns(laterPublicTimeline),
+        fallbackTitle: "Multi-agent discussion",
+      }),
+    ).toBe("Public API design plan");
   });
 });

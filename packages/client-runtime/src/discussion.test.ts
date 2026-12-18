@@ -79,6 +79,7 @@ import {
   discussionWorkLabel,
   findDiscussionMemberMentions,
   findDiscussionSourceFromMessages,
+  findDiscussionSourcesFromMessages,
   formatDiscussionMemberMentionHref,
   formatDiscussionQueuedScope,
   formatDiscussionQuotedSourcesQuestion,
@@ -93,6 +94,7 @@ import {
   parseDiscussionSearchParam,
   partitionSidebarDiscussionGroups,
   removeDiscussionDraftQuote,
+  resolveDiscussionPublicTitle,
   resolveDiscussionLinkableImplementations,
   resolveDiscussionReviewStagedState,
   resolveDiscussionSummaryAttribution,
@@ -1758,5 +1760,38 @@ describe("client-runtime discussion logic", () => {
     expect(
       findDiscussionSourceFromMessages([{ role: "user", context: { records: [] } }]),
     ).toBeNull();
+
+    const discRecord2 = discussionContextRecord(
+      { environmentId: ENV_LOCAL, runId: "run-disc-99" },
+      "Follow-up discussion",
+    );
+    expect(
+      findDiscussionSourcesFromMessages([
+        { role: "user", context: { records: [discRecord, discRecord2, discRecord] } },
+      ]).map((source) => source.runId),
+    ).toEqual(["run-disc-42", "run-disc-99"]);
+
+    // Private-first-turn title redaction mirrors server discussionRead.ts:755-761.
+    expect(
+      resolveDiscussionPublicTitle({
+        mode: "chat",
+        runTitle: "Secret private prompt",
+        publicTurns: [{ turn: 1, question: "@Neon Public roadmap discussion" }],
+      }),
+    ).toBe("Public roadmap discussion");
+    expect(
+      resolveDiscussionPublicTitle({
+        mode: "chat",
+        runTitle: "Secret private prompt",
+        publicTurns: [],
+      }),
+    ).toBe("Multi-agent discussion");
+    expect(
+      resolveDiscussionPublicTitle({
+        mode: "chat",
+        runTitle: "Public turn zero title",
+        publicTurns: [{ turn: 0, question: "Public turn zero question" }],
+      }),
+    ).toBe("Public turn zero title");
   });
 });

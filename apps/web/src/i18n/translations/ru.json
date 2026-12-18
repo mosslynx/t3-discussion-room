@@ -8584,6 +8584,42 @@
   "92b01d8bd9a3ee6e": "В архив",
   "5fb8730b698c640d": "Удалить…",
   "e9d25be98662f763": "Удалить",
+  "383e2e28734ce79e": [
+    "Review ",
+    ["implementer"],
+    "'s implementation on ",
+    ["branch"],
+    " (including uncommitted changes). Check correctness, edge cases, regressions, and alignment with our discussion."
+  ],
+  "7e6f79be05f87ddb": [
+    "Review ",
+    ["implementer"],
+    "'s implementation on ",
+    ["branch"],
+    ". Check correctness, edge cases, regressions, and alignment with our discussion."
+  ],
+  "e94983e5f965ca05": [
+    "Review ",
+    ["implementer"],
+    "'s implementation (including uncommitted changes). Check correctness, edge cases, regressions, and alignment with our discussion."
+  ],
+  "18f7ccb749c33882": [
+    "Review ",
+    ["implementer"],
+    "'s implementation. Check correctness, edge cases, regressions, and alignment with our discussion."
+  ],
+  "e6c0642b882ab3b5": [
+    "Review the implementation on ",
+    ["branch"],
+    " (including uncommitted changes). Check correctness, edge cases, regressions, and alignment with our discussion."
+  ],
+  "470a9ec77f41cd7e": [
+    "Review the implementation on ",
+    ["branch"],
+    ". Check correctness, edge cases, regressions, and alignment with our discussion."
+  ],
+  "3774018570a83682": "Review the implementation (including uncommitted changes). Check correctness, edge cases, regressions, and alignment with our discussion.",
+  "0f63339a7eb10124": "Review the implementation. Check correctness, edge cases, regressions, and alignment with our discussion.",
   "fbe473ce58e6472f": "Новое обсуждение",
   "0814cedb788f719f": "Новое обсуждение в...",
   "98fc8937fe327596": "Название треда не может быть пустым",
@@ -12574,6 +12610,11 @@
     ]
   ],
   "97813c2f756beca3": "Удалить цитату",
+  "7d41adee24d084d0": "Current workspace (uncommitted)",
+  "5a62c0033b61dd88": "Current workspace",
+  "3a25700245b5d849": ["Review: ", ["label"], " · ", ["location"]],
+  "ca749533f172e013": "Implementation thread is still running",
+  "5a4a6a7bc8fae1e1": "Remove review target",
   "5ddca4f71dc9d265": [["name"], " был удалён из этого обсуждения"],
   "9c6a038b881c63a1": ["Удалённые участники в этой группе: ", ["names"]],
   "3f79599ce6d520e6": ["Вернуть ", ["name"], " в обсуждение"],
@@ -12813,7 +12854,11 @@
   "4ed36b1c42bbf339": "Не удалось обновить сервер",
   "8ebd39a6456ca0d9": "Обновление сервера",
   "56f4a07d3a111330": "Повторить",
+  "e3d65fa1489cb9c7": ["From: ", ["title"]],
+  "83ff93df60b65593": "Ready",
   "9d743826a077a1dd": "Отключить сервер",
+  "437148128eb99576": "Open",
+  "303a596e9ea2992e": "Review in discussion",
   "ae38902a1e844e8a": "Не удалось переключить копию",
   "47858a23ae75e538": "Копия переключена, но тред не удалось обновить",
   "61538f025c25d18f": "Не удалось остановить фоновую работу.",
@@ -21925,6 +21970,7 @@
   "6cd8b646b9e46f4f": "Выкл. · ",
   "9f06f839d33cb550": ["Другие действия для ", ["name"]],
   "3d7bbc303ccd2dd1": "Другие действия",
+  "32cd0acb615bc0d1": ["Implement with ", ["name"], "…"],
   "c6faedd30164a3a1": "Сжать контекст (отвечает…)",
   "ce3d1ed7c319d29a": "Сжать контекст (только чтение)",
   "a68d5d74846411f7": "Сжать контекст",
@@ -22567,6 +22613,8 @@
   "f08f50f15e5fb4d4": "Управление ключом",
   "a00f790f49e96b07": "Не загружена",
   "5d91deb6e6c5cb88": "Готова",
+  "7a1900b7ac10f58e": ["Open ", ["label"]],
+  "89d1677e94b41f3c": "Open",
   "d659486fcc3a2f0b": [
     "Первая диктовка использует ",
     ["label"],
@@ -23101,6 +23149,8 @@
   "0e0f4e8e9e031451": "Каналы",
   "c3fd7899505ddf1b": "Общий зал",
   "236aa5114c46229c": "Нажмите +, чтобы начать личный или групповой чат",
+  "5d1a5b5b5dd1fa27": "Implementation",
+  "364883750b4887b9": "Review",
   "381504467600d58c": "Хронология",
   "5affb17cee84a9d4": "Свернуть все",
   "a0330feaeb33fc9a": "Развернуть все",
@@ -25519,6 +25569,8 @@
   "844f581f32518746": ["Ответ ", ["name"]],
   "2e9eaa9050a3b536": "Новое обсуждение",
   "5aaa678c8c0c2f54": "Найти в обсуждении",
+  "7cc4885632947fc7": "Send revisions…",
+  "1f40ad90cffb6de6": "Implement…",
   "77dbdb1f4b8a0e94": ["Убрать ", ["model"]],
   "6b88c296860e05ef": "Кто должен ответить?",
   "66b4fe0871164f62": "Раунд 1 · Независимые ответы",
@@ -25567,6 +25619,25 @@
   "bf5716e0148e94e3": "This question can no longer be answered.",
   "ca18927b3e95d65c": "Submitting…",
   "72e7894896456738": "Submit",
+  "bc04f43e51f62ddf": ["Reviewed ", ["branch"], " (uncommitted)"],
+  "a64e27eb1ac86d8e": ["Reviewed ", ["branch"]],
+  "b1fc790cff782012": ["Reviewed ", ["sha"], " (uncommitted)"],
+  "20a20aa87ea03c5d": ["Reviewed ", ["sha"]],
+  "c079aa9afac0122e": "Reviewed changes",
+  "4aebe618e4792876": [["members"], " kept local edits (inline diff)"],
+  "0de126e37b414d37": [["members"], " sync failed (inline diff)"],
+  "4a808bcd2d132cb2": [["members"], " non-Git (inline diff)"],
+  "2f3afe310d51abf3": ["Not synced: ", ["members"], " (inline diff)"],
+  "88b0a205491277c5": "Not synced (inline diff)",
+  "50063860b3a2aaad": ["Synced to ", ["sha"]],
+  "4aa3fbda94e055bc": [["label"], " · Needs approval"],
+  "80e32fa286772302": [["label"], " · Implementing…"],
+  "0dddcaa529f0ac7d": [["label"], " · Failed"],
+  "929eb438e23abdaa": [["label"], " · Thread unavailable"],
+  "88538099896944ea": ["Reviewed · ", ["label"], " · ", ["branch"]],
+  "f79b9df9c7b8954a": ["Reviewed · ", ["label"]],
+  "ab6ba6ffdfae904d": [["label"], " · Ready on ", ["branch"]],
+  "893dddf9b24d86e1": [["label"], " · Ready"],
   "e9476900a798567a": [
     [
       "count",
@@ -25597,6 +25668,8 @@
   "4b6fcafd351f47a2": ["Участники (", ["count"], ")"],
   "34a24d32220115ac": "Участники",
   "fa625677c60894e1": "Каналы обсуждения",
+  "384741942eefbb1d": "Linked implementation threads",
+  "d99831fc659c1b81": "Implementing…",
   "5ee2df7385dad175": "Свернуть все обсуждения",
   "b55ce68c92447697": "Развернуть все обсуждения",
   "4c3a31c82713fc0d": ["Copy base commit ", ["sha"]],
@@ -25620,6 +25693,69 @@
   "2763be595fdda7ff": "Все треды",
   "5eb8fa8d9104953c": "Base commit",
   "aadef200ee4bf417": "Matches in other views:",
+  "65d92859af29b781": "Implement the agreed approach from the discussion.",
+  "7af9f16742a88967": "Apply the latest revisions from the discussion.",
+  "5bc4df24f3e46e1a": "Enter implementation instructions before dispatching.",
+  "3b54075cc5c2a734": "The selected implementation thread is no longer active.",
+  "300a517ce30a7907": "Enter follow-up instructions before sending.",
+  "8f46de5de62fc5a8": "Choose an available model to implement with.",
+  "3493f8d7f1ba11f6": "This project workspace is not available for creating a worktree.",
+  "4b155ec368397cd9": "Implementation",
+  "5695b5118fea3184": "Other model…",
+  "8c685a97caaca527": "Queue revisions",
+  "5fe013c520daa19e": "Send revisions",
+  "1196d28e95669af7": "Start implementation",
+  "223e88b79b0cb054": ["Continue in ", ["thread"]],
+  "f6aca8a420940757": "Continue in thread",
+  "ea5adeea5d2429d0": "Implementation thread",
+  "881bcc3b67736c3e": "Choose an active thread",
+  "b390eb092140c92b": "Describe the revisions to send…",
+  "c59a06bf9d82df8e": "Describe what to implement…",
+  "bcea7574f903c219": "Dispatching…",
+  "c46501da8b249732": "Send revisions to implementation",
+  "63ffdcbf1a3dd964": "Implement from discussion",
+  "cac804656591f1e3": "Send follow-up revisions to a linked implementation thread or start a fresh one.",
+  "6274e4aeea556087": "Launch an implementation thread with context from this discussion.",
+  "9a3418943fa54189": "Target",
+  "aed763efb0a6d555": "New thread",
+  "41cb566fb883addc": "The selected implementation thread is no longer active. Choose another active thread or switch to New thread.",
+  "c1eb18fae4987e6f": "The selected implementation thread is no longer active. Switch to New thread to dispatch.",
+  "f4f7d1a8c1283e64": "This thread is running now. Your message will queue behind the current turn.",
+  "89dc31c495d17f9a": "Implementer",
+  "12b27bbe45e15858": "New worktree",
+  "0fc9e475ddec7595": "Current workspace",
+  "87d0b7005cf0bc62": "Brief",
+  "e5ab12b34371326f": [
+    "Public discussion is linked via",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    " ",
+    "(private chats excluded)."
+  ],
+  "d0b154341a9c7cf6": [
+    "Sends a delta follow-up to the existing thread (public discussion stays readable via",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    ")."
+  ],
+  "0e22a8fec9ad6948": "Could not start implementation thread.",
+  "75ef90e14975c2c0": "Implementation started, but could not link to discussion",
+  "0049adee1bf3f250": "Could not send follow-up to implementation thread.",
+  "fa9222b02b17836f": "Follow-up sent, but could not update discussion link",
   "a27568d6bdc63be2": "Question only",
   "36d74c277e0d004a": [["_gt_1"], " replies shared publicly"],
   "8629d87e66a1d01f": [["_gt_1"], " replies"],
@@ -25690,6 +25826,9 @@
       }
     ]
   ],
+  "df20d45c44c1d604": "Respond",
+  "0ab0d3e5c2a063ab": "Open",
+  "d2ed95abcf0adbb2": "Reopen & review",
   "a916d5c1cd960a41": [
     [
       "count",

@@ -1,18 +1,27 @@
 import {
   discussionDefaultSummaryMember,
+  discussionDisplayTitle,
   discussionMentions,
   discussionMessageAudience,
   discussionProcessCollapseDefault,
   discussionReplyChainPreview,
+  discussionRunProjectId,
   discussionStepEnvironmentId,
+  discussionTimeline,
   discussionTurnItems,
   discussionTurnSummary,
   discussionWorkLabel,
   isDiscussionTurnRunning,
   isTypingLeadingDiscussionMention,
+  MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS,
+  resolveDiscussionPublicTitle,
   setDiscussionProcessOverrides,
+  type DiscussionImplementationMode,
+  type DiscussionLinkableImplementation,
+  type DiscussionSourceFromMessages,
   type DiscussionTimeline,
   type DiscussionTurnSummaryState,
+  type ResolvedDiscussionLinkableImplementations,
 } from "@t3tools/client-runtime/discussion";
 import {
   buildHomeProjectScopes,
@@ -39,11 +48,20 @@ import {
 import {
   clampManagedRuntimeMode,
   DISCUSSION_PASS,
+  DISCUSSION_WORKFLOW,
   discussionAudienceOf,
+  discussionScope,
   isDiscussionArchived,
+  isRuntimeModeAbove,
   PROVIDER_DISPLAY_NAMES,
+  resolveDiscussionImplementationThreads,
+  resolveDiscussionReviewSnapshot,
+  resolveDiscussionRoster,
   type DiscussionInput,
+  type DiscussionMemberSyncStatus,
   type DiscussionMessage,
+  type DiscussionReviewSnapshot,
+  type DiscussionReviewTarget,
   type EnvironmentId,
   type ModelSelection,
   type OrchestrationV2ExecutionNode,
@@ -57,6 +75,7 @@ import {
   type ServerConfig,
   type ServerProvider,
   type SidebarProjectGroupingMode,
+  type ThreadId,
   type WorkflowRun,
   type WorkflowRunDetail,
   type WorkflowStep,
@@ -1013,6 +1032,7 @@ export function buildDiscussionMessagePayload(input: {
   readonly includeHistory: boolean;
   readonly runtimeMode: RuntimeMode;
   readonly selections: ReadonlyArray<ModelSelection>;
+  readonly reviewTarget?: DiscussionReviewTarget | undefined;
 }): {
   readonly routing: Omit<DiscussionMessage, "question" | "models">;
   readonly message: DiscussionMessage;
@@ -1048,6 +1068,9 @@ export function buildDiscussionMessagePayload(input: {
     ...routing,
     question: input.question,
     models,
+    ...(input.audience === null && input.reviewTarget !== undefined
+      ? { reviewTarget: input.reviewTarget }
+      : {}),
   };
   return { routing, message };
 }
@@ -1910,4 +1933,456 @@ export function resolveDiscussionTurnJumpRowKey(input: {
     }
   }
   return discussionPromptRowKey(input.turn);
+}
+
+/**
+ * Resolves the implementation thread's runtimeMode from the project's default (never the
+ * discussion's approval-required mode), clamped by managed policy and provider capabilities.
+ */
+export function resolveDiscussionImplementationRuntimeMode(input: {
+  readonly defaultRuntimeMode: RuntimeMode;
+  readonly serverConfig: ServerConfig | null;
+  readonly instanceId: ProviderInstanceId | undefined;
+}): RuntimeMode {
+  const provider =
+    input.instanceId !== undefined
+      ? providerForInstance(input.serverConfig, input.instanceId)
+      : undefined;
+  const supportedChoices = runtimeModeChoicesForSupportedModes(provider?.supportedRuntimeModes);
+  const managedChoices = withManagedRuntimeModeLimits(supportedChoices, [
+    input.serverConfig?.managedPolicy,
+  ]);
+  const allowedChoices = managedChoices.filter((choice) => choice.disabledReason === undefined);
+  const allowedModes = allowedChoices.map((choice) => choice.mode);
+  if (allowedModes.length > 0) {
+    const clamped =
+      clampManagedRuntimeMode(
+        input.serverConfig?.managedPolicy,
+        input.defaultRuntimeMode,
+        allowedModes,
+      ) ?? allowedModes[0]!;
+    if (allowedModes.includes(clamped)) {
+      return clamped;
+    }
+    return (
+      allowedModes.findLast((candidate) => !isRuntimeModeAbove(candidate, clamped)) ??
+      allowedModes[0]!
+    );
+  }
+  return compatibleRuntimeModeForChoices(input.defaultRuntimeMode, supportedChoices);
+}
+
+export interface DiscussionImplementSheetDefaults {
+  readonly mode: DiscussionImplementationMode;
+  readonly targetThreadId: ThreadId | null;
+  readonly selectedMemberIndex: number | null;
+}
+
+export function resolveDiscussionImplementSheetDefaults(input: {
+  readonly resolved: ResolvedDiscussionLinkableImplementations;
+  readonly activeMembers: ReadonlyArray<number>;
+  readonly preferredMember?: number | null | undefined;
+}): DiscussionImplementSheetDefaults {
+  const preferredMember =
+    input.preferredMember !== undefined &&
+    input.preferredMember !== null &&
+    input.activeMembers.includes(input.preferredMember)
+      ? input.preferredMember
+      : null;
+  const defaultMember = preferredMember ?? input.activeMembers[0] ?? null;
+
+  if (input.resolved.defaultContinueTarget !== null) {
+    return {
+      mode: "continue",
+      targetThreadId: input.resolved.defaultContinueTarget.link.threadId,
+      selectedMemberIndex: defaultMember,
+    };
+  }
+  return {
+    mode: "new",
+    targetThreadId: input.resolved.continueCandidates.at(-1)?.link.threadId ?? null,
+    selectedMemberIndex: defaultMember,
+  };
+}
+
+const BRIEF_SUMMARY_TRUNCATION_SUFFIX = "\n...[truncated]";
+
+function truncateSummaryForEditableBrief(summary: string): string {
+  const trimmed = summary.trim();
+  if (trimmed.length <= MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS) return trimmed;
+  let end = MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS - BRIEF_SUMMARY_TRUNCATION_SUFFIX.length;
+  const prevCode = trimmed.charCodeAt(end - 1);
+  if (end > 0 && prevCode >= 0xd800 && prevCode <= 0xdbff) {
+    end -= 1;
+  }
+  return `${trimmed.slice(0, end).trimEnd()}${BRIEF_SUMMARY_TRUNCATION_SUFFIX}`;
+}
+
+export function buildDiscussionImplementDefaultBrief(input: {
+  readonly mode: DiscussionImplementationMode;
+  readonly summaryMarkdown?: string | null | undefined;
+  readonly newInstruction: string;
+  readonly continueInstruction: string;
+}): string {
+  if (input.mode === "continue") {
+    return input.continueInstruction;
+  }
+  const summary = input.summaryMarkdown?.trim() ?? "";
+  if (!summary) return input.newInstruction;
+  return `${input.newInstruction}\n\n${truncateSummaryForEditableBrief(summary)}`;
+}
+
+export function formatDiscussionImplementationLabel(
+  impl: Pick<DiscussionLinkableImplementation, "link" | "thread">,
+  members: ReadonlyArray<{ readonly name: string }>,
+  fallbackLabel: string,
+): string {
+  const explicitLabel = impl.link.label?.trim();
+  if (explicitLabel) return explicitLabel;
+  if (impl.link.member !== undefined) {
+    const memberName = members[impl.link.member]?.name?.trim();
+    if (memberName) return memberName;
+  }
+  const threadTitle = impl.thread?.title?.trim();
+  if (threadTitle) return threadTitle;
+  return fallbackLabel;
+}
+
+export function isDiscussionImplementationReviewed(
+  impl: Pick<DiscussionLinkableImplementation, "link">,
+  steps: ReadonlyArray<Pick<WorkflowStep, "name" | "status" | "result">>,
+): boolean {
+  const linkedTime = Date.parse(impl.link.linkedAt);
+  for (const step of steps) {
+    const match = /^review-(\d+)$/.exec(step.name);
+    if (!match || step.status !== "completed") continue;
+    const reviewTurn = Number(match[1]);
+    if (!Number.isSafeInteger(reviewTurn)) continue;
+    const snapshot = resolveDiscussionReviewSnapshot([step], reviewTurn);
+    if (snapshot === null || snapshot.threadId !== impl.link.threadId) continue;
+    const reviewedTime = Date.parse(snapshot.createdAt);
+    if (
+      reviewTurn > impl.link.turn ||
+      (Number.isFinite(linkedTime) && Number.isFinite(reviewedTime) && reviewedTime >= linkedTime)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export type DiscussionTopStripState<TBranch = { readonly audience: ReadonlyArray<number> }> =
+  | {
+      readonly kind: "impl-needs-approval";
+      readonly implementation: DiscussionLinkableImplementation;
+    }
+  | {
+      readonly kind: "private-back";
+    }
+  | {
+      readonly kind: "impl-running";
+      readonly implementation: DiscussionLinkableImplementation;
+    }
+  | {
+      readonly kind: "impl-ready";
+      readonly implementation: DiscussionLinkableImplementation;
+    }
+  | {
+      readonly kind: "background-branch";
+      readonly branch: TBranch;
+    }
+  | null;
+
+/**
+ * Single 32dp contextual strip priority for DiscussionRoomRouteScreen (never stacks two strips):
+ * Needs approval > Private-channel back > Implementing / unreviewed Ready > Background branch.
+ */
+export function resolveDiscussionTopStrip<TBranch>(input: {
+  readonly implementations: ReadonlyArray<DiscussionLinkableImplementation>;
+  readonly steps: ReadonlyArray<Pick<WorkflowStep, "name" | "status" | "result">>;
+  readonly audience: DiscussionAudience;
+  readonly runningBackgroundBranch: TBranch | null;
+}): DiscussionTopStripState<TBranch> {
+  const needsApproval = input.implementations.findLast((item) => item.status === "needs_approval");
+  if (needsApproval) {
+    return { kind: "impl-needs-approval", implementation: needsApproval };
+  }
+  if (input.audience !== null) {
+    return { kind: "private-back" };
+  }
+  const runningImpl = input.implementations.findLast(
+    (item) => item.isLive && item.status === "implementing",
+  );
+  if (runningImpl) {
+    return { kind: "impl-running", implementation: runningImpl };
+  }
+  const readyUnreviewed = input.implementations.findLast(
+    (item) =>
+      item.isLive &&
+      item.status === "ready" &&
+      !isDiscussionImplementationReviewed(item, input.steps),
+  );
+  if (readyUnreviewed) {
+    return { kind: "impl-ready", implementation: readyUnreviewed };
+  }
+  if (input.runningBackgroundBranch !== null) {
+    return { kind: "background-branch", branch: input.runningBackgroundBranch };
+  }
+  return null;
+}
+
+export interface DiscussionReviewSyncSummary {
+  readonly kind: "synced" | "warning";
+  readonly shortSha: string | null;
+  readonly branch: string | null;
+  readonly dirty: boolean;
+  readonly syncedCount: number;
+  readonly totalMembers: number;
+  readonly unsyncedMembers: ReadonlyArray<{
+    readonly name: string;
+    readonly status: Exclude<DiscussionMemberSyncStatus, "synced">;
+  }>;
+  readonly allNonGit: boolean;
+}
+
+export function summarizeDiscussionReviewSync(
+  snapshot: DiscussionReviewSnapshot,
+  members: ReadonlyArray<{ readonly name: string }>,
+): DiscussionReviewSyncSummary {
+  const shortSha = snapshot.targetOid ? snapshot.targetOid.slice(0, 7) : null;
+  const entries = Object.entries(snapshot.memberSync).sort(([left], [right]) => {
+    const leftNum = /^\d+$/.test(left) ? Number(left) : Number.POSITIVE_INFINITY;
+    const rightNum = /^\d+$/.test(right) ? Number(right) : Number.POSITIVE_INFINITY;
+    if (leftNum !== rightNum) return leftNum - rightNum;
+    return left.localeCompare(right);
+  });
+
+  let syncedCount = 0;
+  const unsyncedMembers: Array<{
+    readonly name: string;
+    readonly status: Exclude<DiscussionMemberSyncStatus, "synced">;
+  }> = [];
+
+  for (const [key, status] of entries) {
+    if (status === "synced") {
+      syncedCount += 1;
+      continue;
+    }
+    const index = /^\d+$/.test(key) ? Number(key) : -1;
+    const name = (index >= 0 ? members[index]?.name?.trim() : undefined) || key;
+    unsyncedMembers.push({ name, status });
+  }
+
+  const allNonGit =
+    unsyncedMembers.length > 0 && unsyncedMembers.every((entry) => entry.status === "non_git");
+  const kind =
+    unsyncedMembers.length === 0 && shortSha !== null && (entries.length === 0 || syncedCount > 0)
+      ? "synced"
+      : "warning";
+
+  return {
+    kind,
+    shortSha,
+    branch: snapshot.branch,
+    dirty: snapshot.dirty,
+    syncedCount,
+    totalMembers: entries.length,
+    unsyncedMembers,
+    allNonGit,
+  };
+}
+
+/**
+ * Mirrors server `discussionRead.ts`: only `visibility === "public"` turns with public scope are
+ * public (never private, group, or independent turns).
+ */
+export function isDiscussionPublicTurn(
+  turnItem: Pick<DiscussionTurn, "message">,
+  fallbackMemberCount: number,
+): boolean {
+  const count = turnItem.message.members?.length ?? fallbackMemberCount;
+  return (
+    turnItem.message.visibility === "public" &&
+    discussionScope(turnItem.message, count) === "public"
+  );
+}
+
+export function resolveDiscussionPublicTurns(
+  timeline: DiscussionTimeline,
+  fallbackMemberCount: number,
+): ReadonlyArray<DiscussionTurn> {
+  return timeline.filter((turnItem) => isDiscussionPublicTurn(turnItem, fallbackMemberCount));
+}
+
+export function selectDiscussionImplementationTargetTurn(input: {
+  readonly publicTurns: ReadonlyArray<Pick<DiscussionTurn, "turn">>;
+  readonly requestedTurn?: number | null | undefined;
+}): number | null {
+  if (input.publicTurns.length === 0) return null;
+  if (input.requestedTurn !== undefined && input.requestedTurn !== null) {
+    return input.publicTurns.some((item) => item.turn === input.requestedTurn)
+      ? input.requestedTurn
+      : null;
+  }
+  return input.publicTurns.at(-1)?.turn ?? null;
+}
+
+export interface DiscussionSourceCandidate {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly title: string;
+  readonly projectId?: ProjectId | undefined;
+  readonly isRemembered: boolean;
+  readonly linking?: boolean | undefined;
+}
+
+export interface VerifiedDiscussionImplementationSource {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly title: string;
+  readonly discussionEnded: boolean;
+  readonly canReopen: boolean;
+  readonly implementerLabel: string | null;
+  readonly verifiedFromDetail: boolean;
+}
+
+export function selectDiscussionSourceCandidates(input: {
+  readonly threadEnvironmentId: EnvironmentId;
+  readonly rememberedSource: {
+    readonly environmentId: EnvironmentId;
+    readonly runId: string;
+    readonly projectId: ProjectId;
+    readonly title: string;
+    readonly linking?: boolean | undefined;
+  } | null;
+  readonly messageSources: ReadonlyArray<DiscussionSourceFromMessages>;
+}): ReadonlyArray<DiscussionSourceCandidate> {
+  const candidates: DiscussionSourceCandidate[] = [];
+  const seenRunIds = new Set<string>();
+  if (
+    input.rememberedSource !== null &&
+    input.rememberedSource.environmentId === input.threadEnvironmentId
+  ) {
+    seenRunIds.add(input.rememberedSource.runId);
+    candidates.push({
+      environmentId: input.rememberedSource.environmentId,
+      runId: input.rememberedSource.runId,
+      title: input.rememberedSource.title,
+      projectId: input.rememberedSource.projectId,
+      isRemembered: true,
+      linking: input.rememberedSource.linking,
+    });
+  }
+  for (const source of input.messageSources) {
+    if (source.environmentId !== input.threadEnvironmentId) continue;
+    if (seenRunIds.has(source.runId)) continue;
+    seenRunIds.add(source.runId);
+    candidates.push({
+      environmentId: source.environmentId,
+      runId: source.runId,
+      title: source.title,
+      isRemembered: false,
+    });
+  }
+  return candidates;
+}
+
+/**
+ * Verifies a thread's discussion back-link against authoritative `workflowRun` detail:
+ * requires same environment, matching project (no fallback), and a real `impl-*` link
+ * (only allowing an in-flight remembered source while linking or refreshing detail).
+ */
+export function verifyDiscussionImplementationSource(input: {
+  readonly candidate: DiscussionSourceCandidate | null;
+  readonly threadId: ThreadId;
+  readonly threadEnvironmentId: EnvironmentId;
+  readonly threadProjectId: ProjectId;
+  readonly detail: WorkflowRunDetail | null;
+  readonly detailPending: boolean;
+  readonly fallbackTitle: string;
+}): VerifiedDiscussionImplementationSource | null {
+  const { candidate } = input;
+  if (candidate === null || candidate.environmentId !== input.threadEnvironmentId) {
+    return null;
+  }
+
+  if (input.detail !== null) {
+    if (input.detail.run.workflow !== DISCUSSION_WORKFLOW) {
+      return null;
+    }
+    const discussionProject =
+      input.detail.discussion?.project ?? discussionRunProjectId(input.detail.run);
+    if (discussionProject === null || String(discussionProject) !== String(input.threadProjectId)) {
+      return null;
+    }
+    const matchedLink = resolveDiscussionImplementationThreads(input.detail.steps).find(
+      (link) => link.threadId === input.threadId,
+    );
+    if (!matchedLink) {
+      if (candidate.isRemembered && (candidate.linking === true || input.detailPending)) {
+        return {
+          environmentId: candidate.environmentId,
+          runId: candidate.runId,
+          title: candidate.title.trim() || input.fallbackTitle,
+          discussionEnded: input.detail.run.endedAt !== null,
+          canReopen: canReopenDiscussion(input.detail.discussion, input.detail.run),
+          implementerLabel: null,
+          verifiedFromDetail: false,
+        };
+      }
+      return null;
+    }
+
+    const roster = input.detail.discussion
+      ? resolveDiscussionRoster(input.detail.discussion.participants, input.detail.steps)
+      : null;
+    const timeline = input.detail.discussion
+      ? discussionTimeline(input.detail.discussion, input.detail.steps)
+      : [];
+    const publicTurns = resolveDiscussionPublicTurns(timeline, roster?.participants.length ?? 0);
+    const publicTitle = resolveDiscussionPublicTitle({
+      mode: input.detail.discussion?.mode ?? "chat",
+      runTitle: discussionDisplayTitle(input.detail.run.title) || input.detail.run.title,
+      publicTurns: publicTurns.map((item) => ({
+        turn: item.turn,
+        question: item.message.question,
+      })),
+      fallbackTitle: input.fallbackTitle,
+    });
+    const implementerLabel =
+      matchedLink.label?.trim() ||
+      (matchedLink.member !== undefined
+        ? roster?.participants[matchedLink.member]?.name?.trim()
+        : undefined) ||
+      null;
+
+    return {
+      environmentId: candidate.environmentId,
+      runId: candidate.runId,
+      title: publicTitle,
+      discussionEnded: input.detail.run.endedAt !== null,
+      canReopen: canReopenDiscussion(input.detail.discussion, input.detail.run),
+      implementerLabel,
+      verifiedFromDetail: true,
+    };
+  }
+
+  if (
+    input.detailPending &&
+    candidate.isRemembered &&
+    candidate.projectId !== undefined &&
+    String(candidate.projectId) === String(input.threadProjectId)
+  ) {
+    return {
+      environmentId: candidate.environmentId,
+      runId: candidate.runId,
+      title: candidate.title.trim() || input.fallbackTitle,
+      discussionEnded: false,
+      canReopen: false,
+      implementerLabel: null,
+      verifiedFromDetail: false,
+    };
+  }
+
+  return null;
 }

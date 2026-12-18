@@ -6,6 +6,11 @@ import { useOpenPullRequest } from "../../native/useOpenPullRequest";
 import { makeTurnCommandMetadata } from "../../lib/commandMetadata";
 import { buildProjectThreadStartTurnInput } from "../../lib/projectThreadStartTurn";
 import { armAgentAwarenessLiveActivityForLocalWork } from "../agent-awareness/remoteRegistration";
+import { DiscussionSourceThreadStrip } from "../discussions/DiscussionSourceThreadStrip";
+import {
+  openSourceDiscussionRoute,
+  useVerifiedDiscussionImplementationSource,
+} from "../discussions/discussionState";
 import { useWorktreeSetup } from "./use-worktree-setup";
 import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
 import { AppBar, type AppBarMenu, type AppBarMenuItem } from "../../components/ui/AppBar";
@@ -1545,6 +1550,10 @@ function ThreadRouteContent(
       {...props.inspectorPresentation}
     />
   ) : null;
+  const discussionSource = useVerifiedDiscussionImplementationSource(
+    selectedThread,
+    selectedThreadDetail?.messages,
+  );
   if (!environmentId || !threadId || !selectedThread) {
     return (
       <>
@@ -1597,8 +1606,28 @@ function ThreadRouteContent(
               inspectorMode={inspectorMode}
               onOpenFilesInspector={handleOpenFilesInspector}
               onReturnToThread={props.onReturnToThread}
+              onOpenSourceDiscussion={
+                discussionSource !== null
+                  ? () =>
+                      openSourceDiscussionRoute(
+                        navigation,
+                        discussionSource.environmentId,
+                        discussionSource.runId,
+                      )
+                  : undefined
+              }
             />
           )
+        }
+        headerBanner={
+          !props.inspectorPresentation && discussionSource !== null ? (
+            <DiscussionSourceThreadStrip
+              source={discussionSource}
+              thread={selectedThread}
+              dirty={gitStatus.data?.hasWorkingTreeChanges === true}
+              isBusy={composer.activeThreadBusy}
+            />
+          ) : undefined
         }
         canOperateThread={canOperateThread}
         selectedThread={selectedThreadWithDraftSettings ?? selectedThread}

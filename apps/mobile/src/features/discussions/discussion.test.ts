@@ -1,6 +1,10 @@
 import {
   discussionMemberAccent,
   discussionMembers,
+  MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS,
+  resolveDiscussionLinkableImplementations,
+  resolveDiscussionPublicTitle,
+  type DiscussionImplementationThreadShell,
   type DiscussionTimeline,
 } from "@t3tools/client-runtime/discussion";
 import { buildHomeProjectScopes } from "@t3tools/client-runtime/state/home-project-scopes";
@@ -15,6 +19,10 @@ import type {
 import {
   DISCUSSION_ARCHIVED_TAG,
   DISCUSSION_PASS,
+  DISCUSSION_WORKFLOW,
+  discussionImplStep,
+  discussionMessageStep,
+  discussionReviewStep,
   EnvironmentId,
   MessageId,
   NodeId,
@@ -24,8 +32,10 @@ import {
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
+  type DiscussionImplementationLink,
   type DiscussionInput,
   type DiscussionMessage,
+  type DiscussionReviewSnapshot,
   type ModelSelection,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2ProjectedTurnItem,
@@ -35,6 +45,7 @@ import {
   type ServerConfig,
   type ServerProvider,
   type WorkflowRunDetail,
+  type WorkflowStep,
 } from "@t3tools/contracts";
 import type { NavigationState, PartialState } from "@react-navigation/native";
 import * as DateTime from "effect/DateTime";
@@ -47,6 +58,7 @@ import {
   areDraftMentionTargetsStale,
   audienceScopeKey,
   buildDiscussionFeedRows,
+  buildDiscussionImplementDefaultBrief,
   buildDiscussionMessagePayload,
   buildDiscussionProcessToggleOverrides,
   buildRoundMemberJumpItems,
@@ -75,11 +87,13 @@ import {
   filterPendingRequestsForTurn,
   findFeedRowIndexByKey,
   formatAudienceLabel,
+  formatDiscussionImplementationLabel,
   formatMemberActivityLabel,
   formatModelEffortSummary,
   hasUnrestorableQueuedPayload,
   insertMemberMention,
   isDestructiveSnapshotUnchanged,
+  isDiscussionImplementationReviewed,
   isDiscussionRunActiveForArchive,
   isQueuedDiscussionUnchanged,
   isValidBaseRefSha,
@@ -88,9 +102,13 @@ import {
   providerDisplayNamesMap,
   queuedDiscussionFingerprint,
   reconcileComposerRoomState,
+  resolveDiscussionImplementationRuntimeMode,
+  resolveDiscussionImplementSheetDefaults,
   resolveDiscussionJumpPlan,
+  resolveDiscussionPublicTurns,
   resolveDiscussionRuntimeMode,
   resolveDiscussionRuntimeModeState,
+  resolveDiscussionTopStrip,
   resolveDiscussionTurnJumpRowKey,
   resolveDiscussionViewCollapsibleProcesses,
   resolveFilteredProjectKeys,
@@ -101,10 +119,14 @@ import {
   resolveTurnSummaryTarget,
   sameAudience,
   seedDiscussionUserInputDraft,
+  selectDiscussionImplementationTargetTurn,
+  selectDiscussionSourceCandidates,
   sharedRuntimeModeLimitsInstance,
   shouldRedirectDiscussionToWorkflowRun,
+  summarizeDiscussionReviewSync,
   updateDraftMentionPinOnPromptChange,
   validatePrivateGroupSelection,
+  verifyDiscussionImplementationSource,
   type DiscussionTurn,
   type DraftDiscussionMember,
 } from "./discussionHelpers";
@@ -2582,5 +2604,584 @@ describe("rounds timeline collapsible processes and jump resolution", () => {
     expect(resolveDiscussionTurnJumpRowKey({ rows, turn: 1, target: "summary" })).toBe(
       discussionPromptRowKey(1),
     );
+  });
+
+  it("attaches reviewTarget only for Main room messages and strips it in private channels", () => {
+    const targetThread = ThreadId.make("impl-thread-1");
+    const selection: ModelSelection = {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-5",
+    };
+
+    const publicPayload = buildDiscussionMessagePayload({
+      question: "Review these changes",
+      audience: null,
+      recipients: [0, 1],
+      responseMode: "free",
+      followUps: 2,
+      autoSummarize: false,
+      includeHistory: false,
+      runtimeMode: "approval-required",
+      selections: [selection, selection],
+      reviewTarget: { threadId: targetThread },
+    });
+    expect(publicPayload.message.reviewTarget).toEqual({ threadId: targetThread });
+
+    const privatePayload = buildDiscussionMessagePayload({
+      question: "Side note",
+      audience: [0],
+      recipients: [0],
+      responseMode: "normal",
+      followUps: 2,
+      autoSummarize: false,
+      includeHistory: false,
+      runtimeMode: "approval-required",
+      selections: [selection, selection],
+      reviewTarget: { threadId: targetThread },
+    });
+    expect(privatePayload.message.reviewTarget).toBeUndefined();
+  });
+
+  it("inherits project default runtimeMode clamped by managedPolicy and provider capabilities", () => {
+    const agyId = ProviderInstanceId.make("agy");
+    const restrictedId = ProviderInstanceId.make("restricted");
+    const serverConfig = {
+      providers: [
+        {
+          instanceId: agyId,
+          driver: "antigravity",
+          supportedRuntimeModes: ["approval-required", "auto-accept-edits", "auto", "full-access"],
+        },
+        {
+          instanceId: restrictedId,
+          driver: "codex",
+          supportedRuntimeModes: ["approval-required", "auto-accept-edits"],
+        },
+      ],
+      managedPolicy: {
+        organization: "Acme",
+        limits: {
+          maxRuntimeMode: "auto",
+        },
+      },
+    } as unknown as ServerConfig;
+
+    expect(
+      resolveDiscussionImplementationRuntimeMode({
+        defaultRuntimeMode: "full-access",
+        serverConfig,
+        instanceId: agyId,
+      }),
+    ).toBe("auto");
+
+    expect(
+      resolveDiscussionImplementationRuntimeMode({
+        defaultRuntimeMode: "full-access",
+        serverConfig,
+        instanceId: restrictedId,
+      }),
+    ).toBe("auto-accept-edits");
+
+    expect(
+      resolveDiscussionImplementationRuntimeMode({
+        defaultRuntimeMode: "full-access",
+        serverConfig: { ...serverConfig, managedPolicy: undefined } as unknown as ServerConfig,
+        instanceId: agyId,
+      }),
+    ).toBe("full-access");
+  });
+
+  it("enforces single 32dp top-strip priority, sheet defaults, and review sync summaries", () => {
+    const tReady = ThreadId.make("impl-ready");
+    const tRunning = ThreadId.make("impl-running");
+    const tApproval = ThreadId.make("impl-approval");
+    const members = [{ name: "Codex" }, { name: "Antigravity" }, { name: "Claude" }];
+
+    const makeShell = (
+      id: ThreadId,
+      overrides: Partial<DiscussionImplementationThreadShell> = {},
+    ): DiscussionImplementationThreadShell => ({
+      id,
+      title: `Thread ${id}`,
+      branch: `feat/${id}`,
+      worktreePath: `/wt/${id}`,
+      deletedAt: null,
+      archivedAt: null,
+      settledOverride: null,
+      settledAt: null,
+      runtime: {
+        status: "idle",
+        activeRunId: null,
+        providerInstanceId: ProviderInstanceId.make("agy"),
+        providerName: "Antigravity",
+        lastError: null,
+      },
+      latestRun: { status: "completed" },
+      hasPendingApprovals: false,
+      hasPendingUserInput: false,
+      ...overrides,
+    });
+
+    const makeStep = (name: string, result: unknown): WorkflowStep => ({
+      name,
+      kind: "step",
+      status: "completed",
+      attempts: 1,
+      detail: null,
+      threadId: null,
+      environmentId: null,
+      result: result as WorkflowStep["result"],
+      said: null,
+      startedAt: "2026-06-01T10:00:00.000Z",
+      endedAt: "2026-06-01T10:00:01.000Z",
+    });
+
+    const readyLink: DiscussionImplementationLink = {
+      threadId: tReady,
+      turn: 0,
+      label: "Antigravity",
+      member: 1,
+      linkedAt: "2026-06-01T10:00:00.000Z",
+    };
+    const runningLink: DiscussionImplementationLink = {
+      threadId: tRunning,
+      turn: 1,
+      label: "Codex",
+      member: 0,
+      linkedAt: "2026-06-01T10:01:00.000Z",
+    };
+    const approvalLink: DiscussionImplementationLink = {
+      threadId: tApproval,
+      turn: 1,
+      label: "Claude",
+      member: 2,
+      linkedAt: "2026-06-01T10:02:00.000Z",
+    };
+
+    const threadsById = new Map<ThreadId, DiscussionImplementationThreadShell>([
+      [tReady, makeShell(tReady)],
+      [
+        tRunning,
+        makeShell(tRunning, {
+          runtime: {
+            status: "running",
+            activeRunId: null,
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            providerName: "Codex",
+            lastError: null,
+          },
+        }),
+      ],
+      [tApproval, makeShell(tApproval, { hasPendingApprovals: true })],
+    ]);
+
+    const allSteps = [
+      makeStep(discussionImplStep(0), readyLink),
+      makeStep(discussionImplStep(1), runningLink),
+      makeStep(discussionImplStep(2), approvalLink),
+    ];
+    const resolvedAll = resolveDiscussionLinkableImplementations({ steps: allSteps, threadsById });
+
+    // Priority 1: Needs approval beats Private-channel back and Ready/Implementing.
+    expect(
+      resolveDiscussionTopStrip({
+        implementations: resolvedAll.implementations,
+        steps: allSteps,
+        audience: [0],
+        runningBackgroundBranch: { audience: [1] },
+      }),
+    ).toEqual({ kind: "impl-needs-approval", implementation: resolvedAll.implementations[2] });
+
+    // Priority 2: Private-channel back beats Implementing / Ready when no approval is pending.
+    const noApprovalSteps = allSteps.slice(0, 2);
+    const resolvedNoApproval = resolveDiscussionLinkableImplementations({
+      steps: noApprovalSteps,
+      threadsById,
+    });
+    expect(
+      resolveDiscussionTopStrip({
+        implementations: resolvedNoApproval.implementations,
+        steps: noApprovalSteps,
+        audience: [0],
+        runningBackgroundBranch: null,
+      }),
+    ).toEqual({ kind: "private-back" });
+
+    // Priority 3: Main room shows Implementing before Ready.
+    expect(
+      resolveDiscussionTopStrip({
+        implementations: resolvedNoApproval.implementations,
+        steps: noApprovalSteps,
+        audience: null,
+        runningBackgroundBranch: { audience: [1] },
+      }),
+    ).toEqual({ kind: "impl-running", implementation: resolvedNoApproval.implementations[1] });
+
+    // Ready unreviewed shows in Main room, then returns to 0dp once reviewed.
+    const readyOnlySteps = [makeStep(discussionImplStep(0), readyLink)];
+    const resolvedReadyOnly = resolveDiscussionLinkableImplementations({
+      steps: readyOnlySteps,
+      threadsById,
+    });
+    expect(
+      resolveDiscussionTopStrip({
+        implementations: resolvedReadyOnly.implementations,
+        steps: readyOnlySteps,
+        audience: null,
+        runningBackgroundBranch: null,
+      }),
+    ).toEqual({ kind: "impl-ready", implementation: resolvedReadyOnly.implementations[0] });
+
+    const reviewSnapshot: DiscussionReviewSnapshot = {
+      threadId: tReady,
+      targetOid: "abcdef1234567890abcdef1234567890abcdef12",
+      compareBase: "1234567890abcdef1234567890abcdef12345678",
+      snapshotRef: null,
+      branch: "feat/impl-ready",
+      dirty: true,
+      memberSync: { "0": "synced", "1": "skipped_dirty", "2": "failed" },
+      createdAt: "2026-06-01T10:05:00.000Z",
+    };
+    const stepsWithReview = [...readyOnlySteps, makeStep(discussionReviewStep(1), reviewSnapshot)];
+    expect(
+      isDiscussionImplementationReviewed(resolvedReadyOnly.implementations[0]!, stepsWithReview),
+    ).toBe(true);
+    expect(
+      resolveDiscussionTopStrip({
+        implementations: resolvedReadyOnly.implementations,
+        steps: stepsWithReview,
+        audience: null,
+        runningBackgroundBranch: null,
+      }),
+    ).toBeNull();
+
+    // Sheet defaults: Guard #3 falls back to "new" when preferredMember has no matching live target.
+    const preferredMemberMismatch = resolveDiscussionLinkableImplementations({
+      steps: readyOnlySteps,
+      threadsById,
+      preferredMember: 0,
+    });
+    expect(
+      resolveDiscussionImplementSheetDefaults({
+        resolved: preferredMemberMismatch,
+        activeMembers: [0, 1, 2],
+        preferredMember: 0,
+      }),
+    ).toEqual({
+      mode: "new",
+      targetThreadId: tReady,
+      selectedMemberIndex: 0,
+    });
+
+    // Review sync summary maps numeric memberSync keys back to member names.
+    const syncSummary = summarizeDiscussionReviewSync(reviewSnapshot, members);
+    expect(syncSummary.kind).toBe("warning");
+    expect(syncSummary.shortSha).toBe("abcdef1");
+    expect(syncSummary.dirty).toBe(true);
+    expect(syncSummary.unsyncedMembers).toEqual([
+      { name: "Antigravity", status: "skipped_dirty" },
+      { name: "Claude", status: "failed" },
+    ]);
+
+    // Label formatting & editable brief truncation <= 6 KB on new, delta-only on continue.
+    expect(
+      formatDiscussionImplementationLabel(resolvedReadyOnly.implementations[0]!, members, "Impl"),
+    ).toBe("Antigravity");
+    const longBrief = buildDiscussionImplementDefaultBrief({
+      mode: "new",
+      summaryMarkdown: "a".repeat(MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS + 300),
+      newInstruction: "Implement plan.",
+      continueInstruction: "Apply feedback.",
+    });
+    expect(longBrief).toContain("...[truncated]");
+    expect(
+      buildDiscussionImplementDefaultBrief({
+        mode: "continue",
+        summaryMarkdown: "Long summary that must not appear on continue",
+        newInstruction: "Implement plan.",
+        continueInstruction: "Apply feedback.",
+      }),
+    ).toBe("Apply feedback.");
+  });
+
+  it("gates public turns, redacts private titles, verifies authoritative impl sources, and reports zero-synced reviews", () => {
+    const envId = EnvironmentId.make("env-1");
+    const otherEnvId = EnvironmentId.make("env-2");
+    const projectId = ProjectId.make("proj-1");
+    const otherProjectId = ProjectId.make("proj-2");
+    const threadId = ThreadId.make("thread-impl-1");
+    const members = [{ name: "Codex" }, { name: "Claude" }];
+
+    const makeTurn = (
+      turn: number,
+      visibility: DiscussionMessage["visibility"],
+      recipients: ReadonlyArray<number>,
+      question: string,
+    ): DiscussionTurn =>
+      ({
+        turn,
+        message: {
+          visibility,
+          recipients,
+          automatic: false,
+          quotes: [],
+          question,
+          models: [],
+        },
+        replies: [],
+      }) as unknown as DiscussionTurn;
+
+    const privateOnlyTimeline = [
+      makeTurn(0, "single", [0], "Secret private turn 0"),
+      makeTurn(1, "independent", [0, 1], "Unshared independent turn"),
+      makeTurn(2, "group", [0, 1], "Full-roster group turn"),
+    ];
+    const noPublicTurns = resolveDiscussionPublicTurns(privateOnlyTimeline, members.length);
+    expect(noPublicTurns).toEqual([]);
+    expect(selectDiscussionImplementationTargetTurn({ publicTurns: noPublicTurns })).toBeNull();
+    expect(
+      resolveDiscussionPublicTitle({
+        mode: "chat",
+        runTitle: "Secret private turn 0",
+        publicTurns: [],
+        fallbackTitle: "Multi-agent discussion",
+      }),
+    ).toBe("Multi-agent discussion");
+
+    const mixedTimeline = [
+      ...privateOnlyTimeline,
+      makeTurn(3, "public", [0, 1], "Public architecture decision"),
+    ];
+    const publicTurns = resolveDiscussionPublicTurns(mixedTimeline, members.length);
+    expect(publicTurns.map((item) => item.turn)).toEqual([3]);
+    expect(selectDiscussionImplementationTargetTurn({ publicTurns })).toBe(3);
+    expect(selectDiscussionImplementationTargetTurn({ publicTurns, requestedTurn: 0 })).toBeNull();
+    expect(selectDiscussionImplementationTargetTurn({ publicTurns, requestedTurn: 3 })).toBe(3);
+    expect(
+      resolveDiscussionPublicTitle({
+        mode: "chat",
+        runTitle: "Secret private turn 0",
+        publicTurns: publicTurns.map((item) => ({
+          turn: item.turn,
+          question: item.message.question,
+        })),
+        fallbackTitle: "Multi-agent discussion",
+      }),
+    ).toBe("Public architecture decision");
+
+    // Authoritative implementation source candidate selection and verification.
+    const candidates = selectDiscussionSourceCandidates({
+      threadEnvironmentId: envId,
+      rememberedSource: {
+        environmentId: envId,
+        runId: "run-remembered",
+        projectId,
+        title: "Remembered title",
+        linking: true,
+      },
+      messageSources: [
+        {
+          environmentId: otherEnvId,
+          runId: "run-cross-env",
+          title: "Cross env",
+          record: {} as never,
+        },
+        {
+          environmentId: envId,
+          runId: "run-pasted",
+          title: "Pasted discussion",
+          record: {} as never,
+        },
+        {
+          environmentId: envId,
+          runId: "run-remembered",
+          title: "Duplicate remembered",
+          record: {} as never,
+        },
+      ],
+    });
+    expect(candidates.map((candidate) => candidate.runId)).toEqual([
+      "run-remembered",
+      "run-pasted",
+    ]);
+
+    const makeDetail = (overrides?: {
+      readonly project?: string;
+      readonly endedAt?: string | null;
+      readonly steps?: ReadonlyArray<WorkflowStep>;
+    }): WorkflowRunDetail =>
+      ({
+        run: {
+          runId: "run-real",
+          workflow: DISCUSSION_WORKFLOW,
+          title: "Secret private turn 0",
+          status: overrides?.endedAt ? "completed" : "waiting",
+          detail: null,
+          startedAt: "2026-06-01T10:00:00.000Z",
+          endedAt: overrides?.endedAt ?? null,
+          tags: [],
+          retired: false,
+        },
+        discussion: {
+          mode: "chat",
+          project: overrides?.project ?? String(projectId),
+          question: "Secret private turn 0",
+          chat: {
+            visibility: "single",
+            recipients: [0],
+            automatic: false,
+            quotes: [],
+          },
+          participants: [
+            { name: "Codex", instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+            { name: "Claude", instanceId: ProviderInstanceId.make("claude"), model: "claude" },
+          ],
+        },
+        steps: overrides?.steps ?? [],
+      }) as unknown as WorkflowRunDetail;
+
+    const pastedCandidate = candidates[1]!;
+    // Pasted link with no impl-* step must be rejected (zero false positives).
+    expect(
+      verifyDiscussionImplementationSource({
+        candidate: pastedCandidate,
+        threadId,
+        threadEnvironmentId: envId,
+        threadProjectId: projectId,
+        detail: makeDetail({ steps: [] }),
+        detailPending: false,
+        fallbackTitle: "Discussion",
+      }),
+    ).toBeNull();
+
+    const implLinkStep: WorkflowStep = {
+      name: discussionImplStep(0),
+      kind: "step",
+      status: "completed",
+      attempts: 1,
+      detail: null,
+      threadId: null,
+      environmentId: null,
+      result: {
+        threadId,
+        turn: 1,
+        label: "Codex",
+        member: 0,
+        linkedAt: "2026-06-01T10:01:00.000Z",
+      } as unknown as WorkflowStep["result"],
+      said: null,
+      startedAt: "2026-06-01T10:01:00.000Z",
+      endedAt: "2026-06-01T10:01:01.000Z",
+    };
+
+    // Project mismatch must be rejected even when an impl-* step exists.
+    expect(
+      verifyDiscussionImplementationSource({
+        candidate: pastedCandidate,
+        threadId,
+        threadEnvironmentId: envId,
+        threadProjectId: otherProjectId,
+        detail: makeDetail({ project: String(projectId), steps: [implLinkStep] }),
+        detailPending: false,
+        fallbackTitle: "Discussion",
+      }),
+    ).toBeNull();
+
+    // Verified ended discussion redacts private turn 0 title and reports ended + canReopen accurately.
+    const publicTurnStep: WorkflowStep = {
+      name: discussionMessageStep(1),
+      kind: "step",
+      status: "completed",
+      attempts: 1,
+      detail: null,
+      threadId: null,
+      environmentId: null,
+      result: {
+        visibility: "public",
+        recipients: [0, 1],
+        automatic: false,
+        quotes: [],
+        question: "Ship verified back-link",
+        models: [{ model: "gpt-5.4" }, { model: "claude" }],
+      } as unknown as WorkflowStep["result"],
+      said: null,
+      startedAt: "2026-06-01T10:00:10.000Z",
+      endedAt: "2026-06-01T10:00:11.000Z",
+    };
+    expect(
+      verifyDiscussionImplementationSource({
+        candidate: pastedCandidate,
+        threadId,
+        threadEnvironmentId: envId,
+        threadProjectId: projectId,
+        detail: makeDetail({
+          endedAt: "2026-06-01T10:10:00.000Z",
+          steps: [publicTurnStep, implLinkStep],
+        }),
+        detailPending: false,
+        fallbackTitle: "Discussion",
+      }),
+    ).toEqual({
+      environmentId: envId,
+      runId: "run-pasted",
+      title: "Ship verified back-link",
+      discussionEnded: true,
+      canReopen: true,
+      implementerLabel: "Codex",
+      verifiedFromDetail: true,
+    });
+
+    // In-flight remembered source stays visible while linking/refreshing, and disappears if settled unlinked.
+    const rememberedCandidate = candidates[0]!;
+    expect(
+      verifyDiscussionImplementationSource({
+        candidate: rememberedCandidate,
+        threadId,
+        threadEnvironmentId: envId,
+        threadProjectId: projectId,
+        detail: makeDetail({ steps: [] }),
+        detailPending: false,
+        fallbackTitle: "Discussion",
+      }),
+    ).toEqual({
+      environmentId: envId,
+      runId: "run-remembered",
+      title: "Remembered title",
+      discussionEnded: false,
+      canReopen: false,
+      implementerLabel: null,
+      verifiedFromDetail: false,
+    });
+    expect(
+      verifyDiscussionImplementationSource({
+        candidate: { ...rememberedCandidate, linking: false },
+        threadId,
+        threadEnvironmentId: envId,
+        threadProjectId: projectId,
+        detail: makeDetail({ steps: [] }),
+        detailPending: false,
+        fallbackTitle: "Discussion",
+      }),
+    ).toBeNull();
+
+    // Zero-synced review snapshot reports syncedCount === 0 so UI never claims "Synced <sha>".
+    const allFailedSnapshot: DiscussionReviewSnapshot = {
+      threadId,
+      targetOid: "abcdef1234567890abcdef1234567890abcdef12",
+      compareBase: "1234567890abcdef1234567890abcdef12345678",
+      snapshotRef: null,
+      branch: "feat/impl-1",
+      dirty: false,
+      memberSync: { "0": "failed", "1": "skipped_dirty" },
+      createdAt: "2026-06-01T10:05:00.000Z",
+    };
+    const zeroSynced = summarizeDiscussionReviewSync(allFailedSnapshot, members);
+    expect(zeroSynced.kind).toBe("warning");
+    expect(zeroSynced.syncedCount).toBe(0);
+    expect(zeroSynced.totalMembers).toBe(2);
+    expect(zeroSynced.unsyncedMembers).toEqual([
+      { name: "Codex", status: "failed" },
+      { name: "Claude", status: "skipped_dirty" },
+    ]);
   });
 });

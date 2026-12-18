@@ -17,11 +17,13 @@ import {
   type ChatAttachment,
   discussionMessageStep,
   type DiscussionMessage,
+  type DiscussionRoundSummary,
   type ModelSelection,
   type ProviderInstanceId,
   type RuntimeMode,
   type WorkflowRunDetail,
 } from "@t3tools/contracts";
+import { useRouter } from "@tanstack/react-router";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react";
 import {
   ArchiveIcon,
@@ -29,6 +31,7 @@ import {
   ArrowUpIcon,
   CircleAlertIcon,
   Clock3Icon,
+  GitBranchIcon,
   PlayIcon,
   ReplyIcon,
   RotateCcwIcon,
@@ -76,9 +79,10 @@ import {
   type Audience,
   type ResponseMode,
 } from "./DiscussionShare";
-import { useImperativeHandle, useRef, useState } from "react";
+import { useEffect, useImperativeHandle, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useEnvironmentSettings } from "../../hooks/useSettings";
+import { useStableCallback } from "../../hooks/useStableCallback";
 
 import { cn, newMessageId, randomUUID } from "../../lib/utils";
 import { getAppModelOptionsForInstance } from "../../modelSelection";
@@ -100,6 +104,7 @@ import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
 import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
+import { buildThreadRouteParams } from "../../threadRoutes";
 import { DEFAULT_INTERACTION_MODE } from "../../types";
 
 import {
@@ -115,6 +120,10 @@ import { hasAvailableCompactionProvider } from "./compaction.logic";
 import { ComposerControl } from "./ComposerControl";
 import { DiscussionAudience } from "./DiscussionAudience";
 import { DiscussionFindBar } from "./DiscussionFindBar";
+import {
+  DiscussionImplementDialog,
+  type DiscussionImplementDialogRequest,
+} from "./DiscussionImplementDialog";
 import { discussionMemberMentionBadgeClass } from "./DiscussionMemberMention";
 import { DiscussionRoomSidebar } from "./DiscussionRoomSidebar";
 import { ComposerFooterModeControls } from "./ComposerFooterControls";
@@ -137,6 +146,8 @@ import {
 import {
   EMPTY_DISCUSSION_FIND_RESULT,
   appendDiscussionDraftQuotes,
+  collectDiscussionPublicTurns,
+  collectLatestReviewedTurnByThreadId,
   createDiscussionDraftQuote,
   discussionCollapsibleProcessState,
   discussionCompactableMembers,
@@ -154,6 +165,7 @@ import {
   discussionQuotePreview,
   discussionSearchParamValue,
   discussionSendActionMode,
+  discussionSummaryMarkdown,
   discussionTimeline,
   discussionSources,
   discussionUnsupportedSlashCommand,
@@ -164,16 +176,30 @@ import {
   isTypingLeadingDiscussionMention,
   nextDiscussionMemberName,
   removeDiscussionDraftQuote,
+  resolveDiscussionLinkableImplementations,
+  resolveDiscussionPublicTitle,
+  resolveDiscussionReviewStagedState,
+  selectDiscussionImplementationTargetTurn,
   setDiscussionProcessOverrides,
   type DiscussionActiveMemberSummary,
   type DiscussionCollapsibleProcessState,
   type DiscussionDraftQuote,
   type DiscussionJumpTarget,
+  type DiscussionLinkableImplementation,
   type DiscussionMemberSummary,
   type DiscussionSource,
   type DiscussionTimeline,
   toggleDiscussionModel,
 } from "./discussion.logic";
+import {
+  clearStagedDiscussionReview,
+  readStagedDiscussionReview,
+  registerDiscussionImplementController,
+  rememberDiscussionImplementationSource,
+  stageDiscussionReviewAndOpen,
+  useDiscussionImplementationShells,
+  useStagedDiscussionReview,
+} from "./discussionLoopState";
 import { ProviderModelPicker } from "./ProviderModelPicker";
 import { stepThreadFindIndex } from "./threadFind";
 
@@ -278,10 +304,12 @@ export function DiscussionComposer({
 }) {
   const gt = useGT();
   const m = useMessages();
+  const router = useRouter();
   const discussionSidebarSlot = useDiscussionSidebarSlot();
   const { isMobile, setOpenMobile } = useSidebarMobile();
   const settings = useEnvironmentSettings(environmentId);
   const managedPolicy = useManagedPolicy(environmentId);
+  const canOperateThread = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const input = data?.discussion;
   const roster = input && data ? resolveDiscussionRoster(input.participants, data.steps) : null;
   const timeline = input && data ? discussionTimeline(input, data.steps) : [];
@@ -318,6 +346,24 @@ export function DiscussionComposer({
   );
   const [summarizingTurns, setSummarizingTurns] = useState<ReadonlySet<number>>(() => new Set());
   const [activeTurn, setActiveTurn] = useState<number | null>(null);
+  const [implementDialogRequest, setImplementDialogRequest] =
+    useState<DiscussionImplementDialogRequest | null>(null);
+  const stagedReview = useStagedDiscussionReview(environmentId, run?.runId ?? null);
+  const implementationThreadsById = useDiscussionImplementationShells(
+    environmentId,
+    data?.steps,
+    stagedReview?.threadId ?? null,
+  );
+  const linkableImplementations = resolveDiscussionLinkableImplementations({
+    steps: data?.steps ?? [],
+    threadsById: implementationThreadsById,
+  });
+  const latestReviewedTurnByThreadId = data
+    ? collectLatestReviewedTurnByThreadId(data.steps)
+    : new Map<ThreadId, number>();
+  const [lastAppliedStagedAt, setLastAppliedStagedAt] = useState<number | null>(
+    () => readStagedDiscussionReview(environmentId, run?.runId ?? runId)?.stagedAt ?? null,
+  );
   const [jumpRequest, setJumpRequest] = useState<{
     readonly id: number;
     readonly target: DiscussionJumpTarget;
@@ -355,12 +401,23 @@ export function DiscussionComposer({
   >([]);
   const jumpToEnd = useRef<(() => void) | null>(null);
   const anchorProcessCollapse = useRef<((turns: readonly number[] | null) => void) | null>(null);
-  const [audience, setAudience] = useState<Audience>(
-    latest?.audience ?? (latest?.visibility === "single" ? latest.recipients : null),
+  const [audience, setAudience] = useState<Audience>(() =>
+    readStagedDiscussionReview(environmentId, run?.runId ?? runId) !== null
+      ? null
+      : (latest?.audience ?? (latest?.visibility === "single" ? latest.recipients : null)),
   );
   const [response, setResponse] = useState<ResponseMode>(
     latest?.visibility === "independent" ? "independent" : latest?.automatic ? "free" : "normal",
   );
+  if (stagedReview !== null && stagedReview.stagedAt !== lastAppliedStagedAt) {
+    setLastAppliedStagedAt(stagedReview.stagedAt);
+    if (audience !== null) {
+      setAudience(null);
+    }
+    if (response === "share") {
+      setResponse("normal");
+    }
+  }
   const [lastGroupResponse, setLastGroupResponse] = useState<"normal" | "free">(
     latest?.automatic ? "free" : "normal",
   );
@@ -909,12 +966,18 @@ export function DiscussionComposer({
   const changeAudience = (value: Audience, next: ResponseMode = response) => {
     const resolvedResponse: ResponseMode =
       value?.length === 1 && next !== "share" ? "normal" : next;
+    if (value !== null && run) {
+      clearStagedDiscussionReview(environmentId, run.runId);
+    }
     setAudience(value);
     setActive(value?.[0] ?? active);
     setAddressed([]);
     setResponse(resolvedResponse);
     if (value?.length !== 1 && (resolvedResponse === "normal" || resolvedResponse === "free")) {
       setLastGroupResponse(resolvedResponse);
+    }
+    if (value !== null && implementDialogRequest !== null) {
+      setImplementDialogRequest(null);
     }
     setError(null);
     setShowScrollToBottom(false);
@@ -1216,6 +1279,135 @@ export function DiscussionComposer({
       });
     }
   };
+  const stagedLink =
+    stagedReview !== null
+      ? (linkableImplementations.implementations.find(
+          (item) => item.link.threadId === stagedReview.threadId,
+        )?.link ?? null)
+      : null;
+  const stagedThreadShell =
+    stagedReview !== null ? (implementationThreadsById.get(stagedReview.threadId) ?? null) : null;
+  const activeStagedReviewState =
+    audience === null && run && !ended && run.status !== "paused" && stagedReview !== null
+      ? resolveDiscussionReviewStagedState({
+          thread: stagedThreadShell,
+          link: stagedLink,
+          existingDraft: question,
+          discussionEnded: ended,
+          dirty: stagedReview.dirty,
+          implementerLabel: stagedReview.implementerLabel,
+        })
+      : null;
+  const publicTurns = collectDiscussionPublicTurns(timeline);
+  const publicDiscussionTitle = run
+    ? resolveDiscussionPublicTitle({
+        mode: input?.mode,
+        runTitle: run.title,
+        publicTurns,
+        fallbackTitle: gt`Multi-agent discussion`,
+      })
+    : gt`Multi-agent discussion`;
+  const fallbackImplementTarget =
+    run && input && data ? selectDiscussionImplementationTargetTurn(timeline, data.steps) : null;
+  const canDispatchImplementation =
+    !!run &&
+    !!input &&
+    input.mode === "chat" &&
+    !ended &&
+    run.status !== "paused" &&
+    audience === null &&
+    canOperateThread &&
+    canUpdate &&
+    (entries.length > 0 || linkableImplementations.continueCandidates.length > 0) &&
+    fallbackImplementTarget !== null;
+  const hasContinueTarget = linkableImplementations.continueCandidates.length > 0;
+  const formatSummaryMarkdown = (summary: DiscussionRoundSummary | null | undefined) =>
+    summary
+      ? discussionSummaryMarkdown(summary, {
+          conclusions: gt`Key conclusions`,
+          disagreements: gt`Open disagreements`,
+          decisions: gt`Needs your decision`,
+        })
+      : null;
+  const openImplementDialogForTurn = (targetTurn: number, summaryMarkdown?: string | null) => {
+    if (!canDispatchImplementation) return;
+    setImplementDialogRequest({
+      turn: targetTurn,
+      preferredMember: null,
+      summaryMarkdown: summaryMarkdown ?? null,
+    });
+  };
+  const openImplementDialogFromMenu = (preferredMember: number | null) => {
+    if (!canDispatchImplementation || !fallbackImplementTarget) return;
+    setImplementDialogRequest({
+      turn: fallbackImplementTarget.turn,
+      preferredMember,
+      summaryMarkdown: formatSummaryMarkdown(fallbackImplementTarget.summary),
+    });
+  };
+  const openImplementFromTitleMenuStable = useStableCallback(() =>
+    openImplementDialogFromMenu(null),
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers the active discussion's implement trigger for DiscussionTitle's overflow menu
+  useEffect(() => {
+    if (!run) return;
+    return registerDiscussionImplementController(environmentId, run.runId, {
+      canImplement: canDispatchImplementation,
+      hasContinueTarget,
+      openImplement: openImplementFromTitleMenuStable,
+    });
+  }, [
+    canDispatchImplementation,
+    environmentId,
+    hasContinueTarget,
+    openImplementFromTitleMenuStable,
+    run,
+  ]);
+  const handleOpenImplementationThread = (threadId: ThreadId) => {
+    if (run) {
+      const matched = linkableImplementations.implementations.find(
+        (item) => item.link.threadId === threadId,
+      );
+      rememberDiscussionImplementationSource({
+        environmentId,
+        projectId: project,
+        threadId,
+        runId: run.runId,
+        title: publicDiscussionTitle,
+        label: matched?.link.label ?? null,
+      });
+    }
+    void router.navigate({
+      to: "/$environmentId/$threadId",
+      params: buildThreadRouteParams(scopeThreadRef(environmentId, threadId)),
+      search: {},
+    });
+  };
+  const handleReviewImplementationThread = async (item: DiscussionLinkableImplementation) => {
+    if (!run) return;
+    const outcome = await stageDiscussionReviewAndOpen({
+      environmentId,
+      runId: run.runId,
+      threadId: item.link.threadId,
+      discussionEnded: ended,
+      dirty: false,
+      implementerLabel: item.link.label ?? null,
+      branch: item.thread?.branch ?? null,
+      onReopened: refresh,
+    });
+    if (!outcome.ok) return;
+    if (audience !== null) {
+      changeAudience(null, response === "share" ? "normal" : response);
+    }
+    if (outcome.prefilled) {
+      promptRef.current = outcome.prompt;
+      composerRef.current?.resetCursorState({
+        prompt: outcome.prompt,
+        cursor: outcome.prompt.length,
+      });
+    }
+    requestAnimationFrame(() => composerRef.current?.focusAtEnd());
+  };
   const deliver = async (post: {
     turn: number;
     id: string;
@@ -1240,6 +1432,9 @@ export function DiscussionComposer({
     else {
       attempt.current = null;
       if (ready) setSubmitted(post.turn);
+      if (post.message.reviewTarget !== undefined) {
+        clearStagedDiscussionReview(environmentId, run.runId);
+      }
       jumpToEnd.current?.();
       clearSent(currentDraft);
       refresh();
@@ -1451,6 +1646,10 @@ export function DiscussionComposer({
           attachmentId: ids[index]!,
         })),
       });
+      const stagedReviewTarget =
+        audience === null && effectiveResponse !== "share"
+          ? (activeStagedReviewState?.reviewTarget ?? null)
+          : null;
       const routing = {
         visibility: mode,
         recipients,
@@ -1466,6 +1665,7 @@ export function DiscussionComposer({
         ...(context || attachments.length
           ? { materials: { attachments, ...(context ? { context } : {}) } }
           : {}),
+        ...(stagedReviewTarget ? { reviewTarget: stagedReviewTarget } : {}),
       } as const;
       const models = selections.map(({ model, options }) => ({
         model,
@@ -2006,10 +2206,36 @@ export function DiscussionComposer({
             },
           ]
       : [];
+  const reviewBannerItems: readonly ComposerBannerStackItem[] =
+    run && activeStagedReviewState && stagedReview
+      ? [
+          {
+            id: `discussion-review-stage:${run.runId}:${activeStagedReviewState.threadId}`,
+            variant: "info",
+            icon: <GitBranchIcon />,
+            title: (() => {
+              const label =
+                stagedReview.implementerLabel ?? stagedLink?.label ?? activeStagedReviewState.title;
+              const location = activeStagedReviewState.isDirtyRootWorkspace
+                ? gt`Current workspace (uncommitted)`
+                : activeStagedReviewState.isRootWorkspace
+                  ? gt`Current workspace`
+                  : (activeStagedReviewState.branch ?? gt`Worktree`);
+              return gt`Review: ${{ label }} · ${{ location }}`;
+            })(),
+            ...(activeStagedReviewState.isRunning
+              ? { description: gt`Implementation thread is still running` }
+              : {}),
+            dismissLabel: gt`Remove review target`,
+            onDismiss: () => clearStagedDiscussionReview(environmentId, run.runId),
+          },
+        ]
+      : [];
   const discussionBannerItems: readonly ComposerBannerStackItem[] = [
     ...(usageLimitsBanner ? [usageLimitsBanner] : []),
     ...archivedBannerItems,
     ...queuedBannerItems,
+    ...reviewBannerItems,
     ...replyQuoteBannerItems,
   ];
   const findResult =
@@ -2064,6 +2290,29 @@ export function DiscussionComposer({
           onAutoSummarizeChange={setAutoSummarize}
           onCancel={() => setSharing(null)}
           onConfirm={chooseShare}
+        />
+      ) : null}
+      {implementDialogRequest && canDispatchImplementation && run && input && data ? (
+        <DiscussionImplementDialog
+          environmentId={environmentId}
+          projectId={project}
+          gitCwd={gitCwd ?? null}
+          baseRef={baseRef ?? input.baseRef}
+          runId={run.runId}
+          discussionTitle={publicDiscussionTitle}
+          request={implementDialogRequest}
+          steps={data.steps}
+          threadsById={implementationThreadsById}
+          members={members}
+          activeMemberIndices={activeMemberIndices}
+          selections={selections}
+          providers={providers}
+          visibleProviders={visibleProviders}
+          options={options}
+          pickerOptions={pickerOptions}
+          onOpenProviderSetup={onOpenProviderSetup}
+          onLinked={refresh}
+          onClose={() => setImplementDialogRequest(null)}
         />
       ) : null}
       {sideChatPickerOpen && canStartSideChat ? (
@@ -2219,6 +2468,13 @@ export function DiscussionComposer({
           processOpenOverrides={processOpenOverrides}
           onProcessOpenOverridesChange={updateProcessOpenOverrides}
           anchorProcessCollapse={anchorProcessCollapse}
+          canImplement={canDispatchImplementation}
+          hasContinueTarget={hasContinueTarget}
+          implementationsByTurn={linkableImplementations.byTurn}
+          latestReviewedTurnByThreadId={latestReviewedTurnByThreadId}
+          onImplementTurn={canDispatchImplementation ? openImplementDialogForTurn : undefined}
+          onOpenImplementationThread={handleOpenImplementationThread}
+          onReviewImplementationThread={(item) => void handleReviewImplementationThread(item)}
         />
       ) : null}
       {ended || run?.status === "paused" ? (
@@ -2695,6 +2951,14 @@ export function DiscussionComposer({
               onUnarchiveDiscussion={run && !ended && archived ? unarchiveDiscussion : undefined}
               onReopenDiscussion={run && ended ? reopenDiscussion : undefined}
               onCloseMobile={isMobile ? () => setOpenMobile(false) : undefined}
+              implementations={linkableImplementations.implementations}
+              onImplementWithMember={
+                canDispatchImplementation
+                  ? (memberIndex) => openImplementDialogFromMenu(memberIndex)
+                  : undefined
+              }
+              onOpenImplementationThread={handleOpenImplementationThread}
+              onReviewImplementationThread={(item) => void handleReviewImplementationThread(item)}
             />,
             discussionSidebarSlot.slotElement,
           )

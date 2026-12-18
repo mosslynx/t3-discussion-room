@@ -28,6 +28,7 @@ import {
   PencilIcon,
   PinIcon,
   PinOffIcon,
+  PlayIcon,
   PlusIcon,
   RotateCcwIcon,
   SearchIcon,
@@ -75,6 +76,7 @@ import {
   discussionSearchParamValue,
   recentDiscussions,
 } from "./discussion.logic";
+import { useDiscussionImplementController } from "./discussionLoopState";
 
 export function DiscussionTitle({
   environmentId,
@@ -128,6 +130,7 @@ export function DiscussionTitle({
   const renameCommittedRef = useRef(false);
   const titleButtonRef = useRef<HTMLButtonElement>(null);
   const live = useEnvironmentQuery(serverEnvironment.workflowsLive({ environmentId, input: {} }));
+  const implementController = useDiscussionImplementController(environmentId, runId);
   const recent = recentDiscussions(live.data?.runs ?? [], project);
   const activeRun = runId
     ? (recent.find((run) => run.runId === runId) ??
@@ -346,6 +349,17 @@ export function DiscussionTitle({
             <SearchIcon />
             <T>Find in discussion</T>
             {findShortcutLabel ? <MenuShortcut>{findShortcutLabel}</MenuShortcut> : null}
+          </MenuItem>
+        ) : null}
+        {implementController?.canImplement ? (
+          <MenuItem
+            onClick={() => {
+              setMenuOpen(false);
+              implementController.openImplement();
+            }}
+          >
+            <PlayIcon />
+            {implementController.hasContinueTarget ? <T>Send revisions…</T> : <T>Implement…</T>}
           </MenuItem>
         ) : null}
         {runId ? (

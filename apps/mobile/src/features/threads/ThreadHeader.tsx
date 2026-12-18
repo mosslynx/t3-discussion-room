@@ -54,6 +54,7 @@ export function ThreadHeader(props: {
   readonly cwd: string | null;
   readonly inspectorMode: ThreadInspectorMode | null;
   readonly onOpenFilesInspector: () => void;
+  readonly onOpenSourceDiscussion?: (() => void) | undefined;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -116,6 +117,14 @@ export function ThreadHeader(props: {
             }
           : { title: gt({ context: "verb, thread action" })`Settle`, icon: "checkmark" };
     titleMenu.push({ id, ...action, onPress: () => void triage[id](thread) });
+  }
+  if (props.onOpenSourceDiscussion) {
+    titleMenu.push({
+      id: "open-source-discussion",
+      title: gt`Open source discussion`,
+      icon: "bubble.left.and.bubble.right",
+      onPress: props.onOpenSourceDiscussion,
+    });
   }
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const openInEditor = useAtomCommand(shellEnvironment.openInEditor, { reportFailure: false });

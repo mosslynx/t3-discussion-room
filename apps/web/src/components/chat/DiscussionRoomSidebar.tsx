@@ -17,6 +17,7 @@ import {
   type ProviderInstanceId,
   type ResolvedKeybindingsConfig,
   type ScopedThreadRef,
+  type ThreadId,
   type WorkflowStep,
 } from "@t3tools/contracts";
 import type { EffortDisplay } from "@t3tools/contracts/settings";
@@ -38,6 +39,7 @@ import {
   MessagesSquareIcon,
   Minimize2Icon,
   MoreHorizontalIcon,
+  PlayIcon,
   PlusIcon,
   RotateCcwIcon,
   UserMinusIcon,
@@ -81,6 +83,7 @@ import {
   discussionRunningScopes,
   type DiscussionActiveMemberSummary,
   type DiscussionJumpTarget,
+  type DiscussionLinkableImplementation,
   type DiscussionMemberSummary,
   type DiscussionTimeline,
 } from "./discussion.logic";
@@ -170,6 +173,12 @@ export interface DiscussionRoomSidebarProps {
   readonly onReopenDiscussion?: (() => void) | undefined;
   readonly onCloseMobile?: (() => void) | undefined;
   readonly loading?: boolean | undefined;
+  readonly implementations?: ReadonlyArray<DiscussionLinkableImplementation> | undefined;
+  readonly onImplementWithMember?: ((memberIndex: number) => void) | undefined;
+  readonly onOpenImplementationThread?: ((threadId: ThreadId) => void) | undefined;
+  readonly onReviewImplementationThread?:
+    | ((item: DiscussionLinkableImplementation) => void)
+    | undefined;
 }
 
 function hasActiveThreadRun(runs: ReadonlyArray<{ readonly status: string }> | undefined): boolean {
@@ -392,6 +401,7 @@ function DiscussionMemberRow({
   menuAlign,
   onPrivateChat,
   onCompactMember,
+  onImplementWithMember,
   onRemoveMember,
 }: {
   readonly environmentId: EnvironmentId;
@@ -421,6 +431,7 @@ function DiscussionMemberRow({
   readonly menuAlign: "start" | "end";
   readonly onPrivateChat: () => void;
   readonly onCompactMember?: ((member: DiscussionMemberSummary) => void) | undefined;
+  readonly onImplementWithMember?: (() => void) | undefined;
   readonly onRemoveMember?: (() => void) | undefined;
 }) {
   const gt = useGT();
@@ -504,7 +515,11 @@ function DiscussionMemberRow({
   const effort = describeComposerEffort(memberTraits, effortDisplay, "xs", m);
   const canEditMember = canEditModels && provider !== undefined;
   const hasCompactAction = Boolean(scopedRef && supportsCompaction && onCompactMember);
-  const hasMoreMenu = hasCompactAction || scopedRef !== null || onRemoveMember !== undefined;
+  const hasMoreMenu =
+    hasCompactAction ||
+    scopedRef !== null ||
+    onImplementWithMember !== undefined ||
+    onRemoveMember !== undefined;
   const removeDisabled = !canManageMembers || activeMemberCount < 2;
   const removeDisabledReason =
     activeMemberCount < 2
@@ -755,6 +770,12 @@ function DiscussionMemberRow({
                   <MoreHorizontalIcon className="size-3.5" aria-hidden />
                 </SharedTooltipTrigger>
                 <MenuPopup side={popupSide} align={menuAlign}>
+                  {onImplementWithMember ? (
+                    <MenuItem onClick={onImplementWithMember}>
+                      <PlayIcon aria-hidden />
+                      <MenuItemLabel>{gt`Implement with ${{ name: member.name }}…`}</MenuItemLabel>
+                    </MenuItem>
+                  ) : null}
                   {hasCompactAction && onCompactMember ? (
                     <MenuItem
                       disabled={
@@ -791,7 +812,9 @@ function DiscussionMemberRow({
                   ) : null}
                   {onRemoveMember ? (
                     <>
-                      {hasCompactAction || scopedRef ? <MenuSeparator /> : null}
+                      {hasCompactAction || scopedRef || onImplementWithMember ? (
+                        <MenuSeparator />
+                      ) : null}
                       <MenuItem
                         variant="destructive"
                         disabled={removeDisabled}
@@ -1759,6 +1782,173 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                   </ul>
                 </section>
 
+                {props.implementations && props.implementations.length > 0 ? (
+                  <section
+                    aria-labelledby="discussion-room-implementation-heading"
+                    data-discussion-implementation-section=""
+                    className="space-y-1"
+                  >
+                    <div className="flex min-h-6 items-center justify-between gap-2 px-1.5">
+                      <h3
+                        id="discussion-room-implementation-heading"
+                        className="min-w-0 truncate text-2xs font-medium text-muted-foreground select-none"
+                      >
+                        <T>Implementation</T>
+                      </h3>
+                      {props.implementations.length > 1 ? (
+                        <span className="shrink-0 text-2xs tabular-nums text-muted-foreground">
+                          {props.implementations.length}
+                        </span>
+                      ) : null}
+                    </div>
+                    <ul
+                      aria-label={gt`Linked implementation threads`}
+                      className="m-0 flex list-none flex-col gap-0.5 p-0"
+                    >
+                      {props.implementations.toReversed().map((item) => {
+                        const label =
+                          item.link.label?.trim() ||
+                          item.thread?.title.trim() ||
+                          gt`Implementation`;
+                        const branch = item.thread?.branch?.trim() || null;
+                        const statusText =
+                          item.status === "needs_approval"
+                            ? gt`Needs approval`
+                            : item.status === "implementing"
+                              ? gt`Implementing…`
+                              : item.status === "failed"
+                                ? gt`Failed`
+                                : item.status === "unavailable"
+                                  ? gt`Unavailable`
+                                  : gt`Ready`;
+                        const subtitle = [
+                          statusText,
+                          branch ??
+                            (item.thread && item.thread.worktreePath === null
+                              ? gt`Current workspace`
+                              : null),
+                        ]
+                          .filter(Boolean)
+                          .join(" · ");
+                        const canOpen =
+                          item.status !== "unavailable" &&
+                          props.onOpenImplementationThread !== undefined;
+                        const canReview =
+                          item.canReview &&
+                          (item.status === "ready" || item.status === "failed") &&
+                          props.onReviewImplementationThread !== undefined &&
+                          (props.isEnded !== true || canUpdateDiscussion);
+                        return (
+                          <li
+                            key={item.link.threadId}
+                            className="flex min-w-0 items-center gap-0.5 rounded-lg"
+                          >
+                            {canOpen ? (
+                              <ThreadDetailsControl
+                                part="row"
+                                multiline
+                                className="min-w-0 flex-1"
+                                onClick={() => {
+                                  props.onOpenImplementationThread?.(item.link.threadId);
+                                  props.onCloseMobile?.();
+                                }}
+                              >
+                                <span
+                                  className={cn(
+                                    "mt-1 size-2 shrink-0 rounded-full",
+                                    item.status === "needs_approval"
+                                      ? "bg-warning"
+                                      : item.status === "implementing"
+                                        ? "bg-info"
+                                        : item.status === "failed"
+                                          ? "bg-destructive"
+                                          : "bg-success",
+                                  )}
+                                  aria-hidden="true"
+                                />
+                                <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
+                                  <span
+                                    className="w-full min-w-0 truncate font-medium leading-4 text-foreground/85"
+                                    dir="auto"
+                                  >
+                                    {label}
+                                  </span>
+                                  <span className="w-full min-w-0 truncate text-2xs font-normal leading-3.5 text-muted-foreground">
+                                    {subtitle}
+                                  </span>
+                                </span>
+                              </ThreadDetailsControl>
+                            ) : (
+                              <div className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-xs">
+                                <span
+                                  className="size-2 shrink-0 rounded-full bg-muted-foreground/45"
+                                  aria-hidden="true"
+                                />
+                                <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
+                                  <span
+                                    className="w-full min-w-0 truncate font-medium leading-4 text-muted-foreground"
+                                    dir="auto"
+                                  >
+                                    {label}
+                                  </span>
+                                  <span className="w-full min-w-0 truncate text-2xs font-normal leading-3.5 text-muted-foreground/80">
+                                    {subtitle}
+                                  </span>
+                                </span>
+                              </div>
+                            )}
+                            {canReview || canOpen ? (
+                              <div className="flex shrink-0 items-center gap-0.5 pe-1">
+                                {canReview ? (
+                                  <Button
+                                    size="micro"
+                                    variant="ghost-muted"
+                                    onClick={() => {
+                                      props.onReviewImplementationThread?.(item);
+                                      props.onCloseMobile?.();
+                                    }}
+                                  >
+                                    {props.isEnded === true ? (
+                                      <T>Reopen & review</T>
+                                    ) : (
+                                      <T context="verb, stages implementation review in discussion">
+                                        Review
+                                      </T>
+                                    )}
+                                  </Button>
+                                ) : null}
+                                {canOpen ? (
+                                  <SharedTooltipTrigger
+                                    render={
+                                      <ThreadDetailsControl
+                                        size="icon-xs"
+                                        variant="ghost"
+                                        part="icon"
+                                        tone="muted"
+                                        aria-label={gt`Open ${{ label }}`}
+                                        onClick={() => {
+                                          props.onOpenImplementationThread?.(item.link.threadId);
+                                          props.onCloseMobile?.();
+                                        }}
+                                      />
+                                    }
+                                    label={gt({
+                                      context: "verb, opens the implementation thread",
+                                    })`Open`}
+                                    side="right"
+                                  >
+                                    <ArrowUpRightIcon className="size-3.5" aria-hidden />
+                                  </SharedTooltipTrigger>
+                                ) : null}
+                              </div>
+                            ) : null}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </section>
+                ) : null}
+
                 {outlineTurns.length > 0 && props.onJumpToTarget ? (
                   <section
                     aria-labelledby="discussion-room-timeline-heading"
@@ -1963,6 +2153,14 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                           props.onCloseMobile?.();
                         }}
                         onCompactMember={props.onCompactMember}
+                        onImplementWithMember={
+                          props.onImplementWithMember
+                            ? () => {
+                                props.onImplementWithMember?.(member.index);
+                                props.onCloseMobile?.();
+                              }
+                            : undefined
+                        }
                         onRemoveMember={
                           props.onRemoveMember
                             ? () => props.onRemoveMember?.(member.index)

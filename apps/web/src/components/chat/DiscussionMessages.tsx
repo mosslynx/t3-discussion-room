@@ -3,19 +3,25 @@ import {
   discussionAudienceOf,
   type DiscussionInput,
   type DiscussionMessage,
+  type DiscussionReviewSnapshot,
   discussionMessageStep,
   discussionScope,
   discussionSummaryStep,
+  resolveDiscussionReviewSnapshot,
   resolveDiscussionRoster,
   type EnvironmentId,
   type ModelSelection,
   type ProviderInstanceId,
+  type ThreadId,
   type WorkflowStep,
   type WorkflowRunDetail,
 } from "@t3tools/contracts";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { part, plural, T, useGT, useMessages } from "gt-react";
 import {
+  AlertCircleIcon,
+  AlertTriangleIcon,
+  ArrowRightIcon,
   Columns2Icon,
   GitBranchIcon,
   ListIcon,
@@ -23,6 +29,7 @@ import {
   MergeIcon,
   MessagesSquareIcon,
   PanelLeftIcon,
+  PlayIcon,
   QuoteIcon,
   ReplyIcon,
   ShareIcon,
@@ -52,6 +59,7 @@ import type { AppModelOption } from "../../modelSelection";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
 import ChatMarkdown from "../ChatMarkdown";
+import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Group, GroupSeparator } from "../ui/group";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
@@ -62,6 +70,7 @@ import { MarkdownFindContext } from "./markdownFindContext";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { ScrollToEndButton } from "./TimelineOverlays";
 import {
+  describeDiscussionReviewSnapshot,
   discussionBranchContext,
   discussionDefaultSummaryMember,
   discussionFindRevealTargets,
@@ -81,6 +90,7 @@ import {
   type DiscussionDraftQuote,
   type DiscussionFindMatch,
   type DiscussionJumpTarget,
+  type DiscussionLinkableImplementation,
   type DiscussionTimeline,
   type DiscussionSource,
 } from "./discussion.logic";
@@ -246,6 +256,202 @@ function DiscussionUserBubble({
   );
 }
 
+function DiscussionReviewSnapshotBadge({
+  snapshot,
+  members,
+}: {
+  readonly snapshot: DiscussionReviewSnapshot;
+  readonly members: DiscussionInput["participants"];
+}) {
+  const gt = useGT();
+  const info = describeDiscussionReviewSnapshot(snapshot, members);
+  const targetLabel = info.branch
+    ? info.dirty
+      ? gt`Reviewed ${{ branch: info.branch }} (uncommitted)`
+      : gt`Reviewed ${{ branch: info.branch }}`
+    : info.shortSha
+      ? info.dirty
+        ? gt`Reviewed ${{ sha: info.shortSha }} (uncommitted)`
+        : gt`Reviewed ${{ sha: info.shortSha }}`
+      : gt`Reviewed changes`;
+
+  const warningParts: string[] = [];
+  if (info.dirtyMembers.length > 0) {
+    warningParts.push(
+      gt`${{ members: info.dirtyMembers.join(", ") }} kept local edits (inline diff)`,
+    );
+  }
+  if (info.failedMembers.length > 0) {
+    warningParts.push(gt`${{ members: info.failedMembers.join(", ") }} sync failed (inline diff)`);
+  }
+  if (info.nonGitMembers.length > 0) {
+    warningParts.push(gt`${{ members: info.nonGitMembers.join(", ") }} non-Git (inline diff)`);
+  }
+
+  const syncNote = info.allUnsynced
+    ? info.affectedMembers.length > 0
+      ? gt`Not synced: ${{ members: info.affectedMembers.join(", ") }} (inline diff)`
+      : gt`Not synced (inline diff)`
+    : info.hasWarnings
+      ? warningParts.join(", ")
+      : info.shortSha && info.syncedCount > 0
+        ? gt`Synced to ${{ sha: info.shortSha }}`
+        : null;
+
+  const badgeText = syncNote ? `${targetLabel} · ${syncNote}` : targetLabel;
+  const detailedNote = warningParts.length > 0 ? warningParts.join(", ") : syncNote;
+  const tooltipBase = detailedNote ? `${targetLabel} · ${detailedNote}` : targetLabel;
+  const tooltipText =
+    snapshot.targetOid && info.shortSha && snapshot.targetOid !== info.shortSha
+      ? `${tooltipBase} (${snapshot.targetOid.slice(0, 12)})`
+      : tooltipBase;
+  const showWarningStyle = info.allUnsynced || info.hasWarnings;
+
+  return (
+    <SharedTooltipTrigger
+      render={
+        <Badge
+          size="sm"
+          variant={showWarningStyle ? "warning" : "secondary"}
+          data-discussion-review-badge="true"
+          className="max-w-full"
+        />
+      }
+      label={tooltipText}
+    >
+      {showWarningStyle ? <AlertTriangleIcon aria-hidden /> : <GitBranchIcon aria-hidden />}
+      <span className="truncate">{badgeText}</span>
+    </SharedTooltipTrigger>
+  );
+}
+
+function DiscussionImplementationMilestoneStrip({
+  turn,
+  items,
+  latestReviewedTurnByThreadId,
+  isEnded,
+  canUpdate,
+  onOpenThread,
+  onReviewThread,
+}: {
+  readonly turn: number;
+  readonly items: ReadonlyArray<DiscussionLinkableImplementation>;
+  readonly latestReviewedTurnByThreadId?: ReadonlyMap<ThreadId, number> | undefined;
+  readonly isEnded: boolean;
+  readonly canUpdate: boolean;
+  readonly onOpenThread?: ((threadId: ThreadId) => void) | undefined;
+  readonly onReviewThread?: ((item: DiscussionLinkableImplementation) => void) | undefined;
+}) {
+  const gt = useGT();
+  if (items.length === 0) return null;
+  return (
+    <div data-discussion-impl-milestones={turn} className="space-y-1.5">
+      {items.map((item) => {
+        const label = item.link.label?.trim() || item.thread?.title.trim() || gt`Implementation`;
+        const branch = item.thread?.branch?.trim() || null;
+        const wasReviewedAfterTurn =
+          (latestReviewedTurnByThreadId?.get(item.link.threadId) ?? -1) > turn;
+        const canReviewNow =
+          item.canReview && onReviewThread !== undefined && (!isEnded || canUpdate);
+        const canOpenNow = item.status !== "unavailable" && onOpenThread !== undefined;
+
+        const statusDot =
+          item.status === "needs_approval" ? (
+            <AlertTriangleIcon className="size-3.5 shrink-0 text-warning" aria-hidden />
+          ) : item.status === "implementing" ? (
+            <span className="size-2 shrink-0 rounded-full bg-info" aria-hidden />
+          ) : item.status === "failed" ? (
+            <AlertCircleIcon className="size-3.5 shrink-0 text-destructive" aria-hidden />
+          ) : item.status === "unavailable" ? (
+            <span className="size-2 shrink-0 rounded-full bg-muted-foreground/45" aria-hidden />
+          ) : (
+            <CheckIcon className="size-3.5 shrink-0 text-success" aria-hidden />
+          );
+
+        const summaryText =
+          item.status === "needs_approval"
+            ? gt`${{ label }} · Needs approval`
+            : item.status === "implementing"
+              ? gt`${{ label }} · Implementing…`
+              : item.status === "failed"
+                ? gt`${{ label }} · Failed`
+                : item.status === "unavailable"
+                  ? gt`${{ label }} · Thread unavailable`
+                  : wasReviewedAfterTurn
+                    ? branch
+                      ? gt`Reviewed · ${{ label }} · ${{ branch }}`
+                      : gt`Reviewed · ${{ label }}`
+                    : branch
+                      ? gt`${{ label }} · Ready on ${{ branch }}`
+                      : gt`${{ label }} · Ready`;
+
+        return (
+          <div
+            key={`${turn}:${item.link.threadId}`}
+            data-discussion-impl-status={item.status}
+            className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-border/60 bg-muted/25 px-3 py-1.5 text-xs"
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              {statusDot}
+              <span
+                className={cn(
+                  "min-w-0 truncate",
+                  item.status === "unavailable" ? "text-muted-foreground" : "text-foreground/90",
+                )}
+                dir="auto"
+              >
+                {summaryText}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              {item.status === "needs_approval" && canOpenNow ? (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={() => onOpenThread(item.link.threadId)}
+                >
+                  <T>Respond</T>
+                  <ArrowRightIcon aria-hidden />
+                </Button>
+              ) : item.status === "implementing" && canOpenNow ? (
+                <Button
+                  size="xs"
+                  variant="ghost-muted"
+                  onClick={() => onOpenThread(item.link.threadId)}
+                >
+                  <T context="verb, opens the implementation thread">Open</T>
+                  <ArrowRightIcon aria-hidden />
+                </Button>
+              ) : item.status === "ready" || item.status === "failed" ? (
+                <>
+                  {!wasReviewedAfterTurn && canReviewNow ? (
+                    <Button
+                      size="xs"
+                      variant={item.status === "ready" ? "default" : "outline"}
+                      onClick={() => onReviewThread(item)}
+                    >
+                      {isEnded ? <T>Reopen & review</T> : <T>Review changes</T>}
+                    </Button>
+                  ) : null}
+                  {canOpenNow ? (
+                    <Button
+                      size="xs"
+                      variant="ghost-muted"
+                      onClick={() => onOpenThread(item.link.threadId)}
+                    >
+                      <T context="verb, opens the implementation thread">Open</T>
+                    </Button>
+                  ) : null}
+                </>
+              ) : null}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 export function DiscussionMessages({
   environmentId,
   data,
@@ -287,6 +493,13 @@ export function DiscussionMessages({
   processOpenOverrides: controlledProcessOpenOverrides,
   onProcessOpenOverridesChange,
   anchorProcessCollapse,
+  canImplement = false,
+  hasContinueTarget = false,
+  implementationsByTurn,
+  latestReviewedTurnByThreadId,
+  onImplementTurn,
+  onOpenImplementationThread,
+  onReviewImplementationThread,
 }: {
   environmentId: EnvironmentId;
   data: WorkflowRunDetail;
@@ -332,6 +545,15 @@ export function DiscussionMessages({
     | ((updater: (previous: ReadonlyMap<number, boolean>) => ReadonlyMap<number, boolean>) => void)
     | undefined;
   anchorProcessCollapse?: RefObject<((turns: readonly number[] | null) => void) | null> | undefined;
+  canImplement?: boolean | undefined;
+  hasContinueTarget?: boolean | undefined;
+  implementationsByTurn?:
+    | ReadonlyMap<number, ReadonlyArray<DiscussionLinkableImplementation>>
+    | undefined;
+  latestReviewedTurnByThreadId?: ReadonlyMap<ThreadId, number> | undefined;
+  onImplementTurn?: ((turn: number, summaryMarkdown?: string | null) => void) | undefined;
+  onOpenImplementationThread?: ((threadId: ThreadId) => void) | undefined;
+  onReviewImplementationThread?: ((item: DiscussionLinkableImplementation) => void) | undefined;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -1349,6 +1571,19 @@ export function DiscussionMessages({
                     Boolean(canContinue) &&
                     onContinueOpenFloor !== undefined &&
                     summaryInfo.status !== "running";
+                  const isPublicTurn = message.visibility === "public";
+                  const showImplementFallbackAction =
+                    audience === null &&
+                    isPublicTurn &&
+                    canImplement &&
+                    onImplementTurn !== undefined &&
+                    !isTurnRunning &&
+                    completedReplies.length > 0 &&
+                    !hasCompletedSummary &&
+                    summaryInfo.status !== "running";
+                  const turnReviewSnapshot = resolveDiscussionReviewSnapshot(data.steps, turn);
+                  const turnImplementations =
+                    audience === null ? (implementationsByTurn?.get(turn) ?? []) : [];
                   const summaryRowId = discussionSummaryStep(turn);
                   const isSummaryFindActive = findActive && activeFindMatch?.id === summaryRowId;
                   const shouldRenderReplies =
@@ -1912,12 +2147,24 @@ export function DiscussionMessages({
                               ? (memberIndex) => onSummarize(turn, memberIndex)
                               : undefined
                           }
+                          canImplement={
+                            audience === null &&
+                            isPublicTurn &&
+                            canImplement &&
+                            onImplementTurn !== undefined
+                          }
+                          hasContinueTarget={hasContinueTarget}
+                          onImplement={
+                            audience === null && isPublicTurn && canImplement && onImplementTurn
+                              ? (summaryMarkdown) => onImplementTurn(turn, summaryMarkdown)
+                              : undefined
+                          }
                         />
                       </div>
                     ) : null;
 
                   const wrapUpRow =
-                    showSummarizeAction || showContinueAction ? (
+                    showSummarizeAction || showContinueAction || showImplementFallbackAction ? (
                       <div className="flex flex-wrap items-center gap-2 pt-1 text-xs text-muted-foreground">
                         {showSummarizeAction && message.automatic ? (
                           <span className="min-w-0 truncate">
@@ -1997,6 +2244,16 @@ export function DiscussionMessages({
                               ) : null}
                             </Group>
                           ) : null}
+                          {showImplementFallbackAction && onImplementTurn ? (
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              onClick={() => onImplementTurn(turn, null)}
+                            >
+                              <PlayIcon aria-hidden />
+                              {hasContinueTarget ? <T>Send revisions…</T> : <T>Implement…</T>}
+                            </Button>
+                          ) : null}
                           {showContinueAction && onContinueOpenFloor ? (
                             <Button
                               size="xs"
@@ -2008,6 +2265,27 @@ export function DiscussionMessages({
                             </Button>
                           ) : null}
                         </div>
+                      </div>
+                    ) : null;
+
+                  const implementationMilestoneRow =
+                    turnImplementations.length > 0 ? (
+                      <div
+                        className={
+                          message.visibility === "independent"
+                            ? "mx-auto w-full min-w-0 max-w-(--chat-content-max-width)"
+                            : undefined
+                        }
+                      >
+                        <DiscussionImplementationMilestoneStrip
+                          turn={turn}
+                          items={turnImplementations}
+                          latestReviewedTurnByThreadId={latestReviewedTurnByThreadId}
+                          isEnded={data.run.endedAt !== null}
+                          canUpdate={canUpdate !== false}
+                          onOpenThread={onOpenImplementationThread}
+                          onReviewThread={onReviewImplementationThread}
+                        />
                       </div>
                     ) : null;
 
@@ -2027,6 +2305,12 @@ export function DiscussionMessages({
                           <div className="mx-auto w-full min-w-0 max-w-(--chat-content-max-width)">
                             <div className="ml-auto w-fit max-w-[85%] space-y-1.5">
                               <div className="flex flex-wrap items-center justify-end gap-1.5 text-xs text-muted-foreground">
+                                {turnReviewSnapshot ? (
+                                  <DiscussionReviewSnapshotBadge
+                                    snapshot={turnReviewSnapshot}
+                                    members={members}
+                                  />
+                                ) : null}
                                 {canReply && question ? (
                                   <Button
                                     size="xs"
@@ -2204,11 +2488,18 @@ export function DiscussionMessages({
                           </div>
                           {summaryCard}
                           {wrapUpRow}
+                          {implementationMilestoneRow}
                         </>
                       ) : (
                         <>
                           <div className="ml-auto w-fit max-w-[85%] space-y-1.5">
                             <div className="flex flex-wrap items-center justify-end gap-1.5 text-xs text-muted-foreground">
+                              {turnReviewSnapshot ? (
+                                <DiscussionReviewSnapshotBadge
+                                  snapshot={turnReviewSnapshot}
+                                  members={members}
+                                />
+                              ) : null}
                               {canReply && question ? (
                                 <Button
                                   size="xs"
@@ -2357,6 +2648,7 @@ export function DiscussionMessages({
                               </button>
                               {summaryCard}
                               {wrapUpRow}
+                              {implementationMilestoneRow}
                             </>
                           ) : hasCollapsibleProcess ? (
                             <div className="space-y-3">
@@ -2408,12 +2700,14 @@ export function DiscussionMessages({
                               {renderedReplies}
                               {summaryCard}
                               {wrapUpRow}
+                              {implementationMilestoneRow}
                             </div>
                           ) : (
                             <>
                               {renderedReplies}
                               {summaryCard}
                               {wrapUpRow}
+                              {implementationMilestoneRow}
                             </>
                           )}
                         </>

@@ -9,6 +9,7 @@ import type {
   DiscussionMessage,
   ProviderDriverKind,
   RuntimeMode,
+  ThreadId,
 } from "@t3tools/contracts";
 import * as Haptics from "expo-haptics";
 import { useGT, useMessages } from "gt-react-native";
@@ -54,6 +55,13 @@ export interface DiscussionComposerRunningProgress {
   readonly summarizing?: boolean;
 }
 
+export interface DiscussionComposerStagedReview {
+  readonly threadId: ThreadId;
+  readonly label: string;
+  readonly branch: string | null;
+  readonly isDirtyRootWorkspace: boolean;
+}
+
 export interface DiscussionComposerProps {
   readonly prompt: string;
   readonly onChangePrompt: (value: string) => void;
@@ -82,6 +90,8 @@ export interface DiscussionComposerProps {
   readonly pendingApprovalTarget?: DiscussionComposerPendingApprovalTarget | null;
   readonly onPressPendingApproval?: (target: DiscussionComposerPendingApprovalTarget) => void;
   readonly runningProgress?: DiscussionComposerRunningProgress | null;
+  readonly stagedReview?: DiscussionComposerStagedReview | null;
+  readonly onClearStagedReview?: () => void;
   readonly busy: boolean;
   readonly disabledReason: string | null;
   readonly onSend: (options?: { readonly interrupt?: boolean }) => void;
@@ -256,6 +266,40 @@ export function DiscussionComposer({ inputRef, ...props }: DiscussionComposerPro
           </View>
           {props.canMutateQueue === false && props.queueDisabledReason ? (
             <Text className="text-2xs text-warning-foreground">{props.queueDisabledReason}</Text>
+          ) : null}
+        </View>
+      ) : null}
+
+      {/* Removable staged implementation review chip (Main room only) */}
+      {props.stagedReview ? (
+        <View className="flex-row items-center justify-between gap-2 rounded-2xl border border-primary/30 bg-update px-3 py-1.5">
+          <View className="min-w-0 flex-1 flex-row items-center gap-1.5">
+            <SymbolView name="file.diff" size={13} tintColorClassName="accent-primary" />
+            <Text
+              numberOfLines={1}
+              className="min-w-0 shrink font-t3-medium text-xs text-update-foreground"
+            >
+              {props.stagedReview.isDirtyRootWorkspace
+                ? gt`Review: ${{ label: props.stagedReview.label }} · Current workspace (uncommitted)`
+                : props.stagedReview.branch
+                  ? gt`Review: ${{ label: props.stagedReview.label }} · ${{ branch: props.stagedReview.branch }}`
+                  : gt`Review: ${{ label: props.stagedReview.label }}`}
+            </Text>
+          </View>
+          {props.onClearStagedReview ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={gt`Clear staged review`}
+              disabled={props.busy}
+              hitSlop={8}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                props.onClearStagedReview?.();
+              }}
+              className="size-6 shrink-0 items-center justify-center rounded-full active:opacity-65"
+            >
+              <SymbolView name="xmark" size={12} tintColorClassName="accent-primary" />
+            </Pressable>
           ) : null}
         </View>
       ) : null}

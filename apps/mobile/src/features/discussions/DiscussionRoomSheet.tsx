@@ -5,6 +5,7 @@ import {
   discussionPlainSummary,
   discussionRunningScopes,
   discussionTurnTimestamp,
+  type DiscussionLinkableImplementation,
   type DiscussionTimeline,
 } from "@t3tools/client-runtime/discussion";
 import type {
@@ -12,6 +13,7 @@ import type {
   EnvironmentId,
   ModelSelection,
   ServerConfig,
+  ThreadId,
   WorkflowStep,
 } from "@t3tools/contracts";
 import * as Haptics from "expo-haptics";
@@ -35,6 +37,8 @@ import {
   audienceScopeKey,
   canCreatePrivateGroup,
   formatAudienceLabel,
+  formatDiscussionImplementationLabel,
+  isDiscussionImplementationReviewed,
   modelDisplayLabel,
   providerForInstance,
   sameAudience,
@@ -77,6 +81,11 @@ export interface DiscussionRoomSheetProps {
   readonly onRestoreMember: (memberIndex: number) => void;
   readonly onEditSummaryModel: () => void;
   readonly onClearSummaryModel: () => void;
+  readonly implementations?: ReadonlyArray<DiscussionLinkableImplementation>;
+  readonly canStageReview?: boolean;
+  readonly canReopenForReview?: boolean;
+  readonly onOpenImplementation?: (threadId: ThreadId) => void;
+  readonly onReviewImplementation?: (impl: DiscussionLinkableImplementation) => void;
   readonly onClose: () => void;
 }
 
@@ -173,6 +182,9 @@ export function DiscussionRoomSheet(props: DiscussionRoomSheetProps) {
     },
   )}`;
 
+  const fallbackImplLabel = gt`Implementation`;
+  const implementations = props.implementations ?? [];
+
   return (
     <Sheet title={gt`Room`} onClose={props.onClose} dismissDisabled={props.mutating}>
       <ScrollView
@@ -221,6 +233,142 @@ export function DiscussionRoomSheet(props: DiscussionRoomSheetProps) {
                 }}
               />
             </ListSection>
+
+            {implementations.length > 0 ? (
+              <ListSection title={gt`Implementation`}>
+                {implementations.map((impl, idx) => {
+                  const isLast = idx === implementations.length - 1;
+                  const implLabel = formatDiscussionImplementationLabel(
+                    impl,
+                    props.members,
+                    fallbackImplLabel,
+                  );
+                  const rowTitle = impl.thread?.title?.trim() || implLabel;
+                  const reviewed =
+                    impl.status === "ready" &&
+                    isDiscussionImplementationReviewed(impl, props.steps);
+                  const statusLabel =
+                    impl.status === "needs_approval"
+                      ? gt`Needs approval`
+                      : impl.status === "implementing"
+                        ? gt`Implementing…`
+                        : impl.status === "failed"
+                          ? gt`Failed`
+                          : impl.status === "unavailable"
+                            ? gt`Unavailable`
+                            : reviewed
+                              ? gt`Reviewed`
+                              : gt`Ready`;
+                  const branchLabel = impl.thread?.branch?.trim() || null;
+                  const subtitleParts = [
+                    statusLabel,
+                    branchLabel,
+                    rowTitle !== implLabel ? implLabel : null,
+                  ].filter((part): part is string => Boolean(part));
+                  const canOfferReview =
+                    impl.canReview &&
+                    !impl.isRunning &&
+                    props.onReviewImplementation !== undefined &&
+                    (props.canStageReview === true ||
+                      (!props.runActive && props.canReopenForReview === true));
+
+                  return (
+                    <View
+                      key={`channel-impl:${impl.link.threadId}`}
+                      className={cn(
+                        "flex-row items-center gap-2.5 bg-grouped-card px-3.5 py-2.5",
+                        !isLast && "border-b border-border-subtle",
+                      )}
+                    >
+                      <View
+                        className={cn(
+                          "size-2.5 shrink-0 rounded-full",
+                          impl.status === "needs_approval"
+                            ? "bg-warning-foreground"
+                            : impl.status === "implementing"
+                              ? "bg-primary"
+                              : impl.status === "failed"
+                                ? "bg-danger-foreground"
+                                : impl.status === "unavailable"
+                                  ? "bg-icon-subtle"
+                                  : "bg-adaptive-emerald-600-400",
+                        )}
+                      />
+                      <View className="min-w-0 flex-1 gap-0.5">
+                        <Text
+                          numberOfLines={1}
+                          className={cn(
+                            "font-t3-medium text-sm",
+                            impl.status === "unavailable"
+                              ? "text-foreground-muted"
+                              : "text-foreground",
+                          )}
+                        >
+                          {rowTitle}
+                        </Text>
+                        <Text
+                          numberOfLines={1}
+                          className={cn(
+                            "text-xs",
+                            impl.status === "needs_approval"
+                              ? "text-warning-foreground"
+                              : impl.status === "failed"
+                                ? "text-danger-foreground"
+                                : "text-foreground-muted",
+                          )}
+                        >
+                          {subtitleParts.join(" · ")}
+                        </Text>
+                      </View>
+                      {impl.status !== "unavailable" ? (
+                        <View className="shrink-0 flex-row items-center gap-1.5">
+                          {canOfferReview ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={
+                                !props.runActive ? gt`Reopen and review` : gt`Review`
+                              }
+                              hitSlop={6}
+                              onPress={() => {
+                                void Haptics.selectionAsync();
+                                props.onClose();
+                                props.onReviewImplementation?.(impl);
+                              }}
+                              className="rounded-full bg-primary px-2.5 py-1 active:opacity-75"
+                            >
+                              <Text className="font-t3-semibold text-2xs text-primary-foreground">
+                                {!props.runActive
+                                  ? gt`Reopen & review`
+                                  : gt({
+                                      context: "verb, stage implementation for discussion review",
+                                    })`Review`}
+                              </Text>
+                            </Pressable>
+                          ) : null}
+                          {props.onOpenImplementation ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={gt`Open implementation thread`}
+                              hitSlop={6}
+                              onPress={() => {
+                                void Haptics.selectionAsync();
+                                props.onClose();
+                                props.onOpenImplementation?.(impl.link.threadId);
+                              }}
+                              className="rounded-full border border-border bg-card px-2.5 py-1 active:opacity-75"
+                            >
+                              <Text className="font-t3-medium text-2xs text-foreground-secondary">
+                                {gt({ context: "verb, opens the implementation thread" })`Open`}
+                              </Text>
+                            </Pressable>
+                          ) : null}
+                        </View>
+                      ) : null}
+                    </View>
+                  );
+                })}
+              </ListSection>
+            ) : null}
 
             <ListSection title={gt`Private chats`}>
               {props.members.map((member, index) => {

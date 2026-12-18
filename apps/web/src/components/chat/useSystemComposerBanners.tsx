@@ -1,18 +1,39 @@
 import { useOwnerWindow } from "../../lib/ownerWindow";
 import { T, msg, useGT, useMessages } from "gt-react";
+import {
+  discussionDisplayTitle,
+  discussionRunProjectId,
+  discussionTimeline,
+  findDiscussionSourcesFromMessages,
+  resolveDiscussionPublicTitle,
+} from "@t3tools/client-runtime/discussion";
+import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { type EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 
 import { useStableCallback } from "../../hooks/useStableCallback";
-import { type EnvironmentId } from "@t3tools/contracts";
+import {
+  DISCUSSION_WORKFLOW,
+  ProjectId,
+  resolveDiscussionImplementationThreads,
+  type ComposerContextRecord,
+  type DiscussionImplementationLink,
+  type EnvironmentId,
+  type WorkflowRunDetail,
+} from "@t3tools/contracts";
 import { type EnvironmentConnectionPresentation } from "@t3tools/client-runtime/connection";
 import { useAtomValue } from "@effect/atom-react";
+import * as Option from "effect/Option";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { useState } from "react";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { WifiOffIcon } from "lucide-react";
+import { MessagesSquareIcon, WifiOffIcon } from "lucide-react";
+import type { NewThreadHandler } from "../../hooks/useHandleNewThread";
+import { openProjectDiscussion } from "../sidebar/discussionNavigation";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { environmentCatalog } from "../../connection/catalog";
 import { ConnectionDiagnosisHeadline } from "../settings/ConnectionDiagnosisDetails";
@@ -23,7 +44,15 @@ import {
 } from "../../hooks/useEnvironmentDisconnectDelay";
 import { serverEnvironment } from "../../state/server";
 import { type EnvironmentPresentation } from "../../state/environments";
+import { useWorkflowEnvironmentIds } from "../workflows/useWorkflowEnvironmentIds";
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
+import { collectDiscussionPublicTurns } from "./discussion.logic";
+import {
+  readRememberedDiscussionImplementationSource,
+  stageDiscussionReviewAndOpen,
+  useDiscussionWorkflowRunDetails,
+  type RememberedDiscussionImplementationSource,
+} from "./discussionLoopState";
 import { ENVIRONMENT_RECONNECT_WARNING_GRACE_MS } from "../ChatView.logic";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
@@ -37,6 +66,8 @@ import {
   resolveServerSelfUpdateCapability,
   supportsDesktopAppUpdate,
 } from "../../versionSkew";
+
+const EMPTY_FALSE_ATOM = Atom.make(false).pipe(Atom.withLabel("web-system-banners:empty-false"));
 
 export type EnvironmentUnavailableState = {
   readonly environmentId: EnvironmentId;
@@ -53,6 +84,19 @@ interface SystemComposerBannersInput {
   readonly hasMultipleRegisteredEnvironments: boolean;
   readonly automaticEnvironment: boolean;
   readonly autoUpdateEnvironments: ReadonlyArray<EnvironmentPresentation>;
+  readonly discussionBackLink?: {
+    readonly thread: EnvironmentThreadShell;
+    readonly messages: ReadonlyArray<{
+      readonly role: string;
+      readonly context?:
+        | { readonly records: ReadonlyArray<ComposerContextRecord> }
+        | null
+        | undefined;
+    }>;
+    readonly isWorking: boolean;
+    readonly hasWorkingTreeChanges: boolean;
+    readonly handleNewThread: NewThreadHandler;
+  } | null;
 }
 
 /**
@@ -69,12 +113,167 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
     hasMultipleRegisteredEnvironments,
     automaticEnvironment,
     autoUpdateEnvironments,
+    discussionBackLink = null,
   } = input;
   const gt = useGT();
   const messages = useMessages();
   const navigate = useNavigate();
   const router = useRouter();
   const onRoute = useOwnerWindow() === window;
+  const workflowEnvironmentIds = useWorkflowEnvironmentIds();
+  const rawRememberedDiscussionSource = discussionBackLink
+    ? readRememberedDiscussionImplementationSource(
+        discussionBackLink.thread.environmentId,
+        discussionBackLink.thread.id,
+      )
+    : null;
+  const rememberedDiscussionSource =
+    rawRememberedDiscussionSource !== null &&
+    discussionBackLink !== null &&
+    rawRememberedDiscussionSource.environmentId === discussionBackLink.thread.environmentId &&
+    rawRememberedDiscussionSource.projectId === discussionBackLink.thread.projectId
+      ? rawRememberedDiscussionSource
+      : null;
+  const discussionWorkflowsEnabled =
+    discussionBackLink !== null &&
+    workflowEnvironmentIds.includes(discussionBackLink.thread.environmentId);
+  const candidateDiscussionRunIds: string[] = [];
+  if (discussionBackLink !== null && discussionWorkflowsEnabled) {
+    if (rememberedDiscussionSource !== null) {
+      candidateDiscussionRunIds.push(rememberedDiscussionSource.runId);
+    }
+    for (const source of findDiscussionSourcesFromMessages(discussionBackLink.messages)) {
+      if (source.environmentId !== discussionBackLink.thread.environmentId) continue;
+      if (!candidateDiscussionRunIds.includes(source.runId)) {
+        candidateDiscussionRunIds.push(source.runId);
+      }
+    }
+  }
+  const discussionRunDetails = useDiscussionWorkflowRunDetails(
+    discussionBackLink !== null && discussionWorkflowsEnabled
+      ? discussionBackLink.thread.environmentId
+      : null,
+    candidateDiscussionRunIds,
+  );
+  const resolvedDiscussionBackLink:
+    | {
+        readonly environmentId: EnvironmentId;
+        readonly projectId: ProjectId;
+        readonly runId: string;
+        readonly detail: WorkflowRunDetail;
+        readonly link: DiscussionImplementationLink;
+        readonly remembered: null;
+      }
+    | {
+        readonly environmentId: EnvironmentId;
+        readonly projectId: ProjectId;
+        readonly runId: string;
+        readonly detail: null;
+        readonly link: null;
+        readonly remembered: RememberedDiscussionImplementationSource;
+      }
+    | null = (() => {
+    if (discussionBackLink === null || !discussionWorkflowsEnabled) return null;
+    for (const runId of candidateDiscussionRunIds) {
+      const result = discussionRunDetails.get(runId);
+      const detail = result ? Option.getOrUndefined(AsyncResult.value(result)) : undefined;
+      if (!detail || detail.run.workflow !== DISCUSSION_WORKFLOW) continue;
+      const detailProjectId =
+        discussionRunProjectId(detail.run) ??
+        (detail.discussion?.project ? ProjectId.make(detail.discussion.project) : null);
+      if (detailProjectId !== discussionBackLink.thread.projectId) continue;
+      const matchedLink =
+        resolveDiscussionImplementationThreads(detail.steps).find(
+          (link) => link.threadId === discussionBackLink.thread.id,
+        ) ?? null;
+      if (matchedLink === null) continue;
+      return {
+        environmentId: discussionBackLink.thread.environmentId,
+        projectId: detailProjectId,
+        runId,
+        detail,
+        link: matchedLink,
+        remembered: null,
+      };
+    }
+    if (rememberedDiscussionSource !== null) {
+      const rememberedResult = discussionRunDetails.get(rememberedDiscussionSource.runId);
+      if (rememberedResult === undefined || rememberedResult._tag === "Initial") {
+        return {
+          environmentId: rememberedDiscussionSource.environmentId,
+          projectId: rememberedDiscussionSource.projectId,
+          runId: rememberedDiscussionSource.runId,
+          detail: null,
+          link: null,
+          remembered: rememberedDiscussionSource,
+        };
+      }
+    }
+    return null;
+  })();
+  const canUpdateSourceDiscussion = useAtomValue(
+    resolvedDiscussionBackLink !== null
+      ? serverEnvironment.updateDiscussion.permissionAtom(resolvedDiscussionBackLink.environmentId)
+      : EMPTY_FALSE_ATOM,
+  );
+  const [stagingDiscussionReview, setStagingDiscussionReview] = useState(false);
+  const discussionIsEnded =
+    resolvedDiscussionBackLink?.detail !== null &&
+    resolvedDiscussionBackLink?.detail !== undefined &&
+    resolvedDiscussionBackLink.detail.run.endedAt !== null;
+  const sourceDiscussionTitle = resolvedDiscussionBackLink
+    ? resolvedDiscussionBackLink.detail !== null
+      ? discussionDisplayTitle(
+          resolveDiscussionPublicTitle({
+            mode: resolvedDiscussionBackLink.detail.discussion?.mode ?? "chat",
+            runTitle: resolvedDiscussionBackLink.detail.run.title,
+            publicTurns: resolvedDiscussionBackLink.detail.discussion
+              ? collectDiscussionPublicTurns(
+                  discussionTimeline(
+                    resolvedDiscussionBackLink.detail.discussion,
+                    resolvedDiscussionBackLink.detail.steps,
+                  ),
+                )
+              : [],
+            fallbackTitle: gt`Discussion`,
+          }),
+        ) || gt`Discussion`
+      : discussionDisplayTitle(resolvedDiscussionBackLink.remembered.title) || gt`Discussion`
+    : null;
+
+  const handleOpenSourceDiscussion = async () => {
+    if (!resolvedDiscussionBackLink || !discussionBackLink) return;
+    await openProjectDiscussion({
+      router,
+      handleNewThread: discussionBackLink.handleNewThread,
+      projectRef: scopeProjectRef(
+        resolvedDiscussionBackLink.environmentId,
+        resolvedDiscussionBackLink.projectId,
+      ),
+      runId: resolvedDiscussionBackLink.runId,
+    });
+  };
+  const handleOpenSourceDiscussionStable = useStableCallback(handleOpenSourceDiscussion);
+
+  const handleReviewInDiscussion = async () => {
+    if (!resolvedDiscussionBackLink || !discussionBackLink || stagingDiscussionReview) return;
+    setStagingDiscussionReview(true);
+    await stageDiscussionReviewAndOpen({
+      environmentId: resolvedDiscussionBackLink.environmentId,
+      runId: resolvedDiscussionBackLink.runId,
+      threadId: discussionBackLink.thread.id,
+      discussionEnded: discussionIsEnded,
+      dirty: discussionBackLink.hasWorkingTreeChanges,
+      implementerLabel:
+        resolvedDiscussionBackLink.link?.label ?? rememberedDiscussionSource?.label ?? null,
+      branch: discussionBackLink.thread.branch,
+      projectId: resolvedDiscussionBackLink.projectId,
+      router,
+      handleNewThread: discussionBackLink.handleNewThread,
+    });
+    setStagingDiscussionReview(false);
+  };
+  const handleReviewInDiscussionStable = useStableCallback(handleReviewInDiscussion);
   const retryEnvironment = useAtomCommand(environmentCatalog.retryNow, { reportFailure: false });
   const setEnvironmentEnabled = useAtomCommand(environmentCatalog.setEnabled, {
     reportFailure: false,
@@ -294,6 +493,48 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
       });
     }
     if (autoBalanceUpdateBanner) items.push(autoBalanceUpdateBanner);
+    if (
+      resolvedDiscussionBackLink !== null &&
+      discussionBackLink !== null &&
+      sourceDiscussionTitle !== null
+    ) {
+      const canReviewNow = !discussionIsEnded || canUpdateSourceDiscussion;
+      items.push({
+        id: `discussion-source:${resolvedDiscussionBackLink.environmentId}:${resolvedDiscussionBackLink.runId}:${discussionBackLink.thread.id}`,
+        variant: "default",
+        group: "attention",
+        icon: <MessagesSquareIcon />,
+        title: discussionBackLink.isWorking
+          ? gt`From: ${{ title: sourceDiscussionTitle }}`
+          : gt({ context: "implementation thread ready for review" })`Ready`,
+        ...(!discussionBackLink.isWorking ? { description: sourceDiscussionTitle } : {}),
+        actions: discussionBackLink.isWorking ? (
+          <Button size="xs" variant="ghost" onClick={() => void handleOpenSourceDiscussionStable()}>
+            <T context="verb, opens the source discussion">Open</T>
+          </Button>
+        ) : (
+          <>
+            {canReviewNow ? (
+              <Button
+                size="xs"
+                variant="default"
+                disabled={stagingDiscussionReview || !canUpdateSourceDiscussion}
+                onClick={() => void handleReviewInDiscussionStable()}
+              >
+                {discussionIsEnded ? <T>Reopen & review</T> : <T>Review in discussion</T>}
+              </Button>
+            ) : null}
+            <Button
+              size="xs"
+              variant="ghost"
+              onClick={() => void handleOpenSourceDiscussionStable()}
+            >
+              <T context="verb, opens the source discussion">Open</T>
+            </Button>
+          </>
+        ),
+      });
+    }
     return items;
   })() as ComposerBannerStackItem[];
 }
