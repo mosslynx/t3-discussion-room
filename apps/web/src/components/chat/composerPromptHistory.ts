@@ -1,5 +1,6 @@
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
 import {
+  DiscussionContextRecord,
   EnvironmentContextRecord,
   type OrchestrationMessageContext,
   ThreadContextRecord,
@@ -21,6 +22,7 @@ const TRAILING_LEGACY_CONTEXT =
   /\n*<(terminal_context|element_context|preview_annotation)>\n([\s\S]*?)\n<\/\1>\s*$/;
 
 const isThreadContextRecord = Schema.is(ThreadContextRecord);
+const isDiscussionContextRecord = Schema.is(DiscussionContextRecord);
 const isEnvironmentContextRecord = Schema.is(EnvironmentContextRecord);
 
 type ComposerPromptHistoryMessage = Parameters<typeof resolveUserMessagePresentation>[0] & {
@@ -28,13 +30,17 @@ type ComposerPromptHistoryMessage = Parameters<typeof resolveUserMessagePresenta
   readonly context?: OrchestrationMessageContext | undefined;
 };
 
-/** Thread and machine mentions; the draft holds these records, so recall can restore their chips. */
+/** Thread, discussion, and machine mentions; the draft holds these records, so recall can restore their chips. */
 export interface ComposerPromptHistoryMentions {
   readonly threadContexts: ReadonlyArray<ThreadContextRecord>;
+  readonly discussionContexts?: ReadonlyArray<DiscussionContextRecord>;
   readonly environmentContexts: ReadonlyArray<EnvironmentContextRecord>;
 }
 
-const NO_MENTIONS: ComposerPromptHistoryMentions = { threadContexts: [], environmentContexts: [] };
+const NO_MENTIONS: ComposerPromptHistoryMentions = {
+  threadContexts: [],
+  environmentContexts: [],
+};
 
 interface ComposerPromptHistoryEntry {
   readonly id: string;
@@ -162,13 +168,16 @@ export function recallComposerMessage(
 ): Pick<ComposerPromptHistoryEntry, "prompt" | "mentions"> {
   const records = message.context?.records ?? [];
   const threadRecords = records.filter(isThreadContextRecord);
+  const discussionRecords = records.filter(isDiscussionContextRecord);
   const environmentRecords = records.filter(isEnvironmentContextRecord);
   const prompt = restoreTrailingTokenSpace(
     replaceComposerContextReferences(
       recallableComposerPrompt(
         message.text,
         new Set([
-          ...[...threadRecords, ...environmentRecords].map((record) => record.contextId),
+          ...[...threadRecords, ...discussionRecords, ...environmentRecords].map(
+            (record) => record.contextId,
+          ),
           ...attachmentChips.keys(),
         ]),
       ),
@@ -180,10 +189,14 @@ export function recallComposerMessage(
   const referenced = new Set<string>(
     collectComposerContextReferences(prompt).map((reference) => reference.contextId),
   );
+  const referencedDiscussions = discussionRecords.filter((record) =>
+    referenced.has(record.contextId),
+  );
   return {
     prompt,
     mentions: {
       threadContexts: threadRecords.filter((record) => referenced.has(record.contextId)),
+      ...(referencedDiscussions.length > 0 ? { discussionContexts: referencedDiscussions } : {}),
       environmentContexts: environmentRecords.filter((record) => referenced.has(record.contextId)),
     },
   };

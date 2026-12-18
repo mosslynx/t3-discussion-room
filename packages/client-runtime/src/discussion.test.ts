@@ -939,8 +939,18 @@ describe("client-runtime discussion logic", () => {
         isPinned: false,
         canUpdate: true,
         confirmsDelete: true,
+        hasPath: true,
       }).map((item) => item.id),
-    ).toEqual(["open-discussion", "open-run", "pin", "rename", "archive", "delete"]);
+    ).toEqual([
+      "open-discussion",
+      "open-run",
+      "pin",
+      "rename",
+      "copy-link",
+      "copy",
+      "archive",
+      "delete",
+    ]);
     expect(
       buildSidebarDiscussionMenuItems({
         status: "ended",
@@ -948,7 +958,7 @@ describe("client-runtime discussion logic", () => {
         canUpdate: true,
         confirmsDelete: true,
       }).map((item) => item.id),
-    ).toEqual(["open-discussion", "open-run", "rename", "reopen", "delete"]);
+    ).toEqual(["open-discussion", "open-run", "rename", "copy-link", "copy", "reopen", "delete"]);
     expect(
       buildSidebarDiscussionMenuItems({
         status: "ended",
@@ -961,6 +971,12 @@ describe("client-runtime discussion logic", () => {
       { id: "open-discussion", label: "Open discussion" },
       { id: "open-run", label: "Open run" },
       { id: "rename", label: "Rename…", separatorBefore: true },
+      { id: "copy-link", label: "Copy link", separatorBefore: true },
+      {
+        id: "copy",
+        label: "Copy other",
+        children: [{ id: "copy-id", label: "Discussion ID" }],
+      },
       { id: "delete", label: "Delete…", destructive: true, separatorBefore: true },
     ]);
     expect(
@@ -971,10 +987,20 @@ describe("client-runtime discussion logic", () => {
         confirmsDelete: false,
         canReopen: false,
         fromSearch: true,
+        hasPath: true,
       }),
     ).toEqual([
       { id: "open-discussion", label: "Open discussion" },
       { id: "open-run", label: "Open run" },
+      { id: "copy-link", label: "Copy link", separatorBefore: true },
+      {
+        id: "copy",
+        label: "Copy other",
+        children: [
+          { id: "copy-path", label: "Path" },
+          { id: "copy-id", label: "Discussion ID" },
+        ],
+      },
       { id: "delete", label: "Delete", destructive: true, separatorBefore: true },
     ]);
 

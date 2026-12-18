@@ -1,6 +1,8 @@
 import { useAtomValue } from "@effect/atom-react";
 import { Link, useRouter } from "@tanstack/react-router";
+import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { discussionChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -19,6 +21,10 @@ import {
   ArchiveRestoreIcon,
   ArrowUpRightIcon,
   ChevronDownIcon,
+  CopyIcon,
+  FolderIcon,
+  HashIcon,
+  LinkIcon,
   PencilIcon,
   PinIcon,
   PinOffIcon,
@@ -30,8 +36,12 @@ import {
 import { useRef, useState } from "react";
 import { createPortal, flushSync } from "react-dom";
 
+import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { useClientSettings } from "../../hooks/useSettings";
+import { configuredHostedAppUrl } from "../../hostedPairing";
+import { copyThreadReference } from "../../lib/copyThreadReference";
 import { readLocalApi } from "../../localApi";
+import { useProject } from "../../state/entities";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -42,7 +52,17 @@ import {
   useClaimDiscussionSidebarSlot,
   useDiscussionSidebarSlot,
 } from "../sidebar/discussionSidebarSlot";
-import { Menu, MenuItem, MenuPopup, MenuTrigger, MenuSeparator, MenuShortcut } from "../ui/menu";
+import {
+  Menu,
+  MenuItem,
+  MenuPopup,
+  MenuSeparator,
+  MenuShortcut,
+  MenuSub,
+  MenuSubPopup,
+  MenuSubTrigger,
+  MenuTrigger,
+} from "../ui/menu";
 import { useSidebarMobile } from "../ui/sidebar";
 import { toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -73,6 +93,28 @@ export function DiscussionTitle({
   const router = useRouter();
   const discussionSidebarSlot = useDiscussionSidebarSlot();
   const confirmThreadDelete = useClientSettings((s) => s.confirmThreadDelete);
+  const projectRecord = useProject(scopeProjectRef(environmentId, project));
+  const workspacePath = projectRecord?.workspaceRoot ?? null;
+  const { copyToClipboard: copyPathToClipboard } = useCopyToClipboard<{ path: string }>({
+    onError: (error) => {
+      toastManager.add({
+        type: "error",
+        title: gt`Failed to copy path`,
+        description: thrownErrorMessage(error, m) ?? gt`An error occurred.`,
+      });
+    },
+  });
+  const { copyToClipboard: copyDiscussionIdToClipboard } = useCopyToClipboard<{
+    discussionId: string;
+  }>({
+    onError: (error) => {
+      toastManager.add({
+        type: "error",
+        title: gt`Failed to copy discussion ID`,
+        description: thrownErrorMessage(error, m) ?? gt`An error occurred.`,
+      });
+    },
+  });
   const canUpdate = useAtomValue(serverEnvironment.updateDiscussion.permissionAtom(environmentId));
   const updateDiscussion = useAtomCommand(serverEnvironment.updateDiscussion, {
     reportFailure: false,
@@ -307,10 +349,51 @@ export function DiscussionTitle({
           </MenuItem>
         ) : null}
         {runId ? (
-          <MenuItem render={<Link to="/workflows" search={{ env: environmentId, run: runId }} />}>
-            <ArrowUpRightIcon />
-            <T>Open run</T>
-          </MenuItem>
+          <>
+            <MenuItem render={<Link to="/workflows" search={{ env: environmentId, run: runId }} />}>
+              <ArrowUpRightIcon />
+              <T>Open run</T>
+            </MenuItem>
+            <MenuSeparator />
+            <MenuItem
+              onClick={() =>
+                void copyThreadReference(
+                  discussionChipCopyTarget(
+                    { environmentId, runId },
+                    activeRun?.title ?? title,
+                    configuredHostedAppUrl(),
+                    m,
+                  ),
+                  { notifySuccess: true },
+                )
+              }
+            >
+              <LinkIcon />
+              <T>Copy link</T>
+            </MenuItem>
+            <MenuSub>
+              <MenuSubTrigger>
+                <CopyIcon />
+                <T context="submenu of other things to copy">Copy other</T>
+              </MenuSubTrigger>
+              <MenuSubPopup>
+                {workspacePath ? (
+                  <MenuItem
+                    onClick={() => copyPathToClipboard(workspacePath, { path: workspacePath })}
+                  >
+                    <FolderIcon />
+                    <T context="copy the file path">Path</T>
+                  </MenuItem>
+                ) : null}
+                <MenuItem
+                  onClick={() => copyDiscussionIdToClipboard(runId, { discussionId: runId })}
+                >
+                  <HashIcon />
+                  <T>Discussion ID</T>
+                </MenuItem>
+              </MenuSubPopup>
+            </MenuSub>
+          </>
         ) : null}
         {canUpdate && activeRun ? (
           <>

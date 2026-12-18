@@ -153,7 +153,16 @@ describe("visibleArchivedSidebarDiscussions", () => {
 });
 
 describe("buildSidebarDiscussionMenuItems", () => {
-  it("returns only navigation items when updates are not permitted", () => {
+  const copyGroup = [
+    { id: "copy-link", label: "Copy link", separatorBefore: true },
+    {
+      id: "copy",
+      label: "Copy other",
+      children: [{ id: "copy-id", label: "Discussion ID" }],
+    },
+  ];
+
+  it("returns navigation and read-only copy items when updates are not permitted", () => {
     expect(
       buildSidebarDiscussionMenuItems({
         status: "waiting",
@@ -164,6 +173,7 @@ describe("buildSidebarDiscussionMenuItems", () => {
     ).toEqual([
       { id: "open-discussion", label: "Open discussion" },
       { id: "open-run", label: "Open run" },
+      ...copyGroup,
     ]);
   });
 
@@ -174,12 +184,22 @@ describe("buildSidebarDiscussionMenuItems", () => {
         isPinned: false,
         canUpdate: true,
         confirmsDelete: true,
+        hasPath: true,
       }),
     ).toEqual([
       { id: "open-discussion", label: "Open discussion" },
       { id: "open-run", label: "Open run" },
       { id: "pin", label: "Pin", separatorBefore: true },
       { id: "rename", label: "Rename…" },
+      { id: "copy-link", label: "Copy link", separatorBefore: true },
+      {
+        id: "copy",
+        label: "Copy other",
+        children: [
+          { id: "copy-path", label: "Path" },
+          { id: "copy-id", label: "Discussion ID" },
+        ],
+      },
       { id: "archive", label: "Archive", separatorBefore: true },
       { id: "delete", label: "Delete…", destructive: true },
     ]);
@@ -196,6 +216,7 @@ describe("buildSidebarDiscussionMenuItems", () => {
       { id: "open-run", label: "Open run" },
       { id: "unpin", label: "Unpin", separatorBefore: true },
       { id: "rename", label: "Rename…" },
+      ...copyGroup,
       { id: "archive", label: "Archive", separatorBefore: true },
       { id: "delete", label: "Delete", destructive: true },
     ]);
@@ -212,6 +233,7 @@ describe("buildSidebarDiscussionMenuItems", () => {
       { id: "open-run", label: "Open run" },
       { id: "pin", label: "Pin", separatorBefore: true },
       { id: "rename", label: "Rename…" },
+      ...copyGroup,
       { id: "unarchive", label: "Unarchive", separatorBefore: true },
       { id: "delete", label: "Delete", destructive: true },
     ]);
@@ -227,6 +249,7 @@ describe("buildSidebarDiscussionMenuItems", () => {
       { id: "open-discussion", label: "Open discussion" },
       { id: "open-run", label: "Open run" },
       { id: "rename", label: "Rename…", separatorBefore: true },
+      ...copyGroup,
       { id: "reopen", label: "Reopen", separatorBefore: true },
       { id: "delete", label: "Delete…", destructive: true },
     ]);
@@ -245,6 +268,7 @@ describe("buildSidebarDiscussionMenuItems", () => {
       { id: "open-discussion", label: "Open discussion" },
       { id: "open-run", label: "Open run" },
       { id: "pin", label: "Pin", separatorBefore: true },
+      ...copyGroup,
       { id: "archive", label: "Archive", separatorBefore: true },
       { id: "delete", label: "Delete…", destructive: true },
     ]);
@@ -260,6 +284,7 @@ describe("buildSidebarDiscussionMenuItems", () => {
     ).toEqual([
       { id: "open-discussion", label: "Open discussion" },
       { id: "open-run", label: "Open run" },
+      ...copyGroup,
       { id: "reopen", label: "Reopen", separatorBefore: true },
       { id: "delete", label: "Delete", destructive: true },
     ]);

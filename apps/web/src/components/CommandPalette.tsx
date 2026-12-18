@@ -633,12 +633,35 @@ function OpenCommandPaletteDialog(props: {
   const canShareActiveThreadWithGuest = useAtomValue(
     canShareWithGuestAtom(activeThread?.environmentId ?? ("" as EnvironmentId)),
   );
+  const activeCopyDiscussionEnvironmentId = activeCopyThreadOrDraft?.environmentId ?? null;
+  const activeCopyDiscussionItem =
+    currentDiscussionRunId !== null
+      ? (discussions.find(
+          (item) =>
+            item.run.runId === currentDiscussionRunId &&
+            (activeCopyDiscussionEnvironmentId === null ||
+              item.environmentId === activeCopyDiscussionEnvironmentId),
+        ) ?? null)
+      : null;
+  const activeCopyDiscussionTarget =
+    currentDiscussionRunId !== null &&
+    (activeCopyDiscussionItem?.environmentId ?? activeCopyDiscussionEnvironmentId) !== null
+      ? {
+          environmentId: (activeCopyDiscussionItem?.environmentId ??
+            activeCopyDiscussionEnvironmentId)!,
+          runId: currentDiscussionRunId,
+          title: activeCopyDiscussionItem?.run.title ?? "",
+        }
+      : null;
   const activeThreadReferenceCopyTarget = useActiveCopyReferenceTarget({
-    panelRef: isDiscussionOpen ? null : referencePanelRef,
+    panelRef: referencePanelRef,
+    ignoreThreadSurfaces: isDiscussionOpen,
     fallbackEnvironmentId: pathname === "/issues" ? issuesPanelEnvironmentId : null,
     workspaceRoot: isDiscussionOpen
       ? (activeCopyProject?.workspaceRoot ?? null)
       : (activeCopyThreadOrDraft?.worktreePath ?? activeCopyProject?.workspaceRoot ?? null),
+    discussion:
+      pathname === "/pull-requests" || pathname === "/issues" ? null : activeCopyDiscussionTarget,
     thread:
       pathname === "/pull-requests" || pathname === "/issues" || isDiscussionOpen || !activeThread
         ? null
@@ -654,21 +677,31 @@ function OpenCommandPaletteDialog(props: {
     if (activeThreadReferenceCopyTarget === null) return;
     await copyActiveReference(activeThreadReferenceCopyTarget, { notifySuccess: true });
   };
-  // The thread menu's Copy link, kept findable when the context-sensitive row copies something else.
+  // The thread or discussion menu's Copy link, kept findable when the context-sensitive row copies something else.
   const activeThreadLinkCopyTarget =
-    activeThread && !isDiscussionOpen
+    isDiscussionOpen && activeCopyDiscussionTarget !== null
       ? resolveActiveReferenceCopyTarget(
           {
             activeSurface: null,
-            thread: {
-              threadRef: scopeThreadRef(activeThread.environmentId, activeThread.id),
-              title: activeThread.title,
-            },
+            discussion: activeCopyDiscussionTarget,
+            thread: null,
             hostedAppUrl: configuredHostedAppUrl(),
           },
           messages,
         )
-      : null;
+      : activeThread && !isDiscussionOpen
+        ? resolveActiveReferenceCopyTarget(
+            {
+              activeSurface: null,
+              thread: {
+                threadRef: scopeThreadRef(activeThread.environmentId, activeThread.id),
+                title: activeThread.title,
+              },
+              hostedAppUrl: configuredHostedAppUrl(),
+            },
+            messages,
+          )
+        : null;
   // Exclude subagents, delegated tasks, side chats, workflow steps, and departed copies so opening a project lands on a top-level thread.
   const threads = filterSearchableThreads(useVisibleThreadShells());
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
@@ -3539,7 +3572,7 @@ function OpenCommandPaletteDialog(props: {
     if (command === "thread.copyReference") {
       event.preventDefault();
       event.stopPropagation();
-      if (isDiscussionOpen || activeThreadReferenceCopyTarget === null) return;
+      if (activeThreadReferenceCopyTarget === null) return;
       setOpen(false);
       void copyActiveThreadReference();
       return;

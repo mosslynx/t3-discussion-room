@@ -1,4 +1,5 @@
 import { ChatAttachmentId, ComposerContextId, EnvironmentId } from "@t3tools/contracts";
+import { discussionContextRecord } from "@t3tools/shared/composerContextReferences";
 import { describe, expect, it } from "vite-plus/test";
 
 import { composerFileNeedsReattach } from "~/composerDraftStore";
@@ -93,6 +94,21 @@ describe("composerContextRecordsFromDraft", () => {
       kind: "file",
       contextId: fileContextId,
       attachmentId: fileId,
+    });
+  });
+
+  it("indexes attached discussion context records by context id", () => {
+    const discussion = discussionContextRecord(
+      { environmentId: EnvironmentId.make("env-1"), runId: "run-9" },
+      "Cache invalidation",
+    );
+    const draftRecords = composerContextRecordsFromDraft({
+      terminalContexts: [],
+      discussionContexts: [discussion],
+    });
+    expect(draftRecords.get(discussion.contextId)).toEqual({
+      kind: "discussion",
+      record: discussion,
     });
   });
 });

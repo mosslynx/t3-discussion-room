@@ -1,4 +1,8 @@
-import type { EnvironmentId, ThreadContextRecord } from "@t3tools/contracts";
+import type {
+  DiscussionContextRecord,
+  EnvironmentId,
+  ThreadContextRecord,
+} from "@t3tools/contracts";
 import { mSource, msg } from "gt-react";
 import type { MessageResolver } from "../../i18n/messages";
 import { collectInlineContextIds } from "../../lib/composerContextReferences";
@@ -22,6 +26,7 @@ export function composerDraftContentChanged(
     before.previewAnnotations !== after.previewAnnotations ||
     before.reviewComments !== after.reviewComments ||
     before.threadContexts !== after.threadContexts ||
+    before.discussionContexts !== after.discussionContexts ||
     before.environmentContexts !== after.environmentContexts ||
     before.replyTo !== after.replyTo
   );
@@ -35,6 +40,15 @@ export function referencedThreadContexts(draft: {
   if (draft.threadContexts.length === 0) return [];
   const referenced = new Set(collectInlineContextIds(draft.prompt));
   return draft.threadContexts.filter((record) => referenced.has(record.contextId));
+}
+
+export function referencedDiscussionContexts(draft: {
+  readonly prompt: string;
+  readonly discussionContexts: ReadonlyArray<DiscussionContextRecord>;
+}): ReadonlyArray<DiscussionContextRecord> {
+  if (draft.discussionContexts.length === 0) return [];
+  const referenced = new Set(collectInlineContextIds(draft.prompt));
+  return draft.discussionContexts.filter((record) => referenced.has(record.contextId));
 }
 
 interface ThreadReaders {

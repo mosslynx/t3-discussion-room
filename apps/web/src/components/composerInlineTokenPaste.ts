@@ -11,15 +11,22 @@ import {
 } from "@t3tools/shared/composerContextClipboard";
 import {
   collectComposerContextReferences,
+  discussionLinkContextReferences,
   formatComposerContextReference,
   replaceComposerContextReferences,
   threadLinkContextReferences,
 } from "@t3tools/shared/composerContextReferences";
 
+import { configuredHostedAppUrl } from "~/hostedPairing";
 import { restorePastedMarkdownLinks } from "~/markdown-clipboard";
 import { readThreadShell } from "~/state/entities";
 
 const threadTitle = (ref: ScopedThreadRef) => readThreadShell(ref)?.title;
+const discussionTitle = () => undefined;
+const discussionLinkOrigins = (): ReadonlyArray<string> =>
+  typeof window === "undefined"
+    ? [configuredHostedAppUrl()]
+    : [window.location.origin, configuredHostedAppUrl()];
 
 // Matches ProseMirror's default clipboard parser, which a custom handlePaste bypasses. A leading
 // BOM is not content, and kept it would stop a first-line fence from opening a code block.
@@ -42,15 +49,26 @@ export function readPastedComposerClipboard(
     decodeComposerContextFragment(clipboardData.getData(COMPOSER_CONTEXT_CLIPBOARD_MIME)) ??
     decodeComposerContextClipboardHtml(html);
   const threads = threadLinkContextReferences(text, copied?.records ?? [], threadTitle);
+  const discussions = discussionLinkContextReferences(
+    threads.text,
+    copied?.records ?? [],
+    discussionTitle,
+    undefined,
+    discussionLinkOrigins(),
+  );
   const source =
     copied?.source ??
-    (threads.records[0] ? { environmentId: threads.records[0].environmentId } : null);
+    (threads.records[0]
+      ? { environmentId: threads.records[0].environmentId }
+      : discussions.records[0]
+        ? { environmentId: discussions.records[0].environmentId }
+        : null);
   if (source === null) return { text, context: null };
   const pastedIds = new Set<string>(
-    collectComposerContextReferences(threads.text).map((occurrence) => occurrence.contextId),
+    collectComposerContextReferences(discussions.text).map((occurrence) => occurrence.contextId),
   );
   const records = new Map<string, ComposerContextRecord>();
-  for (const record of [...(copied?.records ?? []), ...threads.records]) {
+  for (const record of [...(copied?.records ?? []), ...threads.records, ...discussions.records]) {
     if (
       record.kind === "preview-annotation" &&
       !("payload" in record) &&
@@ -94,8 +112,18 @@ export function importPastedComposerText(
         })
       : occurrence.source;
   });
-  // A thread the import refused, on a machine this agent cannot read, stays the link it was.
-  return threadLinkContextReferences(text, fragment?.records ?? [], threadTitle, (record) =>
-    nextId(record.contextId),
+  // A thread or discussion the import refused stays the link it was.
+  const withThreads = threadLinkContextReferences(
+    text,
+    fragment?.records ?? [],
+    threadTitle,
+    (record) => nextId(record.contextId),
+  ).text;
+  return discussionLinkContextReferences(
+    withThreads,
+    fragment?.records ?? [],
+    discussionTitle,
+    (record) => nextId(record.contextId),
+    discussionLinkOrigins(),
   ).text;
 }

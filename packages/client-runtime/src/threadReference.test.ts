@@ -3,10 +3,13 @@ import {
   decodeComposerContextFragment,
   encodeComposerContextFragment,
 } from "@t3tools/shared/composerContextClipboard";
-import { threadLinkContextReferences } from "@t3tools/shared/composerContextReferences";
+import {
+  discussionLinkContextReferences,
+  threadLinkContextReferences,
+} from "@t3tools/shared/composerContextReferences";
 import { describe, expect, it } from "vite-plus/test";
 
-import { resolveThreadReferenceCopyTarget } from "./threadReference.ts";
+import { discussionChipCopyTarget, resolveThreadReferenceCopyTarget } from "./threadReference.ts";
 
 const thread = {
   threadRef: { environmentId: EnvironmentId.make("env-1"), threadId: ThreadId.make("thread-1") },
@@ -67,5 +70,37 @@ describe("resolveThreadReferenceCopyTarget", () => {
       text: `[Fix the login flow](t3-context://v1/thread/${pasted!.records[0]!.contextId})`,
       records: pasted!.records,
     });
+  });
+
+  it("copies a discussion chip that pastes back as the same discussion on its machine", () => {
+    const target = discussionChipCopyTarget(
+      { environmentId: EnvironmentId.make("env-1"), runId: "run-1" },
+      "API design debate",
+    );
+    expect(target).toMatchObject({
+      kind: "discussion",
+      value: "https://app.t3.codes/discussions/env-1/run-1",
+      description: "API design debate",
+      successTitle: "Discussion copied",
+    });
+    const pasted = decodeComposerContextFragment(encodeComposerContextFragment(target.fragment!));
+    expect(pasted).toEqual({
+      version: 1,
+      source: { environmentId: "env-1" },
+      records: [
+        expect.objectContaining({
+          kind: "discussion",
+          environmentId: "env-1",
+          runId: "run-1",
+          title: "API design debate",
+        }),
+      ],
+    });
+    expect(discussionLinkContextReferences(target.value, pasted!.records, () => undefined)).toEqual(
+      {
+        text: `[API design debate](t3-context://v1/discussion/${pasted!.records[0]!.contextId})`,
+        records: pasted!.records,
+      },
+    );
   });
 });

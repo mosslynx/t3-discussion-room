@@ -95,10 +95,15 @@ import React, {
 import { parseAssistantCitationHref } from "@t3tools/shared/assistantCitations";
 import { parseComposerContextHref } from "@t3tools/shared/composerContextReferences";
 import { parseThreadLinkHref } from "@t3tools/shared/threadLinks";
+import {
+  formatHostedDiscussionLink,
+  parseDiscussionLinkHref,
+} from "@t3tools/shared/discussionLinks";
 import { parseWorkflowRunHref } from "@t3tools/shared/workflowRunLinks";
 import { Link } from "@tanstack/react-router";
 import { AssistantCitationEmbed } from "./chat/AssistantCitationChip";
 import { MarkdownThreadLink } from "./chat/MarkdownThreadLink";
+import { DiscussionContextChip } from "./DiscussionContextChip";
 import { configuredHostedAppUrl } from "../hostedPairing";
 import { artifactTemplateFromHastProperties } from "@t3tools/shared/codexArtifactTemplates";
 import {
@@ -464,10 +469,18 @@ const parseChatThreadLinkHref = (href: string, environmentId: EnvironmentId | nu
     ...(environmentId ? [readPreparedConnection(environmentId)?.httpBaseUrl ?? ""] : []),
   ]);
 
+const parseChatDiscussionLinkHref = (href: string, environmentId: EnvironmentId | null) =>
+  parseDiscussionLinkHref(href, [
+    window.location.origin,
+    configuredHostedAppUrl(),
+    ...(environmentId ? [readPreparedConnection(environmentId)?.httpBaseUrl ?? ""] : []),
+  ]);
+
 function markdownUrlTransform(href: string) {
   if (parseAssistantCitationHref(href)) return href;
   if (parseComposerContextHref(href)) return href;
   if (parseThreadLinkHref(href)) return href;
+  if (parseDiscussionLinkHref(href)) return href;
   if (isWindowsDrivePathHref(href)) return href;
   if (isLocalEditorFileHref(href)) return href;
   if (parseMarkdownSandboxFileLink(href)) return href;
@@ -1497,6 +1510,23 @@ const CHAT_MARKDOWN_COMPONENTS = {
     const trailing = after !== undefined && CITATION_ENDS_BLOCK.test(text.slice(after));
     if (citation) {
       return <AssistantCitationEmbed citation={citation} leading={leading} trailing={trailing} />;
+    }
+    const discussionLink = href ? parseChatDiscussionLinkHref(href, environmentId) : null;
+    if (discussionLink) {
+      const written = hastPlainTextDeep(node);
+      const label =
+        written && parseChatDiscussionLinkHref(written, environmentId) === null ? written : null;
+      const title = label ?? gt`Discussion`;
+      return (
+        <DiscussionContextChip
+          record={{
+            environmentId: discussionLink.environmentId,
+            runId: discussionLink.runId,
+            title,
+          }}
+          copyMarkdown={formatHostedDiscussionLink(discussionLink, title, configuredHostedAppUrl())}
+        />
+      );
     }
     const threadLink = href ? parseChatThreadLinkHref(href, environmentId) : null;
     if (threadLink) {

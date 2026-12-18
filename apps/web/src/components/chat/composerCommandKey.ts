@@ -19,7 +19,11 @@ import {
 } from "../../composer-logic";
 import type { ComposerPromptTokenOptions } from "../../composer-editor-mentions";
 import { promptSuggestionToAccept } from "./usePromptSuggestion";
-import { type EnvironmentContextRecord, type ThreadContextRecord } from "@t3tools/contracts";
+import {
+  type DiscussionContextRecord,
+  type EnvironmentContextRecord,
+  type ThreadContextRecord,
+} from "@t3tools/contracts";
 import { composerTargetKey } from "../../composerDraftStore";
 import {
   type ComposerListEdit,
@@ -67,6 +71,10 @@ export function composerCommandKeyHandler(input: {
   readonly setComposerDraftThreadContexts: (
     target: ChatComposerProps["composerDraftTarget"],
     records: ReadonlyArray<ThreadContextRecord>,
+  ) => void;
+  readonly setComposerDraftDiscussionContexts?: (
+    target: ChatComposerProps["composerDraftTarget"],
+    records: ReadonlyArray<DiscussionContextRecord>,
   ) => void;
   readonly setComposerDraftEnvironmentContexts: (
     target: ChatComposerProps["composerDraftTarget"],
@@ -118,6 +126,7 @@ export function composerCommandKeyHandler(input: {
     activeComposerMenuItemRef,
     setComposerDraftPrompt,
     setComposerDraftThreadContexts,
+    setComposerDraftDiscussionContexts,
     setComposerDraftEnvironmentContexts,
     setComposerCursor,
     setComposerTrigger,
@@ -146,6 +155,7 @@ export function composerCommandKeyHandler(input: {
     promptRef.current = nextPrompt;
     setComposerDraftPrompt(composerDraftTarget, nextPrompt);
     setComposerDraftThreadContexts(composerDraftTarget, mentions.threadContexts);
+    setComposerDraftDiscussionContexts?.(composerDraftTarget, mentions.discussionContexts ?? []);
     setComposerDraftEnvironmentContexts(composerDraftTarget, mentions.environmentContexts);
     setComposerCursor(
       collapseExpandedComposerCursor(nextPrompt, nextPrompt.length, false, promptTokenOptions),

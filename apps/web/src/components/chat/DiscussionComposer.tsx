@@ -61,7 +61,11 @@ import {
   snapshotComposerSend,
 } from "../ChatView.logic";
 import { prepareTurnAttachments, resolveMultipleModelTargets } from "./chatViewSend";
-import { composerDraftContentChanged, referencedThreadContexts } from "./composerSend.logic";
+import {
+  composerDraftContentChanged,
+  referencedDiscussionContexts,
+  referencedThreadContexts,
+} from "./composerSend.logic";
 import type { ChatComposerHandle, ChatComposerProps } from "./ChatComposer";
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
 import {
@@ -959,6 +963,7 @@ export function DiscussionComposer({
     currentDraft.previewAnnotations.length > 0 ||
     currentDraft.reviewComments.length > 0 ||
     currentDraft.threadContexts.length > 0 ||
+    currentDraft.discussionContexts.length > 0 ||
     currentDraft.environmentContexts.length > 0 ||
     currentDraft.replyTo !== null ||
     shares.length > 0;
@@ -1012,7 +1017,9 @@ export function DiscussionComposer({
     ? gt`Choose speakers within the audience.`
     : unsupported.length && effectiveResponse !== "share"
       ? gt`Skill unavailable for ${{ members: unsupported.join(", ") }}`
-      : referencedThreadContexts(currentDraft).length || currentDraft.environmentContexts.length
+      : referencedThreadContexts(currentDraft).length ||
+          referencedDiscussionContexts(currentDraft).length ||
+          currentDraft.environmentContexts.length
         ? gt`Share selected text instead of linking another thread.`
         : discussionUnsupportedSlashCommand({
               question,

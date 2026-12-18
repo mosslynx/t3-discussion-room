@@ -5,6 +5,7 @@ import {
   type SidebarDiscussionItem,
   type SidebarDiscussionMenuId,
 } from "@t3tools/client-runtime/discussion";
+import { discussionChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
 import { isDiscussionPinned } from "@t3tools/contracts";
 import type { MenuAction } from "@react-native-menu/menu";
 import { useGT, useMessages } from "gt-react-native";
@@ -13,12 +14,19 @@ import { Pressable, View } from "react-native";
 import { RelativeTime } from "../../components/RelativeTime";
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
+import * as Dialog from "../../components/ui/Dialog";
 import { Menu } from "../../components/ui/Menu";
 import { cn } from "../../lib/cn";
+import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
+import { copyThreadReference } from "../../lib/copyThreadReference";
 
 const MENU_ICON_BY_ID: Readonly<Record<SidebarDiscussionMenuId, Extract<AppSymbolName, string>>> = {
   "open-discussion": "bubble.left.and.bubble.right",
   "open-run": "arrow.up.right",
+  "copy-link": "link",
+  copy: "doc.on.doc",
+  "copy-id": "doc.on.doc",
+  "copy-path": "folder",
   pin: "pin",
   unpin: "pin.slash",
   rename: "pencil",
@@ -64,6 +72,7 @@ export function DiscussionRow(props: DiscussionRowProps) {
       canReopen: props.canReopen ?? true,
       confirmsDelete: true,
       fromSearch: props.fromSearch,
+      hasPath: false,
     },
     m,
   ).filter((entry) => entry.id !== "open-run");
@@ -72,6 +81,19 @@ export function DiscussionRow(props: DiscussionRowProps) {
     id: entry.id,
     title: entry.label,
     image: MENU_ICON_BY_ID[entry.id],
+    ...(entry.children?.length
+      ? {
+          subactions: entry.children.map((child) => ({
+            id: child.id,
+            title: child.label,
+            image: MENU_ICON_BY_ID[child.id],
+            attributes: {
+              destructive: child.destructive === true,
+              disabled: props.busy === true,
+            },
+          })),
+        }
+      : {}),
     attributes: {
       destructive: entry.destructive === true,
       disabled: props.busy === true,
@@ -82,6 +104,21 @@ export function DiscussionRow(props: DiscussionRowProps) {
     switch (actionId as SidebarDiscussionMenuId) {
       case "open-discussion":
         props.onPress();
+        break;
+      case "copy-link": {
+        const target = discussionChipCopyTarget(
+          { environmentId: props.item.environmentId, runId: run.runId },
+          run.title,
+          undefined,
+          m,
+        );
+        void copyThreadReference(target).then((didCopy) => {
+          if (!didCopy) Dialog.alert(target.failureTitle, gt`Try copying this discussion again.`);
+        });
+        break;
+      }
+      case "copy-id":
+        copyTextWithHaptic(run.runId, { target: "discussion-id" });
         break;
       case "pin":
       case "unpin":

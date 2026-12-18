@@ -44,6 +44,19 @@ function summarize(
     description: resolve(msg("It opens as a draft. Nothing runs until you press Send.")),
   };
   const url = new URL(appPath, window.location.origin);
+  if (url.pathname.startsWith("/discussions/")) {
+    return {
+      ok: true,
+      value: {
+        title: resolve(msg("Open this discussion")),
+        description: resolve(
+          msg("It opens in T3 Code if you're connected to the machine it runs on."),
+        ),
+        prompt: null,
+        details: [],
+      },
+    };
+  }
   if (url.pathname !== "/new") {
     const prompt = parseThreadLinkPrompt(url.search, resolve, { locale });
     if (!prompt.ok) return prompt;

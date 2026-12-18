@@ -3,6 +3,7 @@ import { useMessages, msg, plural, part } from "gt-react";
 import type { ChatComposerProps } from "./ChatComposer";
 import {
   type ComposerContextRecord,
+  type DiscussionContextRecord,
   type EnvironmentId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   type PreviewAnnotationPayload,
@@ -114,6 +115,7 @@ export function useComposerStash(input: {
   readonly composerPreviewAnnotations: ReadonlyArray<PreviewAnnotationPayload>;
   readonly composerReviewComments: ReadonlyArray<ReviewCommentContext>;
   readonly composerThreadContexts: ReadonlyArray<ThreadContextRecord>;
+  readonly composerDiscussionContexts?: ReadonlyArray<DiscussionContextRecord>;
   readonly attachmentTargetKey: string;
   readonly isComposerDraftTargetOpen: (targetKey: string) => boolean;
   readonly composerEditorRef: RefObject<ComposerPromptEditorHandle | null>;
@@ -156,6 +158,7 @@ export function useComposerStash(input: {
     composerPreviewAnnotations,
     composerReviewComments,
     composerThreadContexts,
+    composerDiscussionContexts = [],
     attachmentTargetKey,
     isComposerDraftTargetOpen,
     composerEditorRef,
@@ -185,6 +188,9 @@ export function useComposerStash(input: {
     (store) => store.clearComposerPromptAndImages,
   );
   const setComposerDraftThreadContexts = useComposerDraftStore((store) => store.setThreadContexts);
+  const setComposerDraftDiscussionContexts = useComposerDraftStore(
+    (store) => store.setDiscussionContexts,
+  );
   const setComposerDraftEnvironmentContexts = useComposerDraftStore(
     (store) => store.setEnvironmentContexts,
   );
@@ -643,6 +649,7 @@ export function useComposerStash(input: {
     const stashedRecords: ComposerContextRecord[] = [
       ...(replyTo ? [replyTo] : []),
       ...composerThreadContexts,
+      ...composerDiscussionContexts,
       ...(getComposerDraft(composerDraftTarget)?.environmentContexts ?? []),
       ...readTerminalContexts().map(terminalContextRecord),
       ...composerReviewComments.map(reviewCommentContextRecord),
@@ -789,6 +796,7 @@ export function useComposerStash(input: {
         clearComposerDraftPromptAndImages(stashTarget);
         clearComposerDraftTerminalContexts(stashTarget);
         setComposerDraftThreadContexts(stashTarget, []);
+        setComposerDraftDiscussionContexts(stashTarget, []);
         setComposerDraftEnvironmentContexts(stashTarget, []);
         setComposerDraftReplyTo(stashTarget, null);
         for (const comment of composerReviewComments) {

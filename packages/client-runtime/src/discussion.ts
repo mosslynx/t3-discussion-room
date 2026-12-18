@@ -4285,6 +4285,10 @@ export function visibleArchivedSidebarDiscussions(input: {
 export type SidebarDiscussionMenuId =
   | "open-discussion"
   | "open-run"
+  | "copy-link"
+  | "copy"
+  | "copy-id"
+  | "copy-path"
   | "pin"
   | "unpin"
   | "rename"
@@ -4300,6 +4304,7 @@ export interface SidebarDiscussionMenuState {
   readonly confirmsDelete: boolean;
   readonly canReopen?: boolean | undefined;
   readonly fromSearch?: boolean | undefined;
+  readonly hasPath?: boolean | undefined;
 }
 
 function joinMenuGroups<T extends string>(
@@ -4322,7 +4327,21 @@ export function buildSidebarDiscussionMenuItems(
     { id: "open-discussion", label: resolve(msg("Open discussion")) },
     { id: "open-run", label: resolve(msg("Open run")) },
   ];
-  if (!state.canUpdate) return navigation;
+  const copyChildren: ReadonlyArray<ContextMenuItem<SidebarDiscussionMenuId>> = [
+    ...(state.hasPath
+      ? [{ id: "copy-path" as const, label: resolve(msg({ context: "copy the file path" })`Path`) }]
+      : []),
+    { id: "copy-id" as const, label: resolve(msg("Discussion ID")) },
+  ];
+  const copy: ReadonlyArray<ContextMenuItem<SidebarDiscussionMenuId>> = [
+    { id: "copy-link", label: resolve(msg("Copy link")) },
+    {
+      id: "copy",
+      label: resolve(msg({ context: "submenu of other things to copy" })`Copy other`),
+      children: copyChildren,
+    },
+  ];
+  if (!state.canUpdate) return joinMenuGroups([navigation, copy]);
 
   const isLegacyEnded = state.status === "ended";
   const isArchived = state.status === "archived";
@@ -4375,7 +4394,7 @@ export function buildSidebarDiscussionMenuItems(
     },
   ];
 
-  return joinMenuGroups([navigation, edit, lifecycle]);
+  return joinMenuGroups([navigation, edit, copy, lifecycle]);
 }
 
 const EMPTY_FALLBACK_PROJECTS: ReadonlyArray<never> = [];

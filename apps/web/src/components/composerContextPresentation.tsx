@@ -10,6 +10,7 @@ import { ReadOnlySourcePreview } from "./files/AttachmentFilePreview";
 import type {
   ChatAttachment,
   ComposerContextId,
+  DiscussionContextRecord,
   EnvironmentContextRecord,
   EnvironmentId,
   PreviewAnnotationPayload,
@@ -55,6 +56,7 @@ import { isQueuedFileAttachment, isQueuedImageAttachment } from "./chat/queuedMe
 import { ComposerPendingTerminalContextChip } from "./chat/ComposerPendingTerminalContexts";
 import { EnvironmentContextChip } from "./EnvironmentContextChip";
 import { ThreadContextChip } from "./ThreadContextChip";
+import { DiscussionContextChip } from "./DiscussionContextChip";
 import { useLinkedEnvironments } from "~/state/peerLinks";
 import {
   createContextPresentationRegistry,
@@ -98,6 +100,7 @@ export type ComposerDraftContextRecord =
       contextId?: ComposerContextId | undefined;
     }
   | { kind: "thread"; record: ThreadContextRecord }
+  | { kind: "discussion"; record: DiscussionContextRecord }
   | { kind: "environment"; record: EnvironmentContextRecord };
 
 export {
@@ -123,6 +126,7 @@ export function composerContextRecordsFromDraft(input: {
   reviewComments?: ReadonlyArray<ReviewCommentContext>;
   previewAnnotations?: ReadonlyArray<PreviewAnnotationPayload>;
   threadContexts?: ReadonlyArray<ThreadContextRecord>;
+  discussionContexts?: ReadonlyArray<DiscussionContextRecord>;
   environmentContexts?: ReadonlyArray<EnvironmentContextRecord>;
   images?: ReadonlyArray<ComposerImageAttachment>;
   files?: ReadonlyArray<ComposerFileAttachment>;
@@ -194,6 +198,9 @@ export function composerContextRecordsFromDraft(input: {
   }
   for (const record of input.threadContexts ?? []) {
     records.set(record.contextId, { kind: "thread", record });
+  }
+  for (const record of input.discussionContexts ?? []) {
+    records.set(record.contextId, { kind: "discussion", record });
   }
   for (const record of input.environmentContexts ?? []) {
     records.set(record.contextId, { kind: "environment", record });
@@ -574,6 +581,21 @@ function ComposerThreadContextChip(props: { record: ThreadContextRecord }) {
   );
 }
 
+function ComposerDiscussionContextChip(props: { record: DiscussionContextRecord }) {
+  const { environmentId } = use(ComposerContextActionsContext);
+  const linkedEnvironments = useLinkedEnvironments(environmentId);
+  return (
+    <DiscussionContextChip
+      record={props.record}
+      unreadable={
+        environmentId !== null &&
+        props.record.environmentId !== environmentId &&
+        !linkedEnvironments.has(props.record.environmentId)
+      }
+    />
+  );
+}
+
 function UnresolvedContextChip(props: { label: string }) {
   const gt = useGT();
   return (
@@ -601,6 +623,7 @@ const composerContextPresentationRegistry = createContextPresentationRegistry<
     "review-comment",
     "preview-annotation",
     "thread",
+    "discussion",
     "environment",
   ],
   handlers: [
@@ -688,6 +711,16 @@ const composerContextPresentationRegistry = createContextPresentationRegistry<
       render: (entry, context) =>
         entry.kind === "thread" ? (
           <ComposerThreadContextChip record={entry.record} />
+        ) : (
+          <UnresolvedContextChip label={context.label} />
+        ),
+    },
+    {
+      kind: "discussion",
+      canRender: (entry) => entry.kind === "discussion",
+      render: (entry, context) =>
+        entry.kind === "discussion" ? (
+          <ComposerDiscussionContextChip record={entry.record} />
         ) : (
           <UnresolvedContextChip label={context.label} />
         ),

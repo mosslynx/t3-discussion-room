@@ -1,10 +1,16 @@
-import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
+import {
+  discussionChipCopyTarget,
+  threadChipCopyTarget,
+} from "@t3tools/client-runtime/thread-reference";
 import { type ComposerContextClipboardFragment, EnvironmentId, ThreadId } from "@t3tools/contracts";
 import {
   COMPOSER_CONTEXT_CLIPBOARD_MIME,
   encodeComposerContextFragment,
 } from "@t3tools/shared/composerContextClipboard";
-import { threadContextRecord } from "@t3tools/shared/composerContextReferences";
+import {
+  discussionContextRecord,
+  threadContextRecord,
+} from "@t3tools/shared/composerContextReferences";
 import { describe, expect, it } from "vite-plus/test";
 
 import { importPastedComposerText, readPastedComposerClipboard } from "./composerInlineTokenPaste";
@@ -13,10 +19,16 @@ const thread = {
   environmentId: EnvironmentId.make("env-1"),
   threadId: ThreadId.make("thread-1"),
 };
+const discussion = {
+  environmentId: EnvironmentId.make("env-1"),
+  runId: "run-1",
+};
 const clipboard = (data: Record<string, string>) =>
   readPastedComposerClipboard({ getData: (type) => data[type] ?? "" });
 const chip = (title: string) =>
   `[${title}](t3-context://v1/thread/${threadContextRecord(thread, title).contextId})`;
+const discussionChip = (title: string) =>
+  `[${title}](t3-context://v1/discussion/${discussionContextRecord(discussion, title).contextId})`;
 
 /** Imports every record it is offered, as the composer does for a thread its agent can read. */
 const importAll =
@@ -65,6 +77,29 @@ describe("importPastedComposerText", () => {
     });
     expect(importPastedComposerText(plainLink, () => new Map())).toBe(
       "Check https://app.t3.codes/threads/env-1/thread-1 please",
+    );
+  });
+
+  it("pastes a copied discussion link back as a chip and keeps plain text when declined", () => {
+    const target = discussionChipCopyTarget(discussion, "API design debate");
+    const imported: Array<ComposerContextClipboardFragment> = [];
+    const pasted = clipboard({
+      "text/plain": `See ${target.value}`,
+      [COMPOSER_CONTEXT_CLIPBOARD_MIME]: encodeComposerContextFragment(target.fragment!)!,
+    });
+    expect(importPastedComposerText(pasted, importAll(imported))).toBe(
+      `See ${discussionChip("API design debate")}`,
+    );
+    expect(imported.map((fragment) => fragment.records)).toEqual([target.fragment!.records]);
+
+    // Declined imports (e.g. inside a discussion composer or unreachable machine) stay plain text.
+    expect(importPastedComposerText(pasted, () => new Map())).toBe(`See ${target.value}`);
+
+    const bareDeepLink = clipboard({
+      "text/plain": "Check t3code://discussions/env-1/run-1 please",
+    });
+    expect(importPastedComposerText(bareDeepLink, importAll([]))).toBe(
+      `Check ${discussionChip("Discussion")} please`,
     );
   });
 

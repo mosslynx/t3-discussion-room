@@ -1,6 +1,7 @@
 import type {
   ChatAttachment,
   ComposerContextId,
+  DiscussionContextRecord,
   EnvironmentContextRecord,
   PreviewAnnotationPayload,
   ThreadContextRecord,
@@ -38,6 +39,7 @@ export interface RetainedContextPayloads extends RetainedAttachmentContextPayloa
   terminals: Map<string, TerminalContextDraft>;
   reviewComments: Map<string, ReviewCommentContext>;
   threads: Map<string, ThreadContextRecord>;
+  discussions: Map<string, DiscussionContextRecord>;
   environments: Map<string, EnvironmentContextRecord>;
 }
 
@@ -46,6 +48,7 @@ function createRetainedContextPayloads(): RetainedContextPayloads {
     terminals: new Map(),
     reviewComments: new Map(),
     threads: new Map(),
+    discussions: new Map(),
     environments: new Map(),
     files: new Map(),
     previewAnnotations: new Map(),

@@ -243,11 +243,19 @@ export function promptLinkAppPath(
     if (url.host === "new" && (url.pathname === "" || url.pathname === "/")) {
       return `/new${url.search}`;
     }
+    if (url.host === "discussions") {
+      const discussion = THREAD_PATH.exec(url.pathname);
+      return discussion ? `/discussions/${discussion[1]}/${discussion[2]}${url.search}` : null;
+    }
     const thread = url.host === "threads" ? THREAD_PATH.exec(url.pathname) : null;
     return thread ? `/${thread[1]}/${thread[2]}${url.search}` : null;
   }
   if (url.origin !== parseUrl(hostedAppUrl)?.origin) return null;
   if (url.pathname === "/new" || url.pathname === "/new/") return `/new${url.search}`;
+  if (url.pathname.startsWith("/discussions/")) {
+    const discussion = THREAD_PATH.exec(url.pathname.slice("/discussions".length));
+    return discussion ? `/discussions/${discussion[1]}/${discussion[2]}${url.search}` : null;
+  }
   // The web app's own thread route is a link only with a prompt, so reloading a tab never asks.
   const thread = url.pathname.startsWith("/threads/")
     ? THREAD_PATH.exec(url.pathname.slice("/threads".length))
@@ -259,6 +267,11 @@ export function promptLinkAppPath(
 
 export function promptLinkDeepLink(appPath: string, scheme = "t3code"): string {
   const url = new URL(appPath, "https://app.invalid");
-  const host = url.pathname === "/new" ? "new" : `threads${url.pathname}`;
+  const host =
+    url.pathname === "/new"
+      ? "new"
+      : url.pathname.startsWith("/discussions/")
+        ? url.pathname.slice(1)
+        : `threads${url.pathname}`;
   return `${scheme}://${host}${url.search}`;
 }

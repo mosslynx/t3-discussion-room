@@ -43,12 +43,23 @@ import {
 export interface UseActiveCopyReferenceTargetInput {
   /** Thread or page sentinel ref owning the right panel, or null when no right panel is rendered. */
   readonly panelRef: ScopedThreadRef | null;
+  /** Ignore host-thread-only right-panel tabs while a discussion is open over the route. */
+  readonly ignoreThreadSurfaces?: boolean | undefined;
   /** Fallback environment when a sentinel page panel's surface omits `environmentId`. */
   readonly fallbackEnvironmentId?: EnvironmentId | null | undefined;
   /** Known URL for an open issue surface before its detail query resolves (e.g. from the list). */
   readonly fallbackIssueUrl?: string | null | undefined;
   /** Workspace root for formatting relative/root file and folder paths. */
   readonly workspaceRoot?: string | null | undefined;
+  /** Active discussion fallback when a discussion room is open. */
+  readonly discussion?:
+    | {
+        readonly environmentId: EnvironmentId;
+        readonly runId: string;
+        readonly title: string;
+      }
+    | null
+    | undefined;
   /** Thread fallback when the right panel is closed or has no copyable surface target. */
   readonly thread: {
     readonly threadRef: ScopedThreadRef;
@@ -79,7 +90,15 @@ function readActiveCopyReferenceTarget(
 ): ActiveReferenceCopyTarget | null {
   const registry = options?.registry ?? appAtomRegistry;
   const resolve = options?.resolve ?? m;
-  const { panelRef, fallbackEnvironmentId, fallbackIssueUrl, workspaceRoot, thread } = input;
+  const {
+    panelRef,
+    ignoreThreadSurfaces,
+    fallbackEnvironmentId,
+    fallbackIssueUrl,
+    workspaceRoot,
+    discussion,
+    thread,
+  } = input;
   const activeSurface = selectActiveRightPanelSurface(
     useRightPanelStore.getState().byThreadKey,
     panelRef,
@@ -156,6 +175,7 @@ function readActiveCopyReferenceTarget(
   return resolveActiveReferenceCopyTarget(
     {
       activeSurface,
+      ignoreThreadSurfaces,
       browserUrl,
       pullRequestUrl,
       issueUrl: openPanelIssueUrl,
@@ -163,6 +183,7 @@ function readActiveCopyReferenceTarget(
       diffSelection,
       sideThreadTitle,
       panelEnvironmentId,
+      discussion,
       thread,
       hostedAppUrl: configuredHostedAppUrl(),
     },
@@ -190,7 +211,15 @@ export function useActiveCopyReferenceTarget(
   input: UseActiveCopyReferenceTargetInput,
 ): ActiveReferenceCopyTarget | null {
   const messages = useMessages();
-  const { panelRef, fallbackEnvironmentId, fallbackIssueUrl, workspaceRoot, thread } = input;
+  const {
+    panelRef,
+    ignoreThreadSurfaces,
+    fallbackEnvironmentId,
+    fallbackIssueUrl,
+    workspaceRoot,
+    discussion,
+    thread,
+  } = input;
   const activeSurface = useRightPanelStore((state) =>
     selectActiveRightPanelSurface(state.byThreadKey, panelRef),
   );
@@ -254,6 +283,7 @@ export function useActiveCopyReferenceTarget(
   return resolveActiveReferenceCopyTarget(
     {
       activeSurface,
+      ignoreThreadSurfaces,
       browserUrl,
       pullRequestUrl: openPanelPullRequestUrl,
       issueUrl: openPanelIssueUrl,
@@ -261,6 +291,7 @@ export function useActiveCopyReferenceTarget(
       diffSelection,
       sideThreadTitle: sideThreadShell?.title ?? null,
       panelEnvironmentId,
+      discussion,
       thread,
       hostedAppUrl: configuredHostedAppUrl(),
     },

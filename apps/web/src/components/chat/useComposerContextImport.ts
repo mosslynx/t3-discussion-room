@@ -152,6 +152,9 @@ export function useComposerContextImport(input: {
     (store) => store.addPreviewAnnotation,
   );
   const addComposerDraftThreadContexts = useComposerDraftStore((store) => store.addThreadContexts);
+  const addComposerDraftDiscussionContexts = useComposerDraftStore(
+    (store) => store.addDiscussionContexts,
+  );
   const addComposerDraftEnvironmentContexts = useComposerDraftStore(
     (store) => store.addEnvironmentContexts,
   );
@@ -519,6 +522,31 @@ export function useComposerContextImport(input: {
               ? { ...record, contextId: toKindScopedComposerContextId("thread", randomUUID()) }
               : record);
           addComposerDraftThreadContexts(threadDraftTarget, [imported], {
+            appendReference: false,
+          });
+          rewritten.set(record.contextId, imported.contextId);
+          break;
+        }
+        case "discussion": {
+          // Discussions disable MCP tools on member threads, so pasted links stay plain text.
+          if (!allowThreadContexts) break;
+          if (
+            record.environmentId !== environmentId &&
+            !linkedEnvironments.has(record.environmentId)
+          )
+            break;
+          const discussions = getComposerDraft(threadDraftTarget)?.discussionContexts ?? [];
+          const attached = discussions.find(
+            (discussion) =>
+              discussion.environmentId === record.environmentId &&
+              discussion.runId === record.runId,
+          );
+          const imported =
+            attached ??
+            (discussions.some((discussion) => discussion.contextId === record.contextId)
+              ? { ...record, contextId: toKindScopedComposerContextId("discussion", randomUUID()) }
+              : record);
+          addComposerDraftDiscussionContexts(threadDraftTarget, [imported], {
             appendReference: false,
           });
           rewritten.set(record.contextId, imported.contextId);

@@ -12,6 +12,7 @@ import {
   sanitizeLinkedPrompt,
   withoutPromptLinkParams,
 } from "./promptLinks.ts";
+import { hostedDiscussionLink } from "./discussionLinks.ts";
 import { hostedThreadLink } from "./threadLinks.ts";
 
 describe("sanitizeLinkedPrompt", () => {
@@ -144,6 +145,22 @@ describe("link round trips", () => {
     const deepLink = promptLinkDeepLink(path!);
     expect(deepLink).toBe("t3code://threads/env-1/mcp%3A1");
     expect(promptLinkAppPath(deepLink)).toBe(path);
+  });
+
+  it("opens a copied discussion link in the app at that discussion", () => {
+    const link = hostedDiscussionLink({
+      environmentId: EnvironmentId.make("env-1"),
+      runId: "run:1",
+    });
+    const path = promptLinkAppPath(link);
+    expect(path).toBe("/discussions/env-1/run%3A1");
+    const deepLink = promptLinkDeepLink(path!);
+    expect(deepLink).toBe("t3code://discussions/env-1/run%3A1");
+    expect(promptLinkAppPath(deepLink)).toBe(path);
+    expect(promptLinkAppPath("t3code-dev://discussions/env-1/run-1")).toBe(
+      "/discussions/env-1/run-1",
+    );
+    expect(promptLinkAppPath("https://app.t3.codes/discussions/env-1")).toBeNull();
   });
 
   it("maps app scheme and hosted links to in-app paths, and nothing else", () => {

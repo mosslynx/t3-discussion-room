@@ -3,7 +3,11 @@ import type {
   ScopedThreadRef,
   ThreadPullRequestLink,
 } from "@t3tools/contracts";
-import { threadContextRecord } from "@t3tools/shared/composerContextReferences";
+import {
+  discussionContextRecord,
+  threadContextRecord,
+} from "@t3tools/shared/composerContextReferences";
+import { hostedDiscussionLink, type DiscussionLinkRef } from "@t3tools/shared/discussionLinks";
 import { hostedThreadLink } from "@t3tools/shared/threadLinks";
 
 import { resolveThreadCurrentPullRequestLink } from "./threadPullRequests.ts";
@@ -11,12 +15,12 @@ import { mSource, msg } from "gt-i18n";
 import type { M } from "gt-i18n";
 
 export interface ThreadReferenceCopyTarget {
-  readonly kind: "pull-request" | "thread";
-  /** The plain text: a PR URL, or a link that opens the thread from anywhere. */
+  readonly kind: "pull-request" | "thread" | "discussion";
+  /** The plain text: a PR URL, or a link that opens the thread or discussion from anywhere. */
   readonly value: string;
   /** What a toast or palette row shows for the copy. */
   readonly description: string;
-  /** T3's clipboard format, which pastes a thread back into a composer as a chip. */
+  /** T3's clipboard format, which pastes a thread or discussion back into a composer as a chip. */
   readonly fragment?: ComposerContextClipboardFragment;
   readonly clipboardTarget: string;
   readonly successTitle: string;
@@ -42,6 +46,32 @@ export function threadChipCopyTarget(
     clipboardTarget: "thread",
     successTitle: resolve(msg("Thread copied")),
     failureTitle: resolve(msg("Failed to copy thread")),
+  };
+}
+
+/**
+ * A link that opens the discussion from anywhere, through `hostedAppUrl`, this build's hosted app.
+ * It pastes back as a chip into any composer whose agent reads that discussion's machine.
+ */
+export function discussionChipCopyTarget(
+  discussionRef: DiscussionLinkRef,
+  title: string,
+  hostedAppUrl?: string,
+  resolve: M = mSource,
+): ThreadReferenceCopyTarget {
+  const record = discussionContextRecord(discussionRef, title);
+  return {
+    kind: "discussion",
+    value: hostedDiscussionLink(discussionRef, hostedAppUrl),
+    description: record.title,
+    fragment: {
+      version: 1,
+      source: { environmentId: discussionRef.environmentId },
+      records: [record],
+    },
+    clipboardTarget: "discussion",
+    successTitle: resolve(msg("Discussion copied")),
+    failureTitle: resolve(msg("Failed to copy discussion")),
   };
 }
 

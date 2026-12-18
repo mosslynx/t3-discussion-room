@@ -112,6 +112,14 @@ const knownRecords: Record<(typeof COMPOSER_CONTEXT_KINDS)[number], Record<strin
     threadId: "thread-1",
     title: "Fix login flow",
   },
+  discussion: {
+    ...base,
+    kind: "discussion",
+    label: "Architecture review",
+    environmentId: "environment-1",
+    runId: "run-1",
+    title: "Architecture review",
+  },
   environment: {
     ...base,
     kind: "environment",

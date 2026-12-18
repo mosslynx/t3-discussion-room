@@ -217,6 +217,7 @@ const NON_THREAD_SEGMENTS = new Set([
   "api",
   "assets",
   "attachments",
+  "discussions",
   "draft",
   "mcp",
   "oauth",

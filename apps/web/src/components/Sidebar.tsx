@@ -164,6 +164,7 @@ import {
   usePrimaryEnvironmentId,
 } from "../state/environments";
 import {
+  readProject,
   readThreadShell,
   useAllEnvironmentProjectSnapshotsReady,
   useDelegatedUnderParent,
@@ -263,7 +264,10 @@ import {
 import { stackedThreadToast, toastManager } from "./ui/toast";
 import { titleRegenerationToast } from "./threadTitleRegenerationToast";
 import { copyThreadReference } from "../lib/copyThreadReference";
-import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
+import {
+  discussionChipCopyTarget,
+  threadChipCopyTarget,
+} from "@t3tools/client-runtime/thread-reference";
 import { blockConfirmationShortcut, isInsideKeybindingCapture } from "../shortcuts/dispatcher";
 import { SidebarContent, SidebarGroup, useSidebarMobile } from "./ui/sidebar";
 import {
@@ -1113,6 +1117,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       );
     },
   });
+  const { copyToClipboard: copyDiscussionIdToClipboard } = useCopyToClipboard<{
+    discussionId: string;
+  }>({
+    onError: (error) => {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: gt`Failed to copy discussion ID`,
+          description: thrownErrorMessage(error, messages) ?? gt`An error occurred.`,
+        }),
+      );
+    },
+  });
   const boringSidebarEnabled = useClientSettings((settings) => settings.boringSidebarEnabled);
   const manualProjectOrder = useClientSettings(
     (settings) => settings.sidebarProjectSortOrder === "manual",
@@ -1720,6 +1737,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         serverEnvironment.updateDiscussion.permissionAtom(discussion.environmentId),
       );
       const status = discussionLifecycleStatus(discussion.run);
+      const discussionWorkspacePath =
+        readProject(scopeProjectRef(discussion.environmentId, discussion.projectId))
+          ?.workspaceRoot ?? null;
       const items = buildSidebarDiscussionMenuItems(
         {
           status,
@@ -1728,6 +1748,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           canUpdate,
           confirmsDelete: confirmThreadDelete,
           fromSearch,
+          hasPath: discussionWorkspacePath !== null,
         },
         messages,
       );
@@ -1744,6 +1765,27 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               to: "/workflows",
               search: { env: discussion.environmentId, run: discussion.run.runId },
             });
+            return;
+          case "copy-link":
+            void copyThreadReference(
+              discussionChipCopyTarget(
+                { environmentId: discussion.environmentId, runId: discussion.run.runId },
+                discussion.run.title,
+                configuredHostedAppUrl(),
+                messages,
+              ),
+              { notifySuccess: true },
+            );
+            return;
+          case "copy-id":
+            copyDiscussionIdToClipboard(discussion.run.runId, {
+              discussionId: discussion.run.runId,
+            });
+            return;
+          case "copy-path":
+            if (discussionWorkspacePath) {
+              copyPathToClipboard(discussionWorkspacePath, { path: discussionWorkspacePath });
+            }
             return;
           case "pin":
             pinDiscussion(discussion);

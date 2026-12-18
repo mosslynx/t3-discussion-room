@@ -3034,9 +3034,19 @@ export default function ChatView(props: ChatViewProps) {
   ]);
   const readActiveThreadReferenceCopyTarget = useActiveCopyReferenceReader({
     panelRef: embedded ? null : activeThreadRef,
-    workspaceRoot: gitCwd ?? activeProjectCwd ?? null,
+    ignoreThreadSurfaces: openDiscussion !== null,
+    workspaceRoot:
+      openDiscussion !== null ? (activeProjectCwd ?? null) : (gitCwd ?? activeProjectCwd ?? null),
+    discussion:
+      openDiscussion?.runId != null
+        ? {
+            environmentId,
+            runId: openDiscussion.runId,
+            title: activeDiscussionRun?.title ?? "",
+          }
+        : null,
     thread:
-      activeThreadRef === null || !isServerThread
+      openDiscussion !== null || activeThreadRef === null || !isServerThread
         ? null
         : {
             threadRef: activeThreadRef,
@@ -3046,7 +3056,6 @@ export default function ChatView(props: ChatViewProps) {
           },
   });
   const copyActiveThreadReference = () => {
-    if (openDiscussion) return;
     const target = readActiveThreadReferenceCopyTarget();
     if (target === null) return;
     void copyActiveReference(target, { notifySuccess: true });
@@ -3582,7 +3591,6 @@ export default function ChatView(props: ChatViewProps) {
         if (!event.repeat) closeActiveRightPanelSurfaceStable();
       },
       "thread.copyReference": ({ event }) => {
-        if (openDiscussion) return false;
         if (!event.repeat) copyActiveThreadReference();
       },
       "chat.find": () => {

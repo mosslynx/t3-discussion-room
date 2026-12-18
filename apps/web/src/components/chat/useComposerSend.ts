@@ -26,6 +26,7 @@ import {
   AuthOrchestrationOperateScope,
   type ComposerContextRecord,
   DEFAULT_MODEL,
+  type DiscussionContextRecord,
   type EnvironmentId,
   type ModelSelection,
   type PreviewAnnotationPayload,
@@ -148,6 +149,7 @@ import { ensureWorktreeLayoutApproved } from "../../worktreeLayoutApproval";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import {
   ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
+  discussionContextsOutsideEnvironment,
   threadContextsOutsideEnvironment,
 } from "@t3tools/shared/composerContextReferences";
 import {
@@ -615,6 +617,7 @@ export function useComposerSend(input: ComposerSendInput) {
           previewAnnotations: draftAfterHold.previewAnnotations,
           reviewComments: draftAfterHold.reviewComments,
           threadContexts: draftAfterHold.threadContexts,
+          discussionContexts: draftAfterHold.discussionContexts,
           environmentContexts: draftAfterHold.environmentContexts,
         };
       }
@@ -633,6 +636,7 @@ export function useComposerSend(input: ComposerSendInput) {
     const warnStrandedThreadContext = (
       text: string,
       records: ReadonlyArray<ThreadContextRecord>,
+      discussions: ReadonlyArray<DiscussionContextRecord>,
     ) => {
       const strandedThread = threadContextsOutsideEnvironment({
         text,
@@ -640,20 +644,45 @@ export function useComposerSend(input: ComposerSendInput) {
         environmentId,
         linkedEnvironments,
       })[0];
-      if (!strandedThread) return false;
+      if (strandedThread) {
+        const owner =
+          readEnvironmentPresentation(strandedThread.environmentId)?.entry.target.label ?? null;
+        toastManager.add(
+          stackedThreadToast({
+            type: "warning",
+            title: m(msg("Attached thread is on another machine")),
+            description:
+              owner === null
+                ? m(
+                    msg`This machine's agent can't read "${{ title: strandedThread.title }}". Remove it, or switch back to its machine to send.`,
+                  )
+                : m(
+                    msg`This machine's agent can't read "${{ title: strandedThread.title }}". Remove it, or switch back to ${{ owner }} to send.`,
+                  ),
+          }),
+        );
+        return true;
+      }
+      const strandedDiscussion = discussionContextsOutsideEnvironment({
+        text,
+        records: discussions,
+        environmentId,
+        linkedEnvironments,
+      })[0];
+      if (!strandedDiscussion) return false;
       const owner =
-        readEnvironmentPresentation(strandedThread.environmentId)?.entry.target.label ?? null;
+        readEnvironmentPresentation(strandedDiscussion.environmentId)?.entry.target.label ?? null;
       toastManager.add(
         stackedThreadToast({
           type: "warning",
-          title: m(msg("Attached thread is on another machine")),
+          title: m(msg("Attached discussion is on another machine")),
           description:
             owner === null
               ? m(
-                  msg`This machine's agent can't read "${{ title: strandedThread.title }}". Remove it, or switch back to its machine to send.`,
+                  msg`This machine's agent can't read "${{ title: strandedDiscussion.title }}". Remove it, or switch back to its machine to send.`,
                 )
               : m(
-                  msg`This machine's agent can't read "${{ title: strandedThread.title }}". Remove it, or switch back to ${{ owner }} to send.`,
+                  msg`This machine's agent can't read "${{ title: strandedDiscussion.title }}". Remove it, or switch back to ${{ owner }} to send.`,
                 ),
         }),
       );
@@ -672,6 +701,7 @@ export function useComposerSend(input: ComposerSendInput) {
           sendCtx.previewAnnotations.length +
           sendCtx.reviewComments.length +
           sendCtx.threadContexts.length +
+          sendCtx.discussionContexts.length +
           sendCtx.environmentContexts.length,
       });
       // An answer's text and attachments live in the question's draft, apart from this one.
@@ -684,6 +714,7 @@ export function useComposerSend(input: ComposerSendInput) {
           sendCtx.previewAnnotations.length > 0 ||
           sendCtx.reviewComments.length > 0 ||
           sendCtx.threadContexts.length > 0 ||
+          sendCtx.discussionContexts.length > 0 ||
           sendCtx.environmentContexts.length > 0)
       ) {
         toastManager.add(
@@ -695,7 +726,8 @@ export function useComposerSend(input: ComposerSendInput) {
         );
         return;
       }
-      if (warnStrandedThreadContext(prompt, sendCtx.threadContexts)) return;
+      if (warnStrandedThreadContext(prompt, sendCtx.threadContexts, sendCtx.discussionContexts))
+        return;
       const snapshot = snapshotComposerSend({
         ...sendCtx,
         prompt,
@@ -838,6 +870,7 @@ export function useComposerSend(input: ComposerSendInput) {
       previewAnnotations: sendContextPreviewAnnotations,
       reviewComments: composerReviewComments,
       threadContexts: composerThreadContexts,
+      discussionContexts: composerDiscussionContexts,
       environmentContexts: composerEnvironmentContexts,
       selectedProvider: ctxSelectedProvider,
       selectedModel: ctxSelectedModel,
@@ -862,7 +895,10 @@ export function useComposerSend(input: ComposerSendInput) {
     const replyTo =
       useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.replyTo ?? null;
     const promptForSend = withReplyReference(draftPrompt, replyTo);
-    if (warnStrandedThreadContext(promptForSend, composerThreadContexts)) return;
+    if (
+      warnStrandedThreadContext(promptForSend, composerThreadContexts, composerDiscussionContexts)
+    )
+      return;
     if (queuedRunEdit.isEditing) {
       // A queued message stays in its thread, so saving `/side` would send it to main.
       if (!directAnnotation && parseSideChatCommand(promptAtSend)) {
@@ -889,6 +925,7 @@ export function useComposerSend(input: ComposerSendInput) {
           reviewComments: composerReviewComments,
           previewAnnotations: composerPreviewAnnotations,
           threadContexts: composerThreadContexts,
+          discussionContexts: composerDiscussionContexts,
           environmentContexts: composerEnvironmentContexts,
           replyTo,
         },
@@ -910,6 +947,7 @@ export function useComposerSend(input: ComposerSendInput) {
         composerPreviewAnnotations.length +
         composerReviewComments.length +
         composerThreadContexts.length +
+        composerDiscussionContexts.length +
         composerEnvironmentContexts.length,
     });
     const feedbackCommand =
@@ -1033,6 +1071,7 @@ export function useComposerSend(input: ComposerSendInput) {
       previewAnnotations: composerPreviewAnnotations,
       reviewComments: composerReviewComments,
       threadContexts: composerThreadContexts,
+      discussionContexts: composerDiscussionContexts,
       environmentContexts: composerEnvironmentContexts,
       replyTo,
     });
@@ -1043,6 +1082,7 @@ export function useComposerSend(input: ComposerSendInput) {
       previewAnnotations: composerPreviewAnnotationsSnapshot,
       reviewComments: composerReviewCommentsSnapshot,
       threadContexts: composerThreadContextsSnapshot,
+      discussionContexts: composerDiscussionContextsSnapshot,
       environmentContexts: composerEnvironmentContextsSnapshot,
       messageText: messageTextForSend,
     } = sendSnapshot;
@@ -1170,6 +1210,7 @@ export function useComposerSend(input: ComposerSendInput) {
         reviewComments: composerReviewCommentsSnapshot,
         previewAnnotations: composerPreviewAnnotationsSnapshot,
         threadContexts: composerThreadContextsSnapshot,
+        discussionContexts: composerDiscussionContextsSnapshot,
         environmentContexts: composerEnvironmentContextsSnapshot,
         replyTo,
         attachments: composerAttachmentsSnapshot.map((attachment, index) => ({

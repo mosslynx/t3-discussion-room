@@ -3,6 +3,7 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { formatFilePathForClipboard } from "@t3tools/client-runtime/media-actions";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import {
+  discussionChipCopyTarget,
   resolveThreadReferenceCopyTarget,
   threadChipCopyTarget,
   type ThreadReferenceCopyTarget,
@@ -43,7 +44,8 @@ export type ActiveReferenceCopyKind =
   | "file"
   | "folder"
   | "commit"
-  | "thread";
+  | "thread"
+  | "discussion";
 
 export interface ActiveReferenceCopyTarget {
   readonly kind: ActiveReferenceCopyKind;
@@ -59,6 +61,7 @@ export interface ActiveReferenceCopyTarget {
 
 export interface ResolveActiveReferenceCopyTargetInput {
   readonly activeSurface: RightPanelSurface | null;
+  readonly ignoreThreadSurfaces?: boolean | undefined;
   readonly browserUrl?: string | null | undefined;
   readonly pullRequestUrl?: string | null | undefined;
   readonly issueUrl?: string | null | undefined;
@@ -66,6 +69,14 @@ export interface ResolveActiveReferenceCopyTargetInput {
   readonly diffSelection?: DiffPanelSelection | null | undefined;
   readonly sideThreadTitle?: string | null | undefined;
   readonly panelEnvironmentId?: EnvironmentId | null | undefined;
+  readonly discussion?:
+    | {
+        readonly environmentId: EnvironmentId;
+        readonly runId: string;
+        readonly title: string;
+      }
+    | null
+    | undefined;
   readonly thread: {
     readonly threadRef: ScopedThreadRef;
     readonly title: string;
@@ -158,6 +169,34 @@ function threadCopyTarget(
   };
 }
 
+function discussionCopyTarget(
+  target: ThreadReferenceCopyTarget,
+  resolve: MessageResolver,
+): ActiveReferenceCopyTarget {
+  return {
+    kind: "discussion",
+    value: target.value,
+    description: target.description,
+    ...(target.fragment === undefined ? {} : { fragment: target.fragment }),
+    clipboardTarget: {
+      target: target.clipboardTarget,
+      unavailableMessage: msg("Clipboard API is unavailable while copying discussion."),
+      failureMessage: msg("Failed to copy discussion to the clipboard."),
+    },
+    paletteTitle: resolve(msg("Copy discussion")),
+    paletteSearchTerms: ["copy", "discussion", "link", "reference"],
+    successTitle: target.successTitle,
+    failureTitle: target.failureTitle,
+  };
+}
+
+const DISCUSSION_VISIBLE_SURFACES = new Set<RightPanelSurface["kind"]>([
+  "preview",
+  "file",
+  "files",
+  "terminal",
+]);
+
 function filePathCopyTarget(
   relativePath: string,
   workspaceRoot: string | null | undefined,
@@ -192,7 +231,12 @@ export function resolveActiveReferenceCopyTarget(
   input: ResolveActiveReferenceCopyTargetInput,
   resolve: MessageResolver = mSource,
 ): ActiveReferenceCopyTarget | null {
-  const { activeSurface } = input;
+  const activeSurface =
+    input.activeSurface !== null &&
+    (input.ignoreThreadSurfaces === true || input.discussion != null) &&
+    !DISCUSSION_VISIBLE_SURFACES.has(input.activeSurface.kind)
+      ? null
+      : input.activeSurface;
   if (activeSurface !== null) {
     switch (activeSurface.kind) {
       case "preview": {
@@ -323,6 +367,21 @@ export function resolveActiveReferenceCopyTarget(
     }
   }
 
+  if (input.discussion != null) {
+    return discussionCopyTarget(
+      discussionChipCopyTarget(
+        {
+          environmentId: input.discussion.environmentId,
+          runId: input.discussion.runId,
+        },
+        input.discussion.title,
+        input.hostedAppUrl,
+        resolve,
+      ),
+      resolve,
+    );
+  }
+
   if (input.thread === null) return null;
   const fallback = resolveThreadReferenceCopyTarget(
     {
@@ -401,11 +460,17 @@ export async function copyThreadReference(
             ),
             failureMessage: msg("Failed to copy pull request link to the clipboard."),
           }
-        : {
-            target: target.clipboardTarget,
-            unavailableMessage: msg("Clipboard API is unavailable while copying thread."),
-            failureMessage: msg("Failed to copy thread to the clipboard."),
-          },
+        : target.kind === "discussion"
+          ? {
+              target: target.clipboardTarget,
+              unavailableMessage: msg("Clipboard API is unavailable while copying discussion."),
+              failureMessage: msg("Failed to copy discussion to the clipboard."),
+            }
+          : {
+              target: target.clipboardTarget,
+              unavailableMessage: msg("Clipboard API is unavailable while copying thread."),
+              failureMessage: msg("Failed to copy thread to the clipboard."),
+            },
       fragment ? { [COMPOSER_CONTEXT_CLIPBOARD_MIME]: fragment } : undefined,
     );
     if (didCopy && options?.notifySuccess) {

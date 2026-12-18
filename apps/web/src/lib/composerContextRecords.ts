@@ -17,6 +17,7 @@ import type {
   ChatImageAttachment,
   ComposerContextId,
   ComposerContextRecord,
+  DiscussionContextRecord,
   EnvironmentContextRecord,
   EnvironmentId,
   FileContextRecord,
@@ -384,6 +385,12 @@ export function threadContextReference(record: ThreadContextRecord): ComposerCon
   return { kind: "thread", contextId: record.contextId, label: record.label };
 }
 
+export function discussionContextReference(
+  record: DiscussionContextRecord,
+): ComposerContextReference {
+  return { kind: "discussion", contextId: record.contextId, label: record.label };
+}
+
 export function isResponseContextRecord(
   record: ComposerContextRecord,
 ): record is ResponseContextRecord {
@@ -644,6 +651,7 @@ export function buildMessageContext(input: {
   reviewComments: ReadonlyArray<ReviewCommentContext>;
   previewAnnotations: ReadonlyArray<PreviewAnnotationPayload>;
   threadContexts?: ReadonlyArray<ThreadContextRecord>;
+  discussionContexts?: ReadonlyArray<DiscussionContextRecord>;
   environmentContexts?: ReadonlyArray<EnvironmentContextRecord>;
   replyTo?: ResponseContextRecord | null;
   attachments?: ReadonlyArray<BoundComposerAttachment>;
@@ -657,6 +665,7 @@ export function buildMessageContext(input: {
     ...input.terminalContexts.map(terminalContextRecord),
     ...input.reviewComments.map(reviewCommentContextRecord),
     ...(input.threadContexts ?? []),
+    ...(input.discussionContexts ?? []),
     ...(input.environmentContexts ?? []),
     ...(input.replyTo ? [input.replyTo] : []),
     ...input.previewAnnotations.map((annotation) =>

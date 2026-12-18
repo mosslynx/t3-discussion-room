@@ -28,6 +28,7 @@ export const COMPOSER_CONTEXT_KINDS = [
   "mention",
   "skill",
   "thread",
+  "discussion",
   "environment",
   "response",
 ] as const;
@@ -234,6 +235,15 @@ export const ThreadContextRecord = Schema.Struct({
 });
 export type ThreadContextRecord = typeof ThreadContextRecord.Type;
 
+export const DiscussionContextRecord = Schema.Struct({
+  ...recordBase,
+  kind: Schema.Literal("discussion"),
+  environmentId: EnvironmentId,
+  runId: TrimmedNonEmptyString.check(Schema.isMaxLength(255)),
+  title: ContextLabel,
+});
+export type DiscussionContextRecord = typeof DiscussionContextRecord.Type;
+
 /**
  * One of the user's machines (a T3 Code environment), mentioned so the agent
  * links it or works there. Only identity travels: the agent links it by id,
@@ -300,6 +310,7 @@ export const KnownComposerContextRecord = Schema.Union([
   MentionContextRecord,
   SkillContextRecord,
   ThreadContextRecord,
+  DiscussionContextRecord,
   EnvironmentContextRecord,
   ResponseContextRecord,
 ]);
