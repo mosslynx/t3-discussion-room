@@ -54,7 +54,10 @@ export function discussionMessageProblem(
       materials.context?.guest ||
       materials.context?.records.some(
         (record) =>
-          record.kind === "thread" || record.kind === "environment" || record.kind === "response",
+          record.kind === "thread" ||
+          record.kind === "discussion" ||
+          record.kind === "environment" ||
+          record.kind === "response",
       )
     )
       return "Select and share the text instead of a link to another conversation.";

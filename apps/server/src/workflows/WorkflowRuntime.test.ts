@@ -4,6 +4,7 @@ import { assert, it } from "@effect/vitest";
 import {
   DISCUSSION_WORKFLOW,
   ChatAttachmentId,
+  ComposerContextId,
   DiscussionAction,
   discussionAudienceOf,
   discussionMemberStep,
@@ -11,6 +12,7 @@ import {
   discussionScope,
   discussionSummaryConfigStep,
   discussionSummaryStep,
+  EnvironmentId,
   isDiscussionArchived,
   isDiscussionPinned,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
@@ -1100,6 +1102,28 @@ it("discussion accepts automatic selection and validates explicit summary member
   assert.isString(problem({ ...sharedPost, autoSummarize: 0 }));
   assert.isString(problem({ ...group, autoSummarize: 2 }));
   assert.isString(problem({ ...group, autoSummarize: panel.length }));
+  assert.isString(
+    problem({
+      ...sharedPost,
+      materials: {
+        attachments: [],
+        context: {
+          version: 1,
+          records: [
+            {
+              version: 1,
+              kind: "discussion",
+              contextId: ComposerContextId.make("discussion_1"),
+              label: "Other room",
+              environmentId: EnvironmentId.make("env-1"),
+              runId: "disc-1",
+              title: "Other room",
+            },
+          ],
+        },
+      },
+    }),
+  );
 });
 
 const isSummary = Schema.is(DiscussionRoundSummary);
