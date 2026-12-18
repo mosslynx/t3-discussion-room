@@ -20,6 +20,7 @@ import {
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   EnvironmentId,
+  type ProjectId,
   ThreadId,
   type WorkflowRunReference,
   type WorkflowRunSubject,
@@ -209,6 +210,7 @@ export function WorkflowInbox({
   onOpenRunDetail,
   onCloseRunDetail,
   onOpenRun,
+  onOpenDiscussion,
   shownTab,
   onOpenReference,
   onCloseLinked,
@@ -225,6 +227,8 @@ export function WorkflowInbox({
   readonly onCloseRunDetail: () => void;
   /** Shows another run, such as the one a run was started by. */
   readonly onOpenRun: (runId: string) => void;
+  /** Reopens a `t3.discussion` run in its discussion room. */
+  readonly onOpenDiscussion?: ((runId: string, projectId: ProjectId) => void) | undefined;
   /** The linked item shown in place of the detail, or null while the detail shows. */
   readonly shownTab: WorkflowPaneTab | null;
   /** Shows a linked issue, pull request or thread in the app's own view, in place of the detail. */
@@ -1103,6 +1107,7 @@ export function WorkflowInbox({
       onSelect={(runId) => {
         if (runId !== null) onOpenRun(runId);
       }}
+      onOpenDiscussion={onOpenDiscussion}
       onOpenThread={(thread) => onOpenThread(node.run.runId, thread)}
       onOpenReference={(reference, opener) => openLink(reference, opener)}
       {...(decides ? { onDecide: closeRun } : {})}

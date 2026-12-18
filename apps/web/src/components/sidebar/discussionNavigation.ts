@@ -6,6 +6,7 @@ import { useState, useSyncExternalStore } from "react";
 import { type DraftId, useComposerDraftStore } from "../../composerDraftStore";
 import type { NewThreadHandler } from "../../hooks/useHandleNewThread";
 import { readThreadShell } from "../../state/entities";
+import { isThreadPoppedOut } from "../../threadPopoutStore";
 import {
   buildThreadRouteParams,
   isThreadRoutePathname,
@@ -123,6 +124,7 @@ export async function openProjectDiscussion(input: {
     const shell = readThreadShell(currentTarget.threadRef);
     if (
       shell !== null &&
+      !isThreadPoppedOut(currentTarget.threadRef) &&
       shell.environmentId === projectRef.environmentId &&
       shell.projectId === projectRef.projectId
     ) {

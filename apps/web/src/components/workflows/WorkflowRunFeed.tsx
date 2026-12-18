@@ -6,7 +6,9 @@ import {
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
 import {
+  DISCUSSION_WORKFLOW,
   EnvironmentId,
+  ProjectId,
   ThreadId,
   type WorkflowQuestion,
   type WorkflowRun,
@@ -24,6 +26,7 @@ import {
   CheckIcon,
   CircleAlertIcon,
   HourglassIcon,
+  MessagesSquareIcon,
   MoonIcon,
   SquareIcon,
 } from "lucide-react";
@@ -231,6 +234,7 @@ export function WorkflowRunFeed({
   parent: listedParent,
   shownTab,
   onSelect,
+  onOpenDiscussion,
   onOpenThread,
   onOpenReference,
   onDecide,
@@ -244,6 +248,7 @@ export function WorkflowRunFeed({
   /** What shows beside the run, so the card or chip that opened it can say so. */
   readonly shownTab: WorkflowPaneTab | null;
   readonly onSelect: (runId: string | null) => void;
+  readonly onOpenDiscussion?: ((runId: string, projectId: ProjectId) => void) | undefined;
   readonly onOpenThread: (thread: WorkflowThreadTarget) => void;
   readonly onOpenReference: (reference: WorkflowRunReference, opener: HTMLButtonElement) => void;
   /** Where its questions are decided instead of here: each shows as a way there. */
@@ -502,6 +507,10 @@ export function WorkflowRunFeed({
     Boolean(detail.error) ||
     feed === null ||
     (feed.length === 0 && run.status === "paused" && loose.length === 0);
+  const discussionProjectId =
+    run.workflow === DISCUSSION_WORKFLOW && detail.data?.discussion?.project
+      ? ProjectId.make(detail.data.discussion.project)
+      : null;
 
   return (
     <AnswerDrafts.Provider value={answerDrafts}>
@@ -534,6 +543,16 @@ export function WorkflowRunFeed({
               <bdi dir={textDirection(run.title)}>{run.title}</bdi>
             </h2>
             <WorkflowStateWord node={node} />
+            {onOpenDiscussion && discussionProjectId !== null ? (
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() => onOpenDiscussion(run.runId, discussionProjectId)}
+              >
+                <MessagesSquareIcon aria-hidden />
+                {m(msg("Open discussion"))}
+              </Button>
+            ) : null}
             {ended ? null : (
               <Button
                 size="xs"

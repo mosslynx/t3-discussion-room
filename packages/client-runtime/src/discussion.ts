@@ -3367,11 +3367,13 @@ export function discussionActiveMemberSummaries(input: {
     input.discussionEnvironmentId,
     input.runActive,
   );
+  const isPublicView =
+    input.audience === null || input.audience.length >= input.participants.length;
   return overall.map((member, index) => {
     const scopedThreadRef = scoped[index]?.threadRef ?? null;
     return {
       ...member,
-      threadRef: scopedThreadRef ?? member.threadRef,
+      threadRef: isPublicView ? (scopedThreadRef ?? member.threadRef) : scopedThreadRef,
       hasScopedThread: scopedThreadRef !== null,
     };
   });
@@ -3952,7 +3954,7 @@ export function discussionCompactMemberTarget(input: {
     input.discussionEnvironmentId,
     input.runActive,
   )[input.memberIndex];
-  const threadRef = scoped?.threadRef ?? overall.threadRef;
+  const threadRef = scoped?.threadRef ?? null;
   if (threadRef === null) return null;
   return {
     ...overall,

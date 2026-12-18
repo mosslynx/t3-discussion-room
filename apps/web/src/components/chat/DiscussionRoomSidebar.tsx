@@ -162,6 +162,7 @@ export interface DiscussionRoomSidebarProps {
   readonly onBackToAllThreads: () => void;
   readonly isArchived?: boolean | undefined;
   readonly isEnded?: boolean | undefined;
+  readonly isPaused?: boolean | undefined;
   readonly mutatingLifecycle?: boolean | undefined;
   readonly onArchiveDiscussion?: (() => void) | undefined;
   readonly onUnarchiveDiscussion?: (() => void) | undefined;
@@ -482,7 +483,10 @@ function DiscussionMemberRow({
   const displayBranch = branch && !/^discussion-[a-f0-9]+$/i.test(branch) ? branch : null;
   const worktreeName =
     projection?.thread.worktreePath?.split(/[\\/]/).filter(Boolean).at(-1) ?? null;
-  const isForkedThread = projection?.thread.lineage?.relationshipToParent === "fork";
+  const hasNativeForkProviderThread =
+    projection?.providerThreads.some((thread) => thread.forkedFrom !== null) ?? false;
+  const isForkedThread =
+    projection?.thread.lineage?.relationshipToParent === "fork" && hasNativeForkProviderThread;
   const showBranchInheritance = isInActiveBranch && member.hasScopedThread && projection !== null;
 
   const memberTraits: TraitsSelectionInput | null = provider
@@ -620,7 +624,7 @@ function DiscussionMemberRow({
                       <span>
                         {isForkedThread
                           ? gt({ context: "discussion branch inheritance badge" })`Fork`
-                          : gt({ context: "discussion branch inheritance badge" })`Standalone`}
+                          : gt({ context: "discussion branch inheritance badge" })`Transcript`}
                       </span>
                     </span>
                   ) : null}
@@ -649,11 +653,11 @@ function DiscussionMemberRow({
                         : null}
                   </span>
                 ) : null}
-                {projection ? (
+                {showBranchInheritance ? (
                   <span className="text-muted-foreground">
                     {isForkedThread
                       ? gt`Context inheritance: Native fork (reuses prior memory)`
-                      : gt`Context inheritance: Standalone context`}
+                      : gt`Context inheritance: Transcript context`}
                   </span>
                 ) : null}
                 {branch ? (
@@ -1406,6 +1410,9 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
   const pickerOptions = props.pickerOptions ?? props.options;
   const effortDisplay = props.effortDisplay ?? "label";
   const environment = useEnvironment(props.environmentId);
+  const canStartDiscussion = useAtomValue(
+    serverEnvironment.startDiscussion.permissionAtom(props.environmentId),
+  );
   const canUpdateDiscussion = useAtomValue(
     serverEnvironment.updateDiscussion.permissionAtom(props.environmentId),
   );
@@ -1612,9 +1619,23 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                         members={props.members}
                         activeMemberIndices={activeMemberIndices}
                         providers={props.providers}
-                        disabled={props.isEnded === true}
+                        disabled={
+                          props.isEnded === true ||
+                          props.isPaused === true ||
+                          (props.isStarted ? !canUpdateDiscussion : !canStartDiscussion)
+                        }
                         disabledReason={
-                          props.isEnded === true ? gt`This discussion has ended` : null
+                          props.isEnded === true
+                            ? gt`This discussion has ended`
+                            : props.isPaused === true
+                              ? gt`This discussion is paused`
+                              : props.isStarted
+                                ? !canUpdateDiscussion
+                                  ? gt`You don’t have permission to update this discussion.`
+                                  : null
+                                : !canStartDiscussion
+                                  ? gt`You don’t have permission to start a discussion.`
+                                  : null
                         }
                         popupSide={popupSide}
                         popupAlign={iconPopupAlign}

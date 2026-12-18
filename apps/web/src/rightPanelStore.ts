@@ -311,7 +311,10 @@ interface RightPanelStoreState {
   show: (ref: ScopedThreadRef) => void;
   close: (ref: ScopedThreadRef) => void;
   setMaximized: (ref: ScopedThreadRef, maximized: boolean) => void;
-  toggleVisibility: (ref: ScopedThreadRef, inPopout?: boolean) => void;
+  toggleVisibility: (
+    ref: ScopedThreadRef,
+    hiddenSurfaces?: boolean | "popout" | "discussion",
+  ) => void;
   setThreadPanelOpen: (
     ref: ScopedThreadRef,
     presentation: ThreadPanelPresentation,
@@ -1674,14 +1677,20 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             return maximized ? { ...rest, maximized: true } : rest;
           }),
         ),
-      toggleVisibility: (ref, inPopout) =>
+      toggleVisibility: (ref, hiddenSurfaces) =>
         set((state) =>
           userAction(state, scopedThreadKey(ref), (current) => {
+            const hiddenPredicate =
+              hiddenSurfaces === "discussion"
+                ? isHostThreadSurface
+                : hiddenSurfaces === true || hiddenSurfaces === "popout"
+                  ? isConversationSurface
+                  : null;
             // With only hidden tabs, explicitly opening the panel shows the launcher.
             if (
-              inPopout &&
+              hiddenPredicate !== null &&
               current.activeSurfaceId !== null &&
-              current.surfaces.every(isConversationSurface)
+              current.surfaces.every(hiddenPredicate)
             ) {
               const { maximized: _maximized, ...rest } = current;
               return { ...rest, isOpen: true, activeSurfaceId: null };
@@ -1816,12 +1825,22 @@ function isConversationSurface(surface: RightPanelSurface) {
   return surface.kind === "thread" || surface.kind === "linked-thread";
 }
 
-/**
- * A panel as a thread pop-out shows it: without the tabs that hold another conversation. A
- * pop-out has one conversation, and the stored tabs wait for the thread to return.
- */
-export function withoutConversationSurfaces(state: ThreadRightPanelState): ThreadRightPanelState {
-  const surfaces = state.surfaces.filter((surface) => !isConversationSurface(surface));
+function isHostThreadSurface(surface: RightPanelSurface) {
+  return (
+    isConversationSurface(surface) ||
+    surface.kind === "diff" ||
+    surface.kind === "pull-request" ||
+    surface.kind === "pull-requests" ||
+    surface.kind === "issue" ||
+    surface.kind === "subagents"
+  );
+}
+
+function withoutFilteredSurfaces(
+  state: ThreadRightPanelState,
+  isHidden: (surface: RightPanelSurface) => boolean,
+): ThreadRightPanelState {
+  const surfaces = state.surfaces.filter((surface) => !isHidden(surface));
   if (surfaces.length === state.surfaces.length) return state;
   if (
     state.activeSurfaceId === null ||
@@ -1831,6 +1850,22 @@ export function withoutConversationSurfaces(state: ThreadRightPanelState): Threa
   }
   const fallback = surfaces[0];
   return fallback ? { ...state, surfaces, activeSurfaceId: fallback.id } : EMPTY_THREAD_STATE;
+}
+
+/**
+ * A panel as a thread pop-out shows it: without the tabs that hold another conversation. A
+ * pop-out has one conversation, and the stored tabs wait for the thread to return.
+ */
+export function withoutConversationSurfaces(state: ThreadRightPanelState): ThreadRightPanelState {
+  return withoutFilteredSurfaces(state, isConversationSurface);
+}
+
+/**
+ * A panel while a discussion rides on this route: hides host-thread-only tabs in render while
+ * keeping project-level tabs usable and preserving the host thread's stored workspace.
+ */
+export function withoutHostThreadSurfaces(state: ThreadRightPanelState): ThreadRightPanelState {
+  return withoutFilteredSurfaces(state, isHostThreadSurface);
 }
 
 export function selectThreadRightPanelState(

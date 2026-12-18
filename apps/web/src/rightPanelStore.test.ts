@@ -15,6 +15,7 @@ import {
   selectThreadPanelOpen,
   selectThreadRightPanelState,
   useRightPanelStore,
+  withoutHostThreadSurfaces,
 } from "./rightPanelStore";
 
 const refA = scopeThreadRef("env-1" as EnvironmentId, ThreadId.make("thread-A"));
@@ -1046,5 +1047,49 @@ describe("rightPanelStore", () => {
       "diff",
       "file:src/next.ts",
     ]);
+  });
+
+  it("hides host-thread surfaces during a discussion without deleting them from the store", () => {
+    const store = useRightPanelStore.getState();
+    store.open(refA, "diff");
+    store.openThread(refA, ThreadId.make("side-1"));
+    store.open(refA, "subagents");
+    store.open(refA, "pull-requests");
+
+    const hostOnly = selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA);
+    expect(withoutHostThreadSurfaces(hostOnly)).toEqual({
+      isOpen: false,
+      activeSurfaceId: null,
+      surfaces: [],
+    });
+
+    // Opening the panel while only host-thread tabs exist reveals the launcher without deleting them.
+    store.toggleVisibility(refA, "discussion");
+    const launched = withoutHostThreadSurfaces(
+      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA),
+    );
+    expect(launched.isOpen).toBe(true);
+    expect(launched.activeSurfaceId).toBeNull();
+    expect(launched.surfaces).toEqual([]);
+
+    // Project-level tabs stay visible and become the fallback active surface while host tabs stay stored.
+    store.open(refA, "files");
+    store.openBrowser(refA, "tab-1");
+    store.open(refA, "diff");
+    const mixed = selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA);
+    const filtered = withoutHostThreadSurfaces(mixed);
+    expect(filtered.isOpen).toBe(true);
+    expect(filtered.surfaces.map((surface) => surface.id)).toEqual(["files", "browser:tab-1"]);
+    expect(filtered.activeSurfaceId).toBe("files");
+    // Host thread's stored workspace remains intact when leaving the discussion.
+    expect(mixed.surfaces.map((surface) => surface.id)).toEqual([
+      "diff",
+      "thread:side-1",
+      "subagents",
+      "pull-requests",
+      "files",
+      "browser:tab-1",
+    ]);
+    expect(mixed.activeSurfaceId).toBe("diff");
   });
 });

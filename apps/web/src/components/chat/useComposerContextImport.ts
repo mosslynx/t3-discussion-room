@@ -103,6 +103,7 @@ async function downloadAttachmentBlob(url: string): Promise<Blob | null> {
 export function useComposerContextImport(input: {
   readonly environmentId: EnvironmentId;
   readonly linkedEnvironments: ReadonlyMap<EnvironmentId, string>;
+  readonly allowThreadContexts?: boolean | undefined;
   readonly activeThread: ChatComposerProps["activeThread"];
   readonly activeThreadId: ChatComposerProps["activeThreadId"];
   readonly composerDraftTarget: ChatComposerProps["composerDraftTarget"];
@@ -126,6 +127,7 @@ export function useComposerContextImport(input: {
   const {
     environmentId,
     linkedEnvironments,
+    allowThreadContexts = true,
     activeThread,
     activeThreadId,
     composerDraftTarget,
@@ -496,6 +498,8 @@ export function useComposerContextImport(input: {
           break;
         }
         case "thread": {
+          // Discussions disable MCP tools on member threads, so pasted links stay plain text.
+          if (!allowThreadContexts) break;
           // The agent reads threads on its own server and the machines it links to; a pasted
           // thread from any other machine is dropped.
           if (
@@ -522,8 +526,8 @@ export function useComposerContextImport(input: {
         }
         case "environment": {
           // A machine means the same machine from any thread, so a pasted one is kept,
-          // but not in an answer to an agent's question, which carries no machines.
-          if (questionAttachmentTarget !== null) break;
+          // but not in discussions or answers to an agent's question, which carry no machines.
+          if (!allowThreadContexts || questionAttachmentTarget !== null) break;
           addComposerDraftEnvironmentContexts(composerDraftTarget, [record], {
             appendReference: false,
           });

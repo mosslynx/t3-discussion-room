@@ -29,6 +29,7 @@ import {
   ArrowUpIcon,
   CircleAlertIcon,
   Clock3Icon,
+  PlayIcon,
   ReplyIcon,
   RotateCcwIcon,
   XIcon,
@@ -288,8 +289,12 @@ export function DiscussionComposer({
   const archived = !!run && !ended && isDiscussionArchived(run);
   const canStart = useAtomValue(serverEnvironment.startDiscussion.permissionAtom(environmentId));
   const canUpdate = useAtomValue(serverEnvironment.updateDiscussion.permissionAtom(environmentId));
+  const canResume = useAtomValue(serverEnvironment.resumeWorkflowRun.permissionAtom(environmentId));
   const start = useAtomCommand(serverEnvironment.startDiscussion, { reportFailure: false });
   const update = useAtomCommand(serverEnvironment.updateDiscussion, { reportFailure: false });
+  const resumeWorkflow = useAtomCommand(serverEnvironment.resumeWorkflowRun, {
+    reportFailure: false,
+  });
   const startThreadTurn = useOrchestrationCommand(threadEnvironment.startTurn, {
     reportFailure: false,
   });
@@ -988,7 +993,9 @@ export function DiscussionComposer({
     !canStop &&
     !busy &&
     compactingMemberIndices.size === 0;
-  const canStartSideChat = activeMemberIndices.length >= 2;
+  const canStartSideChat =
+    activeMemberIndices.length >= 2 &&
+    (run ? canUpdate && !ended && run.status !== "paused" : canStart);
   const sideChatCommandAvailable = canStartSideChat && !discussionHasNonPromptContent;
   const localCommandDraft =
     !discussionHasNonPromptContent &&
@@ -1635,6 +1642,27 @@ export function DiscussionComposer({
     if (!run || !ended) return;
     void runLifecycleAction({ _tag: "reopen" }, gt`Could not reopen discussion`);
   };
+  const resumeDiscussion = async () => {
+    if (!run || ended || run.status !== "paused" || run.retired || !canResume || mutatingLifecycle)
+      return;
+    setMutatingLifecycle(true);
+    const result = await resumeWorkflow({
+      environmentId,
+      input: { runId: run.runId },
+    });
+    setMutatingLifecycle(false);
+    if (result._tag === "Failure") {
+      if (!isAtomCommandInterrupted(result)) {
+        toastManager.add({
+          type: "error",
+          title: gt`Could not resume the run`,
+          description: thrownErrorMessage(squashAtomCommandFailure(result), m),
+        });
+      }
+      return;
+    }
+    refresh();
+  };
   const currentDiscussionKey = formatDiscussionSidebarKey(
     environmentId,
     discussionSearchParamValue(run?.runId ?? runId),
@@ -2072,6 +2100,7 @@ export function DiscussionComposer({
           labels={labels}
           providers={providers}
           options={options}
+          canUpdate={canUpdate}
           disabled={busy}
           onQuote={(ids) => chooseShare(ids, null, "normal")}
           onReply={(index, sourceId) => {
@@ -2193,6 +2222,16 @@ export function DiscussionComposer({
               >
                 <RotateCcwIcon aria-hidden />
                 <T>Reopen discussion</T>
+              </Button>
+            ) : !ended && run?.status === "paused" && canResume && !run.retired ? (
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={mutatingLifecycle}
+                onClick={() => void resumeDiscussion()}
+              >
+                <PlayIcon aria-hidden />
+                <T>Resume</T>
               </Button>
             ) : null}
           </div>
@@ -2579,7 +2618,13 @@ export function DiscussionComposer({
               }
               runActive={!!run && !ended}
               isStarted={Boolean(input)}
-              canEditModels={!ended && !busy && !mutatingMembers && run?.status !== "paused"}
+              canEditModels={
+                (input ? canUpdate : canStart) &&
+                !ended &&
+                !busy &&
+                !mutatingMembers &&
+                run?.status !== "paused"
+              }
               canManageMembers={canManageMembers}
               memberManageDisabledReason={memberManageDisabledReason}
               summaryModel={effectiveSummaryModel}
@@ -2613,6 +2658,7 @@ export function DiscussionComposer({
               }
               isArchived={archived}
               isEnded={ended}
+              isPaused={!ended && run?.status === "paused"}
               mutatingLifecycle={mutatingLifecycle}
               onArchiveDiscussion={run && !ended && !archived ? archiveDiscussion : undefined}
               onUnarchiveDiscussion={run && !ended && archived ? unarchiveDiscussion : undefined}

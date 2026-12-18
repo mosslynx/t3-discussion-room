@@ -378,6 +378,7 @@ export interface ChatComposerHandle {
   focusAtEnd: () => void;
   focusAt: (cursor: number) => void;
   addDroppedFiles: (files: File[]) => void;
+  attachFiles: (files: File[], options?: { readonly focus?: boolean }) => Promise<boolean>;
   /**
    * Stages files only when this composer belongs to `threadRef`: null for another thread, else
    * whether intake staged any of them (it reports its own rejections).
@@ -1815,6 +1816,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   } = useComposerContextImport({
     environmentId,
     linkedEnvironments,
+    allowThreadContexts: !props.discussion,
     activeThread,
     activeThreadId,
     composerDraftTarget,
@@ -4088,6 +4090,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   );
 
   useThreadContextDrop(composerFormRef, environmentId, attachmentTargetKey, (refs, isActive) => {
+    if (props.discussion) return;
     const records = refs.flatMap((ref) => {
       // The agent reads a linked machine's thread itself, like the `@` picker's; any other
       // machine's comes in as its transcript.
@@ -4236,6 +4239,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         composerEditorRef.current?.focusAt(cursor);
       },
       addDroppedFiles: addComposerAttachmentsAndFocus,
+      attachFiles: (files, options) => {
+        const draftKey = attachmentTargetKeyRef.current;
+        return stageComposerAttachments(files, options).then(({ inserted, staged }) => {
+          // Intake can finish after a switch to another chat; leave that chat's caret alone.
+          const sameDraft =
+            composerMountedRef.current && attachmentTargetKeyRef.current === draftKey;
+          if (!inserted && sameDraft && options?.focus !== false) focusComposer();
+          return staged > 0;
+        });
+      },
       attachFilesToThread: (threadRef, files, options) => {
         if (!composerBelongsToThread(threadRef)) return null;
         const draftKey = attachmentTargetKeyRef.current;
@@ -4726,7 +4739,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         }}
         className="w-full min-w-0"
         data-chat-composer-form="true"
-        {...threadContextDropTargetProps()}
+        {...(props.discussion ? {} : threadContextDropTargetProps())}
       >
         {dictationPill === null ? null : dictationPillHost ? (
           createPortal(dictationPill, dictationPillHost)

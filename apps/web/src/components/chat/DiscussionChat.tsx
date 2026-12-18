@@ -39,6 +39,7 @@ import { buildThreadRouteParams, resolveThreadRouteTarget } from "../../threadRo
 
 import {
   formatDiscussionSidebarKey,
+  useClaimDiscussionSidebarSlot,
   useDiscussionSidebarSlot,
 } from "../sidebar/discussionSidebarSlot";
 import { Menu, MenuItem, MenuPopup, MenuTrigger, MenuSeparator, MenuShortcut } from "../ui/menu";
@@ -394,8 +395,10 @@ export default function DiscussionChat(props: DiscussionProps) {
     environmentId,
     discussionSearchParamValue(runId),
   );
+  useClaimDiscussionSidebarSlot(currentDiscussionKey);
   const fallbackEnded = data ? data.run.endedAt !== null : false;
   const fallbackArchived = data ? !fallbackEnded && isDiscussionArchived(data.run) : false;
+  const fallbackPaused = data ? !fallbackEnded && data.run.status === "paused" : false;
   const runFallbackLifecycleAction = async (
     action:
       | { readonly _tag: "archive" }
@@ -453,6 +456,7 @@ export default function DiscussionChat(props: DiscussionProps) {
             }
             isArchived={fallbackArchived}
             isEnded={fallbackEnded}
+            isPaused={fallbackPaused}
             mutatingLifecycle={mutatingLifecycle}
             onArchiveDiscussion={
               data && !fallbackEnded && !fallbackArchived

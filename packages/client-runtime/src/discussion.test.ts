@@ -706,6 +706,10 @@ describe("client-runtime discussion logic", () => {
       runActive: true,
     });
     expect(activeMembers[0]?.threadRef?.threadId).toBe(ThreadId.make("t2-0"));
+    expect(activeMembers[0]?.hasScopedThread).toBe(true);
+    // Unstarted branch members must not fall back to their public threadRef.
+    expect(activeMembers[1]?.threadRef).toBeNull();
+    expect(activeMembers[1]?.hasScopedThread).toBe(false);
     expect(
       discussionCompactMemberTarget({
         scopedTimeline: discussionViewItems(timeline, [0], allMembers.length),
@@ -717,6 +721,28 @@ describe("client-runtime discussion logic", () => {
         memberIndex: 0,
       })?.threadRef?.threadId,
     ).toBe(ThreadId.make("t2-0"));
+    // Empty private chat must not fall back to compacting the public thread.
+    expect(
+      discussionCompactMemberTarget({
+        scopedTimeline: discussionViewItems(timeline, [1], allMembers.length),
+        allTimeline: timeline,
+        participants: allMembers,
+        selections: [codex, agy, claude],
+        discussionEnvironmentId: ENV_LOCAL,
+        runActive: true,
+        memberIndex: 1,
+      }),
+    ).toBeNull();
+    // Public view keeps public member threadRefs.
+    const publicMembers = discussionActiveMemberSummaries({
+      allTimeline: timeline,
+      audience: null,
+      participants: allMembers,
+      selections: [codex, agy, claude],
+      discussionEnvironmentId: ENV_LOCAL,
+      runActive: true,
+    });
+    expect(publicMembers[1]?.threadRef?.threadId).toBe(ThreadId.make("t3-1"));
     expect(
       discussionCompactableMembers({
         members: activeMembers,

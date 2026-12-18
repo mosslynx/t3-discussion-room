@@ -1133,6 +1133,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const shownDiscussionParam = useShownDiscussionParam(routeModalOpen);
   const discussionSidebarSlot = useDiscussionSidebarSlot();
   const hasDiscussionSidebarSlot = discussionSidebarSlot !== null;
+  const activeDiscussionOwnerKey = discussionSidebarSlot?.activeOwnerKey ?? null;
   const peekedDiscussionKey = discussionSidebarSlot?.peekedDiscussionKey ?? null;
   const setPeekedDiscussionKey = discussionSidebarSlot?.setPeekedDiscussionKey;
   const setDiscussionSlotElement = discussionSidebarSlot?.setSlotElement;
@@ -2258,6 +2259,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     coParkingKeys?: ReadonlySet<string>,
     wrap = true,
   ): (() => void) | null => {
+    // Parking the underlying host thread while peeking must not evict an active discussion.
+    if (parseDiscussionSearchParam(selectDiscussionSearchParam(router.state.location)) !== null) {
+      return null;
+    }
     if (readRouteThreadKey(router) !== threadKey) return null;
     const shell = threadByKeyRef.current.get(threadKey);
     const orderedKeys = orderedThreadKeysRef.current;
@@ -4107,8 +4112,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     : null;
   const isPeekingGlobal =
     currentDiscussionKey !== null && peekedDiscussionKey === currentDiscussionKey;
+  const hasActiveDiscussionOwner =
+    currentDiscussionKey !== null && activeDiscussionOwnerKey === currentDiscussionKey;
   const showDiscussionRoomSlot =
-    hasDiscussionSidebarSlot && currentDiscussionKey !== null && !isPeekingGlobal;
+    hasDiscussionSidebarSlot && hasActiveDiscussionOwner && !isPeekingGlobal;
 
   return (
     <SidebarFolderDrop>

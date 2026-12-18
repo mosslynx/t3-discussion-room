@@ -736,10 +736,27 @@ describe("discussionHelpers", () => {
     expect(isQueuedDiscussionUnchanged("__empty__", queuedA)).toBe(false);
     expect(isQueuedDiscussionUnchanged("__empty__", null)).toBe(true);
 
-    // Server represents active agent replies with status: "waiting" as well as "running".
-    expect(isDiscussionRunActiveForArchive({ status: "waiting", endedAt: null, tags: [] })).toBe(
-      true,
-    );
+    // Idle chat discussions wait on `message-<turn>` and must not trigger active archive warnings.
+    expect(
+      isDiscussionRunActiveForArchive({
+        status: "waiting",
+        detail: "message-1",
+        endedAt: null,
+        tags: [],
+      }),
+    ).toBe(false);
+    expect(
+      isDiscussionRunActiveForArchive({ status: "waiting", detail: null, endedAt: null, tags: [] }),
+    ).toBe(false);
+    // Server represents active agent replies with status: "waiting" + agent step detail as well as "running".
+    expect(
+      isDiscussionRunActiveForArchive({
+        status: "waiting",
+        detail: "agent reply-1-0-1",
+        endedAt: null,
+        tags: [],
+      }),
+    ).toBe(true);
     expect(isDiscussionRunActiveForArchive({ status: "running", endedAt: null, tags: [] })).toBe(
       true,
     );
@@ -749,6 +766,7 @@ describe("discussionHelpers", () => {
     expect(
       isDiscussionRunActiveForArchive({
         status: "waiting",
+        detail: "agent reply-1-0-1",
         endedAt: null,
         tags: [DISCUSSION_ARCHIVED_TAG],
       }),

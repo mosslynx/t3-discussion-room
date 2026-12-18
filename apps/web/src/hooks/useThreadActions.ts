@@ -38,6 +38,10 @@ import { orchestrationEnvironment } from "../state/orchestration";
 import { projectEnvironment } from "../state/projects";
 import { threadEnvironment } from "../state/threads";
 import { vcsEnvironment } from "../state/vcs";
+import {
+  parseDiscussionSearchParam,
+  selectDiscussionSearchParam,
+} from "../components/chat/discussion.logic";
 import { useNewThreadHandler } from "./useHandleNewThread";
 import {
   readArchivedProject,
@@ -483,6 +487,11 @@ export function useThreadActions() {
     const shouldNavigateToDraft =
       currentRouteThreadRef?.threadId === threadRef.threadId &&
       currentRouteThreadRef.environmentId === threadRef.environmentId;
+    const activeDiscussionParam = shouldNavigateToDraft
+      ? selectDiscussionSearchParam(router.state.location)
+      : null;
+    const preservedDiscussionParam =
+      parseDiscussionSearchParam(activeDiscussionParam) !== null ? activeDiscussionParam : null;
     let navigatedDuringArchive = false;
     // The missing-thread redirect can replace this entry before the reply arrives; any other
     // history action while the archive is pending is the user's own choice, which must win.
@@ -508,13 +517,21 @@ export function useThreadActions() {
     showThreadUndoNotice({
       action: "Archived",
       claim: action,
-      undo: () => unarchiveThread(threadRef, { navigate: shouldNavigateToDraft }),
+      undo: () =>
+        unarchiveThread(threadRef, {
+          navigate: shouldNavigateToDraft && preservedDiscussionParam === null,
+        }),
       failureTitle: msg("Failed to undo archive"),
     });
 
     if (shouldNavigateToDraft && !navigatedDuringArchive) {
       const navigationResult = await settlePromise(() =>
-        handleNewThread(scopeProjectRef(thread.environmentId, thread.projectId)),
+        handleNewThread(
+          scopeProjectRef(thread.environmentId, thread.projectId),
+          preservedDiscussionParam !== null
+            ? { search: { discussion: preservedDiscussionParam } }
+            : undefined,
+        ),
       );
       if (navigationResult._tag === "Failure") {
         return navigationResult;
@@ -750,6 +767,11 @@ export function useThreadActions() {
     const shouldNavigateToFallback =
       currentRouteThreadRef?.threadId === threadRef.threadId &&
       currentRouteThreadRef.environmentId === threadRef.environmentId;
+    const activeDiscussionParam = shouldNavigateToFallback
+      ? selectDiscussionSearchParam(router.state.location)
+      : null;
+    const preservedDiscussionParam =
+      parseDiscussionSearchParam(activeDiscussionParam) !== null ? activeDiscussionParam : null;
     const fallbackThreadId = getFallbackThreadIdAfterDelete({
       threads,
       deletedThreadId: threadRef.threadId,
@@ -799,20 +821,29 @@ export function useThreadActions() {
     clearDeletedThreadPanelState(threadRef);
 
     if (shouldNavigateToFallback && !navigatedDuringDelete) {
-      const fallbackThread = fallbackThreadId
-        ? readThreadShell(scopeThreadRef(threadRef.environmentId, fallbackThreadId))
-        : null;
-      await navigateAfterThreadDeletion(() =>
-        fallbackThread
-          ? router.navigate({
-              to: "/$environmentId/$threadId",
-              params: buildThreadRouteParams(
-                scopeThreadRef(fallbackThread.environmentId, fallbackThread.id),
-              ),
-              replace: true,
-            })
-          : router.navigate({ to: "/", replace: true }),
-      );
+      if (preservedDiscussionParam !== null) {
+        await navigateAfterThreadDeletion(async () => {
+          await handleNewThread(scopeProjectRef(thread.environmentId, thread.projectId), {
+            replace: true,
+            search: { discussion: preservedDiscussionParam },
+          });
+        });
+      } else {
+        const fallbackThread = fallbackThreadId
+          ? readThreadShell(scopeThreadRef(threadRef.environmentId, fallbackThreadId))
+          : null;
+        await navigateAfterThreadDeletion(() =>
+          fallbackThread
+            ? router.navigate({
+                to: "/$environmentId/$threadId",
+                params: buildThreadRouteParams(
+                  scopeThreadRef(fallbackThread.environmentId, fallbackThread.id),
+                ),
+                replace: true,
+              })
+            : router.navigate({ to: "/", replace: true }),
+        );
+      }
     }
 
     if (!shouldDeleteWorktree || !orphanedWorktreePath || !threadProject) {

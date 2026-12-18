@@ -53,6 +53,21 @@ describe("importPastedComposerText", () => {
     expect(importPastedComposerText(withBrackets, importAll([]))).toBe(chip("Fix login"));
   });
 
+  it("keeps pasted thread links as plain text when thread context import is declined", () => {
+    const target = threadChipCopyTarget(thread, "Fix the login flow");
+    const pasted = clipboard({
+      "text/plain": `See ${target.value}`,
+      [COMPOSER_CONTEXT_CLIPBOARD_MIME]: encodeComposerContextFragment(target.fragment!)!,
+    });
+    expect(importPastedComposerText(pasted, () => new Map())).toBe(`See ${target.value}`);
+    const plainLink = clipboard({
+      "text/plain": "Check https://app.t3.codes/threads/env-1/thread-1 please",
+    });
+    expect(importPastedComposerText(plainLink, () => new Map())).toBe(
+      "Check https://app.t3.codes/threads/env-1/thread-1 please",
+    );
+  });
+
   it("imports CRLF and CR clipboard text with LF line breaks", () => {
     expect(
       importPastedComposerText(clipboard({ "text/plain": "x\r\n\r\ny\rz" }), () => new Map()),

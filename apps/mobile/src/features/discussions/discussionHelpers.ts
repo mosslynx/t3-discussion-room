@@ -521,15 +521,24 @@ export function resolveTurnSummaryTarget(input: {
   };
 }
 
+const DISCUSSION_IDLE_MESSAGE_WAIT = /^message-\d+$/;
+
 /**
- * Server reports active agent replies as `status: "waiting"` (`detail: "agent ..."`) as well as
- * `status: "running"`, so any non-terminal, non-archived running/waiting run must confirm archive.
+ * Active agent replies run under `status: "running"` or `status: "waiting"` with an agent step
+ * detail (e.g. `agent reply-1-0-1`), whereas an idle chat waits on `message-<turn>`.
  */
 export function isDiscussionRunActiveForArchive(
-  run: Pick<WorkflowRun, "status" | "endedAt" | "tags">,
+  run: Pick<WorkflowRun, "status" | "endedAt" | "tags"> & {
+    readonly detail?: string | null | undefined;
+  },
 ): boolean {
   if (run.endedAt !== null || isDiscussionArchived(run)) return false;
-  return run.status === "running" || run.status === "waiting";
+  if (run.status === "running") return true;
+  if (run.status === "waiting") {
+    const detail = run.detail?.trim() ?? "";
+    return detail.length > 0 && !DISCUSSION_IDLE_MESSAGE_WAIT.test(detail);
+  }
+  return false;
 }
 
 export function resolveFirstDiscussionRecipients(input: {

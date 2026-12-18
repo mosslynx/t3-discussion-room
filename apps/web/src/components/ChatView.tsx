@@ -223,6 +223,7 @@ import {
   selectThreadPanelOpen,
   selectThreadRightPanelState,
   withoutConversationSurfaces,
+  withoutHostThreadSurfaces,
   useRightPanelStore,
 } from "../rightPanelStore";
 import { isPreviewSupportedInRuntime, useThreadPreviewState } from "../previewStateStore";
@@ -1371,71 +1372,6 @@ export default function ChatView(props: ChatViewProps) {
   if (anchorRunSettled) {
     setTimelineAnchor({ threadKey: activeThreadKey, messageId: null });
   }
-  const storedRightPanelState = useRightPanelStore((state) =>
-    selectThreadRightPanelState(state.byThreadKey, activeThreadRef),
-  );
-  const rightPanelState = poppedOut
-    ? withoutConversationSurfaces(storedRightPanelState)
-    : storedRightPanelState;
-  const shouldUsePlanSidebarSheet = prefersPlanSidebarSheet && rightPanelState.maximized !== true;
-  const activeRightPanelSurface = rightPanelState.isOpen
-    ? (rightPanelState.surfaces.find((surface) => surface.id === rightPanelState.activeSurfaceId) ??
-      null)
-    : null;
-  const diffOpen = activeRightPanelSurface?.kind === "diff";
-  const activePreviewState = useThreadPreviewState(activeThreadRef);
-  const activePreviewServerEpoch = activePreviewState.serverEpoch;
-  const resolvePreviewRuntimeTabId = activeThreadRef
-    ? (tabId: string) => previewRuntimeTabId(activeThreadRef, activePreviewServerEpoch, tabId)
-    : undefined;
-  const activePreviewMiniPlayer = usePreviewMiniPlayerStore((state) =>
-    selectThreadPreviewMiniPlayer(state.byThreadKey, activeThreadRef),
-  );
-  const panelTerminalIds = new Set(
-    rightPanelState.surfaces.flatMap((surface) =>
-      surface.kind === "terminal" ? surface.terminalIds : [],
-    ),
-  );
-  const canReuseTerminal = activeThreadKnownSessionsRaw !== null;
-  const previewPanelOpen = activeRightPanelSurface?.kind === "preview" && browserAvailable;
-  const rightPanelOpen = rightPanelState.isOpen;
-  const { active: panelAnimationsActive, durationMs: panelAnimationDurationMs } =
-    usePanelAnimationSettings();
-  // `usePanelPresence` keeps the last open value and compares it by identity, so it takes the
-  // store's own object. An object built in this render is new each time, and renders forever.
-  const rightPanelPresence = usePanelPresence(
-    rightPanelOpen && activeThreadRef !== null,
-    storedRightPanelState,
-    panelAnimationsActive,
-    activeThreadKey,
-    panelAnimationDurationMs,
-  );
-  const rightPanelPresent = rightPanelPresence.present;
-  const rightPanelControlsInPanel =
-    shouldUsePlanSidebarSheet && rightPanelPresent && rightPanelOpen;
-  const rightPanelControlsAtRoot = rightPanelPresent && !shouldUsePlanSidebarSheet;
-  // What the panel draws, which outlives `rightPanelState` while the panel animates closed.
-  const renderedRightPanelState =
-    rightPanelPresence.value !== null && poppedOut
-      ? withoutConversationSurfaces(rightPanelPresence.value)
-      : rightPanelPresence.value;
-  const renderedRightPanelSurfaces = renderedRightPanelState?.surfaces ?? [];
-  const renderedRightPanelSurface =
-    renderedRightPanelSurfaces.find(
-      (surface) => surface.id === renderedRightPanelState?.activeSurfaceId,
-    ) ?? null;
-  const previewMiniPlayerVisible = shouldRenderPreviewMiniPlayer(
-    activePreviewMiniPlayer?.source ?? null,
-    renderedRightPanelSurface,
-  );
-  const canMaximizeRightPanel = rightPanelOpen;
-  // An embedded side chat has no panel; a stale maximized flag would hide its own column.
-  const rightPanelMaximized =
-    !embedded && canMaximizeRightPanel && rightPanelState.maximized === true;
-  const inlineRightPanelOwnsTitleBar = rightPanelOpen && !shouldUsePlanSidebarSheet;
-  const [threadPanelPopoverHandle] = useState(PopoverCreateHandle);
-  const [chatCanvasStore] = useState(createChatCanvasStore);
-
   const latestRunSettled = isLatestRunSettled(activeLatestRun, activeRuntime);
   const activeThreadEnvironmentId = activeThread?.environmentId;
   const activeThreadProjectId = activeThread?.projectId;
@@ -1501,6 +1437,75 @@ export default function ChatView(props: ChatViewProps) {
         }
       : null;
   }
+  const storedRightPanelState = useRightPanelStore((state) =>
+    selectThreadRightPanelState(state.byThreadKey, activeThreadRef),
+  );
+  const rightPanelState =
+    openDiscussion !== null
+      ? withoutHostThreadSurfaces(storedRightPanelState)
+      : poppedOut
+        ? withoutConversationSurfaces(storedRightPanelState)
+        : storedRightPanelState;
+  const shouldUsePlanSidebarSheet = prefersPlanSidebarSheet && rightPanelState.maximized !== true;
+  const activeRightPanelSurface = rightPanelState.isOpen
+    ? (rightPanelState.surfaces.find((surface) => surface.id === rightPanelState.activeSurfaceId) ??
+      null)
+    : null;
+  const diffOpen = activeRightPanelSurface?.kind === "diff";
+  const activePreviewState = useThreadPreviewState(activeThreadRef);
+  const activePreviewServerEpoch = activePreviewState.serverEpoch;
+  const resolvePreviewRuntimeTabId = activeThreadRef
+    ? (tabId: string) => previewRuntimeTabId(activeThreadRef, activePreviewServerEpoch, tabId)
+    : undefined;
+  const activePreviewMiniPlayer = usePreviewMiniPlayerStore((state) =>
+    selectThreadPreviewMiniPlayer(state.byThreadKey, activeThreadRef),
+  );
+  const panelTerminalIds = new Set(
+    rightPanelState.surfaces.flatMap((surface) =>
+      surface.kind === "terminal" ? surface.terminalIds : [],
+    ),
+  );
+  const canReuseTerminal = activeThreadKnownSessionsRaw !== null;
+  const previewPanelOpen = activeRightPanelSurface?.kind === "preview" && browserAvailable;
+  const rightPanelOpen = rightPanelState.isOpen;
+  const { active: panelAnimationsActive, durationMs: panelAnimationDurationMs } =
+    usePanelAnimationSettings();
+  // `usePanelPresence` keeps the last open value and compares it by identity, so it takes the
+  // store's own object. An object built in this render is new each time, and renders forever.
+  const rightPanelPresence = usePanelPresence(
+    rightPanelOpen && activeThreadRef !== null,
+    storedRightPanelState,
+    panelAnimationsActive,
+    activeThreadKey,
+    panelAnimationDurationMs,
+  );
+  const rightPanelPresent = rightPanelPresence.present;
+  const rightPanelControlsInPanel =
+    shouldUsePlanSidebarSheet && rightPanelPresent && rightPanelOpen;
+  const rightPanelControlsAtRoot = rightPanelPresent && !shouldUsePlanSidebarSheet;
+  // What the panel draws, which outlives `rightPanelState` while the panel animates closed.
+  const renderedRightPanelState =
+    rightPanelPresence.value !== null && openDiscussion !== null
+      ? withoutHostThreadSurfaces(rightPanelPresence.value)
+      : rightPanelPresence.value !== null && poppedOut
+        ? withoutConversationSurfaces(rightPanelPresence.value)
+        : rightPanelPresence.value;
+  const renderedRightPanelSurfaces = renderedRightPanelState?.surfaces ?? [];
+  const renderedRightPanelSurface =
+    renderedRightPanelSurfaces.find(
+      (surface) => surface.id === renderedRightPanelState?.activeSurfaceId,
+    ) ?? null;
+  const previewMiniPlayerVisible = shouldRenderPreviewMiniPlayer(
+    activePreviewMiniPlayer?.source ?? null,
+    renderedRightPanelSurface,
+  );
+  const canMaximizeRightPanel = rightPanelOpen;
+  // An embedded side chat has no panel; a stale maximized flag would hide its own column.
+  const rightPanelMaximized =
+    !embedded && canMaximizeRightPanel && rightPanelState.maximized === true;
+  const inlineRightPanelOwnsTitleBar = rightPanelOpen && !shouldUsePlanSidebarSheet;
+  const [threadPanelPopoverHandle] = useState(PopoverCreateHandle);
+  const [chatCanvasStore] = useState(createChatCanvasStore);
   const navigateDiscussionSearch = (nextDiscussion: string | null, replace = false) => {
     const search = nextDiscussion === null ? {} : { discussion: nextDiscussion };
     if (routeKind === "draft" && draftId !== null) {
@@ -1738,12 +1743,16 @@ export default function ChatView(props: ChatViewProps) {
         worktreePath: activeThread?.worktreePath ?? null,
       })
     : null;
-  const providerStatuses = resolveProvidersForCwd(
+  const discussionGitCwd = activeProject?.workspaceRoot ?? null;
+  const rawEnvironmentProviders =
     (providerEnvironmentId === undefined
       ? undefined
-      : providersByEnvironment.get(providerEnvironmentId)) ?? EMPTY_PROVIDERS,
-    gitCwd,
-  );
+      : providersByEnvironment.get(providerEnvironmentId)) ?? EMPTY_PROVIDERS;
+  const providerStatuses = resolveProvidersForCwd(rawEnvironmentProviders, gitCwd);
+  const discussionProviderStatuses =
+    openDiscussion !== null && discussionGitCwd !== gitCwd
+      ? resolveProvidersForCwd(rawEnvironmentProviders, discussionGitCwd)
+      : providerStatuses;
   const composerModelSelectionApplies = draftModelSelectionApplies(
     { modelSelectionExplicit: composerModelSelectionExplicit },
     threadHasStarted(activeThread),
@@ -1781,13 +1790,18 @@ export default function ChatView(props: ChatViewProps) {
   // rule out a started thread: one whose machine is offline never loads its
   // messages, so it would otherwise be offered a machine picker that does nothing.
   const canChangeEnvironment =
-    hasMultipleEnvironments && !envLocked && draftId !== null && !draftThread?.promotedTo;
+    !openDiscussion &&
+    hasMultipleEnvironments &&
+    !envLocked &&
+    draftId !== null &&
+    !draftThread?.promotedTo;
 
   const loadBalancingSettings = useClientSettings((settings) => ({
     loadBalancingEnabled: settings.loadBalancingEnabled,
     loadBalancingWeights: settings.loadBalancingWeights,
   }));
   const automaticEnvironment = Boolean(
+    !openDiscussion &&
     clientSettingsHydrated &&
     draftId &&
     !envLocked &&
@@ -1819,6 +1833,10 @@ export default function ChatView(props: ChatViewProps) {
     settings,
     activeProject?.id ?? null,
   );
+  const discussionProviderInstanceEntries =
+    openDiscussion !== null && discussionGitCwd !== gitCwd
+      ? providerInstanceEntriesFor(discussionProviderStatuses, settings, activeProject?.id ?? null)
+      : providerInstanceEntries;
   const activeThreadModelInstanceId = activeThread?.modelSelection.instanceId;
   const { selectedProviderEntry, requestedDriverKind } = resolveComposerProviderSelection({
     entries: providerInstanceEntries,
@@ -2212,6 +2230,22 @@ export default function ChatView(props: ChatViewProps) {
     ),
     refresh: useEnvironmentQueryRefresh(gitStatusAtom).refresh,
   };
+  const discussionProjectGitStatusAtom =
+    openDiscussion !== null && discussionGitCwd !== null && discussionGitCwd !== gitStatusCwd
+      ? vcsEnvironment.status({
+          environmentId,
+          input: { cwd: discussionGitCwd },
+        })
+      : null;
+  const discussionProjectGitStatus = useAtomValue(
+    discussionProjectGitStatusAtom
+      ? chatGitStatusAtom(discussionProjectGitStatusAtom)
+      : NO_CHAT_GIT_STATUS_ATOM,
+  );
+  const discussionBaseRef =
+    (discussionProjectGitStatusAtom
+      ? discussionProjectGitStatus?.headSha
+      : gitStatusQuery.data?.headSha) ?? null;
   // A checkout, reset or pull changes files without a workspace mutation, so Files also keys on
   // Git's HEAD commit, or on its branch from a server that does not send the commit.
   const filesHead = gitStatusQuery.data?.headSha ?? gitStatusQuery.data?.refName ?? null;
@@ -2240,7 +2274,7 @@ export default function ChatView(props: ChatViewProps) {
     environmentId: openInEnvironmentId,
     keybindings,
     availableEditors,
-    openInCwd: gitCwd,
+    openInCwd: openDiscussion ? discussionGitCwd : gitCwd,
   });
   const manualCompactionProviderAvailable = hasAvailableCompactionProvider({
     providers: providerInstanceEntries,
@@ -2496,7 +2530,7 @@ export default function ChatView(props: ChatViewProps) {
     activeTerminalLabelsById,
     panelTerminalIds,
     canReuseTerminal,
-    gitCwd,
+    gitCwd: openDiscussion ? discussionGitCwd : gitCwd,
     setTerminalUiLaunchContext,
     setThreadError,
   });
@@ -2643,8 +2677,9 @@ export default function ChatView(props: ChatViewProps) {
     : linkedThreadPullRequestKey;
   const activeRunningTurnId = activeRuntime?.activeRunId ?? null;
   useProactivePanels({
-    threadRef: isServerThread && !embedded ? activeThreadRef : null,
-    enabled: settings.proactivePanelsEnabled && !shouldUsePlanSidebarSheet && !embedded,
+    threadRef: isServerThread && !embedded && !openDiscussion ? activeThreadRef : null,
+    enabled:
+      settings.proactivePanelsEnabled && !shouldUsePlanSidebarSheet && !embedded && !openDiscussion,
     poppedOut,
     settingsHydrated: clientSettingsHydrated,
     threadDetailLoading,
@@ -3057,7 +3092,8 @@ export default function ChatView(props: ChatViewProps) {
     threadPanelPresentation,
     isServerThread,
     embedded,
-    diffAvailable,
+    inDiscussion: openDiscussion !== null,
+    diffAvailable: !openDiscussion && diffAvailable,
     browserAvailable,
     canOperatePreview,
     diffOpen,
@@ -3065,10 +3101,10 @@ export default function ChatView(props: ChatViewProps) {
     rightPanelOpen,
     canMaximizeRightPanel,
     rightPanelMaximized,
-    supportsPullRequests,
-    pullRequestsSurfaceAvailable: linkedItemsSurfaceAvailable,
-    subagentsSurfaceAvailable,
-    gitCwd,
+    supportsPullRequests: !openDiscussion && supportsPullRequests,
+    pullRequestsSurfaceAvailable: !openDiscussion && linkedItemsSurfaceAvailable,
+    subagentsSurfaceAvailable: !openDiscussion && subagentsSurfaceAvailable,
+    gitCwd: openDiscussion ? discussionGitCwd : gitCwd,
     activeProjectCwd,
     onDiffPanelOpen,
   });
@@ -3489,6 +3525,7 @@ export default function ChatView(props: ChatViewProps) {
       ...rightPanelShortcuts,
       ...(openDiscussion
         ? {
+            "diff.toggle": () => false,
             "modelPicker.toggle": ({ event }) => {
               if (!event.repeat) discussionControls.current?.toggleModelPicker();
             },
@@ -3643,6 +3680,7 @@ export default function ChatView(props: ChatViewProps) {
     !embedded &&
     // A pop-out shows one conversation.
     !poppedOut &&
+    !openDiscussion &&
     canOperateThread &&
     activeThread?.lineage.sideChat !== true &&
     !isSubagentThread &&
@@ -3666,8 +3704,9 @@ export default function ChatView(props: ChatViewProps) {
     runShellCommandStable(command);
   });
   // Main-thread surfaces show this reason; `/side` sent anyway gets it as a toast.
-  const sideChatDisabledReason =
-    activeThread?.lineage.sideChat === true
+  const sideChatDisabledReason = openDiscussion
+    ? null
+    : activeThread?.lineage.sideChat === true
       ? gt`Side chats cannot start side chats.`
       : isSubagentThread
         ? gt`Subagent threads cannot start side chats.`
@@ -3903,27 +3942,33 @@ export default function ChatView(props: ChatViewProps) {
   const onExpandDraftImage = useStableCallback((preview: ExpandedImagePreview) => {
     openExpandedImagePreview(routeThreadKey, preview);
   });
-  const canAttachPreviewFile =
-    canOperateThread &&
-    supportsAttachmentUploads &&
-    !isProviderSubagent &&
-    activeThreadRef !== null;
+  const canAttachPreviewFile = openDiscussion
+    ? canOperateThread && supportsAttachmentUploads && activeThreadRef !== null
+    : canOperateThread &&
+      supportsAttachmentUploads &&
+      !isProviderSubagent &&
+      activeThreadRef !== null;
   const onAttachPreviewFile = useStableCallback(async (readFile: () => Promise<File>) => {
-    const draftKey = composerRef.current?.getAttachmentTargetKey();
+    const readTargetComposer = () =>
+      openDiscussion ? (discussionControls.current?.editor() ?? null) : composerRef.current;
+    const draftKey = readTargetComposer()?.getAttachmentTargetKey();
     if (!canAttachPreviewFile || draftKey === undefined) return;
     // Claims the clicked draft so it cannot be sent or stashed while the file is read.
     pendingDraftWork.begin(draftKey);
     const attach = async () => {
       const file = await readFile();
+      const targetComposer = readTargetComposer();
       if (
         currentRouteThreadKeyRef.current !== routeThreadKey ||
-        composerRef.current?.getAttachmentTargetKey() !== draftKey ||
+        targetComposer?.getAttachmentTargetKey() !== draftKey ||
         !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)
       )
         return;
-      const staging = composerRef.current?.attachFilesToThread(routeThreadRef, [file], {
-        focus: false,
-      });
+      const staging = openDiscussion
+        ? targetComposer.attachFiles([file], { focus: false })
+        : targetComposer.attachFilesToThread(routeThreadRef, [file], {
+            focus: false,
+          });
       if (staging) {
         await staging;
         return;
@@ -3939,7 +3984,7 @@ export default function ChatView(props: ChatViewProps) {
       .catch((error: unknown) => {
         if (
           currentRouteThreadKeyRef.current !== routeThreadKey ||
-          composerRef.current?.getAttachmentTargetKey() !== draftKey
+          readTargetComposer()?.getAttachmentTargetKey() !== draftKey
         )
           return;
         toastManager.add({
@@ -4222,7 +4267,7 @@ export default function ChatView(props: ChatViewProps) {
       files={{
         projectId: activeProject?.id,
         projectName: activeProject?.title ?? null,
-        workspaceRoot: activeWorkspaceRoot,
+        workspaceRoot: openDiscussion ? (activeProjectCwd ?? undefined) : activeWorkspaceRoot,
         availableEditors,
         pendingSurfaceIds: pendingFileSurfaceIds,
         onOpenFile: openFileSurfaceStable,
@@ -4599,12 +4644,12 @@ export default function ChatView(props: ChatViewProps) {
               ? {
                   state: openDiscussion,
                   renderComposer,
-                  gitCwd,
+                  gitCwd: discussionGitCwd,
                   controls: discussionControls,
                   environmentId,
                   project: discussionProject.id,
-                  baseRef: gitStatusQuery.data?.headSha ?? null,
-                  providers: providerInstanceEntries,
+                  baseRef: discussionBaseRef,
+                  providers: discussionProviderInstanceEntries,
                   onRunChange: changeDiscussion,
                   findOpen: discussionFindOpen,
                   onFindOpenChange: setDiscussionFindOpenStable,
@@ -5174,18 +5219,18 @@ export default function ChatView(props: ChatViewProps) {
           onAddPullRequest={addPullRequestSurfaceStable}
           onAddPullRequests={addPullRequestsSurfaceStable}
           onAddDevice={addDeviceSurfaceStable}
-          onAddSubagents={isServerThread ? addSubagentsSurfaceStable : undefined}
+          onAddSubagents={!openDiscussion && isServerThread ? addSubagentsSurfaceStable : undefined}
           onAddSideChat={sideChatsOffered ? openSideChatStable : undefined}
           browserAvailable={canOperatePreview && browserAvailable}
           terminalAvailable={activeProject !== null && canOperateTerminal}
-          diffAvailable={diffAvailable}
+          diffAvailable={!openDiscussion && diffAvailable}
           filesAvailable={activeProject !== null}
-          pullRequestAvailable={pullRequestSurfaceAvailable}
-          pullRequestsAvailable={linkedItemsSurfaceAvailable}
+          pullRequestAvailable={!openDiscussion && pullRequestSurfaceAvailable}
+          pullRequestsAvailable={!openDiscussion && linkedItemsSurfaceAvailable}
           deviceAvailable={activeThreadRef !== null}
-          subagentsAvailable={subagentsSurfaceAvailable}
-          subagentsStatus={subagentsTabStatus}
-          sideChatAvailable={sideChat.available}
+          subagentsAvailable={!openDiscussion && subagentsSurfaceAvailable}
+          subagentsStatus={openDiscussion ? null : subagentsTabStatus}
+          sideChatAvailable={!openDiscussion && sideChat.available}
           sideChatDisabledReason={sideChatDisabledReason}
         >
           {rightPanelContent}
@@ -5201,7 +5246,7 @@ export default function ChatView(props: ChatViewProps) {
         onConfirm={onConfirmRevertStable}
       />
       {embedded ? null : <LinkPullRequestDialogHost />}
-      {embedded || backgroundThread || poppedOut ? null : (
+      {embedded || backgroundThread || poppedOut || openDiscussion ? null : (
         <ThreadHandoffFollower shell={activeThreadShell} />
       )}
       <ThreadVisitWatermark threadRef={routeThreadRef} />
@@ -5224,7 +5269,7 @@ export default function ChatView(props: ChatViewProps) {
   return (
     <FileMetadataThreadProvider
       threadRef={activeThreadRef}
-      cwd={activeWorkspaceRoot}
+      cwd={openDiscussion ? (activeProjectCwd ?? undefined) : activeWorkspaceRoot}
       checkpoints={serverProjection?.checkpoints}
       checkpointScopes={serverProjection?.checkpointScopes}
     >

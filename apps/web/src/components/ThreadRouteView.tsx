@@ -1,20 +1,27 @@
 import { useAtomValue } from "@effect/atom-react";
-import { parseScopedThreadKey, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import {
+  parseScopedThreadKey,
+  scopedThreadKey,
+  scopeProjectRef,
+} from "@t3tools/client-runtime/environment";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import { threadErrorText, visibilityParentKey } from "@t3tools/client-runtime/state/threads";
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import type { ProjectId, ScopedThreadRef } from "@t3tools/contracts";
 import * as Option from "effect/Option";
-import { Link, Navigate, useNavigate, useRouterState } from "@tanstack/react-router";
+import { Link, Navigate, useLocation, useNavigate, useRouterState } from "@tanstack/react-router";
 import { T, useMessages } from "gt-react";
 import { useEffect, useState } from "react";
 
 import ChatView from "./ChatView";
 import { PoppedOutThreadState } from "./ThreadPopoutHost";
 import { BackgroundThreadContext, HiddenThreadContext } from "./chat/backgroundThread";
+import { parseDiscussionSearchParam, selectDiscussionSearchParam } from "./chat/discussion.logic";
 import { Button } from "./ui/button";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "./ui/empty";
 import { SidebarInset } from "./ui/sidebar";
 import { useComposerDraftStore } from "../composerDraftStore";
+import { useNewThreadHandler } from "../hooks/useHandleNewThread";
+import { useStableCallback } from "../hooks/useStableCallback";
 import { useSidebarPendingFileDropStore } from "../sidebarPendingFileDropStore";
 import { useThreadPopout } from "../threadPopoutStore";
 import { useAnyEnvironmentHiding, useQuietThreadShell } from "../state/entities";
@@ -85,6 +92,10 @@ export function ThreadRouteView({
   background?: boolean;
 }) {
   const navigate = useNavigate();
+  const handleNewThreadStable = useStableCallback(useNewThreadHandler());
+  const routeDiscussionParam = useLocation({ select: selectDiscussionSearchParam });
+  const preservedDiscussionParam =
+    parseDiscussionSearchParam(routeDiscussionParam) !== null ? routeDiscussionParam : null;
   // Matches still name the thread being left while a navigation away from it loads.
   const navigating = useRouterState({ select: (state) => state.isLoading });
   const draftId = target.kind === "draft" ? target.draftId : null;
@@ -95,7 +106,26 @@ export function ThreadRouteView({
     draftId === null ? null : store.getPromotedDraftRedirect(draftId),
   );
   const serverThreadRef = target.kind === "server" ? target.threadRef : null;
+  const serverThreadKey = serverThreadRef === null ? null : scopedThreadKey(serverThreadRef);
   const serverThreadShell = useQuietThreadShell(serverThreadRef);
+  const [lastServerProject, setLastServerProject] = useState<{
+    readonly threadKey: string;
+    readonly projectId: ProjectId;
+  } | null>(null);
+  const nextServerProject =
+    serverThreadKey === null
+      ? null
+      : serverThreadShell !== null
+        ? lastServerProject?.threadKey === serverThreadKey &&
+          lastServerProject.projectId === serverThreadShell.projectId
+          ? lastServerProject
+          : { threadKey: serverThreadKey, projectId: serverThreadShell.projectId }
+        : lastServerProject?.threadKey === serverThreadKey
+          ? lastServerProject
+          : null;
+  if (nextServerProject !== lastServerProject) {
+    setLastServerProject(nextServerProject);
+  }
   // One view per thread: its own window has the chat, so this one offers the way back.
   const poppedOut = useThreadPopout(serverThreadRef) !== undefined;
   const shellStatus = useEnvironmentShellStatus(serverThreadRef?.environmentId ?? null);
@@ -174,7 +204,7 @@ export function ThreadRouteView({
     unlistedThreadDetail.error,
   );
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears pending file drops and navigates the router home once a server thread is confirmed missing
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears pending file drops and navigates the router away once a server thread is confirmed missing or hidden
   useEffect(() => {
     if (target.kind !== "server" || !bootstrapComplete) {
       return;
@@ -184,10 +214,41 @@ export function ThreadRouteView({
       clearPendingFileDropsForThread(target.threadRef);
       // A navigation under way, such as archive opening the project's draft, is not replaced.
       if (!background && !navigating) {
-        void navigate({ to: "/", replace: true });
+        if (preservedDiscussionParam !== null && nextServerProject !== null) {
+          void handleNewThreadStable(
+            scopeProjectRef(target.threadRef.environmentId, nextServerProject.projectId),
+            { replace: true, search: { discussion: preservedDiscussionParam } },
+          );
+        } else {
+          void navigate({ to: "/", replace: true });
+        }
       }
+      return;
     }
-  }, [background, bootstrapComplete, navigate, navigating, renderState, target]);
+    if (
+      hiddenByTagFilter &&
+      !background &&
+      !navigating &&
+      preservedDiscussionParam !== null &&
+      nextServerProject !== null
+    ) {
+      void handleNewThreadStable(
+        scopeProjectRef(target.threadRef.environmentId, nextServerProject.projectId),
+        { replace: true, search: { discussion: preservedDiscussionParam } },
+      );
+    }
+  }, [
+    background,
+    bootstrapComplete,
+    handleNewThreadStable,
+    hiddenByTagFilter,
+    navigate,
+    navigating,
+    nextServerProject,
+    preservedDiscussionParam,
+    renderState,
+    target,
+  ]);
 
   let view: React.ReactNode = null;
   let redirect: React.ReactNode = null;
@@ -246,7 +307,9 @@ export function ThreadRouteView({
   } else if (renderState === "unreachable") {
     view = <UnreachableEnvironmentState />;
   } else if (hiddenByTagFilter) {
-    redirect = <Navigate to="/" replace />;
+    if (preservedDiscussionParam === null || nextServerProject === null) {
+      redirect = <Navigate to="/" replace />;
+    }
   } else if (loadFailure !== null) {
     view = <ThreadLoadFailedState error={loadFailure} />;
   } else if (offShellBlocked) {

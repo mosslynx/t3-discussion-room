@@ -1145,7 +1145,7 @@ describe("multi-agent discussion", () => {
     ]);
   });
 
-  it("prefers the active view thread ref per member and falls back to overall thread ref", () => {
+  it("keeps branch thread refs scoped to the active view without falling back to overall thread refs", () => {
     const models = participants.map(({ model }) => ({ model }));
     const timeline = discussionTimeline(
       {
@@ -1193,7 +1193,7 @@ describe("multi-agent discussion", () => {
       })),
     ).toEqual([
       { index: 0, threadId: "priv-0", hasScopedThread: true },
-      { index: 1, threadId: "pub-1", hasScopedThread: false },
+      { index: 1, threadId: null, hasScopedThread: false },
       { index: 2, threadId: null, hasScopedThread: false },
     ]);
 
@@ -2084,7 +2084,7 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
     });
     expect(privateTarget?.threadRef?.threadId).toBe("private-t0");
 
-    const fallbackTarget = discussionCompactMemberTarget({
+    const unstartedPrivateTarget = discussionCompactMemberTarget({
       scopedTimeline: discussionViewItems(timeline, [1], 3),
       allTimeline: timeline,
       participants: input.participants,
@@ -2093,7 +2093,7 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
       runActive: true,
       memberIndex: 1,
     });
-    expect(fallbackTarget?.threadRef?.threadId).toBe("public-t1");
+    expect(unstartedPrivateTarget).toBeNull();
 
     const missingTarget = discussionCompactMemberTarget({
       scopedTimeline: [],

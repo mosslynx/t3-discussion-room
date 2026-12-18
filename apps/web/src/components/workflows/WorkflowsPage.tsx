@@ -1,6 +1,7 @@
+import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { workflowReferenceThreadId } from "@t3tools/client-runtime/workflows";
-import { EnvironmentId, type WorkflowRunSubject } from "@t3tools/contracts";
+import { EnvironmentId, type ProjectId, type WorkflowRunSubject } from "@t3tools/contracts";
 import { Link, useNavigate, useRouter, useSearch } from "@tanstack/react-router";
 import { T, useGT, useMessages } from "gt-react";
 import { FileCode2Icon } from "lucide-react";
@@ -8,6 +9,8 @@ import { lazy, Suspense, useEffect, useRef, useState, type MouseEvent } from "re
 
 import { isElectron } from "~/env";
 import { type FileContextMenuAction, useFileContextMenu } from "../../fileContextMenu";
+import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
+import { openProjectDiscussion } from "../sidebar/discussionNavigation";
 import { workspaceAreaProps } from "../../lib/workspaceFocus";
 import { readLocalApi } from "../../localApi";
 import { writeTextToClipboard } from "../../hooks/useCopyToClipboard";
@@ -111,6 +114,16 @@ export function WorkflowsPage() {
   };
   // A run opened in place of its question is a step Browser Back undoes; closing it does the same.
   const router = useRouter();
+  const handleNewThread = useNewThreadHandler();
+  const openDiscussion = (runId: string, projectId: ProjectId) => {
+    if (environmentId === null) return;
+    void openProjectDiscussion({
+      router,
+      handleNewThread,
+      projectRef: scopeProjectRef(environmentId, projectId),
+      runId,
+    });
+  };
   // The history entry the run was opened from: Back returns there only from the entry it pushed,
   // not from an older one reached by Back or a saved link.
   const runDetailFrom = useRef<number | null>(null);
@@ -400,6 +413,7 @@ export function WorkflowsPage() {
               onOpenRunDetail={openRunDetail}
               onCloseRunDetail={closeRunDetail}
               onOpenRun={(runId) => go({ ...env, run: runId })}
+              onOpenDiscussion={openDiscussion}
               shownTab={shownTab}
               onOpenReference={openReference}
               onCloseLinked={() => select({ ...env, ...stay, ...run })}

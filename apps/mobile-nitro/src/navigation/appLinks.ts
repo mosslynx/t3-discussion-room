@@ -213,6 +213,7 @@ export function parseAppLink(href: string): AppLink | null {
       return { kind: "workflow-run", environmentId, runId };
     }
     case "threads": {
+      if (query.has("discussion")) return null;
       const environmentId = decode(segments[1]);
       const threadId = decode(segments[2]);
       if (!environmentId || !threadId) return { kind: "chats" };

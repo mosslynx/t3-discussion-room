@@ -195,6 +195,8 @@ describe("parseAppLink", () => {
     expect(parseAppLink("t3nitro://unknown/env/run")).toBeNull();
     expect(parseAppLink("t3nitro://workflows/env")).toBeNull();
     expect(parseAppLink("t3nitro://pull-requests/env/proj/repo/abc")).toBeNull();
+    expect(parseAppLink("https://app.t3.codes/threads/env-1/thread-1?discussion=run-9")).toBeNull();
+    expect(parseAppLink("t3code://threads/env-1/thread-1?discussion=new")).toBeNull();
   });
 });
 

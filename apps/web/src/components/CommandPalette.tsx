@@ -624,6 +624,7 @@ function OpenCommandPaletteDialog(props: {
   const serverConfigs = useServerConfigs();
   const discussions = useSidebarDiscussions(workflowEnvironmentIds, serverConfigs);
   const parsedCurrentDiscussion = parseDiscussionSearchParam(currentDiscussionParam);
+  const isDiscussionOpen = parsedCurrentDiscussion !== null;
   const currentDiscussionRunId =
     parsedCurrentDiscussion?.kind === "run" ? parsedCurrentDiscussion.runId : null;
   const activeThreadServerConfig = serverConfigs.get(
@@ -633,12 +634,13 @@ function OpenCommandPaletteDialog(props: {
     canShareWithGuestAtom(activeThread?.environmentId ?? ("" as EnvironmentId)),
   );
   const activeThreadReferenceCopyTarget = useActiveCopyReferenceTarget({
-    panelRef: referencePanelRef,
+    panelRef: isDiscussionOpen ? null : referencePanelRef,
     fallbackEnvironmentId: pathname === "/issues" ? issuesPanelEnvironmentId : null,
-    workspaceRoot:
-      activeCopyThreadOrDraft?.worktreePath ?? activeCopyProject?.workspaceRoot ?? null,
+    workspaceRoot: isDiscussionOpen
+      ? (activeCopyProject?.workspaceRoot ?? null)
+      : (activeCopyThreadOrDraft?.worktreePath ?? activeCopyProject?.workspaceRoot ?? null),
     thread:
-      pathname === "/pull-requests" || pathname === "/issues" || !activeThread
+      pathname === "/pull-requests" || pathname === "/issues" || isDiscussionOpen || !activeThread
         ? null
         : {
             threadRef: scopeThreadRef(activeThread.environmentId, activeThread.id),
@@ -653,19 +655,20 @@ function OpenCommandPaletteDialog(props: {
     await copyActiveReference(activeThreadReferenceCopyTarget, { notifySuccess: true });
   };
   // The thread menu's Copy link, kept findable when the context-sensitive row copies something else.
-  const activeThreadLinkCopyTarget = activeThread
-    ? resolveActiveReferenceCopyTarget(
-        {
-          activeSurface: null,
-          thread: {
-            threadRef: scopeThreadRef(activeThread.environmentId, activeThread.id),
-            title: activeThread.title,
+  const activeThreadLinkCopyTarget =
+    activeThread && !isDiscussionOpen
+      ? resolveActiveReferenceCopyTarget(
+          {
+            activeSurface: null,
+            thread: {
+              threadRef: scopeThreadRef(activeThread.environmentId, activeThread.id),
+              title: activeThread.title,
+            },
+            hostedAppUrl: configuredHostedAppUrl(),
           },
-          hostedAppUrl: configuredHostedAppUrl(),
-        },
-        messages,
-      )
-    : null;
+          messages,
+        )
+      : null;
   // Exclude subagents, delegated tasks, side chats, workflow steps, and departed copies so opening a project lands on a top-level thread.
   const threads = filterSearchableThreads(useVisibleThreadShells());
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
@@ -1910,7 +1913,7 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
-  if (activeThreadKey !== null && supportsThreadFind) {
+  if (activeThreadKey !== null && supportsThreadFind && !isDiscussionOpen) {
     actionItems.push({
       kind: "action",
       value: "find-current-thread",
@@ -3536,7 +3539,7 @@ function OpenCommandPaletteDialog(props: {
     if (command === "thread.copyReference") {
       event.preventDefault();
       event.stopPropagation();
-      if (activeThreadReferenceCopyTarget === null) return;
+      if (isDiscussionOpen || activeThreadReferenceCopyTarget === null) return;
       setOpen(false);
       void copyActiveThreadReference();
       return;
@@ -3546,6 +3549,7 @@ function OpenCommandPaletteDialog(props: {
       event.preventDefault();
       event.stopPropagation();
       setOpen(false);
+      if (isDiscussionOpen) return;
       if (supportsThreadFind) openThreadFind(activeThreadKey);
       else
         toastManager.add({

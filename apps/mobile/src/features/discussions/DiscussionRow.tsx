@@ -34,6 +34,7 @@ export interface DiscussionRowProps {
   readonly environmentLabel: string | null;
   readonly selected?: boolean;
   readonly canOperate: boolean;
+  readonly canReopen?: boolean;
   readonly busy?: boolean;
   readonly fromSearch?: boolean;
   readonly onPress: () => void;
@@ -60,7 +61,7 @@ export function DiscussionRow(props: DiscussionRowProps) {
       status,
       isPinned: pinned,
       canUpdate: props.canOperate,
-      canReopen: false,
+      canReopen: props.canReopen ?? true,
       confirmsDelete: true,
       fromSearch: props.fromSearch,
     },

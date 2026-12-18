@@ -225,6 +225,7 @@ export function DiscussionMessages({
   onContinueOpenFloor,
   canContinue,
   summarizingTurns,
+  canUpdate,
   disabled,
   findOpen,
   findQuery,
@@ -267,6 +268,7 @@ export function DiscussionMessages({
   onContinueOpenFloor?: ((turnItem: DiscussionTimeline[number]) => void) | undefined;
   canContinue?: boolean | undefined;
   summarizingTurns?: ReadonlySet<number> | undefined;
+  canUpdate?: boolean | undefined;
   disabled: boolean;
   findOpen: boolean;
   findQuery: string;
@@ -445,7 +447,8 @@ export function DiscussionMessages({
   const audienceHasRemovedMember =
     audience !== null && audience.some((index) => removedMemberSet.has(index));
   const activeMemberCount = members.length - removedMemberSet.size;
-  const canReply = data.run.endedAt === null && !disabled;
+  const canReply =
+    data.run.endedAt === null && data.run.status !== "paused" && !disabled && canUpdate !== false;
   const latestTurnInView = viewTimeline.at(-1)?.turn ?? -1;
   const latestAllTurn = allTimeline.at(-1)?.turn ?? -1;
   const stepByName = new Map(data.steps.map((step) => [step.name, step]));
@@ -1062,6 +1065,10 @@ export function DiscussionMessages({
                                         <ChatMarkdown
                                           text={step.result}
                                           cwd={undefined}
+                                          environmentId={discussionStepEnvironmentId(
+                                            step.environmentId,
+                                            environmentId,
+                                          )}
                                           className="text-sm leading-relaxed text-foreground/85"
                                         />
                                       </div>
@@ -1214,7 +1221,6 @@ export function DiscussionMessages({
                 const isSummaryBusy = summarizingTurns?.has(turn) ?? false;
                 const canSummarizeTurn =
                   canReply &&
-                  data.run.status !== "paused" &&
                   !isTurnRunning &&
                   completedReplies.length >= 2 &&
                   onSummarize !== undefined;
@@ -1223,8 +1229,7 @@ export function DiscussionMessages({
                   !isTurnRunning &&
                   replies.length >= 2 &&
                   completedReplies.length > 0 &&
-                  canReply &&
-                  data.run.status !== "paused";
+                  canReply;
                 const showSummarizeAction =
                   isEligibleForWrapUp &&
                   completedReplies.length >= 2 &&
@@ -1608,6 +1613,10 @@ export function DiscussionMessages({
                                 <ChatMarkdown
                                   text={step.result}
                                   cwd={undefined}
+                                  environmentId={discussionStepEnvironmentId(
+                                    step.environmentId,
+                                    environmentId,
+                                  )}
                                   className="text-sm leading-relaxed"
                                 />
                               </div>
@@ -1677,6 +1686,10 @@ export function DiscussionMessages({
                                     <ChatMarkdown
                                       text={step.result}
                                       cwd={undefined}
+                                      environmentId={discussionStepEnvironmentId(
+                                        step.environmentId,
+                                        environmentId,
+                                      )}
                                       className="pt-1 text-sm leading-relaxed"
                                     />
                                   </div>
@@ -1692,6 +1705,10 @@ export function DiscussionMessages({
                                 <ChatMarkdown
                                   text={step.result}
                                   cwd={undefined}
+                                  environmentId={discussionStepEnvironmentId(
+                                    step.environmentId,
+                                    environmentId,
+                                  )}
                                   className="text-sm leading-relaxed"
                                 />
                               </div>
