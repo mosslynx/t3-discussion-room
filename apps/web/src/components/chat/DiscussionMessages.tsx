@@ -409,24 +409,42 @@ function DiscussionImplementationMilestoneStrip({
               </span>
             </div>
             <div className="flex shrink-0 items-center gap-1">
-              {item.status === "needs_approval" && canOpenNow ? (
-                <Button
-                  size="xs"
-                  variant="outline"
-                  onClick={() => onOpenThread(item.link.threadId)}
-                >
-                  <T>Respond</T>
-                  <ArrowRightIcon aria-hidden />
-                </Button>
-              ) : item.status === "implementing" && canOpenNow ? (
-                <Button
-                  size="xs"
-                  variant="ghost-muted"
-                  onClick={() => onOpenThread(item.link.threadId)}
-                >
-                  <T context="verb, opens the implementation thread">Open</T>
-                  <ArrowRightIcon aria-hidden />
-                </Button>
+              {item.status === "needs_approval" ? (
+                <>
+                  {!wasReviewedAfterTurn && canReviewNow ? (
+                    <Button size="xs" variant="outline" onClick={() => onReviewThread(item)}>
+                      {isEnded ? <T>Reopen & review</T> : <T>Review changes</T>}
+                    </Button>
+                  ) : null}
+                  {canOpenNow ? (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() => onOpenThread(item.link.threadId)}
+                    >
+                      <T>Respond</T>
+                      <ArrowRightIcon aria-hidden />
+                    </Button>
+                  ) : null}
+                </>
+              ) : item.status === "implementing" ? (
+                <>
+                  {!wasReviewedAfterTurn && canReviewNow ? (
+                    <Button size="xs" variant="outline" onClick={() => onReviewThread(item)}>
+                      {isEnded ? <T>Reopen & review</T> : <T>Review changes</T>}
+                    </Button>
+                  ) : null}
+                  {canOpenNow ? (
+                    <Button
+                      size="xs"
+                      variant="ghost-muted"
+                      onClick={() => onOpenThread(item.link.threadId)}
+                    >
+                      <T context="verb, opens the implementation thread">Open</T>
+                      <ArrowRightIcon aria-hidden />
+                    </Button>
+                  ) : null}
+                </>
               ) : item.status === "ready" || item.status === "failed" ? (
                 <>
                   {!wasReviewedAfterTurn && canReviewNow ? (

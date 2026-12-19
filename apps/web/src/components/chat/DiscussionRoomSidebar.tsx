@@ -463,7 +463,7 @@ function DiscussionImplementationRow({
   const canOpen = item.status !== "unavailable" && onOpenImplementationThread !== undefined;
   const canReview =
     item.canReview &&
-    (item.status === "ready" || item.status === "failed") &&
+    item.status !== "unavailable" &&
     onReviewImplementationThread !== undefined &&
     (isEnded !== true || canUpdateDiscussion);
   const canRemove = canUpdateDiscussion && onRequestRemoveImplementation !== undefined;

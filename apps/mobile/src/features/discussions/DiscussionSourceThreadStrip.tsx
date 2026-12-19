@@ -91,20 +91,32 @@ export function DiscussionSourceThreadStrip(props: DiscussionSourceThreadStripPr
         </Text>
       </Pressable>
 
-      {!isRunning && canOperate && canStageOrReopen ? (
+      {canOperate && canStageOrReopen ? (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={discussionEnded ? gt`Reopen and review` : gt`Review in discussion`}
           disabled={staging}
           hitSlop={6}
           onPress={() => void handleReviewPress()}
-          className="h-6 shrink-0 flex-row items-center justify-center gap-1 rounded-full bg-primary px-2.5 py-0 active:opacity-75"
+          className={
+            isRunning
+              ? "h-6 shrink-0 flex-row items-center justify-center gap-1 rounded-full border border-border bg-card px-2.5 py-0 active:opacity-75"
+              : "h-6 shrink-0 flex-row items-center justify-center gap-1 rounded-full bg-primary px-2.5 py-0 active:opacity-75"
+          }
         >
           {staging ? (
-            <AppActivityIndicator colorClassName="accent-primary-foreground" />
+            <AppActivityIndicator
+              colorClassName={isRunning ? "accent-foreground" : "accent-primary-foreground"}
+            />
           ) : (
             <>
-              <Text className="font-t3-semibold text-2xs leading-none text-primary-foreground">
+              <Text
+                className={
+                  isRunning
+                    ? "font-t3-semibold text-2xs leading-none text-foreground"
+                    : "font-t3-semibold text-2xs leading-none text-primary-foreground"
+                }
+              >
                 {discussionEnded
                   ? gt`Reopen & review`
                   : gt({ context: "verb, stage implementation for discussion review" })`Review`}
@@ -113,7 +125,7 @@ export function DiscussionSourceThreadStrip(props: DiscussionSourceThreadStripPr
                 <SymbolView
                   name="arrow.right"
                   size={11}
-                  tintColorClassName="accent-primary-foreground"
+                  tintColorClassName={isRunning ? "accent-foreground" : "accent-primary-foreground"}
                 />
               ) : null}
             </>

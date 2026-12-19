@@ -125,7 +125,7 @@ function DiscussionRoomSheetImplementationRow(props: {
         : null;
   const canOfferReview =
     impl.canReview &&
-    !impl.isRunning &&
+    impl.status !== "unavailable" &&
     props.onReviewImplementation !== undefined &&
     (props.canStageReview === true || (!props.runActive && props.canReopenForReview === true));
 

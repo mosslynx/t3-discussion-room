@@ -1220,8 +1220,7 @@ export function DiscussionTurnSummaryRow(props: DiscussionTurnSummaryRowProps) {
         const isUnavailable = impl.status === "unavailable";
         const canOfferReview =
           impl.canReview &&
-          !impl.isRunning &&
-          impl.status === "ready" &&
+          impl.status !== "unavailable" &&
           !reviewed &&
           props.onReviewImplementation !== undefined &&
           (props.canStageReview === true || (props.runEnded && props.canReopenForReview === true));

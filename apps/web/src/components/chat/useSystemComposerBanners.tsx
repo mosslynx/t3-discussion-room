@@ -513,16 +513,12 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
           ? gt`From: ${{ title: sourceDiscussionTitle }}`
           : gt({ context: "implementation thread ready for review" })`Ready`,
         ...(!discussionBackLink.isWorking ? { description: sourceDiscussionTitle } : {}),
-        actions: discussionBackLink.isWorking ? (
-          <Button size="xs" variant="ghost" onClick={() => void handleOpenSourceDiscussionStable()}>
-            <T context="verb, opens the source discussion">Open</T>
-          </Button>
-        ) : (
+        actions: (
           <>
             {canReviewNow ? (
               <Button
                 size="xs"
-                variant="default"
+                variant={discussionBackLink.isWorking ? "outline" : "default"}
                 disabled={stagingDiscussionReview || !canUpdateSourceDiscussion}
                 onClick={() => void handleReviewInDiscussionStable()}
               >
