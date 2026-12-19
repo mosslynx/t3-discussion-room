@@ -781,4 +781,53 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       });
     }),
   );
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() !== "win32")(
+    "shortens deep Windows Antigravity profiles via an NTFS junction for spawn args while keeping canonical profile paths",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const temporaryDirectory = yield* fs.makeTempDirectoryScoped();
+        const userHome = path.join(temporaryDirectory, "h");
+        const deepProfileDirectory = path.join(
+          temporaryDirectory,
+          "profile",
+          "userdata",
+          "providers",
+          "antigravity",
+          "ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32",
+        );
+        const profile = yield* prepareAntigravityProfile({
+          profileDirectory: deepProfileDirectory,
+          userHome,
+          platform: "win32",
+        });
+
+        expect(profile.geminiHome).toBe(path.resolve(deepProfileDirectory));
+        expect(profile.spawnGeminiHome).toBeDefined();
+        expect(profile.spawnGeminiHome!.length).toBeLessThan(profile.geminiHome.length);
+        expect(profile.spawnGeminiHome!.startsWith(path.join(userHome, ".t3a"))).toBe(true);
+        expect(
+          yield* fs.exists(path.join(profile.spawnGeminiHome!, "antigravity-acp", "settings.json")),
+        ).toBe(true);
+
+        const spawn = buildAntigravityAcpSpawnInput({
+          installation: { executablePath: "C:/agy/agy.exe" },
+          profile,
+          cwd: temporaryDirectory,
+          baseEnv: { PATH: "C:/Windows/System32" },
+        });
+        expect(spawn.args).toContain(profile.spawnGeminiHome);
+        expect(spawn.env?.GEMINI_HOME).toBe(profile.spawnGeminiHome);
+
+        // Second call reuses the same junction cleanly.
+        const second = yield* prepareAntigravityProfile({
+          profileDirectory: deepProfileDirectory,
+          userHome,
+          platform: "win32",
+        });
+        expect(second.spawnGeminiHome).toBe(profile.spawnGeminiHome);
+      }),
+  );
 });

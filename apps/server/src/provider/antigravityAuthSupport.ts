@@ -91,6 +91,7 @@ const removedEnvironmentKeys = new Set([
 export interface AntigravityProfile {
   readonly platform: NodeJS.Platform;
   readonly geminiHome: string;
+  readonly spawnGeminiHome?: string;
   readonly acpDirectory: string;
   readonly tokenPath: string;
   readonly browserCommand: string;
@@ -311,7 +312,7 @@ function antigravityEnvironment(
           AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
         }
       : {}),
-    GEMINI_HOME: profile.geminiHome,
+    GEMINI_HOME: profile.spawnGeminiHome ?? profile.geminiHome,
     AGY_ACP_FORCE_FILE_STORAGE: "1",
     // agy's troubleshooting docs specify "true"; the interactive CLI keeps self-updating with "1".
     AGY_CLI_DISABLE_AUTO_UPDATE: "true",
@@ -694,6 +695,115 @@ const copyAntigravityUserConfigFiles = Effect.fn("copyAntigravityUserConfigFiles
   },
 );
 
+const WINDOWS_ANTIGRAVITY_SHORT_HOME_THRESHOLD = 80;
+const WINDOWS_ANTIGRAVITY_SHORT_HOME_MIN_SAVINGS = 16;
+
+// Git for Windows enforces a hardcoded 260-char MAX_PATH on `$GIT_DIR` in `git worktree add`
+// regardless of `core.longpaths`, so shorten deep Antigravity profiles via an NTFS junction.
+const resolveShortWindowsAntigravityHome = Effect.fn("resolveShortWindowsAntigravityHome")(
+  function* (input: {
+    readonly realGeminiHome: string;
+    readonly userHome: string;
+    readonly platform: NodeJS.Platform;
+  }): Effect.fn.Return<string | undefined, never, FileSystem.FileSystem | Path.Path> {
+    if (
+      input.platform !== "win32" ||
+      input.realGeminiHome.length <= WINDOWS_ANTIGRAVITY_SHORT_HOME_THRESHOLD
+    ) {
+      return undefined;
+    }
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    return yield* Effect.gen(function* () {
+      const digestBytes = yield* Effect.tryPromise({
+        try: () =>
+          globalThis.crypto.subtle.digest(
+            "SHA-256",
+            new TextEncoder().encode(input.realGeminiHome.toLowerCase()),
+          ),
+        catch: (cause) => new AntigravitySkillLinkError({ link: input.realGeminiHome, cause }),
+      });
+      const shortKey = Hex.encode(new Uint8Array(digestBytes)).slice(0, 12);
+      const shortRoot = path.join(input.userHome, ".t3a");
+      const shortHome = path.join(shortRoot, shortKey);
+      if (
+        shortHome.length + WINDOWS_ANTIGRAVITY_SHORT_HOME_MIN_SAVINGS >=
+        input.realGeminiHome.length
+      ) {
+        return undefined;
+      }
+
+      yield* fs.makeDirectory(shortRoot, { recursive: true });
+      const realTarget = yield* Effect.tryPromise({
+        try: () => NodeFSP.realpath(input.realGeminiHome),
+        catch: (cause) => new AntigravitySkillLinkError({ link: shortHome, cause }),
+      });
+
+      const existingStat = yield* Effect.tryPromise({
+        try: () => NodeFSP.lstat(shortHome),
+        catch: (cause) => new AntigravitySkillLinkError({ link: shortHome, cause }),
+      }).pipe(Effect.option);
+
+      if (Option.isSome(existingStat)) {
+        if (!existingStat.value.isSymbolicLink()) {
+          yield* Effect.logWarning(
+            "Antigravity Windows short junction path is occupied by a non-link entry.",
+            { shortHome },
+          );
+          return undefined;
+        }
+        const existingRealTarget = yield* Effect.tryPromise({
+          try: () => NodeFSP.realpath(shortHome),
+          catch: (cause) => new AntigravitySkillLinkError({ link: shortHome, cause }),
+        }).pipe(Effect.option);
+        if (
+          Option.isSome(existingRealTarget) &&
+          existingRealTarget.value.toLowerCase() === realTarget.toLowerCase()
+        ) {
+          return shortHome;
+        }
+        yield* Effect.tryPromise({
+          try: () => NodeFSP.unlink(shortHome).catch(() => NodeFSP.rmdir(shortHome)),
+          catch: (cause) => new AntigravitySkillLinkError({ link: shortHome, cause }),
+        });
+      }
+
+      yield* Effect.tryPromise({
+        try: () => NodeFSP.symlink(input.realGeminiHome, shortHome, "junction"),
+        catch: (cause) => new AntigravitySkillLinkError({ link: shortHome, cause }),
+      }).pipe(
+        Effect.catch((error) => {
+          const cause = error.cause;
+          const code =
+            typeof cause === "object" && cause !== null && "code" in cause
+              ? (cause as { readonly code?: unknown }).code
+              : undefined;
+          return code === "EEXIST" ? Effect.void : Effect.fail(error);
+        }),
+      );
+      const createdStat = yield* Effect.tryPromise({
+        try: () => NodeFSP.lstat(shortHome),
+        catch: (cause) => new AntigravitySkillLinkError({ link: shortHome, cause }),
+      });
+      if (!createdStat.isSymbolicLink()) {
+        return undefined;
+      }
+      const verifiedRealTarget = yield* Effect.tryPromise({
+        try: () => NodeFSP.realpath(shortHome),
+        catch: (cause) => new AntigravitySkillLinkError({ link: shortHome, cause }),
+      });
+      return verifiedRealTarget.toLowerCase() === realTarget.toLowerCase() ? shortHome : undefined;
+    }).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("Could not prepare short Windows junction for Antigravity profile.", {
+          realGeminiHome: input.realGeminiHome,
+          error,
+        }).pipe(Effect.as(undefined)),
+      ),
+    );
+  },
+);
+
 export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(function* (input: {
   readonly profileDirectory: string;
   readonly baseEnv?: NodeJS.ProcessEnv;
@@ -834,7 +944,12 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
       clearLegacySkillsCopy: skillsSync !== "failed",
     });
   }
-  return profile;
+  const spawnGeminiHome = yield* resolveShortWindowsAntigravityHome({
+    realGeminiHome: geminiHome,
+    userHome,
+    platform,
+  });
+  return spawnGeminiHome === undefined ? profile : { ...profile, spawnGeminiHome };
 });
 
 export function buildAntigravityAcpSpawnInput(input: {
@@ -850,7 +965,7 @@ export function buildAntigravityAcpSpawnInput(input: {
     args: [
       "acp",
       "--gemini-dir",
-      input.profile.geminiHome,
+      input.profile.spawnGeminiHome ?? input.profile.geminiHome,
       "--app-data-dir",
       // The CLI joins this beneath gemini-dir, including when the value is absolute.
       "antigravity-acp",
