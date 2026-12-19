@@ -1935,11 +1935,14 @@ it("supports pre-start and mid-discussion member add, remove, restore, menu acti
     }),
     completedStep("reply-1-0-1", "t-codex-priv", "Codex private check done"),
   ]);
-  const registry = AtomRegistry.make({
-    initialValues: [
-      Atom.initialValue(serverEnvironment.updateDiscussion.permissionAtom(environmentId), true),
-    ],
-  });
+  const allowedPermissionAtom = Atom.make(true);
+  using _startPermissionSpy = vi
+    .spyOn(serverEnvironment.startDiscussion, "permissionAtom")
+    .mockReturnValue(allowedPermissionAtom);
+  using _updatePermissionSpy = vi
+    .spyOn(serverEnvironment.updateDiscussion, "permissionAtom")
+    .mockReturnValue(allowedPermissionAtom);
+  const registry = AtomRegistry.make();
 
   // 1. Pre-start defaults to Members tab and transitions back to Channels & timeline on start.
   const renderPreStartSidebar = (overrides: {
@@ -2458,11 +2461,14 @@ it("renders DiscussionRoomSidebar Summary model row, opens multi-provider picker
   ]);
   const fixture = makeOpenFloorFixture();
   const onSummaryModelChange = vi.fn();
-  const registry = AtomRegistry.make({
-    initialValues: [
-      Atom.initialValue(serverEnvironment.updateDiscussion.permissionAtom(environmentId), true),
-    ],
-  });
+  const allowedPermissionAtom = Atom.make(true);
+  using _startPermissionSpy = vi
+    .spyOn(serverEnvironment.startDiscussion, "permissionAtom")
+    .mockReturnValue(allowedPermissionAtom);
+  using _updatePermissionSpy = vi
+    .spyOn(serverEnvironment.updateDiscussion, "permissionAtom")
+    .mockReturnValue(allowedPermissionAtom);
+  const registry = AtomRegistry.make();
 
   const renderSummarySidebar = (
     overrides: {
@@ -2611,11 +2617,14 @@ it("renders DiscussionRoomSidebar Summary model row, opens multi-provider picker
 
 it("disables New side chat on ended discussions, highlights multi-occurrence find matches, and guards missing clipboard", async () => {
   await page.viewport(1280, 800);
-  const registry = AtomRegistry.make({
-    initialValues: [
-      Atom.initialValue(serverEnvironment.updateDiscussion.permissionAtom(environmentId), true),
-    ],
-  });
+  const allowedPermissionAtom = Atom.make(true);
+  using _startPermissionSpy = vi
+    .spyOn(serverEnvironment.startDiscussion, "permissionAtom")
+    .mockReturnValue(allowedPermissionAtom);
+  using _updatePermissionSpy = vi
+    .spyOn(serverEnvironment.updateDiscussion, "permissionAtom")
+    .mockReturnValue(allowedPermissionAtom);
+  const registry = AtomRegistry.make();
   const fixture = makeOpenFloorFixture([
     completedStep("summary-0", "t-sum-0", {
       member: 1,
@@ -2927,11 +2936,14 @@ it("keeps expanded round headers sticky across replies and summary cards, avoids
     tallData.discussion!.participants.length,
   );
   const sources = discussionSources(allTimeline, tallData.discussion!.participants);
-  const registry = AtomRegistry.make({
-    initialValues: [
-      Atom.initialValue(serverEnvironment.updateDiscussion.permissionAtom(environmentId), true),
-    ],
-  });
+  const allowedPermissionAtom = Atom.make(true);
+  using _startPermissionSpy = vi
+    .spyOn(serverEnvironment.startDiscussion, "permissionAtom")
+    .mockReturnValue(allowedPermissionAtom);
+  using _updatePermissionSpy = vi
+    .spyOn(serverEnvironment.updateDiscussion, "permissionAtom")
+    .mockReturnValue(allowedPermissionAtom);
+  const registry = AtomRegistry.make();
 
   function ControlledDiscussionHarness({
     hideCollapsibleControl = false,

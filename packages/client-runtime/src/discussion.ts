@@ -589,14 +589,13 @@ function scanHtmlTagAt(source: string, start: number, lenient: boolean): Scanned
 
 function extractHtmlAttribute(attrs: string, name: string): string | null {
   HTML_ATTR_SCAN.lastIndex = 0;
-  let found: string | null = null;
   for (let match = HTML_ATTR_SCAN.exec(attrs); match !== null; match = HTML_ATTR_SCAN.exec(attrs)) {
     if (match[1]?.toLowerCase() === name) {
       const raw = match[2] ?? match[3] ?? match[4];
-      found = raw === undefined ? "" : decodeHtmlEntitiesOnly(raw);
+      return raw === undefined ? "" : decodeHtmlEntitiesOnly(raw);
     }
   }
-  return found;
+  return null;
 }
 
 function findOpenParagraphIndex(stack: readonly HtmlTreeContainer[]): number {

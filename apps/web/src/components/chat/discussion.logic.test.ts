@@ -24,7 +24,7 @@ import {
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
-import { formatInlineContextReference } from "../../lib/composerContextReferences";
+import { formatInlineContextReference } from "@t3tools/client-runtime/composer-editor/inline-context-references";
 import { deriveProviderInstanceEntries } from "../../providerInstances";
 import {
   DISCUSSION_NEW_PARAM,

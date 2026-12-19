@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { type LegendListRef } from "@legendapp/list/react";
 import { useRouter } from "@tanstack/react-router";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import type { ProviderMentionSkill } from "@t3tools/client-runtime/providerSkills";
 import { derivePendingThreadRequests } from "@t3tools/client-runtime/state/thread-requests";
 import {
   RunId,
@@ -9,7 +10,6 @@ import {
   type EnvironmentId,
   type RuntimeRequestId,
   type ScopedThreadRef,
-  type ServerProviderSkill,
 } from "@t3tools/contracts";
 import { T, useGT, useMessages } from "gt-react";
 import { useRef, useState } from "react";
@@ -67,7 +67,7 @@ import {
 import { useStableHandoffRuns } from "./useTimelineRows";
 
 const EMPTY_RESPONDING_REQUEST_IDS: ReadonlyArray<RuntimeRequestId> = [];
-const EMPTY_SKILLS: ReadonlyArray<ServerProviderSkill> = [];
+const EMPTY_SKILLS: ReadonlyArray<ProviderMentionSkill> = [];
 const EMPTY_RETRYABLE_RUN_IDS: ReadonlySet<RunId> = new Set();
 const NOOP = () => {};
 

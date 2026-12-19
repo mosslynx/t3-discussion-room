@@ -49,6 +49,7 @@ import { useRef, useState, type ComponentProps } from "react";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { useT3ProjectFileState } from "../../hooks/useT3ProjectFileScripts";
 import { useFormattingLocale } from "../../i18n/I18nProvider";
+import { shortcutLabelForCommand } from "../../keybindings";
 import { formatContextWindowTokens } from "../../lib/contextWindow";
 import { cn } from "../../lib/utils";
 import type { AppModelOption } from "../../modelSelection";
@@ -2399,7 +2400,10 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
 
                   {props.workspace?.showOpenInPicker ? (
                     <OpenInPicker
-                      keybindings={props.workspace.keybindings}
+                      openFavoriteEditorShortcutLabel={shortcutLabelForCommand(
+                        props.workspace.keybindings,
+                        "editor.openFavorite",
+                      )}
                       environmentId={props.environmentId}
                       availableEditors={props.workspace.availableEditors}
                       openInCwd={props.gitCwd}

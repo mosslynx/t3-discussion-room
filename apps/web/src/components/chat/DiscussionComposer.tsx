@@ -48,7 +48,7 @@ import { isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
 import {
   ignoredBareMentionNames,
   type ComposerPromptTokenOptions,
-} from "../../composer-editor-mentions";
+} from "@t3tools/client-runtime/composer-editor/mentions";
 import { useComposerDraftStore, useComposerThreadDraft } from "../../composerDraftStore";
 import { buildMessageContext } from "../../lib/composerContextRecords";
 import {

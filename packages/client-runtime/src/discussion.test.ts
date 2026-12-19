@@ -1380,7 +1380,7 @@ describe("client-runtime discussion logic", () => {
       "\\]",
       "",
       "It costs $5 for @Codex and $10 for @MiniMax Code (budget $5-$10).",
-      "See [check $\\text{x}$ and @Codex](https://example.com) and $\\text{[}$ @Codex ](https://example.com)",
+      "See [check $\\text{x}$ and @Codex](https://example.com) and $\\text{[}$ @Codex ](https://example.com) and \\(\\text{[}\\) @Codex ](https://example.com)",
     ].join("\n");
 
     const expected = [
@@ -1396,7 +1396,7 @@ describe("client-runtime discussion logic", () => {
       "\\]",
       "",
       "It costs $5 for [@Codex](t3-discussion-member:0) and $10 for [@MiniMax Code](t3-discussion-member:1) (budget $5-$10).",
-      "See [check $\\text{x}$ and @Codex](https://example.com) and $\\text{[}$ [@Codex](t3-discussion-member:0) ](https://example.com)",
+      "See [check $\\text{x}$ and @Codex](https://example.com) and $\\text{[}$ @Codex ](https://example.com) and \\(\\text{[}\\) [@Codex](t3-discussion-member:0) ](https://example.com)",
     ].join("\n");
 
     const annotated = annotateDiscussionMemberMentionsMarkdown(source, members);

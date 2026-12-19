@@ -18,7 +18,9 @@ import type * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { McpSchema, McpServer } from "effect/ai";
 
+import * as McpToolkitSupport from "../../../../testkit/McpToolkitSupport.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
+import * as PeerMcpClient from "../../../peer/PeerMcpClient.ts";
 import * as Workflows from "../../../workflows/Workflows.ts";
 import * as McpHttpServer from "../../McpHttpServer.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -797,7 +799,11 @@ it.effect(
         ),
       ).toMatchObject({ code: "capability_denied" });
 
-      const forwarded: Array<{ readonly target: EnvironmentId; readonly params: unknown }> = [];
+      const forwarded: Array<{
+        readonly target: EnvironmentId;
+        readonly tool: string;
+        readonly arguments: Record<string, unknown>;
+      }> = [];
       const remoteEnv = EnvironmentId.make("environment:remote-peer");
       const remoteResult: DiscussionReadResult = {
         runId: "disc-remote",
@@ -811,27 +817,28 @@ it.effect(
         hasMore: false,
         nextAfterTurn: null,
       };
+      const layerPeerClient = Layer.succeed(
+        PeerMcpClient.PeerMcpClient,
+        PeerMcpClient.PeerMcpClient.of({
+          call: (input) =>
+            Effect.sync(() => {
+              forwarded.push({
+                target: input.environmentId,
+                tool: input.tool,
+                arguments: input.arguments,
+              });
+              return remoteResult as never;
+            }),
+        }),
+      );
+      const layerPeerForwarding = PeerForwarding.layer.pipe(
+        Layer.provide(layerPeerClient),
+        Layer.provide(McpToolkitSupport.makeMcpTestBaseLayer({ name: "workflow-forwarding" })),
+      );
       const forwardingLayer = handlersWith(
         { get: () => Effect.die("remote environmentId should not hit local workflows") },
         { workflows: true },
-      ).pipe(
-        Layer.provide(
-          Layer.succeed(
-            PeerForwarding.PeerForwarding,
-            PeerForwarding.PeerForwarding.of({
-              call: (_scope, _tool, target, params) =>
-                Effect.sync(() => {
-                  forwarded.push({ target, params });
-                  return remoteResult as never;
-                }),
-              readThread: () => Effect.die("unused"),
-              interruptThread: () => Effect.die("unused"),
-              waitForThread: () => Effect.die("unused"),
-              links: () => Effect.die("unused"),
-            }),
-          ),
-        ),
-      );
+      ).pipe(Layer.provide(layerPeerForwarding));
       expect(
         yield* callDiscussionRead({
           runId: "disc-remote",
@@ -839,7 +846,11 @@ it.effect(
         }).pipe(Effect.provide(forwardingLayer)),
       ).toEqual(remoteResult);
       expect(forwarded).toEqual([
-        { target: remoteEnv, params: { runId: "disc-remote", environmentId: remoteEnv } },
+        {
+          target: remoteEnv,
+          tool: "t3_discussion_read",
+          arguments: { runId: "disc-remote" },
+        },
       ]);
 
       const discussionDetail = {

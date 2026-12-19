@@ -17,8 +17,9 @@ import {
   threadLinkContextReferences,
 } from "@t3tools/shared/composerContextReferences";
 
+import { restorePastedMarkdownLinks } from "@t3tools/shared/markdownClipboard";
+
 import { configuredHostedAppUrl } from "~/hostedPairing";
-import { restorePastedMarkdownLinks } from "~/markdown-clipboard";
 import { readThreadShell } from "~/state/entities";
 
 const threadTitle = (ref: ScopedThreadRef) => readThreadShell(ref)?.title;

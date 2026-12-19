@@ -12,6 +12,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { threadErrorText } from "@t3tools/client-runtime/state/threads";
 import {
   AuthOrchestrationOperateScope,
   ThreadId,
@@ -20,7 +21,7 @@ import {
   type RuntimeRequestId,
 } from "@t3tools/contracts";
 import * as Haptics from "expo-haptics";
-import { T, useGT, Var } from "gt-react-native";
+import { T, useGT, useMessages, Var } from "gt-react-native";
 import { useState, useSyncExternalStore } from "react";
 import { Pressable, View } from "react-native";
 
@@ -108,13 +109,15 @@ export interface DiscussionMemberRequestsProps {
 
 export function DiscussionMemberRequests(props: DiscussionMemberRequestsProps) {
   const gt = useGT();
+  const m = useMessages();
   const markdownStyles = useMarkdownPreviewStyles();
   const members = props.members ?? EMPTY_MEMBERS;
   const mentionLinkCustomization = createDiscussionMentionLinkCustomization(members);
   const threadRef = scopeThreadRef(props.environmentId, ThreadId.make(props.threadId));
   const pending = useAtomValue(environmentThreadDetails.pendingRequestsAtom(threadRef));
   const quietThread = useAtomValue(environmentThreadDetails.quietThreadAtom(threadRef));
-  const threadError = useAtomValue(environmentThreadDetails.errorAtom(threadRef));
+  const rawThreadError = useAtomValue(environmentThreadDetails.errorAtom(threadRef));
+  const threadError = rawThreadError === null ? null : threadErrorText(rawThreadError, m);
   const canRespond = useEnvironmentScope(props.environmentId, AuthOrchestrationOperateScope);
   const respondApproval = useAtomCommand(threadEnvironment.respondToApproval, {
     reportFailure: false,
@@ -267,6 +270,7 @@ export function DiscussionMemberRequests(props: DiscussionMemberRequestsProps) {
               </T>
             </Text>
             <PendingApprovalCard
+              environmentId={props.environmentId}
               canOperateThread={canRespond}
               approval={approval}
               respondingApprovalId={responding ? approval.requestId : null}

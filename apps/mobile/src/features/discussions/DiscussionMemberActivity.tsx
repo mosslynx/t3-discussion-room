@@ -4,6 +4,7 @@ import {
   discussionStreamText,
 } from "@t3tools/client-runtime/discussion";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { threadErrorText } from "@t3tools/client-runtime/state/threads";
 import {
   isJsonToolText,
   toolArgumentLanguage,
@@ -912,7 +913,8 @@ export function DiscussionMemberActivity(props: DiscussionMemberActivityProps) {
   const ref = scopeThreadRef(props.environmentId, threadId);
   const quietThread = useAtomValue(environmentThreadDetails.quietThreadAtom(ref));
   const rows = useAtomValue(environmentThreadDetails.timelineVisibleTurnItemsAtom(ref));
-  const error = useAtomValue(environmentThreadDetails.errorAtom(ref));
+  const rawError = useAtomValue(environmentThreadDetails.errorAtom(ref));
+  const error = rawError === null ? null : threadErrorText(rawError, m);
 
   const projection = quietThread?.projection;
   const cwd = projection?.thread.worktreePath ?? undefined;

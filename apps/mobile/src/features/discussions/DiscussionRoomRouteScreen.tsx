@@ -26,6 +26,7 @@ import {
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadStructure } from "@t3tools/client-runtime/state/models";
 import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
+import { threadErrorText, type ThreadSyncError } from "@t3tools/client-runtime/state/threads";
 import { discussionChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
 import {
   DISCUSSION_PASS,
@@ -206,7 +207,7 @@ import { DiscussionTurnOptionsSheet } from "./DiscussionTurnOptionsSheet";
 const EMPTY_THREAD_STRUCTURE_ATOM = Atom.make<EnvironmentThreadStructure | null>(null).pipe(
   Atom.withLabel("mobile-discussion:empty-thread-structure"),
 );
-const EMPTY_THREAD_ERROR_ATOM = Atom.make<string | null>(null).pipe(
+const EMPTY_THREAD_ERROR_ATOM = Atom.make<ThreadSyncError | null>(null).pipe(
   Atom.withLabel("mobile-discussion:empty-thread-error"),
 );
 
@@ -310,11 +311,13 @@ function DiscussionNewView(props: {
       ? environmentThreadDetails.quietThreadAtom(sourceThreadRef)
       : EMPTY_THREAD_STRUCTURE_ATOM,
   );
-  const sourceThreadDetailError = useAtomValue(
+  const rawSourceThreadDetailError = useAtomValue(
     needsSourceThreadDetail
       ? environmentThreadDetails.errorAtom(sourceThreadRef)
       : EMPTY_THREAD_ERROR_ATOM,
   );
+  const sourceThreadDetailError =
+    rawSourceThreadDetailError === null ? null : threadErrorText(rawSourceThreadDetailError, m);
   const sourceThreadMeta = useEnvironmentQuery(
     !props.projectId &&
       sourceThreadRef !== null &&

@@ -209,6 +209,7 @@ export function DiscussionMemberRequests({
             ) : null}
             <div className="mt-2 flex flex-wrap gap-2">
               <ComposerPendingApprovalActions
+                environmentId={environmentId}
                 requestId={approval.requestId}
                 isResponding={responding}
                 canRespond={approval.responseCapability === "live"}
