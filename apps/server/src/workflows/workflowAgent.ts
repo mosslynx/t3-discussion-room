@@ -1,5 +1,5 @@
 // The steps that involve someone else: an agent that returns data, and a person who answers.
-import { DISCUSSION_WORKFLOW, type DiscussionMaterials } from "@t3tools/contracts";
+import { DISCUSSION_WORKFLOW, type DiscussionMaterials, type ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -7,7 +7,10 @@ import { identity } from "effect/Function";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import { Activity, DurableDeferred } from "effect/workflow";
+
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 
 import { checkOptions } from "./options.ts";
 import { discussionStopKey } from "./discussionMessage.ts";
@@ -69,6 +72,11 @@ export interface AgentOptions<A, I> extends AgentLaunch {
    * that ends without the result is asked at once.
    */
   readonly quiet?: Duration.Input;
+  /**
+   * Internal stage-review implementation thread to verify alive right before launching a new
+   * discussion reply turn (never re-checked during journal replay of completed/in-flight turns).
+   */
+  readonly stageReviewThreadId?: ThreadId;
 }
 
 type Attempt<A> =
@@ -99,6 +107,7 @@ const AGENT_OPTIONS = [
   "discussion",
   "forkFrom",
   "forkFallback",
+  "stageReviewThreadId",
 ];
 
 // What only shapes a new thread: a continued one keeps its project, machine, model and modes.
@@ -307,6 +316,33 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
   const stopped = chatTurn
     ? run.store.marked(run.runId, discussionStopKey(Number(chatTurn[1])))
     : Effect.succeed(false);
+  const ensureStageReviewThreadAlive =
+    options.stageReviewThreadId !== undefined
+      ? Effect.gen(function* () {
+          const threadManagement = yield* Effect.serviceOption(
+            ThreadManagement.ThreadManagementService,
+          );
+          if (Option.isNone(threadManagement)) {
+            return yield* Effect.die(
+              new Error("ThreadManagementService unavailable to verify stage review thread."),
+            );
+          }
+          const shellResult = yield* Effect.result(
+            threadManagement.value
+              .getThreadShell(options.stageReviewThreadId!)
+              .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+          );
+          if (Result.isFailure(shellResult)) {
+            return yield* Effect.die(shellResult.failure);
+          }
+          const shell = shellResult.success;
+          if (shell === null || shell.archivedAt !== null || shell.deletedAt !== null) {
+            return yield* new WorkflowAgentError({
+              reason: "Stage review implementation thread was archived or deleted.",
+            });
+          }
+        })
+      : Effect.void;
   const start = (
     key: string,
     prompt: string,
@@ -347,7 +383,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
           ? Effect.flatMap(stopped, (stop) =>
               stop
                 ? Effect.fail(new WorkflowAgentError({ reason: "Discussion turn stopped." }))
-                : launchTurn,
+                : Effect.andThen(ensureStageReviewThreadAlive, launchTurn),
             )
           : launchTurn,
       Effect.tap((turn) =>

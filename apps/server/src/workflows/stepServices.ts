@@ -25,6 +25,39 @@ import {
   type WorkflowStore,
 } from "./WorkflowStore.ts";
 
+export const RESERVED_WORKFLOW_STORE_KEY_PREFIXES = [
+  "discussion-impl:idempotency:",
+  "discussion-stage-review-intent:",
+] as const;
+
+export const isReservedWorkflowStoreKey = (key: string): boolean =>
+  RESERVED_WORKFLOW_STORE_KEY_PREFIXES.some((prefix) => key.startsWith(prefix));
+
+const guardStepKeyValues = (raw: KeyValues["Service"]): KeyValues["Service"] =>
+  KeyValues.of({
+    get: Effect.fn("KeyValues.guardedGet")((key) =>
+      isReservedWorkflowStoreKey(key) ? Effect.undefined : raw.get(key),
+    ),
+    set: Effect.fn("KeyValues.guardedSet")((key, valueJson) =>
+      isReservedWorkflowStoreKey(key)
+        ? Effect.die(new Error(`Storage key "${key}" uses a reserved internal workflow namespace.`))
+        : raw.set(key, valueJson),
+    ),
+    delete: Effect.fn("KeyValues.guardedDelete")((key) =>
+      isReservedWorkflowStoreKey(key)
+        ? Effect.die(new Error(`Storage key "${key}" uses a reserved internal workflow namespace.`))
+        : raw.delete(key),
+    ),
+    list: Effect.fn("KeyValues.guardedList")((prefix) =>
+      raw
+        .list(prefix)
+        .pipe(Effect.map((rows) => rows.filter((row) => !isReservedWorkflowStoreKey(row.key)))),
+    ),
+    transaction: Effect.fn("KeyValues.guardedTransaction")(
+      <A, E, R>(effect: Effect.Effect<A, E, R>) => raw.transaction(effect),
+    ),
+  });
+
 /** The shared store as rows of JSON text. `store` puts schemas on top. */
 export class KeyValues extends Context.Service<
   KeyValues,
@@ -230,7 +263,7 @@ export const forStep = (
 ): Context.Context<InStep> => {
   const owner = `${runId}/${name}`;
   const sent = new Map<string, number>();
-  return Context.make(KeyValues, keyValues).pipe(
+  return Context.make(KeyValues, guardStepKeyValues(keyValues)).pipe(
     Context.add(WorkflowForge, forge),
     Context.merge(stepReferences(store, runId, name)),
     Context.add(

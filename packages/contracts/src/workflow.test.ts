@@ -477,6 +477,34 @@ describe("discussion implementation & review workflow contracts", () => {
       ]).latestFailed,
     ).toEqual(failedWithReasonCode);
 
+    // R13: an older awaiting_confirmation review appending stale:true at a higher seq must NOT
+    // reorder ahead of a newer armed review or shadow active/latestByThread priority.
+    const review2Armed = decodeRecord({
+      ...armed,
+      reviewId: "stage-review:2",
+      stage: "Phase 2",
+      status: "armed",
+      createdAt: "2026-06-01T10:06:00.000Z",
+      updatedAt: "2026-06-01T10:06:00.000Z",
+    });
+    const review1Stale = decodeRecord({
+      ...awaiting,
+      stale: true,
+      updatedAt: "2026-06-01T10:07:00.000Z",
+    });
+    const interleaved = indexDiscussionStageReviews([
+      { name: discussionStageReviewStep(0), status: "completed", result: armed },
+      { name: discussionStageReviewStep(1), status: "completed", result: awaiting },
+      { name: discussionStageReviewStep(2), status: "completed", result: review2Armed },
+      { name: discussionStageReviewStep(3), status: "completed", result: review1Stale },
+    ]);
+    expect(interleaved.all.map((item) => item.reviewId)).toEqual([
+      "stage-review:1",
+      "stage-review:2",
+    ]);
+    expect(interleaved.active).toEqual(review2Armed);
+    expect(interleaved.latestByThread.get(t1)).toEqual(review2Armed);
+
     // V1 followUps must be strictly 0 | 2 | 4, and standalone resolveStageReview only accepts "accepted".
     const decodeStageReq = Schema.decodeUnknownOption(DiscussionStageReviewRequest);
     expect(Option.isSome(decodeStageReq({ followUps: 0 }))).toBe(true);

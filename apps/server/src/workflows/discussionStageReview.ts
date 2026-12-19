@@ -356,7 +356,11 @@ export function detectNewerRunInRecords(
   }
   return runs.some((run) => {
     if (cohort.has(run.id)) return false;
-    if (run.status === "cancelled" || run.status === "queued") return false;
+    // Align with latestExecutedRun: a run that already started before being cancelled (for
+    // example during crash recovery) may have mutated the worktree or screenshots.
+    if (run.status === "queued" || (run.status === "cancelled" && run.startedAt === null)) {
+      return false;
+    }
     return runRanAfter(run, referenceRun);
   });
 }
@@ -533,12 +537,13 @@ export const freezeDiscussionStageReviewSnapshot = Effect.fn(
   }
 
   const isGitResult = yield* Effect.result(checkpoints.isGitRepository(implCwd));
-  if (Result.isFailure(isGitResult)) {
+  if (Result.isFailure(isGitResult) || !isGitResult.success) {
     return {
       ok: false,
       reasonCode: "git_unavailable",
-      reason:
-        "Could not verify Git repository state for the implementation workspace; review manually.",
+      reason: Result.isFailure(isGitResult)
+        ? "Could not verify Git repository state for the implementation workspace; review manually."
+        : "Automatic stage review requires a Git repository workspace; review manually.",
     };
   }
 
@@ -729,6 +734,15 @@ export const freezeDiscussionStageReviewSnapshot = Effect.fn(
     ) {
       const postFreezeCheck = yield* checkNewerImplementationRun(threads, input.threadId, anchor);
       if (postFreezeCheck !== "none") {
+        if (postFreezeCheck === "transient_error") {
+          return {
+            ok: false as const,
+            status: "failed" as const,
+            reasonCode: "snapshot_freeze_failed" as const,
+            reason:
+              "Could not verify implementation run history after freezing the snapshot; review manually.",
+          };
+        }
         return {
           ok: false as const,
           status: postFreezeCheck === "thread_gone" ? ("cancelled" as const) : ("failed" as const),

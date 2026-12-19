@@ -367,12 +367,14 @@ export const inspectWorkspaceRepoLayout = Effect.fn(
   if (Option.isNone(taskFoldersOption)) return "unavailable" as const;
   const planResult = yield* Effect.result(
     taskFoldersOption.value
-      .plan({ projectId })
+      .plan({ projectId, uncapped: true })
       .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
   );
   if (Result.isFailure(planResult)) return "unavailable" as const;
   const plan = planResult.success;
-  if (plan === null) return "unavailable" as const;
+  // TaskFolders.plan() returns null when the project tracks no extra Git folders and has no
+  // custom worktree layout — that is the normal single-checkout workspace.
+  if (plan === null) return "single" as const;
   return !plan.projectIsRepository || plan.repositories.length > 0
     ? ("multi" as const)
     : ("single" as const);
@@ -1830,7 +1832,7 @@ function discussionImplementationLegacyFingerprint(
   });
 }
 
-function discussionImplementationRequestFingerprint(
+export function discussionImplementationRequestFingerprint(
   input: WorkflowStartDiscussionImplementationInput,
 ): string {
   const canonicalJson = JSON.stringify({
@@ -1860,6 +1862,18 @@ function discussionImplementationRequestFingerprint(
       : { resolveStageReviewId: input.resolveStageReviewId }),
   });
   return NodeCrypto.createHash("sha256").update(canonicalJson).digest("hex");
+}
+
+export function matchesDiscussionImplementationFingerprint(
+  storedFingerprint: string,
+  input: WorkflowStartDiscussionImplementationInput,
+): boolean {
+  const current = discussionImplementationRequestFingerprint(input);
+  if (storedFingerprint === current) return true;
+  return (
+    !SHA256_HEX_PATTERN.test(storedFingerprint) &&
+    storedFingerprint === discussionImplementationLegacyFingerprint(input)
+  );
 }
 
 function normalizeImplementationPromptText(text: string, useSwarm: boolean | undefined): string {

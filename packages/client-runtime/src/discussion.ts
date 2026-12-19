@@ -6096,7 +6096,7 @@ export function formatDiscussionStageReviewReason(
     case "no_valid_reply":
       return resolve(msg("No discussion member completed a valid review reply for this stage."));
     case "dispatch_failed":
-      return record.reason ?? resolve(msg("Could not send the stage review to the discussion."));
+      return resolve(msg("Could not send the stage review to the discussion."));
     default:
       return (
         record.reason ??

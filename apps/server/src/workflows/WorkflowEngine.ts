@@ -87,8 +87,10 @@ import {
   DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX,
   DiscussionImplementationError,
   discussionImplementationDerivedIds,
+  discussionImplementationRequestFingerprint,
   inferInheritanceModeFromProjection,
   launchDiscussionImplementation,
+  matchesDiscussionImplementationFingerprint,
   resolveDiscussionPublicTitle,
   validateDiscussionImplementationThread,
 } from "./discussionImplementation.ts";
@@ -131,7 +133,14 @@ import {
   type WorkflowDefinition,
 } from "./workflow.ts";
 import { issueReference, noteFor, stepReferences, subjectSet } from "./runReferences.ts";
-import { forStep, KeyValues, layerKeyValues, EngineLink, layerEngineLink } from "./stepServices.ts";
+import {
+  forStep,
+  isReservedWorkflowStoreKey,
+  KeyValues,
+  layerKeyValues,
+  EngineLink,
+  layerEngineLink,
+} from "./stepServices.ts";
 import { WorkflowAgents } from "./WorkflowAgents.ts";
 import { answerProblem, settleTurn, TurnEnd, TurnWatch } from "./workflowAgent.ts";
 import {
@@ -165,13 +174,10 @@ const STAGE_REVIEW_SEND_RETRY_EVERY = Duration.seconds(2);
 const STAGE_REVIEW_SEND_MAX_RETRIES = 150;
 const DISCUSSION_STAGE_REVIEW_INTENT_KEY_PREFIX = "discussion-stage-review-intent:";
 
-const isReservedWorkflowStoreKey = (key: string): boolean =>
-  key.startsWith(DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX) ||
-  key.startsWith(DISCUSSION_STAGE_REVIEW_INTENT_KEY_PREFIX);
-
 const StageReviewLaunchIntent = Schema.Struct({
   runId: Schema.String,
   idempotencyKey: Schema.String,
+  requestFingerprint: Schema.optionalKey(Schema.String),
   discussionExecutionId: Schema.String,
   expectedThreadId: ThreadId,
   continueThreadId: Schema.optionalKey(ThreadId),
@@ -187,6 +193,9 @@ const StageReviewLaunchIntent = Schema.Struct({
   createdAt: Schema.String,
 });
 type StageReviewLaunchIntent = typeof StageReviewLaunchIntent.Type;
+const decodeStoredJsonString = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.String));
+const decodeStoredFingerprint = (raw: string): string =>
+  Option.getOrElse(decodeStoredJsonString(raw), () => raw);
 const decodeStageReviewLaunchIntent = Schema.decodeUnknownOption(
   Schema.fromJsonString(StageReviewLaunchIntent),
 );
@@ -2197,7 +2206,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       candidateTurn: number,
       reason: string,
       reasonCode: DiscussionStageReviewReasonCode,
-    ): Effect.fn.Return<boolean> {
+    ): Effect.fn.Return<boolean, WorkflowInputError> {
       const deleted = yield* store.mailDeleteIfPresent(pending.signalId);
       const targetReviewId = stageReviewIdFromMail(pending);
       if (targetReviewId === null) return deleted;
@@ -2207,13 +2216,14 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         return deleted;
       }
       if (!deleted) {
-        // Mail was concurrently claimed by deliverEarly before deletion; stop the owned turn.
+        // Mail was concurrently claimed by deliverEarly before deletion; stop the owned turn
+        // before marking the stage review cancelled so stop failures are never silently swallowed.
         yield* stopOwnedStageReviewTurnLocked(
           runId,
           steps,
           existing.reviewId,
           existing.reviewTurn ?? existing.preparedTurn ?? candidateTurn,
-        ).pipe(Effect.ignore);
+        );
       }
       yield* recordStageReviewLocked(runId, {
         ...existing,
@@ -2292,9 +2302,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       for (const item of active) {
         const candidateTurn = item.reviewTurn ?? item.preparedTurn;
         if (candidateTurn !== undefined) {
-          yield* stopOwnedStageReviewTurnLocked(runId, steps, item.reviewId, candidateTurn).pipe(
-            Effect.ignore,
-          );
+          yield* stopOwnedStageReviewTurnLocked(runId, steps, item.reviewId, candidateTurn);
         }
         yield* recordStageReviewLocked(runId, {
           ...item,
@@ -2358,19 +2366,21 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
 
       const threadAvailability = yield* inspectImplementationThreadAvailability(precheck.threadId);
       if (threadAvailability.state === "archived_or_deleted") {
-        yield* discussionUpdates.withLock(
+        const cancelled = yield* discussionUpdates.withLock(
           runId,
           Effect.gen(function* () {
             const steps = yield* store.steps(runId);
             const current = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
-            if (!current || current.status !== "reviewing") return;
+            if (!current || current.status !== "reviewing") return true;
             if (current.reviewTurn !== undefined) {
-              yield* stopOwnedStageReviewTurnLocked(
-                runId,
-                steps,
-                reviewId,
-                current.reviewTurn,
-              ).pipe(Effect.ignore);
+              const stopResult = yield* Effect.result(
+                stopOwnedStageReviewTurnLocked(runId, steps, reviewId, current.reviewTurn),
+              );
+              if (Result.isFailure(stopResult)) {
+                // Keep watcher pending so it retries stopping the owned turn instead of marking
+                // cancelled while member replies continue running.
+                return false;
+              }
             }
             yield* recordStageReviewLocked(runId, {
               ...current,
@@ -2379,9 +2389,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               reason: "Implementation thread was deleted or archived.",
               updatedAt: yield* nowIsoTimestamp,
             });
+            return true;
           }),
         );
-        return "done" as const;
+        return cancelled ? ("done" as const) : ("pending" as const);
       }
 
       const inspection = yield* discussionUpdates.withLock(
@@ -3267,7 +3278,25 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         }).pipe(
           Effect.ensuring(
             Effect.gen(function* () {
-              if (handoffPublished || keepPersistedForRestart) return;
+              if (handoffPublished) return;
+              // Re-read latest persisted review state so an active cancel/fail during recovery
+              // still reclaims unpublished temporary refs and attachments, while a shutdown of a
+              // genuinely still-armed review preserves them for restart recovery.
+              const latestSteps = yield* store.steps(runId);
+              const latestRecord = stageReviewsOf(latestSteps).find(
+                (item) => item.reviewId === reviewId,
+              );
+              const stillArmedForRestart =
+                keepPersistedForRestart && latestRecord?.status === "armed";
+              const consumed = findConsumedStageReviewTurn(latestSteps, reviewId) !== null;
+              const checkTurn = latestRecord?.reviewTurn ?? latestRecord?.preparedTurn;
+              const publishedToQueueOrClaim =
+                checkTurn !== undefined &&
+                (yield* store.mailOrSignalState({ runId, wait: discussionMessageStep(checkTurn) }, [
+                  stageReviewSignalId(reviewId, checkTurn),
+                  `stage-review:${reviewId}`,
+                ])) !== "absent";
+              if (stillArmedForRestart || consumed || publishedToQueueOrClaim) return;
               if (activeAttachments.length > 0) {
                 yield* cleanupPendingStageReviewAttachments(activeAttachments).pipe(
                   provideDiscussionImplServices,
@@ -3363,6 +3392,21 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         intent.messageId !== expectedDerived.messageId ||
         (intent.stageReviewId !== undefined &&
           intent.stageReviewId !== expectedDerived.stageReviewId)
+      ) {
+        yield* keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+        continue;
+      }
+      // Verify requestFingerprint against the persisted idempotency record so a conflicting
+      // retry can never hijack recovery for an earlier run with the same deterministic messageId.
+      const idempotencyKeyForIntent = `${DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX}${intent.runId}:${expectedKeyHash}`;
+      const rawStoredFp = yield* keyValues
+        .get(idempotencyKeyForIntent)
+        .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+      const storedFp = rawStoredFp === undefined ? undefined : decodeStoredFingerprint(rawStoredFp);
+      if (
+        storedFp !== undefined &&
+        intent.requestFingerprint !== undefined &&
+        storedFp !== intent.requestFingerprint
       ) {
         yield* keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
         continue;
@@ -3742,6 +3786,39 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             "Queued stage review was cancelled.",
             "queued_cancelled",
           );
+        } else if (action._tag === "dequeue") {
+          // Mail may have been claimed by deliverEarly right before mailNext ran; check if an
+          // active stage review owns targetTurn and stop/cancel it cleanly.
+          const currentSteps = yield* store.steps(runId);
+          const claimedStageReview = stageReviewsOf(currentSteps).find(
+            (item) =>
+              (item.status === "armed" || item.status === "reviewing") &&
+              (item.reviewTurn ?? item.preparedTurn) === targetTurn,
+          );
+          if (claimedStageReview !== undefined) {
+            const ownedOrClaimed =
+              turnBelongsToStageReview(currentSteps, targetTurn, claimedStageReview.reviewId) ||
+              (yield* store.mailOrSignalState({ runId, wait }, [
+                stageReviewSignalId(claimedStageReview.reviewId, targetTurn),
+                `stage-review:${claimedStageReview.reviewId}`,
+              ])) !== "absent";
+            if (ownedOrClaimed) {
+              yield* stopOwnedStageReviewTurnLocked(
+                runId,
+                currentSteps,
+                claimedStageReview.reviewId,
+                targetTurn,
+              );
+              yield* recordStageReviewLocked(runId, {
+                ...claimedStageReview,
+                status: "cancelled",
+                reasonCode: "queued_cancelled",
+                reason: "Queued stage review was cancelled.",
+                updatedAt: yield* nowIsoTimestamp,
+              });
+              yield* interruptStageReviewWatchers(runId, claimedStageReview.reviewId);
+            }
+          }
         }
         if (action._tag === "stop") yield* stopDiscussionTurn(runId, turn);
         return;
@@ -3865,6 +3942,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           new TextEncoder().encode(`${input.runId}\0${input.idempotencyKey}`),
         );
         const derivedIds = discussionImplementationDerivedIds(keyHash);
+        const requestFingerprint = discussionImplementationRequestFingerprint(input);
+        const idempotencyRecordKey = `${DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX}${input.runId}:${keyHash}`;
         const stageReviewId =
           input.stageReview === undefined ? undefined : derivedIds.stageReviewId;
         const needsIntent =
@@ -3876,11 +3955,37 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           Effect.gen(function* () {
             const currentRow = yield* requireRun(input.runId);
             const currentSteps = yield* store.steps(input.runId);
-            const initialExecutionId = yield* store.discussionExecutionId(input.runId);
-            const existingReviews = stageReviewsOf(currentSteps);
+            const rawStoredFingerprint = yield* keyValues
+              .get(idempotencyRecordKey)
+              .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+            if (rawStoredFingerprint !== undefined) {
+              const storedFingerprint = decodeStoredFingerprint(rawStoredFingerprint);
+              if (!matchesDiscussionImplementationFingerprint(storedFingerprint, input)) {
+                return yield* new WorkflowInputError({
+                  problem:
+                    "Idempotency key was already used with different implementation parameters.",
+                });
+              }
+            }
+
             const existingIntents = yield* readLaunchIntents(
               `${DISCUSSION_STAGE_REVIEW_INTENT_KEY_PREFIX}${input.runId}:`,
             );
+            const existingSameKeyIntent = existingIntents.find(
+              (entry) => entry.key === intentKey,
+            )?.intent;
+            if (
+              existingSameKeyIntent?.requestFingerprint !== undefined &&
+              existingSameKeyIntent.requestFingerprint !== requestFingerprint
+            ) {
+              return yield* new WorkflowInputError({
+                problem:
+                  "Idempotency key was already used with different implementation parameters.",
+              });
+            }
+
+            const currentExecutionId = yield* store.discussionExecutionId(input.runId);
+            const existingReviews = stageReviewsOf(currentSteps);
             const existingLinks = resolveDiscussionImplementations(
               currentSteps
                 .filter((step) => step.name.startsWith("impl-"))
@@ -3890,10 +3995,17 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                   result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
                 })),
             );
-            const initialImplStepSeq = nextDiscussionImplementationSeq(currentSteps);
+            // On same-key, same-fingerprint retries, preserve the original execution ID, unlink
+            // step baseline, and link state from the first durable intent rather than resetting them.
+            const initialExecutionId =
+              existingSameKeyIntent?.discussionExecutionId ?? currentExecutionId;
+            const initialImplStepSeq =
+              existingSameKeyIntent?.initialImplStepSeq ??
+              nextDiscussionImplementationSeq(currentSteps);
             const continueWasLinked =
-              input.continueThreadId !== undefined &&
-              existingLinks.some((item) => item.threadId === input.continueThreadId);
+              existingSameKeyIntent?.continueWasLinked ??
+              (input.continueThreadId !== undefined &&
+                existingLinks.some((item) => item.threadId === input.continueThreadId));
 
             if (input.resolveStageReviewId !== undefined) {
               const targetPrior = existingReviews.find(
@@ -3959,30 +4071,36 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             }
 
             if (needsIntent) {
-              const intentRecord: StageReviewLaunchIntent = {
-                runId: input.runId,
-                idempotencyKey: input.idempotencyKey,
-                discussionExecutionId: initialExecutionId,
-                expectedThreadId: derivedIds.threadId,
-                ...(input.continueThreadId === undefined
-                  ? {}
-                  : { continueThreadId: input.continueThreadId }),
-                continueWasLinked,
-                initialImplStepSeq,
-                messageId: derivedIds.messageId,
-                turn: input.turn,
-                ...(input.label === undefined ? {} : { label: input.label }),
-                ...(input.member === undefined ? {} : { member: input.member }),
-                ...(stageReviewId === undefined ? {} : { stageReviewId }),
-                ...(input.stageReview === undefined ? {} : { stageReview: input.stageReview }),
-                ...(input.resolveStageReviewId === undefined
-                  ? {}
-                  : { resolveStageReviewId: input.resolveStageReviewId }),
-                createdAt: yield* nowIsoTimestamp,
-              };
-              yield* keyValues
-                .set(intentKey, WorkflowStore.jsonText(encodeStageReviewLaunchIntent(intentRecord)))
-                .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+              if (existingSameKeyIntent === undefined) {
+                const intentRecord: StageReviewLaunchIntent = {
+                  runId: input.runId,
+                  idempotencyKey: input.idempotencyKey,
+                  requestFingerprint,
+                  discussionExecutionId: initialExecutionId,
+                  expectedThreadId: derivedIds.threadId,
+                  ...(input.continueThreadId === undefined
+                    ? {}
+                    : { continueThreadId: input.continueThreadId }),
+                  continueWasLinked,
+                  initialImplStepSeq,
+                  messageId: derivedIds.messageId,
+                  turn: input.turn,
+                  ...(input.label === undefined ? {} : { label: input.label }),
+                  ...(input.member === undefined ? {} : { member: input.member }),
+                  ...(stageReviewId === undefined ? {} : { stageReviewId }),
+                  ...(input.stageReview === undefined ? {} : { stageReview: input.stageReview }),
+                  ...(input.resolveStageReviewId === undefined
+                    ? {}
+                    : { resolveStageReviewId: input.resolveStageReviewId }),
+                  createdAt: yield* nowIsoTimestamp,
+                };
+                yield* keyValues
+                  .set(
+                    intentKey,
+                    WorkflowStore.jsonText(encodeStageReviewLaunchIntent(intentRecord)),
+                  )
+                  .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+              }
               activeLaunchIntents.add(intentKey);
             }
 

@@ -86,6 +86,7 @@ import {
   validateDiscussionImplementationThread,
 } from "./discussionImplementation.ts";
 import {
+  detectNewerRunInRecords,
   freezeDiscussionStageReviewSnapshot,
   hasNewerImplementationRun,
   ingestStageReviewScreenshots,
@@ -94,6 +95,7 @@ import { type AgentResult, WorkflowAgents } from "./WorkflowAgents.ts";
 import * as WorkflowEngine from "./WorkflowEngine.ts";
 import * as Workflows from "./Workflows.ts";
 import * as WorkflowStore from "./WorkflowStore.ts";
+import * as StepServices from "./stepServices.ts";
 
 const layerNode = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
 const layerServerConfig = ServerConfig.ServerConfig.layerTest(process.cwd(), {
@@ -4002,11 +4004,19 @@ it.live(
           }),
         ],
       ]);
+      // Real production TaskFolders.plan() returns null for a normal single-repo workspace!
+      let capturedUncapped: boolean | undefined;
       const mockSingleRepoTaskFolders = Layer.succeed(TaskFolders.TaskFolders, {
+        plan: (input: { readonly uncapped?: boolean }) => {
+          capturedUncapped = input.uncapped;
+          return Effect.succeed(null);
+        },
+      } as unknown as TaskFolders.TaskFolders["Service"]);
+      const mockMultiRepoTaskFolders = Layer.succeed(TaskFolders.TaskFolders, {
         plan: () =>
           Effect.succeed({
             projectIsRepository: true,
-            repositories: [],
+            repositories: [{ name: "sub", path: NodePath.join(repoDir, "sub") }],
           }),
       } as unknown as TaskFolders.TaskFolders["Service"]);
       const servicesWithoutTaskFolders = Layer.mergeAll(
@@ -4028,7 +4038,20 @@ it.live(
         expect(unavailableLayout.reasonCode).toBe("workspace_unavailable");
       }
 
-      // Clean root succeeds with targetOid === baseSha and dirty === false.
+      // R10: multi-repo workspace fails closed (multi_repo_unsupported).
+      const multiRepoResult = yield* freezeDiscussionStageReviewSnapshot({
+        runId: "run-stage-snap",
+        reviewId: "stage-review:multi-repo",
+        discussionProject: PROJ_A,
+        threadId: implRootThreadId,
+        report: validReport,
+      }).pipe(Effect.provide(Layer.mergeAll(servicesWithoutTaskFolders, mockMultiRepoTaskFolders)));
+      expect(multiRepoResult.ok).toBe(false);
+      if (!multiRepoResult.ok) {
+        expect(multiRepoResult.reasonCode).toBe("multi_repo_unsupported");
+      }
+
+      // Clean root succeeds when TaskFolders.plan({ uncapped: true }) returns null!
       const cleanRoot = yield* freezeDiscussionStageReviewSnapshot({
         runId: "run-stage-snap",
         reviewId: "stage-review:clean-root",
@@ -4036,12 +4059,85 @@ it.live(
         threadId: implRootThreadId,
         report: validReport,
       }).pipe(Effect.provide(services));
+      expect(capturedUncapped).toBe(true);
       expect(cleanRoot.ok).toBe(true);
       if (cleanRoot.ok) {
         expect(cleanRoot.dirty).toBe(false);
         expect(cleanRoot.targetOid).toBe(baseSha);
         expect(cleanRoot.snapshotRef).toBeNull();
       }
+
+      // R10: non-Git directory with plan() === null must fail closed with git_unavailable.
+      const nonGitDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-stage-non-git-" });
+      const nonGitProj = ProjectId.make("proj-non-git");
+      const nonGitThreadId = ThreadId.make("thread-non-git");
+      const nonGitThreads = new Map(threads);
+      nonGitThreads.set(
+        nonGitThreadId,
+        makeThreadShell({
+          id: nonGitThreadId,
+          projectId: nonGitProj,
+          title: "Non-Git Impl",
+          branch: null,
+          worktreePath: null,
+        }),
+      );
+      const nonGitServices = Layer.mergeAll(
+        layerGitEnv,
+        makeMockServices({
+          projects: [makeProject(nonGitProj, nonGitDir)],
+          threads: nonGitThreads,
+        }),
+        mockSingleRepoTaskFolders,
+      );
+      const nonGitResult = yield* freezeDiscussionStageReviewSnapshot({
+        runId: "run-stage-snap",
+        reviewId: "stage-review:non-git",
+        discussionProject: nonGitProj,
+        threadId: nonGitThreadId,
+        report: validReport,
+      }).pipe(Effect.provide(nonGitServices));
+      expect(nonGitResult.ok).toBe(false);
+      if (!nonGitResult.ok) {
+        expect(nonGitResult.reasonCode).toBe("git_unavailable");
+      }
+
+      // P1-R5: detectNewerRunInRecords treats started-then-cancelled runs as newer runs,
+      // while never-started cancelled runs (startedAt === null) are ignored.
+      const rBound = {
+        id: RunId.make("r-bound"),
+        ordinal: 1,
+        status: "completed",
+        createdAt: DateTime.makeUnsafe("2026-06-01T10:00:00.000Z"),
+        startedAt: DateTime.makeUnsafe("2026-06-01T10:00:01.000Z"),
+        completedAt: DateTime.makeUnsafe("2026-06-01T10:01:00.000Z"),
+      } as unknown as OrchestrationV2Run;
+      const rCancelledNeverStarted = {
+        id: RunId.make("r-cancelled-never-started"),
+        ordinal: 2,
+        status: "cancelled",
+        createdAt: DateTime.makeUnsafe("2026-06-01T10:02:00.000Z"),
+        startedAt: null,
+        completedAt: null,
+      } as unknown as OrchestrationV2Run;
+      const rCancelledAfterStart = {
+        id: RunId.make("r-cancelled-after-start"),
+        ordinal: 3,
+        status: "cancelled",
+        createdAt: DateTime.makeUnsafe("2026-06-01T10:03:00.000Z"),
+        startedAt: DateTime.makeUnsafe("2026-06-01T10:03:01.000Z"),
+        completedAt: DateTime.makeUnsafe("2026-06-01T10:03:30.000Z"),
+      } as unknown as OrchestrationV2Run;
+      expect(
+        detectNewerRunInRecords([rBound, rCancelledNeverStarted], {
+          implementationRunId: rBound.id,
+        }),
+      ).toBe(false);
+      expect(
+        detectNewerRunInRecords([rBound, rCancelledAfterStart], {
+          implementationRunId: rBound.id,
+        }),
+      ).toBe(true);
 
       // Dirty shared root fails closed so unrelated local edits are never silently broadcast.
       yield* fs.writeFileString(NodePath.join(repoDir, "uncommitted.txt"), "local wip\n");
@@ -4280,7 +4376,6 @@ it.live(
       const capturedOutputSchemas: Array<unknown> = [];
       const capturedSendModes: Array<unknown> = [];
       let failAfterNextSendPersist = false;
-      let onNextSendToThread: (() => Effect.Effect<void>) | null = null;
       let nextRunSeq = 1;
 
       const makeMockRun = (
@@ -4289,15 +4384,17 @@ it.live(
         outputSchema?: Readonly<Record<string, unknown>>,
       ): OrchestrationV2Run => {
         const ordinal = (runsByThread.get(threadId)?.length ?? 0) + 1;
+        const seq = nextRunSeq++;
+        const minute = String(seq).padStart(2, "0");
         return {
-          id: RunId.make(`impl-run-${nextRunSeq++}`),
+          id: RunId.make(`impl-run-${seq}`),
           ordinal,
           userMessageId,
           status: "running",
           activeAttemptId: null,
           contextHandoffId: null,
-          createdAt: "2026-06-01T10:00:00.000Z",
-          startedAt: "2026-06-01T10:00:01.000Z",
+          createdAt: DateTime.makeUnsafe(`2026-06-01T10:${minute}:00.000Z`),
+          startedAt: DateTime.makeUnsafe(`2026-06-01T10:${minute}:01.000Z`),
           completedAt: null,
           ...(outputSchema !== undefined ? { outputSchema: outputSchema as never } : {}),
         } as unknown as OrchestrationV2Run;
@@ -4333,11 +4430,6 @@ it.live(
             const existing = runsByThread.get(input.threadId) ?? [];
             runsByThread.set(input.threadId, [...existing, run]);
             waitDeferredByRunId.set(run.id, yield* Deferred.make<OrchestrationV2Run>());
-            if (onNextSendToThread !== null) {
-              const hook = onNextSendToThread;
-              onNextSendToThread = null;
-              yield* hook();
-            }
             if (failAfterNextSendPersist) {
               failAfterNextSendPersist = false;
               return yield* Effect.fail({
@@ -4457,11 +4549,7 @@ it.live(
       );
 
       const mockTaskFolders = Layer.succeed(TaskFolders.TaskFolders, {
-        plan: () =>
-          Effect.succeed({
-            projectIsRepository: true,
-            repositories: [],
-          }),
+        plan: () => Effect.succeed(null),
       } as unknown as TaskFolders.TaskFolders["Service"]);
 
       const engineLayer = WorkflowEngine.layer([discussion]).pipe(
@@ -4747,11 +4835,13 @@ it.live(
             )?.status,
           ).toBe("cancelled");
 
-          // Mark Phase 2's mock run cancelled so it doesn't linger as an active concurrent run for later tests.
+          // Mark Phase 2's mock run cancelled before start so it doesn't linger as a newer active run.
           runsByThread.set(
             launched.threadId,
             (runsByThread.get(launched.threadId) ?? []).map((r) =>
-              r.id === continued.implementationRunId ? { ...r, status: "cancelled" as const } : r,
+              r.id === continued.implementationRunId
+                ? { ...r, status: "cancelled" as const, startedAt: null }
+                : r,
             ),
           );
 
@@ -5084,24 +5174,100 @@ it.live(
           expect(yield* workflowStore.mailDeleteIfPresent(atomicSig)).toBe(true);
           expect(yield* workflowStore.mailDeleteIfPresent(atomicSig)).toBe(false);
           expect(yield* workflowStore.mailOrSignalState(atomicAddr, [atomicSig])).toBe("absent");
+          const atomicSigSeen = "stage-review:atomic-seen:t98";
+          yield* workflowStore.waitOpened({
+            runId,
+            name: "message-98",
+            workflow: DISCUSSION_WORKFLOW,
+            key: undefined,
+            token: "tok-atomic-98",
+            schemaJson: "{}",
+            requestJson: null,
+            watchJson: null,
+            deadline: null,
+          });
+          expect(
+            yield* workflowStore.waitSignalled(
+              runId,
+              "message-98",
+              { expired: false, value: {} },
+              atomicSigSeen,
+            ),
+          ).toBe(true);
+          expect(
+            yield* workflowStore.mailOrSignalState({ runId, wait: "message-98" }, [atomicSigSeen]),
+          ).toBe("seen");
 
-          // Regression P1-R3: uncertain failure AFTER the deterministic messageId persisted to the
-          // thread MUST preserve the durable stage-review intent and keep conflicting launches blocked.
-          threads.set(launched.threadId, { ...currentShell, archivedAt: null });
-          failAfterNextSendPersist = true;
-          const uncertainExit = yield* Effect.exit(
+          // Regression R15: stepServices.forStep guards KeyValues against workflow author code
+          // reading, listing, writing, or deleting reserved internal namespaces.
+          const rawKv = yield* StepServices.KeyValues;
+          const guardedCtx = StepServices.forStep(
+            workflowStore,
+            rawKv,
+            { current: undefined, inFlight: {} as never },
+            {} as never,
+            runId,
+            "step-guard-check",
+          );
+          const guardedKv = guardedCtx.mapUnsafe.get(
+            StepServices.KeyValues.key,
+          ) as StepServices.KeyValues["Service"];
+          const reservedKey = `discussion-stage-review-intent:${runId}:guard-test`;
+          yield* rawKv.set(reservedKey, JSON.stringify({ internal: true }));
+          expect(yield* guardedKv.get(reservedKey)).toBeUndefined();
+          expect(
+            (yield* guardedKv.list("discussion-stage-review-intent:")).some(
+              (row) => row.key === reservedKey,
+            ),
+          ).toBe(false);
+          const guardedSetExit = yield* Effect.exit(guardedKv.set(reservedKey, "{}"));
+          expect(guardedSetExit._tag).toBe("Failure");
+          const guardedDelExit = yield* Effect.exit(guardedKv.delete(reservedKey));
+          expect(guardedDelExit._tag).toBe("Failure");
+          yield* rawKv.delete(reservedKey);
+
+          // Regression P1-R3 (conflict before intent write): reusing an existing idempotency key
+          // with different parameters MUST fail before creating any durable intent row.
+          const conflictParamsExit = yield* Effect.exit(
             workflows.startDiscussionImplementation({
-              idempotencyKey: "stage-phase-uncertain-post-dispatch",
+              idempotencyKey: "stage-phase-1",
               runId,
               turn: 5,
-              titleSeed: "Uncertain dispatch",
-              text: "Dispatch that fails on post-send read",
+              titleSeed: "Conflicting params on used key",
+              text: "Completely different text",
               modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
               runtimeMode: "full-access",
               workspace: "worktree",
               continueThreadId: launched.threadId,
-              stageReview: { stage: "Phase Uncertain", followUps: 0 },
+              stageReview: { stage: "Conflicting Phase", followUps: 0 },
             }),
+          );
+          expect(conflictParamsExit._tag).toBe("Failure");
+          const intentsAfterConflict = yield* sql<{ readonly key: string }>`
+            SELECT key FROM workflow_store
+            WHERE key LIKE ${`discussion-stage-review-intent:${runId}:%`}
+          `.pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+          expect(intentsAfterConflict.length).toBe(0);
+
+          // Regression P1-R3 & P1-R4: uncertain failure AFTER message persisted preserves durable
+          // intent; unlinking the thread and replaying the SAME key + fingerprint must preserve
+          // the original unlink baseline and refuse to re-link or arm a new stage review.
+          threads.set(launched.threadId, { ...currentShell, archivedAt: null });
+          failAfterNextSendPersist = true;
+          const uncertainRequest = {
+            idempotencyKey: "stage-phase-uncertain-post-dispatch",
+            runId,
+            turn: 5,
+            titleSeed: "Uncertain dispatch",
+            text: "Dispatch that fails on post-send read",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access" as const,
+            workspace: "worktree" as const,
+            continueThreadId: launched.threadId,
+            stageReview: { stage: "Phase Uncertain", followUps: 0 as const },
+          };
+          const uncertainExit = yield* Effect.exit(
+            workflows.startDiscussionImplementation(uncertainRequest),
           );
           expect(uncertainExit._tag).toBe("Failure");
           const preservedIntents = yield* sql<{ readonly key: string }>`
@@ -5124,42 +5290,23 @@ it.live(
             }),
           );
           expect(blockedByPreservedIntent._tag).toBe("Failure");
-          yield* sql`
-            DELETE FROM workflow_store
-            WHERE key LIKE ${`discussion-stage-review-intent:${runId}:%`}
-          `.pipe(Effect.provideService(SqlClient.SafeIntegers, false));
 
-          // Regression P1-R4: unlinking the target thread mid-dispatch must prevent re-linking
-          // and prevent arming a new stage review.
-          onNextSendToThread = () =>
-            workflows
-              .updateDiscussion({
-                runId,
-                turn: 0,
-                action: { _tag: "unlinkImplementation", threadId: launched.threadId },
-              })
-              .pipe(Effect.ignore);
-          const unlinkedMidLaunch = yield* workflows.startDiscussionImplementation({
-            idempotencyKey: "stage-phase-unlinked-mid-launch",
+          // User unlinks thread while the durable intent is pending, then client retries verbatim.
+          yield* workflows.updateDiscussion({
             runId,
-            turn: 5,
-            titleSeed: "Unlinked mid launch",
-            text: "Dispatch while thread gets unlinked",
-            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
-            runtimeMode: "full-access",
-            workspace: "worktree",
-            continueThreadId: launched.threadId,
-            stageReview: { stage: "Phase Unlinked", followUps: 0 },
+            turn: 0,
+            action: { _tag: "unlinkImplementation", threadId: launched.threadId },
           });
-          expect(unlinkedMidLaunch.linkError).toBeDefined();
-          expect(unlinkedMidLaunch.stageReviewId).toBeUndefined();
-          const afterUnlinkedLaunch = yield* workflows.get(runId);
+          const retryAfterUnlink = yield* workflows.startDiscussionImplementation(uncertainRequest);
+          expect(retryAfterUnlink.linkError).toBeDefined();
+          expect(retryAfterUnlink.stageReviewId).toBeUndefined();
+          const afterRetryUnlink = yield* workflows.get(runId);
           expect(
-            resolveDiscussionImplementations(afterUnlinkedLaunch.steps).some(
+            resolveDiscussionImplementations(afterRetryUnlink.steps).some(
               (item) => item.threadId === launched.threadId,
             ),
           ).toBe(false);
-          expect(resolveActiveDiscussionStageReview(afterUnlinkedLaunch.steps)).toBeNull();
+          expect(resolveActiveDiscussionStageReview(afterRetryUnlink.steps)).toBeNull();
         }).pipe(
           Effect.provide(
             Layer.mergeAll(
@@ -5167,6 +5314,7 @@ it.live(
               mockThreads,
               database,
               WorkflowStore.layer.pipe(Layer.provide(database)),
+              StepServices.layerKeyValues.pipe(Layer.provide(database)),
             ),
           ),
         ),

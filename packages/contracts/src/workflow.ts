@@ -462,9 +462,9 @@ export interface DiscussionStageReviewIndex {
 export function resolveDiscussionStageReviews(
   steps: ReadonlyArray<DiscussionStep>,
 ): DiscussionStageReviewRecord[] {
-  const latestByReviewId = new Map<
+  const byReviewId = new Map<
     string,
-    { readonly seq: number; readonly record: DiscussionStageReviewRecord }
+    { firstSeq: number; latestSeq: number; record: DiscussionStageReviewRecord }
   >();
   for (const step of steps) {
     const match = /^stage-review-(\d+)$/.exec(step.name);
@@ -473,18 +473,34 @@ export function resolveDiscussionStageReviews(
     if (!Number.isSafeInteger(seq)) continue;
     const decoded = decodeStageReviewRecord(step.result);
     if (Option.isNone(decoded)) continue;
-    const prev = latestByReviewId.get(decoded.value.reviewId);
-    if (prev === undefined || seq >= prev.seq) {
-      latestByReviewId.set(decoded.value.reviewId, { seq, record: decoded.value });
+    const prev = byReviewId.get(decoded.value.reviewId);
+    if (prev === undefined) {
+      byReviewId.set(decoded.value.reviewId, {
+        firstSeq: seq,
+        latestSeq: seq,
+        record: decoded.value,
+      });
+    } else {
+      if (seq < prev.firstSeq) prev.firstSeq = seq;
+      if (seq >= prev.latestSeq) {
+        prev.latestSeq = seq;
+        prev.record = decoded.value;
+      }
     }
   }
-  if (latestByReviewId.size <= 1) {
-    return [...latestByReviewId.values()].map((entry) => entry.record);
+  if (byReviewId.size <= 1) {
+    return [...byReviewId.values()].map((entry) => entry.record);
   }
-  return [...latestByReviewId.values()]
-    .sort((left, right) => left.seq - right.seq)
+  return [...byReviewId.values()]
+    .sort((left, right) => left.firstSeq - right.firstSeq)
     .map((entry) => entry.record);
 }
+
+const stageReviewPriority = (record: Pick<DiscussionStageReviewRecord, "status">): number => {
+  if (record.status === "armed" || record.status === "reviewing") return 2;
+  if (record.status === "awaiting_confirmation") return 1;
+  return 0;
+};
 
 /**
  * Parses `stage-review-<seq>` steps once and builds lookup indexes by turn, thread, and status.
@@ -498,7 +514,9 @@ export function indexDiscussionStageReviews(
   const latestByThread = new Map<ThreadId, DiscussionStageReviewRecord>();
   for (const review of all) {
     if (isDiscussionStageReviewActive(review)) {
-      active = review;
+      if (active === null || stageReviewPriority(review) >= stageReviewPriority(active)) {
+        active = review;
+      }
     }
     if (review.reviewTurn !== undefined) {
       const list = byTurn.get(review.reviewTurn);
@@ -508,8 +526,7 @@ export function indexDiscussionStageReviews(
     const existingForThread = latestByThread.get(review.threadId);
     if (
       existingForThread === undefined ||
-      isDiscussionStageReviewActive(review) ||
-      !isDiscussionStageReviewActive(existingForThread)
+      stageReviewPriority(review) >= stageReviewPriority(existingForThread)
     ) {
       latestByThread.set(review.threadId, review);
     }
