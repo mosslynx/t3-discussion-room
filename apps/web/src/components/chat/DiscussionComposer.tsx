@@ -202,6 +202,20 @@ import {
 } from "./discussionLoopState";
 import { ProviderModelPicker } from "./ProviderModelPicker";
 import { stepThreadFindIndex } from "./threadFind";
+import { useProviderWorkspaceSnapshotRefresh } from "./useProviderWorkspaceSnapshotRefresh";
+
+function DiscussionMemberWorkspaceSnapshotSync(props: {
+  readonly environmentId: EnvironmentId;
+  readonly gitCwd: string;
+  readonly instanceId: ProviderInstanceId;
+}) {
+  useProviderWorkspaceSnapshotRefresh({
+    environmentId: props.environmentId,
+    gitCwd: props.gitCwd,
+    instanceId: props.instanceId,
+  });
+  return null;
+}
 
 function discussionDraftKey(ownerKey: string, scope: string): string {
   return `meeting-${ownerKey}-${scope}-chat`;
@@ -669,6 +683,13 @@ export function DiscussionComposer({
   const speakers = [...new Set([...effectiveAddressed, ...(mentioned ?? [])])];
   const recipients = effectiveResponse === "share" || !speakers.length ? eligible : speakers;
   const automatic = effectiveResponse === "free" && (mode === "public" || mode === "group");
+  const activeMemberInstanceIds = [
+    ...new Set(
+      activeMemberIndices
+        .map((index) => members[index]?.instanceId)
+        .filter((instanceId): instanceId is ProviderInstanceId => instanceId !== undefined),
+    ),
+  ];
   const skillLists = members.map(({ instanceId }) => {
     const provider = entries.find((item) => item.instanceId === instanceId);
     return provider ? resolveProviderSkillsForCwd(provider.snapshot, gitCwd) : [];
@@ -1083,44 +1104,46 @@ export function DiscussionComposer({
       !options.get(instanceId)?.some((item) => item.slug === model && !item.isUnavailable),
   );
   const invalidMentionError = mentioned === null ? gt`Check the name after @.` : null;
+  const skillNotice =
+    unsupported.length > 0 && effectiveResponse !== "share"
+      ? gt`Skill not reported by ${{ members: unsupported.join(", ") }} (you can still send).`
+      : null;
   const blocked = recipients.some((i) => !activeEligible.includes(i))
     ? gt`Choose speakers within the audience.`
-    : unsupported.length && effectiveResponse !== "share"
-      ? gt`Skill unavailable for ${{ members: unsupported.join(", ") }}`
-      : referencedThreadContexts(currentDraft).length ||
-          referencedDiscussionContexts(currentDraft).length ||
-          currentDraft.environmentContexts.length
-        ? gt`Share selected text instead of linking another thread.`
-        : discussionUnsupportedSlashCommand({
-              question,
-              allowUsageLimits: discussionUsageLimitsCommand !== undefined,
-              allowSideChat: sideChatCommandAvailable,
-              allowCompact: privateCompactEnabled && !discussionHasNonPromptContent,
-            })
-          ? gt`Open the member thread to run this command.`
-          : !(run ? canUpdate : canStart)
-            ? run
-              ? gt`You don’t have permission to update this discussion.`
-              : gt`You don’t have permission to start a discussion.`
-            : available === false
-              ? gt`This server doesn’t support discussions.`
-              : !input && !baseRef
-                ? gt`Open a Git project with at least one commit.`
-                : !entries.length || unavailable
-                  ? gt`Choose available models.`
-                  : runtimeModeCeilingDenial
-                    ? runtimeModeCeilingDenial
-                    : invalidMentionError !== null
-                      ? invalidMentionError
-                      : selections.length < 2
-                        ? null
-                        : mode === "single" && recipients.length !== 1
-                          ? gt`Choose one person`
-                          : mode === "independent" && recipients.length < 2
-                            ? gt`Choose at least two models`
-                            : !recipients.length
-                              ? gt`Who should respond?`
-                              : null;
+    : referencedThreadContexts(currentDraft).length ||
+        referencedDiscussionContexts(currentDraft).length ||
+        currentDraft.environmentContexts.length
+      ? gt`Share selected text instead of linking another thread.`
+      : discussionUnsupportedSlashCommand({
+            question,
+            allowUsageLimits: discussionUsageLimitsCommand !== undefined,
+            allowSideChat: sideChatCommandAvailable,
+            allowCompact: privateCompactEnabled && !discussionHasNonPromptContent,
+          })
+        ? gt`Open the member thread to run this command.`
+        : !(run ? canUpdate : canStart)
+          ? run
+            ? gt`You don’t have permission to update this discussion.`
+            : gt`You don’t have permission to start a discussion.`
+          : available === false
+            ? gt`This server doesn’t support discussions.`
+            : !input && !baseRef
+              ? gt`Open a Git project with at least one commit.`
+              : !entries.length || unavailable
+                ? gt`Choose available models.`
+                : runtimeModeCeilingDenial
+                  ? runtimeModeCeilingDenial
+                  : invalidMentionError !== null
+                    ? invalidMentionError
+                    : selections.length < 2
+                      ? null
+                      : mode === "single" && recipients.length !== 1
+                        ? gt`Choose one person`
+                        : mode === "independent" && recipients.length < 2
+                          ? gt`Choose at least two models`
+                          : !recipients.length
+                            ? gt`Who should respond?`
+                            : null;
   const clearSent = (sent: typeof currentDraft) => {
     const store = useComposerDraftStore.getState();
     if (!composerDraftContentChanged(sent, store.getComposerDraft(target) ?? null)) {
@@ -2846,10 +2869,22 @@ export function DiscussionComposer({
                   </ComposerSurface.Host>
                 </ComposerSurface.Shell>
               </div>
+              {gitCwd
+                ? activeMemberInstanceIds.map((instanceId) => (
+                    <DiscussionMemberWorkspaceSnapshotSync
+                      key={instanceId}
+                      environmentId={environmentId}
+                      gitCwd={gitCwd}
+                      instanceId={instanceId}
+                    />
+                  ))
+                : null}
               {problem ? (
                 <p role="alert" className="mt-2 px-2 text-xs text-destructive">
                   {problem}
                 </p>
+              ) : skillNotice ? (
+                <p className="mt-2 px-2 text-xs text-muted-foreground">{skillNotice}</p>
               ) : null}
               {!input ? (
                 <p className="mt-3 px-3 text-center text-xs text-muted-foreground">
