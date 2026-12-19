@@ -673,6 +673,51 @@ async function linkImplementationNonUnmounting(input: {
   return false;
 }
 
+export async function unlinkDiscussionImplementation(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly threadId: ThreadId;
+  readonly onUnlinked?: (() => void) | undefined;
+}): Promise<boolean> {
+  const m = await getMessages();
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    serverEnvironment.updateDiscussion,
+    {
+      environmentId: input.environmentId,
+      input: {
+        runId: input.runId,
+        turn: 0,
+        action: {
+          _tag: "unlinkImplementation",
+          threadId: input.threadId,
+        },
+      },
+    },
+    { reportFailure: false },
+  );
+  if (result._tag === "Success") {
+    forgetRememberedDiscussionImplementationSource(input.environmentId, input.threadId);
+    appAtomRegistry.refresh(
+      serverEnvironment.workflowRun({
+        environmentId: input.environmentId,
+        input: { runId: input.runId },
+      }),
+    );
+    input.onUnlinked?.();
+    return true;
+  }
+  toastManager.add(
+    stackedThreadToast({
+      type: "error",
+      title: m(msg("Could not remove implementation from discussion")),
+      description:
+        thrownErrorMessage(squashAtomCommandFailure(result), m) ?? m(msg("An error occurred.")),
+    }),
+  );
+  return false;
+}
+
 export type DispatchDiscussionImplementationResult =
   | { readonly ok: true; readonly threadId: ThreadId }
   | {

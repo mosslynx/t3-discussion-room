@@ -182,6 +182,12 @@ export const DiscussionImplementationLink = Schema.Struct({
 });
 export type DiscussionImplementationLink = typeof DiscussionImplementationLink.Type;
 
+export const DiscussionImplementationUnlink = Schema.TaggedStruct("unlink", {
+  threadId: ThreadId,
+  unlinkedAt: Schema.String,
+});
+export type DiscussionImplementationUnlink = typeof DiscussionImplementationUnlink.Type;
+
 export const WorkflowStartDiscussionImplementationInput = Schema.Struct({
   idempotencyKey: TrimmedNonEmptyString,
   runId: TrimmedNonEmptyString,
@@ -234,6 +240,7 @@ export const discussionImplStep = (seq: number) => `impl-${seq}`;
 export const discussionReviewStep = (turn: number) => `review-${turn}`;
 
 const decodeImplementationLink = Schema.decodeUnknownOption(DiscussionImplementationLink);
+const decodeImplementationUnlink = Schema.decodeUnknownOption(DiscussionImplementationUnlink);
 const decodeReviewSnapshot = Schema.decodeUnknownOption(DiscussionReviewSnapshot);
 
 export function nextDiscussionImplementationSeq(
@@ -253,25 +260,40 @@ export function nextDiscussionImplementationSeq(
 /**
  * Completed implementation links recorded as `impl-<seq>` steps, ordered by step sequence and
  * deduplicated on `(threadId, turn)` keeping the latest record so per-turn milestones stay intact.
+ * Subsequent unlink tombstones remove prior entries for that `threadId`, while later links can re-add it.
  */
 export function resolveDiscussionImplementations(
   steps: ReadonlyArray<DiscussionStep>,
 ): DiscussionImplementationLink[] {
-  const entries: Array<{ seq: number; link: DiscussionImplementationLink }> = [];
+  const entries: Array<
+    | { readonly seq: number; readonly kind: "link"; readonly link: DiscussionImplementationLink }
+    | { readonly seq: number; readonly kind: "unlink"; readonly threadId: ThreadId }
+  > = [];
   for (const step of steps) {
     const match = /^impl-(\d+)$/.exec(step.name);
     if (!match || step.status !== "completed") continue;
     const seq = Number(match[1]);
     if (!Number.isSafeInteger(seq)) continue;
+    const decodedUnlink = decodeImplementationUnlink(step.result);
+    if (Option.isSome(decodedUnlink)) {
+      entries.push({ seq, kind: "unlink", threadId: decodedUnlink.value.threadId });
+      continue;
+    }
     const decoded = decodeImplementationLink(step.result);
-    if (Option.isSome(decoded)) entries.push({ seq, link: decoded.value });
+    if (Option.isSome(decoded)) entries.push({ seq, kind: "link", link: decoded.value });
   }
   entries.sort((left, right) => left.seq - right.seq);
   const byThreadTurn = new Map<string, DiscussionImplementationLink>();
-  for (const { link } of entries) {
-    const key = `${link.threadId}\0${link.turn}`;
+  for (const entry of entries) {
+    if (entry.kind === "unlink") {
+      for (const [key, value] of byThreadTurn) {
+        if (value.threadId === entry.threadId) byThreadTurn.delete(key);
+      }
+      continue;
+    }
+    const key = `${entry.link.threadId}\0${entry.link.turn}`;
     byThreadTurn.delete(key);
-    byThreadTurn.set(key, link);
+    byThreadTurn.set(key, entry.link);
   }
   return [...byThreadTurn.values()];
 }
@@ -403,6 +425,9 @@ export const DiscussionAction = Schema.Struct({
       label: Schema.optionalKey(TrimmedNonEmptyString),
       member: Schema.optionalKey(NonNegativeInt),
       inheritedFrom: Schema.optionalKey(DiscussionImplementationInheritedFrom),
+    }),
+    Schema.TaggedStruct("unlinkImplementation", {
+      threadId: ThreadId,
     }),
   ]),
 });

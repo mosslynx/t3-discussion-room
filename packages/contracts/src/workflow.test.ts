@@ -143,6 +143,28 @@ describe("discussion implementation & review workflow contracts", () => {
       link2Continue,
     ]);
     expect(resolveDiscussionImplementationThreads(steps)).toEqual([link1Other, link2Continue]);
+
+    // Unlink tombstones remove all prior entries for that threadId, and a later link re-adds it.
+    const unlinkedSteps = [
+      ...steps,
+      {
+        name: discussionImplStep(6),
+        status: "completed",
+        result: { _tag: "unlink", threadId: t1, unlinkedAt: "2026-06-01T10:04:00.000Z" },
+      },
+    ];
+    expect(resolveDiscussionImplementations(unlinkedSteps)).toEqual([link1Other]);
+    expect(resolveDiscussionImplementationThreads(unlinkedSteps)).toEqual([link1Other]);
+
+    const relinkedSteps = [
+      ...unlinkedSteps,
+      { name: discussionImplStep(7), status: "completed", result: link2Continue },
+    ];
+    expect(resolveDiscussionImplementations(relinkedSteps)).toEqual([link1Other, link2Continue]);
+    expect(resolveDiscussionImplementationThreads(relinkedSteps)).toEqual([
+      link1Other,
+      link2Continue,
+    ]);
   });
 
   it("resolves review snapshots for completed review-<turn> steps only", () => {

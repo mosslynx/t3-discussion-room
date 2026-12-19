@@ -87,6 +87,7 @@ import { useEffect, useImperativeHandle, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useEnvironmentSettings } from "../../hooks/useSettings";
 import { useStableCallback } from "../../hooks/useStableCallback";
+import { useThreadActions } from "../../hooks/useThreadActions";
 
 import { cn, newMessageId, randomUUID } from "../../lib/utils";
 import { getAppModelOptionsForInstance } from "../../modelSelection";
@@ -207,6 +208,7 @@ import {
   registerDiscussionImplementController,
   rememberDiscussionImplementationSource,
   stageDiscussionReviewAndOpen,
+  unlinkDiscussionImplementation,
   useDiscussionImplementationShells,
   useStagedDiscussionAudience,
   useStagedDiscussionReview,
@@ -1508,6 +1510,25 @@ export function DiscussionComposer({
       to: "/$environmentId/$threadId",
       params: buildThreadRouteParams(scopeThreadRef(environmentId, threadId)),
       search: {},
+    });
+  };
+  const { deleteThread } = useThreadActions();
+  const handleUnlinkImplementationThread = async (item: DiscussionLinkableImplementation) => {
+    if (!run) return;
+    await unlinkDiscussionImplementation({
+      environmentId,
+      runId: run.runId,
+      threadId: item.link.threadId,
+    });
+  };
+  const handleDeleteImplementationThread = async (item: DiscussionLinkableImplementation) => {
+    if (!run) return;
+    const deleted = await deleteThread(scopeThreadRef(environmentId, item.link.threadId));
+    if (deleted._tag !== "Success") return;
+    await unlinkDiscussionImplementation({
+      environmentId,
+      runId: run.runId,
+      threadId: item.link.threadId,
     });
   };
   const handleReviewImplementationThread = async (item: DiscussionLinkableImplementation) => {
@@ -3109,6 +3130,8 @@ export function DiscussionComposer({
               onOpenImplementationThread={handleOpenImplementationThread}
               onOpenImplementationInAllThreads={handleOpenImplementationInAllThreads}
               onReviewImplementationThread={(item) => void handleReviewImplementationThread(item)}
+              onUnlinkImplementationThread={run ? handleUnlinkImplementationThread : undefined}
+              onDeleteImplementationThread={run ? handleDeleteImplementationThread : undefined}
             />,
             discussionSidebarSlot.slotElement,
           )

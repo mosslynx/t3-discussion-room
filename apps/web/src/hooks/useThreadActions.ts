@@ -40,6 +40,7 @@ import { threadEnvironment } from "../state/threads";
 import { vcsEnvironment } from "../state/vcs";
 import {
   parseDiscussionSearchParam,
+  selectDiscussionRoomSearchParam,
   selectDiscussionSearchParam,
 } from "../components/chat/discussion.logic";
 import { useNewThreadHandler } from "./useHandleNewThread";
@@ -776,8 +777,13 @@ export function useThreadActions() {
     const activeDiscussionParam = shouldNavigateToFallback
       ? selectDiscussionSearchParam(router.state.location)
       : null;
+    const activeDiscussionRoomParam = shouldNavigateToFallback
+      ? selectDiscussionRoomSearchParam(router.state.location)
+      : null;
     const preservedDiscussionParam =
-      parseDiscussionSearchParam(activeDiscussionParam) !== null ? activeDiscussionParam : null;
+      parseDiscussionSearchParam(activeDiscussionParam) !== null
+        ? activeDiscussionParam
+        : activeDiscussionRoomParam;
     const fallbackThreadId = getFallbackThreadIdAfterDelete({
       threads,
       deletedThreadId: threadRef.threadId,

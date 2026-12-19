@@ -67,6 +67,7 @@ function DiscussionRoomSheetImplementationRow(props: {
   readonly canReopenForReview: boolean | undefined;
   readonly onOpenImplementation: ((threadId: ThreadId) => void) | undefined;
   readonly onReviewImplementation: ((impl: DiscussionLinkableImplementation) => void) | undefined;
+  readonly onRemoveImplementation: ((impl: DiscussionLinkableImplementation) => void) | undefined;
   readonly onClose: () => void;
 }) {
   const gt = useGT();
@@ -182,9 +183,9 @@ function DiscussionRoomSheetImplementationRow(props: {
           ) : null}
         </View>
       </View>
-      {impl.status !== "unavailable" ? (
+      {impl.status !== "unavailable" || props.onRemoveImplementation ? (
         <View className="shrink-0 flex-row items-center gap-1.5">
-          {canOfferReview ? (
+          {impl.status !== "unavailable" && canOfferReview ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={!props.runActive ? gt`Reopen and review` : gt`Review`}
@@ -205,7 +206,7 @@ function DiscussionRoomSheetImplementationRow(props: {
               </Text>
             </Pressable>
           ) : null}
-          {props.onOpenImplementation ? (
+          {impl.status !== "unavailable" && props.onOpenImplementation ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={gt`Open implementation thread`}
@@ -220,6 +221,20 @@ function DiscussionRoomSheetImplementationRow(props: {
               <Text className="font-t3-medium text-2xs text-foreground-secondary">
                 {gt({ context: "verb, opens the implementation thread" })`Open`}
               </Text>
+            </Pressable>
+          ) : null}
+          {props.onRemoveImplementation ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={gt`Remove ${{ label: rowTitle }}`}
+              hitSlop={8}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                props.onRemoveImplementation?.(impl);
+              }}
+              className="size-7 items-center justify-center rounded-full active:opacity-60"
+            >
+              <SymbolView name="trash" size={15} tintColorClassName="accent-icon-muted" />
             </Pressable>
           ) : null}
         </View>
@@ -269,6 +284,7 @@ export interface DiscussionRoomSheetProps {
   readonly canReopenForReview?: boolean;
   readonly onOpenImplementation?: (threadId: ThreadId) => void;
   readonly onReviewImplementation?: (impl: DiscussionLinkableImplementation) => void;
+  readonly onRemoveImplementation?: (impl: DiscussionLinkableImplementation) => void;
   readonly onClose: () => void;
 }
 
@@ -433,6 +449,7 @@ export function DiscussionRoomSheet(props: DiscussionRoomSheetProps) {
                     canReopenForReview={props.canReopenForReview}
                     onOpenImplementation={props.onOpenImplementation}
                     onReviewImplementation={props.onReviewImplementation}
+                    onRemoveImplementation={props.onRemoveImplementation}
                     onClose={props.onClose}
                   />
                 ))}

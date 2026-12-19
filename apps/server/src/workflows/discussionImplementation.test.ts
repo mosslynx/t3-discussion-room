@@ -1201,6 +1201,41 @@ it.layer(layerGitEnv)("discussionImplementation", (it) => {
           expect(implSteps[0]?.threadId).toBeNull();
           expect(resolveDiscussionImplementations(afterLink.steps)).toHaveLength(1);
 
+          // Unlink removes it cleanly, repeats idempotently, and re-link restores it.
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 0,
+            action: { _tag: "unlinkImplementation", threadId: implThreadId },
+          });
+          const afterUnlink = yield* workflows.get(runId);
+          expect(resolveDiscussionImplementations(afterUnlink.steps)).toHaveLength(0);
+          const stepCountAfterUnlink = afterUnlink.steps.filter((s) =>
+            s.name.startsWith("impl-"),
+          ).length;
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 0,
+            action: { _tag: "unlinkImplementation", threadId: implThreadId },
+          });
+          const afterSecondUnlink = yield* workflows.get(runId);
+          expect(afterSecondUnlink.steps.filter((s) => s.name.startsWith("impl-")).length).toBe(
+            stepCountAfterUnlink,
+          );
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 0,
+            action: {
+              _tag: "linkImplementation",
+              threadId: implThreadId,
+              turn: 0,
+              label: "Neon",
+              member: 1,
+            },
+          });
+          expect(
+            resolveDiscussionImplementations((yield* workflows.get(runId)).steps),
+          ).toHaveLength(1);
+
           // Send Turn 1 with invalid reviewTarget -> rejected fast.
           const badReviewErr = yield* workflows
             .updateDiscussion({

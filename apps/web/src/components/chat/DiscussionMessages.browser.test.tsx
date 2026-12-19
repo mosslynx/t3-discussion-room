@@ -3847,6 +3847,132 @@ it("renders DiscussionRoomSidebar inheritance badges, active implementation row 
   expect(onOpenImplementationThread).toHaveBeenCalledTimes(1);
 });
 
+it("DiscussionRoomSidebar removes unavailable implementations directly and confirms unlink vs delete for live implementations", async () => {
+  using stack = new DisposableStack();
+  const style = document.createElement("style");
+  style.textContent = appCss;
+  document.head.append(style);
+  stack.defer(() => style.remove());
+
+  const onUnlink = vi.fn();
+  const onDelete = vi.fn();
+  const liveId = ThreadId.make("impl-remove-live");
+  const unavailableId = ThreadId.make("impl-remove-unavailable");
+
+  const implementations = [
+    {
+      link: {
+        threadId: unavailableId,
+        turn: 1,
+        label: "Stale impl",
+        member: 0,
+        linkedAt: "2026-06-01T10:00:00.000Z",
+      },
+      thread: null,
+      status: "unavailable" as const,
+      isLive: false,
+      isRunning: false,
+      isSettled: false,
+      canContinue: false,
+      canReview: false,
+    },
+    {
+      link: {
+        threadId: liveId,
+        turn: 2,
+        label: "Live impl",
+        member: 1,
+        linkedAt: "2026-06-01T10:01:00.000Z",
+      },
+      thread: {
+        id: liveId,
+        title: "Live impl",
+        branch: "t3/live-impl",
+        worktreePath: "/tmp/wt-live",
+        archivedAt: null,
+        deletedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        runtime: null,
+      },
+      status: "ready" as const,
+      isLive: true,
+      isRunning: false,
+      isSettled: false,
+      canContinue: true,
+      canReview: true,
+    },
+  ];
+
+  const sessionStateAtom = Atom.make(
+    AsyncResult.success({
+      authenticated: true,
+      sessionId: "sess-remove",
+      scopes: [AuthOrchestrationOperateScope],
+    } as never),
+  );
+  using _sessionSpy = vi
+    .spyOn(environmentSession, "sessionStateAtom")
+    .mockReturnValue(sessionStateAtom);
+
+  const registry = AtomRegistry.make({
+    initialValues: [
+      Atom.initialValue(serverEnvironment.updateDiscussion.permissionAtom(environmentId), true),
+    ],
+  });
+  await using screen = await render(
+    <RegistryContext.Provider value={registry}>
+      <SharedTooltipProvider>
+        <SidebarProvider defaultOpen={true}>
+          <DiscussionRoomSidebar
+            environmentId={environmentId}
+            gitCwd={null}
+            baseRef={"a".repeat(40)}
+            workspace={null}
+            members={[
+              { name: "Antigravity", instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { name: "Codex", instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={providers}
+            options={options}
+            timeline={[]}
+            runActive={true}
+            isStarted={true}
+            canEditModels={false}
+            audience={null}
+            onViewAudience={vi.fn()}
+            onBackToAllThreads={vi.fn()}
+            implementations={implementations}
+            onOpenImplementationThread={vi.fn()}
+            onUnlinkImplementationThread={onUnlink}
+            onDeleteImplementationThread={onDelete}
+          />
+        </SidebarProvider>
+      </SharedTooltipProvider>
+    </RegistryContext.Provider>,
+  );
+
+  // Unavailable implementation removes directly without confirmation dialog.
+  await userEvent.click(screen.getByRole("button", { name: "Remove Stale impl" }));
+  expect(onUnlink).toHaveBeenCalledTimes(1);
+  expect(onUnlink.mock.calls[0]?.[0]?.link.threadId).toBe(unavailableId);
+  expect(onDelete).not.toHaveBeenCalled();
+
+  // Live implementation reveals remove button on hover and opens confirmation dialog
+  // with both "Remove from list" and "Delete thread".
+  await userEvent.hover(screen.getByRole("button", { name: /^Live impl/ }));
+  await userEvent.click(screen.getByRole("button", { name: "Remove Live impl" }));
+  await expect.element(page.getByRole("heading", { name: "Remove implementation" })).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Remove from list" })).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: "Delete thread" }));
+  expect(onDelete).toHaveBeenCalledTimes(1);
+  expect(onDelete.mock.calls[0]?.[0]?.link.threadId).toBe(liveId);
+});
+
 it("updates DiscussionRoomSidebar badge from Fork to Summary when live fork transfer falls back to portable_context", async () => {
   const implForkFallbackId = ThreadId.make("impl-fork-fallback");
   const { environmentThreadDetails } = await import("../../state/threads");

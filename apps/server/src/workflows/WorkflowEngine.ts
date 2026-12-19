@@ -36,6 +36,7 @@ import {
   type DiscussionAction,
   discussionAudienceOf,
   DiscussionImplementationLink,
+  type DiscussionImplementationUnlink,
   discussionImplStep,
   DiscussionInput,
   type DiscussionMaterials,
@@ -1979,6 +1980,29 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         if (row.ended_at === null)
           return yield* new WorkflowInputError({ problem: "This discussion is already open." });
         return yield* reopenDiscussion(row);
+      }
+      if (action._tag === "unlinkImplementation") {
+        const implSteps = yield* store.steps(runId);
+        const existing = resolveDiscussionImplementations(
+          implSteps
+            .filter((step) => step.name.startsWith("impl-"))
+            .map(({ name, status, result_json }) => ({
+              name,
+              status,
+              result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
+            })),
+        );
+        if (!existing.some((item) => item.threadId === action.threadId)) {
+          return;
+        }
+        const nextStepSeq = nextDiscussionImplementationSeq(implSteps);
+        const unlinkRecord: DiscussionImplementationUnlink = {
+          _tag: "unlink",
+          threadId: action.threadId,
+          unlinkedAt: DateTime.formatIso(yield* DateTime.now),
+        };
+        yield* store.recordDiscussionChange(runId, discussionImplStep(nextStepSeq), unlinkRecord);
+        return;
       }
       if (row.ended_at !== null)
         return yield* new WorkflowInputError({

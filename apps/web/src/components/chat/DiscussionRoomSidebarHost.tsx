@@ -23,6 +23,7 @@ import { createPortal } from "react-dom";
 
 import type { NewThreadHandler } from "../../hooks/useHandleNewThread";
 import { useEnvironmentSettings } from "../../hooks/useSettings";
+import { useThreadActions } from "../../hooks/useThreadActions";
 import { getAppModelOptionsForInstance } from "../../modelSelection";
 import {
   isProviderInstancePickerReady,
@@ -57,6 +58,7 @@ import {
   rememberDiscussionImplementationSource,
   stageDiscussionAudience,
   stageDiscussionReviewAndOpen,
+  unlinkDiscussionImplementation,
   useDiscussionImplementationShells,
 } from "./discussionLoopState";
 import { DiscussionRoomSidebar, type DiscussionWorkspaceHostProps } from "./DiscussionRoomSidebar";
@@ -97,6 +99,8 @@ export function DiscussionRoomSidebarHost(props: DiscussionRoomSidebarHostProps)
   const gt = useGT();
   const m = useMessages();
   const router = useRouter();
+  const { deleteThread } = useThreadActions();
+  const removingActiveThreadRef = useRef(false);
   const settings = useEnvironmentSettings(environmentId);
   const discussionSidebarSlot = useDiscussionSidebarSlot();
   const { isMobile, setOpenMobile } = useSidebarMobile();
@@ -149,7 +153,7 @@ export function DiscussionRoomSidebarHost(props: DiscussionRoomSidebarHostProps)
   const cleanedInvalidRouteKeyRef = useRef<string | null>(null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- strips stale or unlinked ?discussionRoom= from the active thread URL once workflowRun detail settles
   useEffect(() => {
-    if (!isMissingOrInvalid) {
+    if (!isMissingOrInvalid || removingActiveThreadRef.current) {
       cleanedInvalidRouteKeyRef.current = null;
       return;
     }
@@ -370,6 +374,48 @@ export function DiscussionRoomSidebarHost(props: DiscussionRoomSidebarHostProps)
     });
   };
 
+  const handleUnlinkImplementationThread = async (item: DiscussionLinkableImplementation) => {
+    const isActive = item.link.threadId === activeThreadId;
+    if (isActive) removingActiveThreadRef.current = true;
+    try {
+      const unlinked = await unlinkDiscussionImplementation({
+        environmentId,
+        runId,
+        threadId: item.link.threadId,
+        onUnlinked: detail.refresh,
+      });
+      if (unlinked && isActive) {
+        handleViewAudience(null);
+      } else if (isActive) {
+        removingActiveThreadRef.current = false;
+      }
+    } catch (error) {
+      if (isActive) removingActiveThreadRef.current = false;
+      throw error;
+    }
+  };
+
+  const handleDeleteImplementationThread = async (item: DiscussionLinkableImplementation) => {
+    const isActive = item.link.threadId === activeThreadId;
+    if (isActive) removingActiveThreadRef.current = true;
+    try {
+      const deleted = await deleteThread(scopeThreadRef(environmentId, item.link.threadId));
+      if (deleted._tag !== "Success") {
+        if (isActive) removingActiveThreadRef.current = false;
+        return;
+      }
+      await unlinkDiscussionImplementation({
+        environmentId,
+        runId,
+        threadId: item.link.threadId,
+        onUnlinked: detail.refresh,
+      });
+    } catch (error) {
+      if (isActive) removingActiveThreadRef.current = false;
+      throw error;
+    }
+  };
+
   return createPortal(
     <DiscussionRoomSidebar
       environmentId={environmentId}
@@ -424,6 +470,8 @@ export function DiscussionRoomSidebarHost(props: DiscussionRoomSidebarHostProps)
       onOpenImplementationThread={handleOpenImplementationThread}
       onOpenImplementationInAllThreads={handleOpenImplementationInAllThreads}
       onReviewImplementationThread={(item) => void handleReviewImplementationThread(item)}
+      onUnlinkImplementationThread={handleUnlinkImplementationThread}
+      onDeleteImplementationThread={handleDeleteImplementationThread}
     />,
     discussionSidebarSlot.slotElement,
   );

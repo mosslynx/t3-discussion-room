@@ -33,6 +33,7 @@ import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime"
 import { threadErrorText, type ThreadSyncError } from "@t3tools/client-runtime/state/threads";
 import { discussionChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
 import {
+  AuthOrchestrationOperateScope,
   DISCUSSION_PASS,
   DISCUSSION_WORKFLOW,
   ThreadId,
@@ -100,6 +101,7 @@ import {
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { formatEnvironmentQueryError, useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
+import { useEnvironmentScope } from "../../state/session";
 import { environmentThreadDetails, environmentThreads } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { vcsEnvironment } from "../../state/vcs";
@@ -182,8 +184,10 @@ import {
   type DraftMentionPin,
 } from "./discussionHelpers";
 import {
+  deleteAndUnlinkDiscussionImplementation,
   dispatchDiscussionImplementation,
   reopenAndStageDiscussionReview,
+  unlinkDiscussionImplementation,
 } from "./discussionImplementationActions";
 import {
   DiscussionImplementSheet,
@@ -1009,6 +1013,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const projects = useProjects();
   const rawConfig = useEnvironmentServerConfig(environmentId);
   const canUpdate = useAtomValue(serverEnvironment.updateDiscussion.permissionAtom(environmentId));
+  const canDeleteThread = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const canStartDiscussionImplementation = useAtomValue(
     serverEnvironment.startDiscussionImplementation.permissionAtom(environmentId),
   );
@@ -2660,6 +2665,62 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     openImplementationThreadRoute(navigation, environmentId, threadId);
   };
 
+  const handleRemoveImplementation = (impl: DiscussionLinkableImplementation) => {
+    if (!run) return;
+    const runIdToUpdate = run.runId;
+    const implLabel =
+      impl.thread?.title?.trim() ||
+      formatDiscussionImplementationLabel(impl, members, gt`Implementation`);
+    const runUnlink = async () => {
+      const result = await unlinkDiscussionImplementation({
+        environmentId,
+        runId: runIdToUpdate,
+        threadId: impl.link.threadId,
+        resolve: m,
+      });
+      if (!result.ok) {
+        setError(result.error);
+      }
+    };
+    const runDeleteAndUnlink = async () => {
+      const result = await deleteAndUnlinkDiscussionImplementation({
+        environmentId,
+        runId: runIdToUpdate,
+        threadId: impl.link.threadId,
+        resolve: m,
+      });
+      if (!result.ok) {
+        setError(result.error);
+      }
+    };
+    if (impl.status === "unavailable") {
+      void runUnlink();
+      return;
+    }
+    Dialog.alert(
+      gt`Remove implementation`,
+      canDeleteThread
+        ? gt`Delete the implementation thread for ${{ label: implLabel }} or only remove it from this discussion?`
+        : gt`Remove ${{ label: implLabel }} from this discussion's implementation list?`,
+      [
+        { text: gt`Cancel`, style: "cancel" },
+        {
+          text: gt`Remove from list`,
+          onPress: () => void runUnlink(),
+        },
+        ...(canDeleteThread
+          ? [
+              {
+                text: gt`Delete thread`,
+                style: "destructive" as const,
+                onPress: () => void runDeleteAndUnlink(),
+              },
+            ]
+          : []),
+      ],
+    );
+  };
+
   const handleStageReviewForImplementation = async (impl: DiscussionLinkableImplementation) => {
     if (!run) return;
     if (ended && !allowReopen) {
@@ -3684,6 +3745,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 canReopenForReview={canReopenForReview}
                 onOpenImplementation={handleOpenImplementationThread}
                 onReviewImplementation={(impl) => void handleStageReviewForImplementation(impl)}
+                onRemoveImplementation={run && canUpdate ? handleRemoveImplementation : undefined}
                 onClose={() => setSheetOpen(false)}
               />
             ) : null}

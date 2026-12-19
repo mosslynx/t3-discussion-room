@@ -302,3 +302,69 @@ export async function reopenAndStageDiscussionReview(input: {
 
   return { ok: true };
 }
+
+export async function unlinkDiscussionImplementation(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly threadId: ThreadId;
+  readonly resolve: M;
+}): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: string }> {
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    serverEnvironment.updateDiscussion,
+    {
+      environmentId: input.environmentId,
+      input: {
+        runId: input.runId,
+        turn: 0,
+        action: {
+          _tag: "unlinkImplementation",
+          threadId: input.threadId,
+        },
+      },
+    },
+    { label: "discussion unlink implementation", reportFailure: false },
+  );
+  if (result._tag === "Success") {
+    clearRememberedDiscussionImplementationSource(input.environmentId, input.threadId);
+    appAtomRegistry.refresh(
+      serverEnvironment.workflowRun({
+        environmentId: input.environmentId,
+        input: { runId: input.runId },
+      }),
+    );
+    return { ok: true };
+  }
+  return {
+    ok: false,
+    error:
+      thrownErrorMessage(squashAtomCommandFailure(result), input.resolve) ??
+      input.resolve(msg("Could not remove implementation from discussion.")),
+  };
+}
+
+export async function deleteAndUnlinkDiscussionImplementation(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly threadId: ThreadId;
+  readonly resolve: M;
+}): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: string }> {
+  const deleted = await runAtomCommand(
+    appAtomRegistry,
+    threadEnvironment.delete,
+    {
+      environmentId: input.environmentId,
+      input: { threadId: input.threadId },
+    },
+    { label: "discussion delete implementation thread", reportFailure: false },
+  );
+  if (deleted._tag === "Failure") {
+    return {
+      ok: false,
+      error:
+        thrownErrorMessage(squashAtomCommandFailure(deleted), input.resolve) ??
+        input.resolve(msg("Could not delete implementation thread.")),
+    };
+  }
+  return unlinkDiscussionImplementation(input);
+}

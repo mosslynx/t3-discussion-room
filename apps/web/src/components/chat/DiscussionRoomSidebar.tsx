@@ -42,6 +42,7 @@ import {
   PlayIcon,
   PlusIcon,
   RotateCcwIcon,
+  Trash2Icon,
   UserMinusIcon,
   XIcon,
 } from "lucide-react";
@@ -62,6 +63,15 @@ import { environmentThreadDetails } from "../../state/threads";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import ProjectScriptsControl, { type ProjectScriptActionResult } from "../ProjectScriptsControl";
+import {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogPopup,
+  AlertDialogTitle,
+} from "../ui/alert-dialog";
 import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
 import { CollapsibleSectionHeader } from "../ui/collapsible-section-header";
@@ -182,6 +192,12 @@ export interface DiscussionRoomSidebarProps {
   readonly onOpenImplementationInAllThreads?: ((threadId: ThreadId) => void) | undefined;
   readonly onReviewImplementationThread?:
     | ((item: DiscussionLinkableImplementation) => void)
+    | undefined;
+  readonly onUnlinkImplementationThread?:
+    | ((item: DiscussionLinkableImplementation) => Promise<void> | void)
+    | undefined;
+  readonly onDeleteImplementationThread?:
+    | ((item: DiscussionLinkableImplementation) => Promise<void> | void)
     | undefined;
 }
 
@@ -383,9 +399,11 @@ function DiscussionImplementationRow({
   isActiveImplementation,
   isEnded,
   canUpdateDiscussion,
+  removing,
   onOpenImplementationThread,
   onOpenImplementationInAllThreads,
   onReviewImplementationThread,
+  onRequestRemoveImplementation,
   onCloseMobile,
 }: {
   readonly environmentId: EnvironmentId;
@@ -393,9 +411,13 @@ function DiscussionImplementationRow({
   readonly isActiveImplementation: boolean;
   readonly isEnded: boolean | undefined;
   readonly canUpdateDiscussion: boolean;
+  readonly removing: boolean;
   readonly onOpenImplementationThread: ((threadId: ThreadId) => void) | undefined;
   readonly onOpenImplementationInAllThreads: ((threadId: ThreadId) => void) | undefined;
   readonly onReviewImplementationThread:
+    | ((item: DiscussionLinkableImplementation) => void)
+    | undefined;
+  readonly onRequestRemoveImplementation:
     | ((item: DiscussionLinkableImplementation) => void)
     | undefined;
   readonly onCloseMobile: (() => void) | undefined;
@@ -444,9 +466,10 @@ function DiscussionImplementationRow({
     (item.status === "ready" || item.status === "failed") &&
     onReviewImplementationThread !== undefined &&
     (isEnded !== true || canUpdateDiscussion);
+  const canRemove = canUpdateDiscussion && onRequestRemoveImplementation !== undefined;
 
   return (
-    <li className="flex min-w-0 items-center gap-0.5 rounded-lg">
+    <li className="group/impl-row flex min-w-0 items-center gap-0.5 rounded-lg">
       {canOpen ? (
         <ThreadDetailsControl
           part="row"
@@ -513,12 +536,13 @@ function DiscussionImplementationRow({
           </span>
         </div>
       )}
-      {canReview || canOpen ? (
+      {canReview || canOpen || canRemove ? (
         <div className="flex shrink-0 items-center gap-0.5 pe-1">
           {canReview ? (
             <Button
               size="micro"
               variant="ghost-muted"
+              disabled={removing}
               onClick={() => {
                 onReviewImplementationThread?.(item);
                 onCloseMobile?.();
@@ -539,6 +563,7 @@ function DiscussionImplementationRow({
                   variant="ghost"
                   part="icon"
                   tone="muted"
+                  disabled={removing}
                   aria-label={gt`Open ${{ label }} in all threads`}
                   onClick={() => {
                     (onOpenImplementationInAllThreads ?? onOpenImplementationThread)?.(
@@ -553,6 +578,35 @@ function DiscussionImplementationRow({
             >
               <ArrowUpRightIcon className="size-3.5" aria-hidden />
             </SharedTooltipTrigger>
+          ) : null}
+          {canRemove ? (
+            <span
+              className={
+                item.status === "unavailable"
+                  ? "inline-flex"
+                  : "inline-flex pointer-fine:hidden pointer-fine:group-focus-within/impl-row:inline-flex pointer-fine:group-hover/impl-row:inline-flex"
+              }
+            >
+              <SharedTooltipTrigger
+                render={
+                  <ThreadDetailsControl
+                    size="icon-xs"
+                    variant="ghost"
+                    part="icon"
+                    tone="muted"
+                    disabled={removing}
+                    aria-label={gt`Remove ${{ label }}`}
+                    onClick={() => onRequestRemoveImplementation?.(item)}
+                  />
+                }
+                label={
+                  item.status === "unavailable" ? gt`Remove from list` : gt`Remove implementation`
+                }
+                side="right"
+              >
+                <Trash2Icon className="size-3.5" aria-hidden />
+              </SharedTooltipTrigger>
+            </span>
           ) : null}
         </div>
       ) : null}
@@ -1627,6 +1681,41 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
   const canUpdateDiscussion = useAtomValue(
     serverEnvironment.updateDiscussion.permissionAtom(props.environmentId),
   );
+  const [pendingRemoveItem, setPendingRemoveItem] =
+    useState<DiscussionLinkableImplementation | null>(null);
+  const [removingThreadId, setRemovingThreadId] = useState<ThreadId | null>(null);
+  const activePendingRemoveItem =
+    pendingRemoveItem !== null &&
+    props.implementations?.some(
+      (item) => item.link.threadId === pendingRemoveItem.link.threadId,
+    ) === true
+      ? pendingRemoveItem
+      : null;
+
+  const runRemoveImplementation = async (
+    item: DiscussionLinkableImplementation,
+    mode: "unlink" | "delete",
+  ) => {
+    const action =
+      mode === "delete" ? props.onDeleteImplementationThread : props.onUnlinkImplementationThread;
+    if (!action) return;
+    setRemovingThreadId(item.link.threadId);
+    try {
+      await action(item);
+      setPendingRemoveItem(null);
+    } finally {
+      setRemovingThreadId((current) => (current === item.link.threadId ? null : current));
+    }
+  };
+
+  const handleRequestRemoveImplementation = (item: DiscussionLinkableImplementation) => {
+    if (removingThreadId !== null) return;
+    if (item.status === "unavailable") {
+      void runRemoveImplementation(item, "unlink");
+      return;
+    }
+    setPendingRemoveItem(item);
+  };
   const t3File = useT3ProjectFileState(
     props.environmentId,
     props.workspace?.activeProjectScripts ? props.gitCwd : null,
@@ -2009,9 +2098,15 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                           }
                           isEnded={props.isEnded}
                           canUpdateDiscussion={canUpdateDiscussion}
+                          removing={removingThreadId === item.link.threadId}
                           onOpenImplementationThread={props.onOpenImplementationThread}
                           onOpenImplementationInAllThreads={props.onOpenImplementationInAllThreads}
                           onReviewImplementationThread={props.onReviewImplementationThread}
+                          onRequestRemoveImplementation={
+                            props.onUnlinkImplementationThread || props.onDeleteImplementationThread
+                              ? handleRequestRemoveImplementation
+                              : undefined
+                          }
                           onCloseMobile={props.onCloseMobile}
                         />
                       ))}
@@ -2552,6 +2647,85 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
           </div>
         )}
       </div>
+
+      {activePendingRemoveItem !== null ? (
+        <RemoveImplementationDialog
+          environmentId={props.environmentId}
+          item={activePendingRemoveItem}
+          removing={removingThreadId !== null}
+          canUnlink={props.onUnlinkImplementationThread !== undefined}
+          canDelete={props.onDeleteImplementationThread !== undefined}
+          onClose={() => {
+            if (removingThreadId === null) setPendingRemoveItem(null);
+          }}
+          onUnlink={() => void runRemoveImplementation(activePendingRemoveItem, "unlink")}
+          onDelete={() => void runRemoveImplementation(activePendingRemoveItem, "delete")}
+        />
+      ) : null}
     </TooltipProvider>
+  );
+}
+
+function RemoveImplementationDialog({
+  environmentId,
+  item,
+  removing,
+  canUnlink,
+  canDelete,
+  onClose,
+  onUnlink,
+  onDelete,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly item: DiscussionLinkableImplementation;
+  readonly removing: boolean;
+  readonly canUnlink: boolean;
+  readonly canDelete: boolean;
+  readonly onClose: () => void;
+  readonly onUnlink: () => void;
+  readonly onDelete: () => void;
+}) {
+  const gt = useGT();
+  const hasOperateScope = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const canDeleteThread = canDelete && hasOperateScope;
+  const label = item.link.label?.trim() || item.thread?.title.trim() || gt`Implementation`;
+
+  return (
+    <AlertDialog
+      open
+      onOpenChange={(open) => {
+        if (!open && !removing) {
+          onClose();
+        }
+      }}
+    >
+      <AlertDialogPopup>
+        <AlertDialogHeader>
+          <AlertDialogTitle>
+            <T>Remove implementation</T>
+          </AlertDialogTitle>
+          <AlertDialogDescription>
+            {canDeleteThread
+              ? gt`Delete the implementation thread for ${{ label }} or only remove it from this discussion?`
+              : gt`Remove ${{ label }} from this discussion's implementation list?`}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogClose render={<Button variant="outline" disabled={removing} />}>
+            <T>Cancel</T>
+          </AlertDialogClose>
+          {canUnlink ? (
+            <Button variant="outline" disabled={removing} onClick={onUnlink}>
+              <T>Remove from list</T>
+            </Button>
+          ) : null}
+          {canDeleteThread ? (
+            <Button variant="destructive" disabled={removing} onClick={onDelete}>
+              <T>Delete thread</T>
+            </Button>
+          ) : null}
+        </AlertDialogFooter>
+      </AlertDialogPopup>
+    </AlertDialog>
   );
 }
