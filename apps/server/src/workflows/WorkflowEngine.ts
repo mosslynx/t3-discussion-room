@@ -62,6 +62,7 @@ import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import {
+  DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX,
   DiscussionImplementationError,
   inferInheritanceModeFromProjection,
   launchDiscussionImplementation,
@@ -2434,7 +2435,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         .pipe(Effect.mapError((error) => new WorkflowInputError({ problem: error.reason })));
     yield* store.deleteDiscussion(row.run_id);
     const idempotencyEntries = yield* keyValues
-      .list(`discussion-impl:idempotency:${row.run_id}:`)
+      .list(`${DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX}${row.run_id}:`)
       .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
     for (const entry of idempotencyEntries) {
       yield* keyValues.delete(entry.key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
@@ -2691,10 +2692,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     questions,
     counts,
     stored: Effect.fn("Workflows.stored")(function* (prefix) {
-      return (yield* keyValues.list(prefix)).map((row) => ({
-        key: row.key,
-        value: WorkflowStore.jsonValue(row.valueJson),
-      }));
+      return (yield* keyValues.list(prefix))
+        .filter((row) => !row.key.startsWith(DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX))
+        .map((row) => ({
+          key: row.key,
+          value: WorkflowStore.jsonValue(row.valueJson),
+        }));
     }),
     storeSet: Effect.fn("Workflows.storeSet")(function* (key, value) {
       yield* keyValues.set(key, WorkflowStore.jsonText(value));

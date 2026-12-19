@@ -2549,16 +2549,84 @@ it.live(
           const storedIdempotency = yield* workflows.stored(
             `discussion-impl:idempotency:${runId}:`,
           );
-          expect(storedIdempotency.length).toBeGreaterThan(0);
-          for (const entry of storedIdempotency) {
-            expect(typeof entry.value).toBe("string");
-            expect(entry.value).toMatch(/^[0-9a-f]{64}$/);
-            expect(String(entry.value)).not.toContain("Build the caching layer");
+          expect(storedIdempotency).toEqual([]);
+          const sql = yield* SqlClient.SqlClient;
+          const rawIdempotencyRows = yield* sql<{ key: string; value_json: string }>`
+            SELECT key, value_json FROM workflow_store
+            WHERE key LIKE ${`discussion-impl:idempotency:${runId}:%`}
+          `;
+          expect(rawIdempotencyRows.length).toBeGreaterThan(0);
+          for (const row of rawIdempotencyRows) {
+            const parsed = JSON.parse(row.value_json);
+            expect(typeof parsed).toBe("string");
+            expect(parsed).toMatch(/^[0-9a-f]{64}$/);
+            expect(row.value_json).not.toContain("Build the caching layer");
           }
+
+          // Case 2b (P2 #1 legacy compat): A pre-upgrade raw JSON fingerprint row stays hidden from
+          // workflows.stored(), rejects mismatched params, accepts matching retry, and upgrades in
+          // place to the 64-char SHA-256 hex digest.
+          const legacyRowKey = rawIdempotencyRows[0]!.key;
+          const legacyFingerprintJson = JSON.stringify({
+            runId,
+            turn: 1,
+            member: 0,
+            workspace: "worktree",
+            baseRef: null,
+            modelSelection: {
+              instanceId: PROVIDER_A,
+              model: "gpt-5.4",
+              options: [],
+            },
+            runtimeMode: "full-access",
+            inheritMemberMemory: true,
+            useSwarm: false,
+            text: "Build the caching layer",
+          });
+          yield* sql`
+            UPDATE workflow_store SET value_json = ${legacyFingerprintJson}
+            WHERE key = ${legacyRowKey}
+          `;
+          expect(yield* workflows.stored(`discussion-impl:idempotency:${runId}:`)).toEqual([]);
+          const legacyMismatchErr = yield* workflows
+            .startDiscussionImplementation({
+              idempotencyKey: "impl-pure-public-m0",
+              runId,
+              turn: 1,
+              titleSeed: "Implement Codex design",
+              text: "Different prompt text",
+              modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+              runtimeMode: "full-access",
+              workspace: "worktree",
+              label: "Codex",
+              member: 0,
+              inheritMemberMemory: true,
+            })
+            .pipe(Effect.flip);
+          expect(legacyMismatchErr.message).toContain("different implementation parameters");
+          const legacyUpgradeRes = yield* workflows.startDiscussionImplementation({
+            idempotencyKey: "impl-pure-public-m0",
+            runId,
+            turn: 1,
+            titleSeed: "Implement Codex design",
+            text: "Build the caching layer",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access",
+            workspace: "worktree",
+            label: "Codex",
+            member: 0,
+            inheritMemberMemory: true,
+          });
+          expect(legacyUpgradeRes.threadId).toBe(nativeRes.threadId);
+          const upgradedRows = yield* sql<{ value_json: string }>`
+            SELECT value_json FROM workflow_store WHERE key = ${legacyRowKey}
+          `;
+          expect(JSON.parse(upgradedRows[0]!.value_json)).toMatch(/^[0-9a-f]{64}$/);
+          expect(upgradedRows[0]!.value_json).not.toContain("Build the caching layer");
 
           // Case 2c (P1 #2): If an unstarted preparing worktree run failed OR was cancelled (e.g.
           // archived-then-restored / legacy recovery), idempotent retry MUST re-prepare the worktree
-          // via retryPreparation instead of reusing an unbound thread!
+          // via retryPreparation even if background cleanup hasn't cleared worktreePath yet!
           const existingNativeRun = runsByThread.get(nativeRes.threadId)![0]!;
           runsByThread.set(nativeRes.threadId, [
             {
@@ -2588,6 +2656,12 @@ it.live(
           ]);
           expect(runsByThread.get(nativeRes.threadId)![0]?.status).toBe("preparing");
 
+          const existingShellForCancel = threadsById.get(nativeRes.threadId)!;
+          threadsById.set(nativeRes.threadId, {
+            ...existingShellForCancel,
+            worktreePath: "/tmp/stale-removing-worktree",
+            branch: "t3/stale-removing",
+          });
           runsByThread.set(nativeRes.threadId, [
             {
               ...existingNativeRun,
@@ -2616,6 +2690,7 @@ it.live(
             { threadId: nativeRes.threadId, runId: existingNativeRun.id },
           ]);
           expect(runsByThread.get(nativeRes.threadId)![0]?.status).toBe("preparing");
+          threadsById.set(nativeRes.threadId, existingShellForCancel);
 
           // Case 3: Contaminated ancestor (Member 1 forked from independent Turn 0) -> FORBIDS native_fork,
           // constructs public-only portable_context with ZERO secret independent prompt leakage!
@@ -2800,7 +2875,7 @@ it.live(
             member: 0,
             mode: "portable_context",
           });
-        }).pipe(Effect.provide(engineLayer)),
+        }).pipe(Effect.provide(Layer.merge(engineLayer, database))),
       );
     }).pipe(Effect.provide(layerNode), Effect.scoped),
 );

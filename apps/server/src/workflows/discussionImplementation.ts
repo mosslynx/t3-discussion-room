@@ -1625,12 +1625,42 @@ function canonicalizeJsonValue(value: unknown): unknown {
   return value;
 }
 
+export const DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX = "discussion-impl:idempotency:";
+
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/u;
+
+function canonicalModelOptions(
+  modelSelection: WorkflowStartDiscussionImplementationInput["modelSelection"],
+) {
+  return (modelSelection.options ?? [])
+    .map((option) => [option.id, option.value] as const)
+    .toSorted(([leftId], [rightId]) => (leftId < rightId ? -1 : leftId > rightId ? 1 : 0));
+}
+
+function discussionImplementationLegacyFingerprint(
+  input: WorkflowStartDiscussionImplementationInput,
+): string {
+  return JSON.stringify({
+    runId: input.runId,
+    turn: input.turn,
+    member: input.member ?? null,
+    workspace: input.workspace,
+    baseRef: input.baseRef ?? null,
+    modelSelection: {
+      instanceId: input.modelSelection.instanceId,
+      model: input.modelSelection.model,
+      options: canonicalModelOptions(input.modelSelection),
+    },
+    runtimeMode: input.runtimeMode,
+    inheritMemberMemory: input.inheritMemberMemory === true,
+    useSwarm: input.useSwarm === true,
+    text: input.text,
+  });
+}
+
 function discussionImplementationRequestFingerprint(
   input: WorkflowStartDiscussionImplementationInput,
 ): string {
-  const canonicalOptions = (input.modelSelection.options ?? [])
-    .map((option) => [option.id, option.value] as const)
-    .toSorted(([leftId], [rightId]) => (leftId < rightId ? -1 : leftId > rightId ? 1 : 0));
   const canonicalJson = JSON.stringify({
     runId: input.runId,
     turn: input.turn,
@@ -1642,7 +1672,7 @@ function discussionImplementationRequestFingerprint(
     modelSelection: {
       instanceId: input.modelSelection.instanceId,
       model: input.modelSelection.model,
-      options: canonicalOptions,
+      options: canonicalModelOptions(input.modelSelection),
     },
     runtimeMode: input.runtimeMode,
     inheritMemberMemory: input.inheritMemberMemory === true,
@@ -1824,7 +1854,7 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
     const implThreadId = ThreadId.make(`thread:discussion-impl:${suffix}`);
     const launchCommandId = CommandId.make(`command:discussion-impl-launch:${suffix}`);
     const messageId = MessageId.make(`message:discussion-impl:${suffix}`);
-    const idempotencyRecordKey = `discussion-impl:idempotency:${input.runId}:${keyHash}`;
+    const idempotencyRecordKey = `${DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX}${input.runId}:${keyHash}`;
     const requestFingerprint = discussionImplementationRequestFingerprint(input);
 
     const storedFingerprint =
@@ -1832,9 +1862,17 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
         ? undefined
         : yield* params.idempotencyStore.read(idempotencyRecordKey);
     if (storedFingerprint !== undefined && storedFingerprint !== requestFingerprint) {
-      return yield* new DiscussionImplementationError({
-        reason: "Idempotency key was already used with different implementation parameters.",
-      });
+      const matchesLegacy =
+        !SHA256_HEX_PATTERN.test(storedFingerprint) &&
+        storedFingerprint === discussionImplementationLegacyFingerprint(input);
+      if (!matchesLegacy) {
+        return yield* new DiscussionImplementationError({
+          reason: "Idempotency key was already used with different implementation parameters.",
+        });
+      }
+      if (params.idempotencyStore !== undefined) {
+        yield* params.idempotencyStore.write(idempotencyRecordKey, requestFingerprint);
+      }
     }
 
     const workspaceStrategy: ThreadLaunch.ThreadLaunchWorkspaceStrategy =
@@ -1988,7 +2026,7 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
             ),
           );
         projection = resumed.projection;
-      } else if (workspaceStrategy.type === "worktree" && existingShell.worktreePath === null) {
+      } else if (workspaceStrategy.type === "worktree") {
         const latestRun = latestExecutedRun(existingRecords.runs);
         const retryableWorktreeRun =
           latestRun !== null
