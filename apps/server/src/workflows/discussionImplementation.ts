@@ -950,6 +950,14 @@ export const prepareDiscussionReview = Effect.fn("DiscussionImplementation.prepa
     const pathService = Option.getOrNull(yield* Effect.serviceOption(Path.Path));
 
     const { thread: implThread, project, cwd: implCwd } = validated;
+    if (
+      input.reviewTarget.stageReviewId !== undefined &&
+      (implThread.archivedAt !== null || implThread.deletedAt !== null)
+    ) {
+      return yield* new DiscussionImplementationError({
+        reason: "Implementation thread was archived or deleted before stage review.",
+      });
+    }
     const stageReportSection =
       input.reviewTarget.report !== undefined
         ? formatUntrustedStageReportSection(input.reviewTarget.report, input.reviewTarget.focus)
@@ -960,7 +968,10 @@ export const prepareDiscussionReview = Effect.fn("DiscussionImplementation.prepa
         : yield* readLatestAssistantSummary(threads, implThread.id);
     const multiRepo = yield* isMultiRepoTaskFolderProject(implThread.projectId);
 
-    let branch: string | null = input.reviewTarget.frozenBranch ?? implThread.branch ?? null;
+    let branch: string | null =
+      (input.reviewTarget.stageReviewId !== undefined ? input.reviewTarget.frozenBranch : null) ??
+      implThread.branch ??
+      null;
     let targetOid: string | null = null;
     let snapshotRef: string | null = null;
     let dirty = false;
@@ -1180,6 +1191,7 @@ interface PublicDiscussionReply {
 
 interface PublicDiscussionTurn {
   readonly turn: number;
+  readonly author: "user" | "system";
   readonly question: string;
   readonly quotes: ReadonlyArray<PublicDiscussionQuote>;
   readonly replies: ReadonlyArray<PublicDiscussionReply>;
@@ -1360,9 +1372,11 @@ function resolveDiscussionPublicTrunk(input: {
       sources.has(id),
     );
     const quotes = selections.map((id) => sources.get(id)!);
+    const turnAuthor: "user" | "system" =
+      message.reviewTarget?.stageReviewId !== undefined ? "system" : "user";
     sources.set(discussionMessageStep(turn), {
       step: discussionMessageStep(turn),
-      author: "user",
+      author: turnAuthor,
       text: message.question,
     });
 
@@ -1458,6 +1472,7 @@ function resolveDiscussionPublicTrunk(input: {
           };
     publicTurns.push({
       turn,
+      author: turnAuthor,
       question: message.question,
       quotes,
       replies: publicReplies,
@@ -1492,8 +1507,9 @@ function buildPublicDiscussionHistoricalMessages(input: {
   const messages: Array<OrchestrationV2HistoricalMessage> = [];
   for (const turn of input.publicTurns) {
     const quoteLines = turn.quotes.map((quote) => `[Quoted ${quote.author}]: ${quote.text}`);
-    const userText =
-      quoteLines.length > 0 ? `${quoteLines.join("\n\n")}\n\n${turn.question}` : turn.question;
+    const body =
+      turn.author === "system" ? `[System stage review]\n${turn.question}` : turn.question;
+    const userText = quoteLines.length > 0 ? `${quoteLines.join("\n\n")}\n\n${body}` : body;
     messages.push({
       role: "user",
       kind: "user_message",
@@ -1933,6 +1949,21 @@ export interface DiscussionImplementationIdempotencyStore {
   readonly delete: (key: string) => Effect.Effect<void>;
 }
 
+export function discussionImplementationDerivedIds(keyHash: string): {
+  readonly threadId: ThreadId;
+  readonly commandId: CommandId;
+  readonly messageId: MessageId;
+  readonly stageReviewId: string;
+} {
+  const suffix = keyHash.slice(0, 32);
+  return {
+    threadId: ThreadId.make(`thread:discussion-impl:${suffix}`),
+    commandId: CommandId.make(`command:discussion-impl-launch:${suffix}`),
+    messageId: MessageId.make(`message:discussion-impl:${suffix}`),
+    stageReviewId: `stage-review:${keyHash.slice(0, 24)}`,
+  };
+}
+
 export const launchDiscussionImplementation = Effect.fn("DiscussionImplementation.launch")(
   function* (params: {
     readonly input: WorkflowStartDiscussionImplementationInput;
@@ -1991,10 +2022,10 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
           ),
         ),
     );
-    const suffix = keyHash.slice(0, 32);
-    const implThreadId = ThreadId.make(`thread:discussion-impl:${suffix}`);
-    const launchCommandId = CommandId.make(`command:discussion-impl-launch:${suffix}`);
-    const messageId = MessageId.make(`message:discussion-impl:${suffix}`);
+    const derivedIds = discussionImplementationDerivedIds(keyHash);
+    const implThreadId = derivedIds.threadId;
+    const launchCommandId = derivedIds.commandId;
+    const messageId = derivedIds.messageId;
     const idempotencyRecordKey = `${DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX}${input.runId}:${keyHash}`;
     const requestFingerprint = discussionImplementationRequestFingerprint(input);
 
@@ -2119,8 +2150,9 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
             messageId,
             text: promptText,
             attachments: [],
+            ...(messageContext === undefined ? {} : { context: messageContext }),
             runtimeMode: input.runtimeMode,
-            mode: stageOutputSchema !== undefined ? "queue" : "auto",
+            mode: "queue",
             ...(stageOutputSchema === undefined ? {} : { outputSchema: stageOutputSchema }),
             createdBy: "user",
             creationSource: "web",

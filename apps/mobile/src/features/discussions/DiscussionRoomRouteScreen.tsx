@@ -40,10 +40,13 @@ import {
   ThreadId,
   discussionMessageStep,
   discussionScope,
+  indexDiscussionStageReviewsByTurn,
   isDiscussionArchived,
   isDiscussionPinned,
+  isDiscussionValidReplyText,
   resolveActiveDiscussionStageReview,
   resolveDiscussionRoster,
+  resolveDiscussionStageReviews,
   resolveDiscussionSummaryModel,
   type DiscussionStageReviewRecord,
   type DiscussionStageReviewRequest,
@@ -181,6 +184,7 @@ import {
   type DiscussionImplementationLaunchNotice,
   type DiscussionImplementFrozenNewPayload,
   type DiscussionImplementPendingLinkRetry,
+  type DispatchDiscussionImplementationContinueInput,
   type DiscussionIndependentTabSelection,
   type DiscussionProviderLimitsState,
   type DiscussionTurn,
@@ -1184,9 +1188,22 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const [summarizingTurns, setSummarizingTurns] = useState<ReadonlySet<number>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
   const attemptRef = useRef<{ readonly payload: string; readonly id: string } | null>(null);
-  const implementAttemptRef = useRef<{ readonly payload: string; readonly id: string } | null>(
-    null,
-  );
+  const [frozenImplementAttempt, setFrozenImplementAttempt] = useState<
+    | {
+        readonly mode: "new";
+        readonly payload: DiscussionImplementFrozenNewPayload;
+      }
+    | {
+        readonly mode: "continue";
+        readonly payload: Omit<DispatchDiscussionImplementationContinueInput, "mode" | "resolve">;
+      }
+    | null
+  >(null);
+  const [implementContinuePendingLink, setImplementContinuePendingLink] = useState<{
+    readonly threadId: ThreadId;
+    readonly payload: Omit<DispatchDiscussionImplementationContinueInput, "mode" | "resolve">;
+    readonly dirty: boolean;
+  } | null>(null);
   const reopenImplementSheetOnFocusRef = useRef(false);
 
   const showCopyToast = (message: string) => {
@@ -1415,6 +1432,16 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const supportsDiscussionStageReview =
     serverConfig?.environment.capabilities.discussionStageReview === true;
   const activeStageReview = data ? resolveActiveDiscussionStageReview(data.steps) : null;
+  const latestFailedStageReview = data
+    ? (() => {
+        const all = resolveDiscussionStageReviews(data.steps);
+        const latest = all.at(-1);
+        return latest?.status === "failed" ? latest : null;
+      })()
+    : null;
+  const stageReviewsByTurn = data
+    ? indexDiscussionStageReviewsByTurn(data.steps)
+    : new Map<number, ReadonlyArray<DiscussionStageReviewRecord>>();
   const [mutatingStageReview, setMutatingStageReview] = useState(false);
   const canImplement = Boolean(
     run &&
@@ -2028,7 +2055,15 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   };
 
   const handleSendQueuedNow = async () => {
-    if (!run || !data || !queuedDiscussion || !canMutateQueue) return;
+    if (
+      !run ||
+      !data ||
+      !queuedDiscussion ||
+      queuedDiscussion.message.reviewTarget?.stageReviewId !== undefined ||
+      !canMutateQueue
+    ) {
+      return;
+    }
     const expectedSnapshot = discussionDestructiveStateSnapshot(data);
     setBusy(true);
     setError(null);
@@ -2099,21 +2134,33 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       }
       return;
     }
-    updateDiscussionDraftsForRun(environmentId, runId, (previous) => {
-      const queuedScope = discussionScope(queuedMessage, members.length);
-      const restored = discussionQueuedCancelDraftRestore({
-        queued: queuedMessage,
-        memberCount: members.length,
-        targetPrompt: previous[queuedScope] ?? "",
+    if (queuedMessage.reviewTarget?.stageReviewId === undefined) {
+      updateDiscussionDraftsForRun(environmentId, runId, (previous) => {
+        const queuedScope = discussionScope(queuedMessage, members.length);
+        const restored = discussionQueuedCancelDraftRestore({
+          queued: queuedMessage,
+          memberCount: members.length,
+          targetPrompt: previous[queuedScope] ?? "",
+        });
+        if (restored.prompt === null) return previous;
+        return { ...previous, [restored.scope]: restored.prompt };
       });
-      if (restored.prompt === null) return previous;
-      return { ...previous, [restored.scope]: restored.prompt };
-    });
+    }
     detail.refresh();
   };
 
   const handleCancelQueued = () => {
     if (!run || !data || !queuedDiscussion || !canMutateQueue) return;
+    const queuedStageReviewId = queuedDiscussion.message.reviewTarget?.stageReviewId ?? null;
+    if (queuedStageReviewId !== null) {
+      const matchingReview = resolveDiscussionStageReviews(data.steps).find(
+        (item) => item.reviewId === queuedStageReviewId,
+      );
+      if (matchingReview) {
+        void handleCancelStageReview(matchingReview);
+        return;
+      }
+    }
     const expectedSnapshot = discussionDestructiveStateSnapshot(data);
     const queuedMessage = queuedDiscussion.message;
     const queuedScope = discussionScope(queuedMessage, members.length);
@@ -2398,6 +2445,17 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
           disagreements: gt`Open disagreements`,
           decisions: gt`Needs your decision`,
         });
+      } else if (options?.resolveStageReviewId) {
+        const turnEntry = timeline.find((entry) => entry.turn === targetTurn);
+        if (turnEntry) {
+          const notes = turnEntry.replies
+            .filter(
+              (reply) =>
+                reply.step?.status === "completed" && isDiscussionValidReplyText(reply.step.result),
+            )
+            .map((reply) => `**${reply.name}**\n${(reply.step!.result as string).trim()}`);
+          if (notes.length > 0) summaryMarkdown = notes.join("\n\n");
+        }
       }
     }
     const resolvedForSheet = resolveDiscussionLinkableImplementations({
@@ -2410,15 +2468,18 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       activeMembers,
       preferredMember: options?.preferredMember,
     });
-    const preferredTarget =
+    const requestedTargetMissing =
       options?.targetThreadId != null &&
-      resolvedForSheet.continueCandidates.some(
+      !resolvedForSheet.continueCandidates.some(
         (candidate) => candidate.link.threadId === options.targetThreadId,
-      )
-        ? options.targetThreadId
-        : null;
-    const effectiveInitialMode = preferredTarget !== null ? "continue" : defaults.mode;
-    const effectiveTargetThreadId = preferredTarget ?? defaults.targetThreadId;
+      );
+    const preferredTarget =
+      options?.targetThreadId != null && !requestedTargetMissing ? options.targetThreadId : null;
+    const effectiveInitialMode =
+      requestedTargetMissing || preferredTarget !== null ? "continue" : defaults.mode;
+    const effectiveTargetThreadId = requestedTargetMissing
+      ? (options?.targetThreadId ?? null)
+      : (preferredTarget ?? defaults.targetThreadId);
     const includeSummaryInContinue = Boolean(options?.resolveStageReviewId);
     const brief = buildDiscussionImplementDefaultBrief({
       mode: effectiveInitialMode,
@@ -2427,6 +2488,8 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       continueInstruction: gt`Apply the latest feedback from this discussion.`,
       includeSummaryInContinue,
     });
+    setFrozenImplementAttempt(null);
+    setImplementContinuePendingLink(null);
     setImplementDraft({
       draftId: uuidv4(),
       turn: targetTurn,
@@ -2544,10 +2607,72 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     setImplementSubmitting(true);
     setImplementError(null);
 
+    // Replay the exact frozen submit payload + idempotency key on retry after uncertain response
+    // until the user explicitly edits the draft.
+    if (frozenImplementAttempt !== null) {
+      const frozenAttempt = frozenImplementAttempt;
+      if (frozenAttempt.mode === "continue") {
+        const result = await dispatchDiscussionImplementation({
+          mode: "continue",
+          ...frozenAttempt.payload,
+          resolve: m,
+        });
+        setImplementSubmitting(false);
+        if (!result.ok) {
+          if (!result.interrupted && result.error) setImplementError(result.error);
+          return;
+        }
+        if (result.linkError !== undefined) {
+          setImplementContinuePendingLink({
+            threadId: result.threadId,
+            payload: frozenAttempt.payload,
+            dirty: false,
+          });
+          setImplementError(result.notice?.message ?? result.linkError);
+          return;
+        }
+        setFrozenImplementAttempt(null);
+        setImplementContinuePendingLink(null);
+        setImplementPendingLink(null);
+        setImplementSheetOpen(false);
+        setImplementDraft(null);
+        openImplementationThreadRoute(navigation, environmentId, result.threadId);
+        return;
+      }
+      const result = await dispatchDiscussionImplementation({
+        mode: "new",
+        ...frozenAttempt.payload,
+        resolve: m,
+      });
+      setImplementSubmitting(false);
+      const transition = resolveDiscussionImplementSubmitTransition({
+        result,
+        submittedPayload: frozenAttempt.payload,
+        previousPendingLinkRetry: implementPendingLink,
+      });
+      if (!transition.keepAttemptKey) {
+        setFrozenImplementAttempt(null);
+      }
+      setImplementPendingLink(transition.pendingLinkRetry);
+      if (transition.error) {
+        setImplementError(transition.error);
+      }
+      if (transition.notice) {
+        showNoticeToast(transition.notice);
+      }
+      if (transition.closeSheet) {
+        setImplementSheetOpen(false);
+        setImplementDraft(null);
+      }
+      if (transition.navigateToThreadId) {
+        openImplementationThreadRoute(navigation, environmentId, transition.navigateToThreadId);
+      }
+      return;
+    }
+
     const hasBlockingStageReviewForSubmit =
       activeStageReview !== null &&
-      (activeStageReview.status === "armed" || activeStageReview.status === "reviewing") &&
-      activeStageReview.reviewId !== implementDraft.resolveStageReviewId;
+      (activeStageReview.status === "armed" || activeStageReview.status === "reviewing");
     const stageReviewRequest: DiscussionStageReviewRequest | undefined =
       supportsDiscussionStageReview &&
       implementDraft.stageReviewEnabled &&
@@ -2563,71 +2688,66 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     const resolveStageReviewId = implementDraft.resolveStageReviewId?.trim() || undefined;
 
     if (effectiveMode === "continue") {
-      const targetImpl =
-        implementDraft.targetThreadId !== null
-          ? (resolvedImplementations.continueCandidates.find(
-              (item) => item.link.threadId === implementDraft.targetThreadId,
-            ) ?? null)
+      const isRetryingContinueLink =
+        implementContinuePendingLink !== null && !implementContinuePendingLink.dirty;
+      let continuePayload: Omit<DispatchDiscussionImplementationContinueInput, "mode" | "resolve">;
+      if (isRetryingContinueLink) {
+        continuePayload = implementContinuePendingLink.payload;
+      } else {
+        const targetImpl =
+          implementDraft.targetThreadId !== null
+            ? (resolvedImplementations.continueCandidates.find(
+                (item) => item.link.threadId === implementDraft.targetThreadId,
+              ) ?? null)
+            : null;
+        const targetShell = targetImpl
+          ? (implThreadsById.get(targetImpl.link.threadId) ?? null)
           : null;
-      const targetShell = targetImpl
-        ? (implThreadsById.get(targetImpl.link.threadId) ?? null)
-        : null;
-      if (!targetImpl || !targetShell) {
-        setImplementSubmitting(false);
-        setImplementError(
-          gt`Selected thread is no longer active. Pick another target or switch to New thread.`,
-        );
-        return;
+        if (!targetImpl || !targetShell) {
+          setImplementSubmitting(false);
+          setImplementError(
+            gt`Selected thread is no longer active. Pick another target or switch to New thread.`,
+          );
+          return;
+        }
+        const targetDriver =
+          providerForInstance(serverConfig, targetShell.modelSelection.instanceId)?.driver ?? null;
+        const liveProjection =
+          appAtomRegistry.get(
+            environmentThreadDetails.quietThreadAtom(
+              scopeThreadRef(environmentId, targetImpl.link.threadId),
+            ),
+          )?.projection ?? null;
+        const preservedInheritedFrom = resolveDiscussionImplementationInheritedFrom({
+          inheritedFrom: targetImpl.link.inheritedFrom,
+          threadId: targetImpl.link.threadId,
+          contextTransfers: liveProjection?.contextTransfers,
+        });
+        continuePayload = {
+          environmentId,
+          runId: run.runId,
+          turn: implementDraft.turn,
+          projectId: project.id,
+          discussionTitle: publicDiscussionTitle,
+          brief: implementDraft.brief,
+          targetThread: targetShell,
+          targetIsRunning: targetImpl.isRunning,
+          driverKind: targetDriver,
+          idempotencyKey: uuidv4(),
+          supportsStageReview: supportsDiscussionStageReview,
+          ...(stageReviewRequest !== undefined ? { stageReview: stageReviewRequest } : {}),
+          ...(resolveStageReviewId !== undefined ? { resolveStageReviewId } : {}),
+          label: formatDiscussionImplementationLabel(targetImpl, members, gt`Implementation`),
+          ...(targetImpl.link.member !== undefined ? { member: targetImpl.link.member } : {}),
+          ...(preservedInheritedFrom !== undefined
+            ? { inheritedFrom: preservedInheritedFrom }
+            : {}),
+        };
       }
-      const targetDriver =
-        providerForInstance(serverConfig, targetShell.modelSelection.instanceId)?.driver ?? null;
-      const liveProjection =
-        appAtomRegistry.get(
-          environmentThreadDetails.quietThreadAtom(
-            scopeThreadRef(environmentId, targetImpl.link.threadId),
-          ),
-        )?.projection ?? null;
-      const preservedInheritedFrom = resolveDiscussionImplementationInheritedFrom({
-        inheritedFrom: targetImpl.link.inheritedFrom,
-        threadId: targetImpl.link.threadId,
-        contextTransfers: liveProjection?.contextTransfers,
-      });
-      const continuePayloadKey = JSON.stringify([
-        "continue",
-        implementDraft.draftId,
-        run.runId,
-        implementDraft.turn,
-        targetImpl.link.threadId,
-        implementDraft.brief,
-        stageReviewRequest,
-        resolveStageReviewId,
-      ]);
-      const continueIdempotencyKey =
-        implementAttemptRef.current?.payload === continuePayloadKey
-          ? implementAttemptRef.current.id
-          : uuidv4();
-      implementAttemptRef.current = {
-        payload: continuePayloadKey,
-        id: continueIdempotencyKey,
-      };
+      setFrozenImplementAttempt({ mode: "continue", payload: continuePayload });
       const result = await dispatchDiscussionImplementation({
         mode: "continue",
-        environmentId,
-        runId: run.runId,
-        turn: implementDraft.turn,
-        projectId: project.id,
-        discussionTitle: publicDiscussionTitle,
-        brief: implementDraft.brief,
-        targetThread: targetShell,
-        targetIsRunning: targetImpl.isRunning,
-        driverKind: targetDriver,
-        idempotencyKey: continueIdempotencyKey,
-        supportsStageReview: supportsDiscussionStageReview,
-        ...(stageReviewRequest !== undefined ? { stageReview: stageReviewRequest } : {}),
-        ...(resolveStageReviewId !== undefined ? { resolveStageReviewId } : {}),
-        label: formatDiscussionImplementationLabel(targetImpl, members, gt`Implementation`),
-        ...(targetImpl.link.member !== undefined ? { member: targetImpl.link.member } : {}),
-        ...(preservedInheritedFrom !== undefined ? { inheritedFrom: preservedInheritedFrom } : {}),
+        ...continuePayload,
         resolve: m,
       });
       setImplementSubmitting(false);
@@ -2637,7 +2757,17 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         }
         return;
       }
-      implementAttemptRef.current = null;
+      if (result.linkError !== undefined) {
+        setImplementContinuePendingLink({
+          threadId: result.threadId,
+          payload: continuePayload,
+          dirty: false,
+        });
+        setImplementError(result.notice?.message ?? result.linkError);
+        return;
+      }
+      setFrozenImplementAttempt(null);
+      setImplementContinuePendingLink(null);
       setImplementPendingLink(null);
       setImplementSheetOpen(false);
       setImplementDraft(null);
@@ -2688,29 +2818,6 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       const summaryMarkdown = implementDraft.briefIncludesSummarySeed
         ? undefined
         : implementDraft.summaryMarkdown;
-      const payloadKey = JSON.stringify([
-        implementDraft.draftId,
-        run.runId,
-        publicDiscussionTitle,
-        implementDraft.turn,
-        implementDraft.brief,
-        summaryMarkdown ?? null,
-        modelSelection,
-        implRuntimeMode,
-        implementDraft.workspaceMode,
-        effectiveBaseRef ?? null,
-        label,
-        memberIndex,
-        inheritMemberMemory,
-        useSwarm,
-        stageReviewRequest,
-        resolveStageReviewId,
-      ]);
-      const idempotencyKey =
-        implementAttemptRef.current?.payload === payloadKey
-          ? implementAttemptRef.current.id
-          : uuidv4();
-      implementAttemptRef.current = { payload: payloadKey, id: idempotencyKey };
       submittedPayload = {
         environmentId,
         runId: run.runId,
@@ -2725,7 +2832,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         driverKind,
         workspaceMode: implementDraft.workspaceMode,
         baseRef: effectiveBaseRef,
-        idempotencyKey,
+        idempotencyKey: uuidv4(),
         supportsMemberMemoryFork: supportsDiscussionMemberFork,
         inheritMemberMemory,
         useSwarm,
@@ -2735,6 +2842,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         ...(memberIndex !== null ? { member: memberIndex } : {}),
       };
     }
+    setFrozenImplementAttempt({ mode: "new", payload: submittedPayload });
 
     const result = await dispatchDiscussionImplementation({
       mode: "new",
@@ -2748,7 +2856,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       previousPendingLinkRetry: implementPendingLink,
     });
     if (!transition.keepAttemptKey) {
-      implementAttemptRef.current = null;
+      setFrozenImplementAttempt(null);
     }
     if (transition.pendingLinkRetry !== null) {
       setImplementPendingLink(transition.pendingLinkRetry);
@@ -3265,8 +3373,19 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         />
       );
     }
+    const turnStageReviewId = row.turn.message.reviewTarget?.stageReviewId ?? null;
+    const turnStageReview =
+      audience === null && turnStageReviewId !== null
+        ? (stageReviewsByTurn
+            .get(row.turn.turn)
+            ?.findLast((candidate) => candidate.reviewId === turnStageReviewId) ?? null)
+        : null;
+    const suppressSummaryImplementForStageReview =
+      turnStageReview !== null && turnStageReview.status === "awaiting_confirmation";
     const canImplementTurn =
-      canImplement && isDiscussionPublicTurn(row.turn.message, members.length);
+      canImplement &&
+      !suppressSummaryImplementForStageReview &&
+      isDiscussionPublicTurn(row.turn.message, members.length);
     return (
       <DiscussionTurnSummaryRow
         environmentId={environmentId}
@@ -3642,11 +3761,22 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
             ) : null}
 
             {audience === null && activeStageReview && !ended && run?.status !== "paused" ? (
-              <View className="mx-3.5 mt-2 gap-2 rounded-2xl border border-border-subtle bg-grouped-card px-3.5 py-2.5">
-                <View className="flex-row items-center justify-between gap-2">
+              <View
+                className={`mx-3.5 mt-2 gap-2 rounded-2xl border px-3.5 py-2.5 ${
+                  activeStageReview.status === "awaiting_confirmation" && activeStageReview.stale
+                    ? "border-warning-border bg-warning"
+                    : "border-border-subtle bg-grouped-card"
+                }`}
+              >
+                <View className="gap-0.5">
                   <Text
                     numberOfLines={1}
-                    className="min-w-0 flex-1 font-t3-semibold text-xs text-foreground"
+                    className={`min-w-0 flex-1 font-t3-semibold text-xs ${
+                      activeStageReview.status === "awaiting_confirmation" &&
+                      activeStageReview.stale
+                        ? "text-warning-foreground"
+                        : "text-foreground"
+                    }`}
                   >
                     {activeStageReview.status === "armed"
                       ? gt`Auto-review armed · ${{ stage: activeStageReview.stage }}`
@@ -3654,6 +3784,15 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                         ? gt`Stage review in progress · ${{ stage: activeStageReview.stage }}`
                         : gt`Stage review complete · ${{ stage: activeStageReview.stage }}`}
                   </Text>
+                  {activeStageReview.status === "awaiting_confirmation" &&
+                  activeStageReview.stale ? (
+                    <Text className="text-2xs text-warning-foreground">
+                      <T>
+                        New turns ran on the implementation thread after this snapshot was frozen.
+                        Check the latest changes before sending revisions.
+                      </T>
+                    </Text>
+                  ) : null}
                 </View>
                 {activeStageReview.status === "awaiting_confirmation" ? (
                   <View className="flex-row flex-wrap items-center gap-2">
@@ -3712,6 +3851,23 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                     ) : null}
                   </View>
                 )}
+              </View>
+            ) : audience === null &&
+              latestFailedStageReview &&
+              !ended &&
+              run?.status !== "paused" ? (
+              <View className="mx-3.5 mt-2 gap-1.5 rounded-2xl border border-warning-border bg-warning px-3.5 py-2.5">
+                <Text
+                  numberOfLines={1}
+                  className="font-t3-semibold text-xs text-warning-foreground"
+                >
+                  {gt`Auto-review skipped · ${{ stage: latestFailedStageReview.stage }}`}
+                </Text>
+                {latestFailedStageReview.reason ? (
+                  <Text className="text-2xs text-warning-foreground">
+                    {latestFailedStageReview.reason}
+                  </Text>
+                ) : null}
               </View>
             ) : null}
 
@@ -3839,7 +3995,11 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 queuedMessage={queuedDiscussion?.message ?? null}
                 canMutateQueue={canMutateQueue}
                 queueDisabledReason={queueDisabledReason}
-                onSendQueuedNow={() => void handleSendQueuedNow()}
+                onSendQueuedNow={
+                  queuedDiscussion?.message.reviewTarget?.stageReviewId === undefined
+                    ? () => void handleSendQueuedNow()
+                    : undefined
+                }
                 onCancelQueued={handleCancelQueued}
                 canStop={canStop}
                 onStop={handleStop}
@@ -3945,34 +4105,43 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 supportsStageReview={supportsDiscussionStageReview}
                 hasBlockingStageReview={
                   activeStageReview !== null &&
-                  (activeStageReview.status === "armed" ||
-                    activeStageReview.status === "reviewing") &&
-                  activeStageReview.reviewId !== implementDraft.resolveStageReviewId
+                  (activeStageReview.status === "armed" || activeStageReview.status === "reviewing")
                 }
                 memberMemoryEligibility={implementMemberMemoryEligibility}
                 continueCandidates={resolvedImplementations.continueCandidates}
                 submitting={implementSubmitting}
                 error={implementError}
-                pendingLinkThreadId={implementPendingLink?.threadId ?? null}
+                pendingLinkThreadId={
+                  implementDraft.mode === "continue"
+                    ? (implementContinuePendingLink?.threadId ?? null)
+                    : (implementPendingLink?.threadId ?? null)
+                }
                 isLinkRetryReady={
-                  implementDraft.mode === "new" &&
-                  implementPendingLink !== null &&
-                  !implementPendingLink.dirty
+                  implementDraft.mode === "continue"
+                    ? implementContinuePendingLink !== null && !implementContinuePendingLink.dirty
+                    : implementPendingLink !== null && !implementPendingLink.dirty
                 }
                 onChangeDraft={(updater) => {
                   const next = updater(implementDraft);
                   setImplementDraft(next);
-                  if (next.mode === "continue") {
-                    setImplementPendingLink(null);
-                  } else if (next !== implementDraft) {
-                    setImplementPendingLink((pending) =>
+                  if (next !== implementDraft) {
+                    setFrozenImplementAttempt(null);
+                    setImplementContinuePendingLink((pending) =>
                       pending !== null && !pending.dirty ? { ...pending, dirty: true } : pending,
                     );
+                    if (next.mode === "continue") {
+                      setImplementPendingLink(null);
+                    } else {
+                      setImplementPendingLink((pending) =>
+                        pending !== null && !pending.dirty ? { ...pending, dirty: true } : pending,
+                      );
+                    }
                   }
                 }}
                 onOpenOtherModelPicker={handleOpenImplementOtherModelPicker}
                 onOpenPendingThread={(pendingThreadId) => {
-                  implementAttemptRef.current = null;
+                  setFrozenImplementAttempt(null);
+                  setImplementContinuePendingLink(null);
                   setImplementPendingLink(null);
                   setImplementSheetOpen(false);
                   setImplementDraft(null);

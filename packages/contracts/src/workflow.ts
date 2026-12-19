@@ -153,19 +153,18 @@ const discussionAudience = Schema.Struct({
   quotes: Schema.Array(TrimmedNonEmptyString),
 });
 export const DISCUSSION_STAGE_REVIEW_MAX_SCREENSHOTS = 4;
+export const DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS = [0, 2, 4] as const;
 export const DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS = 2;
+
+export const DiscussionStageReviewFollowUps = Schema.Literals(
+  DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS,
+);
+export type DiscussionStageReviewFollowUps = typeof DiscussionStageReviewFollowUps.Type;
 
 export const DiscussionStageReviewRequest = Schema.Struct({
   stage: Schema.optionalKey(TrimmedNonEmptyString),
   focus: Schema.optionalKey(TrimmedNonEmptyString),
-  followUps: Schema.optionalKey(
-    NonNegativeInt.check(
-      Schema.isBetween({
-        minimum: 0,
-        maximum: MAX_DISCUSSION_FOLLOW_UPS,
-      }),
-    ),
-  ),
+  followUps: Schema.optionalKey(DiscussionStageReviewFollowUps),
 });
 export type DiscussionStageReviewRequest = typeof DiscussionStageReviewRequest.Type;
 
@@ -272,6 +271,10 @@ export const DiscussionStageReviewRecord = Schema.Struct({
   discussionExecutionId: Schema.optionalKey(TrimmedNonEmptyString),
   status: DiscussionStageReviewStatus,
   reviewTurn: Schema.optionalKey(NonNegativeInt),
+  preparedTurn: Schema.optionalKey(NonNegativeInt),
+  preparedBranch: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  preparedDirty: Schema.optionalKey(Schema.Boolean),
+  preparedAttachments: Schema.optionalKey(Schema.Array(ChatAttachment)),
   snapshotOid: Schema.optionalKey(Schema.NullOr(Schema.String)),
   snapshotRef: Schema.optionalKey(Schema.NullOr(Schema.String)),
   report: Schema.optionalKey(DiscussionStageReport),
@@ -279,6 +282,7 @@ export const DiscussionStageReviewRecord = Schema.Struct({
   reason: Schema.optionalKey(TrimmedNonEmptyString),
   stale: Schema.optionalKey(Schema.Boolean),
   resolution: Schema.optionalKey(DiscussionStageReviewResolution),
+  continuedByIdempotencyKey: Schema.optionalKey(TrimmedNonEmptyString),
   createdAt: Schema.String,
   updatedAt: Schema.String,
 });
@@ -451,14 +455,36 @@ export function resolveActiveDiscussionStageReview(
   return null;
 }
 
+export function isDiscussionValidReplyText(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && trimmed !== DISCUSSION_PASS;
+}
+
+export function indexDiscussionStageReviewsByTurn(
+  steps: ReadonlyArray<DiscussionStep>,
+): ReadonlyMap<number, ReadonlyArray<DiscussionStageReviewRecord>> {
+  const byTurn = new Map<number, Array<DiscussionStageReviewRecord>>();
+  for (const review of resolveDiscussionStageReviews(steps)) {
+    if (review.reviewTurn === undefined) continue;
+    const list = byTurn.get(review.reviewTurn);
+    if (list) list.push(review);
+    else byTurn.set(review.reviewTurn, [review]);
+  }
+  return byTurn;
+}
+
 export function resolveDiscussionStageReviewByTurn(
   steps: ReadonlyArray<DiscussionStep>,
   turn: number,
+  expectedReviewId?: string | null,
 ): DiscussionStageReviewRecord | null {
   const reviews = resolveDiscussionStageReviews(steps);
   for (let index = reviews.length - 1; index >= 0; index -= 1) {
     const candidate = reviews[index]!;
-    if (candidate.reviewTurn === turn) return candidate;
+    if (candidate.reviewTurn !== turn) continue;
+    if (expectedReviewId != null && candidate.reviewId !== expectedReviewId) continue;
+    return candidate;
   }
   return null;
 }
@@ -667,7 +693,7 @@ export const DiscussionAction = Schema.Struct({
     }),
     Schema.TaggedStruct("resolveStageReview", {
       reviewId: TrimmedNonEmptyString,
-      resolution: DiscussionStageReviewResolution,
+      resolution: Schema.Literal("accepted"),
     }),
   ]),
 });

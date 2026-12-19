@@ -10216,6 +10216,7 @@
   "acd51e3666266cfb": "Choose model",
   "0be86227fb4a7c00": [["model"], " (Unavailable)"],
   "d6a4c0d3faa2a88f": "Choose models",
+  "8ab2dc6156b89c7a": ["Queued stage review · ", ["stage"]],
   "b8ba96d6ea8437bd": [
     [
       "count",
@@ -23851,6 +23852,8 @@
   "50063860b3a2aaad": ["Synced to ", ["sha"]],
   "d872b54ddf3a7540": ["Inspect screenshot ", ["name"]],
   "af6335c65b840811": "Stage review",
+  "0b5acb55847c6860": "Waiting for the current discussion round to finish before starting automatic stage review.",
+  "060b8fbd7bc772f0": "Cancel queued stage review",
   "4aa3fbda94e055bc": [["label"], " · Needs approval"],
   "80e32fa286772302": [["label"], " · Implementing…"],
   "0dddcaa529f0ac7d": [["label"], " · Failed"],
@@ -24111,8 +24114,10 @@
   "6275e05aa13f0755": "Open questions",
   "63397eeea27fbba8": "Visual verification",
   "9aa9092d1aaaa64d": "Untrusted implementation report · Frozen snapshot",
+  "7221f7fe4447b8f7": "Untrusted implementation report",
   "1839f6a8216d6bbf": "New turns ran on the implementation thread after this snapshot was frozen. Check the latest changes before sending revisions.",
   "1d72d0afae0aab4a": "Review the summary above, then edit and send revisions back to implementation or accept this stage.",
+  "088a32f91ea97443": "Review the replies above, then edit and send revisions back to implementation or accept this stage.",
   "86c5b69ecbc499d9": "Edit & send revisions…",
   "17792352148bc54d": "Accept current result",
   "a813bb95727d02be": "End handoff",

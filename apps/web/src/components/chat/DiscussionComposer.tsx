@@ -1596,7 +1596,17 @@ export function DiscussionComposer({
     }
   };
   const sendQueuedNow = async () => {
-    if (busy || !run || !queuedDiscussion || !canUpdate || ended || run.status === "paused") return;
+    if (
+      busy ||
+      !run ||
+      !queuedDiscussion ||
+      queuedDiscussion.message.reviewTarget?.stageReviewId !== undefined ||
+      !canUpdate ||
+      ended ||
+      run.status === "paused"
+    ) {
+      return;
+    }
     setBusy(true);
     setError(null);
     const result = await update({
@@ -1635,6 +1645,11 @@ export function DiscussionComposer({
     if (result._tag === "Failure") setError(formatEnvironmentQueryError(result.cause, m));
     else {
       attempt.current = null;
+      if (queuedDiscussion.message.reviewTarget?.stageReviewId !== undefined) {
+        refresh();
+        setBusy(false);
+        return;
+      }
       const queuedScope = discussionScope(queuedDiscussion.message, members.length);
       const queuedTarget =
         queuedScope === scope
@@ -2237,6 +2252,8 @@ export function DiscussionComposer({
     setSharesForScope(nextScope, ids);
     setSharing(null);
   };
+  const [mutatingStageReviewId, setMutatingStageReviewId] = useState<string | null>(null);
+  const queuedStageReviewId = queuedDiscussion?.message.reviewTarget?.stageReviewId ?? null;
   const queuedBannerItems: readonly ComposerBannerStackItem[] =
     run && queuedDiscussion && !ended && run.status !== "paused"
       ? [
@@ -2244,25 +2261,50 @@ export function DiscussionComposer({
             id: `discussion-queued:${run.runId}:${queuedDiscussion.turn}`,
             variant: "info",
             icon: <Clock3Icon />,
-            title: formatDiscussionQueuedScope(queuedDiscussion.message, members, m),
-            description: discussionQueuedSummary(queuedDiscussion.message, m),
+            title:
+              queuedStageReviewId !== null
+                ? gt`Queued stage review · ${{
+                    stage: queuedDiscussion.message.reviewTarget?.stage ?? gt`Stage review`,
+                  }}`
+                : formatDiscussionQueuedScope(queuedDiscussion.message, members, m),
+            description:
+              queuedStageReviewId !== null
+                ? gt`Waiting for the current discussion round to finish before starting automatic stage review.`
+                : discussionQueuedSummary(queuedDiscussion.message, m),
             actions: (
               <>
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  disabled={busy || !canUpdate}
-                  onClick={() => void sendQueuedNow()}
-                >
-                  <ArrowUpIcon />
-                  <T>Send now</T>
-                </Button>
+                {queuedStageReviewId === null ? (
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    disabled={busy || !canUpdate}
+                    onClick={() => void sendQueuedNow()}
+                  >
+                    <ArrowUpIcon />
+                    <T>Send now</T>
+                  </Button>
+                ) : null}
                 <Button
                   size="xs"
                   variant="ghost-muted"
-                  disabled={busy || !canUpdate}
-                  aria-label={gt`Cancel queued message`}
-                  onClick={() => void cancelQueued()}
+                  disabled={busy || !canUpdate || mutatingStageReviewId !== null}
+                  aria-label={
+                    queuedStageReviewId !== null
+                      ? gt`Cancel queued stage review`
+                      : gt`Cancel queued message`
+                  }
+                  onClick={() => {
+                    if (queuedStageReviewId !== null) {
+                      void cancelDiscussionStageReview({
+                        environmentId,
+                        runId: run.runId,
+                        reviewId: queuedStageReviewId,
+                        onUpdated: refresh,
+                      });
+                    } else {
+                      void cancelQueued();
+                    }
+                  }}
                 >
                   <T>Cancel</T>
                 </Button>
@@ -2403,9 +2445,9 @@ export function DiscussionComposer({
           data.steps,
           activeStageReview.reviewTurn,
           activeMemberIndices.length,
+          activeStageReview.reviewId,
         )
       : null;
-  const [mutatingStageReviewId, setMutatingStageReviewId] = useState<string | null>(null);
   const handleCancelStageReview = async (review: DiscussionStageReviewRecord) => {
     if (!run || mutatingStageReviewId !== null) return;
     setMutatingStageReviewId(review.reviewId);

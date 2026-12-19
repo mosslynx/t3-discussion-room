@@ -23,7 +23,6 @@ import {
   resolveDiscussionImplementationThreads,
   type DiscussionImplementationInheritedFrom,
   type DiscussionStageReviewRequest,
-  type DiscussionStageReviewResolution,
   type ModelSelection,
   type OrchestrationMessageContext,
   type RuntimeMode,
@@ -770,7 +769,7 @@ export async function resolveDiscussionStageReview(input: {
   readonly environmentId: EnvironmentId;
   readonly runId: string;
   readonly reviewId: string;
-  readonly resolution: DiscussionStageReviewResolution;
+  readonly resolution: "accepted";
   readonly onUpdated?: (() => void) | undefined;
 }): Promise<boolean> {
   const m = await getMessages();

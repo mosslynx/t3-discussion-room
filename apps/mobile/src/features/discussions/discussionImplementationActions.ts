@@ -7,7 +7,6 @@ import {
 import {
   AuthOrchestrationOperateScope,
   type DiscussionImplementationInheritedFrom,
-  type DiscussionStageReviewResolution,
   type EnvironmentId,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -416,7 +415,7 @@ export async function resolveDiscussionStageReview(input: {
   readonly environmentId: EnvironmentId;
   readonly runId: string;
   readonly reviewId: string;
-  readonly resolution: DiscussionStageReviewResolution;
+  readonly resolution: "accepted";
   readonly resolve: M;
 }): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: string }> {
   const result = await runAtomCommand(

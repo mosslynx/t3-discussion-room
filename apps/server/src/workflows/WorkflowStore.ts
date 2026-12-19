@@ -1256,7 +1256,18 @@ export const make = Effect.gen(function* () {
         INNER JOIN workflow_steps s ON s.run_id = r.run_id
         WHERE r.workflow = ${DISCUSSION_WORKFLOW}
           AND r.ended_at IS NULL
-          AND s.name GLOB 'stage-review-*'
+          AND s.status = 'completed'
+          AND s.name GLOB 'stage-review-[0-9]*'
+          AND json_extract(s.result_json, '$.status') IN ('armed', 'reviewing', 'awaiting_confirmation')
+          AND NOT EXISTS (
+            SELECT 1
+            FROM workflow_steps s2
+            WHERE s2.run_id = s.run_id
+              AND s2.status = 'completed'
+              AND s2.name GLOB 'stage-review-[0-9]*'
+              AND json_extract(s2.result_json, '$.reviewId') = json_extract(s.result_json, '$.reviewId')
+              AND CAST(SUBSTR(s2.name, 14) AS INTEGER) > CAST(SUBSTR(s.name, 14) AS INTEGER)
+          )
       `.pipe(Effect.orDie);
       return rows.map((row) => row.run_id);
     }),

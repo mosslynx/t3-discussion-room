@@ -14,6 +14,7 @@ import {
   DiscussionReviewSnapshot,
   DiscussionStageReport,
   DiscussionStageReviewRecord,
+  DiscussionStageReviewRequest,
   MAX_DISCUSSION_FOLLOW_UPS,
   MIN_DISCUSSION_FOLLOW_UPS,
   WorkflowStartDiscussionImplementationInput,
@@ -21,7 +22,9 @@ import {
   discussionImplStep,
   discussionReviewStep,
   discussionStageReviewStep,
+  indexDiscussionStageReviewsByTurn,
   isDiscussionStageReviewActive,
+  isDiscussionValidReplyText,
   nextDiscussionImplementationSeq,
   nextDiscussionStageReviewSeq,
   resolveActiveDiscussionStageReview,
@@ -446,7 +449,51 @@ describe("discussion implementation & review workflow contracts", () => {
     expect(isDiscussionStageReviewActive(awaiting)).toBe(true);
     expect(resolveActiveDiscussionStageReview(steps)).toEqual(awaiting);
     expect(resolveDiscussionStageReviewByTurn(steps, 3)).toEqual(awaiting);
+    expect(resolveDiscussionStageReviewByTurn(steps, 3, "stage-review:1")).toEqual(awaiting);
+    expect(resolveDiscussionStageReviewByTurn(steps, 3, "stage-review:other")).toBeNull();
     expect(resolveDiscussionStageReviewByTurn(steps, 2)).toBeNull();
+    expect(indexDiscussionStageReviewsByTurn(steps).get(3)).toEqual([awaiting]);
     expect(resolveDiscussionStageReviewForThread(steps, t1)).toEqual(awaiting);
+
+    // V1 followUps must be strictly 0 | 2 | 4, and standalone resolveStageReview only accepts "accepted".
+    const decodeStageReq = Schema.decodeUnknownOption(DiscussionStageReviewRequest);
+    expect(Option.isSome(decodeStageReq({ followUps: 0 }))).toBe(true);
+    expect(Option.isSome(decodeStageReq({ followUps: 2 }))).toBe(true);
+    expect(Option.isSome(decodeStageReq({ followUps: 4 }))).toBe(true);
+    expect(Option.isNone(decodeStageReq({ followUps: 1 }))).toBe(true);
+    expect(Option.isNone(decodeStageReq({ followUps: 3 }))).toBe(true);
+    expect(Option.isNone(decodeStageReq({ followUps: 50 }))).toBe(true);
+
+    const decodeActionOption = Schema.decodeUnknownOption(DiscussionAction);
+    expect(
+      Option.isSome(
+        decodeActionOption({
+          runId: "run-1",
+          turn: 0,
+          action: {
+            _tag: "resolveStageReview",
+            reviewId: "stage-review:1",
+            resolution: "accepted",
+          },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      Option.isNone(
+        decodeActionOption({
+          runId: "run-1",
+          turn: 0,
+          action: {
+            _tag: "resolveStageReview",
+            reviewId: "stage-review:1",
+            resolution: "continued",
+          },
+        }),
+      ),
+    ).toBe(true);
+
+    expect(isDiscussionValidReplyText("Looks good")).toBe(true);
+    expect(isDiscussionValidReplyText("   ")).toBe(false);
+    expect(isDiscussionValidReplyText("[[PASS]]")).toBe(false);
   });
 });

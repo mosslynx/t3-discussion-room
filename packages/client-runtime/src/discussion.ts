@@ -6,6 +6,7 @@ import {
   DISCUSSION_FOLLOW_UPS,
   DISCUSSION_PASS,
   DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
+  DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS,
   DISCUSSION_WORKFLOW,
   DiscussionMessage,
   DiscussionRoundSummary,
@@ -20,9 +21,11 @@ import {
   discussionReplyStep,
   discussionScope,
   discussionSummaryStep,
+  indexDiscussionStageReviewsByTurn,
   isDiscussionArchived,
   isDiscussionPinned,
   isDiscussionStageReviewActive,
+  isDiscussionValidReplyText,
   resolveActiveDiscussionStageReview,
   resolveDiscussionImplementationThreads,
   resolveDiscussionImplementations,
@@ -37,6 +40,7 @@ import {
   type DiscussionInput,
   type DiscussionReviewTarget,
   type DiscussionStageReport,
+  type DiscussionStageReviewFollowUps,
   type DiscussionStageReviewRecord,
   type DiscussionStageReviewRequest,
   type DiscussionStageReviewResolution,
@@ -5938,12 +5942,16 @@ export function findDiscussionSourceFromMessages(
 
 export {
   DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
+  DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS,
+  indexDiscussionStageReviewsByTurn,
   isDiscussionStageReviewActive,
+  isDiscussionValidReplyText,
   resolveActiveDiscussionStageReview,
   resolveDiscussionStageReviewByTurn,
   resolveDiscussionStageReviewForThread,
   resolveDiscussionStageReviews,
   type DiscussionStageReport,
+  type DiscussionStageReviewFollowUps,
   type DiscussionStageReviewRecord,
   type DiscussionStageReviewRequest,
   type DiscussionStageReviewResolution,
@@ -5962,6 +5970,7 @@ export function resolveStageReviewReplyProgress(
   steps: ReadonlyArray<Pick<WorkflowStep, "name" | "status" | "result">>,
   reviewTurn: number,
   fallbackMemberCount: number,
+  expectedReviewId?: string | null,
 ): StageReviewReplyProgress {
   const messageStep = steps.find(
     (step) => step.name === discussionMessageStep(reviewTurn) && step.status === "completed",
@@ -5970,12 +5979,25 @@ export function resolveStageReviewReplyProgress(
     messageStep?.result !== undefined && messageStep.result !== null
       ? Option.getOrNull(decodeStageReviewDiscussionMessage(messageStep.result))
       : null;
+  if (
+    expectedReviewId != null &&
+    decodedMessage !== null &&
+    decodedMessage.reviewTarget?.stageReviewId !== expectedReviewId
+  ) {
+    return {
+      replied: 0,
+      total: Math.max(0, fallbackMemberCount),
+      summarized: false,
+    };
+  }
   const total = decodedMessage?.recipients.length ?? Math.max(0, fallbackMemberCount);
   const repliedMembers = new Set<number>();
-  const prefix = `reply-${reviewTurn}-0-`;
+  const replyPattern = new RegExp(`^reply-${reviewTurn}-\\d+-(\\d+)$`);
   for (const step of steps) {
-    if (step.status !== "completed" || !step.name.startsWith(prefix)) continue;
-    const member = Number(step.name.slice(prefix.length));
+    if (step.status !== "completed" || !isDiscussionValidReplyText(step.result)) continue;
+    const match = replyPattern.exec(step.name);
+    if (!match) continue;
+    const member = Number(match[1]);
     if (Number.isInteger(member)) repliedMembers.add(member);
   }
   const summarized = steps.some(

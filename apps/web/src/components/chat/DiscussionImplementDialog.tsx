@@ -11,9 +11,11 @@ import {
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
+  DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS,
   clampManagedRuntimeMode,
   resolveActiveDiscussionStageReview,
   type DiscussionInput,
+  type DiscussionStageReviewFollowUps,
   type DiscussionStageReviewRequest,
   type EnvironmentId,
   type ModelSelection,
@@ -38,7 +40,7 @@ import {
   PlayIcon,
   UsersIcon,
 } from "lucide-react";
-import { useRef, useState } from "react";
+import { useState } from "react";
 
 import { useEnvironmentSettings } from "../../hooks/useSettings";
 import { cn, randomUUID } from "../../lib/utils";
@@ -103,7 +105,7 @@ interface FrozenDiscussionImplementationRequest {
   readonly resolveStageReviewId?: string | undefined;
 }
 
-const STAGE_REVIEW_FOLLOW_UP_PRESETS = [0, 2, 4] as const;
+const STAGE_REVIEW_FOLLOW_UP_PRESETS = DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS;
 
 export interface DiscussionImplementDialogRequest {
   readonly turn: number;
@@ -162,7 +164,10 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
   const canStartDiscussionImplementation = useAtomValue(
     serverEnvironment.startDiscussionImplementation.permissionAtom(props.environmentId),
   );
-  const submitAttemptRef = useRef<{ readonly payload: string; readonly key: string } | null>(null);
+  const [frozenSubmitAttempt, setFrozenSubmitAttempt] = useState<{
+    readonly payload: FrozenDiscussionImplementationRequest;
+    readonly suppressFreshFallbackNotice: boolean;
+  } | null>(null);
 
   const resolved = resolveDiscussionLinkableImplementations({
     steps: props.steps,
@@ -203,10 +208,15 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
           (item) => item.link.threadId === props.request.initialContinueThreadId,
         ) ?? null)
       : null;
-  const resolvedDefaultContinueTarget = preferredContinueCandidate ?? defaultContinueTarget;
+  const requestedContinueMissing =
+    props.request.initialContinueThreadId != null && preferredContinueCandidate === null;
+  const resolvedDefaultContinueTarget =
+    props.request.initialContinueThreadId != null
+      ? preferredContinueCandidate
+      : defaultContinueTarget;
 
   const initialMode: DiscussionImplementationMode =
-    resolvedDefaultContinueTarget !== null ? "continue" : "new";
+    requestedContinueMissing || resolvedDefaultContinueTarget !== null ? "continue" : "new";
   const defaultNewInstruction = gt`Implement the agreed approach from the discussion.`;
   const defaultContinueInstruction = gt`Apply the latest revisions from the discussion.`;
 
@@ -220,11 +230,13 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
 
   const [mode, setMode] = useState<DiscussionImplementationMode>(initialMode);
   const [selectedContinueThreadId, setSelectedContinueThreadId] = useState<ThreadId | null>(() =>
-    initialMode === "continue"
-      ? (resolvedDefaultContinueTarget?.link.threadId ?? null)
-      : (resolvedDefaultContinueTarget?.link.threadId ??
-        continueCandidates.at(-1)?.link.threadId ??
-        null),
+    requestedContinueMissing
+      ? (props.request.initialContinueThreadId ?? null)
+      : initialMode === "continue"
+        ? (resolvedDefaultContinueTarget?.link.threadId ?? null)
+        : (resolvedDefaultContinueTarget?.link.threadId ??
+          continueCandidates.at(-1)?.link.threadId ??
+          null),
   );
   const [selectedMemberIndex, setSelectedMemberIndex] = useState<number | null>(initialMemberIndex);
   const [customSelection, setCustomSelection] = useState<ModelSelection | null>(() => {
@@ -241,7 +253,7 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
   const [stageReviewEnabled, setStageReviewEnabled] = useState(false);
   const [stageName, setStageName] = useState(() => props.request.initialStageName?.trim() ?? "");
   const [stageFocus, setStageFocus] = useState("");
-  const [stageFollowUps, setStageFollowUps] = useState<number>(
+  const [stageFollowUps, setStageFollowUps] = useState<DiscussionStageReviewFollowUps>(
     DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
   );
   const [brief, setBrief] = useState(initialBriefState.brief);
@@ -256,6 +268,7 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
   } | null>(null);
 
   const markPendingLinkRetryDirty = () => {
+    setFrozenSubmitAttempt(null);
     setPendingLinkRetry((current) =>
       current !== null && !current.dirty ? { ...current, dirty: true } : current,
     );
@@ -298,8 +311,7 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
   const activeStageReview = resolveActiveDiscussionStageReview(props.steps);
   const hasBlockingStageReview =
     activeStageReview !== null &&
-    (activeStageReview.status === "armed" || activeStageReview.status === "reviewing") &&
-    activeStageReview.reviewId !== props.request.resolveStageReviewId;
+    (activeStageReview.status === "armed" || activeStageReview.status === "reviewing");
   const effectiveStageReviewEnabled =
     supportsDiscussionStageReview && stageReviewEnabled && !hasBlockingStageReview;
   const targetUsesRootWorkspace =
@@ -356,9 +368,10 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
     setMode(nextMode);
     setError(null);
     if (nextMode === "continue") {
+      setFrozenSubmitAttempt(null);
       setPendingLinkRetry(null);
       setUseSwarm(false);
-      if (selectedContinueCandidate === null) {
+      if (selectedContinueCandidate === null && !requestedContinueMissing) {
         setSelectedContinueThreadId(
           defaultContinueTarget?.link.threadId ?? continueCandidates.at(-1)?.link.threadId ?? null,
         );
@@ -414,6 +427,41 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
 
   const handleSubmit = async () => {
     if (submitting) return;
+
+    // Replay the exact frozen request + idempotency key if the previous submit ended uncertainly
+    // (for example, lost response while the server already armed the stage review) and the user
+    // has not edited any form input since then.
+    if (frozenSubmitAttempt !== null && canStartDiscussionImplementation) {
+      const frozenAttempt = frozenSubmitAttempt;
+      setSubmitting(true);
+      setError(null);
+      const outcome = await dispatchStartDiscussionImplementation({
+        environmentId: props.environmentId,
+        projectId: props.projectId,
+        projectTitle: projectRecord?.title ?? gt`Project`,
+        ...frozenAttempt.payload,
+        suppressFreshFallbackNotice: frozenAttempt.suppressFreshFallbackNotice,
+        router,
+        onLinked: props.onLinked,
+      });
+      setSubmitting(false);
+      if (!outcome.ok) {
+        if (outcome.threadId !== undefined && outcome.linkError !== undefined) {
+          setPendingLinkRetry({
+            threadId: outcome.threadId,
+            payload: frozenAttempt.payload,
+            dirty: false,
+          });
+        }
+        if (!outcome.cancelled && outcome.error) setError(outcome.error);
+        return;
+      }
+      setFrozenSubmitAttempt(null);
+      setPendingLinkRetry(null);
+      props.onClose();
+      return;
+    }
+
     const trimmedBrief = brief.trim();
     if (!trimmedBrief) {
       setError(gt`Enter implementation instructions before dispatching.`);
@@ -483,29 +531,11 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
           selectedContinueCandidate.link.label?.trim() ||
           discussionDisplayTitle(props.discussionTitle) ||
           gt`Implementation`;
-        const payloadSignature = JSON.stringify([
-          "continue",
-          props.runId,
-          props.request.turn,
-          selectedContinueCandidate.link.threadId,
-          built.text,
-          continueRuntimeMode,
-          stageReviewRequest,
-          resolveStageReviewId,
-        ]);
-        const idempotencyKey =
-          submitAttemptRef.current?.payload === payloadSignature
-            ? submitAttemptRef.current.key
-            : randomUUID();
-        submitAttemptRef.current = { payload: payloadSignature, key: idempotencyKey };
-        outcome = await dispatchStartDiscussionImplementation({
-          environmentId: props.environmentId,
-          projectId: props.projectId,
-          projectTitle: projectRecord?.title ?? gt`Project`,
-          baseRef: props.baseRef,
+        const idempotencyKey = randomUUID();
+        const frozenContinueRequest: FrozenDiscussionImplementationRequest = {
+          idempotencyKey,
           runId: props.runId,
           discussionTitle: props.discussionTitle,
-          idempotencyKey,
           turn: props.request.turn,
           titleSeed: continueTitleSeed,
           text: built.text,
@@ -513,17 +543,50 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
           modelSelection: fallbackModelSelection,
           runtimeMode: continueRuntimeMode,
           workspace: continueWorkspace,
+          baseRef: props.baseRef,
           label: selectedContinueCandidate.link.label,
           member: selectedContinueCandidate.link.member,
           inheritMemberMemory: false,
           useSwarm: false,
           continueThreadId: selectedContinueCandidate.link.threadId,
-          stageReview: stageReviewRequest,
-          resolveStageReviewId,
+          ...(stageReviewRequest !== undefined ? { stageReview: stageReviewRequest } : {}),
+          ...(resolveStageReviewId !== undefined ? { resolveStageReviewId } : {}),
+        };
+        let submittedContinueRequest: FrozenDiscussionImplementationRequest | null = null;
+        submittedContinueRequest = frozenContinueRequest;
+        setFrozenSubmitAttempt({
+          payload: frozenContinueRequest,
+          suppressFreshFallbackNotice: true,
+        });
+        outcome = await dispatchStartDiscussionImplementation({
+          environmentId: props.environmentId,
+          projectId: props.projectId,
+          projectTitle: projectRecord?.title ?? gt`Project`,
+          ...frozenContinueRequest,
           suppressFreshFallbackNotice: true,
           router,
           onLinked: props.onLinked,
         });
+        setSubmitting(false);
+        if (!outcome.ok) {
+          if (
+            outcome.threadId !== undefined &&
+            outcome.linkError !== undefined &&
+            submittedContinueRequest !== null
+          ) {
+            setPendingLinkRetry({
+              threadId: outcome.threadId,
+              payload: submittedContinueRequest,
+              dirty: false,
+            });
+          }
+          if (!outcome.cancelled && outcome.error) setError(outcome.error);
+          return;
+        }
+        setFrozenSubmitAttempt(null);
+        setPendingLinkRetry(null);
+        props.onClose();
+        return;
       } else {
         outcome = await dispatchContinueDiscussionImplementation({
           environmentId: props.environmentId,
@@ -547,7 +610,8 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
         if (!outcome.cancelled && outcome.error) setError(outcome.error);
         return;
       }
-      submitAttemptRef.current = null;
+      setFrozenSubmitAttempt(null);
+      setPendingLinkRetry(null);
       props.onClose();
       return;
     }
@@ -581,7 +645,7 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
         if (!outcome.cancelled && outcome.error) setError(outcome.error);
         return;
       }
-      submitAttemptRef.current = null;
+      setFrozenSubmitAttempt(null);
       setPendingLinkRetry(null);
       props.onClose();
       return;
@@ -666,28 +730,7 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
     let outcome;
     let submittedRequest: FrozenDiscussionImplementationRequest | null = null;
     if (supportsDiscussionMemberFork) {
-      const payloadSignature = JSON.stringify([
-        props.runId,
-        props.request.turn,
-        titleSeed,
-        outgoingText,
-        built.context,
-        effectiveModelSelection,
-        resolvedRuntimeMode,
-        workspace,
-        props.baseRef,
-        linkLabel,
-        selectedMemberIndex,
-        effectiveInheritMemberMemory,
-        effectiveUseSwarm,
-        stageReviewRequest,
-        resolveStageReviewId,
-      ]);
-      const idempotencyKey =
-        submitAttemptRef.current?.payload === payloadSignature
-          ? submitAttemptRef.current.key
-          : randomUUID();
-      submitAttemptRef.current = { payload: payloadSignature, key: idempotencyKey };
+      const idempotencyKey = randomUUID();
       submittedRequest = {
         idempotencyKey,
         runId: props.runId,
@@ -707,6 +750,10 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
         ...(stageReviewRequest !== undefined ? { stageReview: stageReviewRequest } : {}),
         ...(resolveStageReviewId !== undefined ? { resolveStageReviewId } : {}),
       };
+      setFrozenSubmitAttempt({
+        payload: submittedRequest,
+        suppressFreshFallbackNotice: false,
+      });
       outcome = await dispatchStartDiscussionImplementation({
         environmentId: props.environmentId,
         projectId: props.projectId,
@@ -754,7 +801,7 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
       if (!outcome.cancelled && outcome.error) setError(outcome.error);
       return;
     }
-    submitAttemptRef.current = null;
+    setFrozenSubmitAttempt(null);
     setPendingLinkRetry(null);
     props.onClose();
   };
@@ -868,6 +915,7 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
                     onValueChange={(value) => {
                       if (value) {
                         setSelectedContinueThreadId(value as ThreadId);
+                        markPendingLinkRetryDirty();
                         setError(null);
                       }
                     }}
@@ -1343,7 +1391,7 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
               disabled={submitting}
               onClick={() => {
                 const targetThreadId = pendingLinkRetry.threadId;
-                submitAttemptRef.current = null;
+                setFrozenSubmitAttempt(null);
                 setPendingLinkRetry(null);
                 void router.navigate({
                   to: "/$environmentId/$threadId",

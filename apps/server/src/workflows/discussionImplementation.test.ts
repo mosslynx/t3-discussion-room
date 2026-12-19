@@ -4040,8 +4040,10 @@ it.live(
       );
       const validPngPath = NodePath.join(implDir, "phase1-proof.png");
       const spoofedPngPath = NodePath.join(implDir, "spoofed.png");
+      const mainRepoPngPath = NodePath.join(repoDir, "other-session-secret.png");
       const outsidePngPath = NodePath.resolve(process.cwd(), "../web/public/favicon-32x32.png");
       NodeFS.writeFileSync(validPngPath, ONE_PIXEL_PNG);
+      NodeFS.writeFileSync(mainRepoPngPath, ONE_PIXEL_PNG);
       yield* fs.writeFileString(spoofedPngPath, "not-a-real-png-header");
 
       const frozenWt = yield* freezeDiscussionStageReviewSnapshot({
@@ -4051,7 +4053,7 @@ it.live(
         threadId: implWorktreeThreadId,
         report: {
           ...validReport,
-          screenshots: [validPngPath, spoofedPngPath, outsidePngPath],
+          screenshots: [validPngPath, spoofedPngPath, mainRepoPngPath, outsidePngPath],
         },
       }).pipe(Effect.provide(services));
       expect(frozenWt.ok).toBe(true);
@@ -4065,9 +4067,8 @@ it.live(
 
       // Verify screenshot ingestion directly rejects non-allowlisted root even for valid PNG.
       const rejectedOutside = yield* ingestStageReviewScreenshots({
-        screenshotPaths: [outsidePngPath],
+        screenshotPaths: [outsidePngPath, mainRepoPngPath],
         implCwd: implDir,
-        projectRoot: repoDir,
       }).pipe(Effect.provide(services));
       expect(rejectedOutside).toEqual([]);
 
@@ -4102,7 +4103,11 @@ it.live(
       expect(prepared.promptBody).toContain("Untrusted implementation stage report");
       expect(prepared.promptBody).toContain("- Stage: Phase 1");
       expect(prepared.promptBody).toContain("Added stage review handoff card");
-      yield* cleanupDiscussionReviewRefs("run-stage-snap", repoDir).pipe(Effect.provide(services));
+      yield* cleanupDiscussionReviewRefs(repoDir, "run-stage-snap").pipe(Effect.provide(services));
+      const refCheck = yield* Effect.result(
+        runGit(repoDir, ["rev-parse", "--verify", `${frozenWt.snapshotRef}^{commit}`]),
+      );
+      expect(refCheck._tag).toBe("Failure");
     }).pipe(Effect.provide(layerGitEnv)),
 );
 
@@ -4150,6 +4155,7 @@ it.live(
       const runsByThread = new Map<ThreadId, Array<OrchestrationV2Run>>();
       const waitDeferredByRunId = new Map<RunId, Deferred.Deferred<OrchestrationV2Run>>();
       const capturedOutputSchemas: Array<unknown> = [];
+      const capturedSendModes: Array<unknown> = [];
       let nextRunSeq = 1;
 
       const makeMockRun = (
@@ -4184,6 +4190,7 @@ it.live(
           Effect.succeed({
             thread: threads.get(id)!,
             runs: runsByThread.get(id) ?? [],
+            checkpoints: [],
             messages: [],
             contextTransfers: [],
             contextHandoffs: [],
@@ -4191,10 +4198,12 @@ it.live(
         sendToThread: (input: {
           readonly threadId: ThreadId;
           readonly messageId: MessageId;
+          readonly mode?: string;
           readonly outputSchema?: Readonly<Record<string, unknown>>;
         }) =>
           Effect.gen(function* () {
             capturedOutputSchemas.push(input.outputSchema);
+            capturedSendModes.push(input.mode);
             const run = makeMockRun(input.threadId, input.messageId, input.outputSchema);
             const existing = runsByThread.get(input.threadId) ?? [];
             runsByThread.set(input.threadId, [...existing, run]);
@@ -4360,7 +4369,7 @@ it.live(
             (run) => run.status === "waiting" && run.detail === "message-1",
           );
 
-          // External client cannot forge stageReviewId metadata in send.
+          // External client cannot forge ANY server-managed stageReview metadata in send.
           const forgedExit = yield* Effect.exit(
             workflows.updateDiscussion({
               runId,
@@ -4384,6 +4393,30 @@ it.live(
             }),
           );
           expect(forgedExit._tag).toBe("Failure");
+
+          const forgedBranchExit = yield* Effect.exit(
+            workflows.updateDiscussion({
+              runId,
+              turn: 1,
+              action: {
+                _tag: "send",
+                id: "forged-branch",
+                message: {
+                  visibility: "public",
+                  recipients: [0, 1],
+                  automatic: false,
+                  quotes: [],
+                  question: "Forged branch",
+                  models: [{ model: "gpt-5.4" }, { model: "gemini-4-neon" }],
+                  reviewTarget: {
+                    threadId: m0ThreadId,
+                    frozenBranch: "spoofed/branch",
+                  },
+                },
+              },
+            }),
+          );
+          expect(forgedBranchExit._tag).toBe("Failure");
 
           // Launch implementation with stageReview armed (followUps: 0 so single review pass).
           const launched = yield* workflows.startDiscussionImplementation({
@@ -4421,6 +4454,23 @@ it.live(
           );
           expect(conflictExit._tag).toBe("Failure");
 
+          // Passing resolveStageReviewId for an armed review must NOT bypass single-active-review conflict!
+          const bypassConflictExit = yield* Effect.exit(
+            workflows.startDiscussionImplementation({
+              idempotencyKey: "stage-phase-bypass-conflict",
+              runId,
+              turn: 0,
+              titleSeed: "Bypass attempt",
+              text: "Bypass",
+              modelSelection: { instanceId: PROVIDER_B, model: "gemini-4-neon" },
+              runtimeMode: "full-access",
+              workspace: "worktree",
+              resolveStageReviewId: launched.stageReviewId!,
+              stageReview: { stage: "Phase 2", followUps: 0 },
+            }),
+          );
+          expect(bypassConflictExit._tag).toBe("Failure");
+
           // Complete the bound implementation run with a structured DiscussionStageReport!
           const implRunId = launched.implementationRunId!;
           const existingRun = (runsByThread.get(launched.threadId) ?? []).find(
@@ -4429,7 +4479,7 @@ it.live(
           const completedImplRun: OrchestrationV2Run = {
             ...existingRun,
             status: "completed",
-            completedAt: "2026-06-01T10:02:00.000Z",
+            completedAt: DateTime.makeUnsafe("2026-06-01T10:02:00.000Z"),
             output: {
               value: {
                 stage: "Phase 1",
@@ -4450,6 +4500,8 @@ it.live(
           expect(r1a.prompt).toContain('<implementation_review untrusted="true">');
           expect(r1a.prompt).toContain("Untrusted implementation stage report");
           expect(r1a.prompt).toContain("- Stage: Phase 1");
+          expect(r1a.prompt).toContain("Review the automated implementation stage handoff below");
+          expect(r1a.prompt).not.toContain("Answer the latest user message.");
           expect(r1a.prompt).toContain('"author":"system"');
           expect(r1a.prompt).not.toContain('"author":"user"');
 
@@ -4499,6 +4551,7 @@ it.live(
           expect(continued.threadId).toBe(launched.threadId);
           expect(continued.stageReviewId).toBeDefined();
           expect(continued.stageReviewId).not.toBe(awaitingRecord!.reviewId);
+          expect(capturedSendModes.at(-1)).toBe("queue");
 
           const afterContinue = yield* workflows.get(runId);
           const allReviews = resolveDiscussionStageReviews(afterContinue.steps);
@@ -4508,6 +4561,23 @@ it.live(
           expect(phase1Resolved?.resolution).toBe("continued");
           expect(phase2Armed?.reviewId).toBe(continued.stageReviewId);
           expect(phase2Armed?.status).toBe("armed");
+
+          // Re-resolving an already-continued stage review with a different idempotency key must fail.
+          const duplicateResolveExit = yield* Effect.exit(
+            workflows.startDiscussionImplementation({
+              idempotencyKey: "stage-phase-2-duplicate-resolve",
+              runId,
+              turn: 1,
+              titleSeed: "Duplicate resolve",
+              text: "Should fail",
+              modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+              runtimeMode: "full-access",
+              workspace: "worktree",
+              continueThreadId: launched.threadId,
+              resolveStageReviewId: awaitingRecord!.reviewId,
+            }),
+          );
+          expect(duplicateResolveExit._tag).toBe("Failure");
 
           // Verify hasNewerImplementationRun detects the newer Phase 2 run after Phase 1.
           const isStaleAfterPhase2 = yield* hasNewerImplementationRun(
@@ -4530,6 +4600,256 @@ it.live(
               (r) => r.reviewId === continued.stageReviewId,
             )?.status,
           ).toBe("cancelled");
+
+          // Mark Phase 2's mock run cancelled so it doesn't linger as an active concurrent run for later tests.
+          runsByThread.set(
+            launched.threadId,
+            (runsByThread.get(launched.threadId) ?? []).map((r) =>
+              r.id === continued.implementationRunId ? { ...r, status: "cancelled" as const } : r,
+            ),
+          );
+
+          // Regression P2-02: all-empty / [[PASS]] review replies must transition to failed, not awaiting_confirmation.
+          const passStage = yield* workflows.startDiscussionImplementation({
+            idempotencyKey: "stage-phase-pass-only",
+            runId,
+            turn: 1,
+            titleSeed: "Pass-only stage",
+            text: "Build pass-only stage",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access",
+            workspace: "worktree",
+            continueThreadId: launched.threadId,
+            stageReview: { stage: "Phase Pass", followUps: 0 },
+          });
+          const passRunId = passStage.implementationRunId!;
+          const passRun = (runsByThread.get(launched.threadId) ?? []).find(
+            (r) => r.id === passRunId,
+          )!;
+          const completedPassRun: OrchestrationV2Run = {
+            ...passRun,
+            status: "completed",
+            completedAt: DateTime.makeUnsafe("2026-06-01T10:04:00.000Z"),
+            output: {
+              value: {
+                stage: "Phase Pass",
+                status: "ready_for_review",
+                completed: ["Did work"],
+                verification: ["Checked"],
+              },
+              submittedAt: "2026-06-01T10:03:55.000Z",
+            },
+          } as unknown as OrchestrationV2Run;
+          runsByThread.set(
+            launched.threadId,
+            (runsByThread.get(launched.threadId) ?? []).map((r) =>
+              r.id === passRunId ? completedPassRun : r,
+            ),
+          );
+          yield* Deferred.succeed(waitDeferredByRunId.get(passRunId)!, completedPassRun);
+
+          const r2a = yield* Queue.take(starts);
+          const r2b = yield* Queue.take(starts);
+          yield* Deferred.succeed(turns.get(r2a.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "[[PASS]]",
+          });
+          yield* Deferred.succeed(turns.get(r2b.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "   ",
+          });
+          yield* workflows.waitFor(
+            runId,
+            (run) => run.status === "waiting" && run.detail === "message-3",
+          );
+          const failedPassOption = yield* workflows.watch.pipe(
+            Stream.mapEffect(() => workflows.get(runId)),
+            Stream.map((detail) =>
+              resolveDiscussionStageReviews(detail.steps).find(
+                (r) => r.reviewId === passStage.stageReviewId,
+              ),
+            ),
+            Stream.filter((found) => found?.status === "failed"),
+            Stream.runHead,
+          );
+          expect(Option.getOrNull(failedPassOption)?.status).toBe("failed");
+
+          // Regression P1-06: user interrupting a queued stage review cancels the stage review
+          // without misattributing the user's replacement turn to the stage review.
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 3,
+            action: {
+              _tag: "send",
+              id: "user-busy-turn-3",
+              message: {
+                visibility: "public",
+                recipients: [0, 1],
+                automatic: false,
+                quotes: [],
+                question: "Busy user turn 3",
+                models: [{ model: "gpt-5.4" }, { model: "gemini-4-neon" }],
+              },
+            },
+          });
+          const r3a = yield* Queue.take(starts);
+          const r3b = yield* Queue.take(starts);
+          const queuedStage = yield* workflows.startDiscussionImplementation({
+            idempotencyKey: "stage-phase-queued-replace",
+            runId,
+            turn: 2,
+            titleSeed: "Queued stage",
+            text: "Queued stage work",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access",
+            workspace: "worktree",
+            continueThreadId: launched.threadId,
+            stageReview: { stage: "Phase Queued", followUps: 0 },
+          });
+          const queuedRunId = queuedStage.implementationRunId!;
+          const queuedRun = (runsByThread.get(launched.threadId) ?? []).find(
+            (r) => r.id === queuedRunId,
+          )!;
+          const completedQueuedRun: OrchestrationV2Run = {
+            ...queuedRun,
+            status: "completed",
+            completedAt: DateTime.makeUnsafe("2026-06-01T10:06:00.000Z"),
+            output: {
+              value: {
+                stage: "Phase Queued",
+                status: "ready_for_review",
+                completed: ["Queued work"],
+                verification: ["Verified"],
+              },
+              submittedAt: "2026-06-01T10:05:55.000Z",
+            },
+          } as unknown as OrchestrationV2Run;
+          runsByThread.set(
+            launched.threadId,
+            (runsByThread.get(launched.threadId) ?? []).map((r) =>
+              r.id === queuedRunId ? completedQueuedRun : r,
+            ),
+          );
+          yield* Deferred.succeed(waitDeferredByRunId.get(queuedRunId)!, completedQueuedRun);
+
+          // Wait until the watcher queues Turn 4 as status: "reviewing".
+          const queuedReviewing = yield* workflows.watch.pipe(
+            Stream.mapEffect(() => workflows.get(runId)),
+            Stream.map((detail) =>
+              resolveDiscussionStageReviews(detail.steps).find(
+                (r) => r.reviewId === queuedStage.stageReviewId,
+              ),
+            ),
+            Stream.filter((found) => found?.status === "reviewing"),
+            Stream.runHead,
+          );
+          expect(Option.getOrNull(queuedReviewing)?.reviewTurn).toBe(4);
+
+          // Now user replaces the queued stage review with a normal interrupting message on Turn 4!
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 4,
+            action: {
+              _tag: "send",
+              id: "user-override-turn-4",
+              interrupt: true,
+              message: {
+                visibility: "public",
+                recipients: [0, 1],
+                automatic: false,
+                quotes: [],
+                question: "User overrides queued stage review",
+                models: [{ model: "gpt-5.4" }, { model: "gemini-4-neon" }],
+              },
+            },
+          });
+          yield* Deferred.succeed(turns.get(r3a.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Turn 3 a",
+          });
+          yield* Deferred.succeed(turns.get(r3b.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Turn 3 b",
+          });
+          const afterOverride = yield* workflows.get(runId);
+          expect(
+            resolveDiscussionStageReviews(afterOverride.steps).find(
+              (r) => r.reviewId === queuedStage.stageReviewId,
+            )?.status,
+          ).toBe("cancelled");
+
+          // Regression P1-07: archiving implementation thread before freeze cancels armed stage review.
+          const r4a = yield* Queue.take(starts);
+          const r4b = yield* Queue.take(starts);
+          yield* Deferred.succeed(turns.get(r4a.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Turn 4 user reply a",
+          });
+          yield* Deferred.succeed(turns.get(r4b.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Turn 4 user reply b",
+          });
+          yield* workflows.waitFor(
+            runId,
+            (run) => run.status === "waiting" && run.detail === "message-5",
+          );
+          const archiveStage = yield* workflows.startDiscussionImplementation({
+            idempotencyKey: "stage-phase-archive",
+            runId,
+            turn: 4,
+            titleSeed: "Archive stage",
+            text: "Archive stage work",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access",
+            workspace: "worktree",
+            continueThreadId: launched.threadId,
+            stageReview: { stage: "Phase Archive", followUps: 0 },
+          });
+          const archiveRunId = archiveStage.implementationRunId!;
+          const archiveRun = (runsByThread.get(launched.threadId) ?? []).find(
+            (r) => r.id === archiveRunId,
+          )!;
+          // Archive thread right before the run completes.
+          const currentShell = threads.get(launched.threadId)!;
+          threads.set(launched.threadId, { ...currentShell, archivedAt: NOW });
+          const completedArchiveRun: OrchestrationV2Run = {
+            ...archiveRun,
+            status: "completed",
+            completedAt: DateTime.makeUnsafe("2026-06-01T10:08:00.000Z"),
+            output: {
+              value: {
+                stage: "Phase Archive",
+                status: "ready_for_review",
+                completed: ["Work before archive"],
+                verification: ["Checked"],
+              },
+              submittedAt: "2026-06-01T10:07:55.000Z",
+            },
+          } as unknown as OrchestrationV2Run;
+          runsByThread.set(
+            launched.threadId,
+            (runsByThread.get(launched.threadId) ?? []).map((r) =>
+              r.id === archiveRunId ? completedArchiveRun : r,
+            ),
+          );
+          yield* Deferred.succeed(waitDeferredByRunId.get(archiveRunId)!, completedArchiveRun);
+          const archivedCancelled = yield* workflows.watch.pipe(
+            Stream.mapEffect(() => workflows.get(runId)),
+            Stream.map((detail) =>
+              resolveDiscussionStageReviews(detail.steps).find(
+                (r) => r.reviewId === archiveStage.stageReviewId,
+              ),
+            ),
+            Stream.filter((found) => found?.status === "cancelled"),
+            Stream.runHead,
+          );
+          expect(Option.getOrNull(archivedCancelled)?.status).toBe("cancelled");
         }).pipe(Effect.provide(Layer.merge(engineLayer, mockThreads))),
       );
     }).pipe(Effect.provide(layerGitEnv)),

@@ -2761,21 +2761,44 @@ export async function executeDiscussionImplementationDispatch(
       };
     }
     const targetThreadId = launched.value.threadId;
+    const trimmedLinkError = launched.value.linkError?.trim() || undefined;
     deps.armLiveActivity(input.environmentId, titleSeed);
-    deps.rememberSource(input.environmentId, targetThreadId, {
-      environmentId: input.environmentId,
-      runId: input.runId,
-      projectId: input.projectId,
-      title: input.discussionTitle,
-      linking: true,
-    });
-    void deps.refreshWorkflowRun(input.environmentId, input.runId).finally(() => {
-      deps.markSourceLinked(input.environmentId, targetThreadId, input.runId);
-    });
+    if (trimmedLinkError === undefined) {
+      deps.rememberSource(input.environmentId, targetThreadId, {
+        environmentId: input.environmentId,
+        runId: input.runId,
+        projectId: input.projectId,
+        title: input.discussionTitle,
+        linking: true,
+      });
+      void deps.refreshWorkflowRun(input.environmentId, input.runId).finally(() => {
+        deps.markSourceLinked(input.environmentId, targetThreadId, input.runId);
+      });
+    } else {
+      deps.rememberSource(input.environmentId, targetThreadId, {
+        environmentId: input.environmentId,
+        runId: input.runId,
+        projectId: input.projectId,
+        title: input.discussionTitle,
+        linking: false,
+      });
+    }
+    const notice: DiscussionImplementationLaunchNotice | null =
+      trimmedLinkError !== undefined
+        ? {
+            tone: "warning",
+            message: input.resolve(
+              msg("Revisions were sent, but linking or auto-review did not complete."),
+            ),
+            description: trimmedLinkError,
+          }
+        : null;
     return {
       ok: true,
       threadId: targetThreadId,
       mode: "continue",
+      ...(trimmedLinkError !== undefined ? { linkError: trimmedLinkError } : {}),
+      ...(notice !== null ? { notice } : {}),
     };
   }
 

@@ -225,21 +225,130 @@ export function DiscussionTurnPromptRow(props: DiscussionTurnPromptRowProps) {
         props.processCollapsed ? "pb-1" : "border-b border-border-subtle pb-2.5",
       )}
     >
-      {/* User prompt stays a right-aligned bubble */}
-      <View className="mx-3 max-w-[90%] self-end gap-1.5 rounded-2xl bg-user-bubble px-3.5 py-2.5">
-        {visibilityBadge ? (
-          <Text className="font-t3-semibold text-3xs uppercase tracking-wide text-user-bubble-foreground-muted">
-            {visibilityBadge}
+      {/* Automated stage review renders as a system handoff card rather than a user bubble */}
+      {message.reviewTarget?.stageReviewId ? (
+        <View className="mx-3 gap-2 rounded-2xl border border-border bg-grouped-card px-3.5 py-3">
+          <View className="flex-row flex-wrap items-center gap-1.5">
+            <Text className="font-t3-semibold text-xs text-foreground">
+              {message.reviewTarget.stage
+                ? gt`Stage review · ${{ stage: message.reviewTarget.stage }}`
+                : gt`Stage review`}
+            </Text>
+            {message.reviewTarget.frozenBranch || message.reviewTarget.frozenTargetOid ? (
+              <Text className="font-mono text-3xs text-foreground-tertiary">
+                {[
+                  message.reviewTarget.frozenBranch,
+                  message.reviewTarget.frozenTargetOid?.slice(0, 7),
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </Text>
+            ) : null}
+          </View>
+          {message.reviewTarget.focus ? (
+            <Text className="text-xs text-foreground-secondary">
+              {gt`Review focus: ${{ focus: message.reviewTarget.focus }}`}
+            </Text>
+          ) : null}
+          {message.reviewTarget.report ? (
+            <View className="gap-1.5">
+              {message.reviewTarget.report.completed.length > 0 ? (
+                <View className="gap-0.5">
+                  <Text className="font-t3-medium text-3xs text-foreground-tertiary">
+                    <T>Completed</T>
+                  </Text>
+                  {(() => {
+                    const seen = new Map<string, number>();
+                    return message.reviewTarget.report.completed.map((line) => {
+                      const count = (seen.get(line) ?? 0) + 1;
+                      seen.set(line, count);
+                      return (
+                        <Text key={`c:${line}:${count}`} className="text-xs text-foreground">
+                          {`• ${line}`}
+                        </Text>
+                      );
+                    });
+                  })()}
+                </View>
+              ) : null}
+              {message.reviewTarget.report.verification.length > 0 ? (
+                <View className="gap-0.5">
+                  <Text className="font-t3-medium text-3xs text-foreground-tertiary">
+                    <T>Verification</T>
+                  </Text>
+                  {(() => {
+                    const seen = new Map<string, number>();
+                    return message.reviewTarget.report.verification.map((line) => {
+                      const count = (seen.get(line) ?? 0) + 1;
+                      seen.set(line, count);
+                      return (
+                        <Text
+                          key={`v:${line}:${count}`}
+                          className="text-xs text-foreground-secondary"
+                        >
+                          {`• ${line}`}
+                        </Text>
+                      );
+                    });
+                  })()}
+                </View>
+              ) : null}
+              {message.reviewTarget.report.deviations &&
+              message.reviewTarget.report.deviations.length > 0 ? (
+                <View className="gap-0.5">
+                  <Text className="font-t3-medium text-3xs text-warning-foreground">
+                    <T>Deviations</T>
+                  </Text>
+                  {(() => {
+                    const seen = new Map<string, number>();
+                    return message.reviewTarget.report.deviations.map((line) => {
+                      const count = (seen.get(line) ?? 0) + 1;
+                      seen.set(line, count);
+                      return (
+                        <Text
+                          key={`d:${line}:${count}`}
+                          className="text-xs text-foreground-secondary"
+                        >
+                          {`• ${line}`}
+                        </Text>
+                      );
+                    });
+                  })()}
+                </View>
+              ) : null}
+            </View>
+          ) : (
+            <SelectableMarkdownText
+              markdown={annotatedQuestion}
+              textStyle={markdownStyles.nativeTextStyle}
+              linkCustomization={mentionLinkCustomization}
+              onLinkPress={handlePromptLinkPress}
+            />
+          )}
+          <Text className="text-3xs text-foreground-tertiary">
+            {message.reviewTarget.frozenTargetOid != null ? (
+              <T>Untrusted implementation report · Frozen snapshot</T>
+            ) : (
+              <T>Untrusted implementation report</T>
+            )}
           </Text>
-        ) : null}
-        <SelectableMarkdownText
-          markdown={annotatedQuestion}
-          userMessage
-          textStyle={markdownStyles.nativeTextStyle}
-          linkCustomization={mentionLinkCustomization}
-          onLinkPress={handlePromptLinkPress}
-        />
-      </View>
+        </View>
+      ) : (
+        <View className="mx-3 max-w-[90%] self-end gap-1.5 rounded-2xl bg-user-bubble px-3.5 py-2.5">
+          {visibilityBadge ? (
+            <Text className="font-t3-semibold text-3xs uppercase tracking-wide text-user-bubble-foreground-muted">
+              {visibilityBadge}
+            </Text>
+          ) : null}
+          <SelectableMarkdownText
+            markdown={annotatedQuestion}
+            userMessage
+            textStyle={markdownStyles.nativeTextStyle}
+            linkCustomization={mentionLinkCustomization}
+            onLinkPress={handlePromptLinkPress}
+          />
+        </View>
+      )}
 
       {turnTimestampLabel ? (
         <Text className="self-end px-4 pt-1 text-3xs tabular-nums text-foreground-tertiary">

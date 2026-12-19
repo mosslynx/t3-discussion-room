@@ -246,6 +246,7 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
           resolvedDiscussionBackLink.detail.steps,
           threadStageReview.reviewTurn,
           threadStageReviewMemberCount,
+          threadStageReview.reviewId,
         )
       : null;
   const discussionIsEnded =

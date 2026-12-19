@@ -4,7 +4,14 @@ import {
   type DiscussionLinkableImplementation,
   type DiscussionMemberMemoryEligibility,
 } from "@t3tools/client-runtime/discussion";
-import type { DiscussionInput, ModelSelection, ServerConfig, ThreadId } from "@t3tools/contracts";
+import {
+  DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS,
+  type DiscussionStageReviewFollowUps,
+  type DiscussionInput,
+  type ModelSelection,
+  type ServerConfig,
+  type ThreadId,
+} from "@t3tools/contracts";
 import * as Haptics from "expo-haptics";
 import { useGT } from "gt-react-native";
 import { Pressable, ScrollView, View } from "react-native";
@@ -42,14 +49,14 @@ export interface DiscussionImplementDraft {
   readonly stageReviewEnabled: boolean;
   readonly stageName: string;
   readonly stageFocus: string;
-  readonly stageFollowUps: number;
+  readonly stageFollowUps: DiscussionStageReviewFollowUps;
   readonly resolveStageReviewId: string | null;
   readonly brief: string;
   readonly briefEditedByUser: boolean;
   readonly briefIncludesSummarySeed: boolean;
 }
 
-const STAGE_REVIEW_FOLLOW_UP_PRESETS = [0, 2, 4] as const;
+const STAGE_REVIEW_FOLLOW_UP_PRESETS = DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS;
 
 export interface DiscussionImplementSheetProps {
   readonly draft: DiscussionImplementDraft;
@@ -206,12 +213,12 @@ export function DiscussionImplementSheet(props: DiscussionImplementSheetProps) {
       : activeModelSelection !== null);
 
   const submitLabel =
-    effectiveMode === "continue"
-      ? selectedContinueTarget?.isRunning
-        ? gt`Queue revisions`
-        : gt`Send revisions`
-      : props.isLinkRetryReady === true
-        ? gt`Retry`
+    props.isLinkRetryReady === true
+      ? gt`Retry`
+      : effectiveMode === "continue"
+        ? selectedContinueTarget?.isRunning
+          ? gt`Queue revisions`
+          : gt`Send revisions`
         : effectiveUseSwarm
           ? gt`Implement with /swarm`
           : gt`Start implementation`;

@@ -9,9 +9,10 @@ import {
   discussionMessageStep,
   discussionScope,
   discussionSummaryStep,
+  indexDiscussionStageReviewsByTurn,
+  isDiscussionValidReplyText,
   resolveDiscussionReviewSnapshot,
   resolveDiscussionRoster,
-  resolveDiscussionStageReviewByTurn,
   type EnvironmentId,
   type ModelSelection,
   type ProviderInstanceId,
@@ -628,7 +629,11 @@ function DiscussionStageHandoffCard({
 
       <div className="flex items-center justify-between gap-2 border-t border-border/40 bg-muted/15 px-3.5 py-1.5 text-2xs text-muted-foreground">
         <span>
-          <T>Untrusted implementation report · Frozen snapshot</T>
+          {reviewTarget.frozenTargetOid != null ? (
+            <T>Untrusted implementation report · Frozen snapshot</T>
+          ) : (
+            <T>Untrusted implementation report</T>
+          )}
         </span>
       </div>
     </section>
@@ -637,14 +642,16 @@ function DiscussionStageHandoffCard({
 
 function DiscussionStageReviewConfirmationBar({
   stageReview,
-  summaryMarkdown,
+  revisionDraftMarkdown,
+  hasSummary,
   busy,
   onEditRevisions,
   onAccept,
   onCancel,
 }: {
   readonly stageReview: DiscussionStageReviewRecord;
-  readonly summaryMarkdown: string | null;
+  readonly revisionDraftMarkdown: string | null;
+  readonly hasSummary: boolean;
   readonly busy: boolean;
   readonly onEditRevisions?:
     | ((review: DiscussionStageReviewRecord, summaryMarkdown?: string | null) => void)
@@ -678,9 +685,14 @@ function DiscussionStageReviewConfirmationBar({
                   New turns ran on the implementation thread after this snapshot was frozen. Check
                   the latest changes before sending revisions.
                 </T>
-              ) : (
+              ) : hasSummary ? (
                 <T>
                   Review the summary above, then edit and send revisions back to implementation or
+                  accept this stage.
+                </T>
+              ) : (
+                <T>
+                  Review the replies above, then edit and send revisions back to implementation or
                   accept this stage.
                 </T>
               )}
@@ -693,7 +705,7 @@ function DiscussionStageReviewConfirmationBar({
               size="xs"
               variant="default"
               disabled={busy}
-              onClick={() => onEditRevisions(stageReview, summaryMarkdown)}
+              onClick={() => onEditRevisions(stageReview, revisionDraftMarkdown)}
             >
               <PlayIcon aria-hidden />
               <T>Edit & send revisions…</T>
@@ -1074,6 +1086,7 @@ export function DiscussionMessages({
   const collapseAnchorFrameRef = useRef<number | null>(null);
 
   const activeScope = audience === null ? "public" : [...audience].sort((a, b) => a - b).join(",");
+  const stageReviewsByTurn = indexDiscussionStageReviewsByTurn(data.steps);
   const jumpTargetScope = jumpRequest
     ? jumpRequest.target.audience === null
       ? "public"
@@ -2051,8 +2064,14 @@ export function DiscussionMessages({
                     summaryInfo.status !== "running";
                   const isPublicTurn = isDiscussionPublicTurn(message, members.length);
                   const turnReviewSnapshot = resolveDiscussionReviewSnapshot(data.steps, turn);
+                  const messageStageReviewId = message.reviewTarget?.stageReviewId ?? null;
                   const turnStageReview =
-                    audience === null ? resolveDiscussionStageReviewByTurn(data.steps, turn) : null;
+                    audience === null && messageStageReviewId !== null
+                      ? (stageReviewsByTurn
+                          .get(turn)
+                          ?.findLast((candidate) => candidate.reviewId === messageStageReviewId) ??
+                        null)
+                      : null;
                   const hasAwaitingStageConfirmation =
                     turnStageReview !== null && turnStageReview.status === "awaiting_confirmation";
                   const showImplementFallbackAction =
@@ -2068,6 +2087,22 @@ export function DiscussionMessages({
                   const turnSummaryMarkdown = summaryInfo.summary
                     ? discussionSummaryMarkdown(summaryInfo.summary)
                     : null;
+                  const fallbackStageRevisionNotes =
+                    turnStageReview !== null && !turnSummaryMarkdown
+                      ? (() => {
+                          const notes = completedReplies
+                            .filter(
+                              (entry) =>
+                                entry.step !== undefined &&
+                                isDiscussionValidReplyText(entry.step.result),
+                            )
+                            .map((entry) => {
+                              const text = (entry.step!.result as string).trim();
+                              return `**${entry.name}**\n${text}`;
+                            });
+                          return notes.length > 0 ? notes.join("\n\n") : null;
+                        })()
+                      : null;
                   const stageReviewConfirmationRow =
                     turnStageReview !== null ? (
                       <div
@@ -2079,7 +2114,8 @@ export function DiscussionMessages({
                       >
                         <DiscussionStageReviewConfirmationBar
                           stageReview={turnStageReview}
-                          summaryMarkdown={turnSummaryMarkdown}
+                          revisionDraftMarkdown={turnSummaryMarkdown ?? fallbackStageRevisionNotes}
+                          hasSummary={Boolean(turnSummaryMarkdown)}
                           busy={mutatingStageReviewId === turnStageReview.reviewId}
                           onEditRevisions={onEditStageRevisions}
                           onAccept={onAcceptStageReview}

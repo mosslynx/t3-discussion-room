@@ -31,6 +31,7 @@ import * as Stream from "effect/Stream";
 import { DurableDeferred, WorkflowEngine } from "effect/workflow";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import {
+  type ChatAttachment,
   DEFAULT_WORKFLOW_SKIPPED_RUNS_KEPT,
   DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
   DISCUSSION_WORKFLOW,
@@ -48,20 +49,25 @@ import {
   type DiscussionParticipant,
   type DiscussionReviewTarget,
   DiscussionStageReport,
-  type DiscussionStageReviewRecord,
+  DiscussionStageReviewRecord,
+  DiscussionStageReviewRequest,
   discussionStageReviewStep,
   discussionSummaryConfigStep,
   discussionSummaryStep,
   isDiscussionArchived,
   isDiscussionStageReviewActive,
+  isDiscussionValidReplyText,
   nextDiscussionImplementationSeq,
   nextDiscussionStageReviewSeq,
   resolveDiscussionImplementations,
   resolveDiscussionRoster,
   resolveDiscussionStageReviews,
+  type MessageId,
+  type ProjectId,
   type PullRequestListCursors,
+  type RunId,
   type RuntimeMode,
-  type ThreadId,
+  ThreadId,
   type WorkflowRunProgress,
   type WorkflowRunsUpdate,
   workflowQuestionKey,
@@ -79,6 +85,7 @@ import * as TaskFolders from "../workspace/TaskFolders.ts";
 import {
   DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX,
   DiscussionImplementationError,
+  discussionImplementationDerivedIds,
   inferInheritanceModeFromProjection,
   launchDiscussionImplementation,
   resolveDiscussionPublicTitle,
@@ -87,9 +94,10 @@ import {
 import { discussionMessageProblem, discussionStopKey } from "./discussionMessage.ts";
 import {
   buildStageReviewServerQuestion,
+  checkNewerImplementationRun,
   cleanupPendingStageReviewAttachments,
+  deleteStageReviewSnapshotRef,
   freezeDiscussionStageReviewSnapshot,
-  hasNewerImplementationRun,
   nowIsoTimestamp,
 } from "./discussionStageReview.ts";
 import {
@@ -154,6 +162,31 @@ const STAGE_REVIEW_RECOVERY_EVERY = Duration.seconds(5);
 const STAGE_REVIEW_WAIT_SLICE_MS = 30_000;
 const STAGE_REVIEW_SEND_RETRY_EVERY = Duration.seconds(2);
 const STAGE_REVIEW_SEND_MAX_RETRIES = 150;
+const DISCUSSION_STAGE_REVIEW_INTENT_KEY_PREFIX = "discussion-stage-review-intent:";
+
+const StageReviewLaunchIntent = Schema.Struct({
+  runId: Schema.String,
+  idempotencyKey: Schema.String,
+  discussionExecutionId: Schema.String,
+  expectedThreadId: ThreadId,
+  continueThreadId: Schema.optionalKey(ThreadId),
+  messageId: Schema.String,
+  turn: Schema.Number,
+  label: Schema.optionalKey(Schema.String),
+  member: Schema.optionalKey(Schema.Number),
+  stageReviewId: Schema.optionalKey(Schema.String),
+  stageReview: Schema.optionalKey(DiscussionStageReviewRequest),
+  resolveStageReviewId: Schema.optionalKey(Schema.String),
+  createdAt: Schema.String,
+});
+type StageReviewLaunchIntent = typeof StageReviewLaunchIntent.Type;
+const decodeStageReviewLaunchIntent = Schema.decodeUnknownOption(
+  Schema.fromJsonString(StageReviewLaunchIntent),
+);
+const encodeStageReviewRecord = Schema.encodeSync(Schema.toCodecJson(DiscussionStageReviewRecord));
+const encodeStageReviewLaunchIntent = Schema.encodeSync(
+  Schema.toCodecJson(StageReviewLaunchIntent),
+);
 // A remote peer may need time both to answer its probe and to start an MCP session.
 const STOP_TIMEOUT = Duration.seconds(30);
 const STOP_CONCURRENCY = 4;
@@ -295,6 +328,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   const discussionImplLaunches = yield* KeyedLock.make<string>();
   const stageReviewArmLocks = yield* KeyedLock.make<string>();
   const stageReviewWatchers = new Map<string, Fiber.Fiber<void>>();
+  const activeLaunchIntents = new Set<string>();
   const agents = yield* WorkflowAgents;
   const stopTurn = plain(agents.interrupt);
   const random = yield* SecureRandom.SecureRandom;
@@ -1635,7 +1669,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     const turn = nextDiscussionTurn(before);
     const wait = discussionMessageStep(turn);
     const pending = yield* store.mailNext([{ runId, wait }]);
-    if (pending) yield* store.mailDelete(pending.signalId);
+    if (pending) {
+      yield* cancelStageReviewForMailLocked(runId, pending, "Queued stage review was cancelled.");
+      yield* store.mailDelete(pending.signalId);
+    }
     // deliverEarly can claim the queued message before mailNext sees it.
     const steps = yield* store.steps(runId);
     const next = nextDiscussionTurn(steps);
@@ -1870,10 +1907,15 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     };
     if (
       !serverAuthored &&
-      (stamped.reviewTarget?.stageReviewId !== undefined ||
-        stamped.reviewTarget?.frozenTargetOid !== undefined ||
-        stamped.reviewTarget?.frozenSnapshotRef !== undefined ||
-        stamped.reviewTarget?.report !== undefined)
+      stamped.reviewTarget !== undefined &&
+      (stamped.reviewTarget.stageReviewId !== undefined ||
+        stamped.reviewTarget.stage !== undefined ||
+        stamped.reviewTarget.focus !== undefined ||
+        stamped.reviewTarget.frozenTargetOid !== undefined ||
+        stamped.reviewTarget.frozenSnapshotRef !== undefined ||
+        stamped.reviewTarget.frozenBranch !== undefined ||
+        stamped.reviewTarget.frozenDirty !== undefined ||
+        stamped.reviewTarget.report !== undefined)
     ) {
       return yield* new WorkflowInputError({
         problem: "Stage review metadata is managed by the server.",
@@ -1944,7 +1986,14 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           ),
         }
       : stamped;
-    if (pending) yield* store.mailDelete(pending.signalId);
+    if (pending) {
+      yield* cancelStageReviewForMailLocked(
+        runId,
+        pending,
+        "Queued stage review was replaced by another message.",
+      );
+      yield* store.mailDelete(pending.signalId);
+    }
     if (!waiting && interrupt) yield* stopDiscussionTurn(runId, turn - 1, true);
     // A discussion wait is unique per turn. Its durable mail bridges the last reply and wait opening.
     const delivered = yield* signalWait(
@@ -1993,6 +2042,82 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
         })),
     );
+  const stageReviewSignalId = (reviewId: string, turn: number) =>
+    `stage-review:${reviewId}:t${turn}`;
+  const isStageReviewSignalId = (signalId: string, reviewId: string) =>
+    signalId === `stage-review:${reviewId}` || signalId.startsWith(`stage-review:${reviewId}:t`);
+  const stageReviewIdFromMail = (
+    pending: { readonly signalId: string; readonly valueJson: string } | undefined,
+  ): string | null => {
+    if (!pending) return null;
+    const decoded = decodeDiscussionMessage(pending.valueJson);
+    if (Option.isSome(decoded) && decoded.value.reviewTarget?.stageReviewId !== undefined) {
+      return decoded.value.reviewTarget.stageReviewId;
+    }
+    const match = /^stage-review:(.+?)(?::t\d+)?$/.exec(pending.signalId);
+    return match ? match[1]! : null;
+  };
+  const findConsumedStageReviewTurn = (
+    steps: ReadonlyArray<WorkflowStore.StepRow>,
+    reviewId: string,
+  ): { readonly turn: number; readonly message: DiscussionMessage } | null => {
+    for (const step of steps) {
+      if (step.status !== "completed" || !step.result_json) continue;
+      const match = /^message-(\d+)$/.exec(step.name);
+      if (!match) continue;
+      const decoded = decodeDiscussionMessage(step.result_json);
+      if (Option.isSome(decoded) && decoded.value.reviewTarget?.stageReviewId === reviewId) {
+        return { turn: Number(match[1]), message: decoded.value };
+      }
+    }
+    return null;
+  };
+  const turnBelongsToStageReview = (
+    steps: ReadonlyArray<WorkflowStore.StepRow>,
+    turn: number,
+    reviewId: string,
+  ): boolean => {
+    const messageStep = steps.find((step) => step.name === discussionMessageStep(turn));
+    if (!messageStep?.result_json) return false;
+    const decoded = decodeDiscussionMessage(messageStep.result_json);
+    return Option.isSome(decoded) && decoded.value.reviewTarget?.stageReviewId === reviewId;
+  };
+  const readLaunchIntents = (prefix: string) =>
+    keyValues.list(prefix).pipe(
+      Effect.provideService(SqlClient.SafeIntegers, false),
+      Effect.map((rows) =>
+        rows.flatMap((row) => {
+          const decoded = decodeStageReviewLaunchIntent(row.valueJson);
+          return Option.isSome(decoded) ? [{ key: row.key, intent: decoded.value }] : [];
+        }),
+      ),
+    );
+  const inspectImplementationThreadAvailability = Effect.fn(
+    "WorkflowEngine.inspectImplementationThreadAvailability",
+  )(function* (
+    threadId: ThreadId,
+  ): Effect.fn.Return<
+    | { readonly state: "available"; readonly projectId: ProjectId }
+    | { readonly state: "archived_or_deleted" }
+    | { readonly state: "transient_error" }
+  > {
+    if (Option.isNone(threadManagement)) {
+      return { state: "transient_error" as const };
+    }
+    const res = yield* Effect.result(
+      threadManagement.value
+        .getThreadShell(threadId)
+        .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+    );
+    if (Result.isFailure(res)) {
+      return { state: "transient_error" as const };
+    }
+    const shell = res.success;
+    if (shell === null || shell.archivedAt !== null || shell.deletedAt !== null) {
+      return { state: "archived_or_deleted" as const };
+    }
+    return { state: "available" as const, projectId: shell.projectId };
+  });
   const stageReviewWatcherKey = (runId: string, reviewId: string) => `${runId}/${reviewId}`;
   const interruptStageReviewWatchers = Effect.fn("WorkflowEngine.interruptStageReviewWatchers")(
     function* (runId: string, reviewId?: string) {
@@ -2019,8 +2144,32 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     if ((yield* store.run(runId)) === undefined) return;
     const steps = yield* store.steps(runId);
     const seq = nextDiscussionStageReviewSeq(steps);
-    yield* store.recordDiscussionChange(runId, discussionStageReviewStep(seq), record);
+    yield* store.recordDiscussionChange(
+      runId,
+      discussionStageReviewStep(seq),
+      encodeStageReviewRecord(record),
+    );
   });
+  const cancelStageReviewForMailLocked = Effect.fn("WorkflowEngine.cancelStageReviewForMailLocked")(
+    function* (
+      runId: string,
+      pending: { readonly signalId: string; readonly valueJson: string },
+      reason: string,
+    ) {
+      const targetReviewId = stageReviewIdFromMail(pending);
+      if (targetReviewId === null) return;
+      const steps = yield* store.steps(runId);
+      const existing = stageReviewsOf(steps).find((item) => item.reviewId === targetReviewId);
+      if (!existing || (existing.status !== "armed" && existing.status !== "reviewing")) return;
+      yield* recordStageReviewLocked(runId, {
+        ...existing,
+        status: "cancelled",
+        reason,
+        updatedAt: yield* nowIsoTimestamp,
+      });
+      yield* interruptStageReviewWatchers(runId, existing.reviewId);
+    },
+  );
   const cancelActiveStageReviewsLocked = Effect.fn("WorkflowEngine.cancelActiveStageReviewsLocked")(
     function* (
       runId: string,
@@ -2035,12 +2184,24 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       if (active.length === 0) return;
       const now = yield* nowIsoTimestamp;
       for (const item of active) {
-        if (item.status === "reviewing" && item.reviewTurn !== undefined) {
+        const candidateTurn = item.reviewTurn ?? item.preparedTurn;
+        if (candidateTurn !== undefined) {
           const pending = yield* store.mailNext([
-            { runId, wait: discussionMessageStep(item.reviewTurn) },
+            { runId, wait: discussionMessageStep(candidateTurn) },
           ]);
-          if (pending?.signalId === `stage-review:${item.reviewId}`) {
+          if (
+            pending &&
+            (isStageReviewSignalId(pending.signalId, item.reviewId) ||
+              stageReviewIdFromMail(pending) === item.reviewId)
+          ) {
             yield* store.mailDelete(pending.signalId);
+          }
+          if (
+            item.status === "reviewing" &&
+            item.reviewTurn !== undefined &&
+            turnBelongsToStageReview(steps, item.reviewTurn, item.reviewId)
+          ) {
+            yield* stopDiscussionTurn(runId, item.reviewTurn, true);
           }
         }
         yield* recordStageReviewLocked(runId, {
@@ -2089,6 +2250,53 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   };
   const reconcileReviewingStageReview = Effect.fn("WorkflowEngine.reconcileReviewingStageReview")(
     function* (runId: string, reviewId: string): Effect.fn.Return<"pending" | "done"> {
+      const precheck = yield* discussionUpdates.withLock(
+        runId,
+        Effect.gen(function* () {
+          const steps = yield* store.steps(runId);
+          const record = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
+          if (!record || record.status !== "reviewing" || record.reviewTurn === undefined) {
+            return null;
+          }
+          return record;
+        }),
+      );
+      if (precheck === null) return "done" as const;
+
+      const threadAvailability = yield* inspectImplementationThreadAvailability(precheck.threadId);
+      if (threadAvailability.state === "archived_or_deleted") {
+        yield* discussionUpdates.withLock(
+          runId,
+          Effect.gen(function* () {
+            const steps = yield* store.steps(runId);
+            const current = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
+            if (!current || current.status !== "reviewing") return;
+            if (current.reviewTurn !== undefined) {
+              const pending = yield* store.mailNext([
+                { runId, wait: discussionMessageStep(current.reviewTurn) },
+              ]);
+              if (
+                pending &&
+                (isStageReviewSignalId(pending.signalId, reviewId) ||
+                  stageReviewIdFromMail(pending) === reviewId)
+              ) {
+                yield* store.mailDelete(pending.signalId);
+              }
+              if (turnBelongsToStageReview(steps, current.reviewTurn, reviewId)) {
+                yield* stopDiscussionTurn(runId, current.reviewTurn, true).pipe(Effect.ignore);
+              }
+            }
+            yield* recordStageReviewLocked(runId, {
+              ...current,
+              status: "cancelled",
+              reason: "Implementation thread was deleted or archived.",
+              updatedAt: yield* nowIsoTimestamp,
+            });
+          }),
+        );
+        return "done" as const;
+      }
+
       const inspection = yield* discussionUpdates.withLock(
         runId,
         Effect.gen(function* () {
@@ -2114,9 +2322,28 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             return { state: "done" as const };
           }
           const reviewTurn = record.reviewTurn;
+          const reviewMessageStep = steps.find(
+            (step) =>
+              step.name === discussionMessageStep(reviewTurn) &&
+              step.status === "completed" &&
+              step.result_json !== null,
+          );
+          if (reviewMessageStep !== undefined) {
+            if (!turnBelongsToStageReview(steps, reviewTurn, reviewId)) {
+              yield* recordStageReviewLocked(runId, {
+                ...record,
+                status: "cancelled",
+                reason: "Queued stage review was replaced by another message.",
+                updatedAt: yield* nowIsoTimestamp,
+              });
+              return { state: "done" as const };
+            }
+          }
           const nextMessageName = discussionMessageStep(reviewTurn + 1);
           const replyPrefix = `reply-${reviewTurn}-`;
+          const ownedTurn = turnBelongsToStageReview(steps, reviewTurn, reviewId);
           const sealed =
+            ownedTurn &&
             steps.some((step) => step.name === nextMessageName) &&
             !steps.some((step) => step.name.startsWith(replyPrefix) && step.status === "running") &&
             !steps.some(
@@ -2124,15 +2351,18 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 step.name === discussionSummaryStep(reviewTurn) && step.status === "running",
             );
           if (!sealed) {
-            const signalId = `stage-review:${reviewId}`;
-            const reviewMessageExists = steps.some(
-              (step) => step.name === discussionMessageStep(reviewTurn),
-            );
-            const seen = yield* store.signalSeen(signalId);
+            const legacySignalId = `stage-review:${reviewId}`;
+            const turnSignalId = stageReviewSignalId(reviewId, reviewTurn);
+            const seen =
+              (yield* store.signalSeen(turnSignalId)) || (yield* store.signalSeen(legacySignalId));
             const buffered = yield* store.mailNext([
               { runId, wait: discussionMessageStep(reviewTurn) },
             ]);
-            if (!reviewMessageExists && !seen && buffered?.signalId !== signalId) {
+            const mailMatches =
+              buffered !== undefined &&
+              (isStageReviewSignalId(buffered.signalId, reviewId) ||
+                stageReviewIdFromMail(buffered) === reviewId);
+            if (reviewMessageStep === undefined && !seen && !mailMatches) {
               yield* recordStageReviewLocked(runId, {
                 ...record,
                 status: "cancelled",
@@ -2152,14 +2382,18 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             });
             return { state: "done" as const };
           }
-          const hasCompletedReply = steps.some(
-            (step) => step.name.startsWith(replyPrefix) && step.status === "completed",
+          const hasValidReply = steps.some(
+            (step) =>
+              step.name.startsWith(replyPrefix) &&
+              step.status === "completed" &&
+              step.result_json !== null &&
+              isDiscussionValidReplyText(WorkflowStore.jsonValue(step.result_json)),
           );
-          if (!hasCompletedReply) {
+          if (!hasValidReply) {
             yield* recordStageReviewLocked(runId, {
               ...record,
               status: "failed",
-              reason: "No discussion member completed a review reply for this stage.",
+              reason: "No discussion member completed a valid review reply for this stage.",
               updatedAt: yield* nowIsoTimestamp,
             });
             return { state: "done" as const };
@@ -2168,15 +2402,43 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         }),
       );
       if (inspection.state !== "ready") return inspection.state;
-      const anchorRunId = inspection.record.settledRunId ?? inspection.record.implementationRunId;
-      const stale =
-        anchorRunId !== undefined && Option.isSome(threadManagement)
-          ? yield* hasNewerImplementationRun(
-              threadManagement.value,
-              inspection.record.threadId,
-              anchorRunId,
-            )
-          : false;
+      let stale = inspection.record.stale === true;
+      if (
+        !stale &&
+        (inspection.record.settledRunId !== undefined ||
+          inspection.record.implementationRunId !== undefined) &&
+        Option.isSome(threadManagement)
+      ) {
+        const checked = yield* checkNewerImplementationRun(
+          threadManagement.value,
+          inspection.record.threadId,
+          {
+            implementationRunId: inspection.record.implementationRunId,
+            settledRunId: inspection.record.settledRunId,
+          },
+        );
+        if (checked === "transient_error") {
+          return "pending" as const;
+        }
+        if (checked === "thread_gone") {
+          yield* discussionUpdates.withLock(
+            runId,
+            Effect.gen(function* () {
+              const steps = yield* store.steps(runId);
+              const current = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
+              if (!current || current.status !== "reviewing") return;
+              yield* recordStageReviewLocked(runId, {
+                ...current,
+                status: "cancelled",
+                reason: "Implementation thread was deleted.",
+                updatedAt: yield* nowIsoTimestamp,
+              });
+            }),
+          );
+          return "done" as const;
+        }
+        stale = checked === "newer";
+      }
       yield* discussionUpdates.withLock(
         runId,
         Effect.gen(function* () {
@@ -2186,12 +2448,91 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           yield* recordStageReviewLocked(runId, {
             ...current,
             status: "awaiting_confirmation",
-            stale,
+            stale: current.stale === true || stale,
             updatedAt: yield* nowIsoTimestamp,
           });
         }),
       );
       return "done" as const;
+    },
+  );
+  const reconcileAwaitingStageReview = Effect.fn("WorkflowEngine.reconcileAwaitingStageReview")(
+    function* (runId: string, reviewId: string): Effect.fn.Return<void> {
+      const record = yield* discussionUpdates.withLock(
+        runId,
+        Effect.gen(function* () {
+          const row = yield* store.run(runId);
+          if (row === undefined || row.ended_at !== null) return null;
+          const steps = yield* store.steps(runId);
+          const found = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
+          if (!found || found.status !== "awaiting_confirmation") return null;
+          return found;
+        }),
+      );
+      if (record === null) return;
+      const availability = yield* inspectImplementationThreadAvailability(record.threadId);
+      if (availability.state === "archived_or_deleted") {
+        yield* discussionUpdates.withLock(
+          runId,
+          Effect.gen(function* () {
+            const steps = yield* store.steps(runId);
+            const current = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
+            if (!current || current.status !== "awaiting_confirmation") return;
+            yield* recordStageReviewLocked(runId, {
+              ...current,
+              status: "cancelled",
+              reason: "Implementation thread was deleted or archived.",
+              updatedAt: yield* nowIsoTimestamp,
+            });
+          }),
+        );
+        return;
+      }
+      if (
+        record.stale === true ||
+        Option.isNone(threadManagement) ||
+        (record.implementationRunId === undefined && record.settledRunId === undefined)
+      ) {
+        return;
+      }
+      const checked = yield* checkNewerImplementationRun(threadManagement.value, record.threadId, {
+        implementationRunId: record.implementationRunId,
+        settledRunId: record.settledRunId,
+      });
+      if (checked === "thread_gone") {
+        yield* discussionUpdates.withLock(
+          runId,
+          Effect.gen(function* () {
+            const steps = yield* store.steps(runId);
+            const current = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
+            if (!current || current.status !== "awaiting_confirmation") return;
+            yield* recordStageReviewLocked(runId, {
+              ...current,
+              status: "cancelled",
+              reason: "Implementation thread was deleted.",
+              updatedAt: yield* nowIsoTimestamp,
+            });
+          }),
+        );
+        return;
+      }
+      if (checked === "newer") {
+        yield* discussionUpdates.withLock(
+          runId,
+          Effect.gen(function* () {
+            const steps = yield* store.steps(runId);
+            const current = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
+            if (!current || current.status !== "awaiting_confirmation" || current.stale === true) {
+              return;
+            }
+            yield* recordStageReviewLocked(runId, {
+              ...current,
+              stale: true,
+              updatedAt: yield* nowIsoTimestamp,
+            });
+          }),
+        );
+      }
     },
   );
   const watchStageReview = Effect.fn("WorkflowEngine.watchStageReview")(function* (
@@ -2278,265 +2619,460 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           yield* failArmed("Implementation run could not be tracked.");
           return;
         }
-        const implShell = yield* threadManagement.value.getThreadShell(record.threadId).pipe(
-          Effect.provideService(SqlClient.SafeIntegers, false),
-          Effect.orElseSucceed(() => null),
-        );
-        if (implShell === null || implShell.archivedAt !== null) {
-          yield* failArmed("Implementation thread was deleted or archived.", "cancelled");
-          return;
-        }
-        const waitedResult = yield* Effect.result(
-          threadManagement.value
-            .waitForThread({
-              projectId: implShell.projectId,
-              threadId: record.threadId,
-              runId: record.implementationRunId,
-              timeoutMs: STAGE_REVIEW_WAIT_SLICE_MS,
-              untilDelegatedWorkSettled: true,
-            })
-            .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
-        );
-        if (Result.isFailure(waitedResult)) {
-          const failure = waitedResult.failure;
-          if (
-            failure._tag === "ThreadManagementThreadNotFoundError" ||
-            failure._tag === "ThreadManagementRunNotFoundError"
-          ) {
-            yield* failArmed("Implementation thread or run is no longer available.", "cancelled");
+
+        // Crash recovery: if a frozen snapshot was already persisted before delivery, never re-freeze live disk.
+        let preparedPayload: {
+          readonly settledRunId: RunId;
+          readonly targetOid: string | null;
+          readonly snapshotRef: string | null;
+          readonly branch: string | null;
+          readonly dirty: boolean;
+          readonly alreadyStale: boolean;
+          readonly report: DiscussionStageReport;
+          readonly attachments: ReadonlyArray<ChatAttachment>;
+          readonly implCwd: string | null;
+          readonly fromPersistedRecovery: boolean;
+        };
+
+        if (record.preparedTurn !== undefined && record.report !== undefined) {
+          preparedPayload = {
+            settledRunId: record.settledRunId ?? record.implementationRunId,
+            targetOid: record.snapshotOid ?? null,
+            snapshotRef: record.snapshotRef ?? null,
+            branch: record.preparedBranch ?? null,
+            dirty: record.preparedDirty === true,
+            alreadyStale: record.stale === true,
+            report: record.report,
+            attachments: record.preparedAttachments ?? [],
+            implCwd: null,
+            fromPersistedRecovery: true,
+          };
+        } else {
+          const availability = yield* inspectImplementationThreadAvailability(record.threadId);
+          if (availability.state === "archived_or_deleted") {
+            yield* failArmed("Implementation thread was deleted or archived.", "cancelled");
             return;
           }
-          yield* Effect.logWarning("Stage review wait transient error", {
-            runId,
-            reviewId,
-            error: failure,
-          });
-          yield* Effect.sleep(STAGE_REVIEW_RECOVERY_EVERY);
-          continue;
-        }
-        const waited = waitedResult.success;
-        if (waited.timedOut || waited.run === null) continue;
-
-        const finalRun = waited.resultRun ?? waited.run;
-        if (waited.run.status !== "completed" || finalRun.status !== "completed") {
-          const endedStatus = finalRun.status !== "completed" ? finalRun.status : waited.run.status;
-          const message =
-            endedStatus === "interrupted" || endedStatus === "cancelled"
-              ? "Implementation stopped before submitting a stage report. You can still review the changes manually."
-              : `Implementation ended with status "${endedStatus}" before submitting a stage report. You can still review the changes manually.`;
-          yield* failArmed(message);
-          return;
-        }
-
-        const rawOutput = waited.run.output?.value ?? finalRun.output?.value;
-        const decodedReport = decodeStageReport(rawOutput);
-        if (Option.isNone(decodedReport)) {
-          yield* failArmed(
-            "Implementation finished without submitting a structured stage report. You can still review the changes manually.",
-          );
-          return;
-        }
-
-        const beforeFreeze = yield* readArmedContext;
-        if (
-          beforeFreeze === null ||
-          "archived" in beforeFreeze ||
-          "staleExecution" in beforeFreeze ||
-          "unlinked" in beforeFreeze
-        ) {
-          return;
-        }
-        const frozen = yield* freezeDiscussionStageReviewSnapshot({
-          runId,
-          reviewId,
-          discussionProject: beforeFreeze.discussion.project,
-          threadId: record.threadId,
-          report: decodedReport.value,
-        }).pipe(provideDiscussionImplServices);
-        if (!frozen.ok) {
-          yield* failArmed(frozen.reason);
-          return;
-        }
-
-        let dispatched = false;
-        for (let attempt = 0; attempt < STAGE_REVIEW_SEND_MAX_RETRIES; attempt += 1) {
-          const outcome = yield* discussionUpdates.withLock(
-            runId,
-            Effect.gen(function* () {
-              const row = yield* store.run(runId);
-              if (row === undefined || row.ended_at !== null || isDiscussionArchived(toRun(row))) {
-                return "abort" as const;
-              }
-              const steps = yield* store.steps(runId);
-              const current = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
-              if (!current || current.status !== "armed") return "abort" as const;
-              const executionId = yield* store.discussionExecutionId(runId);
-              if (
-                current.discussionExecutionId !== undefined &&
-                executionId !== current.discussionExecutionId
-              ) {
-                yield* recordStageReviewLocked(runId, {
-                  ...current,
-                  status: "cancelled",
-                  reason: "Discussion was reopened.",
-                  updatedAt: yield* nowIsoTimestamp,
-                });
-                return "abort" as const;
-              }
-              const linked = resolveDiscussionImplementations(
-                steps
-                  .filter((step) => step.name.startsWith("impl-"))
-                  .map(({ name, status, result_json }) => ({
-                    name,
-                    status,
-                    result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
-                  })),
-              );
-              const link = linked.findLast((item) => item.threadId === current.threadId);
-              if (link === undefined) {
-                yield* recordStageReviewLocked(runId, {
-                  ...current,
-                  status: "cancelled",
-                  reason: "Implementation thread was unlinked.",
-                  updatedAt: yield* nowIsoTimestamp,
-                });
-                return "abort" as const;
-              }
-              if (row.status === "paused") {
-                yield* recordStageReviewLocked(runId, {
-                  ...current,
-                  status: "failed",
-                  reason: "Discussion is paused; resume it and trigger review manually.",
-                  updatedAt: yield* nowIsoTimestamp,
-                });
-                return "abort" as const;
-              }
-              const discussion =
-                row.input_json !== null
-                  ? decodeDiscussion(WorkflowStore.jsonValue(row.input_json))
-                  : Option.none();
-              if (Option.isNone(discussion) || discussion.value.mode !== "chat") {
-                return "abort" as const;
-              }
-              const turn = nextDiscussionTurn(steps);
-              const signalId = `stage-review:${reviewId}`;
-              const address = { runId, wait: discussionMessageStep(turn) };
-              const pending = yield* store.mailNext([address]);
-              if (pending !== undefined && pending.signalId !== signalId) {
-                return "retry" as const;
-              }
-              const waiting = yield* store.waitAt(address);
-              if (!waiting && !(yield* store.discussionCanQueue(runId, turn))) {
-                return "retry" as const;
-              }
-              const roster = discussionRoster(discussion.value, steps);
-              const activeMembers = roster.activeMembers;
-              if (activeMembers.length === 0) {
-                yield* recordStageReviewLocked(runId, {
-                  ...current,
-                  status: "failed",
-                  reason: "Discussion has no active members available to review.",
-                  updatedAt: yield* nowIsoTimestamp,
-                });
-                return "abort" as const;
-              }
-              const { models, runtimeMode } = latestDiscussionMessageDefaults(
-                discussion.value,
-                steps,
-                roster.participants,
-              );
-              const automatic = current.followUps > 0 && activeMembers.length >= 2;
-              const implementerLabel =
-                link.label ??
-                (link.member !== undefined ? roster.participants[link.member]?.name : undefined);
-              const question = buildStageReviewServerQuestion({
-                stage: current.stage,
-                focus: current.focus,
-                implementerLabel,
-                branch: frozen.branch,
-              });
-              const reviewTarget: DiscussionReviewTarget = {
-                threadId: current.threadId,
-                stageReviewId: current.reviewId,
-                stage: current.stage,
-                ...(current.focus === undefined ? {} : { focus: current.focus }),
-                frozenTargetOid: frozen.targetOid,
-                frozenSnapshotRef: frozen.snapshotRef,
-                frozenBranch: frozen.branch,
-                frozenDirty: frozen.dirty,
-                report: decodedReport.value,
-              };
-              const reviewMessage: DiscussionMessage = {
-                question,
-                visibility: "public",
-                recipients: activeMembers,
-                automatic,
-                ...(automatic ? { followUps: current.followUps, autoSummarize: true } : {}),
-                quotes: [],
-                models,
-                runtimeMode,
-                reviewTarget,
-                ...(frozen.attachments.length > 0
-                  ? { materials: { attachments: frozen.attachments } }
-                  : {}),
-              };
-              const sent = yield* Effect.result(
-                sendDiscussionDetailed(
-                  runId,
-                  turn,
-                  discussion.value,
-                  reviewMessage,
-                  { id: signalId },
-                  false,
-                  true,
-                ),
-              );
-              if (Result.isFailure(sent)) {
-                yield* recordStageReviewLocked(runId, {
-                  ...current,
-                  status: "failed",
-                  reason: sent.failure.problem,
-                  updatedAt: yield* nowIsoTimestamp,
-                });
-                return "abort" as const;
-              }
-              yield* recordStageReviewLocked(runId, {
-                ...current,
-                status: "reviewing",
-                settledRunId: finalRun.id,
-                reviewTurn: turn,
-                snapshotOid: frozen.targetOid,
-                snapshotRef: frozen.snapshotRef,
-                report: decodedReport.value,
-                ...(sent.success.retainedAttachmentIds.length > 0
-                  ? { screenshotAttachmentIds: sent.success.retainedAttachmentIds }
-                  : {}),
-                updatedAt: yield* nowIsoTimestamp,
-              });
-              return "sent" as const;
-            }),
-          );
-          if (outcome === "sent") {
-            dispatched = true;
-            break;
+          if (availability.state === "transient_error") {
+            yield* Effect.sleep(STAGE_REVIEW_RECOVERY_EVERY);
+            continue;
           }
-          if (outcome === "abort") {
-            yield* cleanupPendingStageReviewAttachments(frozen.attachments).pipe(
-              provideDiscussionImplServices,
+          const waitedResult = yield* Effect.result(
+            threadManagement.value
+              .waitForThread({
+                projectId: availability.projectId,
+                threadId: record.threadId,
+                runId: record.implementationRunId,
+                timeoutMs: STAGE_REVIEW_WAIT_SLICE_MS,
+                untilDelegatedWorkSettled: true,
+              })
+              .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+          );
+          if (Result.isFailure(waitedResult)) {
+            const failure = waitedResult.failure;
+            if (
+              failure._tag === "ThreadManagementThreadNotFoundError" ||
+              failure._tag === "ThreadManagementRunNotFoundError"
+            ) {
+              yield* failArmed("Implementation thread or run is no longer available.", "cancelled");
+              return;
+            }
+            yield* Effect.logWarning("Stage review wait transient error", {
+              runId,
+              reviewId,
+              error: failure,
+            });
+            yield* Effect.sleep(STAGE_REVIEW_RECOVERY_EVERY);
+            continue;
+          }
+          const waited = waitedResult.success;
+          if (waited.timedOut || waited.run === null) continue;
+
+          const finalRun = waited.resultRun ?? waited.run;
+          if (waited.run.status !== "completed" || finalRun.status !== "completed") {
+            const endedStatus =
+              finalRun.status !== "completed" ? finalRun.status : waited.run.status;
+            const message =
+              endedStatus === "interrupted" || endedStatus === "cancelled"
+                ? "Implementation stopped before submitting a stage report. You can still review the changes manually."
+                : `Implementation ended with status "${endedStatus}" before submitting a stage report. You can still review the changes manually.`;
+            yield* failArmed(message);
+            return;
+          }
+
+          const rawOutput = waited.run.output?.value ?? finalRun.output?.value;
+          const decodedReport = decodeStageReport(rawOutput);
+          if (Option.isNone(decodedReport)) {
+            yield* failArmed(
+              "Implementation finished without submitting a structured stage report. You can still review the changes manually.",
             );
             return;
           }
-          yield* Effect.sleep(STAGE_REVIEW_SEND_RETRY_EVERY);
-        }
-        if (!dispatched) {
-          yield* cleanupPendingStageReviewAttachments(frozen.attachments).pipe(
-            provideDiscussionImplServices,
+
+          const beforeFreezeAvailability = yield* inspectImplementationThreadAvailability(
+            record.threadId,
           );
-          yield* failArmed(
-            "Discussion remained busy with queued messages; trigger review manually when ready.",
-          );
-          return;
+          if (beforeFreezeAvailability.state === "archived_or_deleted") {
+            yield* failArmed("Implementation thread was deleted or archived.", "cancelled");
+            return;
+          }
+          if (beforeFreezeAvailability.state === "transient_error") {
+            yield* Effect.sleep(STAGE_REVIEW_RECOVERY_EVERY);
+            continue;
+          }
+
+          const beforeFreeze = yield* readArmedContext;
+          if (beforeFreeze === null) return;
+          if ("archived" in beforeFreeze) {
+            yield* failArmed("Discussion was archived.", "cancelled");
+            return;
+          }
+          if ("staleExecution" in beforeFreeze) {
+            yield* failArmed("Discussion was reopened.", "cancelled");
+            return;
+          }
+          if ("unlinked" in beforeFreeze) {
+            yield* failArmed("Implementation thread was unlinked.", "cancelled");
+            return;
+          }
+
+          const frozen = yield* freezeDiscussionStageReviewSnapshot({
+            runId,
+            reviewId,
+            discussionProject: beforeFreeze.discussion.project,
+            threadId: record.threadId,
+            implementationRunId: record.implementationRunId,
+            settledRunId: finalRun.id,
+            report: decodedReport.value,
+          }).pipe(provideDiscussionImplServices);
+          if (!frozen.ok) {
+            yield* failArmed(frozen.reason, frozen.status ?? "failed");
+            return;
+          }
+
+          preparedPayload = {
+            settledRunId: finalRun.id,
+            targetOid: frozen.targetOid,
+            snapshotRef: frozen.snapshotRef,
+            branch: frozen.branch,
+            dirty: frozen.dirty,
+            alreadyStale: frozen.alreadyStale,
+            report: decodedReport.value,
+            attachments: frozen.attachments,
+            implCwd: frozen.implCwd,
+            fromPersistedRecovery: false,
+          };
         }
+
+        let handoffPublished = false;
+        let dispatched = false;
+        yield* Effect.gen(function* () {
+          for (let attempt = 0; attempt < STAGE_REVIEW_SEND_MAX_RETRIES; attempt += 1) {
+            const outcome = yield* discussionUpdates.withLock(
+              runId,
+              Effect.gen(function* () {
+                const row = yield* store.run(runId);
+                if (
+                  row === undefined ||
+                  row.ended_at !== null ||
+                  isDiscussionArchived(toRun(row))
+                ) {
+                  return "abort" as const;
+                }
+                const steps = yield* store.steps(runId);
+                const current = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
+                if (!current || current.status !== "armed") return "abort" as const;
+                const executionId = yield* store.discussionExecutionId(runId);
+                if (
+                  current.discussionExecutionId !== undefined &&
+                  executionId !== current.discussionExecutionId
+                ) {
+                  yield* recordStageReviewLocked(runId, {
+                    ...current,
+                    status: "cancelled",
+                    reason: "Discussion was reopened.",
+                    updatedAt: yield* nowIsoTimestamp,
+                  });
+                  return "abort" as const;
+                }
+                const linked = resolveDiscussionImplementations(
+                  steps
+                    .filter((step) => step.name.startsWith("impl-"))
+                    .map(({ name, status, result_json }) => ({
+                      name,
+                      status,
+                      result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
+                    })),
+                );
+                const link = linked.findLast((item) => item.threadId === current.threadId);
+                if (link === undefined) {
+                  yield* recordStageReviewLocked(runId, {
+                    ...current,
+                    status: "cancelled",
+                    reason: "Implementation thread was unlinked.",
+                    updatedAt: yield* nowIsoTimestamp,
+                  });
+                  return "abort" as const;
+                }
+                // Crash recovery check 1: was this review already consumed into a discussion turn?
+                const alreadyConsumed = findConsumedStageReviewTurn(steps, reviewId);
+                if (alreadyConsumed !== null) {
+                  const consumedAttachmentIds =
+                    alreadyConsumed.message.materials?.attachments.map((item) => item.id) ?? [];
+                  yield* recordStageReviewLocked(runId, {
+                    ...current,
+                    status: "reviewing",
+                    settledRunId: preparedPayload.settledRunId,
+                    reviewTurn: alreadyConsumed.turn,
+                    snapshotOid:
+                      alreadyConsumed.message.reviewTarget?.frozenTargetOid ??
+                      preparedPayload.targetOid,
+                    snapshotRef:
+                      alreadyConsumed.message.reviewTarget?.frozenSnapshotRef ??
+                      preparedPayload.snapshotRef,
+                    report: alreadyConsumed.message.reviewTarget?.report ?? preparedPayload.report,
+                    stale: current.stale === true || preparedPayload.alreadyStale,
+                    ...(consumedAttachmentIds.length > 0
+                      ? { screenshotAttachmentIds: consumedAttachmentIds }
+                      : {}),
+                    updatedAt: yield* nowIsoTimestamp,
+                  });
+                  return "sent" as const;
+                }
+                // Crash recovery check 2: is this review already queued in durable mail at preparedTurn?
+                if (current.preparedTurn !== undefined) {
+                  const existingMail = yield* store.mailNext([
+                    { runId, wait: discussionMessageStep(current.preparedTurn) },
+                  ]);
+                  if (
+                    existingMail &&
+                    (isStageReviewSignalId(existingMail.signalId, reviewId) ||
+                      stageReviewIdFromMail(existingMail) === reviewId)
+                  ) {
+                    const decodedMail = decodeDiscussionMessage(existingMail.valueJson);
+                    const mailAttachmentIds = Option.isSome(decodedMail)
+                      ? (decodedMail.value.materials?.attachments.map((item) => item.id) ?? [])
+                      : [];
+                    yield* recordStageReviewLocked(runId, {
+                      ...current,
+                      status: "reviewing",
+                      settledRunId: preparedPayload.settledRunId,
+                      reviewTurn: current.preparedTurn,
+                      snapshotOid: preparedPayload.targetOid,
+                      snapshotRef: preparedPayload.snapshotRef,
+                      report: preparedPayload.report,
+                      stale: current.stale === true || preparedPayload.alreadyStale,
+                      ...(mailAttachmentIds.length > 0
+                        ? { screenshotAttachmentIds: mailAttachmentIds }
+                        : {}),
+                      updatedAt: yield* nowIsoTimestamp,
+                    });
+                    return "sent" as const;
+                  }
+                }
+                if (row.status === "paused") {
+                  yield* recordStageReviewLocked(runId, {
+                    ...current,
+                    status: "failed",
+                    reason: "Discussion is paused; resume it and trigger review manually.",
+                    updatedAt: yield* nowIsoTimestamp,
+                  });
+                  return "abort" as const;
+                }
+                const discussion =
+                  row.input_json !== null
+                    ? decodeDiscussion(WorkflowStore.jsonValue(row.input_json))
+                    : Option.none();
+                if (Option.isNone(discussion) || discussion.value.mode !== "chat") {
+                  return "abort" as const;
+                }
+                const turn = nextDiscussionTurn(steps);
+                const signalId = stageReviewSignalId(reviewId, turn);
+                const address = { runId, wait: discussionMessageStep(turn) };
+                const pending = yield* store.mailNext([address]);
+                if (pending !== undefined && !isStageReviewSignalId(pending.signalId, reviewId)) {
+                  return "retry" as const;
+                }
+                const waiting = yield* store.waitAt(address);
+                if (!waiting && !(yield* store.discussionCanQueue(runId, turn))) {
+                  return "retry" as const;
+                }
+                const roster = discussionRoster(discussion.value, steps);
+                const activeMembers = roster.activeMembers;
+                if (activeMembers.length === 0) {
+                  yield* recordStageReviewLocked(runId, {
+                    ...current,
+                    status: "failed",
+                    reason: "Discussion has no active members available to review.",
+                    updatedAt: yield* nowIsoTimestamp,
+                  });
+                  return "abort" as const;
+                }
+                // Persist frozen snapshot and chosen turn BEFORE signalling so a post-signal crash
+                // recovers the exact turn, snapshot, and attachments without re-reading disk.
+                const now = yield* nowIsoTimestamp;
+                if (current.preparedTurn !== turn) {
+                  yield* recordStageReviewLocked(runId, {
+                    ...current,
+                    status: "armed",
+                    settledRunId: preparedPayload.settledRunId,
+                    preparedTurn: turn,
+                    preparedBranch: preparedPayload.branch,
+                    preparedDirty: preparedPayload.dirty,
+                    ...(preparedPayload.attachments.length > 0
+                      ? { preparedAttachments: preparedPayload.attachments }
+                      : {}),
+                    snapshotOid: preparedPayload.targetOid,
+                    snapshotRef: preparedPayload.snapshotRef,
+                    report: preparedPayload.report,
+                    stale: current.stale === true || preparedPayload.alreadyStale,
+                    updatedAt: now,
+                  });
+                }
+                const { models, runtimeMode } = latestDiscussionMessageDefaults(
+                  discussion.value,
+                  steps,
+                  roster.participants,
+                );
+                const automatic = current.followUps > 0 && activeMembers.length >= 2;
+                const implementerLabel =
+                  link.label ??
+                  (link.member !== undefined ? roster.participants[link.member]?.name : undefined);
+                const question = buildStageReviewServerQuestion({
+                  stage: current.stage,
+                  focus: current.focus,
+                  implementerLabel,
+                  branch: preparedPayload.branch,
+                });
+                const reviewTarget: DiscussionReviewTarget = {
+                  threadId: current.threadId,
+                  stageReviewId: current.reviewId,
+                  stage: current.stage,
+                  ...(current.focus === undefined ? {} : { focus: current.focus }),
+                  frozenTargetOid: preparedPayload.targetOid,
+                  frozenSnapshotRef: preparedPayload.snapshotRef,
+                  frozenBranch: preparedPayload.branch,
+                  frozenDirty: preparedPayload.dirty,
+                  report: preparedPayload.report,
+                };
+                const reviewMessage: DiscussionMessage = {
+                  question,
+                  visibility: "public",
+                  recipients: activeMembers,
+                  automatic,
+                  ...(automatic ? { followUps: current.followUps, autoSummarize: true } : {}),
+                  quotes: [],
+                  models,
+                  runtimeMode,
+                  reviewTarget,
+                  ...(preparedPayload.attachments.length > 0
+                    ? { materials: { attachments: preparedPayload.attachments } }
+                    : {}),
+                };
+                const sent = yield* Effect.result(
+                  sendDiscussionDetailed(
+                    runId,
+                    turn,
+                    discussion.value,
+                    reviewMessage,
+                    { id: signalId },
+                    false,
+                    true,
+                  ),
+                );
+                if (Result.isFailure(sent)) {
+                  yield* recordStageReviewLocked(runId, {
+                    ...current,
+                    status: "failed",
+                    reason: sent.failure.problem,
+                    updatedAt: yield* nowIsoTimestamp,
+                  });
+                  return "abort" as const;
+                }
+                if (sent.success.delivery === "already_delivered") {
+                  const postSteps = yield* store.steps(runId);
+                  const consumed = findConsumedStageReviewTurn(postSteps, reviewId);
+                  const actualTurn = consumed?.turn ?? turn;
+                  const actualAttachments =
+                    consumed?.message.materials?.attachments.map((item) => item.id) ??
+                    sent.success.retainedAttachmentIds;
+                  yield* recordStageReviewLocked(runId, {
+                    ...current,
+                    status: "reviewing",
+                    settledRunId: preparedPayload.settledRunId,
+                    reviewTurn: actualTurn,
+                    snapshotOid: preparedPayload.targetOid,
+                    snapshotRef: preparedPayload.snapshotRef,
+                    report: preparedPayload.report,
+                    stale: current.stale === true || preparedPayload.alreadyStale,
+                    ...(actualAttachments.length > 0
+                      ? { screenshotAttachmentIds: actualAttachments }
+                      : {}),
+                    updatedAt: yield* nowIsoTimestamp,
+                  });
+                  return "sent" as const;
+                }
+                yield* recordStageReviewLocked(runId, {
+                  ...current,
+                  status: "reviewing",
+                  settledRunId: preparedPayload.settledRunId,
+                  reviewTurn: turn,
+                  snapshotOid: preparedPayload.targetOid,
+                  snapshotRef: preparedPayload.snapshotRef,
+                  report: preparedPayload.report,
+                  stale: current.stale === true || preparedPayload.alreadyStale,
+                  ...(sent.success.retainedAttachmentIds.length > 0
+                    ? { screenshotAttachmentIds: sent.success.retainedAttachmentIds }
+                    : {}),
+                  updatedAt: yield* nowIsoTimestamp,
+                });
+                return "sent" as const;
+              }),
+            );
+            if (outcome === "sent") {
+              handoffPublished = true;
+              dispatched = true;
+              // Original pending-* files were copied by retainMaterials; remove temp copies promptly.
+              if (preparedPayload.attachments.length > 0) {
+                yield* cleanupPendingStageReviewAttachments(preparedPayload.attachments).pipe(
+                  provideDiscussionImplServices,
+                );
+              }
+              break;
+            }
+            if (outcome === "abort") {
+              return;
+            }
+            yield* Effect.sleep(STAGE_REVIEW_SEND_RETRY_EVERY);
+          }
+          if (!dispatched) {
+            yield* failArmed(
+              "Discussion remained busy with queued messages; trigger review manually when ready.",
+            );
+          }
+        }).pipe(
+          Effect.ensuring(
+            Effect.gen(function* () {
+              if (handoffPublished) return;
+              if (preparedPayload.attachments.length > 0) {
+                yield* cleanupPendingStageReviewAttachments(preparedPayload.attachments).pipe(
+                  provideDiscussionImplServices,
+                );
+              }
+              if (
+                !preparedPayload.fromPersistedRecovery &&
+                preparedPayload.snapshotRef !== null &&
+                preparedPayload.implCwd !== null
+              ) {
+                yield* deleteStageReviewSnapshotRef(
+                  preparedPayload.implCwd,
+                  preparedPayload.snapshotRef,
+                ).pipe(provideDiscussionImplServices);
+              }
+            }),
+          ),
+        );
+        if (!dispatched) return;
         break;
       }
 
@@ -2574,13 +3110,162 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     );
     stageReviewWatchers.set(key, fiber);
   });
+  const recoverOrphanedStageReviewIntents = Effect.gen(function* () {
+    const intents = yield* readLaunchIntents(DISCUSSION_STAGE_REVIEW_INTENT_KEY_PREFIX);
+    for (const { key, intent } of intents) {
+      if (activeLaunchIntents.has(key)) continue;
+      if (Option.isNone(threadManagement)) continue;
+      const targetThreadId = intent.continueThreadId ?? intent.expectedThreadId;
+      const shellResult = yield* Effect.result(
+        threadManagement.value
+          .getThreadShell(targetThreadId)
+          .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+      );
+      if (Result.isFailure(shellResult)) continue;
+      const shell = shellResult.success;
+      let matchedRun: { readonly id: RunId } | null = null;
+      if (shell !== null) {
+        const recordsResult = yield* Effect.result(
+          threadManagement.value
+            .getThreadRecords(targetThreadId, ["runs"])
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+        );
+        if (Result.isFailure(recordsResult)) continue;
+        matchedRun =
+          recordsResult.success.runs.find(
+            (run) => run.userMessageId === (intent.messageId as MessageId),
+          ) ?? null;
+      }
+      const armedReviewId = yield* discussionUpdates.withLock(
+        intent.runId,
+        Effect.gen(function* () {
+          if (activeLaunchIntents.has(key)) return undefined;
+          const row = yield* store.run(intent.runId);
+          if (matchedRun === null || row === undefined) {
+            yield* keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+            return undefined;
+          }
+          const executionId = yield* store.discussionExecutionId(intent.runId);
+          if (
+            row.ended_at !== null ||
+            row.status === "paused" ||
+            isDiscussionArchived(toRun(row)) ||
+            executionId !== intent.discussionExecutionId
+          ) {
+            yield* keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+            return undefined;
+          }
+          const steps = yield* store.steps(intent.runId);
+          const existingLinks = resolveDiscussionImplementations(
+            steps
+              .filter((step) => step.name.startsWith("impl-"))
+              .map(({ name, status, result_json }) => ({
+                name,
+                status,
+                result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
+              })),
+          );
+          if (
+            intent.continueThreadId !== undefined &&
+            !existingLinks.some((item) => item.threadId === intent.continueThreadId)
+          ) {
+            yield* keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+            return undefined;
+          }
+          const now = yield* nowIsoTimestamp;
+          if (
+            !existingLinks.some(
+              (item) => item.threadId === targetThreadId && item.turn === intent.turn,
+            )
+          ) {
+            const nextSeq = nextDiscussionImplementationSeq(steps);
+            const recoveredLink: DiscussionImplementationLink = {
+              threadId: targetThreadId,
+              turn: intent.turn,
+              ...(intent.label === undefined ? {} : { label: intent.label }),
+              ...(intent.member === undefined ? {} : { member: intent.member }),
+              linkedAt: now,
+            };
+            yield* store.recordDiscussionChange(
+              intent.runId,
+              discussionImplStep(nextSeq),
+              recoveredLink,
+            );
+          }
+          const refreshedSteps = yield* store.steps(intent.runId);
+          if (intent.resolveStageReviewId !== undefined) {
+            const prior = stageReviewsOf(refreshedSteps).find(
+              (item) => item.reviewId === intent.resolveStageReviewId,
+            );
+            if (prior !== undefined && prior.status === "awaiting_confirmation") {
+              yield* recordStageReviewLocked(intent.runId, {
+                ...prior,
+                status: "completed",
+                resolution: "continued",
+                continuedByIdempotencyKey: intent.idempotencyKey,
+                updatedAt: now,
+              });
+            }
+          }
+          let armed: string | undefined;
+          if (
+            intent.stageReview !== undefined &&
+            intent.stageReviewId !== undefined &&
+            shell !== null &&
+            shell.archivedAt === null
+          ) {
+            const postResolveReviews = stageReviewsOf(yield* store.steps(intent.runId));
+            const existingReview = postResolveReviews.find(
+              (item) => item.reviewId === intent.stageReviewId,
+            );
+            const hasConflicting = postResolveReviews.some(
+              (item) =>
+                (item.status === "armed" || item.status === "reviewing") &&
+                item.reviewId !== intent.stageReviewId,
+            );
+            if (existingReview === undefined && !hasConflicting) {
+              yield* recordStageReviewLocked(intent.runId, {
+                reviewId: intent.stageReviewId,
+                threadId: targetThreadId,
+                implementationRunId: matchedRun.id,
+                stage: intent.stageReview.stage?.trim() || "Stage review",
+                ...(intent.stageReview.focus === undefined
+                  ? {}
+                  : { focus: intent.stageReview.focus }),
+                followUps:
+                  intent.stageReview.followUps ?? DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
+                discussionExecutionId: intent.discussionExecutionId,
+                status: "armed",
+                createdAt: now,
+                updatedAt: now,
+              });
+              armed = intent.stageReviewId;
+            } else if (
+              existingReview !== undefined &&
+              (existingReview.status === "armed" || existingReview.status === "reviewing")
+            ) {
+              armed = existingReview.reviewId;
+            }
+          }
+          yield* keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+          return armed;
+        }),
+      );
+      if (armedReviewId !== undefined) {
+        yield* watchStageReview(intent.runId, armedReviewId);
+      }
+    }
+  });
   const recoverStageReviews = Effect.gen(function* () {
+    yield* recoverOrphanedStageReviewIntents;
     const runIds = yield* store.activeStageReviewDiscussionRunIds;
     for (const runId of runIds) {
       const steps = yield* store.steps(runId);
       for (const review of stageReviewsOf(steps)) {
         if (review.status === "armed" || review.status === "reviewing") {
           yield* watchStageReview(runId, review.reviewId);
+        } else if (review.status === "awaiting_confirmation") {
+          yield* reconcileAwaitingStageReview(runId, review.reviewId);
         }
       }
     }
@@ -2695,14 +3380,33 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         if (!isDiscussionStageReviewActive(existing)) {
           return;
         }
-        if (existing.status === "reviewing" && existing.reviewTurn !== undefined) {
+        const pendingIntents = yield* readLaunchIntents(
+          `${DISCUSSION_STAGE_REVIEW_INTENT_KEY_PREFIX}${runId}:`,
+        );
+        if (pendingIntents.some(({ intent }) => intent.resolveStageReviewId === action.reviewId)) {
+          return yield* new WorkflowInputError({
+            problem: "Revisions are currently being dispatched for this stage review.",
+          });
+        }
+        const candidateTurn = existing.reviewTurn ?? existing.preparedTurn;
+        if (candidateTurn !== undefined) {
           const pending = yield* store.mailNext([
-            { runId, wait: discussionMessageStep(existing.reviewTurn) },
+            { runId, wait: discussionMessageStep(candidateTurn) },
           ]);
-          if (pending?.signalId === `stage-review:${existing.reviewId}`) {
+          if (
+            pending &&
+            (isStageReviewSignalId(pending.signalId, existing.reviewId) ||
+              stageReviewIdFromMail(pending) === existing.reviewId)
+          ) {
             yield* store.mailDelete(pending.signalId);
           }
-          yield* stopDiscussionTurn(runId, existing.reviewTurn, true);
+          if (
+            existing.status === "reviewing" &&
+            existing.reviewTurn !== undefined &&
+            turnBelongsToStageReview(steps, existing.reviewTurn, existing.reviewId)
+          ) {
+            yield* stopDiscussionTurn(runId, existing.reviewTurn, true);
+          }
         }
         yield* recordStageReviewLocked(runId, {
           ...existing,
@@ -2725,6 +3429,14 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         if (existing.status !== "awaiting_confirmation") {
           return yield* new WorkflowInputError({
             problem: "Only a stage review awaiting confirmation can be resolved.",
+          });
+        }
+        const pendingIntents = yield* readLaunchIntents(
+          `${DISCUSSION_STAGE_REVIEW_INTENT_KEY_PREFIX}${runId}:`,
+        );
+        if (pendingIntents.some(({ intent }) => intent.resolveStageReviewId === action.reviewId)) {
+          return yield* new WorkflowInputError({
+            problem: "Revisions are currently being dispatched for this stage review.",
           });
         }
         yield* recordStageReviewLocked(runId, {
@@ -2770,7 +3482,14 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       if (action._tag === "stop" || action._tag === "dequeue") {
         const wait = discussionMessageStep(action._tag === "stop" ? turn + 1 : turn);
         const pending = yield* store.mailNext([{ runId, wait }]);
-        if (pending) yield* store.mailDelete(pending.signalId);
+        if (pending) {
+          yield* cancelStageReviewForMailLocked(
+            runId,
+            pending,
+            "Queued stage review was cancelled.",
+          );
+          yield* store.mailDelete(pending.signalId);
+        }
         if (action._tag === "stop") yield* stopDiscussionTurn(runId, turn);
         return;
       }
@@ -2888,18 +3607,68 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           return yield* new WorkflowInputError({ problem: "Choose a discussion run." });
         }
         const discussion = yield* discussionInput(row, true);
+        const keyHash = yield* digest.digestHex(
+          Digest.sha256,
+          new TextEncoder().encode(`${input.runId}\0${input.idempotencyKey}`),
+        );
+        const derivedIds = discussionImplementationDerivedIds(keyHash);
         const stageReviewId =
-          input.stageReview === undefined
-            ? undefined
-            : `stage-review:${(yield* digest.digestHex(
-                Digest.sha256,
-                new TextEncoder().encode(`${input.runId}\0${input.idempotencyKey}`),
-              )).slice(0, 24)}`;
-        const steps = yield* discussionUpdates.withLock(
+          input.stageReview === undefined ? undefined : derivedIds.stageReviewId;
+        const needsIntent =
+          input.stageReview !== undefined || input.resolveStageReviewId !== undefined;
+        const intentKey = `${DISCUSSION_STAGE_REVIEW_INTENT_KEY_PREFIX}${input.runId}:${keyHash}`;
+
+        const precheck = yield* discussionUpdates.withLock(
           input.runId,
           Effect.gen(function* () {
             const currentRow = yield* requireRun(input.runId);
             const currentSteps = yield* store.steps(input.runId);
+            const initialExecutionId = yield* store.discussionExecutionId(input.runId);
+            const existingReviews = stageReviewsOf(currentSteps);
+            const existingIntents = yield* readLaunchIntents(
+              `${DISCUSSION_STAGE_REVIEW_INTENT_KEY_PREFIX}${input.runId}:`,
+            );
+            const existingLinks = resolveDiscussionImplementations(
+              currentSteps
+                .filter((step) => step.name.startsWith("impl-"))
+                .map(({ name, status, result_json }) => ({
+                  name,
+                  status,
+                  result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
+                })),
+            );
+            const continueWasLinked =
+              input.continueThreadId !== undefined &&
+              existingLinks.some((item) => item.threadId === input.continueThreadId);
+
+            if (input.resolveStageReviewId !== undefined) {
+              const targetPrior = existingReviews.find(
+                (item) => item.reviewId === input.resolveStageReviewId,
+              );
+              if (targetPrior === undefined) {
+                return yield* new WorkflowInputError({ problem: "Stage review not found." });
+              }
+              const sameKeyAlreadyContinued =
+                targetPrior.status === "completed" &&
+                targetPrior.resolution === "continued" &&
+                targetPrior.continuedByIdempotencyKey === input.idempotencyKey;
+              if (!sameKeyAlreadyContinued && targetPrior.status !== "awaiting_confirmation") {
+                return yield* new WorkflowInputError({
+                  problem: "Only a stage review awaiting confirmation can be resolved.",
+                });
+              }
+              const conflictingIntent = existingIntents.find(
+                ({ intent }) =>
+                  intent.idempotencyKey !== input.idempotencyKey &&
+                  intent.resolveStageReviewId === input.resolveStageReviewId,
+              );
+              if (conflictingIntent !== undefined) {
+                return yield* new WorkflowInputError({
+                  problem: "Revisions are already being dispatched for this stage review.",
+                });
+              }
+            }
+
             if (input.stageReview !== undefined) {
               if (
                 currentRow.ended_at !== null ||
@@ -2911,161 +3680,294 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                     "Automatic stage review can only be enabled on an active, unarchived discussion.",
                 });
               }
-              const conflicting = stageReviewsOf(currentSteps).find(
+              // Only the exact same idempotent launch replay may match its own reviewId.
+              const conflicting = existingReviews.find(
                 (item) =>
                   (item.status === "armed" || item.status === "reviewing") &&
-                  item.reviewId !== stageReviewId &&
-                  item.reviewId !== input.resolveStageReviewId,
+                  item.reviewId !== stageReviewId,
               );
               if (conflicting !== undefined) {
                 return yield* new WorkflowInputError({
                   problem: "Another automatic stage review is already active in this discussion.",
                 });
               }
-            }
-            return currentSteps;
-          }),
-        );
-        const publicDiscussionTitle = resolveDiscussionPublicTitle({
-          discussion,
-          runTitle: row.title,
-          steps,
-        });
-        const launched = yield* launchDiscussionImplementation({
-          input,
-          discussion,
-          discussionTitle: publicDiscussionTitle,
-          steps,
-          idempotencyStore: {
-            read: (key) =>
-              keyValues.get(key).pipe(
-                Effect.map((raw) => {
-                  if (raw === undefined) return undefined;
-                  try {
-                    const parsed = JSON.parse(raw);
-                    return typeof parsed === "string" ? parsed : raw;
-                  } catch {
-                    return raw;
-                  }
-                }),
-                Effect.provideService(SqlClient.SafeIntegers, false),
-              ),
-            write: (key, fingerprint) =>
-              keyValues
-                .set(key, WorkflowStore.jsonText(fingerprint))
-                .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
-            delete: (key) =>
-              keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
-          },
-          linkImplementation: (link) =>
-            discussionUpdates.withLock(
-              input.runId,
-              Effect.gen(function* () {
-                const currentRow = yield* store.run(input.runId);
-                if (currentRow === undefined) {
-                  return yield* new DiscussionImplementationError({
-                    reason: "Discussion run no longer exists.",
-                  });
-                }
-                const implSteps = yield* store.steps(input.runId);
-                const existing = resolveDiscussionImplementations(
-                  implSteps
-                    .filter((step) => step.name.startsWith("impl-"))
-                    .map(({ name, status, result_json }) => ({
-                      name,
-                      status,
-                      result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
-                    })),
-                );
-                const existingMatch = existing.find(
-                  (item) => item.threadId === link.threadId && item.turn === link.turn,
-                );
-                if (
-                  existingMatch !== undefined &&
-                  existingMatch.inheritedFrom?.mode === link.inheritedFrom?.mode &&
-                  existingMatch.inheritedFrom?.member === link.inheritedFrom?.member
-                ) {
-                  return;
-                }
-                const nextStepSeq = nextDiscussionImplementationSeq(implSteps);
-                yield* store.recordDiscussionChange(
-                  input.runId,
-                  discussionImplStep(nextStepSeq),
-                  link,
-                );
-              }),
-            ),
-        }).pipe(
-          Effect.provideService(Digest.Digest, digest),
-          provideDiscussionImplServices,
-          Effect.mapError((error) => new WorkflowInputError({ problem: error.reason })),
-        );
-        const armedStageReviewId = yield* discussionUpdates.withLock(
-          input.runId,
-          Effect.gen(function* () {
-            const now = yield* nowIsoTimestamp;
-            if (input.resolveStageReviewId !== undefined) {
-              const currentSteps = yield* store.steps(input.runId);
-              const prior = stageReviewsOf(currentSteps).find(
-                (item) => item.reviewId === input.resolveStageReviewId,
+              const conflictingStageIntent = existingIntents.find(
+                ({ intent }) =>
+                  intent.idempotencyKey !== input.idempotencyKey &&
+                  intent.stageReview !== undefined,
               );
-              if (prior !== undefined && prior.status === "awaiting_confirmation") {
-                yield* recordStageReviewLocked(input.runId, {
-                  ...prior,
-                  status: "completed",
-                  resolution: "continued",
-                  updatedAt: now,
+              if (conflictingStageIntent !== undefined) {
+                return yield* new WorkflowInputError({
+                  problem:
+                    "Another automatic stage review is already being started in this discussion.",
                 });
               }
             }
-            if (
-              input.stageReview === undefined ||
-              stageReviewId === undefined ||
-              launched.implementationRunId === undefined ||
-              launched.linkError !== undefined
-            ) {
-              return undefined;
-            }
-            const currentSteps = yield* store.steps(input.runId);
-            const existing = stageReviewsOf(currentSteps).find(
-              (item) => item.reviewId === stageReviewId,
-            );
-            if (existing === undefined) {
-              const executionId = yield* store.discussionExecutionId(input.runId);
-              yield* recordStageReviewLocked(input.runId, {
-                reviewId: stageReviewId,
-                threadId: launched.threadId,
-                implementationRunId: launched.implementationRunId,
-                stage: input.stageReview.stage?.trim() || "Stage review",
-                ...(input.stageReview.focus === undefined
+
+            if (needsIntent) {
+              const intentRecord: StageReviewLaunchIntent = {
+                runId: input.runId,
+                idempotencyKey: input.idempotencyKey,
+                discussionExecutionId: initialExecutionId,
+                expectedThreadId: derivedIds.threadId,
+                ...(input.continueThreadId === undefined
                   ? {}
-                  : { focus: input.stageReview.focus }),
-                followUps:
-                  input.stageReview.followUps ?? DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
-                discussionExecutionId: executionId,
-                status: "armed",
-                createdAt: now,
-                updatedAt: now,
-              });
+                  : { continueThreadId: input.continueThreadId }),
+                messageId: derivedIds.messageId,
+                turn: input.turn,
+                ...(input.label === undefined ? {} : { label: input.label }),
+                ...(input.member === undefined ? {} : { member: input.member }),
+                ...(stageReviewId === undefined ? {} : { stageReviewId }),
+                ...(input.stageReview === undefined ? {} : { stageReview: input.stageReview }),
+                ...(input.resolveStageReviewId === undefined
+                  ? {}
+                  : { resolveStageReviewId: input.resolveStageReviewId }),
+                createdAt: yield* nowIsoTimestamp,
+              };
+              yield* keyValues
+                .set(intentKey, WorkflowStore.jsonText(encodeStageReviewLaunchIntent(intentRecord)))
+                .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+              activeLaunchIntents.add(intentKey);
             }
-            return stageReviewId;
+
+            return {
+              steps: currentSteps,
+              initialExecutionId,
+              continueWasLinked,
+            };
           }),
         );
-        if (armedStageReviewId !== undefined) {
-          yield* watchStageReview(input.runId, armedStageReviewId);
-        }
-        return {
-          ...launched,
-          ...(armedStageReviewId === undefined ? {} : { stageReviewId: armedStageReviewId }),
-        };
+
+        const clearIntent = Effect.fnUntraced(function* (deleteDurable: boolean) {
+          if (deleteDurable && needsIntent) {
+            yield* keyValues
+              .delete(intentKey)
+              .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
+          }
+          activeLaunchIntents.delete(intentKey);
+        });
+
+        const publicDiscussionTitle = resolveDiscussionPublicTitle({
+          discussion,
+          runTitle: row.title,
+          steps: precheck.steps,
+        });
+
+        let finalized = false;
+        return yield* Effect.gen(function* () {
+          const launchedResult = yield* Effect.result(
+            launchDiscussionImplementation({
+              input,
+              discussion,
+              discussionTitle: publicDiscussionTitle,
+              steps: precheck.steps,
+              idempotencyStore: {
+                read: (key) =>
+                  keyValues.get(key).pipe(
+                    Effect.map((raw) => {
+                      if (raw === undefined) return undefined;
+                      try {
+                        const parsed = JSON.parse(raw);
+                        return typeof parsed === "string" ? parsed : raw;
+                      } catch {
+                        return raw;
+                      }
+                    }),
+                    Effect.provideService(SqlClient.SafeIntegers, false),
+                  ),
+                write: (key, fingerprint) =>
+                  keyValues
+                    .set(key, WorkflowStore.jsonText(fingerprint))
+                    .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+                delete: (key) =>
+                  keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+              },
+              linkImplementation: (link) =>
+                discussionUpdates.withLock(
+                  input.runId,
+                  Effect.gen(function* () {
+                    const currentRow = yield* store.run(input.runId);
+                    if (currentRow === undefined) {
+                      return yield* new DiscussionImplementationError({
+                        reason: "Discussion run no longer exists.",
+                      });
+                    }
+                    const currentExecutionId = yield* store.discussionExecutionId(input.runId);
+                    if (
+                      needsIntent &&
+                      (currentRow.ended_at !== null ||
+                        currentRow.status === "paused" ||
+                        isDiscussionArchived(toRun(currentRow)) ||
+                        currentExecutionId !== precheck.initialExecutionId)
+                    ) {
+                      return yield* new DiscussionImplementationError({
+                        reason: "Discussion state changed while starting implementation.",
+                      });
+                    }
+                    const implSteps = yield* store.steps(input.runId);
+                    const existing = resolveDiscussionImplementations(
+                      implSteps
+                        .filter((step) => step.name.startsWith("impl-"))
+                        .map(({ name, status, result_json }) => ({
+                          name,
+                          status,
+                          result:
+                            result_json === null ? null : WorkflowStore.jsonValue(result_json),
+                        })),
+                    );
+                    if (
+                      input.continueThreadId !== undefined &&
+                      precheck.continueWasLinked &&
+                      !existing.some((item) => item.threadId === input.continueThreadId)
+                    ) {
+                      return yield* new DiscussionImplementationError({
+                        reason: "Implementation thread was unlinked while sending revisions.",
+                      });
+                    }
+                    const existingMatch = existing.find(
+                      (item) => item.threadId === link.threadId && item.turn === link.turn,
+                    );
+                    if (
+                      existingMatch !== undefined &&
+                      existingMatch.inheritedFrom?.mode === link.inheritedFrom?.mode &&
+                      existingMatch.inheritedFrom?.member === link.inheritedFrom?.member
+                    ) {
+                      return;
+                    }
+                    const nextStepSeq = nextDiscussionImplementationSeq(implSteps);
+                    yield* store.recordDiscussionChange(
+                      input.runId,
+                      discussionImplStep(nextStepSeq),
+                      link,
+                    );
+                  }),
+                ),
+            }).pipe(
+              Effect.provideService(Digest.Digest, digest),
+              provideDiscussionImplServices,
+              Effect.mapError((error) => new WorkflowInputError({ problem: error.reason })),
+            ),
+          );
+
+          if (Result.isFailure(launchedResult)) {
+            yield* discussionUpdates.withLock(input.runId, clearIntent(true));
+            finalized = true;
+            return yield* launchedResult.failure;
+          }
+
+          const launched = launchedResult.success;
+          const finalizedReview = yield* discussionUpdates.withLock(
+            input.runId,
+            Effect.gen(function* () {
+              const now = yield* nowIsoTimestamp;
+              const currentRow = yield* store.run(input.runId);
+              const currentExecutionId = yield* store.discussionExecutionId(input.runId);
+              const discussionStillValid =
+                currentRow !== undefined &&
+                currentRow.ended_at === null &&
+                currentRow.status !== "paused" &&
+                !isDiscussionArchived(toRun(currentRow)) &&
+                currentExecutionId === precheck.initialExecutionId;
+
+              // Only resolve the prior stage review and arm the new one when linking succeeded
+              // and the discussion stayed open on the same execution.
+              if (launched.linkError !== undefined || !discussionStillValid) {
+                yield* clearIntent(true);
+                return { stageReviewId: undefined, watchReviewId: undefined };
+              }
+
+              if (input.resolveStageReviewId !== undefined) {
+                const currentSteps = yield* store.steps(input.runId);
+                const prior = stageReviewsOf(currentSteps).find(
+                  (item) => item.reviewId === input.resolveStageReviewId,
+                );
+                if (prior !== undefined && prior.status === "awaiting_confirmation") {
+                  yield* recordStageReviewLocked(input.runId, {
+                    ...prior,
+                    status: "completed",
+                    resolution: "continued",
+                    continuedByIdempotencyKey: input.idempotencyKey,
+                    updatedAt: now,
+                  });
+                }
+              }
+
+              let returnedId: string | undefined;
+              let watchId: string | undefined;
+              if (
+                input.stageReview !== undefined &&
+                stageReviewId !== undefined &&
+                launched.implementationRunId !== undefined
+              ) {
+                const currentSteps = yield* store.steps(input.runId);
+                const existing = stageReviewsOf(currentSteps).find(
+                  (item) => item.reviewId === stageReviewId,
+                );
+                if (existing === undefined) {
+                  const conflicting = stageReviewsOf(currentSteps).find(
+                    (item) =>
+                      (item.status === "armed" || item.status === "reviewing") &&
+                      item.reviewId !== stageReviewId,
+                  );
+                  if (conflicting === undefined) {
+                    yield* recordStageReviewLocked(input.runId, {
+                      reviewId: stageReviewId,
+                      threadId: launched.threadId,
+                      implementationRunId: launched.implementationRunId,
+                      stage: input.stageReview.stage?.trim() || "Stage review",
+                      ...(input.stageReview.focus === undefined
+                        ? {}
+                        : { focus: input.stageReview.focus }),
+                      followUps:
+                        input.stageReview.followUps ?? DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
+                      discussionExecutionId: precheck.initialExecutionId,
+                      status: "armed",
+                      createdAt: now,
+                      updatedAt: now,
+                    });
+                    returnedId = stageReviewId;
+                    watchId = stageReviewId;
+                  }
+                } else {
+                  returnedId = existing.reviewId;
+                  if (existing.status === "armed" || existing.status === "reviewing") {
+                    watchId = existing.reviewId;
+                  }
+                }
+              }
+
+              yield* clearIntent(true);
+              return { stageReviewId: returnedId, watchReviewId: watchId };
+            }),
+          );
+          finalized = true;
+          if (finalizedReview.watchReviewId !== undefined) {
+            yield* watchStageReview(input.runId, finalizedReview.watchReviewId);
+          }
+          return {
+            ...launched,
+            ...(finalizedReview.stageReviewId === undefined
+              ? {}
+              : { stageReviewId: finalizedReview.stageReviewId }),
+          };
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (!finalized) {
+                // Keep durable intent if interrupted mid-flight so crash recovery can inspect whether the run started.
+                activeLaunchIntents.delete(intentKey);
+              }
+            }),
+          ),
+        );
       },
-      // Serialize duplicate retries for the same (runId, idempotencyKey) without holding discussionUpdates across worktree creation.
+      // Serialize duplicate retries for the same (runId, idempotencyKey) and serialize stage-review reservations per discussion.
       (effect, input) => {
         const byKey = discussionImplLaunches.withLock(
           `${input.runId}\0${input.idempotencyKey}`,
           effect,
         );
-        return input.stageReview === undefined
+        return input.stageReview === undefined && input.resolveStageReviewId === undefined
           ? byKey
           : stageReviewArmLocks.withLock(input.runId, byKey);
       },
@@ -3302,6 +4204,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       .list(`${DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX}${row.run_id}:`)
       .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
     for (const entry of idempotencyEntries) {
+      yield* keyValues.delete(entry.key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+    }
+    const intentEntries = yield* keyValues
+      .list(`${DISCUSSION_STAGE_REVIEW_INTENT_KEY_PREFIX}${row.run_id}:`)
+      .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+    for (const entry of intentEntries) {
       yield* keyValues.delete(entry.key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
     }
     yield* placesFreed;
@@ -3561,7 +4469,11 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     counts,
     stored: Effect.fn("Workflows.stored")(function* (prefix) {
       return (yield* keyValues.list(prefix))
-        .filter((row) => !row.key.startsWith(DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX))
+        .filter(
+          (row) =>
+            !row.key.startsWith(DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX) &&
+            !row.key.startsWith(DISCUSSION_STAGE_REVIEW_INTENT_KEY_PREFIX),
+        )
         .map((row) => ({
           key: row.key,
           value: WorkflowStore.jsonValue(row.valueJson),
