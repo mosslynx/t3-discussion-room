@@ -2,6 +2,7 @@ import type { ResolvedTarget } from "../pullRequest/pullRequestTarget.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
@@ -380,6 +381,7 @@ const make = Effect.gen(function* () {
       : Effect.succeed(strategy.branch ?? null);
   const preparationScope = yield* Scope.make("sequential");
   const scheduledLaunches = yield* Ref.make<ReadonlySet<string>>(new Set());
+  const preparationTransitions = yield* KeyedLock.make<string>();
   yield* Effect.addFinalizer(() => Scope.close(preparationScope, Exit.void));
 
   const mapError =
@@ -1524,55 +1526,64 @@ const make = Effect.gen(function* () {
     reservation: string = preparationReservationKey(threadId, runId, input.commandId),
   ) {
     // Hold before forking, so a message sent once the launch returns sees the pending worktree.
+    // Perform hold acquisition + fork uninterruptibly so an interrupt can never leak the hold,
+    // while keeping the forked preparation body explicitly interruptible for user cancellations.
     const holdsWorkspace =
       input.workspaceStrategy.type === "worktree" || input.reusedWorktree !== undefined;
-    const releaseWorkspace = holdsWorkspace
-      ? yield* setupTracker.holdWorkspace(threadId)
-      : Effect.void;
-    const preparation = Effect.gen(function* () {
-      const prepare = prepareInBackground(input, threadId, runId, releaseWorkspace);
-      if (
-        runId === null ||
-        (input.workspaceStrategy.type !== "worktree" && input.reusedWorktree === undefined)
-      ) {
-        return yield* prepare;
-      }
-      const afterSequence = yield* threads.getThreadEventSequence(threadId);
-      const projection = yield* threads.getThreadRecords(threadId, ["runs"], { runIds: [runId] });
-      if (projection.runs.find((run) => run.id === runId)?.status !== "preparing") return;
-      const interruption = threads
-        .streamStoredEventsFrom({ threadId, afterSequence, eventType: "run.updated" })
-        .pipe(
-          Stream.filter(
-            (stored) =>
-              stored.event.type === "run.updated" &&
-              stored.event.payload.id === runId &&
-              (stored.event.payload.status === "interrupted" ||
-                stored.event.payload.status === "cancelled"),
+    yield* Effect.uninterruptible(
+      Effect.gen(function* () {
+        const releaseWorkspace = holdsWorkspace
+          ? yield* setupTracker.holdWorkspace(threadId)
+          : Effect.void;
+        const preparation = Effect.gen(function* () {
+          const prepare = prepareInBackground(input, threadId, runId, releaseWorkspace);
+          if (
+            runId === null ||
+            (input.workspaceStrategy.type !== "worktree" && input.reusedWorktree === undefined)
+          ) {
+            return yield* prepare;
+          }
+          const afterSequence = yield* threads.getThreadEventSequence(threadId);
+          const projection = yield* threads.getThreadRecords(threadId, ["runs"], {
+            runIds: [runId],
+          });
+          if (projection.runs.find((run) => run.id === runId)?.status !== "preparing") return;
+          const interruption = threads
+            .streamStoredEventsFrom({ threadId, afterSequence, eventType: "run.updated" })
+            .pipe(
+              Stream.filter(
+                (stored) =>
+                  stored.event.type === "run.updated" &&
+                  stored.event.payload.id === runId &&
+                  (stored.event.payload.status === "interrupted" ||
+                    stored.event.payload.status === "cancelled"),
+              ),
+              Stream.runHead,
+              Effect.flatMap((event) => (Option.isSome(event) ? Effect.interrupt : Effect.never)),
+            );
+          yield* Effect.raceFirst(prepare, interruption);
+        });
+        yield* Effect.interruptible(preparation).pipe(
+          Effect.onError((cause) =>
+            Effect.andThen(
+              // No run carries this failure, so the next message must not start in the checkout.
+              runId === null && holdsWorkspace && !Cause.hasInterruptsOnly(cause)
+                ? setupTracker.failWorkspace(threadId, failureDetail(Cause.squash(cause)))
+                : Effect.void,
+              failPreparedRun(
+                input,
+                threadId,
+                runId,
+                Cause.hasInterruptsOnly(cause) ? "Worktree setup cancelled." : Cause.squash(cause),
+              ),
+            ),
           ),
-          Stream.runHead,
-          Effect.flatMap((event) => (Option.isSome(event) ? Effect.interrupt : Effect.never)),
+          Effect.ignoreCause,
+          Effect.ensuring(Effect.andThen(releasePreparation(reservation), releaseWorkspace)),
+          Effect.forkIn(preparationScope),
+          Effect.onError(() => releaseWorkspace),
         );
-      yield* Effect.raceFirst(prepare, interruption);
-    });
-    yield* preparation.pipe(
-      Effect.onError((cause) =>
-        Effect.andThen(
-          // No run carries this failure, so the next message must not start in the checkout.
-          runId === null && holdsWorkspace && !Cause.hasInterruptsOnly(cause)
-            ? setupTracker.failWorkspace(threadId, failureDetail(Cause.squash(cause)))
-            : Effect.void,
-          failPreparedRun(
-            input,
-            threadId,
-            runId,
-            Cause.hasInterruptsOnly(cause) ? "Worktree setup cancelled." : Cause.squash(cause),
-          ),
-        ),
-      ),
-      Effect.ignoreCause,
-      Effect.ensuring(Effect.andThen(releasePreparation(reservation), releaseWorkspace)),
-      Effect.forkIn(preparationScope),
+      }),
     );
   });
 
@@ -1866,94 +1877,116 @@ const make = Effect.gen(function* () {
         const shouldSchedule =
           runId !== null || Option.isNone(launchReceipt) || resumesEmptyWorktree;
         const reservation = preparationReservationKey(threadId, runId, input.commandId);
-        if (shouldSchedule && (yield* reservePreparation(reservation))) {
-          yield* Effect.gen(function* () {
-            // An overlapping retry may have bound a worktree and released the reservation
-            // since `committedThread` was read; only a read under the reservation is current.
-            if (resumesEmptyWorktree) {
-              const latest = yield* threads
-                .getThreadShell(threadId)
-                .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
-              if (latest?.worktreePath !== null) {
-                return yield* releasePreparation(reservation);
-              }
-            }
-            const current =
-              runId === null
-                ? null
-                : yield* threads
-                    .getThreadRecords(threadId, ["runs"], { runIds: [runId] })
-                    .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
-            if (
-              current !== null &&
-              !current.runs.some((run) => run.id === runId && run.status === "preparing")
-            ) {
-              return yield* releasePreparation(reservation);
-            }
-            const boundWorktreePath = current?.thread.worktreePath ?? null;
-            // A retry prepares the workspace the accepted launch asked for, not the
-            // retry's own strategy, whose defaults may resolve differently.
-            const accepted = current?.runs.find((run) => run.id === runId)?.workspacePreparation;
-            const retryStrategy =
-              Option.isSome(launchReceipt) && accepted?.type === "root"
-                ? accepted
-                : workspaceStrategy;
-            const preparationStrategy: ThreadLaunchWorkspaceStrategy =
-              Option.isSome(launchReceipt) &&
-              (accepted?.type === "worktree" || accepted?.type === "existing_worktree")
-                ? accepted
-                : Option.isSome(launchReceipt) &&
-                    retryStrategy.type === "root" &&
-                    boundWorktreePath !== null
-                  ? {
-                      type: "existing_worktree",
-                      worktreePath: boundWorktreePath,
-                      branch: retryStrategy.branch,
-                    }
-                  : retryStrategy;
-            // The thread's link decides, as it does when preparation is retried: a request
-            // that reuses a thread names none.
-            const { linkOrigin: _requestLinkOrigin, ...preparation } = input;
-            // The accepted run's message says who asked, as it does when preparation is
-            // retried: a request that repeats the launch may name someone else.
-            const acceptedRun = current?.runs.find((run) => run.id === runId);
-            const acceptedMessages =
-              acceptedRun === undefined
-                ? null
-                : (yield* threads
-                    .getThreadRecords(threadId, ["messages"], {
-                      messageIds: [acceptedRun.userMessageId],
-                    })
-                    .pipe(Effect.mapError(mapError(input, "update-thread", threadId)))).messages;
-            const askedBy =
-              current === null || acceptedRun === undefined || acceptedMessages === null
-                ? input.createdBy === "agent"
-                  ? { askedByAgent: { threadId: input.initialMessage?.senderThreadId } }
-                  : {}
-                : askedByAgent(
-                    current.thread,
-                    acceptedMessages.find((message) => message.id === acceptedRun.userMessageId),
+        if (shouldSchedule) {
+          yield* preparationTransitions.withLock(
+            reservation,
+            Effect.uninterruptibleMask((restore) =>
+              Effect.gen(function* () {
+                if (!(yield* reservePreparation(reservation))) return;
+                let handedOff = false;
+                yield* Effect.gen(function* () {
+                  const prepared = yield* restore(
+                    Effect.gen(function* () {
+                      // An overlapping retry may have bound a worktree and released the reservation
+                      // since `committedThread` was read; only a read under the reservation is current.
+                      if (resumesEmptyWorktree) {
+                        const latest = yield* threads
+                          .getThreadShell(threadId)
+                          .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
+                        if (latest?.worktreePath !== null) {
+                          return undefined;
+                        }
+                      }
+                      const current =
+                        runId === null
+                          ? null
+                          : yield* threads
+                              .getThreadRecords(threadId, ["runs"], { runIds: [runId] })
+                              .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
+                      if (
+                        current !== null &&
+                        !current.runs.some((run) => run.id === runId && run.status === "preparing")
+                      ) {
+                        return undefined;
+                      }
+                      const boundWorktreePath = current?.thread.worktreePath ?? null;
+                      // A retry prepares the workspace the accepted launch asked for, not the
+                      // retry's own strategy, whose defaults may resolve differently.
+                      const accepted = current?.runs.find(
+                        (run) => run.id === runId,
+                      )?.workspacePreparation;
+                      const retryStrategy =
+                        Option.isSome(launchReceipt) && accepted?.type === "root"
+                          ? accepted
+                          : workspaceStrategy;
+                      const preparationStrategy: ThreadLaunchWorkspaceStrategy =
+                        Option.isSome(launchReceipt) &&
+                        (accepted?.type === "worktree" || accepted?.type === "existing_worktree")
+                          ? accepted
+                          : Option.isSome(launchReceipt) &&
+                              retryStrategy.type === "root" &&
+                              boundWorktreePath !== null
+                            ? {
+                                type: "existing_worktree",
+                                worktreePath: boundWorktreePath,
+                                branch: retryStrategy.branch,
+                              }
+                            : retryStrategy;
+                      // The thread's link decides, as it does when preparation is retried: a request
+                      // that reuses a thread names none.
+                      const { linkOrigin: _requestLinkOrigin, ...preparation } = input;
+                      // The accepted run's message says who asked, as it does when preparation is
+                      // retried: a request that repeats the launch may name someone else.
+                      const acceptedRun = current?.runs.find((run) => run.id === runId);
+                      const acceptedMessages =
+                        acceptedRun === undefined
+                          ? null
+                          : (yield* threads
+                              .getThreadRecords(threadId, ["messages"], {
+                                messageIds: [acceptedRun.userMessageId],
+                              })
+                              .pipe(Effect.mapError(mapError(input, "update-thread", threadId))))
+                              .messages;
+                      const askedBy =
+                        current === null || acceptedRun === undefined || acceptedMessages === null
+                          ? input.createdBy === "agent"
+                            ? { askedByAgent: { threadId: input.initialMessage?.senderThreadId } }
+                            : {}
+                          : askedByAgent(
+                              current.thread,
+                              acceptedMessages.find(
+                                (message) => message.id === acceptedRun.userMessageId,
+                              ),
+                            );
+                      // The earlier attempt's workspace commands are already recorded, so a resumed
+                      // setup needs its own ids to bind the new worktree.
+                      const commandId = resumesEmptyWorktree
+                        ? CommandId.make(`${input.commandId}:resume:${yield* randomUuidV4}`)
+                        : input.commandId;
+                      return {
+                        ...preparation,
+                        commandId,
+                        ...askedBy,
+                        workspaceStrategy: preparationStrategy,
+                        ...(committedThread.linkOrigin === undefined
+                          ? {}
+                          : { linkOrigin: committedThread.linkOrigin }),
+                      };
+                    }),
                   );
-            // The earlier attempt's workspace commands are already recorded, so a resumed
-            // setup needs its own ids to bind the new worktree.
-            const commandId = resumesEmptyWorktree
-              ? CommandId.make(`${input.commandId}:resume:${yield* randomUuidV4}`)
-              : input.commandId;
-            yield* schedulePreparation(
-              {
-                ...preparation,
-                commandId,
-                ...askedBy,
-                workspaceStrategy: preparationStrategy,
-                ...(committedThread.linkOrigin === undefined
-                  ? {}
-                  : { linkOrigin: committedThread.linkOrigin }),
-              },
-              threadId,
-              runId,
-              reservation,
-            );
-          }).pipe(Effect.onError(() => releasePreparation(reservation)));
+                  if (prepared === undefined) return;
+                  yield* schedulePreparation(prepared, threadId, runId, reservation);
+                  handedOff = true;
+                }).pipe(
+                  Effect.ensuring(
+                    Effect.suspend(() =>
+                      handedOff ? Effect.void : releasePreparation(reservation),
+                    ),
+                  ),
+                );
+              }),
+            ),
+          );
         }
         const projection = yield* threads
           .getThreadProjection(threadId)
@@ -1977,48 +2010,71 @@ const make = Effect.gen(function* () {
     Effect.uninterruptible,
   );
 
+  const prepareRunLocked = (input: ThreadLaunchPreparationInput) =>
+    Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        // Reserve ownership uninterruptibly BEFORE registering reads/ensuring so a duplicate probe
+        // never reads or fails an active preparation, and reservation cannot leak on interrupt.
+        const reservation = preparationReservationKey(input.threadId, input.runId, input.commandId);
+        if (!(yield* reservePreparation(reservation))) return;
+        let handedOff = false;
+        yield* Effect.gen(function* () {
+          const loaded = yield* restore(
+            Effect.gen(function* () {
+              const { thread, runs } = yield* threads.getThreadRecords(input.threadId, ["runs"], {
+                runIds: [input.runId],
+              });
+              const run = runs.find((candidate) => candidate.id === input.runId);
+              const workspacePreparation = run?.workspacePreparation;
+              if (run?.status !== "preparing" || workspacePreparation === undefined) {
+                return undefined;
+              }
+              const { messages } = yield* threads.getThreadRecords(input.threadId, ["messages"], {
+                messageIds: [run.userMessageId],
+              });
+              return { thread, run, workspacePreparation, messages };
+            }),
+          ).pipe(Effect.exit);
+          if (Exit.isFailure(loaded)) {
+            if (Cause.hasInterruptsOnly(loaded.cause)) {
+              return yield* Effect.interrupt;
+            }
+            // Persist failure BEFORE releasing `reservation` (and while holding
+            // `preparationTransitions`) so no concurrent caller can start a fresh preparation
+            // while this stale `prepared-run.fail` is still in flight.
+            yield* failPreparedRun(
+              input,
+              input.threadId,
+              input.runId,
+              Cause.squash(loaded.cause),
+              false,
+            );
+            return;
+          }
+          if (loaded.value === undefined) return;
+          const { thread, run, workspacePreparation, messages } = loaded.value;
+          yield* scheduleRunPreparation(
+            input,
+            thread,
+            run,
+            workspacePreparation,
+            messages,
+            reservation,
+          );
+          handedOff = true;
+        }).pipe(
+          Effect.ensuring(
+            Effect.suspend(() => (handedOff ? Effect.void : releasePreparation(reservation))),
+          ),
+        );
+      }),
+    );
+
   const prepareRun: ThreadLaunchService["Service"]["prepareRun"] = Effect.fn(
     "ThreadLaunchService.prepareRun",
   )(function* (input) {
-    // Reserve ownership before any read so a duplicate recovery/watcher probe never fails an
-    // active preparation if a transient read error occurs before deduplication.
     const reservation = preparationReservationKey(input.threadId, input.runId, input.commandId);
-    if (!(yield* reservePreparation(reservation))) return;
-    let handedOff = false;
-    const scheduled = yield* Effect.gen(function* () {
-      const { thread, runs } = yield* threads.getThreadRecords(input.threadId, ["runs"], {
-        runIds: [input.runId],
-      });
-      const run = runs.find((candidate) => candidate.id === input.runId);
-      const workspacePreparation = run?.workspacePreparation;
-      if (run?.status !== "preparing" || workspacePreparation === undefined) return;
-      yield* Effect.uninterruptibleMask((restore) =>
-        restore(scheduleRunPreparation(input, thread, run, workspacePreparation, reservation)).pipe(
-          Effect.tap(() =>
-            Effect.sync(() => {
-              handedOff = true;
-            }),
-          ),
-        ),
-      );
-    }).pipe(
-      Effect.ensuring(
-        Effect.suspend(() => (handedOff ? Effect.void : releasePreparation(reservation))),
-      ),
-      Effect.exit,
-    );
-    if (Exit.isFailure(scheduled)) {
-      if (Cause.hasInterruptsOnly(scheduled.cause)) {
-        return yield* Effect.interrupt;
-      }
-      yield* failPreparedRun(
-        input,
-        input.threadId,
-        input.runId,
-        Cause.squash(scheduled.cause),
-        false,
-      );
-    }
+    yield* preparationTransitions.withLock(reservation, prepareRunLocked(input));
   });
 
   const retryPreparation: ThreadLaunchService["Service"]["retryPreparation"] = Effect.fn(
@@ -2040,18 +2096,28 @@ const make = Effect.gen(function* () {
       runs[0]?.status === "failed"
     )
       yield* Effect.raceFirst(setupTracker.awaitWorkspaceRelease(input.threadId), retry.awaitStop);
-    return yield* Effect.gen(function* () {
-      const dispatched = yield* threads
-        .dispatch({
-          type: "prepared-run.retry",
-          commandId: input.commandId,
-          threadId: input.threadId,
-          runId: input.runId,
-        })
-        .pipe(Effect.provideService(WorktreeSetupTracker.WorkspaceRetryStopped, retry.isStopped));
-      yield* prepareRun(input);
-      return dispatched;
-    }).pipe(Effect.uninterruptible);
+    const reservation = preparationReservationKey(input.threadId, input.runId, input.commandId);
+    // Serialize `prepared-run.retry` and scheduling under the same per-reservation transition lock
+    // as `prepareRun` so a stale terminal probe can never swallow a freshly committed retry.
+    return yield* preparationTransitions
+      .withLock(
+        reservation,
+        Effect.gen(function* () {
+          const dispatched = yield* threads
+            .dispatch({
+              type: "prepared-run.retry",
+              commandId: input.commandId,
+              threadId: input.threadId,
+              runId: input.runId,
+            })
+            .pipe(
+              Effect.provideService(WorktreeSetupTracker.WorkspaceRetryStopped, retry.isStopped),
+            );
+          yield* prepareRunLocked(input);
+          return dispatched;
+        }),
+      )
+      .pipe(Effect.uninterruptible);
   }, Effect.scoped);
 
   const scheduleRunPreparation = Effect.fn("ThreadLaunchService.scheduleRunPreparation")(function* (
@@ -2059,11 +2125,9 @@ const make = Effect.gen(function* () {
     thread: OrchestrationV2ThreadProjection["thread"],
     run: OrchestrationV2ThreadProjection["runs"][number],
     workspacePreparation: ThreadLaunchWorkspaceStrategy,
+    messages: OrchestrationV2ThreadProjection["messages"],
     reservation: string,
   ) {
-    const { messages } = yield* threads.getThreadRecords(input.threadId, ["messages"], {
-      messageIds: [run.userMessageId],
-    });
     const message = messages.find((candidate) => candidate.id === run.userMessageId);
     const reuse =
       workspacePreparation.type === "worktree" &&

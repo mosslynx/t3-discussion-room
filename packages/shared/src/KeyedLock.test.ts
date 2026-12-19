@@ -199,4 +199,41 @@ describe("KeyedLock", () => {
         assert.deepStrictEqual(yield* lock.activeKeys, []);
       }),
   );
+
+  it.effect("tryWithLock never barges ahead of a queued withLock waiter during handoff", () =>
+    Effect.gen(function* () {
+      const lock = yield* KeyedLock.make<string>();
+      const events = yield* Ref.make<ReadonlyArray<string>>([]);
+      const record = (event: string) => Ref.update(events, (current) => [...current, event]);
+      const holderEntered = yield* Deferred.make<void>();
+      const holderRelease = yield* Deferred.make<void>();
+
+      const holder = yield* lock
+        .withLock(
+          "key",
+          record("a:start").pipe(
+            Effect.andThen(Deferred.succeed(holderEntered, undefined)),
+            Effect.andThen(Deferred.await(holderRelease)),
+            Effect.andThen(record("a:end")),
+          ),
+        )
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(holderEntered);
+
+      const waiter = yield* lock
+        .withLock("key", record("b"))
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      // Release A and join it: A has returned the permit and scheduled B's wakeup, while B is
+      // still registered in `locks` awaiting execution. tryWithLock MUST still return None!
+      yield* Deferred.succeed(holderRelease, undefined);
+      yield* Fiber.join(holder);
+
+      const barge = yield* lock.tryWithLock("key", record("c:barge"));
+      assert.isTrue(Option.isNone(barge));
+
+      yield* Fiber.join(waiter);
+      assert.deepStrictEqual(yield* Ref.get(events), ["a:start", "a:end", "b"]);
+      assert.deepStrictEqual(yield* lock.activeKeys, []);
+    }),
+  );
 });

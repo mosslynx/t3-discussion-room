@@ -49,6 +49,22 @@ export const make = Effect.fn("KeyedLock.make")(function* <Key>(): Effect.fn.Ret
       }
     });
 
+  const tryAcquire = (key: Key) =>
+    Effect.suspend(() => {
+      if (locks.has(key)) return Effect.undefined;
+      // Pre-take the sole permit on a private semaphore before checking `locks.has(key)` so the
+      // Map insertion atomically claims exclusive ownership AND rejects barge-in whenever any
+      // holder OR queued waiter still has an entry in `locks`.
+      const candidate = Semaphore.makeUnsafe(1);
+      return candidate.takeIfAvailable(1).pipe(
+        Effect.map(() => {
+          if (locks.has(key)) return undefined;
+          locks.set(key, { semaphore: candidate, users: 1 });
+          return candidate;
+        }),
+      );
+    });
+
   return {
     withLock: (key, effect) =>
       Effect.acquireUseRelease(
@@ -58,9 +74,12 @@ export const make = Effect.fn("KeyedLock.make")(function* <Key>(): Effect.fn.Ret
       ),
     tryWithLock: (key, effect) =>
       Effect.acquireUseRelease(
-        acquire(key),
-        (semaphore) => semaphore.withPermitsIfAvailable(1)(effect),
-        () => release(key),
+        tryAcquire(key),
+        (semaphore) => (semaphore === undefined ? Effect.succeedNone : Effect.asSome(effect)),
+        (semaphore) =>
+          semaphore === undefined
+            ? Effect.void
+            : Effect.andThen(semaphore.release(1), release(key)),
       ),
     activeKeys: Effect.sync(() => Array.from(locks.keys())),
   } satisfies KeyedLock<Key>;

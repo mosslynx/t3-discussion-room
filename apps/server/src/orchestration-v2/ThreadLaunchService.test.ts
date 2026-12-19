@@ -13,6 +13,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -1044,6 +1045,226 @@ it.live(
           assert.equal(settled.runs[0]?.status, "starting");
           assert.equal(fixture.setupCalls.length, 1);
           assert.isNotNull((yield* threads.getThreadShell(launched.threadId))?.worktreePath);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+);
+
+it.live(
+  "stale prepareRun probe on a cancelled run serializes with concurrent retryPreparation and never swallows the retry",
+  () =>
+    withGitRepo("launch-stale-probe-vs-retry-", ({ repo }) =>
+      Effect.gen(function* () {
+        let setupCount = 0;
+        const firstSetupEntered = yield* Deferred.make<void>();
+        const retrySetupEntered = yield* Deferred.make<void>();
+        const allowRetrySetup = yield* Deferred.make<void>();
+        const staleProbeEntered = yield* Deferred.make<void>();
+        const releaseStaleProbe = yield* Deferred.make<void>();
+        let gateNextRunRead = false;
+        const fixture = makeLaunchFixture({
+          workspaceRoot: repo,
+          runSetup: () =>
+            Effect.suspend(() => {
+              setupCount += 1;
+              if (setupCount === 1) {
+                return Deferred.succeed(firstSetupEntered, undefined).pipe(
+                  Effect.andThen(Effect.never),
+                );
+              }
+              return Deferred.succeed(retrySetupEntered, undefined).pipe(
+                Effect.andThen(Deferred.await(allowRetrySetup)),
+                Effect.as({ status: "no-script" as const }),
+              );
+            }),
+          wrapThreads: (service) => ({
+            ...service,
+            getThreadRecords: ((threadId, sections, opts) =>
+              Effect.gen(function* () {
+                const res = yield* service.getThreadRecords(threadId, sections, opts);
+                if (gateNextRunRead && (sections as ReadonlyArray<string>).includes("runs")) {
+                  gateNextRunRead = false;
+                  yield* Deferred.succeed(staleProbeEntered, undefined);
+                  yield* Deferred.await(releaseStaleProbe);
+                }
+                return res;
+              })) as ThreadManagement.ThreadManagementService["Service"]["getThreadRecords"],
+          }),
+        });
+        yield* Effect.gen(function* () {
+          const launches = yield* ThreadLaunch.ThreadLaunchService;
+          const threads = yield* ThreadManagement.ThreadManagementService;
+          const launched = yield* launches.launch(
+            launchInput({
+              command: CommandId.make("command:launch:stale-probe:initial"),
+              thread: "thread:stale-probe",
+              message: "Cancel then race probe against retry",
+              workspace: { type: "worktree", baseRef: "main" },
+            }),
+          );
+          const runId = launched.projection.runs[0]!.id;
+          yield* Deferred.await(firstSetupEntered);
+
+          yield* threads.dispatch({
+            type: "thread.archive",
+            commandId: CommandId.make("command:launch:stale-probe:archive"),
+            threadId: launched.threadId,
+          });
+          yield* threads.dispatch({
+            type: "thread.unarchive",
+            commandId: CommandId.make("command:launch:stale-probe:unarchive"),
+            threadId: launched.threadId,
+          });
+
+          // Start a stale prepareRun probe on the cancelled run and pause it mid-read.
+          gateNextRunRead = true;
+          const staleProbe = yield* launches
+            .prepareRun({
+              commandId: CommandId.make("command:launch:stale-probe:old-probe"),
+              threadId: launched.threadId,
+              runId,
+            })
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(staleProbeEntered);
+
+          // While the stale probe holds the transition lock, start retryPreparation.
+          const retryFiber = yield* launches
+            .retryPreparation({
+              commandId: CommandId.make("command:launch:stale-probe:retry"),
+              threadId: launched.threadId,
+              runId,
+            })
+            .pipe(Effect.forkChild({ startImmediately: true }));
+
+          yield* Deferred.succeed(releaseStaleProbe, undefined);
+          yield* Fiber.join(staleProbe);
+          yield* Fiber.join(retryFiber);
+
+          // The retried run MUST actually be scheduled and reach setup, never stuck in `preparing`!
+          yield* Deferred.await(retrySetupEntered);
+          assert.equal(fixture.setupCalls.length, 2);
+
+          const afterRetrySequence = yield* threads.getThreadEventSequence(launched.threadId);
+          yield* Deferred.succeed(allowRetrySetup, undefined);
+          yield* threads
+            .streamStoredEventsFrom({
+              threadId: launched.threadId,
+              afterSequence: afterRetrySequence,
+            })
+            .pipe(
+              Stream.filter(
+                (stored) =>
+                  stored.event.type === "run.updated" && stored.event.payload.status === "starting",
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+            );
+          assert.isNotNull((yield* threads.getThreadShell(launched.threadId))?.worktreePath);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+);
+
+it.live(
+  "failing prepareRun keeps its reservation and transition lock until prepared-run.fail completes",
+  () =>
+    withGitRepo("launch-fail-before-release-", ({ repo }) =>
+      Effect.gen(function* () {
+        const failDispatchEntered = yield* Deferred.make<void>();
+        const releaseFailDispatch = yield* Deferred.make<void>();
+        const timeline: Array<string> = [];
+        let failNextMessagesRead = false;
+        let recordRunReadsAfterPause = false;
+        const fixture = makeLaunchFixture({
+          workspaceRoot: repo,
+          wrapThreads: (service) => ({
+            ...service,
+            getThreadRecords: ((threadId, sections, opts) => {
+              const sectionList = sections as ReadonlyArray<string>;
+              if (recordRunReadsAfterPause && sectionList.includes("runs")) {
+                timeline.push("probe-b-read-runs");
+              }
+              if (failNextMessagesRead && sectionList.includes("messages")) {
+                failNextMessagesRead = false;
+                return Effect.fail({
+                  _tag: "MockTransientMessageReadError",
+                  message: "Transient message read failure",
+                }) as never;
+              }
+              return service.getThreadRecords(threadId, sections, opts);
+            }) as ThreadManagement.ThreadManagementService["Service"]["getThreadRecords"],
+            dispatch: ((command) => {
+              if (command.type === "prepared-run.fail") {
+                return Effect.gen(function* () {
+                  yield* Deferred.succeed(failDispatchEntered, undefined);
+                  yield* Deferred.await(releaseFailDispatch);
+                  const res = yield* service.dispatch(command);
+                  timeline.push("fail-dispatch-finished");
+                  return res;
+                });
+              }
+              return service.dispatch(command);
+            }) as ThreadManagement.ThreadManagementService["Service"]["dispatch"],
+          }),
+        });
+        yield* Effect.gen(function* () {
+          const launches = yield* ThreadLaunch.ThreadLaunchService;
+          const threads = yield* ThreadManagement.ThreadManagementService;
+          const threadId = ThreadId.make("thread:fail-before-release");
+          const created = yield* threads.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("command:fail-before-release:create"),
+            threadId,
+            projectId,
+            title: "Unprepared run",
+            branch: null,
+            worktreePath: null,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            createdBy: "user",
+            creationSource: "web",
+            initialMessage: {
+              messageId: MessageId.make("message:fail-before-release:1"),
+              text: "Unstarted preparing run",
+              attachments: [],
+              workspaceStrategy: { type: "worktree", baseRef: "main" },
+            },
+          });
+          const runId = (yield* threads.getThreadProjection(threadId)).runs[0]!.id;
+          assert.isDefined(created);
+
+          // Probe A acquires reservation, reads `preparing`, fails reading messages, and pauses
+          // while persisting `prepared-run.fail`.
+          failNextMessagesRead = true;
+          const probeA = yield* launches
+            .prepareRun({
+              commandId: CommandId.make("command:fail-before-release:probe-a"),
+              threadId,
+              runId,
+            })
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(failDispatchEntered);
+
+          // While A is persisting `prepared-run.fail`, concurrent Probe B MUST wait on the
+          // transition lock rather than claiming the run and starting a doomed preparation!
+          recordRunReadsAfterPause = true;
+          const probeB = yield* launches
+            .prepareRun({
+              commandId: CommandId.make("command:fail-before-release:probe-b"),
+              threadId,
+              runId,
+            })
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          assert.deepStrictEqual(timeline, []);
+
+          yield* Deferred.succeed(releaseFailDispatch, undefined);
+          yield* Fiber.join(probeA);
+          yield* Fiber.join(probeB);
+
+          assert.deepStrictEqual(timeline, ["fail-dispatch-finished", "probe-b-read-runs"]);
+          assert.equal(fixture.setupCalls.length, 0);
+          assert.equal((yield* threads.getThreadProjection(threadId)).runs[0]?.status, "failed");
         }).pipe(Effect.provide(fixture.layer));
       }),
     ),
