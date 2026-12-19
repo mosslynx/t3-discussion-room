@@ -9,6 +9,8 @@ import {
   DiscussionMessage,
   DiscussionRoundSummary,
   EnvironmentId,
+  MAX_DISCUSSION_FOLLOW_UPS,
+  MIN_DISCUSSION_FOLLOW_UPS,
   ProjectId,
   ThreadId,
   discussionAudienceOf,
@@ -75,6 +77,58 @@ import {
 import { SCRATCH_PROJECT_TITLE } from "./state/projectGrouping.ts";
 import { isScratchProject } from "./state/projects.ts";
 import { workflowAnswer } from "./workflows.ts";
+
+export const DISCUSSION_FOLLOW_UP_PRESETS = [2, 3, 6] as const;
+
+export function isDiscussionFollowUpPreset(count: number): boolean {
+  return (DISCUSSION_FOLLOW_UP_PRESETS as ReadonlyArray<number>).includes(count);
+}
+
+export function clampDiscussionFollowUps(
+  value: number,
+  fallback: number = DISCUSSION_FOLLOW_UPS,
+): number {
+  const safeFallback = Number.isFinite(fallback)
+    ? Math.max(MIN_DISCUSSION_FOLLOW_UPS, Math.min(MAX_DISCUSSION_FOLLOW_UPS, Math.round(fallback)))
+    : DISCUSSION_FOLLOW_UPS;
+  if (!Number.isFinite(value)) return safeFallback;
+  return Math.max(
+    MIN_DISCUSSION_FOLLOW_UPS,
+    Math.min(MAX_DISCUSSION_FOLLOW_UPS, Math.round(value)),
+  );
+}
+
+export function sanitizeDiscussionFollowUpsInput(raw: string): string {
+  return raw.replace(/\D+/g, "");
+}
+
+export function parseDiscussionFollowUpsInput(
+  raw: string,
+  options?: { readonly clamp?: boolean },
+): number | null {
+  const digits = sanitizeDiscussionFollowUpsInput(raw);
+  if (digits.length === 0) return null;
+  const parsed = Number.parseInt(digits, 10);
+  if (!Number.isFinite(parsed)) return null;
+  if (options?.clamp === false) {
+    return parsed >= MIN_DISCUSSION_FOLLOW_UPS && parsed <= MAX_DISCUSSION_FOLLOW_UPS
+      ? parsed
+      : null;
+  }
+  return clampDiscussionFollowUps(parsed);
+}
+
+export function resolveContinueDiscussionFollowUps(input: {
+  readonly responseMode: "normal" | "independent" | "free" | "share";
+  readonly composerFollowUps: number;
+  readonly turnFollowUps?: number | undefined;
+}): number {
+  return clampDiscussionFollowUps(
+    input.responseMode === "free"
+      ? input.composerFollowUps
+      : (input.turnFollowUps ?? input.composerFollowUps),
+  );
+}
 
 export function toggleDiscussionModel(
   selections: ReadonlyArray<ModelSelection>,

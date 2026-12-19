@@ -8,8 +8,11 @@ import {
   DiscussionAction,
   DiscussionImplementationInheritanceMode,
   DiscussionImplementationLink,
+  DiscussionInput,
   DiscussionMessage,
   DiscussionReviewSnapshot,
+  MAX_DISCUSSION_FOLLOW_UPS,
+  MIN_DISCUSSION_FOLLOW_UPS,
   WorkflowStartDiscussionImplementationInput,
   WorkflowStartDiscussionImplementationResult,
   discussionImplStep,
@@ -21,7 +24,9 @@ import {
 } from "./workflow.ts";
 
 const decodeAction = Schema.decodeSync(DiscussionAction);
+const decodeInputOption = Schema.decodeUnknownOption(DiscussionInput);
 const decodeMessage = Schema.decodeSync(DiscussionMessage);
+const decodeMessageOption = Schema.decodeUnknownOption(DiscussionMessage);
 const decodeSnapshot = Schema.decodeSync(DiscussionReviewSnapshot);
 const decodeSnapshotOption = Schema.decodeUnknownOption(DiscussionReviewSnapshot);
 
@@ -245,5 +250,48 @@ describe("discussion implementation & review workflow contracts", () => {
       inheritanceMode: "portable_context",
       fallbackReason: "Used public-only context.",
     });
+  });
+
+  it("validates discussion followUps bounds from 1 to 50", () => {
+    expect(MIN_DISCUSSION_FOLLOW_UPS).toBe(1);
+    expect(MAX_DISCUSSION_FOLLOW_UPS).toBe(50);
+
+    const baseMessage = {
+      visibility: "public" as const,
+      recipients: [0, 1],
+      automatic: true,
+      quotes: [],
+      question: "Debate trade-offs",
+      models: [{ model: "gpt-5.4" }, { model: "gemini-4-neon" }],
+    };
+
+    for (const count of [1, 20, 50]) {
+      expect(decodeMessage({ ...baseMessage, followUps: count }).followUps).toBe(count);
+      expect(
+        Option.isSome(
+          decodeInputOption({
+            project: "proj-1",
+            baseRef: "a".repeat(40),
+            question: "Debate trade-offs",
+            mode: "chat",
+            chat: {
+              visibility: "public",
+              recipients: [0, 1],
+              automatic: true,
+              followUps: count,
+              quotes: [],
+            },
+            participants: [
+              { name: "Codex", instanceId: "codex", model: "gpt-5.4" },
+              { name: "AGY", instanceId: "antigravity", model: "gemini-4-neon" },
+            ],
+          }),
+        ),
+      ).toBe(true);
+    }
+
+    for (const invalid of [0, -1, 51]) {
+      expect(Option.isNone(decodeMessageOption({ ...baseMessage, followUps: invalid }))).toBe(true);
+    }
   });
 });

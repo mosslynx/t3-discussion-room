@@ -12324,6 +12324,10 @@
   "3bc29b06ca504729": [["active"], "/", ["total"], " replying"],
   "a9f988596fd9ac7f": "Off (1 reply each)",
   "337bb7b2700487b9": [["count"], " follow-ups"],
+  "7a23f2cb7916e3a1": "Custom",
+  "d7e87d9658a8fc6f": "Decrease follow-up rounds",
+  "94b2cf7cb55c3289": "Custom follow-up rounds",
+  "c31a4adce5e347d2": "Increase follow-up rounds",
   "122dbdcaf16ed722": "Group discussion",
   "73242cdd5b55844e": "Independent answers",
   "3b676a91eaa5d053": "Follow-up rounds",
@@ -13813,6 +13817,8 @@
   "f79b9df9c7b8954a": ["Reviewed · ", ["label"]],
   "824642fbc41a4234": "Waiting for reply…",
   "584291d597e8165c": "Queued to reply…",
+  "d0a7f634143dfc39": [["min"], " to ", ["max"], " rounds"],
+  "e4fb6f21923b55a0": [["min"], "-", ["max"]],
   "9230d94c079eb365": [
     "Подтверждение от ",
     {

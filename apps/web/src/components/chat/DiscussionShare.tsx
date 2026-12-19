@@ -4,9 +4,12 @@ import {
   CheckIcon,
   ChevronDownIcon,
   LockKeyholeIcon,
+  MinusIcon,
   PaperclipIcon,
+  PlusIcon,
   UsersIcon,
 } from "lucide-react";
+import { MAX_DISCUSSION_FOLLOW_UPS, MIN_DISCUSSION_FOLLOW_UPS } from "@t3tools/contracts";
 import { cn } from "../../lib/utils";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { Button } from "../ui/button";
@@ -20,9 +23,18 @@ import {
   DialogPanel,
   DialogFooter,
 } from "../ui/dialog";
+import { Input } from "../ui/input";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import { shareSelection, type DiscussionSource } from "./discussion.logic";
+import {
+  DISCUSSION_FOLLOW_UP_PRESETS,
+  clampDiscussionFollowUps,
+  isDiscussionFollowUpPreset,
+  parseDiscussionFollowUpsInput,
+  sanitizeDiscussionFollowUpsInput,
+  shareSelection,
+  type DiscussionSource,
+} from "./discussion.logic";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 
 export type Audience = readonly number[] | null;
@@ -129,6 +141,114 @@ export function AudiencePicker({
   );
 }
 
+function FollowUpCustomControl({
+  followUps,
+  active,
+  draftText,
+  onDraftTextChange,
+  disabled,
+  onSelect,
+  onSubmit,
+}: {
+  readonly followUps: number;
+  readonly active: boolean;
+  readonly draftText: string | null;
+  readonly onDraftTextChange: (next: string | null) => void;
+  readonly disabled: boolean;
+  readonly onSelect: (count: number) => void;
+  readonly onSubmit?: () => void;
+}) {
+  const gt = useGT();
+  const canonical = clampDiscussionFollowUps(followUps);
+  const inputValue = draftText ?? String(canonical);
+  const effectiveCount = parseDiscussionFollowUpsInput(inputValue) ?? canonical;
+  const isCustomSelected = active && !isDiscussionFollowUpPreset(canonical);
+  const rangeLabel = gt`${{ min: MIN_DISCUSSION_FOLLOW_UPS }}-${{ max: MAX_DISCUSSION_FOLLOW_UPS }}`;
+
+  const commitDraft = (raw: string, closeAfter: boolean) => {
+    const parsed = parseDiscussionFollowUpsInput(raw);
+    onDraftTextChange(null);
+    if (parsed !== null) {
+      onSelect(parsed);
+    }
+    if (closeAfter) {
+      onSubmit?.();
+    }
+  };
+
+  return (
+    <div className="mt-1 border-t border-border/60 px-2 pt-2 pb-1">
+      <div className="mb-1.5 flex items-center justify-between gap-2 text-xs text-muted-foreground">
+        <span className="inline-flex items-center gap-1">
+          <T context="discussion follow-up count option">Custom</T>
+          {isCustomSelected ? <CheckIcon className="size-3.5 text-foreground" aria-hidden /> : null}
+        </span>
+        <span className="tabular-nums">{rangeLabel}</span>
+      </div>
+      <div className="flex items-center gap-1.5">
+        <Button
+          size="icon-xs"
+          variant="outline"
+          disabled={disabled || effectiveCount <= MIN_DISCUSSION_FOLLOW_UPS}
+          aria-label={gt`Decrease follow-up count`}
+          onClick={() => {
+            onDraftTextChange(null);
+            onSelect(clampDiscussionFollowUps(effectiveCount - 1));
+          }}
+        >
+          <MinusIcon aria-hidden />
+        </Button>
+        <div className="min-w-0 flex-1">
+          <Input
+            size="compact"
+            font="mono"
+            type="text"
+            inputMode="numeric"
+            pattern="[0-9]*"
+            maxLength={4}
+            disabled={disabled}
+            value={inputValue}
+            placeholder={rangeLabel}
+            aria-label={gt`Custom follow-up count`}
+            onChange={(event) => {
+              const digits = sanitizeDiscussionFollowUpsInput(event.target.value);
+              if (draftText === null && digits === String(canonical)) return;
+              onDraftTextChange(digits);
+              const parsed = parseDiscussionFollowUpsInput(digits, { clamp: false });
+              if (parsed !== null) {
+                onSelect(parsed);
+              }
+            }}
+            onBlur={() => {
+              if (draftText !== null) {
+                commitDraft(draftText, false);
+              }
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                commitDraft(draftText ?? String(canonical), true);
+              }
+            }}
+          />
+        </div>
+        <Button
+          size="icon-xs"
+          variant="outline"
+          disabled={disabled || effectiveCount >= MAX_DISCUSSION_FOLLOW_UPS}
+          aria-label={gt`Increase follow-up count`}
+          onClick={() => {
+            onDraftTextChange(null);
+            onSelect(clampDiscussionFollowUps(effectiveCount + 1));
+          }}
+        >
+          <PlusIcon aria-hidden />
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 export function ResponsePicker({
   mode,
   onChange,
@@ -152,14 +272,25 @@ export function ResponsePicker({
 }) {
   const gt = useGT();
   const [open, setOpen] = useState(false);
+  const [customDraft, setCustomDraft] = useState<string | null>(null);
   const labels = {
     normal: gt`Discussion`,
     independent: gt`Independent answers`,
     free: gt`Open floor`,
     share: gt`Share only`,
   };
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen && customDraft !== null) {
+      const parsed = parseDiscussionFollowUpsInput(customDraft);
+      if (parsed !== null) {
+        onFollowUpsChange?.(parsed);
+      }
+      setCustomDraft(null);
+    }
+    setOpen(nextOpen);
+  };
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover open={open} onOpenChange={handleOpenChange}>
       <PopoverTrigger render={<Button size="xs" variant="ghost-muted" disabled={disabled} />}>
         {labels[mode]}
         <ChevronDownIcon />
@@ -174,6 +305,7 @@ export function ResponsePicker({
                 variant={value === mode ? "secondary" : "ghost"}
                 disabled={single && (value === "free" || value === "independent")}
                 onClick={() => {
+                  setCustomDraft(null);
                   onChange(value);
                   if (value !== "free" || followUps === undefined || !onFollowUpsChange) {
                     setOpen(false);
@@ -189,18 +321,30 @@ export function ResponsePicker({
               <span className="px-2 text-xs text-muted-foreground">
                 <T>Follow-up limit</T>
               </span>
-              <div className="flex gap-1">
-                {[2, 3, 6].map((count) => (
+              <div className="mt-1 flex gap-1 px-2">
+                {DISCUSSION_FOLLOW_UP_PRESETS.map((count) => (
                   <Button
                     key={count}
                     size="xs"
                     variant={followUps === count ? "outline" : "ghost-muted"}
-                    onClick={() => onFollowUpsChange(count)}
+                    onClick={() => {
+                      setCustomDraft(null);
+                      onFollowUpsChange(count);
+                    }}
                   >
                     {count}
                   </Button>
                 ))}
               </div>
+              <FollowUpCustomControl
+                followUps={followUps}
+                active
+                draftText={customDraft}
+                onDraftTextChange={setCustomDraft}
+                disabled={disabled}
+                onSelect={onFollowUpsChange}
+                onSubmit={() => setOpen(false)}
+              />
               {onAutoSummarizeChange ? (
                 <label className="mt-2 flex cursor-pointer items-center gap-2 px-2 py-1 text-xs text-muted-foreground hover:text-foreground">
                   <Checkbox
@@ -261,10 +405,22 @@ export function DiscussionModeBar({
 }) {
   const gt = useGT();
   const [followUpOpen, setFollowUpOpen] = useState(false);
+  const [customDraft, setCustomDraft] = useState<string | null>(null);
   const multiMemberDisabled = disabled || !canUseMultiMemberModes;
   if (multiMemberDisabled && followUpOpen) {
     setFollowUpOpen(false);
+    if (customDraft !== null) setCustomDraft(null);
   }
+  const handleFollowUpOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen && customDraft !== null) {
+      const parsed = parseDiscussionFollowUpsInput(customDraft);
+      if (parsed !== null) {
+        onSelectFollowUps(parsed);
+      }
+      setCustomDraft(null);
+    }
+    setFollowUpOpen(nextOpen);
+  };
   const multiMemberDisabledReason = !canUseMultiMemberModes
     ? gt`Needs at least 2 active members`
     : null;
@@ -396,7 +552,7 @@ export function DiscussionModeBar({
             side="top"
           />
         ) : (
-          <Popover open={followUpOpen} onOpenChange={setFollowUpOpen}>
+          <Popover open={followUpOpen} onOpenChange={handleFollowUpOpenChange}>
             <PopoverTrigger
               render={
                 <Button
@@ -417,6 +573,7 @@ export function DiscussionModeBar({
                   className="w-full justify-between"
                   disabled={disabled}
                   onClick={() => {
+                    setCustomDraft(null);
                     onDisableAutoFollowUp();
                     setFollowUpOpen(false);
                   }}
@@ -426,7 +583,7 @@ export function DiscussionModeBar({
                   </span>
                   {response !== "free" ? <CheckIcon aria-hidden /> : null}
                 </Button>
-                {[2, 3, 6].map((count) => {
+                {DISCUSSION_FOLLOW_UP_PRESETS.map((count) => {
                   const isSelected = response === "free" && followUps === count;
                   return (
                     <Button
@@ -435,13 +592,25 @@ export function DiscussionModeBar({
                       variant={isSelected ? "secondary" : "ghost"}
                       className="w-full justify-between"
                       disabled={disabled}
-                      onClick={() => onSelectFollowUps(count)}
+                      onClick={() => {
+                        setCustomDraft(null);
+                        onSelectFollowUps(count);
+                      }}
                     >
                       <span>{gt`Up to ${{ count }} follow-ups`}</span>
                       {isSelected ? <CheckIcon aria-hidden /> : null}
                     </Button>
                   );
                 })}
+                <FollowUpCustomControl
+                  followUps={followUps}
+                  active={response === "free"}
+                  draftText={customDraft}
+                  onDraftTextChange={setCustomDraft}
+                  disabled={disabled}
+                  onSelect={onSelectFollowUps}
+                  onSubmit={() => setFollowUpOpen(false)}
+                />
                 {response === "free" ? (
                   <div className="mt-1 border-t border-border/60 pt-1.5">
                     <label className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:text-foreground">

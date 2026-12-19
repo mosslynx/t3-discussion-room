@@ -1552,6 +1552,58 @@ describe("discussionHelpers", () => {
       runtimeMode: "full-access",
       quotes: [],
     });
+
+    // Preserves custom follow-up counts up to 50 and clamps out-of-range values to [1, 50].
+    expect(
+      buildDiscussionMessagePayload({
+        question: "Deep debate",
+        audience: null,
+        recipients: [0, 1],
+        responseMode: "free",
+        followUps: 20,
+        autoSummarize: false,
+        includeHistory: false,
+        runtimeMode: "approval-required",
+        selections,
+      }).routing.followUps,
+    ).toBe(20);
+    expect(
+      buildDiscussionMessagePayload({
+        question: "Max debate",
+        audience: null,
+        recipients: [0, 1],
+        responseMode: "free",
+        followUps: 99,
+        autoSummarize: false,
+        includeHistory: false,
+        runtimeMode: "approval-required",
+        selections,
+      }).routing.followUps,
+    ).toBe(50);
+    expect(
+      buildDiscussionMessagePayload({
+        question: "Min debate",
+        audience: null,
+        recipients: [0, 1],
+        responseMode: "free",
+        followUps: 0,
+        autoSummarize: false,
+        includeHistory: false,
+        runtimeMode: "approval-required",
+        selections,
+      }).routing.followUps,
+    ).toBe(1);
+    expect(
+      deriveDiscussionComposerDefaults({
+        visibility: "public",
+        recipients: [0, 1],
+        automatic: true,
+        followUps: 25,
+        quotes: [],
+        question: "Continue deep debate",
+        models: [],
+      } as unknown as DiscussionMessage).followUps,
+    ).toBe(25);
   });
 
   it("seeds user input drafts from initialAnswer options", () => {

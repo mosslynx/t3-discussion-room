@@ -1,4 +1,6 @@
 import {
+  MAX_DISCUSSION_FOLLOW_UPS,
+  MIN_DISCUSSION_FOLLOW_UPS,
   discussionAudienceOf,
   getProviderAttachmentLimitError,
   type DiscussionMessage,
@@ -80,7 +82,15 @@ export function discussionMessageProblem(
     return "Choose messages to share without requesting a reply.";
   if (message.includeHistory && visibility !== "independent")
     return "Choose independent answers to include prior discussion.";
-  if (message.followUps && !automatic) return "Enable follow-ups first.";
+  if (message.followUps !== undefined) {
+    if (!automatic) return "Enable follow-ups first.";
+    if (
+      !Number.isInteger(message.followUps) ||
+      message.followUps < MIN_DISCUSSION_FOLLOW_UPS ||
+      message.followUps > MAX_DISCUSSION_FOLLOW_UPS
+    )
+      return `Choose between ${MIN_DISCUSSION_FOLLOW_UPS} and ${MAX_DISCUSSION_FOLLOW_UPS} follow-ups.`;
+  }
   if (message.autoSummarize !== undefined) {
     if (!automatic) return "Enable follow-ups to automatically summarize a turn.";
     if (typeof message.autoSummarize === "number" && !audienceSet.has(message.autoSummarize))

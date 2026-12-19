@@ -41,6 +41,7 @@ import {
   buildDiscussionReviewDefaultPrompt,
   buildSidebarDiscussionMenuItems,
   canUseDiscussionSwarmToggle,
+  clampDiscussionFollowUps,
   collectSidebarDiscussions,
   createDiscussionDraftQuote,
   discussionActiveMemberSummaries,
@@ -58,6 +59,10 @@ import {
   discussionLifecycleStatus,
   discussionMemberAccent,
   discussionMemberColorSlot,
+  isDiscussionFollowUpPreset,
+  parseDiscussionFollowUpsInput,
+  resolveContinueDiscussionFollowUps,
+  sanitizeDiscussionFollowUpsInput,
   discussionMentionedSkills,
   discussionMentions,
   discussionMessageAudience,
@@ -1948,5 +1953,114 @@ describe("client-runtime discussion logic", () => {
     const throughTurn2 = resolveDiscussionMemberMemoryEligibility(input, steps, { throughTurn: 2 });
     expect(throughTurn2.get(0)?.eligible).toBe(true);
     expect(throughTurn2.get(2)?.eligible).toBe(false);
+  });
+
+  it("clamps, parses, and resolves custom follow-up counts up to 50", () => {
+    expect(isDiscussionFollowUpPreset(2)).toBe(true);
+    expect(isDiscussionFollowUpPreset(6)).toBe(true);
+    expect(isDiscussionFollowUpPreset(15)).toBe(false);
+
+    expect(clampDiscussionFollowUps(0)).toBe(1);
+    expect(clampDiscussionFollowUps(1)).toBe(1);
+    expect(clampDiscussionFollowUps(20)).toBe(20);
+    expect(clampDiscussionFollowUps(50)).toBe(50);
+    expect(clampDiscussionFollowUps(51)).toBe(50);
+    expect(clampDiscussionFollowUps(Number.NaN, 3)).toBe(3);
+
+    expect(sanitizeDiscussionFollowUpsInput(" 15abc-! ")).toBe("15");
+    expect(parseDiscussionFollowUpsInput("")).toBeNull();
+    expect(parseDiscussionFollowUpsInput("abc")).toBeNull();
+    expect(parseDiscussionFollowUpsInput("0")).toBe(1);
+    expect(parseDiscussionFollowUpsInput("99")).toBe(50);
+    expect(parseDiscussionFollowUpsInput("25")).toBe(25);
+    expect(parseDiscussionFollowUpsInput("0", { clamp: false })).toBeNull();
+    expect(parseDiscussionFollowUpsInput("51", { clamp: false })).toBeNull();
+    expect(parseDiscussionFollowUpsInput("50", { clamp: false })).toBe(50);
+
+    expect(
+      resolveContinueDiscussionFollowUps({
+        responseMode: "free",
+        composerFollowUps: 20,
+        turnFollowUps: 3,
+      }),
+    ).toBe(20);
+    expect(
+      resolveContinueDiscussionFollowUps({
+        responseMode: "normal",
+        composerFollowUps: 3,
+        turnFollowUps: 15,
+      }),
+    ).toBe(15);
+    expect(
+      resolveContinueDiscussionFollowUps({
+        responseMode: "normal",
+        composerFollowUps: 55,
+      }),
+    ).toBe(50);
+
+    // Timeline collects follow-up passes beyond the legacy 12-pass ceiling.
+    const steps: WorkflowStep[] = [
+      {
+        name: "reply-0-0-0",
+        kind: "agent",
+        status: "completed",
+        attempts: 1,
+        detail: null,
+        threadId: "t0",
+        environmentId: null,
+        result: "Initial A",
+        said: null,
+        startedAt: "2026-06-01T10:00:00.000Z",
+        endedAt: "2026-06-01T10:00:01.000Z",
+      },
+      {
+        name: "reply-0-0-1",
+        kind: "agent",
+        status: "completed",
+        attempts: 1,
+        detail: null,
+        threadId: "t1",
+        environmentId: null,
+        result: "Initial B",
+        said: null,
+        startedAt: "2026-06-01T10:00:00.000Z",
+        endedAt: "2026-06-01T10:00:01.000Z",
+      },
+      ...Array.from({ length: 15 }, (_, index) => ({
+        name: discussionReplyStep(0, index + 1, index % 2),
+        kind: "agent" as const,
+        status: "completed" as const,
+        attempts: 1,
+        detail: null,
+        threadId: index % 2 === 0 ? "t0" : "t1",
+        environmentId: null,
+        result: `Follow-up ${index + 1}`,
+        said: null,
+        startedAt: "2026-06-01T10:00:02.000Z",
+        endedAt: "2026-06-01T10:00:03.000Z",
+      })),
+    ];
+    const timeline = discussionTimeline(
+      {
+        project: "proj-1",
+        baseRef: "a".repeat(40),
+        question: "Deep dive",
+        mode: "chat",
+        chat: {
+          visibility: "public",
+          recipients: [0, 1],
+          automatic: true,
+          followUps: 20,
+          quotes: [],
+        },
+        participants: [
+          { name: "Codex", instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          { name: "AGY", instanceId: ProviderInstanceId.make("agy"), model: "gemini-4-neon" },
+        ],
+      },
+      steps,
+    );
+    expect(timeline[0]?.replies).toHaveLength(17);
+    expect(timeline[0]?.replies.at(-1)?.name).toBe("reply-0-15-0");
   });
 });

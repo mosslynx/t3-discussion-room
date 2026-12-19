@@ -1,9 +1,24 @@
-import type { ModelSelection, RuntimeMode, ServerConfig } from "@t3tools/contracts";
+import {
+  DISCUSSION_FOLLOW_UP_PRESETS,
+  clampDiscussionFollowUps,
+  isDiscussionFollowUpPreset,
+  parseDiscussionFollowUpsInput,
+  sanitizeDiscussionFollowUpsInput,
+} from "@t3tools/client-runtime/discussion";
+import {
+  MAX_DISCUSSION_FOLLOW_UPS,
+  MIN_DISCUSSION_FOLLOW_UPS,
+  type ModelSelection,
+  type RuntimeMode,
+  type ServerConfig,
+} from "@t3tools/contracts";
 import * as Haptics from "expo-haptics";
 import { useGT, useMessages } from "gt-react-native";
-import { View } from "react-native";
+import { useState } from "react";
+import { Platform, Pressable, View } from "react-native";
 
-import { AppText as Text } from "../../components/ui/AppText";
+import { SymbolView } from "../../components/ui/AppSymbol";
+import { AppText as Text, AppTextInput as TextInput } from "../../components/ui/AppText";
 import { ListActionRow } from "../../components/ui/ListActionRow";
 import { ListSection } from "../../components/ui/ListSection";
 import { ListToggleRow } from "../../components/ui/ListToggleRow";
@@ -11,6 +26,7 @@ import { SegmentedControl } from "../../components/ui/SegmentedControl";
 import { SelectionRow } from "../../components/ui/SelectionRow";
 import { Sheet } from "../../components/ui/Sheet";
 import { SheetScrollView } from "../../components/ui/SheetScrollView";
+import { cn } from "../../lib/cn";
 import type { RuntimeModeChoice } from "../threads/thread-settings-options";
 import type { DiscussionResponseMode } from "./contracts";
 import { modelDisplayLabel } from "./discussionHelpers";
@@ -39,30 +55,50 @@ export interface DiscussionTurnOptionsSheetProps {
   readonly onClose: () => void;
 }
 
-const DEFAULT_FOLLOW_UP_CHOICES = [2, 3, 6] as const;
-
 type TopLevelMode = "group" | "independent";
 
 export function DiscussionTurnOptionsSheet(props: DiscussionTurnOptionsSheetProps) {
   const gt = useGT();
   const m = useMessages();
+  const [customDraft, setCustomDraft] = useState<string | null>(null);
 
   const isIndependent = props.canUseMultiMemberModes && props.responseMode === "independent";
   const isOpenFloor = props.canUseMultiMemberModes && props.responseMode === "free";
   const topLevelMode: TopLevelMode = isIndependent ? "independent" : "group";
   const disabled = Boolean(props.busy);
 
-  const followUpCounts =
-    isOpenFloor &&
-    props.followUps > 0 &&
-    !DEFAULT_FOLLOW_UP_CHOICES.includes(
-      props.followUps as (typeof DEFAULT_FOLLOW_UP_CHOICES)[number],
-    )
-      ? [...DEFAULT_FOLLOW_UP_CHOICES, props.followUps].sort((a, b) => a - b)
-      : [...DEFAULT_FOLLOW_UP_CHOICES];
+  const canonicalFollowUps = clampDiscussionFollowUps(props.followUps);
+  const customInputValue = customDraft ?? String(canonicalFollowUps);
+  const effectiveFollowUps = parseDiscussionFollowUpsInput(customInputValue) ?? canonicalFollowUps;
+  const isCustomSelected = isOpenFloor && !isDiscussionFollowUpPreset(canonicalFollowUps);
+  const customRangeLabel = gt`${{ min: MIN_DISCUSSION_FOLLOW_UPS }} to ${{ max: MAX_DISCUSSION_FOLLOW_UPS }} rounds`;
+  const customPlaceholder = gt`${{ min: MIN_DISCUSSION_FOLLOW_UPS }}-${{ max: MAX_DISCUSSION_FOLLOW_UPS }}`;
+
+  const applyFollowUps = (count: number) => {
+    props.onChangeFollowUps(clampDiscussionFollowUps(count));
+    props.onChangeResponseMode("free");
+  };
+
+  const commitCustomDraft = (raw: string) => {
+    const parsed = parseDiscussionFollowUpsInput(raw);
+    setCustomDraft(null);
+    if (parsed !== null) {
+      applyFollowUps(parsed);
+    }
+  };
+
+  const handleClose = () => {
+    if (customDraft !== null) {
+      commitCustomDraft(customDraft);
+    }
+    props.onClose();
+  };
+
+  const canDecrement = !disabled && effectiveFollowUps > MIN_DISCUSSION_FOLLOW_UPS;
+  const canIncrement = !disabled && effectiveFollowUps < MAX_DISCUSSION_FOLLOW_UPS;
 
   return (
-    <Sheet title={gt`Discussion options`} onClose={props.onClose} dismissDisabled={disabled}>
+    <Sheet title={gt`Discussion options`} onClose={handleClose} dismissDisabled={disabled}>
       <SheetScrollView
         keyboardShouldPersistTaps="handled"
         contentContainerStyle={{
@@ -80,6 +116,7 @@ export function DiscussionTurnOptionsSheet(props: DiscussionTurnOptionsSheetProp
               onSelect={(next) => {
                 if (disabled || next === topLevelMode) return;
                 void Haptics.selectionAsync();
+                setCustomDraft(null);
                 props.onChangeResponseMode(next === "independent" ? "independent" : "free");
               }}
               options={[
@@ -93,29 +130,124 @@ export function DiscussionTurnOptionsSheet(props: DiscussionTurnOptionsSheetProp
                 <ListSection title={gt`Follow-up rounds`}>
                   <SelectionRow
                     isFirst
-                    isLast={followUpCounts.length === 0}
+                    isLast={false}
                     title={gt`Off (1 reply each)`}
                     selected={!isOpenFloor}
                     disabled={disabled}
                     onPress={() => {
                       void Haptics.selectionAsync();
+                      setCustomDraft(null);
                       props.onChangeResponseMode("normal");
                     }}
                   />
-                  {followUpCounts.map((count, index) => (
+                  {DISCUSSION_FOLLOW_UP_PRESETS.map((count) => (
                     <SelectionRow
                       key={`follow-up:${count}`}
-                      isLast={index === followUpCounts.length - 1}
+                      isLast={false}
                       title={gt`${{ count }} follow-ups`}
-                      selected={isOpenFloor && props.followUps === count}
+                      selected={isOpenFloor && canonicalFollowUps === count}
                       disabled={disabled}
                       onPress={() => {
                         void Haptics.selectionAsync();
-                        props.onChangeFollowUps(count);
-                        props.onChangeResponseMode("free");
+                        setCustomDraft(null);
+                        applyFollowUps(count);
                       }}
                     />
                   ))}
+                  <View
+                    className={cn(
+                      "min-h-14 flex-row items-center justify-between gap-3 bg-grouped-card px-4 py-3",
+                      Platform.OS === "android" && "border-t border-border-subtle",
+                      disabled && "opacity-45",
+                    )}
+                  >
+                    <View className="min-w-0 flex-1 gap-0.5">
+                      <View className="flex-row items-center gap-1.5">
+                        <Text
+                          className="font-t3-medium text-base text-foreground"
+                          numberOfLines={1}
+                        >
+                          {gt({ context: "discussion follow-up count option" })`Custom`}
+                        </Text>
+                        {isCustomSelected ? (
+                          <SymbolView
+                            name="checkmark"
+                            size={15}
+                            tintColorClassName={
+                              Platform.OS === "android" ? "accent-focus" : "accent-icon"
+                            }
+                          />
+                        ) : null}
+                      </View>
+                      <Text className="text-xs text-foreground-muted" numberOfLines={1}>
+                        {customRangeLabel}
+                      </Text>
+                    </View>
+                    <View className="shrink-0 flex-row items-center gap-2">
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={gt`Decrease follow-up rounds`}
+                        disabled={!canDecrement}
+                        hitSlop={6}
+                        onPress={() => {
+                          void Haptics.selectionAsync();
+                          setCustomDraft(null);
+                          applyFollowUps(effectiveFollowUps - 1);
+                        }}
+                        className={cn(
+                          "size-9 items-center justify-center rounded-full border border-border bg-secondary active:opacity-70",
+                          !canDecrement && "opacity-40",
+                        )}
+                      >
+                        <SymbolView name="minus" size={15} tintColorClassName="accent-foreground" />
+                      </Pressable>
+                      <TextInput
+                        value={customInputValue}
+                        keyboardType="number-pad"
+                        returnKeyType="done"
+                        maxLength={4}
+                        selectTextOnFocus
+                        editable={!disabled}
+                        placeholder={customPlaceholder}
+                        accessibilityLabel={gt`Custom follow-up rounds`}
+                        onChangeText={(raw) => {
+                          const digits = sanitizeDiscussionFollowUpsInput(raw);
+                          if (customDraft === null && digits === String(canonicalFollowUps)) return;
+                          setCustomDraft(digits);
+                          const parsed = parseDiscussionFollowUpsInput(digits, { clamp: false });
+                          if (parsed !== null) {
+                            applyFollowUps(parsed);
+                          }
+                        }}
+                        onBlur={() => {
+                          if (customDraft !== null) {
+                            commitCustomDraft(customDraft);
+                          }
+                        }}
+                        onSubmitEditing={() => {
+                          commitCustomDraft(customDraft ?? String(canonicalFollowUps));
+                        }}
+                        className="min-h-9 w-14 rounded-xl px-2 py-1.5 text-center font-mono text-sm tabular-nums"
+                      />
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={gt`Increase follow-up rounds`}
+                        disabled={!canIncrement}
+                        hitSlop={6}
+                        onPress={() => {
+                          void Haptics.selectionAsync();
+                          setCustomDraft(null);
+                          applyFollowUps(effectiveFollowUps + 1);
+                        }}
+                        className={cn(
+                          "size-9 items-center justify-center rounded-full border border-border bg-secondary active:opacity-70",
+                          !canIncrement && "opacity-40",
+                        )}
+                      >
+                        <SymbolView name="plus" size={15} tintColorClassName="accent-foreground" />
+                      </Pressable>
+                    </View>
+                  </View>
                 </ListSection>
 
                 <ListSection>

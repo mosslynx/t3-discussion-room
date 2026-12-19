@@ -123,6 +123,9 @@ export function resolveDiscussionRoster(
   };
 }
 
+export const MIN_DISCUSSION_FOLLOW_UPS = 1;
+export const MAX_DISCUSSION_FOLLOW_UPS = 50;
+
 export const DiscussionMaterials = Schema.Struct({
   attachments: Schema.Array(ChatAttachment).check(Schema.isMaxLength(100)),
   context: Schema.optionalKey(OrchestrationMessageContext),
@@ -136,7 +139,12 @@ const discussionAudience = Schema.Struct({
   shareOnly: Schema.optionalKey(Schema.Boolean),
   includeHistory: Schema.optionalKey(Schema.Boolean),
   followUps: Schema.optionalKey(
-    NonNegativeInt.check(Schema.isBetween({ minimum: 1, maximum: 12 })),
+    NonNegativeInt.check(
+      Schema.isBetween({
+        minimum: MIN_DISCUSSION_FOLLOW_UPS,
+        maximum: MAX_DISCUSSION_FOLLOW_UPS,
+      }),
+    ),
   ),
   recipients: Schema.Array(NonNegativeInt).check(Schema.isMinLength(1)),
   automatic: Schema.Boolean,

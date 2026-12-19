@@ -152,6 +152,7 @@ import {
 import {
   EMPTY_DISCUSSION_FIND_RESULT,
   appendDiscussionDraftQuotes,
+  clampDiscussionFollowUps,
   collectDiscussionPublicTurns,
   collectLatestReviewedTurnByThreadId,
   createDiscussionDraftQuote,
@@ -182,6 +183,7 @@ import {
   isTypingLeadingDiscussionMention,
   nextDiscussionMemberName,
   removeDiscussionDraftQuote,
+  resolveContinueDiscussionFollowUps,
   resolveDiscussionLinkableImplementations,
   resolveDiscussionPublicTitle,
   resolveDiscussionReviewStagedState,
@@ -507,7 +509,9 @@ export function DiscussionComposer({
   const [lastGroupResponse, setLastGroupResponse] = useState<"normal" | "free">(
     latest?.automatic ? "free" : "normal",
   );
-  const [followUps, setFollowUps] = useState(latest?.followUps ?? 3);
+  const [followUps, setFollowUps] = useState(() =>
+    clampDiscussionFollowUps(latest?.followUps ?? 3),
+  );
   const [autoSummarize, setAutoSummarize] = useState(
     latest?.autoSummarize === true || typeof latest?.autoSummarize === "number",
   );
@@ -1785,7 +1789,7 @@ export function DiscussionComposer({
         ...(audience ? { audience } : {}),
         ...(shares.length ? { shares: [...shares] } : {}),
         ...(effectiveResponse === "share" ? { shareOnly: true } : {}),
-        ...(automatic ? { followUps } : {}),
+        ...(automatic ? { followUps: clampDiscussionFollowUps(followUps) } : {}),
         ...(automatic && autoSummarize ? { autoSummarize: true as const } : {}),
         ...(mode === "independent" && effectiveIncludeHistory ? { includeHistory: true } : {}),
         ...(context || attachments.length
@@ -1901,7 +1905,11 @@ export function DiscussionComposer({
     if (!canContinue || !run) return;
     const continueEligible = activeEligible;
     if (continueEligible.length < 2) return;
-    const continueFollowUps = turnItem.message.followUps ?? followUps;
+    const continueFollowUps = resolveContinueDiscussionFollowUps({
+      responseMode: effectiveResponse,
+      composerFollowUps: followUps,
+      turnFollowUps: turnItem.message.followUps,
+    });
     const continueMessage: DiscussionMessage = {
       visibility: audience === null ? "public" : "group",
       ...(audience ? { audience } : {}),
@@ -2411,7 +2419,7 @@ export function DiscussionComposer({
           members={members}
           activeMemberIndices={activeMemberIndices}
           followUps={followUps}
-          onFollowUpsChange={setFollowUps}
+          onFollowUpsChange={(count) => setFollowUps(clampDiscussionFollowUps(count))}
           autoSummarize={autoSummarize}
           onAutoSummarizeChange={setAutoSummarize}
           onCancel={() => setSharing(null)}
@@ -2747,7 +2755,7 @@ export function DiscussionComposer({
                   }}
                   onSelectFollowUps={(count) => {
                     if (!canUseMultiMemberModes) return;
-                    setFollowUps(count);
+                    setFollowUps(clampDiscussionFollowUps(count));
                     setResponse("free");
                     setLastGroupResponse("free");
                     setError(null);

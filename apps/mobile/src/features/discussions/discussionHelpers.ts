@@ -1,6 +1,7 @@
 import {
   buildDiscussionImplementationPrompt,
   canUseDiscussionSwarmToggle,
+  clampDiscussionFollowUps,
   discussionDefaultSummaryMember,
   discussionDisplayTitle,
   discussionMentions,
@@ -749,7 +750,7 @@ export function deriveDiscussionComposerDefaults(
     audience: discussionMessageAudience(latest, fallbackMemberCount),
     responseMode:
       latest.visibility === "independent" ? "independent" : latest.automatic ? "free" : "normal",
-    followUps: latest.followUps ?? 3,
+    followUps: clampDiscussionFollowUps(latest.followUps ?? 3),
     autoSummarize: latest.autoSummarize === true || typeof latest.autoSummarize === "number",
     includeHistory: latest.includeHistory ?? false,
   };
@@ -1060,7 +1061,7 @@ export function buildDiscussionMessagePayload(input: {
           : "group";
   const automatic =
     input.responseMode === "free" && (visibility === "public" || visibility === "group");
-  const normalizedFollowUps = Math.max(1, Math.min(12, Math.round(input.followUps)));
+  const normalizedFollowUps = clampDiscussionFollowUps(input.followUps);
 
   const routing: Omit<DiscussionMessage, "question" | "models"> = {
     visibility,

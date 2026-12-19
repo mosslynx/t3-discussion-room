@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   canUseDiscussionSwarmToggle,
+  clampDiscussionFollowUps,
   discussionBranchSummaries,
   discussionDisplayTitle,
   discussionIndependentPriorRoundCount,
@@ -958,7 +959,7 @@ function DiscussionNewView(props: {
               onChangeResponseMode={setResponseMode}
               canUseMultiMemberModes
               followUps={followUps}
-              onChangeFollowUps={setFollowUps}
+              onChangeFollowUps={(next) => setFollowUps(clampDiscussionFollowUps(next))}
               autoSummarize={autoSummarize}
               onChangeAutoSummarize={setAutoSummarize}
               includeHistory={false}
@@ -1109,7 +1110,11 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const setResponseMode = (next: DiscussionResponseMode) =>
     setRawComposerState((prev) => ({ ...prev, initializedFromDetail: true, responseMode: next }));
   const setFollowUps = (next: number) =>
-    setRawComposerState((prev) => ({ ...prev, initializedFromDetail: true, followUps: next }));
+    setRawComposerState((prev) => ({
+      ...prev,
+      initializedFromDetail: true,
+      followUps: clampDiscussionFollowUps(next),
+    }));
   const setAutoSummarize = (next: boolean) =>
     setRawComposerState((prev) => ({ ...prev, initializedFromDetail: true, autoSummarize: next }));
   const setIncludeHistory = (next: boolean) =>

@@ -30,6 +30,7 @@ import {
   DISCUSSION_NEW_PARAM,
   MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS,
   appendDiscussionDraftQuotes,
+  clampDiscussionFollowUps,
   collectDiscussionPublicTurns,
   collectLatestReviewedTurnByThreadId,
   collectSidebarDiscussions,
@@ -58,6 +59,8 @@ import {
   discussionRunProjectId,
   discussionSearchParamValue,
   discussionSendActionMode,
+  parseDiscussionFollowUpsInput,
+  resolveContinueDiscussionFollowUps,
   discussionSummaryMarkdown,
   discussionTimeline,
   discussionTurnItems,
@@ -4052,5 +4055,33 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
       turn: 0,
       summary: null,
     });
+  });
+
+  it("supports custom discussion follow-up counts from 1 to 50 for composer and continue actions", () => {
+    expect(clampDiscussionFollowUps(1)).toBe(1);
+    expect(clampDiscussionFollowUps(20)).toBe(20);
+    expect(clampDiscussionFollowUps(50)).toBe(50);
+    expect(clampDiscussionFollowUps(0)).toBe(1);
+    expect(clampDiscussionFollowUps(51)).toBe(50);
+
+    expect(parseDiscussionFollowUpsInput("15")).toBe(15);
+    expect(parseDiscussionFollowUpsInput("99")).toBe(50);
+    expect(parseDiscussionFollowUpsInput("0")).toBe(1);
+    expect(parseDiscussionFollowUpsInput("")).toBeNull();
+
+    expect(
+      resolveContinueDiscussionFollowUps({
+        responseMode: "free",
+        composerFollowUps: 24,
+        turnFollowUps: 3,
+      }),
+    ).toBe(24);
+    expect(
+      resolveContinueDiscussionFollowUps({
+        responseMode: "normal",
+        composerFollowUps: 3,
+        turnFollowUps: 18,
+      }),
+    ).toBe(18);
   });
 });

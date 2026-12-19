@@ -1767,6 +1767,38 @@ it("switches main-room segmented modes and auto follow-up popover, and hides mod
     .element(screen.getByRole("button", { name: "Auto follow-up · 6 · Auto-summarize" }))
     .toBeVisible();
 
+  // Custom follow-up stepper and direct numeric entry (1-50, clamps out-of-range on commit).
+  const customInput = popover.getByRole("textbox", { name: "Custom follow-up count" });
+  await expect.element(customInput).toHaveValue("6");
+  await popover.getByRole("button", { name: "Increase follow-up count" }).click();
+  await expect
+    .element(screen.getByRole("button", { name: "Auto follow-up · 7 · Auto-summarize" }))
+    .toBeVisible();
+  await customInput.fill("15");
+  await expect
+    .element(screen.getByRole("button", { name: "Auto follow-up · 15 · Auto-summarize" }))
+    .toBeVisible();
+  // Temporary clear does not fight typing and restores current count on blur.
+  await customInput.fill("");
+  await expect.element(customInput).toHaveValue("");
+  await expect
+    .element(screen.getByRole("button", { name: "Auto follow-up · 15 · Auto-summarize" }))
+    .toBeVisible();
+  await customInput.fill("99");
+  await popover.getByRole("button", { name: "Decrease follow-up count" }).click();
+  await expect
+    .element(screen.getByRole("button", { name: "Auto follow-up · 49 · Auto-summarize" }))
+    .toBeVisible();
+  await customInput.fill("0");
+  await popover.getByRole("button", { name: "Increase follow-up count" }).click();
+  await expect
+    .element(screen.getByRole("button", { name: "Auto follow-up · 2 · Auto-summarize" }))
+    .toBeVisible();
+  await popover.getByRole("button", { name: "Up to 6 follow-ups" }).click();
+  await expect
+    .element(screen.getByRole("button", { name: "Auto follow-up · 6 · Auto-summarize" }))
+    .toBeVisible();
+
   // Switching to Independent hides Auto follow-up, shows prior-discussion toggle and quiet status.
   await independentButton.click();
   await expect.element(independentButton).toHaveAttribute("aria-pressed", "true");
