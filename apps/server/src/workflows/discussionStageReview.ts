@@ -265,18 +265,24 @@ export const cleanupPendingStageReviewAttachments = Effect.fn(
 });
 
 export const deleteStageReviewSnapshotRef = Effect.fn("DiscussionStageReview.deleteSnapshotRef")(
-  function* (cwd: string, snapshotRef: string): Effect.fn.Return<void> {
+  function* (cwd: string, snapshotRef: string): Effect.fn.Return<boolean> {
     const git = Option.getOrNull(yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver));
-    if (git === null) return;
-    yield* git
-      .execute({
+    if (git === null) return false;
+    const exists = yield* Effect.try({
+      try: () => NodeFS.existsSync(cwd),
+      catch: () => false,
+    }).pipe(Effect.orElseSucceed(() => false));
+    if (!exists) return false;
+    const result = yield* Effect.result(
+      git.execute({
         operation: "DiscussionStageReview.deleteSnapshotRef",
         cwd,
         args: ["update-ref", "-d", snapshotRef],
         allowNonZeroExit: true,
         timeoutMs: GIT_STAGE_FREEZE_TIMEOUT_MS,
-      })
-      .pipe(Effect.ignore);
+      }),
+    );
+    return Result.isSuccess(result) && result.success.exitCode === 0;
   },
 );
 

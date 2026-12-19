@@ -1,11 +1,13 @@
 // The steps that involve someone else: an agent that returns data, and a person who answers.
 import { DISCUSSION_WORKFLOW, type DiscussionMaterials, type ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import { identity } from "effect/Function";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Activity, DurableDeferred } from "effect/workflow";
@@ -146,13 +148,101 @@ export const TurnEnd = Schema.Union([
 ]);
 export type TurnEnd = typeof TurnEnd.Type;
 
+const STOP_PENDING_RETRY_EVERY = Duration.seconds(30);
+const STOP_PENDING_RETRY_TIMES = 20;
+
 /** The turn's result, or its thread stopped when the step's time is up. */
-export const settleTurn = Effect.fn("workflow.agent.settle")(function* ({
-  agent: watch,
-}: TurnWatch): Effect.fn.Return<TurnEnd, never, WorkflowAgents> {
+export const settleTurn = Effect.fn("workflow.agent.settle")(function* (
+  { agent: watch }: TurnWatch,
+  options?: { readonly stopRetryEvery?: Duration.Duration | undefined },
+): Effect.fn.Return<TurnEnd, never, WorkflowAgents> {
   const agents = yield* WorkflowAgents;
   const { turn, startedAt } = watch;
   const threadOf = { threadId: turn.threadId, environment: turn.environment };
+  if (watch.stopPending === true) {
+    const stopRetryEvery = options?.stopRetryEvery ?? STOP_PENDING_RETRY_EVERY;
+    const stopOutcome = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const stopDone = yield* Deferred.make<"stopped" | "ended" | "failed">();
+        const stopSucceeded = yield* Deferred.make<"stopped" | "ended">();
+        yield* Effect.forkScoped(
+          agents.interrupt({ ...threadOf, turnId: turn.turnId }).pipe(
+            Effect.retry({
+              schedule: Schedule.spaced(stopRetryEvery),
+              times: STOP_PENDING_RETRY_TIMES,
+              while: (error) => error.final !== true,
+            }),
+            Effect.match({
+              onSuccess: (outcome) => outcome,
+              onFailure: () => "failed" as const,
+            }),
+            Effect.tap((outcome) =>
+              outcome === "stopped" || outcome === "ended"
+                ? Deferred.succeed(stopSucceeded, outcome)
+                : Effect.void,
+            ),
+            Effect.flatMap((outcome) => Deferred.succeed(stopDone, outcome)),
+          ),
+        );
+        const resultTask = agents
+          .result(turn, {
+            quiet: watch.quietMs === undefined ? undefined : Duration.millis(watch.quietMs),
+          })
+          .pipe(
+            Effect.retry({
+              schedule: Schedule.spaced(stopRetryEvery),
+              times: STOP_PENDING_RETRY_TIMES,
+              while: (error) => error.final !== true,
+            }),
+            Effect.map((result) => ({ kind: "result" as const, result })),
+            Effect.catch((error) =>
+              // Never cut short an in-flight stop retry when result reads fail: wait until
+              // interrupt either succeeds or exhausts its bounded retry policy.
+              Deferred.await(stopDone).pipe(
+                Effect.map((stop) => ({ kind: "result_failed" as const, error, stop })),
+              ),
+            ),
+          );
+        const raced = yield* Effect.raceFirst(
+          resultTask,
+          Deferred.await(stopSucceeded).pipe(
+            Effect.map((stop) => ({ kind: "stop_succeeded" as const, stop })),
+          ),
+        );
+        if (raced.kind === "result") {
+          return raced.result;
+        }
+        if (raced.kind === "stop_succeeded") {
+          const read = yield* agents
+            .result(turn, {
+              quiet: watch.quietMs === undefined ? undefined : Duration.millis(watch.quietMs),
+            })
+            .pipe(Effect.timeoutOption("5 seconds"), Effect.option);
+          if (Option.isSome(read) && Option.isSome(read.value)) {
+            return read.value.value;
+          }
+          return {
+            ending: "stopped" as const,
+            detail: "Stopped after launch.",
+            reply: "",
+          };
+        }
+        if (raced.stop === "stopped" || raced.stop === "ended") {
+          return {
+            ending: "stopped" as const,
+            detail: "Stopped after launch.",
+            reply: "",
+          };
+        }
+        return {
+          ending: "failed" as const,
+          detail: text(raced.error),
+          reply: "",
+        };
+      }),
+    );
+    return { result: stopOutcome };
+  }
   const resultOf = (quiet: number | undefined) =>
     agents
       .result(turn, { quiet: quiet === undefined ? undefined : Duration.millis(quiet) })
@@ -379,18 +469,18 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
       });
     });
     const startOrAttach = Effect.gen(function* () {
+      const lookupExistingTurn = () =>
+        agents.findStartedTurn !== undefined
+          ? agents.findStartedTurn({
+              key: fullKey,
+              thread: thread?.threadId,
+              environment: thread === undefined ? options.environment : thread.environment,
+            })
+          : Effect.undefined;
+
       // On crash recovery before `journaled("start")` commits, reattach to an already-persisted
       // deterministic turn rather than failing liveness checks and orphaning the live run.
-      const existingTurn =
-        chatTurn && agents.findStartedTurn !== undefined
-          ? yield* Effect.orDie(
-              agents.findStartedTurn({
-                key: fullKey,
-                thread: thread?.threadId,
-                environment: thread === undefined ? options.environment : thread.environment,
-              }),
-            )
-          : undefined;
+      const existingTurn = chatTurn ? yield* Effect.orDie(lookupExistingTurn()) : undefined;
       if (existingTurn !== undefined) {
         return existingTurn;
       }
@@ -400,7 +490,23 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
         }
         yield* ensureStageReviewThreadAlive;
       }
-      return yield* request;
+      const started = yield* Effect.result(request);
+      if (Result.isSuccess(started)) {
+        return started.success;
+      }
+      // If `agents.start` failed after persisting the deterministic run (e.g. post-commit
+      // projection read error), re-check deterministic identity before recording a failure:
+      // adopt if persisted, die to retry if uncertain, or fail only when confirmed absent.
+      if (agents.findStartedTurn !== undefined) {
+        const rechecked = yield* Effect.result(lookupExistingTurn());
+        if (Result.isFailure(rechecked)) {
+          return yield* Effect.die(rechecked.failure);
+        }
+        if (rechecked.success !== undefined) {
+          return rechecked.success;
+        }
+      }
+      return yield* started.failure;
     });
     return Effect.gen(function* () {
       const launched = yield* startOrAttach.pipe(

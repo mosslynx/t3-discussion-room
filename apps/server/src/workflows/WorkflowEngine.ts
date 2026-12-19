@@ -507,31 +507,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       watchingTurns.delete(id);
       return;
     }
-    const settle = watch.value.agent.stopPending
-      ? Effect.scoped(
-          Effect.andThen(
-            Effect.forkScoped(
-              stopTurn(watch.value.agent.turn).pipe(
-                Effect.retry({
-                  schedule: Schedule.spaced(STOP_RETRY_EVERY),
-                  times: 20,
-                  while: (error) => error.final !== true,
-                }),
-                Effect.catchCause((cause) =>
-                  Cause.hasInterruptsOnly(cause)
-                    ? Effect.void
-                    : Effect.logWarning("Could not retry discussion turn stop", cause).pipe(
-                        Effect.annotateLogs({ wait: id }),
-                      ),
-                ),
-                Effect.asVoid,
-              ),
-            ),
-            settleTurn(watch.value),
-          ),
-        )
-      : settleTurn(watch.value);
-    const fiber = yield* settle.pipe(
+    const fiber = yield* settleTurn(watch.value).pipe(
       Effect.flatMap(encodeTurnEnd),
       Effect.catch((error) => encodeTurnEnd({ lost: text(error) })),
       Effect.flatMap(
@@ -2175,7 +2151,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       Effect.map((rows) =>
         rows.flatMap((row) => {
           const decoded = decodeStageReviewLaunchIntent(row.valueJson);
-          return Option.isSome(decoded) ? [{ key: row.key, intent: decoded.value }] : [];
+          return Option.isSome(decoded)
+            ? [{ key: row.key, intent: decoded.value, rawValueJson: row.valueJson }]
+            : [];
         }),
       ),
     );
@@ -2288,8 +2266,14 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           if (Option.isSome(decoded)) discussionProject = decoded.value.project;
         }
       }
-      let cleanupCwd = input.implCwd ?? null;
-      if (cleanupCwd === null && discussionProject !== undefined) {
+      const candidateCwds: Array<string> = [];
+      const addCandidateCwd = (candidate: string | null) => {
+        if (candidate !== null && !candidateCwds.includes(candidate)) {
+          candidateCwds.push(candidate);
+        }
+      };
+      addCandidateCwd(input.implCwd ?? null);
+      if (discussionProject !== undefined) {
         const validated = yield* Effect.result(
           validateDiscussionImplementationThread({
             discussionProject,
@@ -2297,19 +2281,18 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           }).pipe(provideDiscussionImplServices),
         );
         if (Result.isSuccess(validated)) {
-          cleanupCwd = validated.success.cwd;
+          addCandidateCwd(validated.success.cwd);
         }
       }
-      // Fall back to the discussion project's main repository when the implementation thread or
-      // worktree was already deleted, since git worktrees share refs with the main repository.
-      if (cleanupCwd === null) {
-        cleanupCwd = yield* resolveDiscussionProjectWorkspaceRoot(discussionProject);
-      }
-      if (cleanupCwd !== null) {
-        yield* deleteStageReviewSnapshotRef(cleanupCwd, refToClean).pipe(
+      // Always include the discussion project's main repository as fallback when the
+      // implementation thread or its worktree directory has already been deleted on disk.
+      addCandidateCwd(yield* resolveDiscussionProjectWorkspaceRoot(discussionProject));
+      for (const cleanupCwd of candidateCwds) {
+        const deleted = yield* deleteStageReviewSnapshotRef(cleanupCwd, refToClean).pipe(
           provideDiscussionImplServices,
-          Effect.ignore,
+          Effect.orElseSucceed(() => false),
         );
+        if (deleted) break;
       }
     }
   });
@@ -3492,8 +3475,27 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     stageReviewWatchers.set(key, fiber);
   });
   const recoverOrphanedStageReviewIntents = Effect.gen(function* () {
+    const deleteIntentIfUnchanged = (
+      targetRunId: string,
+      intentKeyToDelete: string,
+      expectedRawValueJson: string,
+    ) =>
+      discussionUpdates.withLock(
+        targetRunId,
+        Effect.gen(function* () {
+          if (activeLaunchIntents.has(intentKeyToDelete)) return;
+          const currentRaw = yield* keyValues
+            .get(intentKeyToDelete)
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+          if (currentRaw === expectedRawValueJson) {
+            yield* keyValues
+              .delete(intentKeyToDelete)
+              .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+          }
+        }),
+      );
     const intents = yield* readLaunchIntents(DISCUSSION_STAGE_REVIEW_INTENT_KEY_PREFIX);
-    for (const { key, intent } of intents) {
+    for (const { key, intent, rawValueJson } of intents) {
       if (activeLaunchIntents.has(key)) continue;
       if (Option.isNone(threadManagement)) continue;
       // Re-verify deterministic derived identities before acting on any stored intent row.
@@ -3510,16 +3512,17 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         (intent.stageReviewId !== undefined &&
           intent.stageReviewId !== expectedDerived.stageReviewId)
       ) {
-        yield* keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+        yield* deleteIntentIfUnchanged(intent.runId, key, rawValueJson);
         continue;
       }
       // Refuse automatic recovery for legacy fingerprintless intents or any fingerprint mismatch
       // against the persisted idempotency / baseline record so a conflicting retry can never
       // hijack recovery for an earlier run with the same deterministic messageId.
       if (intent.requestFingerprint === undefined) {
-        yield* keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+        yield* deleteIntentIfUnchanged(intent.runId, key, rawValueJson);
         continue;
       }
+      const intentFingerprint = intent.requestFingerprint;
       const idempotencyKeyForIntent = `${DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX}${intent.runId}:${expectedKeyHash}`;
       const rawStoredFp = yield* keyValues
         .get(idempotencyKeyForIntent)
@@ -3535,21 +3538,13 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           : Option.getOrUndefined(decodeDiscussionImplLaunchBaseline(rawBaselineForIntent));
       if (
         storedFp === undefined ||
-        storedFp !== intent.requestFingerprint ||
+        storedFp !== intentFingerprint ||
         (baselineForIntent !== undefined &&
-          baselineForIntent.requestFingerprint !== intent.requestFingerprint)
+          baselineForIntent.requestFingerprint !== intentFingerprint)
       ) {
-        yield* keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+        yield* deleteIntentIfUnchanged(intent.runId, key, rawValueJson);
         continue;
       }
-      const expectedExecutionId =
-        baselineForIntent?.discussionExecutionId ?? intent.discussionExecutionId;
-      const expectedInitialImplStepSeq =
-        baselineForIntent?.initialImplStepSeq ?? intent.initialImplStepSeq ?? 0;
-      const expectedContinueWasLinked =
-        baselineForIntent?.continueWasLinked ??
-        intent.continueWasLinked ??
-        intent.continueThreadId !== undefined;
       const targetThreadId = intent.continueThreadId ?? intent.expectedThreadId;
       const shellResult = yield* Effect.result(
         threadManagement.value
@@ -3575,10 +3570,46 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         intent.runId,
         Effect.gen(function* () {
           if (activeLaunchIntents.has(key)) return undefined;
+          const currentRaw = yield* keyValues
+            .get(key)
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+          if (currentRaw !== rawValueJson) return undefined;
           const row = yield* store.run(intent.runId);
           if (matchedRun === null || row === undefined) {
             yield* keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
             return undefined;
+          }
+          const latestRawBaseline = yield* keyValues
+            .get(baselineKeyForIntent)
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+          const latestBaseline =
+            latestRawBaseline === undefined
+              ? undefined
+              : Option.getOrUndefined(decodeDiscussionImplLaunchBaseline(latestRawBaseline));
+          const expectedExecutionId =
+            latestBaseline?.discussionExecutionId ?? intent.discussionExecutionId;
+          const expectedInitialImplStepSeq =
+            latestBaseline?.initialImplStepSeq ?? intent.initialImplStepSeq ?? 0;
+          const expectedContinueWasLinked =
+            latestBaseline?.continueWasLinked ??
+            intent.continueWasLinked ??
+            intent.continueThreadId !== undefined;
+          // Backfill durable baseline for upgraded fingerprinted intents BEFORE deleting the
+          // temporary intent so later same-key retries keep the original unlink/execution baseline.
+          if (latestBaseline === undefined) {
+            yield* keyValues
+              .set(
+                baselineKeyForIntent,
+                WorkflowStore.jsonText(
+                  encodeDiscussionImplLaunchBaseline({
+                    discussionExecutionId: expectedExecutionId,
+                    initialImplStepSeq: expectedInitialImplStepSeq,
+                    continueWasLinked: expectedContinueWasLinked,
+                    requestFingerprint: intentFingerprint,
+                  }),
+                ),
+              )
+              .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
           }
           const executionId = yield* store.discussionExecutionId(intent.runId);
           if (
@@ -3918,11 +3949,13 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         const pending = yield* store.mailNext([{ runId, wait }]);
         if (pending) {
           const pendingReviewId = stageReviewIdFromMail(pending);
+          // Old clients omitting `stageReviewId` may only dequeue regular user messages;
+          // cancelling a queued stage review via `dequeue` requires an exact reviewId match.
           const skipMismatchedDequeue =
             action._tag === "dequeue" &&
-            ((action.stageReviewId === null && pendingReviewId !== null) ||
-              (typeof action.stageReviewId === "string" &&
-                pendingReviewId !== action.stageReviewId));
+            (pendingReviewId !== null
+              ? action.stageReviewId !== pendingReviewId
+              : typeof action.stageReviewId === "string");
           if (!skipMismatchedDequeue) {
             yield* cancelStageReviewForMailLocked(
               runId,

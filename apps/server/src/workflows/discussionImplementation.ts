@@ -2449,11 +2449,13 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
         : params.idempotencyStore.write(idempotencyRecordKey, requestFingerprint).pipe(
             Effect.andThen(effect),
             Effect.onError(() =>
-              threads.getThreadShell(implThreadId).pipe(
-                Effect.provideService(SqlClient.SafeIntegers, false),
-                Effect.orElseSucceed(() => null),
-                Effect.flatMap((shell) =>
-                  shell === null
+              Effect.result(
+                threads
+                  .getThreadShell(implThreadId)
+                  .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+              ).pipe(
+                Effect.flatMap((shellResult) =>
+                  Result.isSuccess(shellResult) && shellResult.success === null
                     ? params.idempotencyStore!.delete(idempotencyRecordKey)
                     : Effect.void,
                 ),
