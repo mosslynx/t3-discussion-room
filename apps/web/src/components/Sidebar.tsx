@@ -322,6 +322,7 @@ import {
   mergeSidebarSearchResults,
   parseDiscussionSearchParam,
   searchSidebarDiscussions,
+  selectDiscussionRoomSearchParam,
   selectDiscussionSearchParam,
   sidebarDiscussionKey,
   type SidebarDiscussionItem,
@@ -335,6 +336,7 @@ import {
   isDraftRoutePathname,
   openProjectDiscussion,
   useShownDiscussionParam,
+  useShownDiscussionRoomParam,
 } from "./sidebar/discussionNavigation";
 import {
   formatDiscussionSidebarKey,
@@ -1182,6 +1184,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // A Settings or Usage modal keeps the thread behind it current.
   const { shownTarget: routeTarget, modalOpen: routeModalOpen } = useShownThreadRouteTarget();
   const shownDiscussionParam = useShownDiscussionParam(routeModalOpen);
+  const shownDiscussionRoomParam = useShownDiscussionRoomParam(routeModalOpen);
   const discussionSidebarSlot = useDiscussionSidebarSlot();
   const hasDiscussionSidebarSlot = discussionSidebarSlot !== null;
   const activeDiscussionOwnerKey = discussionSidebarSlot?.activeOwnerKey ?? null;
@@ -1190,6 +1193,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const setDiscussionSlotElement = discussionSidebarSlot?.setSlotElement;
   const parsedShownDiscussion = parseDiscussionSearchParam(shownDiscussionParam);
   const isDiscussionOpen = parsedShownDiscussion !== null;
+  const shownDiscussionShellParam = isDiscussionOpen
+    ? shownDiscussionParam
+    : shownDiscussionRoomParam;
+  const isDiscussionRoomShellOpen = shownDiscussionShellParam !== null;
   // Read matches, not location, so this agrees with the params routeTarget reads.
   const routeUtilityPathname = useMatches({
     select: (matches) =>
@@ -1760,7 +1767,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       if (peekedDiscussionKey === slotKey) {
         setPeekedDiscussionKey?.(null);
       }
-      const liveRunId = selectDiscussionSearchParam(router.state.location);
+      const liveRunId =
+        selectDiscussionSearchParam(router.state.location) ??
+        selectDiscussionRoomSearchParam(router.state.location);
       const currentTarget = resolveThreadRouteTarget(router.state.matches.at(-1)?.params ?? {});
       const currentEnvId =
         currentTarget?.kind === "server"
@@ -4274,8 +4283,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     shortcutLabelForCommand(keybindings, "chat.new") ??
     (canReuseCurrentProject ? shortcutLabelForCommand(keybindings, "chat.newLocal") : undefined);
   const newThreadInProjectShortcutLabel = shortcutLabelForCommand(keybindings, "chat.newLocal");
-  const currentDiscussionKey = isDiscussionOpen
-    ? formatDiscussionSidebarKey(shownEnvironmentId, shownDiscussionParam)
+  const currentDiscussionKey = isDiscussionRoomShellOpen
+    ? formatDiscussionSidebarKey(shownEnvironmentId, shownDiscussionShellParam)
     : null;
   const isPeekingGlobal =
     currentDiscussionKey !== null && peekedDiscussionKey === currentDiscussionKey;

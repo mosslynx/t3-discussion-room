@@ -519,6 +519,7 @@ export function readDelegatedUnderParent(): ReadonlySet<string> {
 function shellParentThreadId(
   thread: Pick<OrchestrationV2ThreadShell, "forkedFrom" | "lineage">,
 ): ThreadId | null {
+  if (thread.lineage.hideInheritedForkHistory === true) return null;
   return thread.forkedFrom?.type === "run"
     ? thread.forkedFrom.threadId
     : thread.lineage.parentThreadId;
@@ -532,6 +533,7 @@ export function selectThreadRelationshipShells(
 ): ReadonlyArray<OrchestrationV2ThreadShell> {
   const named = new Set<string>([threadId]);
   if (projection !== null) {
+    const hideInheritedForkHistory = projection.thread.lineage.hideInheritedForkHistory === true;
     const parentThreadId = shellParentThreadId(projection.thread);
     if (parentThreadId !== null) named.add(parentThreadId);
     for (const subagent of projection.subagents) {
@@ -541,6 +543,13 @@ export function selectThreadRelationshipShells(
       }
     }
     for (const transfer of projection.contextTransfers) {
+      if (
+        hideInheritedForkHistory &&
+        transfer.type === "fork" &&
+        transfer.targetThreadId === threadId
+      ) {
+        continue;
+      }
       named.add(transfer.sourceThreadId);
       named.add(transfer.targetThreadId);
     }

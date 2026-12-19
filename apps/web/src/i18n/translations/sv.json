@@ -21144,8 +21144,10 @@
   "f08f50f15e5fb4d4": "Hantera nyckel",
   "a00f790f49e96b07": "Inte nedladdad",
   "5d91deb6e6c5cb88": "Klar",
-  "7a1900b7ac10f58e": ["Open ", ["label"]],
-  "89d1677e94b41f3c": "Open",
+  "1ac49a54d24f2179": "Fork",
+  "d9b739496169526f": "Summary",
+  "0d3e6dcf9adcff76": ["Open ", ["label"], " in all threads"],
+  "2fbeff7722c1fa43": "Open in all threads",
   "d659486fcc3a2f0b": [
     "Din första diktering använder ",
     ["label"],
@@ -24018,6 +24020,8 @@
   "f6aca8a420940757": "Continue in thread",
   "ea5adeea5d2429d0": "Implementation thread",
   "881bcc3b67736c3e": "Choose an active thread",
+  "970457ec940d74f6": ["Inherit ", ["member"], "'s discussion memory"],
+  "a38172c254996e38": "Inherit member's discussion memory",
   "b390eb092140c92b": "Describe the revisions to send…",
   "c59a06bf9d82df8e": "Describe what to implement…",
   "bcea7574f903c219": "Dispatching…",
@@ -24033,6 +24037,45 @@
   "89dc31c495d17f9a": "Implementer",
   "12b27bbe45e15858": "New worktree",
   "0fc9e475ddec7595": "Current workspace",
+  "8cea88ae57499fb4": "Only available when implementing with a discussion member.",
+  "db04bf1d5138c4c7": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " hasn't completed a public reply yet, so this will start fresh."
+  ],
+  "5f14498fb09e4154": [
+    "Carries ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    "'s public discussion context into a writable thread (private chats excluded). Public rounds stay readable via",
+    " ",
+    {
+      "t": "code",
+      "i": 2,
+      "c": {
+        "i": 3,
+        "v": "v"
+      }
+    },
+    "."
+  ],
+  "28d5e6bb82d55af5": [
+    "Starts a fresh thread. Public rounds remain readable via",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    "."
+  ],
   "87d0b7005cf0bc62": "Brief",
   "e5ab12b34371326f": [
     "Public discussion is linked via",
@@ -24063,6 +24106,8 @@
   ],
   "0e22a8fec9ad6948": "Could not start implementation thread.",
   "75ef90e14975c2c0": "Implementation started, but could not link to discussion",
+  "8cf2e6527904a644": "Started fresh implementation thread",
+  "bed0c08e25559094": "Could not inherit member discussion memory. Public rounds remain readable via t3_discussion_read.",
   "0049adee1bf3f250": "Could not send follow-up to implementation thread.",
   "fa9222b02b17836f": "Follow-up sent, but could not update discussion link",
   "a27568d6bdc63be2": "Question only",

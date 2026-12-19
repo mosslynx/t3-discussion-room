@@ -2,6 +2,7 @@ import {
   canUseDiscussionSwarmToggle,
   type DiscussionImplementationMode,
   type DiscussionLinkableImplementation,
+  type DiscussionMemberMemoryEligibility,
 } from "@t3tools/client-runtime/discussion";
 import type { DiscussionInput, ModelSelection, ServerConfig, ThreadId } from "@t3tools/contracts";
 import * as Haptics from "expo-haptics";
@@ -19,13 +20,16 @@ import { SheetScrollView } from "../../components/ui/SheetScrollView";
 import { ThemedSwitch } from "../../components/ui/ThemedSwitch";
 import { cn } from "../../lib/cn";
 import {
+  applyDiscussionImplementMemberSelection,
   buildDiscussionImplementDefaultBrief,
   formatDiscussionImplementationLabel,
   modelDisplayLabel,
   providerForInstance,
+  resolveDiscussionMemberMemoryToggleState,
 } from "./discussionHelpers";
 
 export interface DiscussionImplementDraft {
+  readonly draftId: string;
   readonly turn: number;
   readonly summaryMarkdown: string | null;
   readonly mode: DiscussionImplementationMode;
@@ -33,6 +37,7 @@ export interface DiscussionImplementDraft {
   readonly selectedMemberIndex: number | null;
   readonly customModelSelection: ModelSelection | null;
   readonly workspaceMode: "worktree" | "local";
+  readonly inheritMemberMemory: boolean;
   readonly useSwarm: boolean;
   readonly brief: string;
   readonly briefEditedByUser: boolean;
@@ -45,6 +50,8 @@ export interface DiscussionImplementSheetProps {
   readonly activeMembers: ReadonlyArray<number>;
   readonly selections: ReadonlyArray<ModelSelection>;
   readonly serverConfig: ServerConfig | null;
+  readonly supportsMemberMemoryFork: boolean;
+  readonly memberMemoryEligibility: ReadonlyMap<number, DiscussionMemberMemoryEligibility>;
   readonly continueCandidates: ReadonlyArray<DiscussionLinkableImplementation>;
   readonly submitting: boolean;
   readonly error: string | null;
@@ -70,12 +77,38 @@ export function DiscussionImplementSheet(props: DiscussionImplementSheetProps) {
   const continueTargetStale = effectiveMode === "continue" && selectedContinueTarget === null;
 
   const activeMemberSelection =
-    draft.selectedMemberIndex !== null ? (selections[draft.selectedMemberIndex] ?? null) : null;
+    draft.customModelSelection === null && draft.selectedMemberIndex !== null
+      ? (selections[draft.selectedMemberIndex] ?? null)
+      : null;
   const activeModelSelection = draft.customModelSelection ?? activeMemberSelection;
   const activeProvider = activeModelSelection
     ? providerForInstance(serverConfig, activeModelSelection.instanceId)
     : undefined;
   const activeDriverKind = activeProvider?.driver ?? null;
+
+  const memoryToggle = resolveDiscussionMemberMemoryToggleState({
+    selectedMemberIndex: draft.selectedMemberIndex,
+    customModelSelection: draft.customModelSelection,
+    inheritMemberMemory: draft.inheritMemberMemory,
+    eligibility: props.memberMemoryEligibility,
+  });
+  const selectedMemberName =
+    memoryToggle.selectedMemberIndex !== null
+      ? (members[memoryToggle.selectedMemberIndex]?.name ??
+        gt`Member ${{ index: memoryToggle.selectedMemberIndex + 1 }}`)
+      : null;
+  const memoryToggleTitle =
+    selectedMemberName !== null
+      ? gt`Inherit ${{ member: selectedMemberName }}'s discussion memory`
+      : gt`Inherit member's discussion memory`;
+  const memoryToggleSubtitle =
+    memoryToggle.reason === "custom-model" || memoryToggle.reason === "no-member"
+      ? gt`Only available when implementing with a discussion member.`
+      : memoryToggle.reason === "ineligible-member" && selectedMemberName !== null
+        ? gt`${{ member: selectedMemberName }} hasn't completed a public reply yet. It will start fresh.`
+        : memoryToggle.effectiveInheritMemberMemory && selectedMemberName !== null
+          ? gt`Carries ${{ member: selectedMemberName }}'s public discussion context into a writable thread (private chats excluded).`
+          : gt`Starts a fresh thread. Public rounds remain readable via t3_discussion_read.`;
 
   const showSwarmToggle = canUseDiscussionSwarmToggle(activeDriverKind, effectiveMode);
   const effectiveUseSwarm = showSwarmToggle && draft.useSwarm;
@@ -140,12 +173,9 @@ export function DiscussionImplementSheet(props: DiscussionImplementSheetProps) {
     const nextDriver = memberSelection
       ? (providerForInstance(serverConfig, memberSelection.instanceId)?.driver ?? null)
       : null;
-    props.onChangeDraft((current) => ({
-      ...current,
-      selectedMemberIndex: memberIndex,
-      customModelSelection: null,
-      useSwarm: canUseDiscussionSwarmToggle(nextDriver, "new") ? current.useSwarm : false,
-    }));
+    props.onChangeDraft((current) =>
+      applyDiscussionImplementMemberSelection(current, memberIndex, nextDriver),
+    );
   };
 
   const handleSelectWorkspaceMode = (workspaceMode: "worktree" | "local") => {
@@ -422,6 +452,38 @@ export function DiscussionImplementSheet(props: DiscussionImplementSheetProps) {
                 </Text>
               </Pressable>
             </ScrollView>
+          </View>
+        ) : null}
+
+        {/* 2b. Discussion member memory inheritance (only when mode === "new" and server supports discussionMemberFork) */}
+        {effectiveMode === "new" && props.supportsMemberMemoryFork ? (
+          <View
+            className={cn(
+              "flex-row items-center gap-3 rounded-xl border border-border-subtle bg-grouped-card px-3 py-2.5",
+              memoryToggle.disabled && "opacity-70",
+            )}
+          >
+            <View className="min-w-0 flex-1 gap-0.5">
+              <Text numberOfLines={2} className="font-t3-medium text-xs text-foreground">
+                {memoryToggleTitle}
+              </Text>
+              <Text className="text-2xs leading-4 text-foreground-muted">
+                {memoryToggleSubtitle}
+              </Text>
+            </View>
+            <ThemedSwitch
+              accessibilityLabel={memoryToggleTitle}
+              accessibilityHint={memoryToggleSubtitle}
+              disabled={disabled || memoryToggle.disabled}
+              value={memoryToggle.effectiveInheritMemberMemory}
+              onValueChange={(nextValue) => {
+                void Haptics.selectionAsync();
+                props.onChangeDraft((current) => ({
+                  ...current,
+                  inheritMemberMemory: nextValue,
+                }));
+              }}
+            />
           </View>
         ) : null}
 

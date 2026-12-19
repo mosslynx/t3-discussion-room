@@ -83,6 +83,7 @@ import {
   resolveDiscussionSummaryAttribution,
   searchSidebarDiscussions,
   selectDiscussionImplementationTargetTurn,
+  selectDiscussionRoomSearchParam,
   selectDiscussionSearchParam,
   setDiscussionProcessOverrides,
   shareSelection,
@@ -103,6 +104,7 @@ import {
   discussionWorkLabel,
   discussionDisplayTitle,
   validateChatDiscussionSearch,
+  validateChatThreadDiscussionSearch,
 } from "./discussion.logic";
 import { DETAILS_CARD_CLEARANCE } from "./chatCanvasLayout";
 import { markdownPlainText } from "./timelineMinimapItems";
@@ -1659,6 +1661,32 @@ describe("sidebar discussion integration logic", () => {
 
     expect(selectDiscussionSearchParam({ search: {} })).toBeNull();
     expect(selectDiscussionSearchParam({ search: { discussion: "  run-7  " } })).toBe("run-7");
+
+    expect(validateChatThreadDiscussionSearch({})).toEqual({});
+    expect(validateChatThreadDiscussionSearch({ discussionRoom: "   " })).toEqual({});
+    expect(validateChatThreadDiscussionSearch({ discussionRoom: DISCUSSION_NEW_PARAM })).toEqual(
+      {},
+    );
+    expect(validateChatThreadDiscussionSearch({ discussionRoom: 42 })).toEqual({});
+    expect(validateChatThreadDiscussionSearch({ discussionRoom: " run-42 " })).toEqual({
+      discussionRoom: "run-42",
+    });
+    expect(
+      validateChatThreadDiscussionSearch({ discussion: " run-1 ", discussionRoom: "run-42" }),
+    ).toEqual({
+      discussion: "run-1",
+    });
+
+    expect(selectDiscussionRoomSearchParam({ search: {} })).toBeNull();
+    expect(selectDiscussionRoomSearchParam({ search: { discussionRoom: "new" } })).toBeNull();
+    expect(selectDiscussionRoomSearchParam({ search: { discussionRoom: "  run-8  " } })).toBe(
+      "run-8",
+    );
+    expect(
+      selectDiscussionRoomSearchParam({
+        search: { discussion: "run-1", discussionRoom: "run-8" },
+      }),
+    ).toBeNull();
   });
 
   it("collects, attributes, filters and sorts discussions by updatedAt descending", () => {
@@ -3979,5 +4007,50 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
         fallbackTitle: "Multi-agent discussion",
       }),
     ).toBe("Public API design plan");
+
+    // All-member group and independent turns carry discussionScope === "public" yet are excluded by strict isDiscussionPublicTurn.
+    const nonPublicVisibilitySteps: WorkflowStep[] = [
+      step("reply-0-0-0", "t0-0", "public reply 0"),
+      step("message-1", null, {
+        visibility: "group",
+        audience: [0, 1, 2],
+        recipients: [0, 1, 2],
+        automatic: false,
+        quotes: [],
+        question: "All-member group turn",
+        models,
+      }),
+      step("reply-1-0-0", "t1-0", "group reply 1"),
+      step("message-2", null, {
+        visibility: "independent",
+        recipients: [0, 1, 2],
+        automatic: false,
+        quotes: [],
+        question: "Independent turn without explicit audience",
+        models,
+      }),
+      step("reply-2-0-0", "t2-0", "independent reply 2"),
+    ];
+    const nonPublicVisibilityTimeline = discussionTimeline(
+      {
+        ...input,
+        mode: "chat",
+        chat: { visibility: "public", recipients: [0, 1, 2], automatic: false, quotes: [] },
+      },
+      nonPublicVisibilitySteps,
+    );
+    expect(collectDiscussionPublicTurns(nonPublicVisibilityTimeline, 3)).toEqual([
+      { turn: 0, question: input.question },
+    ]);
+    expect(
+      selectDiscussionImplementationTargetTurn(
+        nonPublicVisibilityTimeline,
+        nonPublicVisibilitySteps,
+        3,
+      ),
+    ).toEqual({
+      turn: 0,
+      summary: null,
+    });
   });
 });

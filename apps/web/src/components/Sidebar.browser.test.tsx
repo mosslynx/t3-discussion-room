@@ -6,6 +6,7 @@ import {
   createRoute,
   createRouter,
   RouterProvider,
+  useLocation,
 } from "@tanstack/react-router";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import {
@@ -26,15 +27,18 @@ import {
   EnvironmentId,
   IssueTrackerKind,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   SourceControlProviderKind,
   RunId,
   ThreadId,
   type ScopedThreadRef,
   type WorkflowRun,
+  type WorkflowRunDetail,
 } from "@t3tools/contracts";
 import { resolveSidebarRowLayout } from "./sidebar/sidebarRowLayout";
 import { isMacPlatform } from "@t3tools/shared/keybindings";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -70,9 +74,21 @@ import { useTerminalUiStateStore } from "../terminalUiStateStore";
 import { useThreadSelectionStore } from "../threadSelectionStore";
 import { useUiStateStore } from "../uiStateStore";
 import type { Project } from "../types";
-import { validateChatDiscussionSearch, type SidebarDiscussionItem } from "./chat/discussion.logic";
+import {
+  selectDiscussionRoomSearchParam,
+  selectDiscussionSearchParam,
+  validateChatDiscussionSearch,
+  validateChatThreadDiscussionSearch,
+  type SidebarDiscussionItem,
+} from "./chat/discussion.logic";
+import {
+  clearStagedDiscussionAudience,
+  readStagedDiscussionAudience,
+} from "./chat/discussionLoopState";
+import { DiscussionRoomSidebarHost } from "./chat/DiscussionRoomSidebarHost";
 import Sidebar from "./Sidebar";
 import { THREAD_JUMP_HINT_SHOW_DELAY_MS } from "./Sidebar.logic";
+import { DiscussionSidebarSlotProvider } from "./sidebar/discussionSidebarSlot";
 import { SortableThreadRow } from "./sidebar/SidebarThreadRow";
 import { useSidebarDiscussions } from "./sidebar/useSidebarDiscussions";
 import { SharedTooltipProvider } from "./ui/shared-tooltip";
@@ -3065,5 +3081,424 @@ describe("sidebar thread project name", () => {
     await expect
       .element(screen.getByRole("button", { name: "Thread 0, storefront" }))
       .toBeInTheDocument();
+  });
+});
+
+describe("discussionRoom in-room implementation sidebar switching", () => {
+  it("keeps DiscussionRoomSidebar mounted via discussionRoom, switches implementations and side chats, exits via external arrow or All threads, and falls back smoothly on deleted runs", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+
+    const envId = EnvironmentId.make("local");
+    const appProject = project("app");
+    const impl1Id = ThreadId.make("impl-thread-1");
+    const impl2Id = ThreadId.make("impl-thread-2");
+    const runId = "run-room-1";
+    const missingRunId = "run-deleted-99";
+    const agyId = ProviderInstanceId.make("antigravity");
+    const codexId = ProviderInstanceId.make("codex");
+
+    const impl1Thread = makeThreadFixture({
+      environmentId: envId,
+      id: impl1Id,
+      projectId: appProject.id,
+      title: "Antigravity implementation",
+      branch: "feat/agy-impl",
+      worktreePath: "/projects/app/.wt-1",
+    });
+    const impl2Thread = makeThreadFixture({
+      environmentId: envId,
+      id: impl2Id,
+      projectId: appProject.id,
+      title: "Codex implementation",
+      branch: "feat/codex-impl",
+      worktreePath: "/projects/app/.wt-2",
+    });
+
+    const detail: WorkflowRunDetail = {
+      run: {
+        runId,
+        workflow: DISCUSSION_WORKFLOW,
+        version: 1,
+        title: "Room architecture discussion",
+        status: "waiting",
+        detail: "message-2",
+        result: null,
+        pauses: 0,
+        retired: false,
+        resumesAt: null,
+        parentRunId: null,
+        parentStep: null,
+        tags: [discussionProjectTag(appProject.id)],
+        startedAt: "2026-06-01T10:00:00.000Z",
+        updatedAt: "2026-06-01T10:05:00.000Z",
+        endedAt: null,
+      },
+      discussion: {
+        project: appProject.id,
+        baseRef: "a".repeat(40),
+        question: "How should we structure the sidebar?",
+        mode: "chat",
+        chat: {
+          visibility: "public",
+          recipients: [0, 1],
+          automatic: false,
+          quotes: [],
+        },
+        participants: [
+          { name: "Antigravity", instanceId: agyId, model: "gemini-4-neon" },
+          { name: "Codex", instanceId: codexId, model: "gpt-5.4" },
+        ],
+      },
+      steps: [
+        {
+          name: "reply-0-0-0",
+          kind: "agent",
+          status: "completed",
+          attempts: 1,
+          detail: null,
+          threadId: "member-0",
+          turnId: "r0",
+          environmentId: null,
+          result: "Public answer",
+          said: null,
+          startedAt: "2026-06-01T10:00:01.000Z",
+          endedAt: "2026-06-01T10:00:05.000Z",
+        },
+        {
+          name: "message-1",
+          kind: "wait",
+          status: "completed",
+          attempts: 1,
+          detail: null,
+          threadId: null,
+          environmentId: null,
+          result: {
+            visibility: "single",
+            audience: [1],
+            recipients: [1],
+            automatic: false,
+            quotes: [],
+            question: "Private follow-up with Codex",
+            models: [{ model: "gemini-4-neon" }, { model: "gpt-5.4" }],
+          },
+          said: null,
+          startedAt: "2026-06-01T10:01:00.000Z",
+          endedAt: "2026-06-01T10:01:00.000Z",
+        },
+        {
+          name: "reply-1-0-1",
+          kind: "agent",
+          status: "completed",
+          attempts: 1,
+          detail: null,
+          threadId: "member-1",
+          turnId: "r1",
+          environmentId: null,
+          result: "Private reply",
+          said: null,
+          startedAt: "2026-06-01T10:01:02.000Z",
+          endedAt: "2026-06-01T10:01:05.000Z",
+        },
+        {
+          name: "impl-0",
+          kind: "step",
+          status: "completed",
+          attempts: 1,
+          detail: null,
+          threadId: null,
+          environmentId: null,
+          result: {
+            threadId: impl1Id,
+            turn: 0,
+            label: "Antigravity impl",
+            member: 0,
+            inheritedFrom: { member: 0, mode: "native_fork" },
+            linkedAt: "2026-06-01T10:02:00.000Z",
+          },
+          said: null,
+          startedAt: "2026-06-01T10:02:00.000Z",
+          endedAt: "2026-06-01T10:02:00.000Z",
+        },
+        {
+          name: "impl-1",
+          kind: "step",
+          status: "completed",
+          attempts: 1,
+          detail: null,
+          threadId: null,
+          environmentId: null,
+          result: {
+            threadId: impl2Id,
+            turn: 0,
+            label: "Codex impl",
+            member: 1,
+            inheritedFrom: { member: 1, mode: "portable_context" },
+            linkedAt: "2026-06-01T10:03:00.000Z",
+          },
+          said: null,
+          startedAt: "2026-06-01T10:03:00.000Z",
+          endedAt: "2026-06-01T10:03:00.000Z",
+        },
+      ],
+      references: [],
+    };
+
+    const validDetailAtom = Atom.make(AsyncResult.success(detail));
+    const missingDetailAtom = Atom.make(
+      AsyncResult.failure<WorkflowRunDetail, Error>(
+        Cause.fail(new Error("Workflow run not found")),
+      ),
+    );
+    const workflowRunSpy = vi
+      .spyOn(serverEnvironment, "workflowRun")
+      .mockImplementation(({ input }) =>
+        input.runId === runId ? validDetailAtom : (missingDetailAtom as never),
+      );
+    stack.defer(() => workflowRunSpy.mockRestore());
+
+    const threadsModule = await import("../state/threads");
+    const impl1ShellAtom = Atom.make<EnvironmentThreadShell | null>(impl1Thread);
+    const impl2ShellAtom = Atom.make<EnvironmentThreadShell | null>(impl2Thread);
+    const nullShellAtom = Atom.make<EnvironmentThreadShell | null>(null);
+    const quietShellSpy = vi
+      .spyOn(threadsModule.environmentThreadShells, "quietThreadShellAtom")
+      .mockImplementation((ref) =>
+        ref.threadId === impl1Id
+          ? impl1ShellAtom
+          : ref.threadId === impl2Id
+            ? impl2ShellAtom
+            : nullShellAtom,
+      );
+    stack.defer(() => quietShellSpy.mockRestore());
+
+    vi.mocked(useProjects).mockReturnValue([appProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([impl1Thread, impl2Thread]);
+    vi.mocked(readThreadShell).mockImplementation((ref) =>
+      ref.threadId === impl1Id ? impl1Thread : ref.threadId === impl2Id ? impl2Thread : null,
+    );
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([envId]);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([[envId, workflowsServerConfig(envId, true)]]),
+    );
+    vi.mocked(useSidebarDiscussions).mockReturnValue([
+      discussionItem(appProject.id, {
+        runId,
+        title: "Room architecture discussion",
+        status: "waiting",
+        updatedAt: "2026-06-01T10:05:00.000Z",
+      }),
+    ]);
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: impl1Thread,
+      defaultProjectRef: scopeProjectRef(envId, appProject.id),
+      defaultProjectFallbackReady: true,
+      handleNewThread: vi.fn().mockResolvedValue(null),
+      routeDraftId: null,
+      routeThreadRef: scopeThreadRef(envId, impl1Id),
+    });
+    stack.defer(() => {
+      vi.mocked(readThreadShell).mockRestore();
+      vi.mocked(useConnectedEnvironmentIds).mockRestore();
+      vi.mocked(useServerConfigs).mockRestore();
+      vi.mocked(useSidebarDiscussions).mockRestore();
+      clearStagedDiscussionAudience(envId, runId);
+    });
+
+    const hostProviders = [
+      {
+        instanceId: agyId,
+        driverKind: ProviderDriverKind.make("antigravity"),
+        displayName: "Antigravity",
+        enabled: true,
+        installed: true,
+        status: "ready" as const,
+        isDefault: true,
+        isAvailable: true,
+        models: [],
+        snapshot: {
+          instanceId: agyId,
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          version: null,
+          status: "ready" as const,
+          auth: { status: "authenticated" as const },
+          checkedAt: "2026-06-01T10:00:00.000Z",
+          models: [],
+          slashCommands: [],
+          skills: [],
+        },
+      },
+      {
+        instanceId: codexId,
+        driverKind: ProviderDriverKind.make("codex"),
+        displayName: "Codex",
+        enabled: true,
+        installed: true,
+        status: "ready" as const,
+        isDefault: false,
+        isAvailable: true,
+        models: [],
+        snapshot: {
+          instanceId: codexId,
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          installed: true,
+          version: null,
+          status: "ready" as const,
+          auth: { status: "authenticated" as const },
+          checkedAt: "2026-06-01T10:00:00.000Z",
+          models: [],
+          slashCommands: [],
+          skills: [],
+        },
+      },
+    ];
+
+    let routerRef: { state: { location: { pathname: string } } } | null = null;
+    vi.mocked(useThreadRouteTarget).mockImplementation(() => {
+      const segments = (routerRef?.state.location.pathname ?? "").split("/").filter(Boolean);
+      const activeThreadId = segments.length === 2 ? ThreadId.make(segments[1]!) : impl1Id;
+      return {
+        kind: "server",
+        threadRef: scopeThreadRef(envId, activeThreadId),
+      };
+    });
+    const registry = AtomRegistry.make();
+    const RouteShell = () => {
+      const location = useLocation();
+      const discussionParam = selectDiscussionSearchParam(location);
+      const discussionRoomParam = selectDiscussionRoomSearchParam(location);
+      const segments = location.pathname.split("/").filter(Boolean);
+      const activeThreadId = segments.length === 2 ? ThreadId.make(segments[1]!) : impl1Id;
+      return (
+        <RegistryContext.Provider value={registry}>
+          <SharedTooltipProvider>
+            <DiscussionSidebarSlotProvider resetKey={discussionParam ?? discussionRoomParam}>
+              <SidebarProvider>
+                <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+                {discussionParam === null && discussionRoomParam !== null ? (
+                  <DiscussionRoomSidebarHost
+                    environmentId={envId}
+                    projectId={appProject.id}
+                    activeThreadId={activeThreadId}
+                    runId={discussionRoomParam}
+                    gitCwd={appProject.workspaceRoot}
+                    baseRef={"a".repeat(40)}
+                    providers={hostProviders}
+                    workspaceHost={null}
+                    hasWorkingTreeChanges={false}
+                    handleNewThread={vi.fn().mockResolvedValue(null)}
+                  />
+                ) : null}
+              </SidebarProvider>
+            </DiscussionSidebarSlotProvider>
+          </SharedTooltipProvider>
+        </RegistryContext.Provider>
+      );
+    };
+
+    const root = createRootRoute({ component: RouteShell });
+    const router = createRouter({
+      routeTree: root.addChildren([
+        createRoute({ getParentRoute: () => root, path: "/" }),
+        createRoute({
+          getParentRoute: () => root,
+          path: "/$environmentId/$threadId",
+          validateSearch: validateChatThreadDiscussionSearch,
+        }),
+      ]),
+      history: createMemoryHistory({
+        initialEntries: [`/${envId}/${impl1Id}?discussionRoom=${runId}`],
+      }),
+      disableGlobalCatchBoundary: true,
+    });
+    routerRef = router;
+
+    await using screen = await render(
+      <I18nProvider>
+        <RouterProvider router={router} />
+      </I18nProvider>,
+      { router: false, locale: false },
+    );
+
+    // 1. Sidebar stays in DiscussionRoomSidebar with impl1 highlighted and Main room NOT highlighted.
+    await expect
+      .element(screen.container.querySelector<HTMLElement>("[data-discussion-room-sidebar]")!)
+      .toBeVisible();
+    const mainRoomBtn = screen.getByRole("button", { name: /^Main room/ });
+    expect(mainRoomBtn.element().getAttribute("aria-current")).toBeNull();
+    const impl1Row = screen.getByRole("button", { name: /^Antigravity impl/ });
+    expect(impl1Row.element().getAttribute("aria-current")).toBe("true");
+    await expect.element(screen.getByText("Fork", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText("Summary", { exact: true })).toBeVisible();
+
+    // 2. Clicking another implementation row switches directly to impl2 with discussionRoom preserved.
+    await userEvent.click(screen.getByRole("button", { name: /^Codex impl/ }));
+    await vi.waitFor(() => {
+      expect(router.state.location.pathname).toBe(`/${envId}/${impl2Id}`);
+      expect(router.state.location.search).toEqual({ discussionRoom: runId });
+    });
+    await vi.waitFor(() => {
+      expect(
+        screen
+          .getByRole("button", { name: /^Codex impl/ })
+          .element()
+          .getAttribute("aria-current"),
+      ).toBe("true");
+    });
+
+    // 3. Clicking a side chat channel stages its audience and navigates to ?discussion=<runId>.
+    await userEvent.click(screen.getByRole("button", { name: /Private chat with Codex/ }));
+    await vi.waitFor(() => {
+      expect(router.state.location.pathname).toBe(`/${envId}/${impl2Id}`);
+      expect(router.state.location.search).toEqual({ discussion: runId });
+    });
+    expect(readStagedDiscussionAudience(envId, runId)?.audience).toEqual([1]);
+
+    // 4. Navigating back to ?discussionRoom and clicking external arrow exits to standalone thread (search: {}).
+    await router.navigate({
+      to: "/$environmentId/$threadId",
+      params: { environmentId: envId, threadId: impl2Id },
+      search: { discussionRoom: runId },
+    });
+    await expect
+      .element(screen.container.querySelector<HTMLElement>("[data-discussion-room-sidebar]")!)
+      .toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Open Codex impl in all threads" }));
+    await vi.waitFor(() => {
+      expect(router.state.location.pathname).toBe(`/${envId}/${impl2Id}`);
+      expect(router.state.location.search).toEqual({});
+    });
+    await expect.element(screen.getByTestId("sidebar-tab-sessions")).toBeVisible();
+
+    // 5. Clicking "All threads" from ?discussionRoom also exits to standalone thread (search: {}).
+    await router.navigate({
+      to: "/$environmentId/$threadId",
+      params: { environmentId: envId, threadId: impl1Id },
+      search: { discussionRoom: runId },
+    });
+    await expect
+      .element(screen.container.querySelector<HTMLElement>("[data-discussion-room-sidebar]")!)
+      .toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "All threads" }));
+    await vi.waitFor(() => {
+      expect(router.state.location.pathname).toBe(`/${envId}/${impl1Id}`);
+      expect(router.state.location.search).toEqual({});
+    });
+    await expect.element(screen.getByTestId("sidebar-tab-sessions")).toBeVisible();
+
+    // 6. Missing/deleted run in ?discussionRoom falls back smoothly to the normal global sidebar.
+    await router.navigate({
+      to: "/$environmentId/$threadId",
+      params: { environmentId: envId, threadId: impl1Id },
+      search: { discussionRoom: missingRunId },
+    });
+    await expect.element(screen.getByTestId("sidebar-tab-sessions")).toBeVisible();
+    expect(screen.container.querySelector("[data-discussion-room-sidebar]")).toBeNull();
   });
 });

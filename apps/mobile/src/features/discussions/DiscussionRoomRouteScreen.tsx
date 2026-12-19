@@ -15,13 +15,16 @@ import {
   discussionTimeline,
   discussionTurnSummary,
   discussionViewItems,
+  isDiscussionPublicTurn,
   isDiscussionTurnRunning,
   nextDiscussionMemberName,
   resolveDiscussionLinkableImplementations,
+  resolveDiscussionMemberMemoryEligibility,
   resolveDiscussionPublicTitle,
   resolveNewDiscussionProjects,
   shouldShowDiscussionScrollToBottom,
   type DiscussionLinkableImplementation,
+  type DiscussionMemberMemoryEligibility,
 } from "@t3tools/client-runtime/discussion";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadStructure } from "@t3tools/client-runtime/state/models";
@@ -63,6 +66,7 @@ import {
   type TextInputInstance,
 } from "react-native";
 import { KeyboardStickyView } from "react-native-keyboard-controller";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { useComposerBottomInset } from "../../components/ComposerSurface";
 import { ProviderIcon } from "../../components/ProviderIcon";
@@ -74,6 +78,7 @@ import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { ErrorBanner } from "../../components/ui/ErrorBanner";
+import { OverlayPortal } from "../../components/ui/OverlayPortal";
 import { ScreenContent } from "../../components/ui/ScreenContent";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { Toast } from "../../components/ui/Toast";
@@ -114,6 +119,8 @@ import {
   type DiscussionComposerRunningProgress,
 } from "./DiscussionComposer";
 import {
+  applyDiscussionImplementCustomModelOptions,
+  applyDiscussionImplementCustomModelSelection,
   areDraftMentionTargetsStale,
   audienceScopeKey,
   buildDiscussionFeedRows,
@@ -134,7 +141,6 @@ import {
   hasUnrestorableQueuedPayload,
   insertMemberMention,
   isDestructiveSnapshotUnchanged,
-  isDiscussionPublicTurn,
   isDiscussionRunActiveForArchive,
   latestReplyKeyByThread,
   modelDisplayLabel,
@@ -145,6 +151,7 @@ import {
   resolveDiscussionImplementationRuntimeMode,
   resolveDiscussionImplementSheetDefaults,
   resolveDiscussionJumpPlan,
+  resolveDiscussionMemberMemoryToggleState,
   resolveDiscussionPublicTurns,
   resolveDiscussionRuntimeModeState,
   resolveDiscussionTopStrip,
@@ -162,6 +169,7 @@ import {
   type DiscussionComposerRoomState,
   type DiscussionDestructiveSnapshot,
   type DiscussionFeedRow,
+  type DiscussionImplementationLaunchNotice,
   type DiscussionIndependentTabSelection,
   type DiscussionProviderLimitsState,
   type DiscussionTurn,
@@ -212,8 +220,11 @@ const EMPTY_THREAD_ERROR_ATOM = Atom.make<ThreadSyncError | null>(null).pipe(
 );
 
 const COPY_TOAST_DURATION_MS = 1800;
+const NOTICE_TOAST_DURATION_MS = 4500;
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 const EMPTY_PROCESS_OVERRIDES: ReadonlyMap<number, boolean> = new Map();
+const EMPTY_MEMBER_MEMORY_ELIGIBILITY: ReadonlyMap<number, DiscussionMemberMemoryEligibility> =
+  new Map();
 
 function LatestTurnReplyApprovalObserver(props: {
   readonly environmentId: EnvironmentId;
@@ -979,6 +990,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const goBack = useWorkspaceBackNavigation();
   const navigation = useNavigation();
   const { panes } = useWorkspacePaneState();
+  const insets = useSafeAreaInsets();
   const barOverlap = useBarOverlap();
   const composerBottomInset = useComposerBottomInset();
   const formatMessageTime = useMessageTimeFormatter();
@@ -992,6 +1004,9 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const projects = useProjects();
   const rawConfig = useEnvironmentServerConfig(environmentId);
   const canUpdate = useAtomValue(serverEnvironment.updateDiscussion.permissionAtom(environmentId));
+  const canStartDiscussionImplementation = useAtomValue(
+    serverEnvironment.startDiscussionImplementation.permissionAtom(environmentId),
+  );
   const updateDiscussion = useAtomCommand(serverEnvironment.updateDiscussion, {
     label: "discussion update",
     reportFailure: false,
@@ -1128,6 +1143,12 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     readonly id: number;
     readonly message: string;
   } | null>(null);
+  const [noticeToast, setNoticeToast] = useState<{
+    readonly id: number;
+    readonly message: string;
+    readonly description?: string | undefined;
+    readonly tone: "default" | "warning";
+  } | null>(null);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [sheetTab, setSheetTab] = useState<DiscussionRoomSheetTab>("channels");
   const [optionsSheetOpen, setOptionsSheetOpen] = useState(false);
@@ -1141,10 +1162,20 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const [summarizingTurns, setSummarizingTurns] = useState<ReadonlySet<number>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
   const attemptRef = useRef<{ readonly payload: string; readonly id: string } | null>(null);
+  const implementAttemptRef = useRef<{ readonly payload: string; readonly id: string } | null>(
+    null,
+  );
   const reopenImplementSheetOnFocusRef = useRef(false);
 
   const showCopyToast = (message: string) => {
     setCopyToast((previous) => ({ id: (previous?.id ?? 0) + 1, message }));
+  };
+
+  const showNoticeToast = (notice: DiscussionImplementationLaunchNotice) => {
+    setNoticeToast((previous) => ({
+      id: (previous?.id ?? 0) + 1,
+      ...notice,
+    }));
   };
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Auto-dismiss the transient copy confirmation toast after a short delay.
@@ -1157,6 +1188,17 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       clearTimeout(timer);
     };
   }, [copyToast]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Auto-dismiss transient implementation fallback/link notices after a short delay.
+  useEffect(() => {
+    if (!noticeToast) return;
+    const timer = setTimeout(() => {
+      setNoticeToast((current) => (current?.id === noticeToast.id ? null : current));
+    }, NOTICE_TOAST_DURATION_MS);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [noticeToast]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Cancel pending picker transitions and clear orphaned picker sessions on unmount.
   useEffect(() => {
@@ -1210,6 +1252,8 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     setProcessOpenOverridesState({ scopeKey: "", overrides: EMPTY_PROCESS_OVERRIDES });
     if (next !== null) {
       clearStagedDiscussionReview(environmentId, runId);
+      cancelPendingDiscussionModelPicker(ownerKey);
+      setImplementSheetOpen(false);
     }
     setAudience(next);
   };
@@ -1344,15 +1388,35 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
             : gt`Wait for the current round to finish before changing members.`;
   const canEditSummaryModel = !ended && run?.status !== "paused" && canUpdate;
   const canEditModels = !ended && canUpdate;
+  const supportsDiscussionMemberFork =
+    serverConfig?.environment.capabilities.discussionMemberFork === true;
   const canImplement = Boolean(
     run &&
     input?.mode === "chat" &&
     audience === null &&
     !ended &&
-    canUpdate &&
+    (supportsDiscussionMemberFork ? canStartDiscussionImplementation : canUpdate) &&
     project !== null &&
     publicTurns.length > 0,
   );
+  const implementVcsStatus = useEnvironmentQuery(
+    implementSheetOpen && project?.workspaceRoot
+      ? vcsEnvironment.status({
+          environmentId,
+          input: {
+            cwd: project.workspaceRoot,
+            includeRemote: false,
+            omitWorkingTreeFiles: true,
+          },
+        })
+      : null,
+  );
+  const implementMemberMemoryEligibility =
+    implementDraft !== null && input && data
+      ? resolveDiscussionMemberMemoryEligibility(input, data.steps, {
+          throughTurn: implementDraft.turn,
+        })
+      : EMPTY_MEMBER_MEMORY_ELIGIBILITY;
   const canStageReview = Boolean(run && input?.mode === "chat" && !ended && canUpdate);
   const canReopenForReview = Boolean(run && ended && allowReopen && canUpdate);
 
@@ -1550,7 +1614,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
           step.result.trim() !== DISCUSSION_PASS,
       );
       if (!hasCompletedReply) return false;
-      if (canImplement && isDiscussionPublicTurn(turnItem, members.length)) return true;
+      if (canImplement && isDiscussionPublicTurn(turnItem.message, members.length)) return true;
       if (!canSummarizeAnyTurn) return false;
       return resolveTurnSummaryTarget({
         turnItem,
@@ -2325,6 +2389,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       continueInstruction: gt`Apply the latest feedback from this discussion.`,
     });
     setImplementDraft({
+      draftId: uuidv4(),
       turn: targetTurn,
       summaryMarkdown,
       mode: defaults.mode,
@@ -2332,6 +2397,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       selectedMemberIndex: defaults.selectedMemberIndex,
       customModelSelection: null,
       workspaceMode: "worktree",
+      inheritMemberMemory: true,
       useSwarm: false,
       brief,
       briefEditedByUser: false,
@@ -2368,30 +2434,16 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
             providerForInstance(serverConfig, selection.instanceId)?.driver ?? null;
           setImplementDraft((current) =>
             current
-              ? {
-                  ...current,
-                  customModelSelection: selection,
-                  useSwarm: canUseDiscussionSwarmToggle(nextDriver, "new")
-                    ? current.useSwarm
-                    : false,
-                }
+              ? applyDiscussionImplementCustomModelSelection(current, selection, nextDriver)
               : current,
           );
         },
         onUpdateOptionSelections: (options) => {
-          setImplementDraft((current) => {
-            if (!current) return current;
-            const base =
-              current.customModelSelection ??
-              (current.selectedMemberIndex !== null
-                ? (selections[current.selectedMemberIndex] ?? null)
-                : null);
-            if (!base) return current;
-            return {
-              ...current,
-              customModelSelection: { ...base, options },
-            };
-          });
+          setImplementDraft((current) =>
+            current
+              ? applyDiscussionImplementCustomModelOptions(current, options, selections)
+              : current,
+          );
         },
       });
     });
@@ -2445,14 +2497,20 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         }
         return;
       }
+      implementAttemptRef.current = null;
       setImplementSheetOpen(false);
       setImplementDraft(null);
       openImplementationThreadRoute(navigation, environmentId, result.threadId);
       return;
     }
 
-    const memberIndex =
-      implementDraft.customModelSelection === null ? implementDraft.selectedMemberIndex : null;
+    const memoryToggle = resolveDiscussionMemberMemoryToggleState({
+      selectedMemberIndex: implementDraft.selectedMemberIndex,
+      customModelSelection: implementDraft.customModelSelection,
+      inheritMemberMemory: implementDraft.inheritMemberMemory,
+      eligibility: implementMemberMemoryEligibility,
+    });
+    const memberIndex = memoryToggle.selectedMemberIndex;
     const modelSelection =
       implementDraft.customModelSelection ??
       (memberIndex !== null ? (selections[memberIndex] ?? null) : null);
@@ -2472,6 +2530,35 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       memberIndex !== null
         ? (members[memberIndex]?.name ?? modelDisplayLabel(serverConfig, modelSelection))
         : modelDisplayLabel(serverConfig, modelSelection);
+    const useSwarm = canUseDiscussionSwarmToggle(driverKind, "new") && implementDraft.useSwarm;
+    const inheritMemberMemory =
+      supportsDiscussionMemberFork && memoryToggle.effectiveInheritMemberMemory;
+    const effectiveBaseRef =
+      implementDraft.workspaceMode === "worktree"
+        ? (normalizeBaseRefSha(implementVcsStatus.data?.headSha ?? null) ??
+          input?.baseRef?.trim() ??
+          undefined)
+        : undefined;
+    const payloadKey = JSON.stringify([
+      implementDraft.draftId,
+      run.runId,
+      implementDraft.turn,
+      implementDraft.brief,
+      implementDraft.briefIncludesSummarySeed ? null : (implementDraft.summaryMarkdown ?? null),
+      modelSelection,
+      implRuntimeMode,
+      implementDraft.workspaceMode,
+      effectiveBaseRef ?? null,
+      label,
+      memberIndex,
+      inheritMemberMemory,
+      useSwarm,
+    ]);
+    const idempotencyKey =
+      implementAttemptRef.current?.payload === payloadKey
+        ? implementAttemptRef.current.id
+        : uuidv4();
+    implementAttemptRef.current = { payload: payloadKey, id: idempotencyKey };
 
     const result = await dispatchDiscussionImplementation({
       mode: "new",
@@ -2489,7 +2576,11 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       runtimeMode: implRuntimeMode,
       driverKind,
       workspaceMode: implementDraft.workspaceMode,
-      useSwarm: canUseDiscussionSwarmToggle(driverKind, "new") && implementDraft.useSwarm,
+      baseRef: effectiveBaseRef,
+      idempotencyKey,
+      supportsMemberMemoryFork: supportsDiscussionMemberFork,
+      inheritMemberMemory,
+      useSwarm,
       label,
       ...(memberIndex !== null ? { member: memberIndex } : {}),
       resolve: m,
@@ -2501,8 +2592,12 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       }
       return;
     }
+    implementAttemptRef.current = null;
     setImplementSheetOpen(false);
     setImplementDraft(null);
+    if (result.notice) {
+      showNoticeToast(result.notice);
+    }
     openImplementationThreadRoute(navigation, environmentId, result.threadId);
   };
 
@@ -2935,7 +3030,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
           onEditMemberModel={(memberIndex) => openEditMemberModelPicker(memberIndex, false)}
           onImplementWithMember={
             canImplement &&
-            isDiscussionPublicTurn(row.turn, members.length) &&
+            isDiscussionPublicTurn(row.turn.message, members.length) &&
             !removedMemberSet.has(row.reply.member)
               ? (targetTurn, memberIndex) =>
                   openImplementSheet({ turn: targetTurn, preferredMember: memberIndex })
@@ -2945,7 +3040,8 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         />
       );
     }
-    const canImplementTurn = canImplement && isDiscussionPublicTurn(row.turn, members.length);
+    const canImplementTurn =
+      canImplement && isDiscussionPublicTurn(row.turn.message, members.length);
     return (
       <DiscussionTurnSummaryRow
         environmentId={environmentId}
@@ -3538,13 +3634,15 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
             ) : null}
 
             {/* Implement native Sheet (Main room only) */}
-            {implementSheetOpen && implementDraft !== null ? (
+            {implementSheetOpen && implementDraft !== null && audience === null ? (
               <DiscussionImplementSheet
                 draft={implementDraft}
                 members={members}
                 activeMembers={activeMembers}
                 selections={selections}
                 serverConfig={serverConfig}
+                supportsMemberMemoryFork={supportsDiscussionMemberFork}
+                memberMemoryEligibility={implementMemberMemoryEligibility}
                 continueCandidates={resolvedImplementations.continueCandidates}
                 submitting={implementSubmitting}
                 error={implementError}
@@ -3559,6 +3657,23 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                   }
                 }}
               />
+            ) : null}
+
+            {noticeToast ? (
+              <OverlayPortal>
+                <View
+                  pointerEvents="box-none"
+                  className="absolute inset-x-3"
+                  style={{ top: insets.top + 64 }}
+                >
+                  <Toast
+                    tone={noticeToast.tone}
+                    message={noticeToast.message}
+                    description={noticeToast.description}
+                    onDismiss={() => setNoticeToast(null)}
+                  />
+                </View>
+              </OverlayPortal>
             ) : null}
           </View>
         )}

@@ -16,6 +16,7 @@ import {
   DISCUSSION_WORKFLOW,
   ProjectId,
   resolveDiscussionImplementationThreads,
+  resolveDiscussionRoster,
   type ComposerContextRecord,
   type DiscussionImplementationLink,
   type EnvironmentId,
@@ -233,6 +234,10 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
                     resolvedDiscussionBackLink.detail.discussion,
                     resolvedDiscussionBackLink.detail.steps,
                   ),
+                  resolveDiscussionRoster(
+                    resolvedDiscussionBackLink.detail.discussion.participants,
+                    resolvedDiscussionBackLink.detail.steps,
+                  ).participants.length,
                 )
               : [],
             fallbackTitle: gt`Discussion`,

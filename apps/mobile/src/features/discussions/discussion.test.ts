@@ -3,6 +3,7 @@ import {
   discussionMembers,
   MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS,
   resolveDiscussionLinkableImplementations,
+  resolveDiscussionMemberMemoryEligibility,
   resolveDiscussionPublicTitle,
   type DiscussionImplementationThreadShell,
   type DiscussionTimeline,
@@ -12,6 +13,7 @@ import type {
   EnvironmentProject,
   ThreadStructureTurnItem,
 } from "@t3tools/client-runtime/state/models";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type {
   ThreadPendingApproval,
   ThreadPendingUserInput,
@@ -22,6 +24,7 @@ import {
   DISCUSSION_WORKFLOW,
   discussionImplStep,
   discussionMessageStep,
+  discussionReplyStep,
   discussionReviewStep,
   EnvironmentId,
   MessageId,
@@ -45,16 +48,21 @@ import {
   type ServerConfig,
   type ServerProvider,
   type WorkflowRunDetail,
+  type WorkflowStartDiscussionImplementationInput,
+  type WorkflowStartDiscussionImplementationResult,
   type WorkflowStep,
 } from "@t3tools/contracts";
 import type { NavigationState, PartialState } from "@react-navigation/native";
 import * as DateTime from "effect/DateTime";
 import { mSource } from "gt-react-native";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import type { ModelOption } from "../../lib/modelOptions";
 import type { DiscussionModelPickerSession } from "./contracts";
 import {
+  applyDiscussionImplementCustomModelOptions,
+  applyDiscussionImplementCustomModelSelection,
+  applyDiscussionImplementMemberSelection,
   areDraftMentionTargetsStale,
   audienceScopeKey,
   buildDiscussionFeedRows,
@@ -80,6 +88,7 @@ import {
   discussionSummaryCandidateMembers,
   discussionSummaryRowKey,
   ensureLockedSelectedModelOption,
+  executeDiscussionImplementationDispatch,
   expandRestartContinuationRunIds,
   extractLeadingMentionQuery,
   extractMemberActivities,
@@ -102,9 +111,11 @@ import {
   providerDisplayNamesMap,
   queuedDiscussionFingerprint,
   reconcileComposerRoomState,
+  resolveDiscussionImplementationLaunchNotice,
   resolveDiscussionImplementationRuntimeMode,
   resolveDiscussionImplementSheetDefaults,
   resolveDiscussionJumpPlan,
+  resolveDiscussionMemberMemoryToggleState,
   resolveDiscussionPublicTurns,
   resolveDiscussionRuntimeMode,
   resolveDiscussionRuntimeModeState,
@@ -127,6 +138,7 @@ import {
   updateDraftMentionPinOnPromptChange,
   validatePrivateGroupSelection,
   verifyDiscussionImplementationSource,
+  type DiscussionImplementationDispatchDeps,
   type DiscussionTurn,
   type DraftDiscussionMember,
 } from "./discussionHelpers";
@@ -3183,5 +3195,582 @@ describe("rounds timeline collapsible processes and jump resolution", () => {
       { name: "Codex", status: "failed" },
       { name: "Claude", status: "skipped_dirty" },
     ]);
+  });
+});
+
+describe("discussion member memory inheritance UI & dispatch", () => {
+  const codexSelection: ModelSelection = {
+    instanceId: ProviderInstanceId.make("codex"),
+    model: "gpt-5.4",
+  };
+  const claudeSelection: ModelSelection = {
+    instanceId: ProviderInstanceId.make("claude"),
+    model: "claude-opus-4-6",
+  };
+  const agySelection: ModelSelection = {
+    instanceId: ProviderInstanceId.make("agy"),
+    model: "gemini-2.5-pro",
+  };
+
+  it("resolves eligibility throughTurn, enforces customModelSelection guard, and preserves inheritMemberMemory across picker round-trips", () => {
+    const discussion: DiscussionInput = {
+      project: "proj-1",
+      baseRef: "a".repeat(40),
+      question: "Design the storage layer",
+      mode: "chat",
+      chat: {
+        visibility: "public",
+        recipients: [0, 1, 2],
+        automatic: true,
+        quotes: [],
+      },
+      participants: [
+        { name: "Codex", instanceId: codexSelection.instanceId, model: codexSelection.model },
+        { name: "Claude", instanceId: claudeSelection.instanceId, model: claudeSelection.model },
+        { name: "Antigravity", instanceId: agySelection.instanceId, model: agySelection.model },
+      ],
+    };
+
+    const steps: WorkflowStep[] = [
+      {
+        name: discussionReplyStep(0, 0, 0),
+        kind: "agent",
+        status: "completed",
+        attempts: 1,
+        detail: null,
+        threadId: "member-thread-0",
+        turnId: "run-0",
+        environmentId: null,
+        result: "Agreed on SQLite.",
+        said: null,
+        startedAt: "2026-06-01T10:00:00.000Z",
+        endedAt: "2026-06-01T10:00:10.000Z",
+      },
+      // Member 1 failed on public turn 0 -> ineligible through turn 0.
+      {
+        name: discussionReplyStep(0, 0, 1),
+        kind: "agent",
+        status: "failed",
+        attempts: 1,
+        detail: "timeout",
+        threadId: "member-thread-1",
+        turnId: "run-1",
+        environmentId: null,
+        result: null,
+        said: null,
+        startedAt: "2026-06-01T10:00:00.000Z",
+        endedAt: "2026-06-01T10:00:10.000Z",
+      },
+      // Private side chat turn 1 completed by member 1 -> must NOT make member 1 eligible!
+      {
+        name: discussionMessageStep(1),
+        kind: "step",
+        status: "completed",
+        attempts: 1,
+        detail: null,
+        threadId: null,
+        environmentId: null,
+        result: {
+          visibility: "single",
+          audience: [1],
+          recipients: [1],
+          automatic: false,
+          quotes: [],
+          question: "Private note",
+          models: [{ model: "gpt-5.4" }, { model: "claude-opus-4-6" }, { model: "gemini-2.5-pro" }],
+        } as unknown as WorkflowStep["result"],
+        said: null,
+        startedAt: "2026-06-01T10:01:00.000Z",
+        endedAt: "2026-06-01T10:01:01.000Z",
+      },
+      {
+        name: discussionReplyStep(1, 0, 1),
+        kind: "agent",
+        status: "completed",
+        attempts: 1,
+        detail: null,
+        threadId: "member-thread-1-priv",
+        turnId: "run-priv",
+        environmentId: null,
+        result: "Private reply",
+        said: null,
+        startedAt: "2026-06-01T10:01:02.000Z",
+        endedAt: "2026-06-01T10:01:05.000Z",
+      },
+      // Member 2 completed a public reply on turn 2 -> ineligible through turn 0, eligible through turn 2.
+      {
+        name: discussionMessageStep(2),
+        kind: "step",
+        status: "completed",
+        attempts: 1,
+        detail: null,
+        threadId: null,
+        environmentId: null,
+        result: {
+          visibility: "public",
+          recipients: [2],
+          automatic: false,
+          quotes: [],
+          question: "Public turn 2",
+          models: [{ model: "gpt-5.4" }, { model: "claude-opus-4-6" }, { model: "gemini-2.5-pro" }],
+        } as unknown as WorkflowStep["result"],
+        said: null,
+        startedAt: "2026-06-01T10:02:00.000Z",
+        endedAt: "2026-06-01T10:02:01.000Z",
+      },
+      {
+        name: discussionReplyStep(2, 0, 2),
+        kind: "agent",
+        status: "completed",
+        attempts: 1,
+        detail: null,
+        threadId: "member-thread-2",
+        turnId: "run-2",
+        environmentId: null,
+        result: DISCUSSION_PASS,
+        said: null,
+        startedAt: "2026-06-01T10:02:02.000Z",
+        endedAt: "2026-06-01T10:02:04.000Z",
+      },
+    ];
+
+    const eligibilityTurn0 = resolveDiscussionMemberMemoryEligibility(discussion, steps, {
+      throughTurn: 0,
+    });
+    expect(eligibilityTurn0.get(0)?.eligible).toBe(true);
+    expect(eligibilityTurn0.get(1)?.eligible).toBe(false);
+    expect(eligibilityTurn0.get(2)?.eligible).toBe(false);
+
+    const eligibilityTurn2 = resolveDiscussionMemberMemoryEligibility(discussion, steps, {
+      throughTurn: 2,
+    });
+    expect(eligibilityTurn2.get(0)?.eligible).toBe(true);
+    expect(eligibilityTurn2.get(1)?.eligible).toBe(false);
+    expect(eligibilityTurn2.get(2)?.eligible).toBe(true);
+
+    // Default ON when eligible member selected.
+    expect(
+      resolveDiscussionMemberMemoryToggleState({
+        selectedMemberIndex: 0,
+        customModelSelection: null,
+        inheritMemberMemory: true,
+        eligibility: eligibilityTurn0,
+      }),
+    ).toEqual({
+      selectedMemberIndex: 0,
+      eligible: true,
+      effectiveInheritMemberMemory: true,
+      disabled: false,
+      reason: "eligible",
+    });
+
+    // Reverse state: user can toggle OFF for a clean fresh thread.
+    expect(
+      resolveDiscussionMemberMemoryToggleState({
+        selectedMemberIndex: 0,
+        customModelSelection: null,
+        inheritMemberMemory: false,
+        eligibility: eligibilityTurn0,
+      }),
+    ).toEqual({
+      selectedMemberIndex: 0,
+      eligible: true,
+      effectiveInheritMemberMemory: false,
+      disabled: false,
+      reason: "eligible",
+    });
+
+    // Ineligible member forces switch OFF and disabled.
+    expect(
+      resolveDiscussionMemberMemoryToggleState({
+        selectedMemberIndex: 1,
+        customModelSelection: null,
+        inheritMemberMemory: true,
+        eligibility: eligibilityTurn0,
+      }),
+    ).toEqual({
+      selectedMemberIndex: 1,
+      eligible: false,
+      effectiveInheritMemberMemory: false,
+      disabled: true,
+      reason: "ineligible-member",
+    });
+
+    // Guard against stale selectedMemberIndex when customModelSelection !== null.
+    expect(
+      resolveDiscussionMemberMemoryToggleState({
+        selectedMemberIndex: 0,
+        customModelSelection: agySelection,
+        inheritMemberMemory: true,
+        eligibility: eligibilityTurn0,
+      }),
+    ).toEqual({
+      selectedMemberIndex: null,
+      eligible: false,
+      effectiveInheritMemberMemory: false,
+      disabled: true,
+      reason: "custom-model",
+    });
+
+    // Draft transitions clear selectedMemberIndex on Other model… and preserve inheritMemberMemory.
+    const initialDraft = {
+      selectedMemberIndex: 0 as number | null,
+      customModelSelection: null as ModelSelection | null,
+      inheritMemberMemory: false,
+      useSwarm: false,
+    };
+    const afterCustomPick = applyDiscussionImplementCustomModelSelection(
+      initialDraft,
+      agySelection,
+      "antigravity",
+    );
+    expect(afterCustomPick.selectedMemberIndex).toBeNull();
+    expect(afterCustomPick.customModelSelection).toEqual(agySelection);
+    expect(afterCustomPick.inheritMemberMemory).toBe(false);
+
+    const afterOptionsEdit = applyDiscussionImplementCustomModelOptions(
+      { ...initialDraft, selectedMemberIndex: 0, customModelSelection: null },
+      [{ id: "effort", value: "high" }],
+      [codexSelection, claudeSelection, agySelection],
+    );
+    expect(afterOptionsEdit.selectedMemberIndex).toBeNull();
+    expect(afterOptionsEdit.customModelSelection).toEqual({
+      ...codexSelection,
+      options: [{ id: "effort", value: "high" }],
+    });
+    expect(afterOptionsEdit.inheritMemberMemory).toBe(false);
+
+    const afterReturningToMember = applyDiscussionImplementMemberSelection(
+      { ...afterCustomPick, useSwarm: true },
+      0,
+      "codex",
+    );
+    expect(afterReturningToMember.selectedMemberIndex).toBe(0);
+    expect(afterReturningToMember.customModelSelection).toBeNull();
+    expect(afterReturningToMember.inheritMemberMemory).toBe(false);
+    expect(afterReturningToMember.useSwarm).toBe(false);
+  });
+
+  it("dispatches startDiscussionImplementation when supported, falls back to legacy on older servers, and leaves continue untouched", async () => {
+    const envId = EnvironmentId.make("env-1");
+    const projectId = ProjectId.make("proj-1");
+    const baseRef = "b".repeat(40);
+    const implThreadId = ThreadId.make("thread:discussion-impl:abc");
+
+    const createMockDeps = (options: {
+      readonly supportsFork: boolean;
+      readonly startImplResult?: WorkflowStartDiscussionImplementationResult;
+      readonly hasPermission?: boolean;
+    }) => {
+      const startDiscussionImplementation = vi.fn(
+        async (_payload: {
+          readonly environmentId: EnvironmentId;
+          readonly input: WorkflowStartDiscussionImplementationInput;
+        }) => ({
+          ok: true as const,
+          value:
+            options.startImplResult ??
+            ({
+              threadId: implThreadId,
+              inheritanceMode: "native_fork",
+            } satisfies WorkflowStartDiscussionImplementationResult),
+        }),
+      );
+      const startLegacyNewTurn = vi.fn(
+        async (
+          _payload: Parameters<DiscussionImplementationDispatchDeps["startLegacyNewTurn"]>[0],
+        ) => ({
+          ok: true as const,
+          value: undefined,
+        }),
+      );
+      const startContinueTurn = vi.fn(
+        async (
+          _payload: Parameters<DiscussionImplementationDispatchDeps["startContinueTurn"]>[0],
+        ) => ({
+          ok: true as const,
+          value: undefined,
+        }),
+      );
+      const armLiveActivity = vi.fn();
+      const rememberSource = vi.fn();
+      const markSourceLinked = vi.fn();
+      const refreshWorkflowRun = vi.fn(async () => {});
+      const linkLegacyImplementationInBackground = vi.fn();
+
+      const deps: DiscussionImplementationDispatchDeps = {
+        hasOperatePermission: () => options.hasPermission ?? true,
+        supportsMemberMemoryFork: () => options.supportsFork,
+        createIdempotencyKey: () => "generated-key",
+        createNewTurnMetadata: () => ({
+          commandId: "cmd-new",
+          messageId: "msg-new",
+          threadId: "legacy-thread-1",
+          createdAt: "2026-06-01T10:00:00.000Z",
+        }),
+        createContinueMetadata: () => ({
+          commandId: "cmd-cont",
+          messageId: "msg-cont",
+          createdAt: "2026-06-01T10:05:00.000Z",
+        }),
+        startDiscussionImplementation,
+        startLegacyNewTurn,
+        startContinueTurn,
+        armLiveActivity,
+        rememberSource,
+        markSourceLinked,
+        refreshWorkflowRun,
+        linkLegacyImplementationInBackground,
+      };
+      return {
+        deps,
+        startDiscussionImplementation,
+        startLegacyNewTurn,
+        startContinueTurn,
+        armLiveActivity,
+        rememberSource,
+        markSourceLinked,
+        refreshWorkflowRun,
+        linkLegacyImplementationInBackground,
+      };
+    };
+
+    // 1. Supported server -> uses startDiscussionImplementation with full payload & silent native_fork.
+    const forkMock = createMockDeps({ supportsFork: true });
+    const forkResult = await executeDiscussionImplementationDispatch(
+      {
+        mode: "new",
+        environmentId: envId,
+        runId: "run-1",
+        turn: 2,
+        projectId,
+        projectCwd: "/repo/app",
+        discussionTitle: "Ship memory inheritance",
+        brief: "Implement the plan.",
+        modelSelection: agySelection,
+        runtimeMode: "auto-accept-edits",
+        driverKind: "antigravity",
+        workspaceMode: "worktree",
+        baseRef,
+        idempotencyKey: "stable-key-1",
+        inheritMemberMemory: true,
+        useSwarm: true,
+        label: "Antigravity",
+        member: 2,
+        resolve: mSource,
+      },
+      forkMock.deps,
+    );
+    expect(forkResult).toEqual({
+      ok: true,
+      threadId: implThreadId,
+      mode: "new",
+      inheritanceMode: "native_fork",
+    });
+    expect(forkMock.startDiscussionImplementation).toHaveBeenCalledTimes(1);
+    const sentRpc = forkMock.startDiscussionImplementation.mock.calls[0]![0];
+    expect(sentRpc.environmentId).toBe(envId);
+    expect(sentRpc.input).toMatchObject({
+      idempotencyKey: "stable-key-1",
+      runId: "run-1",
+      turn: 2,
+      titleSeed: "Ship memory inheritance",
+      modelSelection: agySelection,
+      runtimeMode: "auto-accept-edits",
+      workspace: "worktree",
+      baseRef,
+      label: "Antigravity",
+      member: 2,
+      inheritMemberMemory: true,
+      useSwarm: true,
+    });
+    expect(sentRpc.input.text.startsWith("/swarm ")).toBe(true);
+    expect(sentRpc.input.context?.records).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: "discussion",
+          environmentId: envId,
+          runId: "run-1",
+        }),
+      ]),
+    );
+    expect(forkMock.startLegacyNewTurn).not.toHaveBeenCalled();
+    expect(forkMock.linkLegacyImplementationInBackground).not.toHaveBeenCalled();
+    expect(forkMock.rememberSource).toHaveBeenCalledWith(
+      envId,
+      implThreadId,
+      expect.objectContaining({ runId: "run-1", linking: true }),
+    );
+    expect(forkMock.refreshWorkflowRun).toHaveBeenCalledWith(envId, "run-1");
+
+    // 2. Expected portable_context stays clean & silent; fresh fallback & linkError surface calm warning notices.
+    expect(
+      resolveDiscussionImplementationLaunchNotice({
+        requestedInheritMemberMemory: true,
+        inheritanceMode: "portable_context",
+        resolve: mSource,
+      }),
+    ).toBeNull();
+    expect(
+      resolveDiscussionImplementationLaunchNotice({
+        requestedInheritMemberMemory: false,
+        inheritanceMode: "fresh",
+        resolve: mSource,
+      }),
+    ).toBeNull();
+
+    const freshFallbackMock = createMockDeps({
+      supportsFork: true,
+      startImplResult: {
+        threadId: implThreadId,
+        inheritanceMode: "fresh",
+        fallbackReason: "Member has no completed public reply yet.",
+      },
+    });
+    const freshFallbackResult = await executeDiscussionImplementationDispatch(
+      {
+        mode: "new",
+        environmentId: envId,
+        runId: "run-1",
+        turn: 0,
+        projectId,
+        projectCwd: "/repo/app",
+        discussionTitle: "Ship memory inheritance",
+        brief: "Implement the plan.",
+        modelSelection: codexSelection,
+        runtimeMode: "auto",
+        driverKind: "codex",
+        workspaceMode: "local",
+        inheritMemberMemory: true,
+        useSwarm: false,
+        label: "Codex",
+        member: 0,
+        resolve: mSource,
+      },
+      freshFallbackMock.deps,
+    );
+    expect(freshFallbackResult.ok).toBe(true);
+    if (freshFallbackResult.ok) {
+      expect(freshFallbackResult.inheritanceMode).toBe("fresh");
+      expect(freshFallbackResult.notice).toEqual({
+        tone: "warning",
+        message: "Started fresh thread without inherited discussion memory.",
+        description: "Public rounds remain readable via t3_discussion_read.",
+      });
+    }
+    expect(freshFallbackMock.startDiscussionImplementation.mock.calls[0]![0].input.workspace).toBe(
+      "root",
+    );
+
+    const linkErrorMock = createMockDeps({
+      supportsFork: true,
+      startImplResult: {
+        threadId: implThreadId,
+        inheritanceMode: "native_fork",
+        linkError: "Discussion already ended.",
+      },
+    });
+    const linkErrorResult = await executeDiscussionImplementationDispatch(
+      {
+        mode: "new",
+        environmentId: envId,
+        runId: "run-1",
+        turn: 0,
+        projectId,
+        projectCwd: "/repo/app",
+        discussionTitle: "Ship memory inheritance",
+        brief: "Implement the plan.",
+        modelSelection: codexSelection,
+        runtimeMode: "auto",
+        driverKind: "codex",
+        workspaceMode: "worktree",
+        baseRef,
+        inheritMemberMemory: true,
+        useSwarm: false,
+        label: "Codex",
+        member: 0,
+        resolve: mSource,
+      },
+      linkErrorMock.deps,
+    );
+    expect(linkErrorResult.ok).toBe(true);
+    if (linkErrorResult.ok) {
+      expect(linkErrorResult.notice).toEqual({
+        tone: "warning",
+        message: "Implementation started, but could not link to this discussion.",
+        description: "Discussion already ended.",
+      });
+    }
+    expect(linkErrorMock.rememberSource).not.toHaveBeenCalled();
+
+    // 3. Older server lacking discussionMemberFork falls back cleanly to legacy startTurn + linkImplementation.
+    const legacyMock = createMockDeps({ supportsFork: false });
+    const legacyResult = await executeDiscussionImplementationDispatch(
+      {
+        mode: "new",
+        environmentId: envId,
+        runId: "run-1",
+        turn: 0,
+        projectId,
+        projectCwd: "/repo/app",
+        discussionTitle: "Legacy server test",
+        brief: "Implement the plan.",
+        modelSelection: codexSelection,
+        runtimeMode: "auto",
+        driverKind: "codex",
+        workspaceMode: "worktree",
+        baseRef,
+        inheritMemberMemory: true,
+        useSwarm: false,
+        label: "Codex",
+        member: 0,
+        resolve: mSource,
+      },
+      legacyMock.deps,
+    );
+    expect(legacyResult).toEqual({
+      ok: true,
+      threadId: ThreadId.make("legacy-thread-1"),
+      mode: "new",
+    });
+    expect(legacyMock.startDiscussionImplementation).not.toHaveBeenCalled();
+    expect(legacyMock.startLegacyNewTurn).toHaveBeenCalledTimes(1);
+    expect(legacyMock.linkLegacyImplementationInBackground).toHaveBeenCalledTimes(1);
+
+    // 4. Continue mode stays untouched even when discussionMemberFork === true (no re-forking).
+    const continueMock = createMockDeps({ supportsFork: true });
+    const existingThread = {
+      id: ThreadId.make("existing-impl-thread"),
+      title: "Existing impl",
+      modelSelection: codexSelection,
+      runtimeMode: "auto" as const,
+    } as unknown as EnvironmentThreadShell;
+    const continueResult = await executeDiscussionImplementationDispatch(
+      {
+        mode: "continue",
+        environmentId: envId,
+        runId: "run-1",
+        turn: 3,
+        projectId,
+        discussionTitle: "Continue test",
+        brief: "Apply review feedback.",
+        targetThread: existingThread,
+        targetIsRunning: true,
+        driverKind: "codex",
+        label: "Codex",
+        member: 0,
+        resolve: mSource,
+      },
+      continueMock.deps,
+    );
+    expect(continueResult).toEqual({
+      ok: true,
+      threadId: existingThread.id,
+      mode: "continue",
+    });
+    expect(continueMock.startDiscussionImplementation).not.toHaveBeenCalled();
+    expect(continueMock.startContinueTurn).toHaveBeenCalledTimes(1);
+    expect(continueMock.startContinueTurn.mock.calls[0]![0].input.dispatchMode).toBe("queue");
+    expect(continueMock.linkLegacyImplementationInBackground).toHaveBeenCalledTimes(1);
   });
 });

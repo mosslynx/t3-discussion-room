@@ -12,8 +12,15 @@ import {
   isThreadRoutePathname,
   resolveThreadRouteTarget,
 } from "../../threadRoutes";
-import { discussionSearchParamValue, selectDiscussionSearchParam } from "../chat/discussion.logic";
-import { getAppModalReturnDiscussionParam } from "./mainAppLocation";
+import {
+  discussionSearchParamValue,
+  selectDiscussionRoomSearchParam,
+  selectDiscussionSearchParam,
+} from "../chat/discussion.logic";
+import {
+  getAppModalReturnDiscussionParam,
+  getAppModalReturnDiscussionRoomParam,
+} from "./mainAppLocation";
 
 export function isDraftRoutePathname(pathname: string, draftId: string): boolean {
   const parts = pathname.replace(/\/$/, "").split("/");
@@ -97,11 +104,44 @@ export function useRouteDiscussionParam(
   });
 }
 
+/**
+ * Reads `?discussionRoom=` only when the router location belongs to this server thread route.
+ * Returns `undefined` while another route (such as Settings over this thread) is active.
+ */
+export function useRouteDiscussionRoomParam(
+  routeKind: "server" | "draft",
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+): string | null | undefined {
+  return useLocation({
+    select: (location) => {
+      if (routeKind !== "server") return null;
+      const matches = isThreadRoutePathname(
+        location.pathname,
+        scopeThreadRef(environmentId, threadId),
+      );
+      return matches ? selectDiscussionRoomSearchParam(location) : undefined;
+    },
+  });
+}
+
 /** Settings and Usage render over the route that opened them; keep its `?discussion=` active. */
 export function useShownDiscussionParam(modalOpen: boolean): string | null {
   const locationParam = useLocation({ select: selectDiscussionSearchParam });
   const [backgroundParam, setBackgroundParam] = useState<string | null>(() =>
     modalOpen ? getAppModalReturnDiscussionParam() : locationParam,
+  );
+  if (!modalOpen && backgroundParam !== locationParam) {
+    setBackgroundParam(locationParam);
+  }
+  return modalOpen ? backgroundParam : locationParam;
+}
+
+/** Settings and Usage render over the route that opened them; keep its `?discussionRoom=` active. */
+export function useShownDiscussionRoomParam(modalOpen: boolean): string | null {
+  const locationParam = useLocation({ select: selectDiscussionRoomSearchParam });
+  const [backgroundParam, setBackgroundParam] = useState<string | null>(() =>
+    modalOpen ? getAppModalReturnDiscussionRoomParam() : locationParam,
   );
   if (!modalOpen && backgroundParam !== locationParam) {
     setBackgroundParam(locationParam);

@@ -87,6 +87,7 @@ import {
   discussionTurnTimestamp,
   discussionVisibleTurnFromRects,
   independentTurnState,
+  isDiscussionPublicTurn,
   isDiscussionTurnRunning,
   shouldShowDiscussionScrollToBottom,
   type DiscussionDraftQuote,
@@ -1588,7 +1589,7 @@ export function DiscussionMessages({
                     Boolean(canContinue) &&
                     onContinueOpenFloor !== undefined &&
                     summaryInfo.status !== "running";
-                  const isPublicTurn = message.visibility === "public";
+                  const isPublicTurn = isDiscussionPublicTurn(message, members.length);
                   const showImplementFallbackAction =
                     audience === null &&
                     isPublicTurn &&

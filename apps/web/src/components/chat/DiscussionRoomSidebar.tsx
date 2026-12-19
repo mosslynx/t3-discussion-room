@@ -175,8 +175,10 @@ export interface DiscussionRoomSidebarProps {
   readonly onCloseMobile?: (() => void) | undefined;
   readonly loading?: boolean | undefined;
   readonly implementations?: ReadonlyArray<DiscussionLinkableImplementation> | undefined;
+  readonly activeImplementationThreadId?: ThreadId | null | undefined;
   readonly onImplementWithMember?: ((memberIndex: number) => void) | undefined;
   readonly onOpenImplementationThread?: ((threadId: ThreadId) => void) | undefined;
+  readonly onOpenImplementationInAllThreads?: ((threadId: ThreadId) => void) | undefined;
   readonly onReviewImplementationThread?:
     | ((item: DiscussionLinkableImplementation) => void)
     | undefined;
@@ -1473,12 +1475,13 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
     props.runActive,
   );
   const publicCount = discussionPublicBackground(props.timeline).length;
+  const isViewingImplementation = props.activeImplementationThreadId != null;
   const activeScope =
     props.audience === null ? "public" : [...props.audience].sort((a, b) => a - b).join(",");
   const activeAudienceIncluded =
     props.audience === null || branches.some((branch) => branch.audience.join(",") === activeScope);
   const visibleBranches =
-    props.audience !== null && !activeAudienceIncluded
+    !isViewingImplementation && props.audience !== null && !activeAudienceIncluded
       ? [{ audience: [...props.audience].sort((a, b) => a - b), count: 0 }, ...branches]
       : branches;
   const outlineTurns =
@@ -1676,8 +1679,14 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                     <li className="flex items-center">
                       <ThreadDetailsControl
                         part="row"
-                        tone={props.audience === null ? "primary" : "default"}
-                        aria-current={props.audience === null ? "true" : undefined}
+                        tone={
+                          !isViewingImplementation && props.audience === null
+                            ? "primary"
+                            : "default"
+                        }
+                        aria-current={
+                          !isViewingImplementation && props.audience === null ? "true" : undefined
+                        }
                         onClick={() => {
                           props.onViewAudience(null);
                           props.onCloseMobile?.();
@@ -1707,7 +1716,7 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                     </li>
                     {visibleBranches.map(({ audience: branchAudience, count }) => {
                       const branchScope = branchAudience.join(",");
-                      const isActive = activeScope === branchScope;
+                      const isActive = !isViewingImplementation && activeScope === branchScope;
                       const isRunning = runningScopes.has(branchScope);
                       const hasRemovedMember = branchAudience.some((index) =>
                         removedMemberSet.has(index),
@@ -1831,6 +1840,16 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                         ]
                           .filter(Boolean)
                           .join(" · ");
+                        const inheritanceBadge =
+                          item.link.inheritedFrom?.mode === "native_fork"
+                            ? gt({ context: "discussion implementation inheritance badge" })`Fork`
+                            : item.link.inheritedFrom?.mode === "portable_context"
+                              ? gt({
+                                  context: "discussion implementation inheritance badge",
+                                })`Summary`
+                              : null;
+                        const isActiveImplementation =
+                          props.activeImplementationThreadId === item.link.threadId;
                         const canOpen =
                           item.status !== "unavailable" &&
                           props.onOpenImplementationThread !== undefined;
@@ -1848,6 +1867,8 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                               <ThreadDetailsControl
                                 part="row"
                                 multiline
+                                tone={isActiveImplementation ? "primary" : "default"}
+                                aria-current={isActiveImplementation ? "true" : undefined}
                                 className="min-w-0 flex-1"
                                 onClick={() => {
                                   props.onOpenImplementationThread?.(item.link.threadId);
@@ -1874,8 +1895,13 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                                   >
                                     {label}
                                   </span>
-                                  <span className="w-full min-w-0 truncate text-2xs font-normal leading-3.5 text-muted-foreground">
-                                    {subtitle}
+                                  <span className="flex w-full min-w-0 items-center gap-1 text-2xs font-normal leading-3.5 text-muted-foreground">
+                                    <span className="min-w-0 truncate">{subtitle}</span>
+                                    {inheritanceBadge ? (
+                                      <span className="shrink-0 rounded bg-muted/70 px-1 py-px text-3xs font-normal text-muted-foreground">
+                                        {inheritanceBadge}
+                                      </span>
+                                    ) : null}
                                   </span>
                                 </span>
                               </ThreadDetailsControl>
@@ -1892,8 +1918,13 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                                   >
                                     {label}
                                   </span>
-                                  <span className="w-full min-w-0 truncate text-2xs font-normal leading-3.5 text-muted-foreground/80">
-                                    {subtitle}
+                                  <span className="flex w-full min-w-0 items-center gap-1 text-2xs font-normal leading-3.5 text-muted-foreground/80">
+                                    <span className="min-w-0 truncate">{subtitle}</span>
+                                    {inheritanceBadge ? (
+                                      <span className="shrink-0 rounded bg-muted/70 px-1 py-px text-3xs font-normal text-muted-foreground">
+                                        {inheritanceBadge}
+                                      </span>
+                                    ) : null}
                                   </span>
                                 </span>
                               </div>
@@ -1926,16 +1957,17 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                                         variant="ghost"
                                         part="icon"
                                         tone="muted"
-                                        aria-label={gt`Open ${{ label }}`}
+                                        aria-label={gt`Open ${{ label }} in all threads`}
                                         onClick={() => {
-                                          props.onOpenImplementationThread?.(item.link.threadId);
+                                          (
+                                            props.onOpenImplementationInAllThreads ??
+                                            props.onOpenImplementationThread
+                                          )?.(item.link.threadId);
                                           props.onCloseMobile?.();
                                         }}
                                       />
                                     }
-                                    label={gt({
-                                      context: "verb, opens the implementation thread",
-                                    })`Open`}
+                                    label={gt`Open in all threads`}
                                     side="right"
                                   >
                                     <ArrowUpRightIcon className="size-3.5" aria-hidden />
@@ -2009,8 +2041,8 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                       providers={props.providers}
                       steps={props.steps}
                       runStartedAt={props.runStartedAt}
-                      activeScope={activeScope}
-                      activeTurn={props.activeTurn ?? null}
+                      activeScope={isViewingImplementation ? "" : activeScope}
+                      activeTurn={isViewingImplementation ? null : (props.activeTurn ?? null)}
                       onJump={(target) => {
                         props.onJumpToTarget?.(target);
                         props.onCloseMobile?.();
@@ -2138,12 +2170,15 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                         }
                         onOpenProviderSetup={props.onOpenProviderSetup}
                         isPrivateActive={
+                          !isViewingImplementation &&
                           props.audience !== null &&
                           props.audience.length === 1 &&
                           props.audience[0] === member.index
                         }
                         isInActiveBranch={
-                          props.audience !== null && props.audience.includes(member.index)
+                          !isViewingImplementation &&
+                          props.audience !== null &&
+                          props.audience.includes(member.index)
                         }
                         isCompacting={props.compactingMemberIndices?.has(member.index) ?? false}
                         isCompactingAny={isCompactingAny}
@@ -2221,6 +2256,7 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                           branch.audience.length === 1 && branch.audience[0] === member.index,
                       );
                       const isPrivateActive =
+                        !isViewingImplementation &&
                         props.audience !== null &&
                         props.audience.length === 1 &&
                         props.audience[0] === member.index;

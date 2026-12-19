@@ -265,6 +265,18 @@ export function DiscussionRoomSheet(props: DiscussionRoomSheetProps) {
                     branchLabel,
                     rowTitle !== implLabel ? implLabel : null,
                   ].filter((part): part is string => Boolean(part));
+                  const inheritedBadgeLabel =
+                    impl.link.inheritedFrom?.mode === "native_fork"
+                      ? gt({
+                          context:
+                            "compact badge for implementation thread forked natively from a discussion member",
+                        })`Fork`
+                      : impl.link.inheritedFrom?.mode === "portable_context"
+                        ? gt({
+                            context:
+                              "compact badge for implementation thread carrying summarized public discussion context",
+                          })`Summary`
+                        : null;
                   const canOfferReview =
                     impl.canReview &&
                     !impl.isRunning &&
@@ -306,19 +318,28 @@ export function DiscussionRoomSheet(props: DiscussionRoomSheetProps) {
                         >
                           {rowTitle}
                         </Text>
-                        <Text
-                          numberOfLines={1}
-                          className={cn(
-                            "text-xs",
-                            impl.status === "needs_approval"
-                              ? "text-warning-foreground"
-                              : impl.status === "failed"
-                                ? "text-danger-foreground"
-                                : "text-foreground-muted",
-                          )}
-                        >
-                          {subtitleParts.join(" · ")}
-                        </Text>
+                        <View className="flex-row items-center gap-1.5">
+                          <Text
+                            numberOfLines={1}
+                            className={cn(
+                              "min-w-0 shrink text-xs",
+                              impl.status === "needs_approval"
+                                ? "text-warning-foreground"
+                                : impl.status === "failed"
+                                  ? "text-danger-foreground"
+                                  : "text-foreground-muted",
+                            )}
+                          >
+                            {subtitleParts.join(" · ")}
+                          </Text>
+                          {inheritedBadgeLabel ? (
+                            <View className="shrink-0 rounded-full border border-border-subtle bg-card px-1.5 py-0.5">
+                              <Text className="font-t3-medium text-3xs leading-none text-foreground-secondary">
+                                {inheritedBadgeLabel}
+                              </Text>
+                            </View>
+                          ) : null}
+                        </View>
                       </View>
                       {impl.status !== "unavailable" ? (
                         <View className="shrink-0 flex-row items-center gap-1.5">

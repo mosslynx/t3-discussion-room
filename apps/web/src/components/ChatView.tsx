@@ -393,6 +393,7 @@ import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
 import { resolveScrollToEndClearance } from "./composerFooterLayout";
 import { ChatHeader } from "./chat/ChatHeader";
 import { DiscussionTitle } from "./chat/DiscussionChat";
+import { DiscussionRoomSidebarHost } from "./chat/DiscussionRoomSidebarHost";
 import { discussionSearchParamValue, parseDiscussionSearchParam } from "./chat/discussion.logic";
 import {
   ChatBody,
@@ -400,7 +401,11 @@ import {
   type DiscussionHandle,
   type DiscussionState,
 } from "./chat/DiscussionButton";
-import { usePendingDiscussionParam, useRouteDiscussionParam } from "./sidebar/discussionNavigation";
+import {
+  usePendingDiscussionParam,
+  useRouteDiscussionParam,
+  useRouteDiscussionRoomParam,
+} from "./sidebar/discussionNavigation";
 import { useDiscussionSidebarSlot } from "./sidebar/discussionSidebarSlot";
 import { useSideChat } from "./chat/useSideChat";
 import { sideThreadComposer, sideThreadKindOf } from "@t3tools/client-runtime/side-thread";
@@ -671,8 +676,13 @@ export default function ChatView(props: ChatViewProps) {
     readonly draft: DiscussionState["draft"];
     readonly backgroundOpen: boolean;
   } | null>(null);
+  const [discussionRoomMemory, setDiscussionRoomMemory] = useState<{
+    readonly threadKey: string;
+    readonly runId: string;
+  } | null>(null);
   const discussionControls = useRef<DiscussionHandle>(null);
   const routeDiscussionParam = useRouteDiscussionParam(routeKind, environmentId, threadId, draftId);
+  const routeDiscussionRoomParam = useRouteDiscussionRoomParam(routeKind, environmentId, threadId);
   const currentRouteThreadKeyRef = useRef<string | null>(routeThreadKey);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes the committed route thread key to a ref that async handlers check before applying results
   useLayoutEffect(() => {
@@ -1468,6 +1478,27 @@ export default function ChatView(props: ChatViewProps) {
           draft: currentDiscussion.draft,
         }
       : null;
+  }
+  const currentDiscussionRoom =
+    discussionRoomMemory?.threadKey === routeThreadKey ? discussionRoomMemory : null;
+  let activeDiscussionRoomRunId: string | null;
+  if (embedded || poppedOut || openDiscussion !== null || routeKind !== "server") {
+    activeDiscussionRoomRunId = null;
+  } else if (typeof routeDiscussionRoomParam === "string") {
+    if (
+      currentDiscussionRoom === null ||
+      currentDiscussionRoom.runId !== routeDiscussionRoomParam
+    ) {
+      setDiscussionRoomMemory({ threadKey: routeThreadKey, runId: routeDiscussionRoomParam });
+    }
+    activeDiscussionRoomRunId = routeDiscussionRoomParam;
+  } else if (routeDiscussionRoomParam === null) {
+    if (currentDiscussionRoom !== null) {
+      setDiscussionRoomMemory(null);
+    }
+    activeDiscussionRoomRunId = null;
+  } else {
+    activeDiscussionRoomRunId = currentDiscussionRoom?.runId ?? null;
   }
   const storedRightPanelState = useRightPanelStore((state) =>
     selectThreadRightPanelState(state.byThreadKey, activeThreadRef),
@@ -4634,11 +4665,45 @@ export default function ChatView(props: ChatViewProps) {
     />
   );
 
+  const discussionWorkspaceHost = {
+    keybindings,
+    availableEditors,
+    showOpenInPicker,
+    openInShortcutEnabled: !(
+      rightPanelOpen &&
+      renderedRightPanelSurface?.kind === "file" &&
+      renderedRightPanelSurface.attachment === undefined
+    ),
+    activeProjectScripts: activeProject ? activeProjectScripts : undefined,
+    preferredScriptId: activeProject
+      ? (lastInvokedScriptByProjectId[activeProject.id] ?? null)
+      : null,
+    onRunProjectScript: runProjectScriptStable,
+    onAddProjectScript: saveProjectScriptStable,
+    onUpdateProjectScript: updateProjectScriptStable,
+    onDeleteProjectScript: deleteProjectScriptStable,
+  };
+
   const content = (
     <div
       ref={setWorkspaceLayoutElement}
       className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background"
     >
+      {activeDiscussionRoomRunId !== null && discussionProject ? (
+        <DiscussionRoomSidebarHost
+          environmentId={environmentId}
+          projectId={discussionProject.id}
+          activeThreadId={activeThread.id}
+          runId={activeDiscussionRoomRunId}
+          gitCwd={discussionGitCwd}
+          baseRef={discussionBaseRef}
+          providers={discussionProviderInstanceEntries}
+          workspaceHost={discussionWorkspaceHost}
+          hasWorkingTreeChanges={gitStatusQuery.data?.hasWorkingTreeChanges === true}
+          handleNewThread={handleNewThread}
+          onOpenProviderSetup={openProviderSetupStable}
+        />
+      ) : null}
       {embedded ? null : (
         <DeviceSetupDialogHost threadKey={activeThreadKey} threadRef={activeThreadRef} />
       )}
@@ -4745,10 +4810,12 @@ export default function ChatView(props: ChatViewProps) {
                         }
                         const nextRunId = currentDiscussion
                           ? currentDiscussion.runId
-                          : activeThread.workflowRun?.discussion &&
-                              activeThread.workflowRun.workflow === DISCUSSION_WORKFLOW
-                            ? activeThread.workflowRun.runId
-                            : null;
+                          : activeDiscussionRoomRunId !== null
+                            ? activeDiscussionRoomRunId
+                            : activeThread.workflowRun?.discussion &&
+                                activeThread.workflowRun.workflow === DISCUSSION_WORKFLOW
+                              ? activeThread.workflowRun.runId
+                              : null;
                         setDiscussionMemory({
                           threadKey: routeThreadKey,
                           runId: nextRunId,
@@ -4805,24 +4872,7 @@ export default function ChatView(props: ChatViewProps) {
                   onUsageLimitsCommand:
                     usageLimitsOffered && usageLimitsKey !== null ? openUsageLimits : undefined,
                   usageLimitsBanner,
-                  workspaceHost: {
-                    keybindings,
-                    availableEditors,
-                    showOpenInPicker,
-                    openInShortcutEnabled: !(
-                      rightPanelOpen &&
-                      renderedRightPanelSurface?.kind === "file" &&
-                      renderedRightPanelSurface.attachment === undefined
-                    ),
-                    activeProjectScripts: activeProject ? activeProjectScripts : undefined,
-                    preferredScriptId: activeProject
-                      ? (lastInvokedScriptByProjectId[activeProject.id] ?? null)
-                      : null,
-                    onRunProjectScript: runProjectScriptStable,
-                    onAddProjectScript: saveProjectScriptStable,
-                    onUpdateProjectScript: updateProjectScriptStable,
-                    onDeleteProjectScript: deleteProjectScriptStable,
-                  },
+                  workspaceHost: discussionWorkspaceHost,
                 }
               : null
           }

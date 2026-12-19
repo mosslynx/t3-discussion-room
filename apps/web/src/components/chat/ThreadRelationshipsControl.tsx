@@ -556,8 +556,10 @@ export function ThreadRelationshipsPanel(props: {
     projection?.thread ??
     relationshipShells.find((thread) => thread.id === props.threadId) ??
     archivedShells?.find((thread) => thread.id === props.threadId);
-  const parentThreadId =
-    currentThread?.forkedFrom?.type === "run"
+  const hideInheritedForkHistory = currentThread?.lineage.hideInheritedForkHistory === true;
+  const parentThreadId = hideInheritedForkHistory
+    ? null
+    : currentThread?.forkedFrom?.type === "run"
       ? currentThread.forkedFrom.threadId
       : currentThread?.lineage.parentThreadId;
   const parentShell = parentThreadId
@@ -663,8 +665,22 @@ export function ThreadRelationshipsPanel(props: {
     graph.nodes.get(row.threadId)?.missing === true &&
     (row.edge.kind !== "subagent" || isParentThreadRelationship(row.edge, props.threadId));
   const currentProject = projects.find((project) => project.id === currentThread?.projectId);
+  const hiddenInheritedForkSourceIds = new Set<ThreadId>();
+  if (hideInheritedForkHistory) {
+    if (currentThread?.forkedFrom?.type === "run") {
+      hiddenInheritedForkSourceIds.add(currentThread.forkedFrom.threadId);
+    }
+    for (const transfer of projection?.contextTransfers ?? []) {
+      if (transfer.type === "fork" && transfer.targetThreadId === props.threadId) {
+        hiddenInheritedForkSourceIds.add(transfer.sourceThreadId);
+      }
+    }
+  }
   const latestMergeBackRun = projection === null ? null : resolveLatestMergeBackRun(projection);
-  const mergeTargetThreadId = resolveMergeBackTargetThreadId(projection);
+  const mergeTargetThreadId =
+    hideInheritedForkHistory || currentThread?.lineage.parentThreadId === null
+      ? null
+      : resolveMergeBackTargetThreadId(projection);
   const relationshipRows = orderWebThreadLineageRows({
     graph,
     rows: immediateThreadRelationships(graph, props.threadId),
@@ -672,7 +688,19 @@ export function ThreadRelationshipsPanel(props: {
     mergeTargetThreadId,
   })
     // The graph rebuilds missing parents from lineage, so filter the rows it returns.
-    .filter((row) => !isHiddenRelation(row.threadId) && !isHiddenUnloadedRelation(row))
+    .filter((row) => {
+      if (isHiddenRelation(row.threadId) || isHiddenUnloadedRelation(row)) return false;
+      if (
+        hideInheritedForkHistory &&
+        (isParentThreadRelationship(row.edge, props.threadId) ||
+          (row.edge.kind === "transfer" &&
+            row.edge.targetThreadId === props.threadId &&
+            hiddenInheritedForkSourceIds.has(row.threadId)))
+      ) {
+        return false;
+      }
+      return true;
+    })
     .map((row) => {
       const agent =
         row.edge.kind === "subagent" && !isParentThreadRelationship(row.edge, props.threadId)

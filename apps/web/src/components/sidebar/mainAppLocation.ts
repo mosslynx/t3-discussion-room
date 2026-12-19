@@ -157,6 +157,20 @@ export function getAppModalReturnDiscussionParam(): string | null {
   return value.length > 0 ? value : null;
 }
 
+/** The `?discussionRoom=` search parameter of the page Settings or Usage opened over, if any. */
+export function getAppModalReturnDiscussionRoomParam(): string | null {
+  const href = appModalReturnLocations.at(-1)?.href ?? null;
+  if (href === null) return null;
+  const queryIndex = href.indexOf("?");
+  if (queryIndex < 0) return null;
+  const hashIndex = href.indexOf("#", queryIndex);
+  const search = hashIndex < 0 ? href.slice(queryIndex + 1) : href.slice(queryIndex + 1, hashIndex);
+  const params = new URLSearchParams(search);
+  if ((params.get("discussion")?.trim() ?? "").length > 0) return null;
+  const value = params.get("discussionRoom")?.trim() ?? "";
+  return value.length > 0 && value !== "new" ? value : null;
+}
+
 export function useNavigateToMainApp() {
   const navigate = useNavigate();
   return () => navigate({ href: mainAppHref ?? "/" });

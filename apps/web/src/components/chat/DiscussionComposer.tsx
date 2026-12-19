@@ -198,12 +198,15 @@ import {
   toggleDiscussionModel,
 } from "./discussion.logic";
 import {
+  clearStagedDiscussionAudience,
   clearStagedDiscussionReview,
+  readStagedDiscussionAudience,
   readStagedDiscussionReview,
   registerDiscussionImplementController,
   rememberDiscussionImplementationSource,
   stageDiscussionReviewAndOpen,
   useDiscussionImplementationShells,
+  useStagedDiscussionAudience,
   useStagedDiscussionReview,
 } from "./discussionLoopState";
 import { ProviderModelPicker } from "./ProviderModelPicker";
@@ -369,6 +372,7 @@ export function DiscussionComposer({
   const [implementDialogRequest, setImplementDialogRequest] =
     useState<DiscussionImplementDialogRequest | null>(null);
   const stagedReview = useStagedDiscussionReview(environmentId, run?.runId ?? null);
+  const stagedAudience = useStagedDiscussionAudience(environmentId, run?.runId ?? runId);
   const implementationThreadsById = useDiscussionImplementationShells(
     environmentId,
     data?.steps,
@@ -384,15 +388,36 @@ export function DiscussionComposer({
   const [lastAppliedStagedAt, setLastAppliedStagedAt] = useState<number | null>(
     () => readStagedDiscussionReview(environmentId, run?.runId ?? runId)?.stagedAt ?? null,
   );
+  const [lastAppliedAudienceAt, setLastAppliedAudienceAt] = useState<number | null>(
+    () => readStagedDiscussionAudience(environmentId, run?.runId ?? runId)?.requestedAt ?? null,
+  );
   const [jumpRequest, setJumpRequest] = useState<{
     readonly id: number;
     readonly target: DiscussionJumpTarget;
-  } | null>(null);
+  } | null>(() => {
+    const initialJump = readStagedDiscussionAudience(
+      environmentId,
+      run?.runId ?? runId,
+    )?.jumpTarget;
+    if (!initialJump) return null;
+    const normalized =
+      initialJump.audience === null ? null : [...initialJump.audience].sort((a, b) => a - b);
+    return { id: 1, target: { ...initialJump, audience: normalized } };
+  });
   const currentRunKey = run?.runId ?? "";
   const [processOverridesState, setProcessOverridesState] = useState<{
     readonly runKey: string;
     readonly overrides: ReadonlyMap<number, boolean>;
-  }>(() => ({ runKey: currentRunKey, overrides: EMPTY_PROCESS_OPEN_OVERRIDES }));
+  }>(() => {
+    const initialJump = readStagedDiscussionAudience(
+      environmentId,
+      run?.runId ?? runId,
+    )?.jumpTarget;
+    if (initialJump && (initialJump.kind === "reply" || initialJump.kind === "turn")) {
+      return { runKey: currentRunKey, overrides: new Map([[initialJump.turn, true]]) };
+    }
+    return { runKey: currentRunKey, overrides: EMPTY_PROCESS_OPEN_OVERRIDES };
+  });
   const [lastFindRevealKey, setLastFindRevealKey] = useState<string | null>(null);
   const processOpenOverrides =
     processOverridesState.runKey === currentRunKey
@@ -421,14 +446,55 @@ export function DiscussionComposer({
   >([]);
   const jumpToEnd = useRef<(() => void) | null>(null);
   const anchorProcessCollapse = useRef<((turns: readonly number[] | null) => void) | null>(null);
-  const [audience, setAudience] = useState<Audience>(() =>
-    readStagedDiscussionReview(environmentId, run?.runId ?? runId) !== null
+  const [audience, setAudience] = useState<Audience>(() => {
+    const initialStagedAudience = readStagedDiscussionAudience(environmentId, run?.runId ?? runId);
+    if (initialStagedAudience !== null) {
+      return initialStagedAudience.audience === null
+        ? null
+        : [...initialStagedAudience.audience].sort((a, b) => a - b);
+    }
+    return readStagedDiscussionReview(environmentId, run?.runId ?? runId) !== null
       ? null
-      : (latest?.audience ?? (latest?.visibility === "single" ? latest.recipients : null)),
-  );
-  const [response, setResponse] = useState<ResponseMode>(
-    latest?.visibility === "independent" ? "independent" : latest?.automatic ? "free" : "normal",
-  );
+      : (latest?.audience ?? (latest?.visibility === "single" ? latest.recipients : null));
+  });
+  const [response, setResponse] = useState<ResponseMode>(() => {
+    const initialStagedAudience = readStagedDiscussionAudience(environmentId, run?.runId ?? runId);
+    if (initialStagedAudience?.audience?.length === 1) return "normal";
+    return latest?.visibility === "independent"
+      ? "independent"
+      : latest?.automatic
+        ? "free"
+        : "normal";
+  });
+  if (stagedAudience !== null && stagedAudience.requestedAt !== lastAppliedAudienceAt) {
+    setLastAppliedAudienceAt(stagedAudience.requestedAt);
+    const nextAudience =
+      stagedAudience.audience === null ? null : [...stagedAudience.audience].sort((a, b) => a - b);
+    setAudience(nextAudience);
+    if (nextAudience?.length === 1 || response === "share") {
+      setResponse("normal");
+    }
+    if (stagedAudience.jumpTarget) {
+      const targetJump = stagedAudience.jumpTarget;
+      if (targetJump.kind === "reply" || targetJump.kind === "turn") {
+        const turnToOpen = targetJump.turn;
+        updateProcessOpenOverrides((previous) =>
+          previous.get(turnToOpen) === true ? previous : new Map(previous).set(turnToOpen, true),
+        );
+      }
+      setActiveTurn(targetJump.turn);
+      setJumpRequest((previous) => ({
+        id: (previous?.id ?? 0) + 1,
+        target: { ...targetJump, audience: nextAudience },
+      }));
+    }
+  }
+  const stagedAudienceRunId = run?.runId ?? runId;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears consumed one-shot audience handoff from external navigation store after commit
+  useEffect(() => {
+    if (stagedAudience === null || stagedAudienceRunId === null) return;
+    clearStagedDiscussionAudience(environmentId, stagedAudienceRunId, stagedAudience.requestedAt);
+  }, [environmentId, stagedAudience, stagedAudienceRunId]);
   if (stagedReview !== null && stagedReview.stagedAt !== lastAppliedStagedAt) {
     setLastAppliedStagedAt(stagedReview.stagedAt);
     if (audience !== null) {
@@ -1341,7 +1407,7 @@ export function DiscussionComposer({
           implementerLabel: stagedReview.implementerLabel,
         })
       : null;
-  const publicTurns = collectDiscussionPublicTurns(timeline);
+  const publicTurns = collectDiscussionPublicTurns(timeline, members.length);
   const publicDiscussionTitle = run
     ? resolveDiscussionPublicTitle({
         mode: input?.mode,
@@ -1351,7 +1417,9 @@ export function DiscussionComposer({
       })
     : gt`Multi-agent discussion`;
   const fallbackImplementTarget =
-    run && input && data ? selectDiscussionImplementationTargetTurn(timeline, data.steps) : null;
+    run && input && data
+      ? selectDiscussionImplementationTargetTurn(timeline, data.steps, members.length)
+      : null;
   const canDispatchImplementation =
     !!run &&
     !!input &&
@@ -1406,20 +1474,32 @@ export function DiscussionComposer({
     openImplementFromTitleMenuStable,
     run,
   ]);
+  const rememberImplementationSource = (threadId: ThreadId) => {
+    if (!run) return;
+    const matched = linkableImplementations.implementations.find(
+      (item) => item.link.threadId === threadId,
+    );
+    rememberDiscussionImplementationSource({
+      environmentId,
+      projectId: project,
+      threadId,
+      runId: run.runId,
+      title: publicDiscussionTitle,
+      label: matched?.link.label ?? null,
+    });
+  };
   const handleOpenImplementationThread = (threadId: ThreadId) => {
-    if (run) {
-      const matched = linkableImplementations.implementations.find(
-        (item) => item.link.threadId === threadId,
-      );
-      rememberDiscussionImplementationSource({
-        environmentId,
-        projectId: project,
-        threadId,
-        runId: run.runId,
-        title: publicDiscussionTitle,
-        label: matched?.link.label ?? null,
-      });
-    }
+    discussionSidebarSlot?.setPeekedDiscussionKey(null);
+    rememberImplementationSource(threadId);
+    void router.navigate({
+      to: "/$environmentId/$threadId",
+      params: buildThreadRouteParams(scopeThreadRef(environmentId, threadId)),
+      search: run ? { discussionRoom: run.runId } : {},
+    });
+  };
+  const handleOpenImplementationInAllThreads = (threadId: ThreadId) => {
+    discussionSidebarSlot?.setPeekedDiscussionKey(null);
+    rememberImplementationSource(threadId);
     void router.navigate({
       to: "/$environmentId/$threadId",
       params: buildThreadRouteParams(scopeThreadRef(environmentId, threadId)),
@@ -2345,6 +2425,7 @@ export function DiscussionComposer({
           gitCwd={gitCwd ?? null}
           baseRef={baseRef ?? input.baseRef}
           runId={run.runId}
+          discussionInput={input}
           discussionTitle={publicDiscussionTitle}
           request={implementDialogRequest}
           steps={data.steps}
@@ -3018,6 +3099,7 @@ export function DiscussionComposer({
                   : undefined
               }
               onOpenImplementationThread={handleOpenImplementationThread}
+              onOpenImplementationInAllThreads={handleOpenImplementationInAllThreads}
               onReviewImplementationThread={(item) => void handleReviewImplementationThread(item)}
             />,
             discussionSidebarSlot.slotElement,

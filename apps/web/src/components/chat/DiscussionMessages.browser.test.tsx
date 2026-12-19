@@ -1,6 +1,9 @@
 import { RegistryContext } from "@effect/atom-react";
 import appCss from "../../index.css?inline";
 import {
+  AuthFilesystemReadScope,
+  AuthOrchestrationOperateScope,
+  DEFAULT_SERVER_SETTINGS,
   DISCUSSION_ARCHIVED_TAG,
   DISCUSSION_PINNED_TAG,
   DISCUSSION_WORKFLOW,
@@ -8,13 +11,15 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ThreadId,
   type DiscussionInput,
   type ModelSelection,
   type ServerProviderModel,
   type WorkflowRunDetail,
   type WorkflowStep,
 } from "@t3tools/contracts";
-import { Atom, AtomRegistry } from "effect/reactivity";
+import * as Effect from "effect/Effect";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { useRef, useState, type ComponentProps } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -22,10 +27,15 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
 import type { AppModelOption } from "../../modelSelection";
 import type { ProviderInstanceEntry } from "../../providerInstances";
+import { filesystemEnvironment } from "../../state/filesystem";
+import { environmentPresentations } from "../../state/presentation";
 import { serverEnvironment } from "../../state/server";
+import { environmentSession } from "../../state/session";
+import { threadEnvironment } from "../../state/threads";
 import { SidebarDiscussionRow } from "../sidebar/SidebarDiscussionRow";
 import { SharedTooltipProvider } from "../ui/shared-tooltip";
 import { SidebarProvider } from "../ui/sidebar";
+import { ToastProvider } from "../ui/toast";
 import {
   discussionCollapsibleProcessState,
   discussionOutlineTurns,
@@ -35,6 +45,7 @@ import {
   setDiscussionProcessOverrides,
 } from "./discussion.logic";
 import { DiscussionFindBar } from "./DiscussionFindBar";
+import { DiscussionImplementDialog } from "./DiscussionImplementDialog";
 import { DiscussionMessages } from "./DiscussionMessages";
 import { DiscussionRoomSidebar } from "./DiscussionRoomSidebar";
 import { DiscussionModeBar, type Audience, type ResponseMode } from "./DiscussionShare";
@@ -3195,4 +3206,520 @@ it("keeps expanded round headers sticky across replies and summary cards, avoids
     .element(screen.getByRole("button", { name: "Collapse all" }))
     .not.toBeInTheDocument();
   await expect.element(screen.getByRole("button", { name: "Expand all" })).not.toBeInTheDocument();
+});
+
+it("renders DiscussionImplementDialog member memory inheritance toggle, handles eligibility and overrides, dispatches startDiscussionImplementation with fallback toasts, and preserves legacy/continue paths", async () => {
+  using stack = new DisposableStack();
+  const style = document.createElement("style");
+  style.textContent = appCss;
+  document.head.append(style);
+  stack.defer(() => style.remove());
+  const projectId = ProjectId.make("proj-fork");
+  const runId = "run-member-fork";
+  const implThreadFork = ThreadId.make("impl-thread-fork");
+  const implThreadFresh = ThreadId.make("impl-thread-fresh");
+  const existingImplThread = ThreadId.make("impl-thread-existing");
+
+  const dialogInput: DiscussionInput = {
+    project: projectId,
+    baseRef: "a".repeat(40),
+    question: "Should we adopt member memory inheritance?",
+    mode: "chat",
+    chat: {
+      visibility: "public",
+      recipients: [0, 1],
+      automatic: false,
+      quotes: [],
+    },
+    participants: [
+      { name: "Antigravity", instanceId: agyInstanceId, model: "gemini-4-neon" },
+      { name: "Codex", instanceId: codexInstanceId, model: "gpt-5.4" },
+    ],
+  };
+
+  // Member 0 completed a public reply on turn 0; member 1 only replied in a private turn 1.
+  const dialogSteps: ReadonlyArray<WorkflowStep> = [
+    {
+      name: "reply-0-0-0",
+      kind: "agent",
+      status: "completed",
+      attempts: 1,
+      detail: null,
+      threadId: "member-0-public",
+      turnId: "run-0",
+      environmentId: null,
+      result: "Public answer from Antigravity",
+      said: null,
+      startedAt: "2026-06-01T10:00:01.000Z",
+      endedAt: "2026-06-01T10:00:05.000Z",
+    },
+    {
+      name: "message-1",
+      kind: "wait",
+      status: "completed",
+      attempts: 1,
+      detail: null,
+      threadId: null,
+      environmentId: null,
+      result: {
+        visibility: "single",
+        audience: [1],
+        recipients: [1],
+        automatic: false,
+        quotes: [],
+        question: "Private side note for Codex",
+        models: [{ model: "gemini-4-neon" }, { model: "gpt-5.4" }],
+      },
+      said: null,
+      startedAt: "2026-06-01T10:01:00.000Z",
+      endedAt: "2026-06-01T10:01:00.000Z",
+    },
+    {
+      name: "reply-1-0-1",
+      kind: "agent",
+      status: "completed",
+      attempts: 1,
+      detail: null,
+      threadId: "member-1-private",
+      turnId: "run-1",
+      environmentId: null,
+      result: "Private answer from Codex",
+      said: null,
+      startedAt: "2026-06-01T10:01:01.000Z",
+      endedAt: "2026-06-01T10:01:05.000Z",
+    },
+  ];
+
+  const makePresentationAtom = (
+    discussionMemberFork: boolean,
+  ): ReturnType<typeof environmentPresentations.presentationAtom> =>
+    Atom.make({
+      entry: {
+        id: environmentId,
+        enabled: true,
+        pinned: false,
+        target: { _tag: "PrimaryConnectionTarget" as const, label: "Local" },
+      },
+      connection: { phase: "connected" as const, error: null, traceId: null },
+      serverConfig: {
+        cwd: "/repo",
+        keybindingsConfigPath: "/repo/keybindings.json",
+        keybindings: [],
+        issues: [],
+        providers: providers.map((p) => p.snapshot),
+        availableEditors: [],
+        settings: DEFAULT_SERVER_SETTINGS,
+        environment: {
+          environmentId,
+          label: "Local",
+          platform: { os: "linux" as const, arch: "x64" as const },
+          serverVersion: "1.0.0",
+          capabilities: discussionMemberFork ? { discussionMemberFork: true } : {},
+        },
+      },
+    } as never) as unknown as ReturnType<typeof environmentPresentations.presentationAtom>;
+
+  const forkCapableAtom = makePresentationAtom(true);
+  const legacyAtom = makePresentationAtom(false);
+  let activePresentationAtom = forkCapableAtom;
+
+  const presentationSpy = vi
+    .spyOn(environmentPresentations, "presentationAtom")
+    .mockImplementation(() => activePresentationAtom);
+  stack.defer(() => presentationSpy.mockRestore());
+
+  const permAtom = Atom.make(true);
+  const permSpy = vi
+    .spyOn(serverEnvironment.startDiscussionImplementation, "permissionAtom")
+    .mockReturnValue(permAtom);
+  stack.defer(() => permSpy.mockRestore());
+
+  const sessionStateAtom = Atom.make(
+    AsyncResult.success({
+      authenticated: true,
+      sessionId: "sess-1",
+      scopes: [AuthOrchestrationOperateScope, AuthFilesystemReadScope],
+    } as never),
+  );
+  const sessionSpy = vi
+    .spyOn(environmentSession, "sessionStateAtom")
+    .mockReturnValue(sessionStateAtom);
+  stack.defer(() => sessionSpy.mockRestore());
+
+  const layoutCommandsSpy = vi
+    .spyOn(filesystemEnvironment.readLayoutCommands, "run")
+    .mockImplementation(() => Effect.succeed({ commands: [] } as never));
+  stack.defer(() => layoutCommandsSpy.mockRestore());
+
+  const startImplSpy = vi
+    .spyOn(serverEnvironment.startDiscussionImplementation, "run")
+    .mockImplementation(() =>
+      Effect.succeed({
+        threadId: implThreadFork,
+        inheritanceMode: "native_fork" as const,
+      }),
+    );
+  stack.defer(() => startImplSpy.mockRestore());
+
+  const legacyStartTurnSpy = vi
+    .spyOn(threadEnvironment.startTurn, "run")
+    .mockImplementation(() => Effect.void as never);
+  stack.defer(() => legacyStartTurnSpy.mockRestore());
+
+  const updateDiscussionSpy = vi
+    .spyOn(serverEnvironment.updateDiscussion, "run")
+    .mockImplementation(() => Effect.void);
+  stack.defer(() => updateDiscussionSpy.mockRestore());
+
+  const onClose = vi.fn();
+  const dialogProviders: ReadonlyArray<ProviderInstanceEntry> = providers.map((entry) => {
+    const providerModels: ReadonlyArray<ServerProviderModel> = (
+      options.get(entry.instanceId) ?? []
+    ).map((opt) => ({
+      slug: opt.slug,
+      name: opt.name,
+      isCustom: false,
+      capabilities: null,
+    }));
+    return {
+      ...entry,
+      models: providerModels,
+      snapshot: { ...entry.snapshot, models: providerModels },
+    };
+  });
+  const baseProps: ComponentProps<typeof DiscussionImplementDialog> = {
+    environmentId,
+    projectId,
+    gitCwd: "/repo",
+    baseRef: "a".repeat(40),
+    runId,
+    discussionInput: dialogInput,
+    discussionTitle: "Member fork design",
+    request: { turn: 0, preferredMember: 0 },
+    steps: dialogSteps,
+    threadsById: new Map(),
+    members: dialogInput.participants,
+    activeMemberIndices: [0, 1],
+    selections: [
+      { instanceId: agyInstanceId, model: "gemini-4-neon" },
+      { instanceId: codexInstanceId, model: "gpt-5.4" },
+    ],
+    providers: dialogProviders,
+    visibleProviders: dialogProviders,
+    options,
+    pickerOptions: options,
+    onClose,
+  };
+
+  // 1. Capable server: eligible member defaults ON, ineligible member disabled & unchecked, Other model disabled & unchecked.
+  const screen = await render(
+    <ToastProvider timeout={0}>
+      <SharedTooltipProvider>
+        <DiscussionImplementDialog key="capable-new" {...baseProps} />
+      </SharedTooltipProvider>
+    </ToastProvider>,
+    { router: `/${environmentId}/host-thread?discussion=${runId}` },
+  );
+  try {
+    const memoryCheckbox = page.getByRole("checkbox", {
+      name: "Inherit Antigravity's discussion memory",
+    });
+    await expect.element(memoryCheckbox).toBeVisible();
+    await expect.element(memoryCheckbox).toBeChecked();
+    await expect.element(memoryCheckbox).toBeEnabled();
+    await expect
+      .element(
+        page.getByText(
+          /Carries Antigravity's public discussion context into a writable thread \(private chats excluded\)\./,
+        ),
+      )
+      .toBeVisible();
+
+    // Reverse state: user can uncheck it.
+    await userEvent.click(memoryCheckbox);
+    await expect.element(memoryCheckbox).not.toBeChecked();
+    await expect
+      .element(page.getByText(/Starts a fresh thread\. Public rounds remain readable via/))
+      .toBeVisible();
+
+    // Switching to ineligible member (Codex only replied privately) disables & unchecks the checkbox.
+    await userEvent.click(page.getByRole("button", { name: "Codex" }));
+    const codexCheckbox = page.getByRole("checkbox", {
+      name: "Inherit Codex's discussion memory",
+    });
+    await expect.element(codexCheckbox).toBeDisabled();
+    await expect.element(codexCheckbox).not.toBeChecked();
+    await expect
+      .element(
+        page.getByText("Codex hasn't completed a public reply yet, so this will start fresh."),
+      )
+      .toBeVisible();
+
+    // Switching to "Other model…" disables & unchecks the checkbox with generic label & helper text.
+    await userEvent.click(page.getByRole("button", { name: "Other model…" }));
+    await page.getByRole("option", { name: /Gemini 4 Neon/ }).click();
+    await expect
+      .element(page.getByRole("option", { name: /Gemini 4 Neon/ }))
+      .not.toBeInTheDocument();
+    const otherModelCheckbox = page.getByRole("checkbox", {
+      name: "Inherit member's discussion memory",
+    });
+    await expect.element(otherModelCheckbox).toBeDisabled();
+    await expect.element(otherModelCheckbox).not.toBeChecked();
+    await expect
+      .element(page.getByText("Only available when implementing with a discussion member."))
+      .toBeVisible();
+
+    // Switching back to Antigravity preserves the user's explicit unchecked override, then re-enabling works.
+    await userEvent.click(page.getByRole("button", { name: "Antigravity" }));
+    await expect.element(memoryCheckbox).toBeEnabled();
+    await expect.element(memoryCheckbox).not.toBeChecked();
+    await userEvent.click(memoryCheckbox);
+    await expect.element(memoryCheckbox).toBeChecked();
+
+    // Submit with worktree -> checks layout commands, calls startDiscussionImplementation, navigates with discussionRoom, silent on native_fork.
+    await userEvent.click(page.getByRole("button", { name: "Start implementation" }));
+    await vi.waitFor(() => expect(startImplSpy).toHaveBeenCalledTimes(1));
+    expect(layoutCommandsSpy).toHaveBeenCalledTimes(1);
+    expect(legacyStartTurnSpy).not.toHaveBeenCalled();
+    const firstCall = startImplSpy.mock.calls[0]![1];
+    expect(firstCall.environmentId).toBe(environmentId);
+    expect(firstCall.input.runId).toBe(runId);
+    expect(firstCall.input.member).toBe(0);
+    expect(firstCall.input.inheritMemberMemory).toBe(true);
+    expect(firstCall.input.workspace).toBe("worktree");
+    expect(firstCall.input.context).toMatchObject({
+      version: 1,
+      records: [expect.objectContaining({ kind: "discussion", runId })],
+    });
+    expect(firstCall.input.idempotencyKey.length).toBeGreaterThan(0);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(screen.router?.state.location.pathname).toBe(`/${environmentId}/${implThreadFork}`);
+    expect(screen.router?.state.location.search).toEqual({ discussionRoom: runId });
+    await expect
+      .element(page.getByText("Started fresh implementation thread"))
+      .not.toBeInTheDocument();
+
+    // 2. Fallback to "fresh" + linkError shows calm non-blocking toasts.
+    startImplSpy.mockImplementationOnce(() =>
+      Effect.succeed({
+        threadId: implThreadFresh,
+        inheritanceMode: "fresh" as const,
+        fallbackReason: "Source discussion thread was unavailable.",
+        linkError: "Could not write impl step.",
+      }),
+    );
+    await screen.rerender(
+      <ToastProvider timeout={0}>
+        <SharedTooltipProvider>
+          <DiscussionImplementDialog key="capable-fallback" {...baseProps} />
+        </SharedTooltipProvider>
+      </ToastProvider>,
+    );
+    await userEvent.click(page.getByRole("button", { name: "Start implementation" }));
+    await expect.element(page.getByText("Started fresh implementation thread")).toBeVisible();
+    await expect
+      .element(page.getByText("Implementation started, but could not link to discussion"))
+      .toBeVisible();
+
+    // 3. Continue mode hides memory inheritance checkbox completely.
+    const continueSteps: ReadonlyArray<WorkflowStep> = [
+      ...dialogSteps,
+      {
+        name: "impl-0",
+        kind: "step",
+        status: "completed",
+        attempts: 1,
+        detail: null,
+        threadId: null,
+        environmentId: null,
+        result: {
+          threadId: existingImplThread,
+          turn: 0,
+          label: "Antigravity",
+          member: 0,
+          linkedAt: "2026-06-01T10:02:00.000Z",
+        },
+        said: null,
+        startedAt: "2026-06-01T10:02:00.000Z",
+        endedAt: "2026-06-01T10:02:00.000Z",
+      },
+    ];
+    await screen.rerender(
+      <ToastProvider timeout={0}>
+        <SharedTooltipProvider>
+          <DiscussionImplementDialog
+            key="capable-continue"
+            {...baseProps}
+            steps={continueSteps}
+            threadsById={
+              new Map([
+                [
+                  existingImplThread,
+                  {
+                    id: existingImplThread,
+                    title: "Existing impl",
+                    branch: "feat/existing",
+                    worktreePath: "/repo-wt",
+                    deletedAt: null,
+                    archivedAt: null,
+                    settledOverride: null,
+                    settledAt: null,
+                    runtime: null,
+                  },
+                ],
+              ])
+            }
+          />
+        </SharedTooltipProvider>
+      </ToastProvider>,
+    );
+    await expect.element(page.getByRole("button", { name: "Send revisions" })).toBeVisible();
+    await expect
+      .element(page.getByRole("checkbox", { name: /Inherit .* discussion memory/ }))
+      .not.toBeInTheDocument();
+
+    // 4. Legacy server lacking discussionMemberFork hides toggle and falls back to threadEnvironment.startTurn.
+    activePresentationAtom = legacyAtom;
+    await screen.rerender(
+      <ToastProvider timeout={0}>
+        <SharedTooltipProvider>
+          <DiscussionImplementDialog key="legacy-new" {...baseProps} />
+        </SharedTooltipProvider>
+      </ToastProvider>,
+    );
+    await expect
+      .element(page.getByRole("checkbox", { name: /Inherit .* discussion memory/ }))
+      .not.toBeInTheDocument();
+    await userEvent.click(page.getByRole("button", { name: "Start implementation" }));
+    await vi.waitFor(() => expect(legacyStartTurnSpy).toHaveBeenCalledTimes(1));
+  } finally {
+    await screen[Symbol.asyncDispose]();
+  }
+});
+
+it("renders DiscussionRoomSidebar inheritance badges, active implementation row state, and separate Open in all threads action", async () => {
+  const implForkId = ThreadId.make("impl-fork-row");
+  const implSummaryId = ThreadId.make("impl-summary-row");
+  const onOpenImplementationThread = vi.fn();
+  const onOpenImplementationInAllThreads = vi.fn();
+  const onViewAudience = vi.fn();
+
+  const implementations = [
+    {
+      link: {
+        threadId: implSummaryId,
+        turn: 0,
+        label: "Codex impl",
+        member: 1,
+        inheritedFrom: { member: 1, mode: "portable_context" as const },
+        linkedAt: "2026-06-01T10:02:00.000Z",
+      },
+      thread: {
+        id: implSummaryId,
+        title: "Codex impl",
+        branch: "feat/codex",
+        worktreePath: "/repo-wt-2",
+        deletedAt: null,
+        archivedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        runtime: null,
+      },
+      status: "ready" as const,
+      isLive: true,
+      isRunning: false,
+      isSettled: false,
+      canContinue: true,
+      canReview: true,
+    },
+    {
+      link: {
+        threadId: implForkId,
+        turn: 0,
+        label: "Antigravity impl",
+        member: 0,
+        inheritedFrom: { member: 0, mode: "native_fork" as const },
+        linkedAt: "2026-06-01T10:03:00.000Z",
+      },
+      thread: {
+        id: implForkId,
+        title: "Antigravity impl",
+        branch: "feat/agy",
+        worktreePath: "/repo-wt-1",
+        deletedAt: null,
+        archivedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        runtime: null,
+      },
+      status: "ready" as const,
+      isLive: true,
+      isRunning: false,
+      isSettled: false,
+      canContinue: true,
+      canReview: true,
+    },
+  ];
+
+  const registry = AtomRegistry.make();
+  await using screen = await render(
+    <RegistryContext.Provider value={registry}>
+      <SharedTooltipProvider>
+        <SidebarProvider defaultOpen={true}>
+          <DiscussionRoomSidebar
+            environmentId={environmentId}
+            gitCwd={null}
+            baseRef={"a".repeat(40)}
+            workspace={null}
+            members={[
+              { name: "Antigravity", instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { name: "Codex", instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={providers}
+            options={options}
+            timeline={[]}
+            runActive={true}
+            isStarted={true}
+            canEditModels={false}
+            audience={null}
+            activeImplementationThreadId={implForkId}
+            onViewAudience={onViewAudience}
+            onBackToAllThreads={vi.fn()}
+            implementations={implementations}
+            onOpenImplementationThread={onOpenImplementationThread}
+            onOpenImplementationInAllThreads={onOpenImplementationInAllThreads}
+          />
+        </SidebarProvider>
+      </SharedTooltipProvider>
+    </RegistryContext.Provider>,
+  );
+
+  // Badges appear for both native_fork ("Fork") and portable_context ("Summary").
+  await expect.element(screen.getByText("Fork", { exact: true })).toBeVisible();
+  await expect.element(screen.getByText("Summary", { exact: true })).toBeVisible();
+
+  // Active implementation row has aria-current="true", while Main room does NOT.
+  const mainRoomButton = screen.getByRole("button", { name: /^Main room/ });
+  expect(mainRoomButton.element().getAttribute("aria-current")).toBeNull();
+  const activeImplRow = screen.getByRole("button", { name: /^Antigravity impl/ });
+  expect(activeImplRow.element().getAttribute("aria-current")).toBe("true");
+  const otherImplRow = screen.getByRole("button", { name: /^Codex impl/ });
+  expect(otherImplRow.element().getAttribute("aria-current")).toBeNull();
+
+  // Clicking another implementation row calls onOpenImplementationThread.
+  await userEvent.click(otherImplRow);
+  expect(onOpenImplementationThread).toHaveBeenCalledExactlyOnceWith(implSummaryId);
+  expect(onOpenImplementationInAllThreads).not.toHaveBeenCalled();
+
+  // Clicking the external arrow button calls onOpenImplementationInAllThreads ("Open in all threads").
+  await userEvent.click(
+    screen.getByRole("button", { name: "Open Antigravity impl in all threads" }),
+  );
+  expect(onOpenImplementationInAllThreads).toHaveBeenCalledExactlyOnceWith(implForkId);
+  expect(onOpenImplementationThread).toHaveBeenCalledTimes(1);
 });

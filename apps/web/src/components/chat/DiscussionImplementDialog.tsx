@@ -1,8 +1,10 @@
+import { useAtomValue } from "@effect/atom-react";
 import {
   buildDiscussionImplementationPrompt,
   canUseDiscussionSwarmToggle,
   discussionDisplayTitle,
   resolveDiscussionLinkableImplementations,
+  resolveDiscussionMemberMemoryEligibility,
   type DiscussionImplementationMode,
   type DiscussionImplementationThreadShell,
 } from "@t3tools/client-runtime/discussion";
@@ -31,14 +33,16 @@ import {
   PlayIcon,
   UsersIcon,
 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { useEnvironmentSettings } from "../../hooks/useSettings";
-import { cn } from "../../lib/utils";
+import { cn, randomUUID } from "../../lib/utils";
 import type { AppModelOption } from "../../modelSelection";
 import { isProviderInstancePickerReady, type ProviderInstanceEntry } from "../../providerInstances";
 import { useProject } from "../../state/entities";
+import { useEnvironment } from "../../state/environments";
 import { useManagedPolicy } from "../../state/managedPolicy";
+import { serverEnvironment } from "../../state/server";
 import { formatOutgoingPrompt, getAntigravitySendBlockReason } from "../ChatView.logic";
 import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
@@ -60,6 +64,7 @@ import { formatDiscussionImplementationInitialBrief } from "./discussion.logic";
 import {
   dispatchContinueDiscussionImplementation,
   dispatchNewDiscussionImplementation,
+  dispatchStartDiscussionImplementation,
 } from "./discussionLoopState";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { ProviderModelPicker } from "./ProviderModelPicker";
@@ -82,6 +87,7 @@ export interface DiscussionImplementDialogProps {
   readonly gitCwd: string | null;
   readonly baseRef: string | null;
   readonly runId: string;
+  readonly discussionInput: DiscussionInput;
   readonly discussionTitle: string;
   readonly request: DiscussionImplementDialogRequest;
   readonly steps: ReadonlyArray<WorkflowStep>;
@@ -116,9 +122,14 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
   const gt = useGT();
   const m = useMessages();
   const router = useRouter();
+  const environment = useEnvironment(props.environmentId);
   const settings = useEnvironmentSettings(props.environmentId);
   const managedPolicy = useManagedPolicy(props.environmentId);
   const projectRecord = useProject(scopeProjectRef(props.environmentId, props.projectId));
+  const canStartDiscussionImplementation = useAtomValue(
+    serverEnvironment.startDiscussionImplementation.permissionAtom(props.environmentId),
+  );
+  const submitAttemptRef = useRef<{ readonly payload: string; readonly key: string } | null>(null);
 
   const resolved = resolveDiscussionLinkableImplementations({
     steps: props.steps,
@@ -180,6 +191,9 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
   const [otherModelPickerOpen, setOtherModelPickerOpen] = useState(false);
   const [workspace, setWorkspace] = useState<"worktree" | "root">("worktree");
   const [useSwarm, setUseSwarm] = useState(false);
+  const [inheritMemberMemoryOverride, setInheritMemberMemoryOverride] = useState<boolean | null>(
+    null,
+  );
   const [brief, setBrief] = useState(initialBriefState.brief);
   const [briefTouched, setBriefTouched] = useState(false);
   const [summaryPrepopulated, setSummaryPrepopulated] = useState(initialBriefState.includesSummary);
@@ -216,6 +230,26 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
   const activeDriverKind = activeProvider?.driverKind ?? null;
   const showSwarmToggle = canUseDiscussionSwarmToggle(activeDriverKind, mode);
   const effectiveUseSwarm = showSwarmToggle && useSwarm;
+  const supportsDiscussionMemberFork =
+    environment?.serverConfig?.environment.capabilities.discussionMemberFork === true;
+  const memberMemoryEligibility = supportsDiscussionMemberFork
+    ? resolveDiscussionMemberMemoryEligibility(props.discussionInput, props.steps, {
+        throughTurn: props.request.turn,
+      })
+    : null;
+  const selectedMember =
+    selectedMemberIndex !== null ? props.members[selectedMemberIndex] : undefined;
+  const selectedMemberEligibility =
+    selectedMemberIndex !== null
+      ? (memberMemoryEligibility?.get(selectedMemberIndex) ?? null)
+      : null;
+  const canInheritSelectedMemberMemory =
+    supportsDiscussionMemberFork &&
+    selectedMember !== undefined &&
+    selectedMemberEligibility?.eligible === true;
+  const effectiveInheritMemberMemory = canInheritSelectedMemberMemory
+    ? (inheritMemberMemoryOverride ?? true)
+    : false;
 
   const pickerAnchorProvider =
     (selectedMemberIndex === null && activeProvider ? activeProvider : null) ??
@@ -374,8 +408,12 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
       setError(denial);
       return;
     }
+    if (supportsDiscussionMemberFork && !canStartDiscussionImplementation) {
+      setError(gt`This connection cannot change threads or projects.`);
+      return;
+    }
     const workspaceRoot = projectRecord?.workspaceRoot ?? props.gitCwd;
-    if (workspace === "worktree" && !workspaceRoot) {
+    if (workspace === "worktree" && !supportsDiscussionMemberFork && !workspaceRoot) {
       setError(gt`This project workspace is not available for creating a worktree.`);
       return;
     }
@@ -408,8 +446,6 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
       effort: providerState.promptEffort,
       text: built.text,
     });
-    const selectedMember =
-      selectedMemberIndex !== null ? props.members[selectedMemberIndex] : undefined;
     const linkLabel =
       selectedMember?.name ?? modelDisplayName(activeSelection, props.providers, props.options);
     const titleSeed =
@@ -419,31 +455,78 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
 
     setSubmitting(true);
     setError(null);
-    const outcome = await dispatchNewDiscussionImplementation({
-      environmentId: props.environmentId,
-      projectId: props.projectId,
-      projectTitle: projectRecord?.title ?? gt`Project`,
-      projectWorkspaceRoot: workspaceRoot ?? "",
-      baseRef: props.baseRef,
-      runId: props.runId,
-      discussionTitle: props.discussionTitle,
-      turn: props.request.turn,
-      titleSeed,
-      text: outgoingText,
-      context: built.context,
-      modelSelection: effectiveModelSelection,
-      runtimeMode: resolvedRuntimeMode,
-      workspace,
-      label: linkLabel,
-      member: selectedMemberIndex !== null ? selectedMemberIndex : undefined,
-      router,
-      onLinked: props.onLinked,
-    });
+    let outcome;
+    if (supportsDiscussionMemberFork) {
+      const payloadSignature = JSON.stringify([
+        props.runId,
+        props.request.turn,
+        titleSeed,
+        outgoingText,
+        built.context,
+        effectiveModelSelection,
+        resolvedRuntimeMode,
+        workspace,
+        props.baseRef,
+        linkLabel,
+        selectedMemberIndex,
+        effectiveInheritMemberMemory,
+        effectiveUseSwarm,
+      ]);
+      const idempotencyKey =
+        submitAttemptRef.current?.payload === payloadSignature
+          ? submitAttemptRef.current.key
+          : randomUUID();
+      submitAttemptRef.current = { payload: payloadSignature, key: idempotencyKey };
+      outcome = await dispatchStartDiscussionImplementation({
+        environmentId: props.environmentId,
+        projectId: props.projectId,
+        projectTitle: projectRecord?.title ?? gt`Project`,
+        baseRef: props.baseRef,
+        runId: props.runId,
+        discussionTitle: props.discussionTitle,
+        idempotencyKey,
+        turn: props.request.turn,
+        titleSeed,
+        text: outgoingText,
+        context: built.context,
+        modelSelection: effectiveModelSelection,
+        runtimeMode: resolvedRuntimeMode,
+        workspace,
+        label: linkLabel,
+        member: selectedMemberIndex !== null ? selectedMemberIndex : undefined,
+        inheritMemberMemory: effectiveInheritMemberMemory,
+        useSwarm: effectiveUseSwarm,
+        router,
+        onLinked: props.onLinked,
+      });
+    } else {
+      outcome = await dispatchNewDiscussionImplementation({
+        environmentId: props.environmentId,
+        projectId: props.projectId,
+        projectTitle: projectRecord?.title ?? gt`Project`,
+        projectWorkspaceRoot: workspaceRoot ?? "",
+        baseRef: props.baseRef,
+        runId: props.runId,
+        discussionTitle: props.discussionTitle,
+        turn: props.request.turn,
+        titleSeed,
+        text: outgoingText,
+        context: built.context,
+        modelSelection: effectiveModelSelection,
+        runtimeMode: resolvedRuntimeMode,
+        workspace,
+        label: linkLabel,
+        member: selectedMemberIndex !== null ? selectedMemberIndex : undefined,
+        router,
+        onLinked: props.onLinked,
+      });
+    }
     setSubmitting(false);
     if (!outcome.ok) {
       if (!outcome.cancelled && outcome.error) setError(outcome.error);
       return;
     }
+    submitAttemptRef.current = null;
     props.onClose();
   };
 
@@ -756,6 +839,60 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
                     </label>
                   ) : null}
                 </div>
+
+                {supportsDiscussionMemberFork ? (
+                  <div className="grid gap-1.5 rounded-lg border border-border/60 bg-muted/20 px-3 py-2.5">
+                    <label
+                      className={cn(
+                        "flex items-center gap-2 text-xs font-medium text-foreground",
+                        submitting || !canInheritSelectedMemberMemory
+                          ? "cursor-not-allowed text-muted-foreground"
+                          : "cursor-pointer",
+                      )}
+                    >
+                      <Checkbox
+                        checked={effectiveInheritMemberMemory}
+                        disabled={submitting || !canInheritSelectedMemberMemory}
+                        onCheckedChange={(checked) =>
+                          setInheritMemberMemoryOverride(checked === true)
+                        }
+                      />
+                      <span className="min-w-0 truncate" dir="auto">
+                        {selectedMember
+                          ? gt`Inherit ${{ member: selectedMember.name }}'s discussion memory`
+                          : gt`Inherit member's discussion memory`}
+                      </span>
+                    </label>
+                    <p className="ps-6 text-2xs leading-relaxed text-muted-foreground">
+                      {selectedMember === undefined ? (
+                        <T>Only available when implementing with a discussion member.</T>
+                      ) : !canInheritSelectedMemberMemory ? (
+                        <T>
+                          <Var>{selectedMember.name}</Var> hasn't completed a public reply yet, so
+                          this will start fresh.
+                        </T>
+                      ) : effectiveInheritMemberMemory ? (
+                        <T>
+                          Carries <Var>{selectedMember.name}</Var>'s public discussion context into
+                          a writable thread (private chats excluded). Public rounds stay readable
+                          via{" "}
+                          <code className="font-mono">
+                            <Var>{"t3_discussion_read"}</Var>
+                          </code>
+                          .
+                        </T>
+                      ) : (
+                        <T>
+                          Starts a fresh thread. Public rounds remain readable via{" "}
+                          <code className="font-mono">
+                            <Var>{"t3_discussion_read"}</Var>
+                          </code>
+                          .
+                        </T>
+                      )}
+                    </p>
+                  </div>
+                ) : null}
               </>
             ) : null}
 

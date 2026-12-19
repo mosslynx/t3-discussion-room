@@ -1,4 +1,6 @@
 import {
+  buildDiscussionImplementationPrompt,
+  canUseDiscussionSwarmToggle,
   discussionDefaultSummaryMember,
   discussionDisplayTitle,
   discussionMentions,
@@ -11,13 +13,16 @@ import {
   discussionTurnItems,
   discussionTurnSummary,
   discussionWorkLabel,
+  isDiscussionPublicTurn,
   isDiscussionTurnRunning,
   isTypingLeadingDiscussionMention,
   MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS,
   resolveDiscussionPublicTitle,
   setDiscussionProcessOverrides,
+  stripLeadingDiscussionSwarmCommand,
   type DiscussionImplementationMode,
   type DiscussionLinkableImplementation,
+  type DiscussionMemberMemoryEligibility,
   type DiscussionSourceFromMessages,
   type DiscussionTimeline,
   type DiscussionTurnSummaryState,
@@ -35,6 +40,7 @@ import type {
   PendingUserInputDraftAnswer,
   PendingUserInputQuestion,
 } from "@t3tools/client-runtime/state/pending-user-input";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   seedUserInputDraftAnswers,
   type ThreadPendingApproval,
@@ -47,16 +53,19 @@ import {
 } from "@t3tools/client-runtime/work-log/thread-feed";
 import {
   clampManagedRuntimeMode,
+  CommandId,
   DISCUSSION_PASS,
   DISCUSSION_WORKFLOW,
   discussionAudienceOf,
-  discussionScope,
   isDiscussionArchived,
   isRuntimeModeAbove,
+  MessageId,
   PROVIDER_DISPLAY_NAMES,
   resolveDiscussionImplementationThreads,
   resolveDiscussionReviewSnapshot,
   resolveDiscussionRoster,
+  ThreadId,
+  type DiscussionImplementationInheritanceMode,
   type DiscussionInput,
   type DiscussionMemberSyncStatus,
   type DiscussionMessage,
@@ -69,20 +78,24 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2RuntimeRequest,
   type ProjectId,
+  type ProviderDriverKind,
   type ProviderInstanceId,
+  type ProviderOptionSelection,
   type ProviderRuntimeModeLimit,
   type RuntimeMode,
   type ServerConfig,
   type ServerProvider,
   type SidebarProjectGroupingMode,
-  type ThreadId,
   type WorkflowRun,
   type WorkflowRunDetail,
+  type WorkflowStartDiscussionImplementationInput,
+  type WorkflowStartDiscussionImplementationResult,
   type WorkflowStep,
 } from "@t3tools/contracts";
 import { msg, type M } from "gt-react-native";
 
 import { buildModelOptions, findSelectedModel, type ModelOption } from "../../lib/modelOptions";
+import { buildProjectThreadStartTurnInput } from "../../lib/projectThreadStartTurn";
 import { scopedProjectKey } from "../../lib/scopedEntities";
 import {
   compatibleRuntimeModeForChoices,
@@ -2192,26 +2205,547 @@ export function summarizeDiscussionReviewSync(
   };
 }
 
-/**
- * Mirrors server `discussionRead.ts`: only `visibility === "public"` turns with public scope are
- * public (never private, group, or independent turns).
- */
-export function isDiscussionPublicTurn(
-  turnItem: Pick<DiscussionTurn, "message">,
-  fallbackMemberCount: number,
-): boolean {
-  const count = turnItem.message.members?.length ?? fallbackMemberCount;
-  return (
-    turnItem.message.visibility === "public" &&
-    discussionScope(turnItem.message, count) === "public"
-  );
-}
-
 export function resolveDiscussionPublicTurns(
   timeline: DiscussionTimeline,
   fallbackMemberCount: number,
 ): ReadonlyArray<DiscussionTurn> {
-  return timeline.filter((turnItem) => isDiscussionPublicTurn(turnItem, fallbackMemberCount));
+  return timeline.filter((turnItem) =>
+    isDiscussionPublicTurn(turnItem.message, fallbackMemberCount),
+  );
+}
+
+export type DiscussionMemberMemoryToggleReason =
+  | "eligible"
+  | "ineligible-member"
+  | "custom-model"
+  | "no-member";
+
+export interface DiscussionMemberMemoryToggleState {
+  readonly selectedMemberIndex: number | null;
+  readonly eligible: boolean;
+  readonly effectiveInheritMemberMemory: boolean;
+  readonly disabled: boolean;
+  readonly reason: DiscussionMemberMemoryToggleReason;
+}
+
+export function resolveDiscussionMemberMemoryToggleState(input: {
+  readonly selectedMemberIndex: number | null;
+  readonly customModelSelection: ModelSelection | null;
+  readonly inheritMemberMemory: boolean;
+  readonly eligibility: ReadonlyMap<number, DiscussionMemberMemoryEligibility>;
+}): DiscussionMemberMemoryToggleState {
+  if (input.customModelSelection !== null) {
+    return {
+      selectedMemberIndex: null,
+      eligible: false,
+      effectiveInheritMemberMemory: false,
+      disabled: true,
+      reason: "custom-model",
+    };
+  }
+  if (input.selectedMemberIndex === null) {
+    return {
+      selectedMemberIndex: null,
+      eligible: false,
+      effectiveInheritMemberMemory: false,
+      disabled: true,
+      reason: "no-member",
+    };
+  }
+  const eligible = input.eligibility.get(input.selectedMemberIndex)?.eligible === true;
+  if (!eligible) {
+    return {
+      selectedMemberIndex: input.selectedMemberIndex,
+      eligible: false,
+      effectiveInheritMemberMemory: false,
+      disabled: true,
+      reason: "ineligible-member",
+    };
+  }
+  return {
+    selectedMemberIndex: input.selectedMemberIndex,
+    eligible: true,
+    effectiveInheritMemberMemory: input.inheritMemberMemory,
+    disabled: false,
+    reason: "eligible",
+  };
+}
+
+export interface DiscussionImplementDraftModelSlice {
+  readonly selectedMemberIndex: number | null;
+  readonly customModelSelection: ModelSelection | null;
+  readonly inheritMemberMemory: boolean;
+  readonly useSwarm: boolean;
+}
+
+export function applyDiscussionImplementMemberSelection<
+  TDraft extends DiscussionImplementDraftModelSlice,
+>(
+  current: TDraft,
+  memberIndex: number,
+  nextDriver: ProviderDriverKind | string | null | undefined,
+): TDraft {
+  return {
+    ...current,
+    selectedMemberIndex: memberIndex,
+    customModelSelection: null,
+    useSwarm: canUseDiscussionSwarmToggle(nextDriver, "new") ? current.useSwarm : false,
+  };
+}
+
+export function applyDiscussionImplementCustomModelSelection<
+  TDraft extends DiscussionImplementDraftModelSlice,
+>(
+  current: TDraft,
+  selection: ModelSelection,
+  nextDriver: ProviderDriverKind | string | null | undefined,
+): TDraft {
+  return {
+    ...current,
+    selectedMemberIndex: null,
+    customModelSelection: selection,
+    useSwarm: canUseDiscussionSwarmToggle(nextDriver, "new") ? current.useSwarm : false,
+  };
+}
+
+export function applyDiscussionImplementCustomModelOptions<
+  TDraft extends DiscussionImplementDraftModelSlice,
+>(
+  current: TDraft,
+  options: ReadonlyArray<ProviderOptionSelection>,
+  selections: ReadonlyArray<ModelSelection>,
+): TDraft {
+  const base =
+    current.customModelSelection ??
+    (current.selectedMemberIndex !== null
+      ? (selections[current.selectedMemberIndex] ?? null)
+      : null);
+  if (!base) return current;
+  return {
+    ...current,
+    selectedMemberIndex: null,
+    customModelSelection: { ...base, options },
+  };
+}
+
+export interface DiscussionImplementationLaunchNotice {
+  readonly message: string;
+  readonly description?: string | undefined;
+  readonly tone: "default" | "warning";
+}
+
+export function resolveDiscussionImplementationLaunchNotice(input: {
+  readonly requestedInheritMemberMemory: boolean;
+  readonly inheritanceMode: DiscussionImplementationInheritanceMode;
+  readonly linkError?: string | undefined;
+  readonly resolve: M;
+}): DiscussionImplementationLaunchNotice | null {
+  const trimmedLinkError = input.linkError?.trim() || undefined;
+  const fellBackToFresh = input.requestedInheritMemberMemory && input.inheritanceMode === "fresh";
+  if (trimmedLinkError !== undefined && fellBackToFresh) {
+    return {
+      tone: "warning",
+      message: input.resolve(
+        msg(
+          "Started fresh thread without inherited memory, and could not link it to this discussion.",
+        ),
+      ),
+      description: trimmedLinkError,
+    };
+  }
+  if (trimmedLinkError !== undefined) {
+    return {
+      tone: "warning",
+      message: input.resolve(msg("Implementation started, but could not link to this discussion.")),
+      description: trimmedLinkError,
+    };
+  }
+  if (fellBackToFresh) {
+    return {
+      tone: "warning",
+      message: input.resolve(msg("Started fresh thread without inherited discussion memory.")),
+      description: input.resolve(msg("Public rounds remain readable via t3_discussion_read.")),
+    };
+  }
+  return null;
+}
+
+export function buildDiscussionImplementationTitleSeed(
+  discussionTitle: string,
+  brief: string,
+  fallbackLabel: string,
+): string {
+  const fromDiscussion = discussionTitle.trim();
+  if (fromDiscussion) return fromDiscussion;
+  const fromBrief =
+    stripLeadingDiscussionSwarmCommand(brief).trim().split(/\r?\n/, 1)[0]?.slice(0, 80).trim() ??
+    "";
+  return fromBrief || fallbackLabel;
+}
+
+export interface DispatchDiscussionImplementationNewInput {
+  readonly mode: "new";
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly turn: number;
+  readonly projectId: ProjectId;
+  readonly projectCwd: string;
+  readonly discussionTitle: string;
+  readonly brief: string;
+  readonly summaryMarkdown?: string | null | undefined;
+  readonly modelSelection: ModelSelection;
+  readonly runtimeMode: RuntimeMode;
+  readonly driverKind: ProviderDriverKind | string | null | undefined;
+  readonly workspaceMode: "worktree" | "local";
+  readonly baseRef?: string | null | undefined;
+  readonly idempotencyKey?: string | undefined;
+  readonly supportsMemberMemoryFork?: boolean | undefined;
+  readonly inheritMemberMemory?: boolean | undefined;
+  readonly useSwarm: boolean;
+  readonly label?: string | undefined;
+  readonly member?: number | undefined;
+  readonly resolve: M;
+}
+
+export interface DispatchDiscussionImplementationContinueInput {
+  readonly mode: "continue";
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly turn: number;
+  readonly projectId: ProjectId;
+  readonly discussionTitle: string;
+  readonly brief: string;
+  readonly targetThread: EnvironmentThreadShell;
+  readonly targetIsRunning: boolean;
+  readonly driverKind: ProviderDriverKind | string | null | undefined;
+  readonly label?: string | undefined;
+  readonly member?: number | undefined;
+  readonly resolve: M;
+}
+
+export type DispatchDiscussionImplementationInput =
+  | DispatchDiscussionImplementationNewInput
+  | DispatchDiscussionImplementationContinueInput;
+
+export type DispatchDiscussionImplementationResult =
+  | {
+      readonly ok: true;
+      readonly threadId: ThreadId;
+      readonly mode: DiscussionImplementationMode;
+      readonly inheritanceMode?: DiscussionImplementationInheritanceMode | undefined;
+      readonly fallbackReason?: string | undefined;
+      readonly linkError?: string | undefined;
+      readonly notice?: DiscussionImplementationLaunchNotice | undefined;
+    }
+  | {
+      readonly ok: false;
+      readonly interrupted: boolean;
+      readonly error: string | null;
+    };
+
+export type DiscussionImplementationCommandOutcome<T = void> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly interrupted: boolean; readonly error: string | null };
+
+export interface DiscussionImplementationDispatchDeps {
+  readonly hasOperatePermission: (environmentId: EnvironmentId) => boolean;
+  readonly supportsMemberMemoryFork: (environmentId: EnvironmentId) => boolean;
+  readonly createIdempotencyKey: () => string;
+  readonly createNewTurnMetadata: () => {
+    readonly commandId: string;
+    readonly messageId: string;
+    readonly threadId: string;
+    readonly createdAt: string;
+  };
+  readonly createContinueMetadata: () => {
+    readonly commandId: string;
+    readonly messageId: string;
+    readonly createdAt: string;
+  };
+  readonly startDiscussionImplementation: (payload: {
+    readonly environmentId: EnvironmentId;
+    readonly input: WorkflowStartDiscussionImplementationInput;
+  }) => Promise<
+    DiscussionImplementationCommandOutcome<WorkflowStartDiscussionImplementationResult>
+  >;
+  readonly startLegacyNewTurn: (payload: {
+    readonly environmentId: EnvironmentId;
+    readonly input: ReturnType<typeof buildProjectThreadStartTurnInput> & {
+      readonly resendUntilAnswered: true;
+    };
+  }) => Promise<DiscussionImplementationCommandOutcome>;
+  readonly startContinueTurn: (payload: {
+    readonly environmentId: EnvironmentId;
+    readonly input: {
+      readonly commandId: CommandId;
+      readonly creationSource: "mobile";
+      readonly threadId: ThreadId;
+      readonly message: {
+        readonly messageId: MessageId;
+        readonly role: "user";
+        readonly text: string;
+        readonly attachments: [];
+      };
+      readonly modelSelection: ModelSelection;
+      readonly runtimeMode: RuntimeMode;
+      readonly interactionMode: "default";
+      readonly dispatchMode: "queue" | "auto";
+      readonly createdAt: string;
+      readonly resendUntilAnswered: true;
+    };
+  }) => Promise<DiscussionImplementationCommandOutcome>;
+  readonly armLiveActivity: (environmentId: EnvironmentId, threadTitle: string) => void;
+  readonly rememberSource: (
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    source: {
+      readonly environmentId: EnvironmentId;
+      readonly runId: string;
+      readonly projectId: ProjectId;
+      readonly title: string;
+      readonly linking: boolean;
+    },
+  ) => void;
+  readonly markSourceLinked: (
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    runId: string,
+  ) => void;
+  readonly refreshWorkflowRun: (environmentId: EnvironmentId, runId: string) => Promise<void>;
+  readonly linkLegacyImplementationInBackground: (input: {
+    readonly environmentId: EnvironmentId;
+    readonly runId: string;
+    readonly threadId: ThreadId;
+    readonly turn: number;
+    readonly label?: string | undefined;
+    readonly member?: number | undefined;
+    readonly resolve: M;
+  }) => void;
+}
+
+export async function executeDiscussionImplementationDispatch(
+  input: DispatchDiscussionImplementationInput,
+  deps: DiscussionImplementationDispatchDeps,
+): Promise<DispatchDiscussionImplementationResult> {
+  if (!deps.hasOperatePermission(input.environmentId)) {
+    return {
+      ok: false,
+      interrupted: false,
+      error: input.resolve(msg("You do not have permission to start an implementation thread.")),
+    };
+  }
+
+  const built = buildDiscussionImplementationPrompt({
+    mode: input.mode,
+    brief: input.brief,
+    summaryMarkdown: input.mode === "new" ? input.summaryMarkdown : undefined,
+    discussionRef: { environmentId: input.environmentId, runId: input.runId },
+    discussionTitle: input.discussionTitle,
+    driverKind: input.driverKind,
+    useSwarm: input.mode === "new" ? input.useSwarm : false,
+  });
+  if (built.text.trim().length === 0) {
+    return {
+      ok: false,
+      interrupted: false,
+      error: input.resolve(msg("Enter implementation instructions before starting.")),
+    };
+  }
+
+  if (input.mode === "new") {
+    const supportsMemberMemoryFork =
+      input.supportsMemberMemoryFork ?? deps.supportsMemberMemoryFork(input.environmentId);
+    if (supportsMemberMemoryFork) {
+      const idempotencyKey = input.idempotencyKey?.trim() || deps.createIdempotencyKey();
+      const titleSeed = buildDiscussionImplementationTitleSeed(
+        input.discussionTitle,
+        input.brief,
+        input.resolve(msg("Implementation")),
+      );
+      const trimmedBaseRef = input.baseRef?.trim() || undefined;
+      const trimmedLabel = input.label?.trim() || undefined;
+      const requestedInheritMemberMemory =
+        input.member !== undefined && input.inheritMemberMemory === true;
+      const rpcInput: WorkflowStartDiscussionImplementationInput = {
+        idempotencyKey,
+        runId: input.runId,
+        turn: input.turn,
+        titleSeed,
+        text: built.text,
+        ...(built.context ? { context: built.context } : {}),
+        modelSelection: input.modelSelection,
+        runtimeMode: input.runtimeMode,
+        workspace: input.workspaceMode === "worktree" ? "worktree" : "root",
+        ...(trimmedBaseRef !== undefined ? { baseRef: trimmedBaseRef } : {}),
+        ...(trimmedLabel !== undefined ? { label: trimmedLabel } : {}),
+        ...(input.member !== undefined ? { member: input.member } : {}),
+        inheritMemberMemory: requestedInheritMemberMemory,
+        useSwarm: built.usedSwarm,
+      };
+      const launched = await deps.startDiscussionImplementation({
+        environmentId: input.environmentId,
+        input: rpcInput,
+      });
+      if (!launched.ok) {
+        if (launched.interrupted) {
+          return { ok: false, interrupted: true, error: null };
+        }
+        return {
+          ok: false,
+          interrupted: false,
+          error: launched.error ?? input.resolve(msg("Could not start implementation thread.")),
+        };
+      }
+      const { threadId, inheritanceMode, fallbackReason, linkError } = launched.value;
+      const trimmedLinkError = linkError?.trim() || undefined;
+      deps.armLiveActivity(input.environmentId, titleSeed);
+      if (trimmedLinkError === undefined) {
+        deps.rememberSource(input.environmentId, threadId, {
+          environmentId: input.environmentId,
+          runId: input.runId,
+          projectId: input.projectId,
+          title: input.discussionTitle,
+          linking: true,
+        });
+        void deps.refreshWorkflowRun(input.environmentId, input.runId).finally(() => {
+          deps.markSourceLinked(input.environmentId, threadId, input.runId);
+        });
+      } else {
+        void deps.refreshWorkflowRun(input.environmentId, input.runId);
+      }
+      const notice = resolveDiscussionImplementationLaunchNotice({
+        requestedInheritMemberMemory,
+        inheritanceMode,
+        linkError: trimmedLinkError,
+        resolve: input.resolve,
+      });
+      return {
+        ok: true,
+        threadId,
+        mode: "new",
+        inheritanceMode,
+        ...(fallbackReason !== undefined ? { fallbackReason } : {}),
+        ...(trimmedLinkError !== undefined ? { linkError: trimmedLinkError } : {}),
+        ...(notice !== null ? { notice } : {}),
+      };
+    }
+
+    const metadata = deps.createNewTurnMetadata();
+    const cleanedTitle =
+      input.discussionTitle.trim() || stripLeadingDiscussionSwarmCommand(input.brief).trim();
+    const startInput = buildProjectThreadStartTurnInput(
+      {
+        ...metadata,
+        projectId: input.projectId,
+        projectCwd: input.projectCwd,
+        text: built.text,
+        titleText: cleanedTitle,
+        ...(built.context ? { context: built.context } : {}),
+        uploadedAttachments: [],
+        modelSelection: input.modelSelection,
+        runtimeMode: input.runtimeMode,
+        interactionMode: "default",
+        workspaceMode: input.workspaceMode,
+        branch: null,
+        worktreePath: null,
+        startFromOrigin: false,
+      },
+      input.resolve,
+    );
+    const launched = await deps.startLegacyNewTurn({
+      environmentId: input.environmentId,
+      input: { ...startInput, resendUntilAnswered: true },
+    });
+    if (!launched.ok) {
+      if (launched.interrupted) {
+        return { ok: false, interrupted: true, error: null };
+      }
+      return {
+        ok: false,
+        interrupted: false,
+        error: launched.error ?? input.resolve(msg("Could not start implementation thread.")),
+      };
+    }
+    const targetThreadId = ThreadId.make(metadata.threadId);
+    deps.armLiveActivity(input.environmentId, cleanedTitle);
+    deps.rememberSource(input.environmentId, targetThreadId, {
+      environmentId: input.environmentId,
+      runId: input.runId,
+      projectId: input.projectId,
+      title: input.discussionTitle,
+      linking: true,
+    });
+    deps.linkLegacyImplementationInBackground({
+      environmentId: input.environmentId,
+      runId: input.runId,
+      threadId: targetThreadId,
+      turn: input.turn,
+      label: input.label,
+      member: input.member,
+      resolve: input.resolve,
+    });
+    return {
+      ok: true,
+      threadId: targetThreadId,
+      mode: "new",
+    };
+  }
+
+  const metadata = deps.createContinueMetadata();
+  const sent = await deps.startContinueTurn({
+    environmentId: input.environmentId,
+    input: {
+      commandId: CommandId.make(metadata.commandId),
+      creationSource: "mobile",
+      threadId: input.targetThread.id,
+      message: {
+        messageId: MessageId.make(metadata.messageId),
+        role: "user",
+        text: built.text,
+        attachments: [],
+      },
+      modelSelection: input.targetThread.modelSelection,
+      runtimeMode: input.targetThread.runtimeMode,
+      interactionMode: "default",
+      dispatchMode: input.targetIsRunning ? "queue" : "auto",
+      createdAt: metadata.createdAt,
+      resendUntilAnswered: true,
+    },
+  });
+  if (!sent.ok) {
+    if (sent.interrupted) {
+      return { ok: false, interrupted: true, error: null };
+    }
+    return {
+      ok: false,
+      interrupted: false,
+      error:
+        sent.error ?? input.resolve(msg("Could not send revisions to the implementation thread.")),
+    };
+  }
+  const targetThreadId = input.targetThread.id;
+  deps.armLiveActivity(input.environmentId, input.targetThread.title);
+  deps.rememberSource(input.environmentId, targetThreadId, {
+    environmentId: input.environmentId,
+    runId: input.runId,
+    projectId: input.projectId,
+    title: input.discussionTitle,
+    linking: true,
+  });
+  deps.linkLegacyImplementationInBackground({
+    environmentId: input.environmentId,
+    runId: input.runId,
+    threadId: targetThreadId,
+    turn: input.turn,
+    label: input.label,
+    member: input.member,
+    resolve: input.resolve,
+  });
+  return {
+    ok: true,
+    threadId: targetThreadId,
+    mode: "continue",
+  };
 }
 
 export function selectDiscussionImplementationTargetTurn(input: {

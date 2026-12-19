@@ -3,6 +3,7 @@ import {
   buildDiscussionReviewDefaultPrompt,
   resolveDiscussionLinkableImplementations,
   type DiscussionImplementationThreadShell,
+  type DiscussionJumpTarget,
   type ResolvedDiscussionLinkableImplementations,
 } from "@t3tools/client-runtime/discussion";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -142,6 +143,7 @@ export function stageDiscussionReview(input: {
   readonly dirty?: boolean | undefined;
   readonly implementerLabel?: string | null | undefined;
 }): StagedDiscussionReview {
+  clearStagedDiscussionAudience(input.environmentId, input.runId);
   const entry: StagedDiscussionReview = {
     environmentId: input.environmentId,
     runId: input.runId,
@@ -153,6 +155,86 @@ export function stageDiscussionReview(input: {
   stagedReviews.set(discussionScopeKey(input.environmentId, input.runId), entry);
   notifyStagedReviewListeners();
   return entry;
+}
+
+export interface StagedDiscussionAudience {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly audience: readonly number[] | null;
+  readonly requestedAt: number;
+  readonly jumpTarget?: DiscussionJumpTarget | undefined;
+}
+
+let nextStagedAudienceToken = 0;
+const stagedAudiences = new Map<string, StagedDiscussionAudience>();
+const stagedAudienceListeners = new Set<() => void>();
+
+function notifyStagedAudienceListeners() {
+  for (const listener of stagedAudienceListeners) listener();
+}
+
+function subscribeStagedAudiences(listener: () => void): () => void {
+  stagedAudienceListeners.add(listener);
+  return () => {
+    stagedAudienceListeners.delete(listener);
+  };
+}
+
+export function readStagedDiscussionAudience(
+  environmentId: EnvironmentId | null,
+  runId: string | null,
+): StagedDiscussionAudience | null {
+  if (environmentId === null || runId === null) return null;
+  return stagedAudiences.get(discussionScopeKey(environmentId, runId)) ?? null;
+}
+
+export function stageDiscussionAudience(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly audience: readonly number[] | null;
+  readonly jumpTarget?: DiscussionJumpTarget | undefined;
+}): StagedDiscussionAudience {
+  const normalizedAudience =
+    input.audience === null ? null : [...new Set(input.audience)].sort((a, b) => a - b);
+  const entry: StagedDiscussionAudience = {
+    environmentId: input.environmentId,
+    runId: input.runId,
+    audience: normalizedAudience,
+    requestedAt: (nextStagedAudienceToken += 1),
+    ...(input.jumpTarget !== undefined ? { jumpTarget: input.jumpTarget } : {}),
+  };
+  stagedAudiences.set(discussionScopeKey(input.environmentId, input.runId), entry);
+  notifyStagedAudienceListeners();
+  return entry;
+}
+
+export function clearStagedDiscussionAudience(
+  environmentId: EnvironmentId | null,
+  runId: string | null,
+  expectedRequestedAt?: number,
+): void {
+  if (environmentId === null || runId === null) return;
+  const key = discussionScopeKey(environmentId, runId);
+  if (
+    expectedRequestedAt !== undefined &&
+    stagedAudiences.get(key)?.requestedAt !== expectedRequestedAt
+  ) {
+    return;
+  }
+  if (stagedAudiences.delete(key)) {
+    notifyStagedAudienceListeners();
+  }
+}
+
+export function useStagedDiscussionAudience(
+  environmentId: EnvironmentId | null,
+  runId: string | null,
+): StagedDiscussionAudience | null {
+  return useSyncExternalStore(
+    subscribeStagedAudiences,
+    () => readStagedDiscussionAudience(environmentId, runId),
+    () => readStagedDiscussionAudience(environmentId, runId),
+  );
 }
 
 export function clearStagedDiscussionReview(
@@ -575,6 +657,144 @@ export type DispatchDiscussionImplementationResult =
   | { readonly ok: true; readonly threadId: ThreadId }
   | { readonly ok: false; readonly cancelled?: true; readonly error?: string };
 
+export async function dispatchStartDiscussionImplementation(input: {
+  readonly environmentId: EnvironmentId;
+  readonly projectId: ProjectId;
+  readonly projectTitle: string;
+  readonly baseRef: string | null;
+  readonly runId: string;
+  readonly discussionTitle: string;
+  readonly idempotencyKey: string;
+  readonly turn: number;
+  readonly titleSeed: string;
+  readonly text: string;
+  readonly context: OrchestrationMessageContext | undefined;
+  readonly modelSelection: ModelSelection;
+  readonly runtimeMode: RuntimeMode;
+  readonly workspace: "worktree" | "root";
+  readonly label?: string | undefined;
+  readonly member?: number | undefined;
+  readonly inheritMemberMemory: boolean;
+  readonly useSwarm: boolean;
+  readonly router: AnyRouter;
+  readonly onLinked?: (() => void) | undefined;
+}): Promise<DispatchDiscussionImplementationResult> {
+  const m = await getMessages();
+  if (
+    !appAtomRegistry.get(
+      serverEnvironment.startDiscussionImplementation.permissionAtom(input.environmentId),
+    )
+  ) {
+    return {
+      ok: false,
+      error: m(msg("This connection cannot change threads or projects.")),
+    };
+  }
+  if (input.workspace === "worktree") {
+    const approval = await ensureWorktreeLayoutApproved({
+      environmentId: input.environmentId,
+      projectId: input.projectId,
+      projectTitle: input.projectTitle,
+    });
+    if (approval.status === "cancelled") {
+      return { ok: false, cancelled: true };
+    }
+    if (approval.status === "blocked") {
+      return { ok: false, error: approval.message };
+    }
+  }
+
+  const trimmedBaseRef = input.baseRef?.trim() || undefined;
+  const trimmedLabel = input.label?.trim() || undefined;
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    serverEnvironment.startDiscussionImplementation,
+    {
+      environmentId: input.environmentId,
+      input: {
+        idempotencyKey: input.idempotencyKey,
+        runId: input.runId,
+        turn: input.turn,
+        titleSeed: input.titleSeed,
+        text: input.text,
+        ...(input.context !== undefined ? { context: input.context } : {}),
+        modelSelection: input.modelSelection,
+        runtimeMode: input.runtimeMode,
+        workspace: input.workspace,
+        ...(trimmedBaseRef !== undefined ? { baseRef: trimmedBaseRef } : {}),
+        ...(trimmedLabel !== undefined ? { label: trimmedLabel } : {}),
+        ...(input.member !== undefined ? { member: input.member } : {}),
+        inheritMemberMemory: input.inheritMemberMemory,
+        useSwarm: input.useSwarm,
+      },
+    },
+    { reportFailure: false },
+  );
+
+  if (result._tag === "Failure") {
+    if (isAtomCommandInterrupted(result)) {
+      return { ok: false, cancelled: true };
+    }
+    return {
+      ok: false,
+      error:
+        thrownErrorMessage(squashAtomCommandFailure(result), m) ??
+        m(msg("Could not start implementation thread.")),
+    };
+  }
+
+  const value = result.value;
+  appAtomRegistry.refresh(
+    serverEnvironment.workflowRun({
+      environmentId: input.environmentId,
+      input: { runId: input.runId },
+    }),
+  );
+  input.onLinked?.();
+
+  if (value.linkError) {
+    toastManager.add(
+      stackedThreadToast({
+        type: "warning",
+        title: m(msg("Implementation started, but could not link to discussion")),
+        description: value.linkError,
+      }),
+    );
+  } else {
+    rememberDiscussionImplementationSource({
+      environmentId: input.environmentId,
+      projectId: input.projectId,
+      threadId: value.threadId,
+      runId: input.runId,
+      title: input.discussionTitle,
+      label: trimmedLabel,
+    });
+  }
+
+  if (input.inheritMemberMemory && value.inheritanceMode === "fresh") {
+    toastManager.add(
+      stackedThreadToast({
+        type: "info",
+        title: m(msg("Started fresh implementation thread")),
+        description:
+          value.fallbackReason ??
+          m(
+            msg(
+              "Could not inherit member discussion memory. Public rounds remain readable via t3_discussion_read.",
+            ),
+          ),
+      }),
+    );
+  }
+
+  await input.router.navigate({
+    to: "/$environmentId/$threadId",
+    params: buildThreadRouteParams(scopeThreadRef(input.environmentId, value.threadId)),
+    search: { discussionRoom: input.runId },
+  });
+  return { ok: true, threadId: value.threadId };
+}
+
 export async function dispatchNewDiscussionImplementation(input: {
   readonly environmentId: EnvironmentId;
   readonly projectId: ProjectId;
@@ -703,7 +923,7 @@ export async function dispatchNewDiscussionImplementation(input: {
   await input.router.navigate({
     to: "/$environmentId/$threadId",
     params: buildThreadRouteParams(scopeThreadRef(input.environmentId, threadId)),
-    search: {},
+    search: { discussionRoom: input.runId },
   });
   return { ok: true, threadId };
 }
@@ -792,7 +1012,7 @@ export async function dispatchContinueDiscussionImplementation(input: {
   await input.router.navigate({
     to: "/$environmentId/$threadId",
     params: buildThreadRouteParams(scopeThreadRef(input.environmentId, input.threadId)),
-    search: {},
+    search: { discussionRoom: input.runId },
   });
   return { ok: true, threadId: input.threadId };
 }

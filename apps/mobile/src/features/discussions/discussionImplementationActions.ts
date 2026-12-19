@@ -1,37 +1,32 @@
-import {
-  buildDiscussionImplementationPrompt,
-  stripLeadingDiscussionSwarmCommand,
-  type DiscussionImplementationMode,
-} from "@t3tools/client-runtime/discussion";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
   isAtomCommandInterrupted,
   runAtomCommand,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   AuthOrchestrationOperateScope,
-  CommandId,
-  MessageId,
-  ThreadId,
   type EnvironmentId,
-  type ModelSelection,
-  type ProjectId,
-  type ProviderDriverKind,
-  type RuntimeMode,
+  type ThreadId,
 } from "@t3tools/contracts";
 import { msg, type M } from "gt-react-native";
 
 import * as Dialog from "../../components/ui/Dialog";
 import { makeQueuedMessageMetadata, makeTurnCommandMetadata } from "../../lib/commandMetadata";
-import { buildProjectThreadStartTurnInput } from "../../lib/projectThreadStartTurn";
+import { uuidv4 } from "../../lib/uuid";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { environmentServerConfigsAtom, serverEnvironment } from "../../state/server";
 import { readEnvironmentScope } from "../../state/session";
 import { threadEnvironment } from "../../state/threads";
 import { armAgentAwarenessLiveActivityForLocalWork } from "../agent-awareness/remoteRegistration";
-import { canReopenDiscussion } from "./discussionHelpers";
+import {
+  canReopenDiscussion,
+  executeDiscussionImplementationDispatch,
+  type DispatchDiscussionImplementationContinueInput,
+  type DispatchDiscussionImplementationInput,
+  type DispatchDiscussionImplementationNewInput,
+  type DispatchDiscussionImplementationResult,
+} from "./discussionHelpers";
 import {
   clearRememberedDiscussionImplementationSource,
   fetchFreshDiscussionDetail,
@@ -40,57 +35,12 @@ import {
   stageDiscussionReviewHandoff,
 } from "./discussionState";
 
-export interface DispatchDiscussionImplementationNewInput {
-  readonly mode: "new";
-  readonly environmentId: EnvironmentId;
-  readonly runId: string;
-  readonly turn: number;
-  readonly projectId: ProjectId;
-  readonly projectCwd: string;
-  readonly discussionTitle: string;
-  readonly brief: string;
-  readonly summaryMarkdown?: string | null | undefined;
-  readonly modelSelection: ModelSelection;
-  readonly runtimeMode: RuntimeMode;
-  readonly driverKind: ProviderDriverKind | string | null | undefined;
-  readonly workspaceMode: "worktree" | "local";
-  readonly useSwarm: boolean;
-  readonly label?: string | undefined;
-  readonly member?: number | undefined;
-  readonly resolve: M;
-}
-
-export interface DispatchDiscussionImplementationContinueInput {
-  readonly mode: "continue";
-  readonly environmentId: EnvironmentId;
-  readonly runId: string;
-  readonly turn: number;
-  readonly projectId: ProjectId;
-  readonly discussionTitle: string;
-  readonly brief: string;
-  readonly targetThread: EnvironmentThreadShell;
-  readonly targetIsRunning: boolean;
-  readonly driverKind: ProviderDriverKind | string | null | undefined;
-  readonly label?: string | undefined;
-  readonly member?: number | undefined;
-  readonly resolve: M;
-}
-
-export type DispatchDiscussionImplementationInput =
-  | DispatchDiscussionImplementationNewInput
-  | DispatchDiscussionImplementationContinueInput;
-
-export type DispatchDiscussionImplementationResult =
-  | {
-      readonly ok: true;
-      readonly threadId: ThreadId;
-      readonly mode: DiscussionImplementationMode;
-    }
-  | {
-      readonly ok: false;
-      readonly interrupted: boolean;
-      readonly error: string | null;
-    };
+export type {
+  DispatchDiscussionImplementationContinueInput,
+  DispatchDiscussionImplementationInput,
+  DispatchDiscussionImplementationNewInput,
+  DispatchDiscussionImplementationResult,
+};
 
 const LINK_RETRY_DELAY_MS = 500;
 
@@ -173,159 +123,95 @@ async function linkDiscussionImplementationWithRetry(input: {
 export async function dispatchDiscussionImplementation(
   input: DispatchDiscussionImplementationInput,
 ): Promise<DispatchDiscussionImplementationResult> {
-  if (!readEnvironmentScope(input.environmentId, AuthOrchestrationOperateScope)) {
-    return {
-      ok: false,
-      interrupted: false,
-      error: input.resolve(msg("You do not have permission to start an implementation thread.")),
-    };
-  }
-
-  const built = buildDiscussionImplementationPrompt({
-    mode: input.mode,
-    brief: input.brief,
-    summaryMarkdown: input.mode === "new" ? input.summaryMarkdown : undefined,
-    discussionRef: { environmentId: input.environmentId, runId: input.runId },
-    discussionTitle: input.discussionTitle,
-    driverKind: input.driverKind,
-    useSwarm: input.mode === "new" ? input.useSwarm : false,
-  });
-  if (built.text.trim().length === 0) {
-    return {
-      ok: false,
-      interrupted: false,
-      error: input.resolve(msg("Enter implementation instructions before starting.")),
-    };
-  }
-
-  let targetThreadId: ThreadId;
-  let threadTitleForActivity: string;
-
-  if (input.mode === "new") {
-    const metadata = makeTurnCommandMetadata();
-    const cleanedTitle =
-      input.discussionTitle.trim() || stripLeadingDiscussionSwarmCommand(input.brief).trim();
-    const startInput = buildProjectThreadStartTurnInput(
-      {
-        ...metadata,
-        projectId: input.projectId,
-        projectCwd: input.projectCwd,
-        text: built.text,
-        titleText: cleanedTitle,
-        ...(built.context ? { context: built.context } : {}),
-        uploadedAttachments: [],
-        modelSelection: input.modelSelection,
-        runtimeMode: input.runtimeMode,
-        interactionMode: "default",
-        workspaceMode: input.workspaceMode,
-        branch: null,
-        worktreePath: null,
-        startFromOrigin: false,
-      },
-      input.resolve,
-    );
-    const launched = await runAtomCommand(
-      appAtomRegistry,
-      threadEnvironment.startTurn,
-      {
-        environmentId: input.environmentId,
-        input: { ...startInput, resendUntilAnswered: true },
-      },
-      { label: "discussion implement launch", reportFailure: false },
-    );
-    if (launched._tag === "Failure") {
-      if (isAtomCommandInterrupted(launched)) {
-        return { ok: false, interrupted: true, error: null };
+  return executeDiscussionImplementationDispatch(input, {
+    hasOperatePermission: (environmentId) =>
+      readEnvironmentScope(environmentId, AuthOrchestrationOperateScope),
+    supportsMemberMemoryFork: (environmentId) =>
+      appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId)?.environment.capabilities
+        .discussionMemberFork === true,
+    createIdempotencyKey: uuidv4,
+    createNewTurnMetadata: makeTurnCommandMetadata,
+    createContinueMetadata: makeQueuedMessageMetadata,
+    startDiscussionImplementation: async (payload) => {
+      const launched = await runAtomCommand(
+        appAtomRegistry,
+        serverEnvironment.startDiscussionImplementation,
+        payload,
+        { label: "discussion implement launch", reportFailure: false },
+      );
+      if (launched._tag === "Failure") {
+        if (isAtomCommandInterrupted(launched)) {
+          return { ok: false, interrupted: true, error: null };
+        }
+        return {
+          ok: false,
+          interrupted: false,
+          error: thrownErrorMessage(squashAtomCommandFailure(launched), input.resolve),
+        };
       }
-      return {
-        ok: false,
-        interrupted: false,
-        error:
-          thrownErrorMessage(squashAtomCommandFailure(launched), input.resolve) ??
-          input.resolve(msg("Could not start implementation thread.")),
-      };
-    }
-    targetThreadId = ThreadId.make(metadata.threadId);
-    threadTitleForActivity = cleanedTitle;
-  } else {
-    const metadata = makeQueuedMessageMetadata();
-    const sent = await runAtomCommand(
-      appAtomRegistry,
-      threadEnvironment.startTurn,
-      {
-        environmentId: input.environmentId,
-        input: {
-          commandId: CommandId.make(metadata.commandId),
-          creationSource: "mobile",
-          threadId: input.targetThread.id,
-          message: {
-            messageId: MessageId.make(metadata.messageId),
-            role: "user",
-            text: built.text,
-            attachments: [],
-          },
-          modelSelection: input.targetThread.modelSelection,
-          runtimeMode: input.targetThread.runtimeMode,
-          interactionMode: "default",
-          dispatchMode: input.targetIsRunning ? "queue" : "auto",
-          createdAt: metadata.createdAt,
-          resendUntilAnswered: true,
-        },
-      },
-      { label: "discussion implement continue", reportFailure: false },
-    );
-    if (sent._tag === "Failure") {
-      if (isAtomCommandInterrupted(sent)) {
-        return { ok: false, interrupted: true, error: null };
+      return { ok: true, value: launched.value };
+    },
+    startLegacyNewTurn: async (payload) => {
+      const launched = await runAtomCommand(appAtomRegistry, threadEnvironment.startTurn, payload, {
+        label: "discussion implement launch",
+        reportFailure: false,
+      });
+      if (launched._tag === "Failure") {
+        if (isAtomCommandInterrupted(launched)) {
+          return { ok: false, interrupted: true, error: null };
+        }
+        return {
+          ok: false,
+          interrupted: false,
+          error: thrownErrorMessage(squashAtomCommandFailure(launched), input.resolve),
+        };
       }
-      return {
-        ok: false,
-        interrupted: false,
-        error:
-          thrownErrorMessage(squashAtomCommandFailure(sent), input.resolve) ??
-          input.resolve(msg("Could not send revisions to the implementation thread.")),
-      };
-    }
-    targetThreadId = input.targetThread.id;
-    threadTitleForActivity = input.targetThread.title;
-  }
-
-  armAgentAwarenessLiveActivityForLocalWork({
-    environmentId: input.environmentId,
-    threadTitle: threadTitleForActivity,
-    projectTitle:
-      appAtomRegistry.get(environmentServerConfigsAtom).get(input.environmentId)?.environment
-        .label ?? "T3 Code",
+      return { ok: true, value: undefined };
+    },
+    startContinueTurn: async (payload) => {
+      const sent = await runAtomCommand(appAtomRegistry, threadEnvironment.startTurn, payload, {
+        label: "discussion implement continue",
+        reportFailure: false,
+      });
+      if (sent._tag === "Failure") {
+        if (isAtomCommandInterrupted(sent)) {
+          return { ok: false, interrupted: true, error: null };
+        }
+        return {
+          ok: false,
+          interrupted: false,
+          error: thrownErrorMessage(squashAtomCommandFailure(sent), input.resolve),
+        };
+      }
+      return { ok: true, value: undefined };
+    },
+    armLiveActivity: (environmentId, threadTitle) => {
+      armAgentAwarenessLiveActivityForLocalWork({
+        environmentId,
+        threadTitle,
+        projectTitle:
+          appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId)?.environment.label ??
+          "T3 Code",
+      });
+    },
+    rememberSource: rememberDiscussionImplementationSource,
+    markSourceLinked: markRememberedDiscussionImplementationLinked,
+    refreshWorkflowRun: async (environmentId, runId) => {
+      await fetchFreshDiscussionDetail(environmentId, runId);
+    },
+    linkLegacyImplementationInBackground: (linkInput) => {
+      // Run at module scope so navigating away never cancels linking; surface any terminal failure.
+      void linkDiscussionImplementationWithRetry(linkInput).then((linkResult) => {
+        if (linkResult.ok) return;
+        clearRememberedDiscussionImplementationSource(
+          linkInput.environmentId,
+          linkInput.threadId,
+          linkInput.runId,
+        );
+        Dialog.alert(linkInput.resolve(msg("Could not link implementation")), linkResult.error);
+      });
+    },
   });
-
-  rememberDiscussionImplementationSource(input.environmentId, targetThreadId, {
-    environmentId: input.environmentId,
-    runId: input.runId,
-    projectId: input.projectId,
-    title: input.discussionTitle,
-    linking: true,
-  });
-
-  // Run at module scope so navigating away never cancels linking; surface any terminal failure.
-  void linkDiscussionImplementationWithRetry({
-    environmentId: input.environmentId,
-    runId: input.runId,
-    threadId: targetThreadId,
-    turn: input.turn,
-    label: input.label,
-    member: input.member,
-    resolve: input.resolve,
-  }).then((linkResult) => {
-    if (linkResult.ok) return;
-    clearRememberedDiscussionImplementationSource(input.environmentId, targetThreadId, input.runId);
-    Dialog.alert(input.resolve(msg("Could not link implementation")), linkResult.error);
-  });
-
-  return {
-    ok: true,
-    threadId: targetThreadId,
-    mode: input.mode,
-  };
 }
 
 export async function reopenAndStageDiscussionReview(input: {

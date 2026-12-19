@@ -1,6 +1,9 @@
 import {
+  DISCUSSION_NEW_PARAM,
   MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS,
   discussionTurnSummary,
+  isDiscussionPublicTurn,
+  selectDiscussionSearchParam,
   type DiscussionImplementationMode,
   type DiscussionTimeline,
 } from "@t3tools/client-runtime/discussion";
@@ -132,21 +135,64 @@ export function describeDiscussionReviewSnapshot(
   };
 }
 
+export interface ChatThreadDiscussionSearch {
+  readonly discussion?: string | undefined;
+  readonly discussionRoom?: string | undefined;
+}
+
+export function validateChatThreadDiscussionSearch(
+  raw: Record<string, unknown>,
+): ChatThreadDiscussionSearch {
+  const discussion = typeof raw.discussion === "string" ? raw.discussion.trim() : "";
+  if (discussion.length > 0) {
+    return { discussion };
+  }
+  const discussionRoom = typeof raw.discussionRoom === "string" ? raw.discussionRoom.trim() : "";
+  if (discussionRoom.length > 0 && discussionRoom !== DISCUSSION_NEW_PARAM) {
+    return { discussionRoom };
+  }
+  return {};
+}
+
+export function selectDiscussionRoomSearchParam(location: {
+  readonly search: Record<string, unknown>;
+}): string | null {
+  if (selectDiscussionSearchParam(location) !== null) return null;
+  const raw = location.search.discussionRoom;
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && trimmed !== DISCUSSION_NEW_PARAM ? trimmed : null;
+}
+
 export function collectDiscussionPublicTurns(
   timeline: DiscussionTimeline,
+  participantCount?: number,
 ): ReadonlyArray<{ readonly turn: number; readonly question: string }> {
   return timeline
-    .filter((item) => item.message.visibility === "public")
+    .filter((item) =>
+      isDiscussionPublicTurn(
+        item.message,
+        participantCount ?? item.message.members?.length ?? item.message.models.length,
+      ),
+    )
     .map((item) => ({ turn: item.turn, question: item.message.question }));
 }
 
 export function selectDiscussionImplementationTargetTurn(
   timeline: DiscussionTimeline,
   steps: ReadonlyArray<WorkflowStep>,
+  participantCount?: number,
 ): { readonly turn: number; readonly summary: DiscussionRoundSummary | null } | null {
   for (let index = timeline.length - 1; index >= 0; index -= 1) {
     const item = timeline[index]!;
-    if (item.message.visibility !== "public") continue;
+    if (
+      !isDiscussionPublicTurn(
+        item.message,
+        participantCount ?? item.message.members?.length ?? item.message.models.length,
+      )
+    ) {
+      continue;
+    }
     const summaryInfo = discussionTurnSummary(steps, item.turn);
     return {
       turn: item.turn,

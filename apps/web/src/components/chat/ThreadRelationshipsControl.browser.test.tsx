@@ -380,3 +380,50 @@ it("shows a queued follow-up to a linked-environment thread in that thread's one
   // Previous agents stays collapsed, so every visible row is in the active group.
   expect(screen.getByRole("button", { name: /Remote work/ }).all()).toHaveLength(1);
 });
+
+it("hides parent links, incoming fork transfers, and merge-back for threads with hideInheritedForkHistory", async () => {
+  setup();
+  const baseProjection = makeThreadProjectionFixture();
+  const internalDiscussionMemberId = ThreadId.make("discussion-member-thread");
+  state.threadTitles = { [internalDiscussionMemberId]: "Internal discussion member" };
+  state.projection = {
+    ...baseProjection,
+    thread: {
+      ...baseProjection.thread,
+      id: threadId,
+      lineage: {
+        ...baseProjection.thread.lineage,
+        parentThreadId: null,
+        relationshipToParent: null,
+        hideInheritedForkHistory: true,
+      },
+      forkedFrom: {
+        type: "run",
+        threadId: internalDiscussionMemberId,
+        runId: "run-0",
+      },
+    },
+    contextTransfers: [
+      {
+        id: "transfer-1",
+        type: "fork",
+        sourceThreadId: internalDiscussionMemberId,
+        targetThreadId: threadId,
+        status: "completed",
+      },
+    ],
+    providerSessions: [],
+  };
+
+  await using screen = await render(
+    <ThreadRelationshipsPanel
+      environmentId={environmentId}
+      threadId={threadId}
+      showLineage
+      showSideChats
+    />,
+  );
+
+  expect(screen.container.textContent).toBe("");
+  expect(screen.container.querySelector("[data-thread-relationships-panel]")).toBeNull();
+});

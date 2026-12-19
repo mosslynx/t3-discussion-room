@@ -44,7 +44,10 @@ import { HistorySwipeNavigation } from "./HistorySwipeNavigation";
 import { RecentThreadSwitcher } from "./recentThreads/RecentThreadSwitcher";
 import ThreadSidebar from "./Sidebar";
 import { SidebarBrandWidthProbe } from "./sidebar/SidebarChrome";
-import { useShownDiscussionParam } from "./sidebar/discussionNavigation";
+import {
+  useShownDiscussionParam,
+  useShownDiscussionRoomParam,
+} from "./sidebar/discussionNavigation";
 import { DiscussionSidebarSlotProvider } from "./sidebar/discussionSidebarSlot";
 import { isAppModalPage } from "./sidebar/mainAppLocation";
 import type { SidebarRouteReveal } from "./sidebar/routeReveal";
@@ -440,7 +443,10 @@ export function AppSidebarLayout({
   // The rendered route, not the location: a navigation moves the location one commit before
   // its route renders, and suppressing from there rendered the outgoing thread once more.
   const renderedPathname = useMatches({ select: (matches) => matches.at(-1)?.pathname ?? "" });
-  const shownDiscussionParam = useShownDiscussionParam(isAppModalPage(renderedPathname));
+  const modalOpen = isAppModalPage(renderedPathname);
+  const shownDiscussionParam = useShownDiscussionParam(modalOpen);
+  const shownDiscussionRoomParam = useShownDiscussionRoomParam(modalOpen);
+  const discussionSidebarResetKey = shownDiscussionParam ?? shownDiscussionRoomParam;
   const panelAnimationsSuppressed = usePanelNavigationSuppression(
     renderedPathname,
     panelAnimationsActive,
@@ -479,7 +485,7 @@ export function AppSidebarLayout({
 
   return (
     <PanelAnimationSuppressionProvider value={panelAnimationsSuppressed}>
-      <DiscussionSidebarSlotProvider resetKey={shownDiscussionParam}>
+      <DiscussionSidebarSlotProvider resetKey={discussionSidebarResetKey}>
         <SidebarProvider
           className="h-dvh! min-h-0!"
           data-panel-animations={routePanelAnimationsActive ? "true" : "false"}
