@@ -1107,10 +1107,11 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
       const sessions = yield* McpProviderSessions.McpProviderSessions;
       const responses: unknown[] = [];
       let toolName = "delegate_task";
-      const open = Effect.fnUntraced(function* (scenario: string) {
+      const open = Effect.fnUntraced(function* (scenario: string, toolsDisabled?: boolean) {
         yield* sessions.set({
           environmentId: EnvironmentId.make("test"),
           threadId: ThreadId.make(`thread-${scenario}`),
+          ...(toolsDisabled === true ? { toolsDisabled: true } : {}),
           providerSessionId: `provider-session-${scenario}`,
           providerInstanceId: CODEX_DEFAULT_INSTANCE_ID,
           endpoint: "http://127.0.0.1:43123/mcp",
@@ -1175,6 +1176,18 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
         { action: "accept", content: {} },
         { action: "accept", content: {} },
       ]);
+
+      const disabled = yield* open("mcp-approval-tools-disabled", true);
+      const disabledTurn = yield* disabled.thread.startTurn("Delegate with tools disabled.");
+      const disabledRequest = yield* disabledTurn.awaitRequest();
+      const disabledItem = disabled.harness
+        .turnItems()
+        .findLast((entry) => entry.type === "approval_request");
+      assert.isUndefined(
+        disabledItem?.options?.find((option) => option.decision === "acceptAlways"),
+      );
+      yield* disabledTurn.respond({ requestId: disabledRequest.id, decision: "cancel" });
+      yield* disabledTurn.awaitTerminal();
 
       toolName = "t3_thread_wait";
       const otherTool = yield* second.thread.startTurn("Wait for a thread.");

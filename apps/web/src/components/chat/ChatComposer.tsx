@@ -1588,7 +1588,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     threadPullRequests,
     sideChatAvailable: props.sideChatAvailable === true,
     sideChatDisabledReason: props.sideChatDisabledReason ?? null,
-    forkAvailable: props.onForkLatest !== undefined,
+    forkAvailable: !props.discussion && props.onForkLatest !== undefined,
     freshSessionAvailable: props.onFreshSession !== undefined,
     compactSlashCommandAvailable,
     slashCommandAtPromptStart,
@@ -1628,7 +1628,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       : props.discussion && composerTrigger?.kind === "slash-command"
         ? nativeMenuItems.filter(
             (item) =>
-              !(item.type === "slash-command" && item.command === "model") &&
+              !(
+                item.type === "slash-command" &&
+                (item.command === "model" || item.command === "fork")
+              ) &&
               !(
                 item.type === "provider-slash-command" &&
                 item.command.name === USAGE_LIMITS_COMMAND.name
@@ -2811,8 +2814,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           if (applied) setComposerHighlightedItemId(null);
           return applied;
         };
-        if (item.command === "fork") void props.onForkLatest?.(clearCommand);
-        else if (clearCommand()) props.onFreshSession?.();
+        if (item.command === "fork") {
+          if (!props.discussion) void props.onForkLatest?.(clearCommand);
+        } else if (clearCommand()) props.onFreshSession?.();
         return;
       }
       if (item.command === "side" || item.command === "btw") {
@@ -3599,6 +3603,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       props.onUsageLimitsCommand !== undefined && !composerDraftHasNonPromptContent(composerDraft),
     codexFeedback: codexFeedbackOffered,
     fork:
+      !props.discussion &&
       !isEditingQueuedMessage &&
       pendingApprovals.length === 0 &&
       incomingPendingUserInputs.length === 0 &&

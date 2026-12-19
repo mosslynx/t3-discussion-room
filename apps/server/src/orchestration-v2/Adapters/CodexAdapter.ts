@@ -9738,7 +9738,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                           response.thread.id,
                           mcpServerNames,
                           backgroundCompaction,
-                          mcpSession !== undefined,
+                          McpProviderSession.hasT3McpTools(mcpSession),
                         );
                       }),
                     ),
@@ -11221,7 +11221,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 response.thread.id,
                 mcpServerNames,
                 forkBackgroundCompaction,
-                mcpSession !== undefined,
+                McpProviderSession.hasT3McpTools(mcpSession),
               );
               let forkedThread = response.thread;
               if (boundary.rollbackTurnCount > 0) {

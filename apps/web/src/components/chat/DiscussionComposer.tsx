@@ -49,7 +49,11 @@ import {
   ignoredBareMentionNames,
   type ComposerPromptTokenOptions,
 } from "@t3tools/client-runtime/composer-editor/mentions";
-import { useComposerDraftStore, useComposerThreadDraft } from "../../composerDraftStore";
+import {
+  composerTargetKey,
+  useComposerDraftStore,
+  useComposerThreadDraft,
+} from "../../composerDraftStore";
 import { buildMessageContext } from "../../lib/composerContextRecords";
 import {
   awaitAttachmentUploads,
@@ -136,6 +140,8 @@ import { ComposerSurface } from "./ComposerSurface";
 import type { DiscussionProps } from "./DiscussionButton";
 import { DiscussionMessages } from "./DiscussionMessages";
 import { hasProviderSetup } from "./ProviderStatusBanner";
+import { notifyIfDraftWorkPending } from "./pendingDraftWork";
+import { hasPendingKeys } from "./pendingKeys";
 import {
   draftRuntimeModeLimitsInstance,
   draftSupportedRuntimeModes,
@@ -1157,7 +1163,10 @@ export function DiscussionComposer({
                             : null;
   const clearSent = (sent: typeof currentDraft) => {
     const store = useComposerDraftStore.getState();
-    if (!composerDraftContentChanged(sent, store.getComposerDraft(target) ?? null)) {
+    if (
+      !composerDraftContentChanged(sent, store.getComposerDraft(target) ?? null) &&
+      !hasPendingKeys(composerTargetKey(target))
+    ) {
       store.clearComposerContent(target);
       releaseDraftAttachments([...sent.images, ...sent.files]);
       promptRef.current = "";
@@ -1552,6 +1561,8 @@ export function DiscussionComposer({
     setBusy(false);
   };
   const send = async (options?: { readonly interrupt?: boolean }) => {
+    const targetKey = composerTargetKey(target);
+    if (notifyIfDraftWorkPending(targetKey, m)) return;
     if (discussionUsageLimitsCommand && isUsageLimitsCommand(question)) {
       discussionUsageLimitsCommand();
       clearSent(currentDraft);
@@ -1667,7 +1678,8 @@ export function DiscussionComposer({
         composerDraftContentChanged(
           currentDraft,
           useComposerDraftStore.getState().getComposerDraft(target) ?? currentDraft,
-        )
+        ) ||
+        hasPendingKeys(targetKey)
       ) {
         setError(gt`Draft changed while preparing this message. Review it and send again.`);
         return;
@@ -2806,6 +2818,7 @@ export function DiscussionComposer({
                         },
                         sideChatAvailable: canStartSideChat,
                         sideChatDisabledReason: null,
+                        onForkLatest: undefined,
                         onFreshSession: undefined,
                         onUsageLimitsCommand: discussionUsageLimitsCommand,
                         editingQueuedAttachments: null,

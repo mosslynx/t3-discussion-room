@@ -4,6 +4,7 @@ import { useRouter } from "@tanstack/react-router";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { ProviderMentionSkill } from "@t3tools/client-runtime/providerSkills";
 import { derivePendingThreadRequests } from "@t3tools/client-runtime/state/thread-requests";
+import { threadErrorText } from "@t3tools/client-runtime/state/threads";
 import {
   RunId,
   ThreadId,
@@ -469,7 +470,7 @@ export function DiscussionTurn({
     <div className="min-w-0 space-y-1">
       {error ? (
         <p role="alert" className="text-sm text-destructive">
-          {error}
+          {threadErrorText(error, m)}
         </p>
       ) : null}
       {requests}

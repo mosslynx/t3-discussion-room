@@ -3870,6 +3870,7 @@ export default function ChatView(props: ChatViewProps) {
     canRunThreadCommand &&
     canOperateThread &&
     !embedded &&
+    !openDiscussion &&
     !activeEnvironmentUnavailable,
   );
   const forkTargetAtom = environmentThreadDetails.latestForkTargetAtom(
