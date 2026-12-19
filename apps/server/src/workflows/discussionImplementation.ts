@@ -2178,6 +2178,18 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
       );
       let implementationRunId: RunId;
       if (existingContinuedRun !== undefined) {
+        if (
+          existingContinuedRun.status === "preparing" &&
+          existingContinuedRun.workspacePreparation !== undefined
+        ) {
+          yield* launches
+            .prepareRun({
+              commandId: CommandId.make(`${launchCommandId}:prepare:${yield* randomUuidV4}`),
+              threadId: continueThreadId,
+              runId: existingContinuedRun.id,
+            })
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+        }
         implementationRunId = existingContinuedRun.id;
       } else {
         if (params.idempotencyStore !== undefined) {
@@ -2337,77 +2349,83 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
             ),
           );
         projection = resumed.projection;
-      } else if (workspaceStrategy.type === "worktree") {
+      } else {
+        const matchedRun = existingRecords.runs.findLast((run) => run.userMessageId === messageId);
         const latestRun = latestExecutedRun(existingRecords.runs);
-        const retryableWorktreeRun =
-          latestRun !== null
-            ? (latestRun.status === "failed" || latestRun.status === "interrupted") &&
-              latestRun.startedAt === null &&
-              latestRun.workspacePreparation?.type === "worktree"
+        const preparingRun =
+          matchedRun?.status === "preparing" && matchedRun.workspacePreparation !== undefined
+            ? matchedRun
+            : latestRun?.status === "preparing" && latestRun.workspacePreparation !== undefined
               ? latestRun
-              : null
-            : (existingRecords.runs.findLast(
-                (run) =>
-                  run.status === "cancelled" &&
-                  run.startedAt === null &&
-                  run.workspacePreparation?.type === "worktree",
-              ) ?? null);
-        if (retryableWorktreeRun !== null) {
-          yield* launches
-            .checkWorktreeBase({
-              projectId,
-              workspaceStrategy,
-              strictWorktree: true,
-            })
-            .pipe(
-              Effect.provideService(SqlClient.SafeIntegers, false),
-              Effect.mapError(
-                (cause) =>
-                  new DiscussionImplementationError({
-                    reason: cause.message,
-                    cause,
-                  }),
-              ),
-            );
-          yield* launches
-            .retryPreparation({
-              commandId: CommandId.make(`${launchCommandId}:retry:${yield* randomUuidV4}`),
-              threadId: implThreadId,
-              runId: retryableWorktreeRun.id,
-            })
-            .pipe(
-              Effect.provideService(SqlClient.SafeIntegers, false),
-              Effect.mapError(
-                (cause) =>
-                  new DiscussionImplementationError({
-                    reason: cause.message,
-                    cause,
-                  }),
-              ),
-            );
-          projection = yield* threads
-            .getThreadRecords(implThreadId, ["runs", "contextTransfers", "contextHandoffs"])
-            .pipe(
-              Effect.provideService(SqlClient.SafeIntegers, false),
-              Effect.mapError(
-                (cause) =>
-                  new DiscussionImplementationError({
-                    reason: `Could not read implementation thread ${implThreadId}.`,
-                    cause,
-                  }),
-              ),
-            );
-        } else if (
-          latestRun?.status === "preparing" &&
-          latestRun.workspacePreparation?.type === "worktree"
-        ) {
+              : null;
+        if (preparingRun !== null) {
           yield* launches
             .prepareRun({
               commandId: CommandId.make(`${launchCommandId}:prepare:${yield* randomUuidV4}`),
               threadId: implThreadId,
-              runId: latestRun.id,
+              runId: preparingRun.id,
             })
             .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+        } else if (workspaceStrategy.type === "worktree") {
+          const retryableWorktreeRun =
+            latestRun !== null
+              ? (latestRun.status === "failed" || latestRun.status === "interrupted") &&
+                latestRun.startedAt === null &&
+                latestRun.workspacePreparation?.type === "worktree"
+                ? latestRun
+                : null
+              : (existingRecords.runs.findLast(
+                  (run) =>
+                    run.status === "cancelled" &&
+                    run.startedAt === null &&
+                    run.workspacePreparation?.type === "worktree",
+                ) ?? null);
+          if (retryableWorktreeRun !== null) {
+            yield* launches
+              .checkWorktreeBase({
+                projectId,
+                workspaceStrategy,
+                strictWorktree: true,
+              })
+              .pipe(
+                Effect.provideService(SqlClient.SafeIntegers, false),
+                Effect.mapError(
+                  (cause) =>
+                    new DiscussionImplementationError({
+                      reason: cause.message,
+                      cause,
+                    }),
+                ),
+              );
+            yield* launches
+              .retryPreparation({
+                commandId: CommandId.make(`${launchCommandId}:retry:${yield* randomUuidV4}`),
+                threadId: implThreadId,
+                runId: retryableWorktreeRun.id,
+              })
+              .pipe(
+                Effect.provideService(SqlClient.SafeIntegers, false),
+                Effect.mapError(
+                  (cause) =>
+                    new DiscussionImplementationError({
+                      reason: cause.message,
+                      cause,
+                    }),
+                ),
+              );
+            projection = yield* threads
+              .getThreadRecords(implThreadId, ["runs", "contextTransfers", "contextHandoffs"])
+              .pipe(
+                Effect.provideService(SqlClient.SafeIntegers, false),
+                Effect.mapError(
+                  (cause) =>
+                    new DiscussionImplementationError({
+                      reason: `Could not read implementation thread ${implThreadId}.`,
+                      cause,
+                    }),
+                ),
+              );
+          }
         }
       }
       const inheritanceMode = inferInheritanceModeFromProjection(projection);

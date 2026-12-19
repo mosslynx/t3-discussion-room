@@ -51,6 +51,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -5447,8 +5448,16 @@ it.live(
       let failNextGetThreadShellCount = 0;
       let nextLaunchStatus: "running" | "preparing" = "running";
       const recoveredPrepareRunIds: Array<RunId> = [];
+      const launchCountByThread = new Map<ThreadId, number>();
       let shellGateForThread: {
         readonly threadId: ThreadId;
+        readonly entered: Deferred.Deferred<void>;
+        readonly release: Deferred.Deferred<void>;
+        readonly onResume?: () => void;
+      } | null = null;
+      let onLaunchThread: ((threadId: ThreadId) => void) | null = null;
+      let prepareRunGate: {
+        readonly runId: RunId;
         readonly entered: Deferred.Deferred<void>;
         readonly release: Deferred.Deferred<void>;
       } | null = null;
@@ -5481,6 +5490,7 @@ it.live(
               shellGateForThread = null;
               yield* Deferred.succeed(gate.entered, undefined);
               yield* Deferred.await(gate.release);
+              gate.onResume?.();
             }
             if (failNextGetThreadShellCount > 0) {
               failNextGetThreadShellCount -= 1;
@@ -5531,8 +5541,14 @@ it.live(
       const mockLaunches = Layer.succeed(ThreadLaunch.ThreadLaunchService, {
         checkWorktreeBase: () => Effect.void,
         prepareRun: (input: { readonly runId: RunId }) =>
-          Effect.sync(() => {
+          Effect.gen(function* () {
             recoveredPrepareRunIds.push(input.runId);
+            if (prepareRunGate !== null && prepareRunGate.runId === input.runId) {
+              const gate = prepareRunGate;
+              prepareRunGate = null;
+              yield* Deferred.succeed(gate.entered, undefined);
+              yield* Deferred.await(gate.release);
+            }
           }),
         launch: (input: {
           readonly threadId: ThreadId;
@@ -5541,6 +5557,11 @@ it.live(
           readonly initialMessage: { readonly messageId: MessageId };
         }) =>
           Effect.gen(function* () {
+            launchCountByThread.set(
+              input.threadId,
+              (launchCountByThread.get(input.threadId) ?? 0) + 1,
+            );
+            onLaunchThread?.(input.threadId);
             const shell = makeThreadShell({
               id: input.threadId,
               projectId: input.projectId,
@@ -6487,9 +6508,10 @@ it.live(
             action: { _tag: "cancelStageReview", reviewId: p102Derived.stageReviewId },
           });
 
-          // P2-07-01: deterministic Deferred-controlled concurrency between recovery sweep and a
-          // same-key retry reusing the original intent JSON — sweep must serialize on
-          // `discussionImplLaunches` and NEVER delete the retry's surviving intent with a stale null!
+          // P2-07-01 + P2-08-03: deterministic Deferred-controlled proof that recovery sweep holds
+          // `discussionImplLaunches` while inspecting an orphaned intent, forcing a concurrent
+          // same-key retry to WAIT on the lock rather than racing ahead and having its new intent
+          // deleted by a stale null read!
           const p207Key = "hardening-p207-sweep-race";
           const p207Input = {
             idempotencyKey: p207Key,
@@ -6510,7 +6532,7 @@ it.live(
           const p207Fingerprint = discussionImplementationRequestFingerprint(p207Input);
           const workflowStore2 = yield* WorkflowStore.WorkflowStore;
           const execId2 = yield* workflowStore2.discussionExecutionId(runId);
-          // Seed pre-dispatch intent + idempotency + baseline (thread does not exist yet).
+          // Seed pre-dispatch orphaned intent + idempotency + baseline (no thread exists yet).
           yield* rawKv.set(
             `${DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX}${runId}:${p207KeyHash}`,
             JSON.stringify(p207Fingerprint),
@@ -6541,28 +6563,49 @@ it.live(
               createdAt: "2026-06-02T10:06:00.000Z",
             }),
           );
-          // Pause the same-key retry at its pre-launch getThreadShell inside discussionImplLaunches,
-          // fork a concurrent sweep while the retry holds the lock, then release the retry to
-          // persist the run and fail post-dispatch (preserving the identical intent JSON).
+          // Pause recovery sweep inside `discussionImplLaunches.withLock` at `getThreadShell`
+          // (where `threads.get(p207Derived.threadId)` is `null`). Fork a concurrent same-key
+          // retry while sweep is paused — with lock serialization, retry MUST remain blocked
+          // (0 launches, fiber still pending) until sweep finishes and releases the lock!
           const raceEntered = yield* Deferred.make<void>();
           const raceRelease = yield* Deferred.make<void>();
+          const raceTimeline: Array<string> = [];
           shellGateForThread = {
             threadId: p207Derived.threadId,
             entered: raceEntered,
             release: raceRelease,
+            onResume: () => {
+              raceTimeline.push("sweep-shell-resumed");
+            },
           };
+          onLaunchThread = (tid) => {
+            if (tid === p207Derived.threadId) {
+              raceTimeline.push("retry-launch");
+            }
+          };
+          const sweepFiber = yield* Effect.forkScoped(workflows.sweep);
+          yield* Deferred.await(raceEntered);
           failAfterNextLaunchPersist = true;
           const retryFiber = yield* Effect.forkScoped(
             Effect.exit(workflows.startDiscussionImplementation(p207Input)),
+            { startImmediately: true },
           );
-          yield* Deferred.await(raceEntered);
-          const sweepFiber = yield* Effect.forkScoped(workflows.sweep);
+          expect(launchCountByThread.get(p207Derived.threadId) ?? 0).toBe(0);
+          expect(retryFiber.pollUnsafe()).toBeUndefined();
+          // Release sweep: sweep cleans up the stale pre-dispatch intent and drops the lock, then
+          // retry acquires the lock, persists the run + fresh intent, and fails post-dispatch.
           yield* Deferred.succeed(raceRelease, undefined);
-          const retryOutcome = yield* Fiber.join(retryFiber);
-          expect(retryOutcome._tag).toBe("Failure");
           yield* Fiber.join(sweepFiber);
-          // Sweep ran AFTER retry released the per-key lock, saw the freshly persisted run (not
-          // a stale null), and armed the stage review instead of deleting the intent!
+          const retryOutcome = yield* Fiber.join(retryFiber);
+          onLaunchThread = null;
+          expect(retryOutcome._tag).toBe("Failure");
+          expect(launchCountByThread.get(p207Derived.threadId)).toBe(1);
+          expect(raceTimeline).toEqual(["sweep-shell-resumed", "retry-launch"]);
+          expect(
+            yield* rawKv.get(`discussion-stage-review-intent:${runId}:${p207KeyHash}`),
+          ).toBeDefined();
+          // Next sweep recovers the surviving post-dispatch intent and arms the stage review.
+          yield* workflows.sweep;
           const afterRace = yield* workflows.get(runId);
           const armedRace = resolveActiveDiscussionStageReview(afterRace.steps);
           expect(armedRace?.reviewId).toBe(p207Derived.stageReviewId);
@@ -6572,6 +6615,294 @@ it.live(
             runId,
             turn: 0,
             action: { _tag: "cancelStageReview", reviewId: p207Derived.stageReviewId },
+          });
+
+          // P2-08-01: an in-flight launch holding `discussionImplLaunches` for Discussion A MUST
+          // NOT block recovery sweep from immediately recovering an orphaned intent for Discussion B!
+          const otherDiscussion = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: baseSha,
+              question: "Second discussion for non-blocking sweep test",
+              mode: "chat",
+              chat: { visibility: "public", recipients: [0], automatic: false, quotes: [] },
+              participants: [
+                { name: "Codex", instanceId: PROVIDER_A, model: "gpt-5.4" },
+                { name: "Neon", instanceId: PROVIDER_B, model: "gemini-4-neon" },
+              ],
+            },
+            { idempotencyKey: "hardening-cross-discussion-b" },
+          );
+          const runIdB = otherDiscussion.runId;
+          // Ensure the slow discussion's intent key sorts BEFORE the fast discussion's intent key
+          // so the sweep loop visits the slow discussion first.
+          const [slowRunId, fastRunId] = runId < runIdB ? [runId, runIdB] : [runIdB, runId];
+          const slowKey = "hardening-p208-slow-a";
+          const fastKey = "hardening-p208-fast-b";
+          const slowKeyHash = yield* digest.digestHex(
+            Digest.sha256,
+            new TextEncoder().encode(`${slowRunId}\0${slowKey}`),
+          );
+          const fastKeyHash = yield* digest.digestHex(
+            Digest.sha256,
+            new TextEncoder().encode(`${fastRunId}\0${fastKey}`),
+          );
+          const slowDerived = discussionImplementationDerivedIds(slowKeyHash);
+          const fastDerived = discussionImplementationDerivedIds(fastKeyHash);
+          expect(
+            `discussion-stage-review-intent:${slowRunId}:${slowKeyHash}` <
+              `discussion-stage-review-intent:${fastRunId}:${fastKeyHash}`,
+          ).toBe(true);
+          const fastInput = {
+            idempotencyKey: fastKey,
+            runId: fastRunId,
+            turn: 1,
+            titleSeed: "Fast discussion B recovery",
+            text: "Recover B while A holds its key lock",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access" as const,
+            workspace: "worktree" as const,
+            stageReview: { stage: "Phase B", followUps: 0 as const },
+          };
+          const fastFp = discussionImplementationRequestFingerprint(fastInput);
+          const fastExecId = yield* workflowStore2.discussionExecutionId(fastRunId);
+          threads.set(
+            fastDerived.threadId,
+            makeThreadShell({
+              id: fastDerived.threadId,
+              projectId: PROJ_A,
+              title: "Fast B thread",
+              branch: "feat/fast-b",
+              worktreePath: implDir,
+            }),
+          );
+          const fastRun = makeMockRun(fastDerived.threadId, fastDerived.messageId);
+          runsByThread.set(fastDerived.threadId, [fastRun]);
+          waitDeferredByRunId.set(fastRun.id, yield* Deferred.make<OrchestrationV2Run>());
+          yield* rawKv.set(
+            `${DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX}${fastRunId}:${fastKeyHash}`,
+            JSON.stringify(fastFp),
+          );
+          yield* rawKv.set(
+            `${DISCUSSION_IMPL_BASELINE_KEY_PREFIX}${fastRunId}:${fastKeyHash}`,
+            JSON.stringify({
+              discussionExecutionId: fastExecId,
+              initialImplStepSeq: 99,
+              continueWasLinked: false,
+              requestFingerprint: fastFp,
+            }),
+          );
+          yield* rawKv.set(
+            `discussion-stage-review-intent:${fastRunId}:${fastKeyHash}`,
+            JSON.stringify({
+              runId: fastRunId,
+              idempotencyKey: fastKey,
+              requestFingerprint: fastFp,
+              discussionExecutionId: fastExecId,
+              expectedThreadId: fastDerived.threadId,
+              continueWasLinked: false,
+              initialImplStepSeq: 99,
+              messageId: fastDerived.messageId,
+              turn: 1,
+              stageReviewId: fastDerived.stageReviewId,
+              stageReview: { stage: "Phase B", followUps: 0 },
+              createdAt: "2026-06-02T10:07:00.000Z",
+            }),
+          );
+          const slowEntered = yield* Deferred.make<void>();
+          const slowRelease = yield* Deferred.make<void>();
+          shellGateForThread = {
+            threadId: slowDerived.threadId,
+            entered: slowEntered,
+            release: slowRelease,
+          };
+          const slowLaunchFiber = yield* Effect.forkScoped(
+            Effect.exit(
+              workflows.startDiscussionImplementation({
+                idempotencyKey: slowKey,
+                runId: slowRunId,
+                turn: 1,
+                titleSeed: "Slow discussion A launch",
+                text: "Hold lock for A",
+                modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+                runtimeMode: "full-access",
+                workspace: "worktree",
+                stageReview: { stage: "Phase A", followUps: 0 },
+              }),
+            ),
+          );
+          yield* Deferred.await(slowEntered);
+          // Sweep MUST complete promptly and recover Discussion B even while A still holds its lock!
+          const nonBlockingSweep = yield* workflows.sweep.pipe(Effect.timeoutOption("2 seconds"));
+          expect(Option.isSome(nonBlockingSweep)).toBe(true);
+          const afterFastSweep = yield* workflows.get(fastRunId);
+          const armedFast = resolveActiveDiscussionStageReview(afterFastSweep.steps);
+          expect(armedFast?.reviewId).toBe(fastDerived.stageReviewId);
+          expect(armedFast?.status).toBe("armed");
+          yield* Deferred.succeed(slowRelease, undefined);
+          yield* Fiber.join(slowLaunchFiber);
+          yield* workflows.updateDiscussion({
+            runId: fastRunId,
+            turn: 0,
+            action: { _tag: "cancelStageReview", reviewId: fastDerived.stageReviewId },
+          });
+          const slowAfter = yield* workflows.get(slowRunId);
+          const armedSlow = resolveActiveDiscussionStageReview(slowAfter.steps);
+          if (armedSlow !== null) {
+            yield* workflows.updateDiscussion({
+              runId: slowRunId,
+              turn: 0,
+              action: { _tag: "cancelStageReview", reviewId: armedSlow.reviewId },
+            });
+          }
+
+          // P1-08-02 (Half A): `workspace: "root"` same-key retry MUST reschedule an unstarted
+          // `preparing` run via `prepareRun` instead of only checking `worktree`!
+          const rootPrepKey = "hardening-p108-root-preparing-retry";
+          const rootPrepKeyHash = yield* digest.digestHex(
+            Digest.sha256,
+            new TextEncoder().encode(`${runId}\0${rootPrepKey}`),
+          );
+          const rootPrepDerived = discussionImplementationDerivedIds(rootPrepKeyHash);
+          threads.set(
+            rootPrepDerived.threadId,
+            makeThreadShell({
+              id: rootPrepDerived.threadId,
+              projectId: PROJ_A,
+              title: "Root preparing retry",
+              branch: null,
+              worktreePath: null,
+            }),
+          );
+          const rootPrepRun = {
+            ...makeMockRun(rootPrepDerived.threadId, rootPrepDerived.messageId),
+            status: "preparing",
+            startedAt: null,
+            workspacePreparation: { type: "root" },
+          } as unknown as OrchestrationV2Run;
+          runsByThread.set(rootPrepDerived.threadId, [rootPrepRun]);
+          waitDeferredByRunId.set(rootPrepRun.id, yield* Deferred.make<OrchestrationV2Run>());
+          const rootPrepRes = yield* workflows.startDiscussionImplementation({
+            idempotencyKey: rootPrepKey,
+            runId,
+            turn: 4,
+            titleSeed: "Root preparing retry",
+            text: "Retry root preparing launch",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access",
+            workspace: "root",
+            stageReview: { stage: "Phase root retry", followUps: 0 },
+          });
+          expect(rootPrepRes.threadId).toBe(rootPrepDerived.threadId);
+          expect(recoveredPrepareRunIds).toContain(rootPrepRun.id);
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 0,
+            action: { _tag: "cancelStageReview", reviewId: rootPrepDerived.stageReviewId },
+          });
+
+          // P1-08-02 (Half B): `recoverOrphanedStageReviewIntents` MUST keep the intent persisted
+          // until `prepareRun` completes, so an interruption / hot-reload before scheduling retains
+          // durable recovery proof and reschedules `prepareRun` on the next sweep!
+          const reloadPrepKey = "hardening-p108-reload-before-prepare";
+          const reloadPrepKeyHash = yield* digest.digestHex(
+            Digest.sha256,
+            new TextEncoder().encode(`${runId}\0${reloadPrepKey}`),
+          );
+          const reloadPrepDerived = discussionImplementationDerivedIds(reloadPrepKeyHash);
+          const reloadPrepIntentKey = `discussion-stage-review-intent:${runId}:${reloadPrepKeyHash}`;
+          const reloadPrepInput = {
+            idempotencyKey: reloadPrepKey,
+            runId,
+            turn: 4,
+            titleSeed: "Reload before prepare",
+            text: "Keep intent until prepareRun finishes",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access" as const,
+            workspace: "root" as const,
+            stageReview: { stage: "Phase reload prep", followUps: 0 as const },
+          };
+          const reloadPrepFp = discussionImplementationRequestFingerprint(reloadPrepInput);
+          threads.set(
+            reloadPrepDerived.threadId,
+            makeThreadShell({
+              id: reloadPrepDerived.threadId,
+              projectId: PROJ_A,
+              title: "Reload prep thread",
+              branch: null,
+              worktreePath: null,
+            }),
+          );
+          const reloadPrepRun = {
+            ...makeMockRun(reloadPrepDerived.threadId, reloadPrepDerived.messageId),
+            status: "preparing",
+            startedAt: null,
+            workspacePreparation: { type: "root" },
+          } as unknown as OrchestrationV2Run;
+          runsByThread.set(reloadPrepDerived.threadId, [reloadPrepRun]);
+          waitDeferredByRunId.set(reloadPrepRun.id, yield* Deferred.make<OrchestrationV2Run>());
+          yield* rawKv.set(
+            `${DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX}${runId}:${reloadPrepKeyHash}`,
+            JSON.stringify(reloadPrepFp),
+          );
+          yield* rawKv.set(
+            `${DISCUSSION_IMPL_BASELINE_KEY_PREFIX}${runId}:${reloadPrepKeyHash}`,
+            JSON.stringify({
+              discussionExecutionId: execId2,
+              initialImplStepSeq: 99,
+              continueWasLinked: false,
+              requestFingerprint: reloadPrepFp,
+            }),
+          );
+          yield* rawKv.set(
+            reloadPrepIntentKey,
+            JSON.stringify({
+              runId,
+              idempotencyKey: reloadPrepKey,
+              requestFingerprint: reloadPrepFp,
+              discussionExecutionId: execId2,
+              expectedThreadId: reloadPrepDerived.threadId,
+              continueWasLinked: false,
+              initialImplStepSeq: 99,
+              messageId: reloadPrepDerived.messageId,
+              turn: 4,
+              stageReviewId: reloadPrepDerived.stageReviewId,
+              stageReview: { stage: "Phase reload prep", followUps: 0 },
+              createdAt: "2026-06-02T10:08:00.000Z",
+            }),
+          );
+          const prepEntered = yield* Deferred.make<void>();
+          const prepRelease = yield* Deferred.make<void>();
+          prepareRunGate = {
+            runId: reloadPrepRun.id,
+            entered: prepEntered,
+            release: prepRelease,
+          };
+          const interruptedSweep = yield* Effect.forkScoped(workflows.sweep);
+          yield* Deferred.await(prepEntered);
+          // Intent MUST still exist while prepareRun is in flight!
+          expect(yield* rawKv.get(reloadPrepIntentKey)).toBeDefined();
+          // Simulate hot-reload interrupting recovery before prepareRun finishes:
+          yield* Fiber.interrupt(interruptedSweep);
+          expect(yield* rawKv.get(reloadPrepIntentKey)).toBeDefined();
+          // On reload / next sweep, recovery reschedules prepareRun and ONLY THEN deletes intent!
+          const prepCountBeforeReload = recoveredPrepareRunIds.filter(
+            (id) => id === reloadPrepRun.id,
+          ).length;
+          yield* workflows.sweep;
+          expect(
+            recoveredPrepareRunIds.filter((id) => id === reloadPrepRun.id).length,
+          ).toBeGreaterThan(prepCountBeforeReload);
+          expect(yield* rawKv.get(reloadPrepIntentKey)).toBeUndefined();
+          const afterReloadPrep = yield* workflows.get(runId);
+          expect(resolveActiveDiscussionStageReview(afterReloadPrep.steps)?.reviewId).toBe(
+            reloadPrepDerived.stageReviewId,
+          );
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 0,
+            action: { _tag: "cancelStageReview", reviewId: reloadPrepDerived.stageReviewId },
           });
         }).pipe(
           Effect.provide(
@@ -6604,6 +6935,8 @@ it.live(
         }),
       );
       const realCheckpoints = yield* CheckpointStore.CheckpointStore;
+      let capturedVanishRef: string | null = null;
+      let vanishRefExistedBeforeDelete = false;
       const vanishCheckpointsLayer = Layer.succeed(CheckpointStore.CheckpointStore, {
         ...realCheckpoints,
         captureCheckpoint: (input: {
@@ -6611,14 +6944,19 @@ it.live(
           readonly checkpointRef: CheckpointRef;
         }) =>
           Effect.gen(function* () {
+            capturedVanishRef = input.checkpointRef;
             yield* realCheckpoints.captureCheckpoint(input);
+            // Confirm the exact production ref really exists in the shared repo BEFORE deletion!
+            const created = yield* Effect.result(
+              runGit(repo, ["rev-parse", "--verify", input.checkpointRef]),
+            );
+            vanishRefExistedBeforeDelete = created._tag === "Success";
             // Delete the worktree directory right after the git ref was captured so the
             // subsequent OID verification inside vanishWtDir fails!
             NodeFS.rmSync(vanishWtDir, { recursive: true, force: true });
           }),
       } as unknown as CheckpointStore.CheckpointStore["Service"]);
       const vanishReviewId = "stage-review:vanish-mid-freeze";
-      const vanishExpectedRef = `refs/t3/review/${runId}/${vanishReviewId}`;
       const vanishResult = yield* freezeDiscussionStageReviewSnapshot({
         runId,
         reviewId: vanishReviewId,
@@ -6643,15 +6981,19 @@ it.live(
       );
       expect(vanishResult.ok).toBe(false);
       expect(NodeFS.existsSync(vanishWtDir)).toBe(false);
+      expect(capturedVanishRef).not.toBeNull();
+      expect(vanishRefExistedBeforeDelete).toBe(true);
       const vanishRefCheck = yield* Effect.result(
-        runGit(repo, ["rev-parse", "--verify", vanishExpectedRef]),
+        runGit(repo, ["rev-parse", "--verify", capturedVanishRef!]),
       );
       expect(vanishRefCheck._tag).toBe("Failure");
 
-      // P1-04: settleTurn with stopPending: true MUST NOT terminate stop retries early when
-      // agents.result fails permanently while agents.interrupt is still retrying!
+      // P1-04 + P1-08-01: settleTurn with stopPending: true MUST NOT terminate stop retries early
+      // when agents.result fails permanently, AND when interrupt only returns `"stopped"`
+      // (`interrupt_requested`, not `"ended"`), MUST return `undefined` (keeping the wait open and
+      // `runningThreads` tracking the turn) until a real terminal result or `"ended"` arrives!
       let settleInterruptAttempts = 0;
-      const settleResult = yield* settleTurn(
+      const settleStillLive = yield* settleTurn(
         {
           agent: {
             step: "reply-stop-pending-test",
@@ -6683,7 +7025,46 @@ it.live(
         ),
       );
       expect(settleInterruptAttempts).toBe(3);
-      expect("result" in settleResult && settleResult.result.ending).toBe("stopped");
+      expect(settleStillLive).toBeUndefined();
+
+      let settleEndedAttempts = 0;
+      const settleConfirmedEnded = yield* settleTurn(
+        {
+          agent: {
+            step: "reply-stop-ended-test",
+            turn: { threadId: "t-stop-ended", turnId: "r-stop-ended", stopPending: true },
+            owesOutput: false,
+            onFailure: "return",
+            stopPending: true,
+          },
+        },
+        { stopRetryEvery: Duration.millis(10) },
+      ).pipe(
+        Effect.provideService(
+          WorkflowAgents,
+          WorkflowAgents.of({
+            start: () => Effect.die("unused"),
+            result: () =>
+              Effect.fail(
+                new WorkflowAgentError({ reason: "result read failed permanently", final: true }),
+              ),
+            interrupt: () =>
+              Effect.suspend(() => {
+                settleEndedAttempts += 1;
+                if (settleEndedAttempts < 3) {
+                  return Effect.fail(new WorkflowAgentError({ reason: "transient interrupt" }));
+                }
+                return Effect.succeed("ended" as const);
+              }),
+          }),
+        ),
+      );
+      expect(settleEndedAttempts).toBe(3);
+      expect(
+        settleConfirmedEnded !== undefined && "result" in settleConfirmedEnded
+          ? settleConfirmedEnded.result.ending
+          : undefined,
+      ).toBe("stopped");
 
       // P1-03 + P1-07-02: real WorkflowAgentThreads.layer + workflowAgent.ts MUST:
       // 1) die/pause instead of journaling an empty failed turn when post-commit lookup transiently fails;
@@ -6970,6 +7351,124 @@ it.effect(
             reply: "",
           },
         });
+      }),
+    ),
+);
+
+it.effect(
+  "WorkflowEngine keeps stopPending step in runningThreads across result failure until interrupt confirms ended",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const startEntered = yield* Deferred.make<void>();
+        const startRelease = yield* Deferred.make<void>();
+        const firstSweepInterruptSeen = yield* Deferred.make<void>();
+        let interruptCallCount = 0;
+        let interruptOutcome: "stopped" | "ended" = "stopped";
+        const db = NodeSqliteClient.layer({ filename: ":memory:" });
+        const agentsLayer = Layer.succeed(
+          WorkflowAgents,
+          WorkflowAgents.of({
+            start: () =>
+              Effect.gen(function* () {
+                yield* Deferred.succeed(startEntered, undefined);
+                yield* Deferred.await(startRelease);
+                return { threadId: "t-stop-e2e", turnId: "r-stop-e2e" };
+              }),
+            result: () =>
+              Effect.fail(
+                new WorkflowAgentError({ reason: "result read failed permanently", final: true }),
+              ),
+            interrupt: () =>
+              Effect.gen(function* () {
+                interruptCallCount += 1;
+                // Call 1 is the post-launch interrupt inside workflowAgent -> fail so stopPending=true.
+                if (interruptCallCount === 1) {
+                  return yield* new WorkflowAgentError({ reason: "post-launch stop failed" });
+                }
+                if (interruptCallCount === 2) {
+                  yield* Deferred.succeed(firstSweepInterruptSeen, undefined);
+                }
+                return interruptOutcome;
+              }),
+          }),
+        );
+        const migratedDb = Layer.effectDiscard(
+          WorkflowsMigration.pipe(
+            Effect.andThen(WorkflowSkippedRunsMigration),
+            Effect.andThen(WorkflowRunTagsMigration),
+            Effect.andThen(WorkflowMailSenderMigration),
+            Effect.andThen(WorkflowPoolsMigration),
+            Effect.andThen(WorkflowRunSubjectMigration),
+            Effect.andThen(WorkflowOpenedRunReceiptsMigration),
+            Effect.andThen(WorkflowRunTagIndexMigration),
+            Effect.andThen(WorkflowRunResultPreviewsMigration),
+          ),
+        ).pipe(Layer.provideMerge(db));
+        const engineLayer = WorkflowEngine.layer([discussion]).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              migratedDb,
+              agentsLayer,
+              Layer.succeed(WorkflowForge, unavailableForge),
+              layerGitEnv,
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          const store = yield* WorkflowStore.WorkflowStore;
+          const started = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: "main",
+              question: "Verify stopPending runningThreads tracking",
+              mode: "chat",
+              chat: { visibility: "public", recipients: [0], automatic: false, quotes: [] },
+              participants: [
+                { name: "Codex", instanceId: PROVIDER_A, model: "gpt-5.4" },
+                { name: "Neon", instanceId: PROVIDER_B, model: "gemini-4-neon" },
+              ],
+            },
+            { idempotencyKey: "stop-pending-e2e-1" },
+          );
+          // Wait until participant start is in flight, mark turn 0 stopped, then release start so
+          // post-launch interrupt fails and records a stopPending: true watch!
+          yield* Deferred.await(startEntered);
+          yield* store.mark(started.runId, "discussion-stop-0");
+          yield* Deferred.succeed(startRelease, undefined);
+          yield* Deferred.await(firstSweepInterruptSeen);
+          // Advance TestClock so seeTurn finishes its `undefined` return and clears watchingTurns.
+          yield* TestClock.adjust("1 second");
+          // Because result failed and interrupt only returned `"stopped"` (not `"ended"`), the
+          // step MUST stay `running` and remain tracked by `store.runningThreads(runId)`!
+          const trackedBeforeEnd = yield* store.runningThreads(started.runId);
+          expect(trackedBeforeEnd).toEqual([
+            expect.objectContaining({
+              turn: expect.objectContaining({
+                threadId: "t-stop-e2e",
+                turnId: "r-stop-e2e",
+              }),
+            }),
+          ]);
+          // Now provider finishes and interrupt confirms `"ended"` -> next sweep settles the step!
+          const changes = yield* PubSub.subscribe(store.changes);
+          interruptOutcome = "ended";
+          yield* workflows.sweep;
+          while ((yield* store.runningThreads(started.runId)).length > 0) {
+            yield* PubSub.take(changes);
+          }
+          expect(yield* store.runningThreads(started.runId)).toEqual([]);
+          const detailAfterEnd = yield* workflows.get(started.runId);
+          expect(detailAfterEnd.steps.find((step) => step.name === "reply-0-0-0")?.status).toBe(
+            "failed",
+          );
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(engineLayer, WorkflowStore.layer.pipe(Layer.provide(migratedDb))),
+          ),
+        );
       }),
     ),
 );

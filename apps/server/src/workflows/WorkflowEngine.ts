@@ -509,13 +509,19 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       return;
     }
     const fiber = yield* settleTurn(watch.value).pipe(
-      Effect.flatMap(encodeTurnEnd),
-      Effect.catch((error) => encodeTurnEnd({ lost: text(error) })),
-      Effect.flatMap(
-        Effect.fnUntraced(function* (end) {
-          const woke = { expired: false, value: end as Schema.Json };
-          if (yield* store.waitSignalled(wait.run_id, wait.name, woke)) yield* wake(wait, woke);
-        }),
+      Effect.flatMap((settled) =>
+        settled === undefined
+          ? Effect.void
+          : encodeTurnEnd(settled).pipe(
+              Effect.catch((error) => encodeTurnEnd({ lost: text(error) })),
+              Effect.flatMap(
+                Effect.fnUntraced(function* (end) {
+                  const woke = { expired: false, value: end as Schema.Json };
+                  if (yield* store.waitSignalled(wait.run_id, wait.name, woke))
+                    yield* wake(wait, woke);
+                }),
+              ),
+            ),
       ),
       Effect.provideService(WorkflowAgents, agents),
       Effect.provideContext(stepReferences(store, wait.run_id, watch.value.agent.step)),
@@ -2908,6 +2914,25 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               yield* Effect.sleep(STAGE_REVIEW_RECOVERY_EVERY);
               return;
             }
+            if (Option.isSome(threadLaunch)) {
+              const prepCheck = yield* Effect.result(
+                threadManagement.value
+                  .getThreadRecords(record.threadId, ["runs"], { runIds: [implementationRunId] })
+                  .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+              );
+              const prepRun = Result.isSuccess(prepCheck)
+                ? prepCheck.success.runs.find((candidate) => candidate.id === implementationRunId)
+                : undefined;
+              if (prepRun?.status === "preparing" && prepRun.workspacePreparation !== undefined) {
+                yield* threadLaunch.value
+                  .prepareRun({
+                    commandId: CommandId.make(`${reviewId}:prepare:${yield* random.uuidV4()}`),
+                    threadId: record.threadId,
+                    runId: prepRun.id,
+                  })
+                  .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+              }
+            }
             const waitedResult = yield* Effect.result(
               threadManagement.value
                 .waitForThread({
@@ -3468,11 +3493,16 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     const intents = yield* readLaunchIntents(DISCUSSION_STAGE_REVIEW_INTENT_KEY_PREFIX);
     for (const { key, intent } of intents) {
       if (Option.isNone(threadManagement)) continue;
+      const launchLockKey = `${intent.runId}\0${intent.idempotencyKey}`;
+      // Never block another discussion's recovery or active watcher re-attachment behind an
+      // in-flight launch holding this key lock; the next sweep will re-check it.
+      const activeLaunchKeys = yield* discussionImplLaunches.activeKeys;
+      if (activeLaunchIntents.has(key) || activeLaunchKeys.includes(launchLockKey)) continue;
       // Serialize recovery with concurrent same-key `startDiscussionImplementation` calls under
       // the exact same lock hierarchy (`discussionImplLaunches` -> `discussionUpdates`) so a
       // stale scan can never delete an intent reused or created by an overlapping launch.
       const recovered = yield* discussionImplLaunches.withLock(
-        `${intent.runId}\0${intent.idempotencyKey}`,
+        launchLockKey,
         Effect.gen(function* () {
           if (activeLaunchIntents.has(key)) return null;
           const currentRaw = yield* keyValues
@@ -3727,37 +3757,48 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                   armed = existingReview.reviewId;
                 }
               }
-              yield* keyValues
-                .delete(key)
-                .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+              const prepare =
+                matchedRun.status === "preparing" &&
+                matchedRun.workspacePreparation !== undefined &&
+                Option.isSome(threadLaunch)
+                  ? {
+                      commandId: expectedDerived.commandId,
+                      threadId: targetThreadId,
+                      runId: matchedRun.id,
+                    }
+                  : undefined;
+              // Keep the durable intent persisted until `prepareRun` completes so a hot-reload or
+              // interruption before scheduling still retains recovery proof for the preparing run.
+              if (prepare === undefined) {
+                yield* keyValues
+                  .delete(key)
+                  .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+              }
               return {
                 runId: currentIntent.runId,
                 armedReviewId: armed,
-                prepare:
-                  matchedRun.status === "preparing" && matchedRun.workspacePreparation !== undefined
-                    ? {
-                        commandId: expectedDerived.commandId,
-                        threadId: targetThreadId,
-                        runId: matchedRun.id,
-                      }
-                    : undefined,
+                prepare,
               };
             }),
           );
+          if (outcome?.prepare !== undefined && Option.isSome(threadLaunch)) {
+            yield* threadLaunch.value
+              .prepareRun({
+                commandId: CommandId.make(
+                  `${outcome.prepare.commandId}:prepare:${yield* random.uuidV4()}`,
+                ),
+                threadId: outcome.prepare.threadId,
+                runId: outcome.prepare.runId,
+              })
+              .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+            yield* discussionUpdates.withLock(
+              currentIntent.runId,
+              keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+            );
+          }
           return outcome;
         }),
       );
-      if (recovered?.prepare !== undefined && Option.isSome(threadLaunch)) {
-        yield* threadLaunch.value
-          .prepareRun({
-            commandId: CommandId.make(
-              `${recovered.prepare.commandId}:prepare:${yield* random.uuidV4()}`,
-            ),
-            threadId: recovered.prepare.threadId,
-            runId: recovered.prepare.runId,
-          })
-          .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
-      }
       if (recovered?.armedReviewId !== undefined) {
         yield* watchStageReview(recovered.runId, recovered.armedReviewId);
       }

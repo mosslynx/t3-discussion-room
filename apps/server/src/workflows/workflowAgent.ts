@@ -155,7 +155,7 @@ const STOP_PENDING_RETRY_TIMES = 20;
 export const settleTurn = Effect.fn("workflow.agent.settle")(function* (
   { agent: watch }: TurnWatch,
   options?: { readonly stopRetryEvery?: Duration.Duration | undefined },
-): Effect.fn.Return<TurnEnd, never, WorkflowAgents> {
+): Effect.fn.Return<TurnEnd | undefined, never, WorkflowAgents> {
   const agents = yield* WorkflowAgents;
   const { turn, startedAt } = watch;
   const threadOf = { threadId: turn.threadId, environment: turn.environment };
@@ -225,21 +225,19 @@ export const settleTurn = Effect.fn("workflow.agent.settle")(function* (
             reply: "",
           };
         }
-        if (raced.stop === "stopped" || raced.stop === "ended") {
+        if (raced.stop === "ended") {
           return {
             ending: "stopped" as const,
             detail: "Stopped after launch.",
             reply: "",
           };
         }
-        return {
-          ending: "failed" as const,
-          detail: text(raced.error),
-          reply: "",
-        };
+        // Without a real terminal result or `"ended"` confirmation, the turn may still be alive
+        // (even after `"stopped"` / `interrupt_requested`); keep the wait open for the next sweep.
+        return undefined;
       }),
     );
-    return { result: stopOutcome };
+    return stopOutcome === undefined ? undefined : { result: stopOutcome };
   }
   const resultOf = (quiet: number | undefined) =>
     agents
