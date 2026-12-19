@@ -32,6 +32,7 @@ import { DurableDeferred, WorkflowEngine } from "effect/workflow";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import {
   type ChatAttachment,
+  CommandId,
   DEFAULT_WORKFLOW_SKIPPED_RUNS_KEPT,
   DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
   DISCUSSION_WORKFLOW,
@@ -100,7 +101,7 @@ import {
   buildStageReviewServerQuestion,
   checkNewerImplementationRun,
   cleanupPendingStageReviewAttachments,
-  deleteStageReviewSnapshotRef,
+  deleteStageReviewSnapshotRefFromCandidates,
   freezeDiscussionStageReviewSnapshot,
   nowIsoTimestamp,
 } from "./discussionStageReview.ts";
@@ -2151,9 +2152,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       Effect.map((rows) =>
         rows.flatMap((row) => {
           const decoded = decodeStageReviewLaunchIntent(row.valueJson);
-          return Option.isSome(decoded)
-            ? [{ key: row.key, intent: decoded.value, rawValueJson: row.valueJson }]
-            : [];
+          return Option.isSome(decoded) ? [{ key: row.key, intent: decoded.value }] : [];
         }),
       ),
     );
@@ -2266,13 +2265,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           if (Option.isSome(decoded)) discussionProject = decoded.value.project;
         }
       }
-      const candidateCwds: Array<string> = [];
-      const addCandidateCwd = (candidate: string | null) => {
-        if (candidate !== null && !candidateCwds.includes(candidate)) {
-          candidateCwds.push(candidate);
-        }
-      };
-      addCandidateCwd(input.implCwd ?? null);
+      let validatedCwd: string | null = null;
       if (discussionProject !== undefined) {
         const validated = yield* Effect.result(
           validateDiscussionImplementationThread({
@@ -2281,19 +2274,16 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           }).pipe(provideDiscussionImplServices),
         );
         if (Result.isSuccess(validated)) {
-          addCandidateCwd(validated.success.cwd);
+          validatedCwd = validated.success.cwd;
         }
       }
       // Always include the discussion project's main repository as fallback when the
       // implementation thread or its worktree directory has already been deleted on disk.
-      addCandidateCwd(yield* resolveDiscussionProjectWorkspaceRoot(discussionProject));
-      for (const cleanupCwd of candidateCwds) {
-        const deleted = yield* deleteStageReviewSnapshotRef(cleanupCwd, refToClean).pipe(
-          provideDiscussionImplServices,
-          Effect.orElseSucceed(() => false),
-        );
-        if (deleted) break;
-      }
+      const projectWorkspaceRoot = yield* resolveDiscussionProjectWorkspaceRoot(discussionProject);
+      yield* deleteStageReviewSnapshotRefFromCandidates(
+        [input.implCwd, validatedCwd, projectWorkspaceRoot],
+        refToClean,
+      ).pipe(provideDiscussionImplServices, Effect.ignore);
     }
   });
   const recordStageReviewLocked = Effect.fn("WorkflowEngine.recordStageReviewLocked")(function* (
@@ -3475,257 +3465,301 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     stageReviewWatchers.set(key, fiber);
   });
   const recoverOrphanedStageReviewIntents = Effect.gen(function* () {
-    const deleteIntentIfUnchanged = (
-      targetRunId: string,
-      intentKeyToDelete: string,
-      expectedRawValueJson: string,
-    ) =>
-      discussionUpdates.withLock(
-        targetRunId,
-        Effect.gen(function* () {
-          if (activeLaunchIntents.has(intentKeyToDelete)) return;
-          const currentRaw = yield* keyValues
-            .get(intentKeyToDelete)
-            .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
-          if (currentRaw === expectedRawValueJson) {
-            yield* keyValues
-              .delete(intentKeyToDelete)
-              .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
-          }
-        }),
-      );
     const intents = yield* readLaunchIntents(DISCUSSION_STAGE_REVIEW_INTENT_KEY_PREFIX);
-    for (const { key, intent, rawValueJson } of intents) {
-      if (activeLaunchIntents.has(key)) continue;
+    for (const { key, intent } of intents) {
       if (Option.isNone(threadManagement)) continue;
-      // Re-verify deterministic derived identities before acting on any stored intent row.
-      const expectedKeyHash = yield* digest.digestHex(
-        Digest.sha256,
-        new TextEncoder().encode(`${intent.runId}\0${intent.idempotencyKey}`),
-      );
-      const expectedKey = `${DISCUSSION_STAGE_REVIEW_INTENT_KEY_PREFIX}${intent.runId}:${expectedKeyHash}`;
-      const expectedDerived = discussionImplementationDerivedIds(expectedKeyHash);
-      if (
-        key !== expectedKey ||
-        intent.expectedThreadId !== expectedDerived.threadId ||
-        intent.messageId !== expectedDerived.messageId ||
-        (intent.stageReviewId !== undefined &&
-          intent.stageReviewId !== expectedDerived.stageReviewId)
-      ) {
-        yield* deleteIntentIfUnchanged(intent.runId, key, rawValueJson);
-        continue;
-      }
-      // Refuse automatic recovery for legacy fingerprintless intents or any fingerprint mismatch
-      // against the persisted idempotency / baseline record so a conflicting retry can never
-      // hijack recovery for an earlier run with the same deterministic messageId.
-      if (intent.requestFingerprint === undefined) {
-        yield* deleteIntentIfUnchanged(intent.runId, key, rawValueJson);
-        continue;
-      }
-      const intentFingerprint = intent.requestFingerprint;
-      const idempotencyKeyForIntent = `${DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX}${intent.runId}:${expectedKeyHash}`;
-      const rawStoredFp = yield* keyValues
-        .get(idempotencyKeyForIntent)
-        .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
-      const storedFp = rawStoredFp === undefined ? undefined : decodeStoredFingerprint(rawStoredFp);
-      const baselineKeyForIntent = `${DISCUSSION_IMPL_BASELINE_KEY_PREFIX}${intent.runId}:${expectedKeyHash}`;
-      const rawBaselineForIntent = yield* keyValues
-        .get(baselineKeyForIntent)
-        .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
-      const baselineForIntent =
-        rawBaselineForIntent === undefined
-          ? undefined
-          : Option.getOrUndefined(decodeDiscussionImplLaunchBaseline(rawBaselineForIntent));
-      if (
-        storedFp === undefined ||
-        storedFp !== intentFingerprint ||
-        (baselineForIntent !== undefined &&
-          baselineForIntent.requestFingerprint !== intentFingerprint)
-      ) {
-        yield* deleteIntentIfUnchanged(intent.runId, key, rawValueJson);
-        continue;
-      }
-      const targetThreadId = intent.continueThreadId ?? intent.expectedThreadId;
-      const shellResult = yield* Effect.result(
-        threadManagement.value
-          .getThreadShell(targetThreadId)
-          .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
-      );
-      if (Result.isFailure(shellResult)) continue;
-      const shell = shellResult.success;
-      let matchedRun: { readonly id: RunId } | null = null;
-      if (shell !== null) {
-        const recordsResult = yield* Effect.result(
-          threadManagement.value
-            .getThreadRecords(targetThreadId, ["runs"])
-            .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
-        );
-        if (Result.isFailure(recordsResult)) continue;
-        matchedRun =
-          recordsResult.success.runs.find(
-            (run) => run.userMessageId === (intent.messageId as MessageId),
-          ) ?? null;
-      }
-      const armedReviewId = yield* discussionUpdates.withLock(
-        intent.runId,
+      // Serialize recovery with concurrent same-key `startDiscussionImplementation` calls under
+      // the exact same lock hierarchy (`discussionImplLaunches` -> `discussionUpdates`) so a
+      // stale scan can never delete an intent reused or created by an overlapping launch.
+      const recovered = yield* discussionImplLaunches.withLock(
+        `${intent.runId}\0${intent.idempotencyKey}`,
         Effect.gen(function* () {
-          if (activeLaunchIntents.has(key)) return undefined;
+          if (activeLaunchIntents.has(key)) return null;
           const currentRaw = yield* keyValues
             .get(key)
             .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
-          if (currentRaw !== rawValueJson) return undefined;
-          const row = yield* store.run(intent.runId);
-          if (matchedRun === null || row === undefined) {
-            yield* keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
-            return undefined;
+          if (currentRaw === undefined) return null;
+          const decodedCurrent = decodeStageReviewLaunchIntent(currentRaw);
+          if (Option.isNone(decodedCurrent)) {
+            yield* discussionUpdates.withLock(
+              intent.runId,
+              keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+            );
+            return null;
           }
-          const latestRawBaseline = yield* keyValues
+          const currentIntent = decodedCurrent.value;
+          // Re-verify deterministic derived identities before acting on any stored intent row.
+          const expectedKeyHash = yield* digest.digestHex(
+            Digest.sha256,
+            new TextEncoder().encode(`${currentIntent.runId}\0${currentIntent.idempotencyKey}`),
+          );
+          const expectedKey = `${DISCUSSION_STAGE_REVIEW_INTENT_KEY_PREFIX}${currentIntent.runId}:${expectedKeyHash}`;
+          const expectedDerived = discussionImplementationDerivedIds(expectedKeyHash);
+          if (
+            key !== expectedKey ||
+            currentIntent.expectedThreadId !== expectedDerived.threadId ||
+            currentIntent.messageId !== expectedDerived.messageId ||
+            (currentIntent.stageReviewId !== undefined &&
+              currentIntent.stageReviewId !== expectedDerived.stageReviewId)
+          ) {
+            yield* discussionUpdates.withLock(
+              currentIntent.runId,
+              keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+            );
+            return null;
+          }
+          // Refuse automatic recovery for legacy fingerprintless intents or any fingerprint
+          // mismatch against the persisted idempotency / baseline record so a conflicting retry
+          // can never hijack recovery for an earlier run with the same deterministic messageId.
+          if (currentIntent.requestFingerprint === undefined) {
+            yield* discussionUpdates.withLock(
+              currentIntent.runId,
+              keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+            );
+            return null;
+          }
+          const intentFingerprint = currentIntent.requestFingerprint;
+          const idempotencyKeyForIntent = `${DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX}${currentIntent.runId}:${expectedKeyHash}`;
+          const rawStoredFp = yield* keyValues
+            .get(idempotencyKeyForIntent)
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+          const storedFp =
+            rawStoredFp === undefined ? undefined : decodeStoredFingerprint(rawStoredFp);
+          const baselineKeyForIntent = `${DISCUSSION_IMPL_BASELINE_KEY_PREFIX}${currentIntent.runId}:${expectedKeyHash}`;
+          const rawBaselineForIntent = yield* keyValues
             .get(baselineKeyForIntent)
             .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
-          const latestBaseline =
-            latestRawBaseline === undefined
+          const baselineForIntent =
+            rawBaselineForIntent === undefined
               ? undefined
-              : Option.getOrUndefined(decodeDiscussionImplLaunchBaseline(latestRawBaseline));
-          const expectedExecutionId =
-            latestBaseline?.discussionExecutionId ?? intent.discussionExecutionId;
-          const expectedInitialImplStepSeq =
-            latestBaseline?.initialImplStepSeq ?? intent.initialImplStepSeq ?? 0;
-          const expectedContinueWasLinked =
-            latestBaseline?.continueWasLinked ??
-            intent.continueWasLinked ??
-            intent.continueThreadId !== undefined;
-          // Backfill durable baseline for upgraded fingerprinted intents BEFORE deleting the
-          // temporary intent so later same-key retries keep the original unlink/execution baseline.
-          if (latestBaseline === undefined) {
-            yield* keyValues
-              .set(
-                baselineKeyForIntent,
-                WorkflowStore.jsonText(
-                  encodeDiscussionImplLaunchBaseline({
+              : Option.getOrUndefined(decodeDiscussionImplLaunchBaseline(rawBaselineForIntent));
+          if (
+            storedFp === undefined ||
+            storedFp !== intentFingerprint ||
+            (baselineForIntent !== undefined &&
+              baselineForIntent.requestFingerprint !== intentFingerprint)
+          ) {
+            yield* discussionUpdates.withLock(
+              currentIntent.runId,
+              keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+            );
+            return null;
+          }
+          const targetThreadId = currentIntent.continueThreadId ?? currentIntent.expectedThreadId;
+          const shellResult = yield* Effect.result(
+            threadManagement.value
+              .getThreadShell(targetThreadId)
+              .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+          );
+          if (Result.isFailure(shellResult)) return null;
+          const shell = shellResult.success;
+          let matchedRun: {
+            readonly id: RunId;
+            readonly status: string;
+            readonly workspacePreparation?: unknown;
+          } | null = null;
+          if (shell !== null) {
+            const recordsResult = yield* Effect.result(
+              threadManagement.value
+                .getThreadRecords(targetThreadId, ["runs"])
+                .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+            );
+            if (Result.isFailure(recordsResult)) return null;
+            matchedRun =
+              recordsResult.success.runs.find(
+                (run) => run.userMessageId === (currentIntent.messageId as MessageId),
+              ) ?? null;
+          }
+          const outcome = yield* discussionUpdates.withLock(
+            currentIntent.runId,
+            Effect.gen(function* () {
+              if (activeLaunchIntents.has(key)) return null;
+              const row = yield* store.run(currentIntent.runId);
+              if (matchedRun === null || row === undefined) {
+                yield* keyValues
+                  .delete(key)
+                  .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+                return null;
+              }
+              const latestRawBaseline = yield* keyValues
+                .get(baselineKeyForIntent)
+                .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+              const latestBaseline =
+                latestRawBaseline === undefined
+                  ? undefined
+                  : Option.getOrUndefined(decodeDiscussionImplLaunchBaseline(latestRawBaseline));
+              const expectedExecutionId =
+                latestBaseline?.discussionExecutionId ?? currentIntent.discussionExecutionId;
+              const expectedInitialImplStepSeq =
+                latestBaseline?.initialImplStepSeq ?? currentIntent.initialImplStepSeq ?? 0;
+              const expectedContinueWasLinked =
+                latestBaseline?.continueWasLinked ??
+                currentIntent.continueWasLinked ??
+                currentIntent.continueThreadId !== undefined;
+              // Backfill durable baseline for upgraded fingerprinted intents BEFORE deleting the
+              // temporary intent so later same-key retries keep the original unlink/execution baseline.
+              if (latestBaseline === undefined) {
+                yield* keyValues
+                  .set(
+                    baselineKeyForIntent,
+                    WorkflowStore.jsonText(
+                      encodeDiscussionImplLaunchBaseline({
+                        discussionExecutionId: expectedExecutionId,
+                        initialImplStepSeq: expectedInitialImplStepSeq,
+                        continueWasLinked: expectedContinueWasLinked,
+                        requestFingerprint: intentFingerprint,
+                      }),
+                    ),
+                  )
+                  .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+              }
+              const executionId = yield* store.discussionExecutionId(currentIntent.runId);
+              if (
+                row.ended_at !== null ||
+                row.status === "paused" ||
+                isDiscussionArchived(toRun(row)) ||
+                executionId !== expectedExecutionId
+              ) {
+                yield* keyValues
+                  .delete(key)
+                  .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+                return null;
+              }
+              const steps = yield* store.steps(currentIntent.runId);
+              const existingLinks = resolveDiscussionImplementations(
+                steps
+                  .filter((step) => step.name.startsWith("impl-"))
+                  .map(({ name, status, result_json }) => ({
+                    name,
+                    status,
+                    result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
+                  })),
+              );
+              const unlinkedAfterStart = hasUnlinkForThreadSince(
+                steps,
+                targetThreadId,
+                expectedInitialImplStepSeq,
+              );
+              if (
+                unlinkedAfterStart ||
+                (currentIntent.continueThreadId !== undefined &&
+                  expectedContinueWasLinked &&
+                  !existingLinks.some((item) => item.threadId === currentIntent.continueThreadId))
+              ) {
+                yield* keyValues
+                  .delete(key)
+                  .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+                return null;
+              }
+              const now = yield* nowIsoTimestamp;
+              if (
+                !existingLinks.some(
+                  (item) => item.threadId === targetThreadId && item.turn === currentIntent.turn,
+                )
+              ) {
+                const nextSeq = nextDiscussionImplementationSeq(steps);
+                const recoveredLink: DiscussionImplementationLink = {
+                  threadId: targetThreadId,
+                  turn: currentIntent.turn,
+                  ...(currentIntent.label === undefined ? {} : { label: currentIntent.label }),
+                  ...(currentIntent.member === undefined ? {} : { member: currentIntent.member }),
+                  linkedAt: now,
+                };
+                yield* store.recordDiscussionChange(
+                  currentIntent.runId,
+                  discussionImplStep(nextSeq),
+                  recoveredLink,
+                );
+              }
+              const refreshedSteps = yield* store.steps(currentIntent.runId);
+              if (currentIntent.resolveStageReviewId !== undefined) {
+                const prior = stageReviewsOf(refreshedSteps).find(
+                  (item) => item.reviewId === currentIntent.resolveStageReviewId,
+                );
+                if (prior !== undefined && prior.status === "awaiting_confirmation") {
+                  yield* recordStageReviewLocked(currentIntent.runId, {
+                    ...prior,
+                    status: "completed",
+                    resolution: "continued",
+                    continuedByIdempotencyKey: currentIntent.idempotencyKey,
+                    updatedAt: now,
+                  });
+                }
+              }
+              let armed: string | undefined;
+              if (
+                currentIntent.stageReview !== undefined &&
+                currentIntent.stageReviewId !== undefined &&
+                shell !== null &&
+                shell.archivedAt === null
+              ) {
+                const postResolveReviews = stageReviewsOf(yield* store.steps(currentIntent.runId));
+                const existingReview = postResolveReviews.find(
+                  (item) => item.reviewId === currentIntent.stageReviewId,
+                );
+                const hasConflicting = postResolveReviews.some(
+                  (item) =>
+                    (item.status === "armed" || item.status === "reviewing") &&
+                    item.reviewId !== currentIntent.stageReviewId,
+                );
+                if (existingReview === undefined && !hasConflicting) {
+                  yield* recordStageReviewLocked(currentIntent.runId, {
+                    reviewId: currentIntent.stageReviewId,
+                    threadId: targetThreadId,
+                    implementationRunId: matchedRun.id,
+                    stage: currentIntent.stageReview.stage?.trim() || "Stage review",
+                    ...(currentIntent.stageReview.focus === undefined
+                      ? {}
+                      : { focus: currentIntent.stageReview.focus }),
+                    followUps:
+                      currentIntent.stageReview.followUps ??
+                      DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
                     discussionExecutionId: expectedExecutionId,
-                    initialImplStepSeq: expectedInitialImplStepSeq,
-                    continueWasLinked: expectedContinueWasLinked,
-                    requestFingerprint: intentFingerprint,
-                  }),
-                ),
-              )
-              .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
-          }
-          const executionId = yield* store.discussionExecutionId(intent.runId);
-          if (
-            row.ended_at !== null ||
-            row.status === "paused" ||
-            isDiscussionArchived(toRun(row)) ||
-            executionId !== expectedExecutionId
-          ) {
-            yield* keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
-            return undefined;
-          }
-          const steps = yield* store.steps(intent.runId);
-          const existingLinks = resolveDiscussionImplementations(
-            steps
-              .filter((step) => step.name.startsWith("impl-"))
-              .map(({ name, status, result_json }) => ({
-                name,
-                status,
-                result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
-              })),
+                    status: "armed",
+                    createdAt: now,
+                    updatedAt: now,
+                  });
+                  armed = currentIntent.stageReviewId;
+                } else if (
+                  existingReview !== undefined &&
+                  (existingReview.status === "armed" || existingReview.status === "reviewing")
+                ) {
+                  armed = existingReview.reviewId;
+                }
+              }
+              yield* keyValues
+                .delete(key)
+                .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+              return {
+                runId: currentIntent.runId,
+                armedReviewId: armed,
+                prepare:
+                  matchedRun.status === "preparing" && matchedRun.workspacePreparation !== undefined
+                    ? {
+                        commandId: expectedDerived.commandId,
+                        threadId: targetThreadId,
+                        runId: matchedRun.id,
+                      }
+                    : undefined,
+              };
+            }),
           );
-          const unlinkedAfterStart = hasUnlinkForThreadSince(
-            steps,
-            targetThreadId,
-            expectedInitialImplStepSeq,
-          );
-          if (
-            unlinkedAfterStart ||
-            (intent.continueThreadId !== undefined &&
-              expectedContinueWasLinked &&
-              !existingLinks.some((item) => item.threadId === intent.continueThreadId))
-          ) {
-            yield* keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
-            return undefined;
-          }
-          const now = yield* nowIsoTimestamp;
-          if (
-            !existingLinks.some(
-              (item) => item.threadId === targetThreadId && item.turn === intent.turn,
-            )
-          ) {
-            const nextSeq = nextDiscussionImplementationSeq(steps);
-            const recoveredLink: DiscussionImplementationLink = {
-              threadId: targetThreadId,
-              turn: intent.turn,
-              ...(intent.label === undefined ? {} : { label: intent.label }),
-              ...(intent.member === undefined ? {} : { member: intent.member }),
-              linkedAt: now,
-            };
-            yield* store.recordDiscussionChange(
-              intent.runId,
-              discussionImplStep(nextSeq),
-              recoveredLink,
-            );
-          }
-          const refreshedSteps = yield* store.steps(intent.runId);
-          if (intent.resolveStageReviewId !== undefined) {
-            const prior = stageReviewsOf(refreshedSteps).find(
-              (item) => item.reviewId === intent.resolveStageReviewId,
-            );
-            if (prior !== undefined && prior.status === "awaiting_confirmation") {
-              yield* recordStageReviewLocked(intent.runId, {
-                ...prior,
-                status: "completed",
-                resolution: "continued",
-                continuedByIdempotencyKey: intent.idempotencyKey,
-                updatedAt: now,
-              });
-            }
-          }
-          let armed: string | undefined;
-          if (
-            intent.stageReview !== undefined &&
-            intent.stageReviewId !== undefined &&
-            shell !== null &&
-            shell.archivedAt === null
-          ) {
-            const postResolveReviews = stageReviewsOf(yield* store.steps(intent.runId));
-            const existingReview = postResolveReviews.find(
-              (item) => item.reviewId === intent.stageReviewId,
-            );
-            const hasConflicting = postResolveReviews.some(
-              (item) =>
-                (item.status === "armed" || item.status === "reviewing") &&
-                item.reviewId !== intent.stageReviewId,
-            );
-            if (existingReview === undefined && !hasConflicting) {
-              yield* recordStageReviewLocked(intent.runId, {
-                reviewId: intent.stageReviewId,
-                threadId: targetThreadId,
-                implementationRunId: matchedRun.id,
-                stage: intent.stageReview.stage?.trim() || "Stage review",
-                ...(intent.stageReview.focus === undefined
-                  ? {}
-                  : { focus: intent.stageReview.focus }),
-                followUps:
-                  intent.stageReview.followUps ?? DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
-                discussionExecutionId: intent.discussionExecutionId,
-                status: "armed",
-                createdAt: now,
-                updatedAt: now,
-              });
-              armed = intent.stageReviewId;
-            } else if (
-              existingReview !== undefined &&
-              (existingReview.status === "armed" || existingReview.status === "reviewing")
-            ) {
-              armed = existingReview.reviewId;
-            }
-          }
-          yield* keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
-          return armed;
+          return outcome;
         }),
       );
-      if (armedReviewId !== undefined) {
-        yield* watchStageReview(intent.runId, armedReviewId);
+      if (recovered?.prepare !== undefined && Option.isSome(threadLaunch)) {
+        yield* threadLaunch.value
+          .prepareRun({
+            commandId: CommandId.make(
+              `${recovered.prepare.commandId}:prepare:${yield* random.uuidV4()}`,
+            ),
+            threadId: recovered.prepare.threadId,
+            runId: recovered.prepare.runId,
+          })
+          .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+      }
+      if (recovered?.armedReviewId !== undefined) {
+        yield* watchStageReview(recovered.runId, recovered.armedReviewId);
       }
     }
   });

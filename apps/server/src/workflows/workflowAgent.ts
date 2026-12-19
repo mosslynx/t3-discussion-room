@@ -164,7 +164,9 @@ export const settleTurn = Effect.fn("workflow.agent.settle")(function* (
     const stopOutcome = yield* Effect.scoped(
       Effect.gen(function* () {
         const stopDone = yield* Deferred.make<"stopped" | "ended" | "failed">();
-        const stopSucceeded = yield* Deferred.make<"stopped" | "ended">();
+        // Only `"ended"` proves the provider turn is already terminal; `"stopped"` means the
+        // interrupt request was accepted while the live run may still take time to settle.
+        const stopEnded = yield* Deferred.make<"ended">();
         yield* Effect.forkScoped(
           agents.interrupt({ ...threadOf, turnId: turn.turnId }).pipe(
             Effect.retry({
@@ -177,9 +179,7 @@ export const settleTurn = Effect.fn("workflow.agent.settle")(function* (
               onFailure: () => "failed" as const,
             }),
             Effect.tap((outcome) =>
-              outcome === "stopped" || outcome === "ended"
-                ? Deferred.succeed(stopSucceeded, outcome)
-                : Effect.void,
+              outcome === "ended" ? Deferred.succeed(stopEnded, outcome) : Effect.void,
             ),
             Effect.flatMap((outcome) => Deferred.succeed(stopDone, outcome)),
           ),
@@ -205,14 +205,12 @@ export const settleTurn = Effect.fn("workflow.agent.settle")(function* (
           );
         const raced = yield* Effect.raceFirst(
           resultTask,
-          Deferred.await(stopSucceeded).pipe(
-            Effect.map((stop) => ({ kind: "stop_succeeded" as const, stop })),
-          ),
+          Deferred.await(stopEnded).pipe(Effect.map(() => ({ kind: "stop_ended" as const }))),
         );
         if (raced.kind === "result") {
           return raced.result;
         }
-        if (raced.kind === "stop_succeeded") {
+        if (raced.kind === "stop_ended") {
           const read = yield* agents
             .result(turn, {
               quiet: watch.quietMs === undefined ? undefined : Duration.millis(watch.quietMs),
@@ -478,9 +476,10 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
             })
           : Effect.undefined;
 
-      // On crash recovery before `journaled("start")` commits, reattach to an already-persisted
-      // deterministic turn rather than failing liveness checks and orphaning the live run.
-      const existingTurn = chatTurn ? yield* Effect.orDie(lookupExistingTurn()) : undefined;
+      // On crash/resume recovery before `journaled("start")` commits, reattach to any
+      // already-persisted deterministic turn (and schedule unstarted preparation) before running
+      // liveness checks or launching anew.
+      const existingTurn = yield* Effect.orDie(lookupExistingTurn());
       if (existingTurn !== undefined) {
         return existingTurn;
       }

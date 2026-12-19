@@ -9,6 +9,7 @@ import {
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
   finalAssistantTextForRun,
@@ -218,6 +219,15 @@ const make = Effect.gen(function* () {
         );
       const existing = records.runs.find((run) => run.userMessageId === MessageId.make(id));
       if (existing === undefined) return undefined;
+      if (existing.status === "preparing" && existing.workspacePreparation !== undefined) {
+        yield* launches
+          .prepareRun({
+            commandId: CommandId.make(`${id}:prepare:${yield* randomUuidV4}`),
+            threadId: targetThreadId,
+            runId: existing.id,
+          })
+          .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+      }
       return { threadId: targetThreadId, turnId: existing.id };
     }),
     start: Effect.fn("WorkflowAgentThreads.start")(function* (input) {

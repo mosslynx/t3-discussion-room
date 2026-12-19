@@ -286,6 +286,27 @@ export const deleteStageReviewSnapshotRef = Effect.fn("DiscussionStageReview.del
   },
 );
 
+export const deleteStageReviewSnapshotRefFromCandidates = Effect.fn(
+  "DiscussionStageReview.deleteSnapshotRefFromCandidates",
+)(function* (
+  candidateCwds: ReadonlyArray<string | null | undefined>,
+  snapshotRef: string,
+): Effect.fn.Return<boolean> {
+  const uniqueCwds: Array<string> = [];
+  for (const candidate of candidateCwds) {
+    if (candidate != null && !uniqueCwds.includes(candidate)) {
+      uniqueCwds.push(candidate);
+    }
+  }
+  for (const cwd of uniqueCwds) {
+    const deleted = yield* deleteStageReviewSnapshotRef(cwd, snapshotRef).pipe(
+      Effect.orElseSucceed(() => false),
+    );
+    if (deleted) return true;
+  }
+  return false;
+});
+
 export type NewerImplementationRunCheck = "none" | "newer" | "thread_gone" | "transient_error";
 
 function collectAnchorCohortRunIds(
@@ -495,7 +516,7 @@ export const freezeDiscussionStageReviewSnapshot = Effect.fn(
       reason: validated.failure.reason,
     };
   }
-  const { thread: implThread, cwd: implCwd } = validated.success;
+  const { thread: implThread, project: implProject, cwd: implCwd } = validated.success;
   if (implThread.archivedAt !== null || implThread.deletedAt !== null) {
     return {
       ok: false,
@@ -784,7 +805,10 @@ export const freezeDiscussionStageReviewSnapshot = Effect.fn(
           yield* cleanupPendingStageReviewAttachments(createdAttachments);
         }
         if (createdRefToClean !== null) {
-          yield* deleteStageReviewSnapshotRef(implCwd, createdRefToClean);
+          yield* deleteStageReviewSnapshotRefFromCandidates(
+            [implCwd, implProject?.workspaceRoot],
+            createdRefToClean,
+          );
         }
       }),
     ),
