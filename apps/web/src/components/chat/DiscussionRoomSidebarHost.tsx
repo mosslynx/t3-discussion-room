@@ -5,19 +5,18 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import {
-  DISCUSSION_WORKFLOW,
-  ProjectId,
   isDiscussionArchived,
   resolveDiscussionRoster,
   resolveDiscussionSummaryModel,
   type EnvironmentId,
   type ModelSelection,
+  type ProjectId,
   type ProviderInstanceId,
   type ThreadId,
 } from "@t3tools/contracts";
 import { useRouter } from "@tanstack/react-router";
 import { useGT, useMessages } from "gt-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import type { NewThreadHandler } from "../../hooks/useHandleNewThread";
@@ -31,7 +30,7 @@ import {
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { buildThreadRouteParams } from "../../threadRoutes";
+import { buildThreadRouteParams, isThreadRoutePathname } from "../../threadRoutes";
 import {
   formatDiscussionSidebarKey,
   useClaimDiscussionSidebarSlot,
@@ -41,15 +40,18 @@ import { useSidebarMobile } from "../ui/sidebar";
 import { toastManager } from "../ui/toast";
 import {
   collectDiscussionPublicTurns,
-  discussionRunProjectId,
   discussionTimeline,
+  isDiscussionRoomDetailValidForThread,
   resolveDiscussionLinkableImplementations,
   resolveDiscussionPublicTitle,
+  selectDiscussionRoomSearchParam,
   type DiscussionJumpTarget,
   type DiscussionLinkableImplementation,
 } from "./discussion.logic";
 import {
   clearStagedDiscussionReview,
+  forgetRememberedDiscussionImplementationSource,
+  readRememberedDiscussionImplementationSource,
   rememberDiscussionImplementationSource,
   stageDiscussionAudience,
   stageDiscussionReviewAndOpen,
@@ -70,6 +72,7 @@ export interface DiscussionRoomSidebarHostProps {
   readonly hasWorkingTreeChanges: boolean;
   readonly handleNewThread: NewThreadHandler;
   readonly onOpenProviderSetup?: ((instanceId: ProviderInstanceId) => void) | undefined;
+  readonly onInvalidDiscussionRoom?: ((runId: string) => void) | undefined;
 }
 
 export function DiscussionRoomSidebarHost(props: DiscussionRoomSidebarHostProps) {
@@ -85,6 +88,7 @@ export function DiscussionRoomSidebarHost(props: DiscussionRoomSidebarHostProps)
     hasWorkingTreeChanges,
     handleNewThread,
     onOpenProviderSetup,
+    onInvalidDiscussionRoom,
   } = props;
   const gt = useGT();
   const m = useMessages();
@@ -100,30 +104,74 @@ export function DiscussionRoomSidebarHost(props: DiscussionRoomSidebarHostProps)
     serverEnvironment.workflowRun({ environmentId, input: { runId } }),
   );
   const data = detail.data;
-  const detailProjectId = data
-    ? (discussionRunProjectId(data.run) ??
-      (data.discussion?.project &&
-      !data.discussion.project.includes("/") &&
-      !data.discussion.project.includes("\\")
-        ? ProjectId.make(data.discussion.project)
-        : null))
-    : null;
-  const isValidDiscussion =
-    data !== null &&
-    data.run.workflow === DISCUSSION_WORKFLOW &&
-    data.discussion !== undefined &&
-    (detailProjectId === null || detailProjectId === projectId);
-  const isMissingOrInvalid = detail.error !== null || (detail.isSuccess && !isValidDiscussion);
-  const isLoading = !data && !isMissingOrInvalid;
-  const shouldClaimSlot = !isMissingOrInvalid && (isValidDiscussion || isLoading);
+  const { validDiscussion: isValidDiscussion, linkedThread: isThreadLinkedInDetail } =
+    isDiscussionRoomDetailValidForThread({
+      detail: data,
+      projectId,
+      activeThreadId,
+    });
+  const rememberedSource = readRememberedDiscussionImplementationSource(
+    environmentId,
+    activeThreadId,
+  );
+  const isRememberedMatch =
+    rememberedSource !== null &&
+    rememberedSource.environmentId === environmentId &&
+    rememberedSource.projectId === projectId &&
+    rememberedSource.runId === runId;
+  const isWaitingForFreshLink =
+    isValidDiscussion && !isThreadLinkedInDetail && isRememberedMatch && detail.isPending;
+  const isMissingOrInvalid =
+    (detail.error !== null && !detail.isPending) ||
+    (detail.isSuccess &&
+      (!isValidDiscussion || (!isThreadLinkedInDetail && !isWaitingForFreshLink)));
+  const isLoading = (!data || isWaitingForFreshLink) && !isMissingOrInvalid;
+  const shouldClaimSlot =
+    !isMissingOrInvalid && ((isValidDiscussion && isThreadLinkedInDetail) || isLoading);
   const currentDiscussionKey = shouldClaimSlot
     ? formatDiscussionSidebarKey(environmentId, runId)
     : null;
   useClaimDiscussionSidebarSlot(currentDiscussionKey);
 
+  const cleanedInvalidRouteKeyRef = useRef<string | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- strips stale or unlinked ?discussionRoom= from the active thread URL once workflowRun detail settles
+  useEffect(() => {
+    if (!isMissingOrInvalid) {
+      cleanedInvalidRouteKeyRef.current = null;
+      return;
+    }
+    const routeKey = `${environmentId}\0${activeThreadId}\0${runId}`;
+    if (cleanedInvalidRouteKeyRef.current === routeKey) return;
+    cleanedInvalidRouteKeyRef.current = routeKey;
+    forgetRememberedDiscussionImplementationSource(environmentId, activeThreadId, runId);
+    discussionSidebarSlot?.setPeekedDiscussionKey(null);
+    onInvalidDiscussionRoom?.(runId);
+    const targetRef = scopeThreadRef(environmentId, activeThreadId);
+    if (
+      !isThreadRoutePathname(router.state.location.pathname, targetRef) ||
+      selectDiscussionRoomSearchParam(router.state.location) !== runId
+    ) {
+      return;
+    }
+    void router.navigate({
+      to: "/$environmentId/$threadId",
+      params: buildThreadRouteParams(targetRef),
+      search: {},
+      replace: true,
+    });
+  }, [
+    activeThreadId,
+    discussionSidebarSlot,
+    environmentId,
+    isMissingOrInvalid,
+    onInvalidDiscussionRoom,
+    router,
+    runId,
+  ]);
+
   const implementationThreadsById = useDiscussionImplementationShells(
     environmentId,
-    isValidDiscussion ? data.steps : undefined,
+    isValidDiscussion && data !== null ? data.steps : undefined,
     activeThreadId,
   );
 
@@ -131,7 +179,7 @@ export function DiscussionRoomSidebarHost(props: DiscussionRoomSidebarHostProps)
     return null;
   }
 
-  const input = isValidDiscussion ? data.discussion! : null;
+  const input = isValidDiscussion && data !== null ? (data.discussion ?? null) : null;
   const roster = input && data ? resolveDiscussionRoster(input.participants, data.steps) : null;
   const members = roster?.participants ?? [];
   const removedMembers = roster?.removedMembers ?? [];
@@ -171,7 +219,7 @@ export function DiscussionRoomSidebarHost(props: DiscussionRoomSidebarHostProps)
       ? resolveDiscussionSummaryModel(input.summaryModel, data.steps).summaryModel
       : null;
   const linkableImplementations = resolveDiscussionLinkableImplementations({
-    steps: isValidDiscussion ? data.steps : [],
+    steps: isValidDiscussion && data !== null ? data.steps : [],
     threadsById: implementationThreadsById,
   });
   const ended = data !== null && data.run.endedAt !== null;

@@ -1,6 +1,8 @@
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
+  ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+  ProviderDriverKind,
   isProviderNativeSubagentThread,
   type OrchestrationV2DomainEvent,
   type ProviderThreadId,
@@ -11,6 +13,7 @@ import {
   isOrchestrationV2WorkActive,
   ThreadId,
 } from "@t3tools/contracts";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -61,6 +64,7 @@ export class ProviderRuntimeRecoveryError extends Schema.TaggedError<ProviderRun
 const isProviderRuntimeRecoveryError = Schema.is(ProviderRuntimeRecoveryError);
 
 const MAX_RESENDS = 3;
+const WORKSPACE_PREPARATION_INPUT = "Preparing workspace";
 
 export interface ProviderRuntimeRecoverySummary {
   readonly terminalizedRuns: number;
@@ -694,6 +698,14 @@ export const make = Effect.gen(function* () {
         });
       }
       for (const run of runs) {
+        // An unstarted preparing worktree run must fail with the retryable workspace-preparation
+        // error code so restart recovery preserves missing-worktree isolation and allows retry.
+        const failedWorktreePrep =
+          run.status === "preparing" &&
+          run.startedAt === null &&
+          run.workspacePreparation?.type === "worktree";
+        const terminalStatus = failedWorktreePrep ? ("failed" as const) : ("cancelled" as const);
+        const worktreePrepDetail = `Worktree preparation was interrupted because the server ${trigger === "startup" ? "restarted" : "shut down"} before the worktree was ready.`;
         events.push({
           id: yield* allocateEventId(),
           type: "run.updated",
@@ -701,7 +713,7 @@ export const make = Effect.gen(function* () {
           runId: run.id,
           providerInstanceId: run.providerInstanceId,
           occurredAt: now,
-          payload: { ...run, status: "cancelled", queuePosition: null, completedAt: now },
+          payload: { ...run, status: terminalStatus, queuePosition: null, completedAt: now },
         });
         for (const attempt of projection.attempts.filter(
           (candidate) =>
@@ -716,7 +728,7 @@ export const make = Effect.gen(function* () {
             nodeId: attempt.rootNodeId,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...attempt, status: "cancelled", completedAt: now },
+            payload: { ...attempt, status: terminalStatus, completedAt: now },
           });
         }
         for (const node of projection.nodes.filter(
@@ -736,7 +748,7 @@ export const make = Effect.gen(function* () {
             nodeId: node.id,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...node, status: "cancelled", completedAt: now },
+            payload: { ...node, status: terminalStatus, completedAt: now },
           });
         }
         for (const providerTurn of projection.providerTurns.filter(
@@ -806,8 +818,63 @@ export const make = Effect.gen(function* () {
             ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: cancelledItem(item, now),
+            payload:
+              failedWorktreePrep &&
+              item.type === "command_execution" &&
+              item.input === WORKSPACE_PREPARATION_INPUT
+                ? {
+                    ...item,
+                    status: "failed" as const,
+                    title: "Workspace preparation failed",
+                    output: worktreePrepDetail,
+                    exitCode: 1,
+                    completedAt: now,
+                    updatedAt: now,
+                  }
+                : cancelledItem(item, now),
           });
+        }
+        if (failedWorktreePrep) {
+          const providerThread = projection.providerThreads.find(
+            (candidate) => candidate.id === run.providerThreadId,
+          );
+          events.push({
+            id: yield* allocateEventId(),
+            type: "turn-item.updated",
+            threadId: projection.thread.id,
+            runId: run.id,
+            ...(run.rootNodeId === null ? {} : { nodeId: run.rootNodeId }),
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: now,
+            payload: {
+              id: ids.derive.turnItemFromProviderItem({
+                driver: providerThread?.driver ?? ProviderDriverKind.make("codex"),
+                nativeItemId: `workspace-preparation-failure:${run.id}`,
+              }),
+              threadId: projection.thread.id,
+              runId: run.id,
+              nodeId: run.rootNodeId,
+              providerThreadId: run.providerThreadId,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              // EventSink allocates the real position, after the run's existing items.
+              ordinal: 0,
+              status: "failed",
+              title: "Workspace preparation failed",
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              type: "error",
+              failure: makeProviderFailure({
+                message: worktreePrepDetail,
+                class: "validation_error",
+                code: ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+                retryable: false,
+              }),
+            },
+          });
+          continue;
         }
         // Queued runs and unsent resumes leave no visible turn behind, so there is nothing to explain.
         if (run.status === "queued" || unsentResumeRunIds.includes(run.id)) continue;

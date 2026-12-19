@@ -82,6 +82,7 @@ import {
   discussionOutlineTurns,
   discussionPublicBackground,
   discussionRunningScopes,
+  resolveDiscussionImplementationInheritanceMode,
   type DiscussionActiveMemberSummary,
   type DiscussionJumpTarget,
   type DiscussionLinkableImplementation,
@@ -373,6 +374,189 @@ function AddMemberAction({
         </SharedTooltipTrigger>
       }
     />
+  );
+}
+
+function DiscussionImplementationRow({
+  environmentId,
+  item,
+  isActiveImplementation,
+  isEnded,
+  canUpdateDiscussion,
+  onOpenImplementationThread,
+  onOpenImplementationInAllThreads,
+  onReviewImplementationThread,
+  onCloseMobile,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly item: DiscussionLinkableImplementation;
+  readonly isActiveImplementation: boolean;
+  readonly isEnded: boolean | undefined;
+  readonly canUpdateDiscussion: boolean;
+  readonly onOpenImplementationThread: ((threadId: ThreadId) => void) | undefined;
+  readonly onOpenImplementationInAllThreads: ((threadId: ThreadId) => void) | undefined;
+  readonly onReviewImplementationThread:
+    | ((item: DiscussionLinkableImplementation) => void)
+    | undefined;
+  readonly onCloseMobile: (() => void) | undefined;
+}) {
+  const gt = useGT();
+  const shouldObserveForkTransfer =
+    item.status !== "unavailable" && item.link.inheritedFrom?.mode === "native_fork";
+  const projection =
+    useQuietThreadProjection(
+      shouldObserveForkTransfer ? scopeThreadRef(environmentId, item.link.threadId) : null,
+    )?.projection ?? null;
+  const resolvedInheritanceMode = resolveDiscussionImplementationInheritanceMode({
+    inheritedFrom: item.link.inheritedFrom,
+    threadId: item.link.threadId,
+    contextTransfers: projection?.contextTransfers,
+  });
+  const label = item.link.label?.trim() || item.thread?.title.trim() || gt`Implementation`;
+  const branch = item.thread?.branch?.trim() || null;
+  const statusText =
+    item.status === "needs_approval"
+      ? gt`Needs approval`
+      : item.status === "implementing"
+        ? gt`Implementing…`
+        : item.status === "failed"
+          ? gt`Failed`
+          : item.status === "unavailable"
+            ? gt`Unavailable`
+            : gt`Ready`;
+  const subtitle = [
+    statusText,
+    branch ?? (item.thread && item.thread.worktreePath === null ? gt`Current workspace` : null),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const inheritanceBadge =
+    resolvedInheritanceMode === "native_fork"
+      ? gt({ context: "discussion implementation inheritance badge" })`Fork`
+      : resolvedInheritanceMode === "portable_context"
+        ? gt({
+            context: "discussion implementation inheritance badge",
+          })`Summary`
+        : null;
+  const canOpen = item.status !== "unavailable" && onOpenImplementationThread !== undefined;
+  const canReview =
+    item.canReview &&
+    (item.status === "ready" || item.status === "failed") &&
+    onReviewImplementationThread !== undefined &&
+    (isEnded !== true || canUpdateDiscussion);
+
+  return (
+    <li className="flex min-w-0 items-center gap-0.5 rounded-lg">
+      {canOpen ? (
+        <ThreadDetailsControl
+          part="row"
+          multiline
+          tone={isActiveImplementation ? "primary" : "default"}
+          aria-current={isActiveImplementation ? "true" : undefined}
+          className="min-w-0 flex-1"
+          onClick={() => {
+            onOpenImplementationThread?.(item.link.threadId);
+            onCloseMobile?.();
+          }}
+        >
+          <span
+            className={cn(
+              "mt-1 size-2 shrink-0 rounded-full",
+              item.status === "needs_approval"
+                ? "bg-warning"
+                : item.status === "implementing"
+                  ? "bg-info"
+                  : item.status === "failed"
+                    ? "bg-destructive"
+                    : "bg-success",
+            )}
+            aria-hidden="true"
+          />
+          <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
+            <span
+              className="w-full min-w-0 truncate font-medium leading-4 text-foreground/85"
+              dir="auto"
+            >
+              {label}
+            </span>
+            <span className="flex w-full min-w-0 items-center gap-1 text-2xs font-normal leading-3.5 text-muted-foreground">
+              <span className="min-w-0 truncate">{subtitle}</span>
+              {inheritanceBadge ? (
+                <span className="shrink-0 rounded bg-muted/70 px-1 py-px text-3xs font-normal text-muted-foreground">
+                  {inheritanceBadge}
+                </span>
+              ) : null}
+            </span>
+          </span>
+        </ThreadDetailsControl>
+      ) : (
+        <div className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-xs">
+          <span
+            className="size-2 shrink-0 rounded-full bg-muted-foreground/45"
+            aria-hidden="true"
+          />
+          <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
+            <span
+              className="w-full min-w-0 truncate font-medium leading-4 text-muted-foreground"
+              dir="auto"
+            >
+              {label}
+            </span>
+            <span className="flex w-full min-w-0 items-center gap-1 text-2xs font-normal leading-3.5 text-muted-foreground/80">
+              <span className="min-w-0 truncate">{subtitle}</span>
+              {inheritanceBadge ? (
+                <span className="shrink-0 rounded bg-muted/70 px-1 py-px text-3xs font-normal text-muted-foreground">
+                  {inheritanceBadge}
+                </span>
+              ) : null}
+            </span>
+          </span>
+        </div>
+      )}
+      {canReview || canOpen ? (
+        <div className="flex shrink-0 items-center gap-0.5 pe-1">
+          {canReview ? (
+            <Button
+              size="micro"
+              variant="ghost-muted"
+              onClick={() => {
+                onReviewImplementationThread?.(item);
+                onCloseMobile?.();
+              }}
+            >
+              {isEnded === true ? (
+                <T>Reopen & review</T>
+              ) : (
+                <T context="verb, stages implementation review in discussion">Review</T>
+              )}
+            </Button>
+          ) : null}
+          {canOpen ? (
+            <SharedTooltipTrigger
+              render={
+                <ThreadDetailsControl
+                  size="icon-xs"
+                  variant="ghost"
+                  part="icon"
+                  tone="muted"
+                  aria-label={gt`Open ${{ label }} in all threads`}
+                  onClick={() => {
+                    (onOpenImplementationInAllThreads ?? onOpenImplementationThread)?.(
+                      item.link.threadId,
+                    );
+                    onCloseMobile?.();
+                  }}
+                />
+              }
+              label={gt`Open in all threads`}
+              side="right"
+            >
+              <ArrowUpRightIcon className="size-3.5" aria-hidden />
+            </SharedTooltipTrigger>
+          ) : null}
+        </div>
+      ) : null}
+    </li>
   );
 }
 
@@ -1815,169 +1999,22 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                       aria-label={gt`Linked implementation threads`}
                       className="m-0 flex list-none flex-col gap-0.5 p-0"
                     >
-                      {props.implementations.toReversed().map((item) => {
-                        const label =
-                          item.link.label?.trim() ||
-                          item.thread?.title.trim() ||
-                          gt`Implementation`;
-                        const branch = item.thread?.branch?.trim() || null;
-                        const statusText =
-                          item.status === "needs_approval"
-                            ? gt`Needs approval`
-                            : item.status === "implementing"
-                              ? gt`Implementing…`
-                              : item.status === "failed"
-                                ? gt`Failed`
-                                : item.status === "unavailable"
-                                  ? gt`Unavailable`
-                                  : gt`Ready`;
-                        const subtitle = [
-                          statusText,
-                          branch ??
-                            (item.thread && item.thread.worktreePath === null
-                              ? gt`Current workspace`
-                              : null),
-                        ]
-                          .filter(Boolean)
-                          .join(" · ");
-                        const inheritanceBadge =
-                          item.link.inheritedFrom?.mode === "native_fork"
-                            ? gt({ context: "discussion implementation inheritance badge" })`Fork`
-                            : item.link.inheritedFrom?.mode === "portable_context"
-                              ? gt({
-                                  context: "discussion implementation inheritance badge",
-                                })`Summary`
-                              : null;
-                        const isActiveImplementation =
-                          props.activeImplementationThreadId === item.link.threadId;
-                        const canOpen =
-                          item.status !== "unavailable" &&
-                          props.onOpenImplementationThread !== undefined;
-                        const canReview =
-                          item.canReview &&
-                          (item.status === "ready" || item.status === "failed") &&
-                          props.onReviewImplementationThread !== undefined &&
-                          (props.isEnded !== true || canUpdateDiscussion);
-                        return (
-                          <li
-                            key={item.link.threadId}
-                            className="flex min-w-0 items-center gap-0.5 rounded-lg"
-                          >
-                            {canOpen ? (
-                              <ThreadDetailsControl
-                                part="row"
-                                multiline
-                                tone={isActiveImplementation ? "primary" : "default"}
-                                aria-current={isActiveImplementation ? "true" : undefined}
-                                className="min-w-0 flex-1"
-                                onClick={() => {
-                                  props.onOpenImplementationThread?.(item.link.threadId);
-                                  props.onCloseMobile?.();
-                                }}
-                              >
-                                <span
-                                  className={cn(
-                                    "mt-1 size-2 shrink-0 rounded-full",
-                                    item.status === "needs_approval"
-                                      ? "bg-warning"
-                                      : item.status === "implementing"
-                                        ? "bg-info"
-                                        : item.status === "failed"
-                                          ? "bg-destructive"
-                                          : "bg-success",
-                                  )}
-                                  aria-hidden="true"
-                                />
-                                <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
-                                  <span
-                                    className="w-full min-w-0 truncate font-medium leading-4 text-foreground/85"
-                                    dir="auto"
-                                  >
-                                    {label}
-                                  </span>
-                                  <span className="flex w-full min-w-0 items-center gap-1 text-2xs font-normal leading-3.5 text-muted-foreground">
-                                    <span className="min-w-0 truncate">{subtitle}</span>
-                                    {inheritanceBadge ? (
-                                      <span className="shrink-0 rounded bg-muted/70 px-1 py-px text-3xs font-normal text-muted-foreground">
-                                        {inheritanceBadge}
-                                      </span>
-                                    ) : null}
-                                  </span>
-                                </span>
-                              </ThreadDetailsControl>
-                            ) : (
-                              <div className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-xs">
-                                <span
-                                  className="size-2 shrink-0 rounded-full bg-muted-foreground/45"
-                                  aria-hidden="true"
-                                />
-                                <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
-                                  <span
-                                    className="w-full min-w-0 truncate font-medium leading-4 text-muted-foreground"
-                                    dir="auto"
-                                  >
-                                    {label}
-                                  </span>
-                                  <span className="flex w-full min-w-0 items-center gap-1 text-2xs font-normal leading-3.5 text-muted-foreground/80">
-                                    <span className="min-w-0 truncate">{subtitle}</span>
-                                    {inheritanceBadge ? (
-                                      <span className="shrink-0 rounded bg-muted/70 px-1 py-px text-3xs font-normal text-muted-foreground">
-                                        {inheritanceBadge}
-                                      </span>
-                                    ) : null}
-                                  </span>
-                                </span>
-                              </div>
-                            )}
-                            {canReview || canOpen ? (
-                              <div className="flex shrink-0 items-center gap-0.5 pe-1">
-                                {canReview ? (
-                                  <Button
-                                    size="micro"
-                                    variant="ghost-muted"
-                                    onClick={() => {
-                                      props.onReviewImplementationThread?.(item);
-                                      props.onCloseMobile?.();
-                                    }}
-                                  >
-                                    {props.isEnded === true ? (
-                                      <T>Reopen & review</T>
-                                    ) : (
-                                      <T context="verb, stages implementation review in discussion">
-                                        Review
-                                      </T>
-                                    )}
-                                  </Button>
-                                ) : null}
-                                {canOpen ? (
-                                  <SharedTooltipTrigger
-                                    render={
-                                      <ThreadDetailsControl
-                                        size="icon-xs"
-                                        variant="ghost"
-                                        part="icon"
-                                        tone="muted"
-                                        aria-label={gt`Open ${{ label }} in all threads`}
-                                        onClick={() => {
-                                          (
-                                            props.onOpenImplementationInAllThreads ??
-                                            props.onOpenImplementationThread
-                                          )?.(item.link.threadId);
-                                          props.onCloseMobile?.();
-                                        }}
-                                      />
-                                    }
-                                    label={gt`Open in all threads`}
-                                    side="right"
-                                  >
-                                    <ArrowUpRightIcon className="size-3.5" aria-hidden />
-                                  </SharedTooltipTrigger>
-                                ) : null}
-                              </div>
-                            ) : null}
-                          </li>
-                        );
-                      })}
+                      {props.implementations.toReversed().map((item) => (
+                        <DiscussionImplementationRow
+                          key={item.link.threadId}
+                          environmentId={props.environmentId}
+                          item={item}
+                          isActiveImplementation={
+                            props.activeImplementationThreadId === item.link.threadId
+                          }
+                          isEnded={props.isEnded}
+                          canUpdateDiscussion={canUpdateDiscussion}
+                          onOpenImplementationThread={props.onOpenImplementationThread}
+                          onOpenImplementationInAllThreads={props.onOpenImplementationInAllThreads}
+                          onReviewImplementationThread={props.onReviewImplementationThread}
+                          onCloseMobile={props.onCloseMobile}
+                        />
+                      ))}
                     </ul>
                   </section>
                 ) : null}

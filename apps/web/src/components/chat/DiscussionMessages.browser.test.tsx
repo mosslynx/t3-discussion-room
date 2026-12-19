@@ -1774,6 +1774,16 @@ it("switches main-room segmented modes and auto follow-up popover, and hides mod
   await expect
     .element(screen.getByRole("button", { name: "Auto follow-up · 7 · Auto-summarize" }))
     .toBeVisible();
+  // Non-integer input ("1.5", "-10", "abc") is ignored instead of mangling into "15" or "10".
+  await customInput.fill("1.5");
+  await expect.element(customInput).toHaveValue("7");
+  await expect
+    .element(screen.getByRole("button", { name: "Auto follow-up · 7 · Auto-summarize" }))
+    .toBeVisible();
+  await customInput.fill("-10");
+  await expect.element(customInput).toHaveValue("7");
+  await customInput.fill("abc");
+  await expect.element(customInput).toHaveValue("7");
   await customInput.fill("15");
   await expect
     .element(screen.getByRole("button", { name: "Auto follow-up · 15 · Auto-summarize" }))
@@ -3532,15 +3542,22 @@ it("renders DiscussionImplementDialog member memory inheritance toggle, handles 
       .element(page.getByText("Started fresh implementation thread"))
       .not.toBeInTheDocument();
 
-    // 2. Fallback to "fresh" + linkError shows calm non-blocking toasts.
-    startImplSpy.mockImplementationOnce(() =>
-      Effect.succeed({
-        threadId: implThreadFresh,
-        inheritanceMode: "fresh" as const,
-        fallbackReason: "Source discussion thread was unavailable.",
-        linkError: "Could not write impl step.",
-      }),
-    );
+    // 2. Fallback to "fresh" + linkError keeps dialog open with Retry (reusing idempotencyKey) and Open thread.
+    startImplSpy
+      .mockImplementationOnce(() =>
+        Effect.succeed({
+          threadId: implThreadFresh,
+          inheritanceMode: "fresh" as const,
+          fallbackReason: "Source discussion thread was unavailable.",
+          linkError: "Could not write impl step.",
+        }),
+      )
+      .mockImplementationOnce(() =>
+        Effect.succeed({
+          threadId: implThreadFresh,
+          inheritanceMode: "fresh" as const,
+        }),
+      );
     await screen.rerender(
       <ToastProvider timeout={0}>
         <SharedTooltipProvider>
@@ -3553,8 +3570,20 @@ it("renders DiscussionImplementDialog member memory inheritance toggle, handles 
     await expect
       .element(page.getByText("Implementation started, but could not link to discussion"))
       .toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Retry" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Open thread" })).toBeVisible();
+    expect(onClose).toHaveBeenCalledTimes(1);
+    const failedLinkCall = startImplSpy.mock.calls[1]![1];
+    // Retrying submits the exact same idempotencyKey to complete linking without relaunching.
+    await userEvent.click(page.getByRole("button", { name: "Retry" }));
+    await vi.waitFor(() => expect(startImplSpy).toHaveBeenCalledTimes(3));
+    const retryLinkCall = startImplSpy.mock.calls[2]![1];
+    expect(retryLinkCall.input.idempotencyKey).toBe(failedLinkCall.input.idempotencyKey);
+    expect(onClose).toHaveBeenCalledTimes(2);
+    expect(screen.router?.state.location.pathname).toBe(`/${environmentId}/${implThreadFresh}`);
+    expect(screen.router?.state.location.search).toEqual({ discussionRoom: runId });
 
-    // 3. Continue mode hides memory inheritance checkbox completely.
+    // 3. Continue mode hides memory inheritance checkbox and preserves inheritedFrom on linkImplementation.
     const continueSteps: ReadonlyArray<WorkflowStep> = [
       ...dialogSteps,
       {
@@ -3570,6 +3599,7 @@ it("renders DiscussionImplementDialog member memory inheritance toggle, handles 
           turn: 0,
           label: "Antigravity",
           member: 0,
+          inheritedFrom: { member: 0, mode: "native_fork" },
           linkedAt: "2026-06-01T10:02:00.000Z",
         },
         said: null,
@@ -3610,9 +3640,18 @@ it("renders DiscussionImplementDialog member memory inheritance toggle, handles 
     await expect
       .element(page.getByRole("checkbox", { name: /Inherit .* discussion memory/ }))
       .not.toBeInTheDocument();
+    await userEvent.click(page.getByRole("button", { name: "Send revisions" }));
+    await vi.waitFor(() => expect(updateDiscussionSpy).toHaveBeenCalledTimes(1));
+    expect(updateDiscussionSpy.mock.calls[0]![1].input.action).toMatchObject({
+      _tag: "linkImplementation",
+      threadId: existingImplThread,
+      member: 0,
+      inheritedFrom: { member: 0, mode: "native_fork" },
+    });
 
     // 4. Legacy server lacking discussionMemberFork hides toggle and falls back to threadEnvironment.startTurn.
     activePresentationAtom = legacyAtom;
+    legacyStartTurnSpy.mockClear();
     await screen.rerender(
       <ToastProvider timeout={0}>
         <SharedTooltipProvider>
@@ -3754,4 +3793,94 @@ it("renders DiscussionRoomSidebar inheritance badges, active implementation row 
   );
   expect(onOpenImplementationInAllThreads).toHaveBeenCalledExactlyOnceWith(implForkId);
   expect(onOpenImplementationThread).toHaveBeenCalledTimes(1);
+});
+
+it("updates DiscussionRoomSidebar badge from Fork to Summary when live fork transfer falls back to portable_context", async () => {
+  const implForkFallbackId = ThreadId.make("impl-fork-fallback");
+  const { environmentThreadDetails } = await import("../../state/threads");
+  const fallbackProjectionAtom = Atom.make({
+    projection: {
+      contextTransfers: [
+        {
+          type: "fork",
+          targetThreadId: implForkFallbackId,
+          status: "resolved_portable",
+          resolution: { strategy: "portable_context" },
+        },
+      ],
+    },
+  } as never);
+  using _quietThreadSpy = vi
+    .spyOn(environmentThreadDetails, "quietThreadAtom")
+    .mockImplementation((ref) =>
+      ref.threadId === implForkFallbackId
+        ? (fallbackProjectionAtom as never)
+        : (Atom.make(null) as never),
+    );
+
+  const registry = AtomRegistry.make();
+  await using screen = await render(
+    <RegistryContext.Provider value={registry}>
+      <SharedTooltipProvider>
+        <SidebarProvider defaultOpen={true}>
+          <DiscussionRoomSidebar
+            environmentId={environmentId}
+            gitCwd={null}
+            baseRef={"a".repeat(40)}
+            workspace={null}
+            members={[
+              { name: "Antigravity", instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { name: "Codex", instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={providers}
+            options={options}
+            timeline={[]}
+            runActive={true}
+            isStarted={true}
+            canEditModels={false}
+            audience={null}
+            onViewAudience={vi.fn()}
+            onBackToAllThreads={vi.fn()}
+            implementations={[
+              {
+                link: {
+                  threadId: implForkFallbackId,
+                  turn: 0,
+                  label: "Antigravity impl",
+                  member: 0,
+                  inheritedFrom: { member: 0, mode: "native_fork" },
+                  linkedAt: "2026-06-01T10:03:00.000Z",
+                },
+                thread: {
+                  id: implForkFallbackId,
+                  title: "Antigravity impl",
+                  branch: "feat/agy",
+                  worktreePath: "/repo-wt-1",
+                  deletedAt: null,
+                  archivedAt: null,
+                  settledOverride: null,
+                  settledAt: null,
+                  runtime: null,
+                },
+                status: "ready",
+                isLive: true,
+                isRunning: false,
+                isSettled: false,
+                canContinue: true,
+                canReview: true,
+              },
+            ]}
+            onOpenImplementationThread={vi.fn()}
+          />
+        </SidebarProvider>
+      </SharedTooltipProvider>
+    </RegistryContext.Provider>,
+  );
+
+  await expect.element(screen.getByText("Summary", { exact: true })).toBeVisible();
+  await expect.element(screen.getByText("Fork", { exact: true })).not.toBeInTheDocument();
 });

@@ -32,10 +32,15 @@ import {
   type WorkflowStartDiscussionImplementationResult,
 } from "@t3tools/contracts";
 import { discussionContextRecord } from "@t3tools/shared/composerContextReferences";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
+import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
+import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
+import * as Cause from "effect/Cause";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -46,10 +51,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-import {
-  DiscussionImplementationFork,
-  DiscussionPublicPortableContext,
-} from "../orchestration-v2/Orchestrator.ts";
+import { DiscussionPublicPortableContext } from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -57,6 +59,7 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { branchNameFromHeadRef } from "../vcs/gitRefs.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import { withGitCheckoutLease } from "../workspace/workspaceLease.ts";
+import { discussionTitle } from "./discussionMessage.ts";
 import { isProjectPath } from "./WorkflowAgents.ts";
 import { jsonValue, type StepRow } from "./WorkflowStore.ts";
 
@@ -1296,7 +1299,7 @@ function resolveDiscussionPublicTrunk(input: {
       if (entry.status !== "completed" || entry.threadId === null || !entry.threadId.trim()) {
         continue;
       }
-      if (entry.turnId !== null && entry.turnId.trim()) {
+      if (turn <= input.throughTurn && entry.turnId !== null && entry.turnId.trim()) {
         const existing = publicTurnIdsByThread.get(entry.threadId);
         if (existing) existing.add(entry.turnId);
         else publicTurnIdsByThread.set(entry.threadId, new Set([entry.turnId]));
@@ -1414,12 +1417,16 @@ const verifyPurePublicMemberLineage = Effect.fn(
   readonly publicTurnIdsByThread: ReadonlyMap<string, ReadonlySet<string>>;
 }): Effect.fn.Return<
   | { readonly purePublic: true; readonly sourceThreadId: ThreadId; readonly sourceRunId: RunId }
-  | { readonly purePublic: false; readonly reason: "non_public_ancestor" | "source_unavailable" }
+  | {
+      readonly purePublic: false;
+      readonly reason: "non_public_ancestor" | "source_unavailable" | "unverified_lineage";
+    }
 > {
   const visited = new Set<string>();
   let currentThreadId: ThreadId = input.candidate.threadId;
   let expectedRunId: RunId | null = input.candidate.turnId;
   let headSourceRunId: RunId | null = null;
+  let verifiedPublicRunCount = 0;
 
   while (true) {
     if (visited.has(currentThreadId)) {
@@ -1429,6 +1436,11 @@ const verifyPurePublicMemberLineage = Effect.fn(
 
     if (input.nonPublicThreadIds.has(currentThreadId)) {
       return { purePublic: false, reason: "non_public_ancestor" };
+    }
+
+    // Fail closed when a public step or fork ancestor omits the exact run id.
+    if (expectedRunId === null) {
+      return { purePublic: false, reason: "unverified_lineage" };
     }
 
     const records = yield* input.threads
@@ -1448,40 +1460,47 @@ const verifyPurePublicMemberLineage = Effect.fn(
       return { purePublic: false, reason: "non_public_ancestor" };
     }
 
-    const cutRun =
-      expectedRunId !== null
-        ? records.runs.find((run) => run.id === expectedRunId)
-        : records.runs
-            .filter((run) => run.status === "completed" || run.status === "waiting")
-            .toSorted((left, right) => right.ordinal - left.ordinal)[0];
-    if (cutRun === undefined) {
+    const cutRun = records.runs.find((run) => run.id === expectedRunId);
+    if (cutRun === undefined || (cutRun.status !== "completed" && cutRun.status !== "waiting")) {
       return { purePublic: false, reason: "source_unavailable" };
     }
     if (headSourceRunId === null) {
       headSourceRunId = cutRun.id;
     }
 
+    // Fail closed: every non-compaction run up to the cut point must be verified as public
+    // at or before the requested turn.
     const knownPublicTurnIds = input.publicTurnIdsByThread.get(currentThreadId);
-    if (knownPublicTurnIds !== undefined && knownPublicTurnIds.size > 0) {
-      const messagesById = new Map(records.messages.map((message) => [message.id, message]));
-      for (const run of records.runs) {
-        if (run.ordinal > cutRun.ordinal) continue;
-        if (knownPublicTurnIds.has(run.id)) continue;
-        const message = messagesById.get(run.userMessageId);
-        if (message !== undefined && isCompactionCommandMessage(message)) continue;
-        return { purePublic: false, reason: "non_public_ancestor" };
+    const messagesById = new Map(records.messages.map((message) => [message.id, message]));
+    for (const run of records.runs) {
+      if (run.ordinal > cutRun.ordinal) continue;
+      if (knownPublicTurnIds?.has(run.id) === true) {
+        verifiedPublicRunCount += 1;
+        continue;
       }
+      const message = messagesById.get(run.userMessageId);
+      if (message !== undefined && isCompactionCommandMessage(message)) continue;
+      return {
+        purePublic: false,
+        reason:
+          knownPublicTurnIds === undefined || knownPublicTurnIds.size === 0
+            ? "unverified_lineage"
+            : "non_public_ancestor",
+      };
     }
 
     const forkedFrom = records.thread.forkedFrom;
     if (forkedFrom === null) {
+      if (verifiedPublicRunCount === 0) {
+        return { purePublic: false, reason: "unverified_lineage" };
+      }
       return {
         purePublic: true,
         sourceThreadId: input.candidate.threadId,
         sourceRunId: headSourceRunId,
       };
     }
-    if (forkedFrom.type !== "run") {
+    if (forkedFrom.type !== "run" || forkedFrom.runId == null) {
       return { purePublic: false, reason: "non_public_ancestor" };
     }
     currentThreadId = forkedFrom.threadId;
@@ -1537,6 +1556,82 @@ const resolveDiscussionProjectId = Effect.fn("DiscussionImplementation.resolvePr
   },
 );
 
+export function resolveDiscussionPublicTitle(input: {
+  readonly discussion: DiscussionInput;
+  readonly runTitle: string;
+  readonly steps: ReadonlyArray<Pick<StepRow, "name" | "status" | "result_json">>;
+}): string {
+  const fallback = "Multi-agent discussion";
+  if (input.discussion.mode !== "chat") {
+    return input.runTitle.trim() || fallback;
+  }
+  const initialMessage: DiscussionMessage | null =
+    input.discussion.chat === undefined
+      ? null
+      : {
+          ...input.discussion.chat,
+          question: input.discussion.question,
+          models: input.discussion.participants.map(({ model, options }) => ({
+            model,
+            ...(options ? { options } : {}),
+          })),
+        };
+  if (
+    initialMessage !== null &&
+    initialMessage.visibility === "public" &&
+    discussionScope(initialMessage, input.discussion.participants.length) === "public"
+  ) {
+    return input.runTitle.trim() || fallback;
+  }
+  let earliestPublicTurn: { readonly turn: number; readonly question: string } | null = null;
+  for (const step of input.steps) {
+    const match = /^message-(\d+)$/.exec(step.name);
+    if (!match || step.status !== "completed" || step.result_json === null) continue;
+    const turn = Number(match[1]);
+    if (!Number.isSafeInteger(turn) || turn <= 0) continue;
+    const decoded = decodeDiscussionMessage(jsonValue(step.result_json));
+    if (Option.isNone(decoded)) continue;
+    const message = decoded.value;
+    const turnMembers = message.members ?? input.discussion.participants;
+    if (
+      message.visibility !== "public" ||
+      discussionScope(message, turnMembers.length) !== "public"
+    ) {
+      continue;
+    }
+    if (earliestPublicTurn === null || turn < earliestPublicTurn.turn) {
+      earliestPublicTurn = { turn, question: message.question };
+    }
+  }
+  return earliestPublicTurn !== null
+    ? discussionTitle(earliestPublicTurn.question) || fallback
+    : fallback;
+}
+
+function discussionImplementationRequestFingerprint(
+  input: WorkflowStartDiscussionImplementationInput,
+): string {
+  const canonicalOptions = (input.modelSelection.options ?? [])
+    .map((option) => [option.id, option.value] as const)
+    .toSorted(([leftId], [rightId]) => (leftId < rightId ? -1 : leftId > rightId ? 1 : 0));
+  return JSON.stringify({
+    runId: input.runId,
+    turn: input.turn,
+    member: input.member ?? null,
+    workspace: input.workspace,
+    baseRef: input.baseRef ?? null,
+    modelSelection: {
+      instanceId: input.modelSelection.instanceId,
+      model: input.modelSelection.model,
+      options: canonicalOptions,
+    },
+    runtimeMode: input.runtimeMode,
+    inheritMemberMemory: input.inheritMemberMemory === true,
+    useSwarm: input.useSwarm === true,
+    text: input.text,
+  });
+}
+
 function normalizeImplementationPromptText(text: string, useSwarm: boolean | undefined): string {
   if (useSwarm === true && !LEADING_SWARM_PREFIX.test(text)) {
     return `/swarm ${text.trimStart()}`;
@@ -1573,7 +1668,7 @@ function withDiscussionContextRecord(input: {
   };
 }
 
-function inferInheritanceModeFromProjection(projection: {
+export function inferInheritanceModeFromProjection(projection: {
   readonly runs: ReadonlyArray<{ readonly contextHandoffId: string | null }>;
   readonly contextTransfers: ReadonlyArray<{
     readonly type: string;
@@ -1589,6 +1684,7 @@ function inferInheritanceModeFromProjection(projection: {
   );
   if (forkTransfer !== undefined) {
     if (
+      forkTransfer.status === "resolved_portable" ||
       forkTransfer.resolution?.strategy === "portable_context" ||
       projection.runs.some((run) => run.contextHandoffId !== null)
     ) {
@@ -1605,12 +1701,19 @@ function inferInheritanceModeFromProjection(projection: {
   return "fresh";
 }
 
+export interface DiscussionImplementationIdempotencyStore {
+  readonly read: (key: string) => Effect.Effect<string | undefined>;
+  readonly write: (key: string, fingerprint: string) => Effect.Effect<void>;
+  readonly delete: (key: string) => Effect.Effect<void>;
+}
+
 export const launchDiscussionImplementation = Effect.fn("DiscussionImplementation.launch")(
   function* (params: {
     readonly input: WorkflowStartDiscussionImplementationInput;
     readonly discussion: DiscussionInput;
     readonly discussionTitle: string;
     readonly steps: ReadonlyArray<StepRow>;
+    readonly idempotencyStore?: DiscussionImplementationIdempotencyStore;
     readonly linkImplementation: (
       link: DiscussionImplementationLink,
     ) => Effect.Effect<void, DiscussionImplementationError>;
@@ -1664,20 +1767,37 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
     );
     const suffix = keyHash.slice(0, 32);
     const implThreadId = ThreadId.make(`thread:discussion-impl:${suffix}`);
-    const forkCommandId = CommandId.make(`command:discussion-impl-fork:${suffix}`);
     const launchCommandId = CommandId.make(`command:discussion-impl-launch:${suffix}`);
     const messageId = MessageId.make(`message:discussion-impl:${suffix}`);
+    const idempotencyRecordKey = `discussion-impl:idempotency:${input.runId}:${keyHash}`;
+    const requestFingerprint = discussionImplementationRequestFingerprint(input);
+
+    const storedFingerprint =
+      params.idempotencyStore === undefined
+        ? undefined
+        : yield* params.idempotencyStore.read(idempotencyRecordKey);
+    if (storedFingerprint !== undefined && storedFingerprint !== requestFingerprint) {
+      return yield* new DiscussionImplementationError({
+        reason: "Idempotency key was already used with different implementation parameters.",
+      });
+    }
 
     const workspaceStrategy: ThreadLaunch.ThreadLaunchWorkspaceStrategy =
       input.workspace === "worktree"
         ? { type: "worktree", baseRef: input.baseRef ?? discussion.baseRef }
         : { type: "root" };
+    const strictWorktree = workspaceStrategy.type === "worktree";
     const promptText = normalizeImplementationPromptText(input.text, input.useSwarm);
+    const publicDiscussionTitle = resolveDiscussionPublicTitle({
+      discussion,
+      runTitle: params.discussionTitle,
+      steps,
+    });
     const messageContext = withDiscussionContextRecord({
       context: input.context,
       environmentId,
       runId: input.runId,
-      discussionTitle: params.discussionTitle,
+      discussionTitle: publicDiscussionTitle,
     });
 
     const recordLink = Effect.fnUntraced(function* (
@@ -1694,8 +1814,21 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
           : {}),
         linkedAt,
       };
-      const linked = yield* Effect.result(params.linkImplementation(link));
-      return Result.isFailure(linked) ? linked.failure.message : undefined;
+      // WorkflowStore writes convert SQLite errors into defects via orDie; catch both so the
+      // caller still receives the launched threadId + linkError and can retry linking cleanly.
+      const linked = yield* Effect.exit(params.linkImplementation(link));
+      if (Exit.isSuccess(linked)) return undefined;
+      if (Cause.hasInterruptsOnly(linked.cause)) {
+        return yield* Effect.interrupt;
+      }
+      const squashed = Cause.squash(linked.cause);
+      if (squashed instanceof Error && squashed.message.trim().length > 0) {
+        return squashed.message.trim();
+      }
+      if (typeof squashed === "string" && squashed.trim().length > 0) {
+        return squashed.trim();
+      }
+      return "Could not link implementation thread to discussion.";
     });
 
     const existingShell = yield* threads.getThreadShell(implThreadId).pipe(
@@ -1727,11 +1860,35 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
               }),
           ),
         );
+      if (storedFingerprint === undefined) {
+        const firstPrepType = existingRecords.runs[0]?.workspacePreparation?.type;
+        const workspaceMismatch =
+          firstPrepType !== undefined &&
+          ((workspaceStrategy.type === "worktree" && firstPrepType !== "worktree") ||
+            (workspaceStrategy.type === "root" && firstPrepType === "worktree"));
+        if (
+          !modelSelectionsEqual(existingShell.modelSelection, input.modelSelection) ||
+          existingShell.runtimeMode !== input.runtimeMode ||
+          workspaceMismatch
+        ) {
+          return yield* new DiscussionImplementationError({
+            reason: "Idempotency key was already used with different implementation parameters.",
+          });
+        }
+        if (params.idempotencyStore !== undefined) {
+          yield* params.idempotencyStore.write(idempotencyRecordKey, requestFingerprint);
+        }
+      }
       let projection = existingRecords;
       if (existingRecords.runs.length === 0) {
         if (workspaceStrategy.type === "worktree") {
           yield* launches
-            .checkWorktreeBase({ projectId, commandId: launchCommandId, workspaceStrategy })
+            .checkWorktreeBase({
+              projectId,
+              commandId: launchCommandId,
+              workspaceStrategy,
+              strictWorktree: true,
+            })
             .pipe(
               Effect.provideService(SqlClient.SafeIntegers, false),
               Effect.mapError(
@@ -1755,6 +1912,7 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
             runtimeMode: input.runtimeMode,
             interactionMode: "default",
             workspaceStrategy,
+            ...(strictWorktree ? { strictWorktree: true } : {}),
             createdBy: "user",
             creationSource: "web",
             initialMessage: {
@@ -1775,6 +1933,70 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
             ),
           );
         projection = resumed.projection;
+      } else if (workspaceStrategy.type === "worktree" && existingShell.worktreePath === null) {
+        const latestRun = latestExecutedRun(existingRecords.runs);
+        if (
+          latestRun !== null &&
+          (latestRun.status === "failed" || latestRun.status === "interrupted") &&
+          latestRun.startedAt === null &&
+          latestRun.workspacePreparation?.type === "worktree"
+        ) {
+          yield* launches
+            .checkWorktreeBase({
+              projectId,
+              workspaceStrategy,
+              strictWorktree: true,
+            })
+            .pipe(
+              Effect.provideService(SqlClient.SafeIntegers, false),
+              Effect.mapError(
+                (cause) =>
+                  new DiscussionImplementationError({
+                    reason: cause.message,
+                    cause,
+                  }),
+              ),
+            );
+          yield* launches
+            .retryPreparation({
+              commandId: CommandId.make(`${launchCommandId}:retry:${yield* randomUuidV4}`),
+              threadId: implThreadId,
+              runId: latestRun.id,
+            })
+            .pipe(
+              Effect.provideService(SqlClient.SafeIntegers, false),
+              Effect.mapError(
+                (cause) =>
+                  new DiscussionImplementationError({
+                    reason: cause.message,
+                    cause,
+                  }),
+              ),
+            );
+          projection = yield* threads
+            .getThreadRecords(implThreadId, ["runs", "contextTransfers", "contextHandoffs"])
+            .pipe(
+              Effect.provideService(SqlClient.SafeIntegers, false),
+              Effect.mapError(
+                (cause) =>
+                  new DiscussionImplementationError({
+                    reason: `Could not read implementation thread ${implThreadId}.`,
+                    cause,
+                  }),
+              ),
+            );
+        } else if (
+          latestRun?.status === "preparing" &&
+          latestRun.workspacePreparation?.type === "worktree"
+        ) {
+          yield* launches
+            .prepareRun({
+              commandId: launchCommandId,
+              threadId: implThreadId,
+              runId: latestRun.id,
+            })
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+        }
       }
       const inheritanceMode = inferInheritanceModeFromProjection(projection);
       const linkError = yield* recordLink(inheritanceMode);
@@ -1787,7 +2009,12 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
 
     if (workspaceStrategy.type === "worktree") {
       yield* launches
-        .checkWorktreeBase({ projectId, commandId: launchCommandId, workspaceStrategy })
+        .checkWorktreeBase({
+          projectId,
+          commandId: launchCommandId,
+          workspaceStrategy,
+          strictWorktree: true,
+        })
         .pipe(
           Effect.provideService(SqlClient.SafeIntegers, false),
           Effect.mapError(
@@ -1800,45 +2027,67 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
         );
     }
 
+    const withRecordedFingerprint = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      params.idempotencyStore === undefined
+        ? effect
+        : params.idempotencyStore.write(idempotencyRecordKey, requestFingerprint).pipe(
+            Effect.andThen(effect),
+            Effect.onError(() =>
+              threads.getThreadShell(implThreadId).pipe(
+                Effect.provideService(SqlClient.SafeIntegers, false),
+                Effect.orElseSucceed(() => null),
+                Effect.flatMap((shell) =>
+                  shell === null
+                    ? params.idempotencyStore!.delete(idempotencyRecordKey)
+                    : Effect.void,
+                ),
+                Effect.ignore,
+              ),
+            ),
+          );
+
     const launchFresh = Effect.fnUntraced(function* (publicPortable?: {
       readonly discussionRunId: string;
       readonly environmentId?: EnvironmentId | null;
       readonly coveredRunOrdinals: { readonly from: number; readonly to: number };
       readonly messages: ReadonlyArray<OrchestrationV2HistoricalMessage>;
     }) {
-      return yield* launches
-        .launch({
-          commandId: launchCommandId,
-          threadId: implThreadId,
-          projectId,
-          title: input.titleSeed,
-          generateTitle: true,
-          modelSelection: input.modelSelection,
-          runtimeMode: input.runtimeMode,
-          interactionMode: "default",
-          workspaceStrategy,
-          createdBy: "user",
-          creationSource: "web",
-          initialMessage: {
-            messageId,
-            text: promptText,
-            attachments: [],
-            ...(messageContext === undefined ? {} : { context: messageContext }),
-          },
-        })
-        .pipe(
-          publicPortable === undefined
-            ? (self) => self
-            : Effect.provideService(DiscussionPublicPortableContext, publicPortable),
-          Effect.provideService(SqlClient.SafeIntegers, false),
-          Effect.mapError(
-            (cause) =>
-              new DiscussionImplementationError({
-                reason: cause.message,
-                cause,
-              }),
+      return yield* withRecordedFingerprint(
+        launches
+          .launch({
+            commandId: launchCommandId,
+            threadId: implThreadId,
+            projectId,
+            title: input.titleSeed,
+            generateTitle: true,
+            modelSelection: input.modelSelection,
+            runtimeMode: input.runtimeMode,
+            interactionMode: "default",
+            workspaceStrategy,
+            ...(strictWorktree ? { strictWorktree: true } : {}),
+            createdBy: "user",
+            creationSource: "web",
+            initialMessage: {
+              messageId,
+              text: promptText,
+              attachments: [],
+              ...(messageContext === undefined ? {} : { context: messageContext }),
+            },
+          })
+          .pipe(
+            publicPortable === undefined
+              ? (self) => self
+              : Effect.provideService(DiscussionPublicPortableContext, publicPortable),
+            Effect.provideService(SqlClient.SafeIntegers, false),
+            Effect.mapError(
+              (cause) =>
+                new DiscussionImplementationError({
+                  reason: cause.message,
+                  cause,
+                }),
+            ),
           ),
-        );
+      );
     });
 
     let inheritanceMode: DiscussionImplementationInheritanceMode = "fresh";
@@ -1868,65 +2117,44 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
           publicTurnIdsByThread: resolved.publicTurnIdsByThread,
         });
         if (lineage.purePublic) {
-          yield* threads
-            .dispatch({
-              type: "thread.fork",
-              commandId: forkCommandId,
-              sourceThreadId: lineage.sourceThreadId,
-              sourcePoint: { type: "run", runId: lineage.sourceRunId },
-              targetThreadId: implThreadId,
-              title: input.titleSeed,
-              createdBy: "user",
-              creationSource: "web",
-            })
-            .pipe(
-              Effect.provideService(DiscussionImplementationFork, {
+          const launched = yield* withRecordedFingerprint(
+            launches
+              .launch({
+                commandId: launchCommandId,
+                threadId: implThreadId,
                 projectId,
-                discussionRunId: input.runId,
+                title: input.titleSeed,
+                generateTitle: true,
                 modelSelection: input.modelSelection,
                 runtimeMode: input.runtimeMode,
-                title: input.titleSeed,
-              }),
-              Effect.provideService(SqlClient.SafeIntegers, false),
-              Effect.mapError(
-                (cause) =>
-                  new DiscussionImplementationError({
-                    reason: "Could not fork the discussion member thread.",
-                    cause,
-                  }),
+                interactionMode: "default",
+                workspaceStrategy,
+                ...(strictWorktree ? { strictWorktree: true } : {}),
+                discussionFork: {
+                  sourceThreadId: lineage.sourceThreadId,
+                  sourcePoint: { type: "run", runId: lineage.sourceRunId },
+                  discussionRunId: input.runId,
+                },
+                createdBy: "user",
+                creationSource: "web",
+                initialMessage: {
+                  messageId,
+                  text: promptText,
+                  attachments: [],
+                  ...(messageContext === undefined ? {} : { context: messageContext }),
+                },
+              })
+              .pipe(
+                Effect.provideService(SqlClient.SafeIntegers, false),
+                Effect.mapError(
+                  (cause) =>
+                    new DiscussionImplementationError({
+                      reason: cause.message,
+                      cause,
+                    }),
+                ),
               ),
-            );
-          const launched = yield* launches
-            .launch({
-              commandId: launchCommandId,
-              threadId: implThreadId,
-              reuseExistingThread: true,
-              projectId,
-              title: input.titleSeed,
-              generateTitle: true,
-              modelSelection: input.modelSelection,
-              runtimeMode: input.runtimeMode,
-              interactionMode: "default",
-              workspaceStrategy,
-              createdBy: "user",
-              creationSource: "web",
-              initialMessage: {
-                messageId,
-                text: promptText,
-                attachments: [],
-                ...(messageContext === undefined ? {} : { context: messageContext }),
-              },
-            })
-            .pipe(
-              Effect.provideService(SqlClient.SafeIntegers, false),
-              Effect.mapError(
-                (cause) =>
-                  new DiscussionImplementationError({
-                    reason: cause.message,
-                    cause,
-                  }),
-              ),
-            );
+          );
           inheritanceMode = inferInheritanceModeFromProjection(launched.projection);
           const forkTransfer = launched.projection.contextTransfers.find(
             (transfer) => transfer.type === "fork" && transfer.targetThreadId === implThreadId,
@@ -1959,7 +2187,9 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
             fallbackReason =
               lineage.reason === "non_public_ancestor"
                 ? "Used public-only context because the member session had non-public ancestry."
-                : "Source discussion thread was unavailable; carried public context.";
+                : lineage.reason === "unverified_lineage"
+                  ? "Used public-only context because the member session provenance could not be verified."
+                  : "Source discussion thread was unavailable; carried public context.";
           } else {
             fallbackReason = "No public discussion messages were available to inherit.";
             yield* launchFresh();

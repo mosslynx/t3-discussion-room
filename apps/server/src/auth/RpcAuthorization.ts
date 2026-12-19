@@ -27,6 +27,7 @@ import {
   ORCHESTRATION_V2_WS_METHODS,
   type OrchestrationV2Command,
   type OrchestrationV2ThreadLaunchInput,
+  type WorkflowStartDiscussionImplementationInput,
   AuthTerminalReadScope,
   type AuthEnvironmentScope,
   EnvironmentAuthorizationError,
@@ -320,6 +321,14 @@ const sendsProviderSignOutPrompt = (method: string, payload: unknown): boolean =
     const message = (payload as OrchestrationV2ThreadLaunchInput).initialMessage;
     return message !== undefined && isProviderSignOutPrompt(message);
   }
+  if (method === WS_METHODS.workflowsStartDiscussionImplementation) {
+    const input = payload as WorkflowStartDiscussionImplementationInput;
+    const text =
+      input.useSwarm === true && !/^\s*\/swarm(?:\s+|$)/i.test(input.text)
+        ? `/swarm ${input.text.trimStart()}`
+        : input.text;
+    return isProviderSignOutPrompt({ text, attachments: [] });
+  }
   if (method !== ORCHESTRATION_V2_WS_METHODS.dispatchCommand) return false;
   const command = payload as OrchestrationV2Command;
   switch (command.type) {
@@ -378,7 +387,7 @@ const requiredScopesForRpcCall = (
   }
   const guarded = clientRpcRequiredScopes(method, payload);
   const scopes = guarded.length > 0 ? guarded : [requiredScopeForRpcMethod(method)];
-  return sendsProviderSignOutPrompt(method, payload)
+  return sendsProviderSignOutPrompt(method, payload) && !scopes.includes(AuthProvidersManageScope)
     ? [...scopes, AuthProvidersManageScope]
     : scopes;
 };

@@ -1,6 +1,7 @@
 import {
   DISCUSSION_NEW_PARAM,
   MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS,
+  discussionRunProjectId,
   discussionTurnSummary,
   isDiscussionPublicTurn,
   selectDiscussionSearchParam,
@@ -8,11 +9,16 @@ import {
   type DiscussionTimeline,
 } from "@t3tools/client-runtime/discussion";
 import {
+  DISCUSSION_WORKFLOW,
+  ProjectId,
+  resolveDiscussionImplementationThreads,
   resolveDiscussionReviewSnapshot,
+  type DiscussionImplementationInheritedFrom,
   type DiscussionInput,
   type DiscussionReviewSnapshot,
   type DiscussionRoundSummary,
   type ThreadId,
+  type WorkflowRunDetail,
   type WorkflowStep,
 } from "@t3tools/contracts";
 import { DETAILS_CARD_CLEARANCE } from "./chatCanvasLayout";
@@ -227,4 +233,116 @@ export function resolveDiscussionCompareLayout(input: {
     marginInlineStart: Math.max(0, Math.round(left - laneStart)),
     maxWidth: Math.round(width),
   };
+}
+
+export interface DiscussionForkTransferSnapshot {
+  readonly type: string;
+  readonly targetThreadId: ThreadId;
+  readonly status: string;
+  readonly resolution: { readonly strategy: string } | null;
+}
+
+/**
+ * Resolves the effective implementation inheritance badge mode, preferring a live resolved fork
+ * context transfer over the initially recorded link mode when an async fallback switched to
+ * portable context.
+ */
+export function resolveDiscussionImplementationInheritanceMode(input: {
+  readonly inheritedFrom: DiscussionImplementationInheritedFrom | undefined;
+  readonly threadId: ThreadId;
+  readonly contextTransfers?: ReadonlyArray<DiscussionForkTransferSnapshot> | null | undefined;
+}): DiscussionImplementationInheritedFrom["mode"] | null {
+  const recordedMode = input.inheritedFrom?.mode ?? null;
+  if (recordedMode === null) return null;
+  const forkTransfer = input.contextTransfers?.find(
+    (transfer) => transfer.type === "fork" && transfer.targetThreadId === input.threadId,
+  );
+  if (forkTransfer !== undefined) {
+    if (
+      forkTransfer.resolution?.strategy === "portable_context" ||
+      forkTransfer.status === "resolved_portable"
+    ) {
+      return "portable_context";
+    }
+    if (
+      forkTransfer.resolution?.strategy === "native_fork" ||
+      forkTransfer.status === "resolved_native"
+    ) {
+      return "native_fork";
+    }
+  }
+  return recordedMode;
+}
+
+export function resolveDiscussionImplementationInheritedFrom(input: {
+  readonly inheritedFrom: DiscussionImplementationInheritedFrom | undefined;
+  readonly threadId: ThreadId;
+  readonly contextTransfers?: ReadonlyArray<DiscussionForkTransferSnapshot> | null | undefined;
+}): DiscussionImplementationInheritedFrom | undefined {
+  if (input.inheritedFrom === undefined) return undefined;
+  const mode = resolveDiscussionImplementationInheritanceMode(input);
+  if (mode === null) return input.inheritedFrom;
+  return mode === input.inheritedFrom.mode
+    ? input.inheritedFrom
+    : { member: input.inheritedFrom.member, mode };
+}
+
+export function isDiscussionRoomDetailValidForThread(input: {
+  readonly detail: WorkflowRunDetail | null;
+  readonly projectId: ProjectId;
+  readonly activeThreadId: ThreadId;
+}): { readonly validDiscussion: boolean; readonly linkedThread: boolean } {
+  const { detail, projectId, activeThreadId } = input;
+  if (detail === null) {
+    return { validDiscussion: false, linkedThread: false };
+  }
+  const detailProjectId =
+    discussionRunProjectId(detail.run) ??
+    (detail.discussion?.project &&
+    !detail.discussion.project.includes("/") &&
+    !detail.discussion.project.includes("\\")
+      ? ProjectId.make(detail.discussion.project)
+      : null);
+  const validDiscussion =
+    detail.run.workflow === DISCUSSION_WORKFLOW &&
+    detail.discussion !== undefined &&
+    (detailProjectId === null || detailProjectId === projectId);
+  if (!validDiscussion) {
+    return { validDiscussion: false, linkedThread: false };
+  }
+  const linkedThread = resolveDiscussionImplementationThreads(detail.steps).some(
+    (link) => link.threadId === activeThreadId,
+  );
+  return { validDiscussion: true, linkedThread };
+}
+
+export function resolveNextDiscussionButtonRunId(input: {
+  readonly activeDiscussionRoomRunId: string | null;
+  readonly activeDiscussionRoomValid: boolean;
+  readonly memorizedDiscussionRunId: string | null;
+  readonly threadWorkflowDiscussionRunId: string | null;
+  readonly liveRunIds?: ReadonlySet<string> | null | undefined;
+}): string | null {
+  const isAlive = (runId: string | null): runId is string =>
+    runId !== null && (input.liveRunIds == null || input.liveRunIds.has(runId));
+  if (input.activeDiscussionRoomValid && isAlive(input.activeDiscussionRoomRunId)) {
+    return input.activeDiscussionRoomRunId;
+  }
+  if (isAlive(input.memorizedDiscussionRunId)) {
+    return input.memorizedDiscussionRunId;
+  }
+  if (isAlive(input.threadWorkflowDiscussionRunId)) {
+    return input.threadWorkflowDiscussionRunId;
+  }
+  return null;
+}
+
+/**
+ * Accepts only empty input (allowing temporary clear while typing) or pure non-negative ASCII
+ * integer digits (ignoring decimals, signs, letters, or whitespace-only pastes).
+ */
+export function nextCustomFollowUpsDraft(raw: string): string | null {
+  if (raw === "") return "";
+  const trimmed = raw.trim();
+  return /^\d+$/.test(trimmed) ? trimmed : null;
 }

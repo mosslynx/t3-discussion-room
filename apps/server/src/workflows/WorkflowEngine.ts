@@ -35,7 +35,7 @@ import {
   DISCUSSION_WORKFLOW,
   type DiscussionAction,
   discussionAudienceOf,
-  type DiscussionImplementationLink,
+  DiscussionImplementationLink,
   discussionImplStep,
   DiscussionInput,
   type DiscussionMaterials,
@@ -50,6 +50,7 @@ import {
   resolveDiscussionImplementations,
   resolveDiscussionRoster,
   type PullRequestListCursors,
+  type ThreadId,
   type WorkflowRunProgress,
   type WorkflowRunsUpdate,
   workflowQuestionKey,
@@ -62,7 +63,9 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as ProjectService from "../project/ProjectService.ts";
 import {
   DiscussionImplementationError,
+  inferInheritanceModeFromProjection,
   launchDiscussionImplementation,
+  resolveDiscussionPublicTitle,
   validateDiscussionImplementationThread,
 } from "./discussionImplementation.ts";
 import { discussionMessageProblem, discussionStopKey } from "./discussionMessage.ts";
@@ -160,6 +163,7 @@ const HOOK_RUNS_PER_MINUTE = 60;
 const CANCEL_WAITS = Duration.seconds(30);
 const decodeTurnWatch = Schema.decodeUnknownEffect(Schema.toCodecJson(TurnWatch));
 const decodeDiscussion = Schema.decodeUnknownOption(DiscussionInput);
+const decodeDiscussionImplLink = Schema.decodeUnknownOption(DiscussionImplementationLink);
 const encodeDiscussion = Schema.encodeSync(Schema.toCodecJson(DiscussionInput));
 const decodeDiscussionSignal = Schema.decodeUnknownOption(DiscussionMessage);
 const decodeDiscussionMessage = Schema.decodeUnknownOption(
@@ -2034,8 +2038,30 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
             })),
         );
+        let inheritedFrom =
+          action.inheritedFrom ??
+          existing.findLast((item) => item.threadId === action.threadId)?.inheritedFrom;
+        if (inheritedFrom?.mode === "native_fork" && Option.isSome(threadManagement)) {
+          const records = yield* threadManagement.value
+            .getThreadRecords(action.threadId, ["runs", "contextTransfers", "contextHandoffs"])
+            .pipe(
+              Effect.provideService(SqlClient.SafeIntegers, false),
+              Effect.orElseSucceed(() => null),
+            );
+          if (
+            records !== null &&
+            inferInheritanceModeFromProjection(records) === "portable_context"
+          ) {
+            inheritedFrom = { ...inheritedFrom, mode: "portable_context" };
+          }
+        }
+        const existingMatch = existing.find(
+          (item) => item.threadId === action.threadId && item.turn === action.turn,
+        );
         if (
-          existing.some((item) => item.threadId === action.threadId && item.turn === action.turn)
+          existingMatch !== undefined &&
+          existingMatch.inheritedFrom?.mode === inheritedFrom?.mode &&
+          existingMatch.inheritedFrom?.member === inheritedFrom?.member
         ) {
           return;
         }
@@ -2045,7 +2071,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           turn: action.turn,
           ...(action.label === undefined ? {} : { label: action.label }),
           ...(action.member === undefined ? {} : { member: action.member }),
-          ...(action.inheritedFrom === undefined ? {} : { inheritedFrom: action.inheritedFrom }),
+          ...(inheritedFrom === undefined ? {} : { inheritedFrom }),
           linkedAt: DateTime.formatIso(yield* DateTime.now),
         };
         yield* store.recordDiscussionChange(runId, discussionImplStep(nextStepSeq), implLink);
@@ -2104,11 +2130,26 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         }
         const discussion = yield* discussionInput(row, true);
         const steps = yield* store.steps(input.runId);
+        const publicDiscussionTitle = resolveDiscussionPublicTitle({
+          discussion,
+          runTitle: row.title,
+          steps,
+        });
         return yield* launchDiscussionImplementation({
           input,
           discussion,
-          discussionTitle: row.title,
+          discussionTitle: publicDiscussionTitle,
           steps,
+          idempotencyStore: {
+            read: (key) =>
+              keyValues.get(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+            write: (key, fingerprint) =>
+              keyValues
+                .set(key, fingerprint)
+                .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+            delete: (key) =>
+              keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+          },
           linkImplementation: (link) =>
             discussionUpdates.withLock(
               input.runId,
@@ -2129,10 +2170,13 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                       result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
                     })),
                 );
+                const existingMatch = existing.find(
+                  (item) => item.threadId === link.threadId && item.turn === link.turn,
+                );
                 if (
-                  existing.some(
-                    (item) => item.threadId === link.threadId && item.turn === link.turn,
-                  )
+                  existingMatch !== undefined &&
+                  existingMatch.inheritedFrom?.mode === link.inheritedFrom?.mode &&
+                  existingMatch.inheritedFrom?.member === link.inheritedFrom?.member
                 ) {
                   return;
                 }
@@ -2378,6 +2422,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         .deleteDiscussion(row.run_id, row.idempotency_key)
         .pipe(Effect.mapError((error) => new WorkflowInputError({ problem: error.reason })));
     yield* store.deleteDiscussion(row.run_id);
+    const idempotencyEntries = yield* keyValues
+      .list(`discussion-impl:idempotency:${row.run_id}:`)
+      .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+    for (const entry of idempotencyEntries) {
+      yield* keyValues.delete(entry.key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+    }
     yield* placesFreed;
   });
   const reopenDiscussion = Effect.fn("WorkflowEngine.reopenDiscussion")(function* (
@@ -2477,6 +2527,54 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         row.ended_at === null && Option.isSome(discussion) && discussion.value.mode === "chat"
           ? yield* queuedDiscussion(runId, steps)
           : undefined;
+      // Reconcile native_fork impl links whose async fork transfer fell back to portable_context.
+      const reconciledImplResults = new Map<string, DiscussionImplementationLink>();
+      if (Option.isSome(discussion) && Option.isSome(threadManagement)) {
+        const nativeForkLinks: Array<{
+          readonly stepName: string;
+          readonly link: DiscussionImplementationLink;
+        }> = [];
+        const nativeForkThreadIds = new Set<ThreadId>();
+        for (const step of steps) {
+          if (
+            !step.name.startsWith("impl-") ||
+            step.status !== "completed" ||
+            step.result_json === null
+          ) {
+            continue;
+          }
+          const decoded = decodeDiscussionImplLink(WorkflowStore.jsonValue(step.result_json));
+          if (Option.isSome(decoded) && decoded.value.inheritedFrom?.mode === "native_fork") {
+            nativeForkLinks.push({ stepName: step.name, link: decoded.value });
+            nativeForkThreadIds.add(decoded.value.threadId);
+          }
+        }
+        if (nativeForkThreadIds.size > 0) {
+          const downgradedThreads = new Set<ThreadId>();
+          for (const threadId of nativeForkThreadIds) {
+            const records = yield* threadManagement.value
+              .getThreadRecords(threadId, ["runs", "contextTransfers", "contextHandoffs"])
+              .pipe(
+                Effect.provideService(SqlClient.SafeIntegers, false),
+                Effect.orElseSucceed(() => null),
+              );
+            if (
+              records !== null &&
+              inferInheritanceModeFromProjection(records) === "portable_context"
+            ) {
+              downgradedThreads.add(threadId);
+            }
+          }
+          for (const { stepName, link } of nativeForkLinks) {
+            if (link.inheritedFrom !== undefined && downgradedThreads.has(link.threadId)) {
+              reconciledImplResults.set(stepName, {
+                ...link,
+                inheritedFrom: { ...link.inheritedFrom, mode: "portable_context" },
+              });
+            }
+          }
+        }
+      }
       return {
         run: toRun(row),
         ...(Option.isSome(discussion) ? { discussion: discussion.value } : {}),
@@ -2493,7 +2591,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           threadId: step.thread_id,
           ...(Option.isSome(discussion) && step.turn_id ? { turnId: step.turn_id } : {}),
           environmentId: step.environment_id,
-          result: step.result_json === null ? null : WorkflowStore.jsonValue(step.result_json),
+          result:
+            reconciledImplResults.get(step.name) ??
+            (step.result_json === null ? null : WorkflowStore.jsonValue(step.result_json)),
           said: step.said,
           ...(step.ahead === null ? {} : { ahead: Number(step.ahead) }),
           startedAt: step.started_at,

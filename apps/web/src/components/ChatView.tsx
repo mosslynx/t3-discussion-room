@@ -394,7 +394,11 @@ import { resolveScrollToEndClearance } from "./composerFooterLayout";
 import { ChatHeader } from "./chat/ChatHeader";
 import { DiscussionTitle } from "./chat/DiscussionChat";
 import { DiscussionRoomSidebarHost } from "./chat/DiscussionRoomSidebarHost";
-import { discussionSearchParamValue, parseDiscussionSearchParam } from "./chat/discussion.logic";
+import {
+  discussionSearchParamValue,
+  parseDiscussionSearchParam,
+  resolveNextDiscussionButtonRunId,
+} from "./chat/discussion.logic";
 import {
   ChatBody,
   DiscussionButton,
@@ -680,6 +684,9 @@ export default function ChatView(props: ChatViewProps) {
     readonly threadKey: string;
     readonly runId: string;
   } | null>(null);
+  const [invalidatedDiscussionRoomKey, setInvalidatedDiscussionRoomKey] = useState<string | null>(
+    null,
+  );
   const discussionControls = useRef<DiscussionHandle>(null);
   const routeDiscussionParam = useRouteDiscussionParam(routeKind, environmentId, threadId, draftId);
   const routeDiscussionRoomParam = useRouteDiscussionRoomParam(routeKind, environmentId, threadId);
@@ -1483,6 +1490,9 @@ export default function ChatView(props: ChatViewProps) {
     discussionRoomMemory?.threadKey === routeThreadKey ? discussionRoomMemory : null;
   let activeDiscussionRoomRunId: string | null;
   if (embedded || poppedOut || openDiscussion !== null || routeKind !== "server") {
+    if (currentDiscussionRoom !== null) {
+      setDiscussionRoomMemory(null);
+    }
     activeDiscussionRoomRunId = null;
   } else if (typeof routeDiscussionRoomParam === "string") {
     if (
@@ -1491,15 +1501,41 @@ export default function ChatView(props: ChatViewProps) {
     ) {
       setDiscussionRoomMemory({ threadKey: routeThreadKey, runId: routeDiscussionRoomParam });
     }
+    if (currentDiscussion !== null && currentDiscussion.runId !== routeDiscussionRoomParam) {
+      setDiscussionMemory(null);
+    }
     activeDiscussionRoomRunId = routeDiscussionRoomParam;
   } else if (routeDiscussionRoomParam === null) {
     if (currentDiscussionRoom !== null) {
       setDiscussionRoomMemory(null);
+      if (currentDiscussion !== null) {
+        setDiscussionMemory(null);
+      }
+    }
+    if (invalidatedDiscussionRoomKey !== null) {
+      setInvalidatedDiscussionRoomKey(null);
     }
     activeDiscussionRoomRunId = null;
   } else {
     activeDiscussionRoomRunId = currentDiscussionRoom?.runId ?? null;
   }
+  const activeDiscussionRoomKey =
+    activeDiscussionRoomRunId !== null ? `${routeThreadKey}\0${activeDiscussionRoomRunId}` : null;
+  const activeDiscussionRoomValid =
+    activeDiscussionRoomKey !== null && invalidatedDiscussionRoomKey !== activeDiscussionRoomKey;
+  const handleInvalidDiscussionRoomStable = useStableCallback((invalidRunId: string) => {
+    setInvalidatedDiscussionRoomKey(`${routeThreadKey}\0${invalidRunId}`);
+    setDiscussionRoomMemory((current) =>
+      current !== null && current.threadKey === routeThreadKey && current.runId === invalidRunId
+        ? null
+        : current,
+    );
+    setDiscussionMemory((current) =>
+      current !== null && current.threadKey === routeThreadKey && current.runId === invalidRunId
+        ? null
+        : current,
+    );
+  });
   const storedRightPanelState = useRightPanelStore((state) =>
     selectThreadRightPanelState(state.byThreadKey, activeThreadRef),
   );
@@ -1745,24 +1781,23 @@ export default function ChatView(props: ChatViewProps) {
     !embedded &&
       !poppedOut &&
       serverConfig?.settings.workflowsEnabled === true &&
-      (memorizedDiscussionRunId !== null || openDiscussion?.runId != null)
+      (memorizedDiscussionRunId !== null ||
+        openDiscussion?.runId != null ||
+        activeDiscussionRoomRunId !== null)
       ? serverEnvironment.workflowsLive({ environmentId, input: {} })
       : null,
   );
   const discussionLiveRuns = discussionWorkflowsLive.data?.runs;
+  const discussionLiveRunIds =
+    discussionLiveRuns !== undefined ? new Set(discussionLiveRuns.map((run) => run.runId)) : null;
   if (
     openDiscussion === null &&
     currentDiscussion !== null &&
     currentDiscussion.runId !== null &&
-    discussionLiveRuns !== undefined &&
-    !discussionLiveRuns.some((run) => run.runId === currentDiscussion.runId)
+    discussionLiveRunIds !== null &&
+    !discussionLiveRunIds.has(currentDiscussion.runId)
   ) {
-    setDiscussionMemory({
-      ...currentDiscussion,
-      runId: null,
-      draft: null,
-      backgroundOpen: false,
-    });
+    setDiscussionMemory(null);
   }
   const activeDiscussionRun =
     openDiscussion?.runId != null && discussionLiveRuns !== undefined
@@ -4702,6 +4737,7 @@ export default function ChatView(props: ChatViewProps) {
           hasWorkingTreeChanges={gitStatusQuery.data?.hasWorkingTreeChanges === true}
           handleNewThread={handleNewThread}
           onOpenProviderSetup={openProviderSetupStable}
+          onInvalidDiscussionRoom={handleInvalidDiscussionRoomStable}
         />
       ) : null}
       {embedded ? null : (
@@ -4794,9 +4830,20 @@ export default function ChatView(props: ChatViewProps) {
                           return;
                         }
                         const draft = composerRef.current?.getSendContext() ?? null;
+                        const threadWorkflowDiscussionRunId =
+                          activeThread.workflowRun?.discussion &&
+                          activeThread.workflowRun.workflow === DISCUSSION_WORKFLOW
+                            ? activeThread.workflowRun.runId
+                            : null;
+                        const nextRunId = resolveNextDiscussionButtonRunId({
+                          activeDiscussionRoomRunId,
+                          activeDiscussionRoomValid,
+                          memorizedDiscussionRunId: currentDiscussion?.runId ?? null,
+                          threadWorkflowDiscussionRunId,
+                          liveRunIds: discussionLiveRunIds,
+                        });
                         if (
-                          !currentDiscussion &&
-                          !activeThread.workflowRun?.discussion &&
+                          nextRunId === null &&
                           draft?.prompt &&
                           !draft.answeringPendingUserInput &&
                           !collectInlineContextIds(draft.prompt).length
@@ -4808,14 +4855,6 @@ export default function ChatView(props: ChatViewProps) {
                           if (!useComposerDraftStore.getState().getComposerDraft(target))
                             setComposerDraftPrompt(target, draft.prompt);
                         }
-                        const nextRunId = currentDiscussion
-                          ? currentDiscussion.runId
-                          : activeDiscussionRoomRunId !== null
-                            ? activeDiscussionRoomRunId
-                            : activeThread.workflowRun?.discussion &&
-                                activeThread.workflowRun.workflow === DISCUSSION_WORKFLOW
-                              ? activeThread.workflowRun.runId
-                              : null;
                         setDiscussionMemory({
                           threadKey: routeThreadKey,
                           runId: nextRunId,

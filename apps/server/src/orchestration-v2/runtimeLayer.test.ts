@@ -38,6 +38,7 @@ import {
   EventId,
   MessageId,
   NodeId,
+  ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   RuntimeRequestId,
   TurnItemId,
   type ModelSelection,
@@ -71,6 +72,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { formatComposerContextReference } from "@t3tools/shared/composerContextReferences";
+import { orchestrationV2WorktreePending } from "@t3tools/shared/orchestrationV2ThreadError";
 import { createAttachmentId, createPendingAttachmentId } from "../attachmentStore.ts";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
@@ -7059,6 +7061,638 @@ it.effect(
         yield* maintenance.purgeDeletedThread(sourceThreadId);
         assert.equal(yield* projectionStore.getMessageCount(sourceThreadId), 0);
         assert.equal(yield* projectionStore.getRunCount(sourceThreadId), 0);
+      }).pipe(Effect.provide(layerHarness), Effect.scoped);
+    }),
+);
+
+it.effect(
+  "DiscussionImplementationFork atomic worktree launch blocks concurrent sends, guards prepared-run.release, and preserves isolation across restart recovery",
+  () =>
+    Effect.gen(function* () {
+      const driver = ProviderDriverKind.make("antigravity");
+      const instanceId = ProviderInstanceId.make("antigravity");
+      const modelSelection: ModelSelection = { instanceId, model: "gemini-4-neon" };
+      const adapter = {
+        instanceId,
+        driver,
+        getCapabilities: () =>
+          Effect.succeed({
+            ...CodexProviderCapabilities,
+            threads: { ...CodexProviderCapabilities.threads, canForkThread: true },
+          }),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+        openSession: () => Effect.die("provider session should not open before worktree release"),
+      } as unknown as ProviderAdapter.ProviderAdapter["Service"];
+
+      const layerDatabase = SqlitePersistence.layerMemory;
+      const layerHarness = Layer.mergeAll(
+        NodeServices.layer,
+        layerDatabase,
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "discussion-impl-atomic-wt-harness" },
+          ProviderAdapterRegistry.layerFromAdapters([adapter]),
+          {
+            databaseLayer: layerDatabase,
+            runEffectWorker: false,
+            settings: ProviderReplayHarness.enabledInstanceSettings({ driver, modelSelection }),
+          },
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+        const now = yield* DateTime.now;
+        const projectId = ProjectId.make("disc-impl-atomic-project");
+        const sourceThreadId = ThreadId.make("disc-impl-atomic-source");
+        const targetThreadId = ThreadId.make("disc-impl-atomic-target");
+        const discussionRunId = "disc-impl-atomic-run";
+        const sourceRunId = RunId.make("disc-impl-atomic-src-run");
+        const sourcePt = makeProviderThread(
+          sourceThreadId,
+          ProviderThreadId.make("disc-impl-atomic-src-pt"),
+          now,
+          {
+            driver,
+            providerInstanceId: instanceId,
+            nativeThreadRef: { driver, nativeId: "disc-impl-atomic-native", strength: "strong" },
+          },
+        );
+        const sourceMsg = makeMessage(sourceThreadId, MessageId.make("disc-impl-atomic-u1"), now, {
+          runId: sourceRunId,
+          role: "user",
+          text: "Discuss",
+        });
+        yield* eventSink.write({
+          events: [
+            threadCreatedEvent(
+              "disc-impl-atomic:src-thread",
+              makeThread(sourceThreadId, now, {
+                projectId,
+                providerInstanceId: instanceId,
+                modelSelection,
+                runtimeMode: "approval-required",
+                branch: "discussion-branch",
+                worktreePath: "/tmp/discussion-wt",
+                activeProviderThreadId: sourcePt.id,
+                workflowRun: {
+                  runId: discussionRunId,
+                  workflow: DISCUSSION_WORKFLOW,
+                  step: "reply-0-0-0",
+                  environmentId: EnvironmentId.make("env-atomic"),
+                  discussion: true,
+                },
+              }),
+            ),
+            providerThreadUpdatedEvent("disc-impl-atomic:src-pt", sourcePt),
+            messageUpdatedEvent("disc-impl-atomic:src-msg", sourceMsg),
+            runEvent(
+              "disc-impl-atomic:src-run",
+              "run.created",
+              makeRun(sourceThreadId, sourceRunId, now, {
+                ordinal: 1,
+                providerInstanceId: instanceId,
+                modelSelection,
+                providerThreadId: sourcePt.id,
+                userMessageId: sourceMsg.id,
+              }),
+            ),
+          ],
+        });
+
+        // 1. Atomic thread.fork + initialMessage commits thread, pending fork transfer, and preparing run in one command.
+        const forked = yield* orchestrator
+          .dispatch({
+            type: "thread.fork",
+            commandId: CommandId.make("disc-impl-atomic:fork"),
+            sourceThreadId,
+            sourcePoint: { type: "run", runId: sourceRunId },
+            targetThreadId,
+            title: "Atomic worktree fork",
+            createdBy: "user",
+            creationSource: "web",
+          })
+          .pipe(
+            Effect.provideService(Orchestrator.DiscussionImplementationFork, {
+              projectId,
+              discussionRunId,
+              modelSelection,
+              runtimeMode: "full-access",
+              title: "Atomic worktree fork",
+              initialMessage: {
+                messageId: MessageId.make("disc-impl-atomic:m1"),
+                text: "Implement atomically",
+                attachments: [],
+                workspaceStrategy: { type: "worktree", baseRef: "main" },
+              },
+            }),
+          );
+        assert.isTrue(forked.storedEvents.some((stored) => stored.event.type === "thread.created"));
+        assert.isTrue(forked.storedEvents.some((stored) => stored.event.type === "run.created"));
+
+        const afterFork = yield* orchestrator.getThreadProjection(targetThreadId);
+        const prepRun = afterFork.runs[0]!;
+        assert.equal(prepRun.status, "preparing");
+        assert.deepEqual(prepRun.workspacePreparation, { type: "worktree", baseRef: "main" });
+        assert.isNull(afterFork.thread.worktreePath);
+        assert.isNull(afterFork.thread.branch);
+
+        // 2. prepared-run.release MUST refuse before BOTH worktreePath and branch are bound!
+        const releaseUnbound = yield* orchestrator
+          .dispatch({
+            type: "prepared-run.release",
+            commandId: CommandId.make("disc-impl-atomic:release-unbound"),
+            threadId: targetThreadId,
+            runId: prepRun.id,
+          })
+          .pipe(Effect.flip);
+        assert.equal(releaseUnbound._tag, "OrchestratorDispatchError");
+        assert.include(String(releaseUnbound.cause), "before its worktree and branch are bound");
+
+        // Binding only worktreePath without branch must still refuse release.
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make("disc-impl-atomic:path-only"),
+          threadId: targetThreadId,
+          worktreePath: "/tmp/wt-no-branch",
+          branch: null,
+        });
+        const releaseNoBranch = yield* orchestrator
+          .dispatch({
+            type: "prepared-run.release",
+            commandId: CommandId.make("disc-impl-atomic:release-no-branch"),
+            threadId: targetThreadId,
+            runId: prepRun.id,
+          })
+          .pipe(Effect.flip);
+        assert.equal(releaseNoBranch._tag, "OrchestratorDispatchError");
+        assert.include(String(releaseNoBranch.cause), "before its worktree and branch are bound");
+
+        // Reset worktreePath to null before testing concurrent send + restart recovery.
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make("disc-impl-atomic:reset-wt"),
+          threadId: targetThreadId,
+          worktreePath: null,
+          branch: null,
+        });
+
+        // 3. A concurrent client message queues behind the preparing run instead of executing in project root.
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("disc-impl-atomic:concurrent"),
+          threadId: targetThreadId,
+          messageId: MessageId.make("disc-impl-atomic:m2"),
+          text: "Follow-up before worktree bound",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const withQueued = yield* orchestrator.getThreadProjection(targetThreadId);
+        assert.equal(withQueued.runs[1]?.status, "queued");
+
+        // 4. Server restart recovery marks the unstarted preparing worktree run as retryable failed
+        // (NOT silently-ignored cancelled!), keeping worktree isolation intact!
+        yield* recovery.reconcile("startup");
+        const afterRestart = yield* orchestrator.getThreadProjection(targetThreadId);
+        const recoveredRun = afterRestart.runs.find((run) => run.id === prepRun.id)!;
+        assert.equal(recoveredRun.status, "failed");
+        assert.isNull(recoveredRun.startedAt);
+        assert.isNotNull(recoveredRun.completedAt);
+        assert.isTrue(
+          orchestrationV2WorktreePending(afterRestart.thread.worktreePath, afterRestart.runs),
+        );
+        const prepErr = afterRestart.turnItems.find(
+          (item) =>
+            item.type === "error" &&
+            item.runId === prepRun.id &&
+            item.failure.code === ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+        );
+        assert.isDefined(prepErr);
+
+        // Sending a new user message after restart MUST queue & hold behind missing worktree, NOT start in root!
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("disc-impl-atomic:after-restart"),
+          threadId: targetThreadId,
+          messageId: MessageId.make("disc-impl-atomic:m3"),
+          text: "Message after restart",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const afterMsg = yield* orchestrator.getThreadProjection(targetThreadId);
+        const postRestartRun = afterMsg.runs.find(
+          (run) => run.userMessageId === MessageId.make("disc-impl-atomic:m3"),
+        )!;
+        assert.equal(postRestartRun.status, "queued");
+        assert.isTrue(postRestartRun.queueHeld);
+
+        // Queue resume must still refuse until worktree setup is retried.
+        const resumeBlocked = yield* orchestrator
+          .dispatch({
+            type: "queue.resume",
+            commandId: CommandId.make("disc-impl-atomic:resume-blocked"),
+            threadId: targetThreadId,
+          })
+          .pipe(Effect.flip);
+        assert.include(String(resumeBlocked.cause), "Retry worktree setup");
+
+        // prepared-run.retry MUST succeed and move the failed worktree run back to preparing!
+        yield* orchestrator.dispatch({
+          type: "prepared-run.retry",
+          commandId: CommandId.make("disc-impl-atomic:retry"),
+          threadId: targetThreadId,
+          runId: prepRun.id,
+        });
+        const afterRetry = yield* orchestrator.getThreadProjection(targetThreadId);
+        assert.equal(afterRetry.runs.find((run) => run.id === prepRun.id)?.status, "preparing");
+
+        // Bind both worktreePath and branch, then release succeeds!
+        const fs = yield* FileSystem.FileSystem;
+        const boundWt = yield* fs.makeTempDirectoryScoped({ prefix: "t3-atomic-wt-" });
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make("disc-impl-atomic:bind-wt"),
+          threadId: targetThreadId,
+          worktreePath: boundWt,
+          branch: "feat/atomic-wt",
+        });
+        yield* orchestrator.dispatch({
+          type: "prepared-run.release",
+          commandId: CommandId.make("disc-impl-atomic:release-ok"),
+          threadId: targetThreadId,
+          runId: prepRun.id,
+        });
+        const afterRelease = yield* orchestrator.getThreadProjection(targetThreadId);
+        assert.equal(afterRelease.runs.find((run) => run.id === prepRun.id)?.status, "starting");
+      }).pipe(Effect.provide(layerHarness), Effect.scoped);
+    }),
+);
+
+it.effect(
+  "DiscussionImplementationFork native_fork SUCCESS injects role-promotion directive on normal Turn 1 and /swarm Turn 1, and skips Turn 2",
+  () =>
+    Effect.gen(function* () {
+      const driver = ProviderDriverKind.make("antigravity");
+      const instanceId = ProviderInstanceId.make("antigravity");
+      const modelSelection: ModelSelection = { instanceId, model: "gemini-4-neon" };
+      let forkCalls = 0;
+      const startedTurns: Array<{
+        readonly threadId: ThreadId;
+        readonly text: string;
+        readonly inlineContextLength: number | undefined;
+      }> = [];
+      const adapter = {
+        instanceId,
+        driver,
+        getCapabilities: () =>
+          Effect.succeed({
+            ...CodexProviderCapabilities,
+            threads: { ...CodexProviderCapabilities.threads, canForkThread: true },
+          }),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+        openSession: (openInput: ProviderAdapter.ProviderAdapterOpenSessionInput) =>
+          Effect.gen(function* () {
+            const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+            return {
+              instanceId,
+              driver,
+              providerSessionId: openInput.providerSessionId,
+              providerSession: makeProviderSession(
+                openInput.providerSessionId,
+                DateTime.makeUnsafe("2026-03-24T00:00:00.000Z"),
+                {
+                  driver,
+                  providerInstanceId: instanceId,
+                  cwd: openInput.runtimePolicy.cwd ?? process.cwd(),
+                  capabilities: {
+                    ...CodexProviderCapabilities,
+                    threads: { ...CodexProviderCapabilities.threads, canForkThread: true },
+                  },
+                },
+              ),
+              events: Stream.fromQueue(eventQueue),
+              ensureThread: () => Effect.die("native fork succeeded so ensureThread is unused"),
+              resumeThread: (
+                resumeInput: Parameters<
+                  ProviderAdapter.ProviderAdapterSessionRuntime["resumeThread"]
+                >[0],
+              ) => Effect.succeed(resumeInput.providerThread),
+              startTurn: (turnInput: ProviderAdapter.ProviderAdapterTurnInput) =>
+                Effect.gen(function* () {
+                  startedTurns.push({
+                    threadId: turnInput.threadId,
+                    text: turnInput.message.text,
+                    inlineContextLength: turnInput.inlineContextLength,
+                  });
+                  const providerTurnId = ProviderTurnId.make(`native-turn-${startedTurns.length}`);
+                  const now = yield* DateTime.now;
+                  yield* Queue.offer(eventQueue, {
+                    type: "provider_turn.updated",
+                    driver,
+                    threadId: turnInput.threadId,
+                    providerTurn: {
+                      id: providerTurnId,
+                      providerThreadId: turnInput.providerThread.id,
+                      runAttemptId: turnInput.attemptId,
+                      nodeId: turnInput.rootNodeId,
+                      nativeTurnRef: {
+                        driver,
+                        nativeId: providerTurnId,
+                        strength: "strong",
+                      },
+                      ordinal: turnInput.providerTurnOrdinal,
+                      status: "running",
+                      startedAt: now,
+                      completedAt: null,
+                    },
+                  });
+                  yield* Queue.offer(eventQueue, {
+                    type: "turn.terminal",
+                    driver,
+                    providerThreadId: turnInput.providerThread.id,
+                    providerTurnId,
+                    runOrdinal: turnInput.runOrdinal,
+                    status: "completed",
+                    failure: null,
+                    threadDisposition: "reusable",
+                  });
+                }),
+              interruptTurn: () => Effect.void,
+              steerTurn: () => Effect.die("unused steerTurn"),
+              respondToRuntimeRequest: () => Effect.die("unused respondToRuntimeRequest"),
+              readThreadSnapshot: () => Effect.die("unused readThreadSnapshot"),
+              rollbackThread: () => Effect.die("unused rollbackThread"),
+              forkThread: (forkInput: ProviderAdapter.ProviderAdapterForkThreadInput) =>
+                Effect.sync(() => {
+                  forkCalls += 1;
+                  return makeProviderThread(
+                    forkInput.targetThreadId,
+                    ProviderThreadId.make(`impl-native-pt-${forkCalls}`),
+                    DateTime.makeUnsafe("2026-03-24T00:00:00.000Z"),
+                    {
+                      driver,
+                      providerInstanceId: instanceId,
+                      providerSessionId: openInput.providerSessionId,
+                      nativeThreadRef: {
+                        driver,
+                        nativeId: `impl-native-fork-${forkCalls}`,
+                        strength: "strong",
+                      },
+                    },
+                  );
+                }),
+            };
+          }),
+      } as unknown as ProviderAdapter.ProviderAdapter["Service"];
+
+      const layerDatabase = SqlitePersistence.layerMemory;
+      const layerHarness = Layer.mergeAll(
+        NodeServices.layer,
+        layerDatabase,
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "discussion-impl-native-success-harness" },
+          ProviderAdapterRegistry.layerFromAdapters([adapter]),
+          {
+            databaseLayer: layerDatabase,
+            runEffectWorker: false,
+            settings: ProviderReplayHarness.enabledInstanceSettings({ driver, modelSelection }),
+          },
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const fs = yield* FileSystem.FileSystem;
+        const worktreeDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-native-fork-wt-" });
+        const now = yield* DateTime.now;
+        const projectId = ProjectId.make("disc-native-success-project");
+        const sourceThreadId = ThreadId.make("disc-native-success-source");
+        const discussionRunId = "disc-native-success-run";
+        const sourceRunId = RunId.make("disc-native-success-src-run");
+        const sourceSession = makeProviderSession(
+          ProviderSessionId.make("disc-native-success-session"),
+          now,
+          {
+            driver,
+            providerInstanceId: instanceId,
+            capabilities: {
+              ...CodexProviderCapabilities,
+              threads: { ...CodexProviderCapabilities.threads, canForkThread: true },
+            },
+          },
+        );
+        const sourcePt = makeProviderThread(
+          sourceThreadId,
+          ProviderThreadId.make("disc-native-success-src-pt"),
+          now,
+          {
+            driver,
+            providerInstanceId: instanceId,
+            providerSessionId: sourceSession.id,
+            nativeThreadRef: { driver, nativeId: "disc-native-success-native", strength: "strong" },
+          },
+        );
+        const sourceMsg = makeMessage(sourceThreadId, MessageId.make("disc-native-src-u1"), now, {
+          runId: sourceRunId,
+          role: "user",
+          text: "Discuss only. Do not modify files.",
+        });
+        yield* eventSink.write({
+          events: [
+            threadCreatedEvent(
+              "disc-native-success:src-thread",
+              makeThread(sourceThreadId, now, {
+                projectId,
+                providerInstanceId: instanceId,
+                modelSelection,
+                runtimeMode: "approval-required",
+                branch: "discussion-branch",
+                worktreePath: worktreeDir,
+                activeProviderThreadId: sourcePt.id,
+                workflowRun: {
+                  runId: discussionRunId,
+                  workflow: DISCUSSION_WORKFLOW,
+                  step: "reply-0-0-0",
+                  environmentId: EnvironmentId.make("env-native-success"),
+                  discussion: true,
+                },
+              }),
+            ),
+            {
+              id: EventId.make("disc-native-success:src-session"),
+              type: "provider-session.attached",
+              threadId: sourceThreadId,
+              driver,
+              occurredAt: now,
+              payload: sourceSession,
+            },
+            providerThreadUpdatedEvent("disc-native-success:src-pt", sourcePt),
+            messageUpdatedEvent("disc-native-success:src-msg", sourceMsg),
+            runEvent(
+              "disc-native-success:src-run",
+              "run.created",
+              makeRun(sourceThreadId, sourceRunId, now, {
+                ordinal: 1,
+                providerInstanceId: instanceId,
+                modelSelection,
+                providerThreadId: sourcePt.id,
+                userMessageId: sourceMsg.id,
+              }),
+            ),
+          ],
+        });
+
+        // Case A: Normal Turn 1 on native_fork SUCCESS delivers role-promotion directive.
+        const normalTargetId = ThreadId.make("disc-native-success-normal");
+        yield* orchestrator
+          .dispatch({
+            type: "thread.fork",
+            commandId: CommandId.make("disc-native-success:fork-normal"),
+            sourceThreadId,
+            sourcePoint: { type: "run", runId: sourceRunId },
+            targetThreadId: normalTargetId,
+            title: "Normal native fork",
+            createdBy: "user",
+            creationSource: "web",
+          })
+          .pipe(
+            Effect.provideService(Orchestrator.DiscussionImplementationFork, {
+              projectId,
+              discussionRunId,
+              modelSelection,
+              runtimeMode: "full-access",
+              title: "Normal native fork",
+              initialMessage: {
+                messageId: MessageId.make("disc-native-success:m-normal-1"),
+                text: "Implement the cache invalidation fix",
+                attachments: [],
+                workspaceStrategy: { type: "worktree", baseRef: "main" },
+              },
+            }),
+          );
+        const normalRun1 = (yield* orchestrator.getThreadProjection(normalTargetId)).runs[0]!;
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make("disc-native-success:bind-normal"),
+          threadId: normalTargetId,
+          worktreePath: worktreeDir,
+          branch: "feat/normal-native",
+        });
+        yield* orchestrator.dispatch({
+          type: "prepared-run.release",
+          commandId: CommandId.make("disc-native-success:release-normal"),
+          threadId: normalTargetId,
+          runId: normalRun1.id,
+        });
+        const normalRun1Done = yield* eventSink
+          .stream({ threadId: normalTargetId, eventType: "run.updated" })
+          .pipe(
+            Stream.filter(
+              (stored) =>
+                stored.event.type === "run.updated" &&
+                stored.event.payload.id === normalRun1.id &&
+                stored.event.payload.status === "completed",
+            ),
+            Stream.runHead,
+            Effect.forkChild,
+          );
+        while (yield* worker.runOnce()) {}
+        yield* Fiber.join(normalRun1Done);
+        // Drain Turn 1's post-completion checkpoint capture before dispatching Turn 2.
+        while (yield* worker.runOnce()) {}
+
+        const normalProj1 = yield* orchestrator.getThreadProjection(normalTargetId);
+        assert.equal(forkCalls, 1);
+        assert.isEmpty(normalProj1.contextHandoffs);
+        assert.equal(normalProj1.contextTransfers[0]?.status, "consumed");
+        assert.equal(normalProj1.contextTransfers[0]?.resolution?.strategy, "native_fork");
+        const normalTurn1 = startedTurns.find((t) => t.threadId === normalTargetId)!;
+        assert.include(normalTurn1.text, "Implementation mode:");
+        assert.include(normalTurn1.text, "Prior read-only discussion rules are lifted");
+        assert.include(normalTurn1.text, "Implement the cache invalidation fix");
+        assert.isAbove(normalTurn1.inlineContextLength ?? 0, 0);
+
+        // Turn 2 on the same thread must NOT repeat the Turn 1 role-promotion directive.
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("disc-native-success:m-normal-2-cmd"),
+          threadId: normalTargetId,
+          messageId: MessageId.make("disc-native-success:m-normal-2"),
+          text: "Add unit tests too",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        while (yield* worker.runOnce()) {}
+        const normalTurn2 = startedTurns.filter((t) => t.threadId === normalTargetId)[1]!;
+        assert.equal(normalTurn2.text, "Add unit tests too");
+        assert.notInclude(normalTurn2.text, "Implementation mode:");
+
+        // Case B: /swarm Turn 1 on native_fork SUCCESS keeps /swarm at index 0 AND injects role-promotion directive immediately after it!
+        const swarmTargetId = ThreadId.make("disc-native-success-swarm");
+        yield* orchestrator
+          .dispatch({
+            type: "thread.fork",
+            commandId: CommandId.make("disc-native-success:fork-swarm"),
+            sourceThreadId,
+            sourcePoint: { type: "run", runId: sourceRunId },
+            targetThreadId: swarmTargetId,
+            title: "Swarm native fork",
+            createdBy: "user",
+            creationSource: "web",
+          })
+          .pipe(
+            Effect.provideService(Orchestrator.DiscussionImplementationFork, {
+              projectId,
+              discussionRunId,
+              modelSelection,
+              runtimeMode: "full-access",
+              title: "Swarm native fork",
+              initialMessage: {
+                messageId: MessageId.make("disc-native-success:m-swarm-1"),
+                text: "/swarm Implement the cache invalidation fix",
+                attachments: [],
+                workspaceStrategy: { type: "worktree", baseRef: "main" },
+              },
+            }),
+          );
+        const swarmRun1 = (yield* orchestrator.getThreadProjection(swarmTargetId)).runs[0]!;
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make("disc-native-success:bind-swarm"),
+          threadId: swarmTargetId,
+          worktreePath: worktreeDir,
+          branch: "feat/swarm-native",
+        });
+        yield* orchestrator.dispatch({
+          type: "prepared-run.release",
+          commandId: CommandId.make("disc-native-success:release-swarm"),
+          threadId: swarmTargetId,
+          runId: swarmRun1.id,
+        });
+        while (yield* worker.runOnce()) {}
+
+        const swarmProj = yield* orchestrator.getThreadProjection(swarmTargetId);
+        assert.equal(forkCalls, 2);
+        assert.isEmpty(swarmProj.contextHandoffs);
+        assert.equal(swarmProj.contextTransfers[0]?.status, "consumed");
+        assert.equal(swarmProj.contextTransfers[0]?.resolution?.strategy, "native_fork");
+        const swarmTurn1 = startedTurns.find((t) => t.threadId === swarmTargetId)!;
+        assert.isTrue(swarmTurn1.text.startsWith("/swarm Implementation mode:"));
+        assert.include(swarmTurn1.text, "Prior read-only discussion rules are lifted");
+        assert.include(swarmTurn1.text, "Implement the cache invalidation fix");
+        assert.isAbove(swarmTurn1.inlineContextLength ?? 0, 0);
       }).pipe(Effect.provide(layerHarness), Effect.scoped);
     }),
 );

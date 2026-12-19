@@ -63,6 +63,7 @@ interface LaunchFixtureOptions {
   readonly taskFolders?: Layer.Layer<TaskFolders.TaskFolders>;
   readonly generateBranchName?: TextGeneration.TextGeneration["Service"]["generateBranchName"];
   readonly serverSettings?: Parameters<typeof ServerSettings.layerTest>[0];
+  readonly isScratch?: boolean;
 }
 
 const makeLaunchFixture = (options: LaunchFixtureOptions) => {
@@ -135,7 +136,7 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
           ...service,
           scratchRoot: Effect.succeedNone,
           settledScratchRoot: Effect.succeedNone,
-          isScratchProject: () => Effect.succeed(false),
+          isScratchProject: () => Effect.succeed(options.isScratch === true),
           folderForThread: () => Effect.succeedNone,
           namedProjectsRoot: "/projects",
         }),
@@ -867,4 +868,40 @@ it.live(
         }).pipe(Effect.provide(layerTaskFolders));
       }),
     ),
+);
+
+it.live(
+  "rejects explicit strictWorktree requests on Scratch projects instead of degrading to root",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const scratchDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-launch-scratch-" });
+      const fixture = makeLaunchFixture({ workspaceRoot: scratchDir, isScratch: true });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const baseCheckError = yield* launches
+          .checkWorktreeBase({
+            projectId,
+            workspaceStrategy: { type: "worktree", baseRef: "HEAD" },
+            strictWorktree: true,
+          })
+          .pipe(Effect.flip);
+        assert.equal(baseCheckError._tag, "ThreadLaunchNotRepositoryError");
+
+        const launchError = yield* launches
+          .launch({
+            ...launchInput({
+              command: "launch:strict-scratch",
+              thread: "thread:strict-scratch",
+              message: "Start in worktree",
+              workspace: { type: "worktree", baseRef: "HEAD" },
+            }),
+            strictWorktree: true,
+          })
+          .pipe(Effect.flip);
+        assert(launchError._tag === "ThreadLaunchError");
+        assert.equal(launchError.operation, "provision-worktree");
+        assert.include(String(launchError.cause), "is not a Git repository");
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );

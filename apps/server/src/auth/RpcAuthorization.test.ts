@@ -23,6 +23,7 @@ import {
   AuthTerminalReadScope,
   AuthTerminalOperateScope,
   CommandId,
+  clientRpcRequiredScopes,
   mcpClientScopes,
   MessageId,
   ORCHESTRATION_V2_WS_METHODS,
@@ -964,6 +965,99 @@ it.effect("requires provider management to send /logout through chat", () =>
       "manager",
     ]);
   }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "requires provider management to send /logout through workflows.startDiscussionImplementation",
+  () =>
+    Effect.gen(function* () {
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (
+            tag,
+          ): tag is Exclude<
+            keyof typeof RPC_REQUIRED_SCOPES,
+            typeof WS_METHODS.workflowsStartDiscussionImplementation
+          > => tag !== WS_METHODS.workflowsStartDiscussionImplementation,
+        ),
+      );
+      const handled: string[] = [];
+      const handler = group.toLayerHandler(
+        WS_METHODS.workflowsStartDiscussionImplementation,
+        (input) =>
+          Effect.sync(() => {
+            handled.push(input.idempotencyKey);
+            return {
+              threadId: ThreadId.make(`thread:impl:${input.idempotencyKey}`),
+              inheritanceMode: "fresh" as const,
+            };
+          }),
+      );
+      const baseInput = {
+        runId: "disc-auth-run",
+        turn: 1,
+        titleSeed: "Implement fix",
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+        runtimeMode: "full-access" as const,
+        workspace: "root" as const,
+      };
+      const logoutPayload = {
+        ...baseInput,
+        idempotencyKey: "logout-bare",
+        text: " /LOGOUT ",
+      };
+      const swarmLogoutPayload = {
+        ...baseInput,
+        idempotencyKey: "logout-swarm",
+        text: "/logout",
+        useSwarm: true,
+      };
+      const normalPayload = {
+        ...baseInput,
+        idempotencyKey: "normal",
+        text: "Implement the fix",
+      };
+
+      expect(
+        clientRpcRequiredScopes(WS_METHODS.workflowsStartDiscussionImplementation, logoutPayload),
+      ).toEqual([AuthOrchestrationOperateScope, AuthProvidersManageScope]);
+      expect(
+        clientRpcRequiredScopes(
+          WS_METHODS.workflowsStartDiscussionImplementation,
+          swarmLogoutPayload,
+        ),
+      ).toEqual([AuthOrchestrationOperateScope]);
+      expect(
+        clientRpcRequiredScopes(WS_METHODS.workflowsStartDiscussionImplementation, normalPayload),
+      ).toEqual([AuthOrchestrationOperateScope]);
+
+      const operator = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.merge(handler, RpcAuthorization.layer([AuthOrchestrationOperateScope])),
+        ),
+      );
+      const call = operator[WS_METHODS.workflowsStartDiscussionImplementation];
+      yield* call(normalPayload);
+      yield* call(swarmLogoutPayload);
+      expect(yield* call(logoutPayload).pipe(Effect.flip)).toMatchObject({
+        _tag: "EnvironmentAuthorizationError",
+        requiredPermission: AuthProvidersManageScope,
+      });
+
+      const manager = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.merge(
+            handler,
+            RpcAuthorization.layer([AuthOrchestrationOperateScope, AuthProvidersManageScope]),
+          ),
+        ),
+      );
+      yield* manager[WS_METHODS.workflowsStartDiscussionImplementation]({
+        ...logoutPayload,
+        idempotencyKey: "logout-manager",
+      });
+      expect(handled).toEqual(["normal", "logout-swarm", "logout-manager"]);
+    }).pipe(Effect.scoped),
 );
 
 it.effect("restricts custom sync relay configuration to relay configure and write scopes", () =>

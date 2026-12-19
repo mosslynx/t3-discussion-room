@@ -20,6 +20,7 @@ import {
   type DiscussionReviewSnapshot,
   type ServerProvider,
   type WorkflowRun,
+  type WorkflowRunDetail,
   type WorkflowStep,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
@@ -76,14 +77,19 @@ import {
   formatDiscussionReplyToQuestion,
   groupSidebarProjectEntries,
   interleaveSidebarEntries,
+  isDiscussionRoomDetailValidForThread,
   isTypingLeadingDiscussionMention,
   mergeSidebarSearchResults,
+  nextCustomFollowUpsDraft,
   nextDiscussionMemberName,
   parseDiscussionSearchParam,
   removeDiscussionDraftQuote,
   resolveDiscussionCompareLayout,
+  resolveDiscussionImplementationInheritanceMode,
+  resolveDiscussionImplementationInheritedFrom,
   resolveDiscussionPublicTitle,
   resolveDiscussionSummaryAttribution,
+  resolveNextDiscussionButtonRunId,
   searchSidebarDiscussions,
   selectDiscussionImplementationTargetTurn,
   selectDiscussionRoomSearchParam,
@@ -4083,5 +4089,159 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
         turnFollowUps: 18,
       }),
     ).toBe(18);
+
+    // Strict integer draft guard rejects decimals, signs, letters, and whitespace-only pastes.
+    expect(nextCustomFollowUpsDraft("")).toBe("");
+    expect(nextCustomFollowUpsDraft("15")).toBe("15");
+    expect(nextCustomFollowUpsDraft(" 20 ")).toBe("20");
+    expect(nextCustomFollowUpsDraft("0")).toBe("0");
+    expect(nextCustomFollowUpsDraft("1.5")).toBeNull();
+    expect(nextCustomFollowUpsDraft("-10")).toBeNull();
+    expect(nextCustomFollowUpsDraft("+10")).toBeNull();
+    expect(nextCustomFollowUpsDraft("abc")).toBeNull();
+    expect(nextCustomFollowUpsDraft("   ")).toBeNull();
+  });
+
+  it("resolves live fork fallback inheritance modes, validates discussionRoom thread membership, and ignores stale memorized runs", () => {
+    const implThreadId = ThreadId.make("impl-fork-1");
+    const unrelatedThreadId = ThreadId.make("unrelated-thread");
+    const projectId = ProjectId.make("proj-1");
+
+    expect(
+      resolveDiscussionImplementationInheritanceMode({
+        inheritedFrom: undefined,
+        threadId: implThreadId,
+      }),
+    ).toBeNull();
+    expect(
+      resolveDiscussionImplementationInheritanceMode({
+        inheritedFrom: { member: 0, mode: "native_fork" },
+        threadId: implThreadId,
+        contextTransfers: [
+          {
+            type: "fork",
+            targetThreadId: implThreadId,
+            status: "pending",
+            resolution: null,
+          },
+        ],
+      }),
+    ).toBe("native_fork");
+    expect(
+      resolveDiscussionImplementationInheritanceMode({
+        inheritedFrom: { member: 0, mode: "native_fork" },
+        threadId: implThreadId,
+        contextTransfers: [
+          {
+            type: "fork",
+            targetThreadId: implThreadId,
+            status: "consumed",
+            resolution: { strategy: "portable_context" },
+          },
+        ],
+      }),
+    ).toBe("portable_context");
+    expect(
+      resolveDiscussionImplementationInheritedFrom({
+        inheritedFrom: { member: 0, mode: "native_fork" },
+        threadId: implThreadId,
+        contextTransfers: [
+          {
+            type: "fork",
+            targetThreadId: implThreadId,
+            status: "resolved_portable",
+            resolution: { strategy: "portable_context" },
+          },
+        ],
+      }),
+    ).toEqual({ member: 0, mode: "portable_context" });
+
+    const detail: WorkflowRunDetail = {
+      run: {
+        runId: "run-1",
+        workflow: DISCUSSION_WORKFLOW,
+        version: 1,
+        title: "Architecture",
+        status: "waiting",
+        detail: null,
+        result: null,
+        pauses: 0,
+        retired: false,
+        resumesAt: null,
+        parentRunId: null,
+        parentStep: null,
+        tags: [discussionProjectTag(projectId)],
+        startedAt: "2026-06-01T10:00:00.000Z",
+        updatedAt: "2026-06-01T10:01:00.000Z",
+        endedAt: null,
+      },
+      discussion: {
+        project: projectId,
+        baseRef: sha,
+        question: "Architecture",
+        mode: "chat",
+        chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+        participants: [
+          { name: "Codex", instanceId: codex.instanceId, model: codex.model },
+          { name: "AGY", instanceId: agy.instanceId, model: agy.model },
+        ],
+      },
+      steps: [
+        step("impl-0", null, {
+          threadId: implThreadId,
+          turn: 0,
+          label: "Codex",
+          member: 0,
+          linkedAt: "2026-06-01T10:01:00.000Z",
+        }),
+      ],
+      references: [],
+    };
+    expect(
+      isDiscussionRoomDetailValidForThread({ detail, projectId, activeThreadId: implThreadId }),
+    ).toEqual({ validDiscussion: true, linkedThread: true });
+    expect(
+      isDiscussionRoomDetailValidForThread({
+        detail,
+        projectId,
+        activeThreadId: unrelatedThreadId,
+      }),
+    ).toEqual({ validDiscussion: true, linkedThread: false });
+    expect(
+      isDiscussionRoomDetailValidForThread({
+        detail,
+        projectId: ProjectId.make("proj-other"),
+        activeThreadId: implThreadId,
+      }),
+    ).toEqual({ validDiscussion: false, linkedThread: false });
+
+    // Valid active ?discussionRoom= overrides stale memorized run; deleted/invalid runs never win.
+    expect(
+      resolveNextDiscussionButtonRunId({
+        activeDiscussionRoomRunId: "run-room",
+        activeDiscussionRoomValid: true,
+        memorizedDiscussionRunId: "run-stale",
+        threadWorkflowDiscussionRunId: null,
+        liveRunIds: new Set(["run-room", "run-stale"]),
+      }),
+    ).toBe("run-room");
+    expect(
+      resolveNextDiscussionButtonRunId({
+        activeDiscussionRoomRunId: "run-invalid",
+        activeDiscussionRoomValid: false,
+        memorizedDiscussionRunId: "run-deleted",
+        threadWorkflowDiscussionRunId: "run-deleted",
+        liveRunIds: new Set(["run-live"]),
+      }),
+    ).toBeNull();
+    expect(
+      resolveNextDiscussionButtonRunId({
+        activeDiscussionRoomRunId: null,
+        activeDiscussionRoomValid: false,
+        memorizedDiscussionRunId: "run-live",
+        threadWorkflowDiscussionRunId: null,
+        liveRunIds: new Set(["run-live"]),
+      }),
+    ).toBe("run-live");
   });
 });

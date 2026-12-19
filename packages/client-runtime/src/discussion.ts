@@ -98,17 +98,22 @@ export function clampDiscussionFollowUps(
   );
 }
 
-export function sanitizeDiscussionFollowUpsInput(raw: string): string {
-  return raw.replace(/\D+/g, "");
+const PURE_ASCII_DIGITS = /^\d*$/;
+
+export function sanitizeDiscussionFollowUpsInput(raw: string, previous = ""): string {
+  const trimmed = raw.trim();
+  if (PURE_ASCII_DIGITS.test(trimmed)) return trimmed;
+  const fallback = previous.trim();
+  return PURE_ASCII_DIGITS.test(fallback) ? fallback : "";
 }
 
 export function parseDiscussionFollowUpsInput(
   raw: string,
   options?: { readonly clamp?: boolean },
 ): number | null {
-  const digits = sanitizeDiscussionFollowUpsInput(raw);
-  if (digits.length === 0) return null;
-  const parsed = Number.parseInt(digits, 10);
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || !PURE_ASCII_DIGITS.test(trimmed)) return null;
+  const parsed = Number.parseInt(trimmed, 10);
   if (!Number.isFinite(parsed)) return null;
   if (options?.clamp === false) {
     return parsed >= MIN_DISCUSSION_FOLLOW_UPS && parsed <= MAX_DISCUSSION_FOLLOW_UPS

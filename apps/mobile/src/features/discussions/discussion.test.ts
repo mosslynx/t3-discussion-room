@@ -108,12 +108,16 @@ import {
   isValidBaseRefSha,
   latestReplyKeyByThread,
   matchesLeadingMentionQuery,
+  nextCustomFollowUpsDraft,
   providerDisplayNamesMap,
   queuedDiscussionFingerprint,
   reconcileComposerRoomState,
+  resolveDiscussionImplementationInheritanceMode,
+  resolveDiscussionImplementationInheritedFrom,
   resolveDiscussionImplementationLaunchNotice,
   resolveDiscussionImplementationRuntimeMode,
   resolveDiscussionImplementSheetDefaults,
+  resolveDiscussionImplementSubmitTransition,
   resolveDiscussionJumpPlan,
   resolveDiscussionMemberMemoryToggleState,
   resolveDiscussionPublicTurns,
@@ -3755,7 +3759,39 @@ describe("discussion member memory inheritance UI & dispatch", () => {
     }
     expect(linkErrorMock.rememberSource).not.toHaveBeenCalled();
 
-    // 3. Older server lacking discussionMemberFork falls back cleanly to legacy startTurn + linkImplementation.
+    // P2 #2: linkError keeps the retry idempotencyKey intact, keeps the sheet open, and avoids auto-navigating.
+    const linkErrorTransition = resolveDiscussionImplementSubmitTransition({
+      result: linkErrorResult,
+      effectiveBaseRef: baseRef,
+    });
+    expect(linkErrorTransition).toEqual({
+      keepAttemptKey: true,
+      closeSheet: false,
+      navigateToThreadId: null,
+      pendingLinkRetry: {
+        threadId: implThreadId,
+        baseRef,
+        dirty: false,
+      },
+      error:
+        "Implementation started, but could not link to this discussion.\nDiscussion already ended.",
+      notice: null,
+    });
+    const cleanLaunchTransition = resolveDiscussionImplementSubmitTransition({
+      result: forkResult,
+      effectiveBaseRef: baseRef,
+    });
+    expect(cleanLaunchTransition).toEqual({
+      keepAttemptKey: false,
+      closeSheet: true,
+      navigateToThreadId: implThreadId,
+      pendingLinkRetry: null,
+      error: null,
+      notice: null,
+    });
+
+    // 3. Older server lacking discussionMemberFork falls back cleanly to legacy startTurn + linkImplementation
+    //    and preserves explicit baseRef on worktree launch (P2 #4).
     const legacyMock = createMockDeps({ supportsFork: false });
     const legacyResult = await executeDiscussionImplementationDispatch(
       {
@@ -3787,9 +3823,42 @@ describe("discussion member memory inheritance UI & dispatch", () => {
     });
     expect(legacyMock.startDiscussionImplementation).not.toHaveBeenCalled();
     expect(legacyMock.startLegacyNewTurn).toHaveBeenCalledTimes(1);
+    expect(legacyMock.startLegacyNewTurn.mock.calls[0]![0].input.bootstrap).toMatchObject({
+      createThread: { branch: baseRef },
+      prepareWorktree: { baseBranch: baseRef },
+    });
     expect(legacyMock.linkLegacyImplementationInBackground).toHaveBeenCalledTimes(1);
 
-    // 4. Continue mode stays untouched even when discussionMemberFork === true (no re-forking).
+    // Legacy local workspace omits prepareWorktree and keeps branch: null even if baseRef was provided.
+    const legacyLocalMock = createMockDeps({ supportsFork: false });
+    await executeDiscussionImplementationDispatch(
+      {
+        mode: "new",
+        environmentId: envId,
+        runId: "run-1",
+        turn: 0,
+        projectId,
+        projectCwd: "/repo/app",
+        discussionTitle: "Legacy local test",
+        brief: "Implement locally.",
+        modelSelection: codexSelection,
+        runtimeMode: "auto",
+        driverKind: "codex",
+        workspaceMode: "local",
+        baseRef,
+        useSwarm: false,
+        resolve: mSource,
+      },
+      legacyLocalMock.deps,
+    );
+    expect(legacyLocalMock.startLegacyNewTurn.mock.calls[0]![0].input.bootstrap).toMatchObject({
+      createThread: { branch: null },
+    });
+    expect(
+      legacyLocalMock.startLegacyNewTurn.mock.calls[0]![0].input.bootstrap.prepareWorktree,
+    ).toBeUndefined();
+
+    // 4. Continue mode stays untouched even when discussionMemberFork === true and preserves inheritedFrom (P2 #3).
     const continueMock = createMockDeps({ supportsFork: true });
     const existingThread = {
       id: ThreadId.make("existing-impl-thread"),
@@ -3811,6 +3880,7 @@ describe("discussion member memory inheritance UI & dispatch", () => {
         driverKind: "codex",
         label: "Codex",
         member: 0,
+        inheritedFrom: { member: 0, mode: "native_fork" },
         resolve: mSource,
       },
       continueMock.deps,
@@ -3823,6 +3893,52 @@ describe("discussion member memory inheritance UI & dispatch", () => {
     expect(continueMock.startDiscussionImplementation).not.toHaveBeenCalled();
     expect(continueMock.startContinueTurn).toHaveBeenCalledTimes(1);
     expect(continueMock.startContinueTurn.mock.calls[0]![0].input.dispatchMode).toBe("queue");
-    expect(continueMock.linkLegacyImplementationInBackground).toHaveBeenCalledTimes(1);
+    expect(continueMock.linkLegacyImplementationInBackground).toHaveBeenCalledWith(
+      expect.objectContaining({
+        threadId: existingThread.id,
+        member: 0,
+        inheritedFrom: { member: 0, mode: "native_fork" },
+      }),
+    );
+
+    // P2 #3: live fork transfer async fallback to portable_context overrides stale native_fork badge.
+    expect(
+      resolveDiscussionImplementationInheritanceMode({
+        inheritedFrom: { member: 0, mode: "native_fork" },
+        threadId: existingThread.id,
+        contextTransfers: [
+          {
+            type: "fork",
+            targetThreadId: existingThread.id,
+            status: "resolved_portable",
+            resolution: { strategy: "portable_context" },
+          },
+        ],
+      }),
+    ).toBe("portable_context");
+    expect(
+      resolveDiscussionImplementationInheritedFrom({
+        inheritedFrom: { member: 0, mode: "native_fork" },
+        threadId: existingThread.id,
+        contextTransfers: [
+          {
+            type: "fork",
+            targetThreadId: existingThread.id,
+            status: "consumed",
+            resolution: { strategy: "portable_context" },
+          },
+        ],
+      }),
+    ).toEqual({ member: 0, mode: "portable_context" });
+
+    // P2 #6: strict integer draft guard rejects decimals, signs, letters, and whitespace-only pastes.
+    expect(nextCustomFollowUpsDraft("")).toBe("");
+    expect(nextCustomFollowUpsDraft("12")).toBe("12");
+    expect(nextCustomFollowUpsDraft(" 9 ")).toBe("9");
+    expect(nextCustomFollowUpsDraft("1.5")).toBeNull();
+    expect(nextCustomFollowUpsDraft("-10")).toBeNull();
+    expect(nextCustomFollowUpsDraft("+10")).toBeNull();
+    expect(nextCustomFollowUpsDraft("abc")).toBeNull();
+    expect(nextCustomFollowUpsDraft("   ")).toBeNull();
   });
 });

@@ -29,6 +29,7 @@ import {
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -43,10 +44,7 @@ import { expect } from "vite-plus/test";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-import {
-  DiscussionImplementationFork,
-  DiscussionPublicPortableContext,
-} from "../orchestration-v2/Orchestrator.ts";
+import { DiscussionPublicPortableContext } from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import WorkflowOpenedRunReceiptsMigration from "../persistence/Migrations/122_WorkflowOpenedRunReceipts.ts";
@@ -69,8 +67,10 @@ import {
   discussionMemberBranchName,
   discussionReviewRef,
   discussionReviewRefPrefix,
+  launchDiscussionImplementation,
   prepareDiscussionReview,
   rebuildDiscussionReviewFromSnapshot,
+  resolveDiscussionPublicTitle,
   validateDiscussionImplementationThread,
 } from "./discussionImplementation.ts";
 import { type AgentResult, WorkflowAgents } from "./WorkflowAgents.ts";
@@ -1976,17 +1976,20 @@ it.live(
         database,
       );
 
-      // Build an in-memory mock orchestration layer that captures DiscussionImplementationFork
-      // and DiscussionPublicPortableContext directly, plus tracks launched threads & fork calls.
+      // Build an in-memory mock orchestration layer that captures atomic discussionFork
+      // and DiscussionPublicPortableContext directly, plus tracks launched threads & retries.
       const threadsById = new Map<ThreadId, OrchestrationV2ThreadShell>();
       const runsByThread = new Map<
         ThreadId,
         Array<{
           readonly id: RunId;
           readonly ordinal: number;
-          readonly status: "completed" | "preparing";
+          readonly status: "completed" | "preparing" | "failed" | "interrupted";
+          readonly startedAt: DateTime.Utc | null;
+          readonly completedAt: DateTime.Utc | null;
           readonly userMessageId: MessageId;
           readonly contextHandoffId: string | null;
+          readonly workspacePreparation?: ThreadLaunch.ThreadLaunchWorkspaceStrategy;
         }>
       >();
       const messagesByThread = new Map<ThreadId, Array<OrchestrationV2ConversationMessage>>();
@@ -1996,7 +1999,7 @@ it.live(
           readonly type: "fork";
           readonly targetThreadId: ThreadId;
           readonly sourceProviderInstanceId: ProviderInstanceId | null;
-          readonly status: "pending" | "consumed";
+          readonly status: "pending" | "consumed" | "resolved_portable";
           readonly resolution: { readonly strategy: "native_fork" | "portable_context" } | null;
         }>
       >();
@@ -2006,14 +2009,24 @@ it.live(
         readonly sourceThreadId: ThreadId;
         readonly sourceRunId: RunId | undefined;
         readonly targetThreadId: ThreadId;
-        readonly hasContextRef: boolean;
+        readonly discussionRunId: string;
+      }> = [];
+      const worktreeChecks: Array<{
+        readonly projectId: ProjectId;
+        readonly strictWorktree: boolean;
+      }> = [];
+      const retryPreparationCalls: Array<{
+        readonly threadId: ThreadId;
+        readonly runId: RunId;
       }> = [];
       const launchCalls: Array<{
         readonly threadId: ThreadId;
         readonly reuseExistingThread: boolean;
         readonly workspaceType: string;
+        readonly strictWorktree: boolean;
         readonly text: string;
         readonly hasDiscussionContextRecord: boolean;
+        readonly discussionContextTitle: string | null;
         readonly publicPortableMessages: ReadonlyArray<string> | null;
       }> = [];
       let failWorktreeCheck = false;
@@ -2046,46 +2059,21 @@ it.live(
               contextTransfers: transfersByThread.get(id) ?? [],
               contextHandoffs: handoffsByThread.get(id) ?? [],
             }),
-          dispatch: (command: {
-            readonly type: string;
-            readonly sourceThreadId: ThreadId;
-            readonly sourcePoint: { readonly type: string; readonly runId?: RunId };
-            readonly targetThreadId: ThreadId;
-            readonly title?: string;
-          }) =>
-            Effect.gen(function* () {
-              const ctx = yield* DiscussionImplementationFork;
-              forkDispatches.push({
-                sourceThreadId: command.sourceThreadId,
-                sourceRunId: command.sourcePoint.runId,
-                targetThreadId: command.targetThreadId,
-                hasContextRef: ctx !== undefined,
-              });
-              const source = threadsById.get(command.sourceThreadId)!;
-              const target = makeThreadShell({
-                id: command.targetThreadId,
-                projectId: ctx?.projectId ?? source.projectId,
-                title: ctx?.title ?? command.title ?? "Fork",
-              });
-              threadsById.set(command.targetThreadId, target);
-              transfersByThread.set(command.targetThreadId, [
-                {
-                  type: "fork",
-                  targetThreadId: command.targetThreadId,
-                  sourceProviderInstanceId: source.providerInstanceId,
-                  status: "pending",
-                  resolution: null,
-                },
-              ]);
-              return { storedEvents: [] };
-            }),
         } as unknown as ThreadManagement.ThreadManagementService["Service"]),
       );
       const layerLaunches = Layer.succeed(
         ThreadLaunch.ThreadLaunchService,
         ThreadLaunch.ThreadLaunchService.of({
-          checkWorktreeBase: () =>
-            failWorktreeCheck
+          checkWorktreeBase: (
+            checkInput: Parameters<
+              ThreadLaunch.ThreadLaunchService["Service"]["checkWorktreeBase"]
+            >[0],
+          ) => {
+            worktreeChecks.push({
+              projectId: checkInput.projectId,
+              strictWorktree: checkInput.strictWorktree === true,
+            });
+            return failWorktreeCheck
               ? Effect.fail(
                   new ThreadLaunch.ThreadLaunchNotRepositoryError({
                     projectId: PROJ_A,
@@ -2093,22 +2081,69 @@ it.live(
                     workspaceRoot: root,
                   }),
                 )
-              : Effect.void,
+              : Effect.void;
+          },
+          retryPreparation: (
+            retryInput: Parameters<
+              ThreadLaunch.ThreadLaunchService["Service"]["retryPreparation"]
+            >[0],
+          ) =>
+            Effect.sync(() => {
+              retryPreparationCalls.push({
+                threadId: retryInput.threadId,
+                runId: retryInput.runId,
+              });
+              const existingRuns = runsByThread.get(retryInput.threadId) ?? [];
+              runsByThread.set(
+                retryInput.threadId,
+                existingRuns.map((run) =>
+                  run.id === retryInput.runId
+                    ? { ...run, status: "preparing" as const, completedAt: null }
+                    : run,
+                ),
+              );
+              return { sequence: 1, storedEvents: [] };
+            }),
+          prepareRun: () => Effect.void,
           launch: (launchInput: ThreadLaunch.ThreadLaunchInput) =>
             Effect.gen(function* () {
               const publicPortable = yield* DiscussionPublicPortableContext;
               const threadId = launchInput.threadId!;
               const text = launchInput.initialMessage?.text ?? "";
-              const hasDiscussionContextRecord =
-                launchInput.initialMessage?.context?.records.some(
-                  (record) => record.kind === "discussion",
-                ) ?? false;
+              const discussionRecord = launchInput.initialMessage?.context?.records.find(
+                (record) => record.kind === "discussion",
+              );
+              const hasDiscussionContextRecord = discussionRecord !== undefined;
+              const discussionContextTitle =
+                discussionRecord !== undefined && "title" in discussionRecord
+                  ? discussionRecord.title
+                  : null;
+              if (launchInput.discussionFork !== undefined) {
+                forkDispatches.push({
+                  sourceThreadId: launchInput.discussionFork.sourceThreadId,
+                  sourceRunId: launchInput.discussionFork.sourcePoint.runId,
+                  targetThreadId: threadId,
+                  discussionRunId: launchInput.discussionFork.discussionRunId,
+                });
+                const source = threadsById.get(launchInput.discussionFork.sourceThreadId)!;
+                transfersByThread.set(threadId, [
+                  {
+                    type: "fork",
+                    targetThreadId: threadId,
+                    sourceProviderInstanceId: source.providerInstanceId,
+                    status: "pending",
+                    resolution: null,
+                  },
+                ]);
+              }
               launchCalls.push({
                 threadId,
                 reuseExistingThread: launchInput.reuseExistingThread === true,
                 workspaceType: launchInput.workspaceStrategy.type,
+                strictWorktree: launchInput.strictWorktree === true,
                 text,
                 hasDiscussionContextRecord,
+                discussionContextTitle,
                 publicPortableMessages:
                   publicPortable === undefined
                     ? null
@@ -2150,8 +2185,11 @@ it.live(
                   id: runId,
                   ordinal: 1,
                   status: "preparing",
+                  startedAt: null,
+                  completedAt: null,
                   userMessageId: launchInput.initialMessage!.messageId!,
                   contextHandoffId: handoffId,
+                  workspacePreparation: launchInput.workspaceStrategy,
                 },
               ]);
               return {
@@ -2207,6 +2245,8 @@ it.live(
             id: run.id,
             ordinal: run.ordinal,
             status: "completed",
+            startedAt: NOW,
+            completedAt: NOW,
             userMessageId: MessageId.make(`msg-${run.id}`),
             contextHandoffId: null,
           })),
@@ -2413,7 +2453,8 @@ it.live(
           );
           yield* Fiber.interrupt(responder);
 
-          // Case 1: Pure-public Member 0 -> native_fork using pass 1 [[PASS]] runId, preserves DiscussionContextRecord, links inheritedFrom.
+          // Case 1: Pure-public Member 0 -> atomic native_fork using pass 1 [[PASS]] runId,
+          // preserves public-safe DiscussionContextRecord title (NEVER private Turn 0 title!), links inheritedFrom.
           const nativeRes = yield* workflows.startDiscussionImplementation({
             idempotencyKey: "impl-pure-public-m0",
             runId,
@@ -2433,12 +2474,19 @@ it.live(
             sourceThreadId: tPub0,
             sourceRunId: runPub0Pass1,
             targetThreadId: nativeRes.threadId,
-            hasContextRef: true,
+            discussionRunId: runId,
           });
-          expect(launchCalls.at(-1)?.reuseExistingThread).toBe(true);
+          expect(launchCalls.at(-1)?.reuseExistingThread).toBe(false);
+          expect(launchCalls.at(-1)?.strictWorktree).toBe(true);
+          expect(worktreeChecks.at(-1)?.strictWorktree).toBe(true);
           expect(launchCalls.at(-1)?.hasDiscussionContextRecord).toBe(true);
+          // P1 #4(a): fallback DiscussionContextRecord MUST use public-safe title, NOT private Turn 0 prompt!
+          expect(launchCalls.at(-1)?.discussionContextTitle).toBe("Public consensus round");
+          expect(launchCalls.at(-1)?.discussionContextTitle).not.toContain(
+            "SECRET_INDEPENDENT_PROMPT_DO_NOT_LEAK",
+          );
 
-          // Case 2: Idempotent retry with same idempotencyKey returns SAME threadId with ZERO duplicate launch or fork!
+          // Case 2: Idempotent retry with same idempotencyKey + same params returns SAME threadId with ZERO duplicate launch or fork!
           const retryRes = yield* workflows.startDiscussionImplementation({
             idempotencyKey: "impl-pure-public-m0",
             runId,
@@ -2456,6 +2504,55 @@ it.live(
           expect(retryRes.inheritanceMode).toBe("native_fork");
           expect(forkDispatches).toHaveLength(1);
           expect(launchCalls).toHaveLength(1);
+
+          // Case 2b (P2 #1): Retrying the SAME idempotencyKey with DIFFERENT parameters MUST fail with a conflict error!
+          const conflictErr = yield* workflows
+            .startDiscussionImplementation({
+              idempotencyKey: "impl-pure-public-m0",
+              runId,
+              turn: 1,
+              titleSeed: "Implement Codex design",
+              text: "Build the caching layer",
+              modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+              runtimeMode: "full-access",
+              workspace: "root",
+              label: "Codex",
+              member: 0,
+              inheritMemberMemory: true,
+            })
+            .pipe(Effect.flip);
+          expect(conflictErr.message).toContain("different implementation parameters");
+
+          // Case 2c (P1 #2): If an unstarted preparing worktree run failed (e.g. server restart before binding),
+          // idempotent retry MUST re-prepare the worktree via retryPreparation instead of reusing an unbound thread!
+          const existingNativeRun = runsByThread.get(nativeRes.threadId)![0]!;
+          runsByThread.set(nativeRes.threadId, [
+            {
+              ...existingNativeRun,
+              status: "failed",
+              startedAt: null,
+              completedAt: NOW,
+              workspacePreparation: { type: "worktree", baseRef: "a".repeat(40) },
+            },
+          ]);
+          const retryWorktreeRes = yield* workflows.startDiscussionImplementation({
+            idempotencyKey: "impl-pure-public-m0",
+            runId,
+            turn: 1,
+            titleSeed: "Implement Codex design",
+            text: "Build the caching layer",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access",
+            workspace: "worktree",
+            label: "Codex",
+            member: 0,
+            inheritMemberMemory: true,
+          });
+          expect(retryWorktreeRes.threadId).toBe(nativeRes.threadId);
+          expect(retryPreparationCalls).toEqual([
+            { threadId: nativeRes.threadId, runId: existingNativeRun.id },
+          ]);
+          expect(runsByThread.get(nativeRes.threadId)![0]?.status).toBe("preparing");
 
           // Case 3: Contaminated ancestor (Member 1 forked from independent Turn 0) -> FORBIDS native_fork,
           // constructs public-only portable_context with ZERO secret independent prompt leakage!
@@ -2538,7 +2635,463 @@ it.live(
           expect(
             links.find((l) => l.threadId === freshFallbackRes.threadId)?.inheritedFrom,
           ).toBeUndefined();
+
+          // Case 6 (P2 #3): Once native_fork asynchronously falls back to portable_context in
+          // ProviderTurnStartService, workflows.get() and continue links MUST report portable_context!
+          const existingTransfer = transfersByThread.get(nativeRes.threadId)![0]!;
+          transfersByThread.set(nativeRes.threadId, [
+            {
+              ...existingTransfer,
+              status: "resolved_portable",
+              resolution: { strategy: "portable_context" },
+            },
+          ]);
+          const reconciledDetail = yield* workflows.get(runId);
+          const reconciledLinks = resolveDiscussionImplementations(reconciledDetail.steps);
+          expect(
+            reconciledLinks.find((l) => l.threadId === nativeRes.threadId)?.inheritedFrom,
+          ).toEqual({
+            member: 0,
+            mode: "portable_context",
+          });
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 2,
+            action: {
+              _tag: "linkImplementation",
+              threadId: nativeRes.threadId,
+              turn: 2,
+              label: "Codex",
+              member: 0,
+            },
+          });
+          const afterContinueLink = resolveDiscussionImplementations(
+            (yield* workflows.get(runId)).steps,
+          );
+          expect(
+            afterContinueLink.find((l) => l.threadId === nativeRes.threadId && l.turn === 2)
+              ?.inheritedFrom,
+          ).toEqual({
+            member: 0,
+            mode: "portable_context",
+          });
         }).pipe(Effect.provide(engineLayer)),
       );
     }).pipe(Effect.provide(layerNode), Effect.scoped),
+);
+
+it.effect(
+  "launchDiscussionImplementation fails closed on missing turn_id or unverified ancestors, computes public-safe fallback titles, and catches linkImplementation defects",
+  () =>
+    Effect.gen(function* () {
+      const digest = yield* Digest.Digest;
+      const project = makeProject(PROJ_A, "/tmp/proj-a");
+      const baseDiscussion = {
+        project: PROJ_A,
+        baseRef: "a".repeat(40),
+        question: "PRIVATE_TURN_0_SECRET",
+        mode: "chat" as const,
+        chat: {
+          visibility: "single" as const,
+          recipients: [0],
+          automatic: false,
+          quotes: [],
+        },
+        participants: [
+          { name: "Codex", instanceId: PROVIDER_A, model: "gpt-5.4" },
+          { name: "Claude", instanceId: PROVIDER_B, model: "claude-sonnet-4" },
+        ],
+      };
+
+      // P1 #4(a): resolveDiscussionPublicTitle never exposes private/independent Turn 0.
+      expect(
+        resolveDiscussionPublicTitle({
+          discussion: baseDiscussion,
+          runTitle: "PRIVATE_TURN_0_SECRET",
+          steps: [],
+        }),
+      ).toBe("Multi-agent discussion");
+      expect(
+        resolveDiscussionPublicTitle({
+          discussion: baseDiscussion,
+          runTitle: "PRIVATE_TURN_0_SECRET",
+          steps: [
+            {
+              name: "message-1",
+              status: "completed",
+              result_json: JSON.stringify({
+                visibility: "public",
+                recipients: [0, 1],
+                automatic: false,
+                quotes: [],
+                question: "Public follow-up question",
+                models: [{ model: "gpt-5.4" }, { model: "claude-sonnet-4" }],
+              }),
+            },
+          ],
+        }),
+      ).toBe("Public follow-up question");
+
+      // P1 #4(b) + P2 #2 setup:
+      const tMissingTurnId = ThreadId.make("thread-missing-turn-id");
+      const tUnverifiedAncestor = ThreadId.make("thread-unverified-ancestor");
+      const tChildOfUnverified = ThreadId.make("thread-child-of-unverified");
+      const runChild = RunId.make("run-child-1");
+      const runAnc = RunId.make("run-anc-1");
+      const runMissing = RunId.make("run-missing-1");
+
+      const threadsById = new Map<ThreadId, OrchestrationV2ThreadShell>([
+        [
+          tMissingTurnId,
+          makeThreadShell({
+            id: tMissingTurnId,
+            projectId: PROJ_A,
+            workflowRun: {
+              environmentId: ENV_ID,
+              runId: "disc-fail-closed",
+              workflow: DISCUSSION_WORKFLOW,
+              step: "reply-1-0-0",
+              discussion: true,
+            },
+          }),
+        ],
+        [
+          tUnverifiedAncestor,
+          makeThreadShell({
+            id: tUnverifiedAncestor,
+            projectId: PROJ_A,
+            workflowRun: {
+              environmentId: ENV_ID,
+              runId: "disc-fail-closed",
+              workflow: DISCUSSION_WORKFLOW,
+              step: "reply-0-0-1",
+              discussion: true,
+            },
+          }),
+        ],
+        [
+          tChildOfUnverified,
+          {
+            ...makeThreadShell({
+              id: tChildOfUnverified,
+              projectId: PROJ_A,
+              workflowRun: {
+                environmentId: ENV_ID,
+                runId: "disc-fail-closed",
+                workflow: DISCUSSION_WORKFLOW,
+                step: "reply-1-0-1",
+                discussion: true,
+              },
+            }),
+            forkedFrom: { type: "run", threadId: tUnverifiedAncestor, runId: runAnc },
+          },
+        ],
+      ]);
+      const runsByThread = new Map<
+        ThreadId,
+        Array<{
+          readonly id: RunId;
+          readonly ordinal: number;
+          readonly status: "completed" | "preparing";
+          readonly startedAt: DateTime.Utc | null;
+          readonly completedAt: DateTime.Utc | null;
+          readonly userMessageId: MessageId;
+          readonly contextHandoffId: string | null;
+        }>
+      >([
+        [
+          tMissingTurnId,
+          [
+            {
+              id: runMissing,
+              ordinal: 1,
+              status: "completed",
+              startedAt: NOW,
+              completedAt: NOW,
+              userMessageId: MessageId.make("m-missing"),
+              contextHandoffId: null,
+            },
+          ],
+        ],
+        [
+          tUnverifiedAncestor,
+          [
+            {
+              id: runAnc,
+              ordinal: 1,
+              status: "completed",
+              startedAt: NOW,
+              completedAt: NOW,
+              userMessageId: MessageId.make("m-anc"),
+              contextHandoffId: null,
+            },
+          ],
+        ],
+        [
+          tChildOfUnverified,
+          [
+            {
+              id: runChild,
+              ordinal: 1,
+              status: "completed",
+              startedAt: NOW,
+              completedAt: NOW,
+              userMessageId: MessageId.make("m-child"),
+              contextHandoffId: null,
+            },
+          ],
+        ],
+      ]);
+      const handoffsByThread = new Map<ThreadId, Array<unknown>>();
+      const launchLog: Array<{
+        readonly threadId: ThreadId;
+        readonly usedFork: boolean;
+        readonly hasPortable: boolean;
+      }> = [];
+      const idempotencyMap = new Map<string, string>();
+      const idempotencyStore = {
+        read: (key: string) => Effect.sync(() => idempotencyMap.get(key)),
+        write: (key: string, value: string) =>
+          Effect.sync(() => {
+            idempotencyMap.set(key, value);
+          }),
+        delete: (key: string) =>
+          Effect.sync(() => {
+            idempotencyMap.delete(key);
+          }),
+      };
+
+      const servicesLayer = Layer.mergeAll(
+        Layer.succeed(
+          ProjectService.ProjectService,
+          ProjectService.ProjectService.of({
+            getById: (id: ProjectId) =>
+              Effect.succeed(id === PROJ_A ? Option.some(project) : Option.none()),
+            getByWorkspaceRoot: () => Effect.succeedSome(project),
+          } as unknown as ProjectService.ProjectService["Service"]),
+        ),
+        Layer.succeed(
+          ServerEnvironment.ServerEnvironment,
+          ServerEnvironment.ServerEnvironment.of({
+            getEnvironmentId: Effect.succeed(ENV_ID),
+          } as unknown as ServerEnvironment.ServerEnvironment["Service"]),
+        ),
+        Layer.succeed(
+          ThreadManagement.ThreadManagementService,
+          ThreadManagement.ThreadManagementService.of({
+            getThreadShell: (id: ThreadId) => Effect.succeed(threadsById.get(id) ?? null),
+            getThreadRecords: (id: ThreadId) =>
+              Effect.succeed({
+                thread: threadsById.get(id)!,
+                runs: runsByThread.get(id) ?? [],
+                messages: [],
+                contextTransfers: [],
+                contextHandoffs: handoffsByThread.get(id) ?? [],
+              }),
+          } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+        ),
+        Layer.succeed(
+          ThreadLaunch.ThreadLaunchService,
+          ThreadLaunch.ThreadLaunchService.of({
+            checkWorktreeBase: () => Effect.void,
+            retryPreparation: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
+            prepareRun: () => Effect.void,
+            launch: (launchInput: ThreadLaunch.ThreadLaunchInput) =>
+              Effect.gen(function* () {
+                const portable = yield* DiscussionPublicPortableContext;
+                const threadId = launchInput.threadId!;
+                launchLog.push({
+                  threadId,
+                  usedFork: launchInput.discussionFork !== undefined,
+                  hasPortable: portable !== undefined,
+                });
+                threadsById.set(
+                  threadId,
+                  makeThreadShell({ id: threadId, projectId: PROJ_A, title: launchInput.title }),
+                );
+                if (portable !== undefined) {
+                  handoffsByThread.set(threadId, [{ id: `handoff-${threadId}` }]);
+                }
+                runsByThread.set(threadId, [
+                  {
+                    id: RunId.make(`run-${threadId}`),
+                    ordinal: 1,
+                    status: "preparing",
+                    startedAt: null,
+                    completedAt: null,
+                    userMessageId: launchInput.initialMessage!.messageId!,
+                    contextHandoffId: portable === undefined ? null : `handoff-${threadId}`,
+                  },
+                ]);
+                return {
+                  threadId,
+                  resumed: false,
+                  projection: {
+                    thread: threadsById.get(threadId)!,
+                    runs: runsByThread.get(threadId)!,
+                    contextTransfers: [],
+                    contextHandoffs: handoffsByThread.get(threadId) ?? [],
+                  } as unknown as OrchestrationV2ThreadProjection,
+                };
+              }),
+          } as unknown as ThreadLaunch.ThreadLaunchService["Service"]),
+        ),
+      );
+
+      const steps = [
+        {
+          run_id: "disc-fail-closed",
+          name: "message-1",
+          kind: "wait" as const,
+          status: "completed" as const,
+          attempts: 1,
+          detail: null,
+          thread_id: null,
+          environment_id: null,
+          turn_id: null,
+          result_json: JSON.stringify({
+            visibility: "public",
+            recipients: [0, 1],
+            automatic: false,
+            quotes: [],
+            question: "Public round 1",
+            models: [{ model: "gpt-5.4" }, { model: "claude-sonnet-4" }],
+          }),
+          said: null,
+          ahead: null,
+          started_at: "2026-06-01T00:00:00.000Z",
+          ended_at: "2026-06-01T00:00:01.000Z",
+        },
+        {
+          run_id: "disc-fail-closed",
+          name: "reply-1-0-0",
+          kind: "agent" as const,
+          status: "completed" as const,
+          attempts: 1,
+          detail: null,
+          thread_id: tMissingTurnId,
+          environment_id: null,
+          // Missing turn_id MUST fail closed instead of guessing latest completed run!
+          turn_id: null,
+          result_json: JSON.stringify("Member 0 public answer"),
+          said: null,
+          ahead: null,
+          started_at: "2026-06-01T00:00:01.000Z",
+          ended_at: "2026-06-01T00:00:02.000Z",
+        },
+        {
+          run_id: "disc-fail-closed",
+          name: "reply-1-0-1",
+          kind: "agent" as const,
+          status: "completed" as const,
+          attempts: 1,
+          detail: null,
+          thread_id: tChildOfUnverified,
+          environment_id: null,
+          turn_id: runChild,
+          result_json: JSON.stringify("Member 1 public answer"),
+          said: null,
+          ahead: null,
+          started_at: "2026-06-01T00:00:01.000Z",
+          ended_at: "2026-06-01T00:00:02.000Z",
+        },
+      ];
+
+      // 1. Candidate missing turn_id -> refuses native_fork, falls back strictly to portable_context.
+      const missingTurnRes = yield* launchDiscussionImplementation({
+        input: {
+          idempotencyKey: "missing-turn-id",
+          runId: "disc-fail-closed",
+          turn: 1,
+          titleSeed: "Missing turn id",
+          text: "Implement safely",
+          modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          workspace: "root",
+          member: 0,
+          inheritMemberMemory: true,
+        },
+        discussion: baseDiscussion,
+        discussionTitle: "PRIVATE_TURN_0_SECRET",
+        steps,
+        idempotencyStore,
+        linkImplementation: () => Effect.void,
+      }).pipe(Effect.provide(servicesLayer), Effect.provideService(Digest.Digest, digest));
+      expect(missingTurnRes.inheritanceMode).toBe("portable_context");
+      expect(missingTurnRes.fallbackReason).toContain("provenance could not be verified");
+      expect(launchLog.at(-1)).toMatchObject({ usedFork: false, hasPortable: true });
+
+      // 2. Ancestor thread absent from publicTurnIdsByThread -> refuses native_fork, falls back strictly to portable_context.
+      const unverifiedAncRes = yield* launchDiscussionImplementation({
+        input: {
+          idempotencyKey: "unverified-ancestor",
+          runId: "disc-fail-closed",
+          turn: 1,
+          titleSeed: "Unverified ancestor",
+          text: "Implement safely",
+          modelSelection: { instanceId: PROVIDER_B, model: "claude-sonnet-4" },
+          runtimeMode: "full-access",
+          workspace: "root",
+          member: 1,
+          inheritMemberMemory: true,
+        },
+        discussion: baseDiscussion,
+        discussionTitle: "PRIVATE_TURN_0_SECRET",
+        steps,
+        idempotencyStore,
+        linkImplementation: () => Effect.void,
+      }).pipe(Effect.provide(servicesLayer), Effect.provideService(Digest.Digest, digest));
+      expect(unverifiedAncRes.inheritanceMode).toBe("portable_context");
+      expect(unverifiedAncRes.fallbackReason).toContain("provenance could not be verified");
+      expect(launchLog.at(-1)).toMatchObject({ usedFork: false, hasPortable: true });
+
+      // 3. P2 #2: linkImplementation defect (orDie from WorkflowStore) is caught as linkError,
+      // returning threadId cleanly, and retry completes ONLY the missing link without re-launching!
+      let linkCalls = 0;
+      const launchCountBeforeDefect = launchLog.length;
+      const defectInput = {
+        idempotencyKey: "link-defect-recovery",
+        runId: "disc-fail-closed",
+        turn: 1,
+        titleSeed: "Recover link defect",
+        text: "Ship fix",
+        modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+        runtimeMode: "full-access" as const,
+        workspace: "root" as const,
+        member: 0,
+        inheritMemberMemory: true,
+      };
+      const firstAttempt = yield* launchDiscussionImplementation({
+        input: defectInput,
+        discussion: baseDiscussion,
+        discussionTitle: "PRIVATE_TURN_0_SECRET",
+        steps,
+        idempotencyStore,
+        linkImplementation: () =>
+          Effect.sync(() => {
+            linkCalls += 1;
+          }).pipe(Effect.andThen(Effect.die(new Error("database is locked")))),
+      }).pipe(Effect.provide(servicesLayer), Effect.provideService(Digest.Digest, digest));
+      expect(firstAttempt.linkError).toBe("database is locked");
+      expect(firstAttempt.inheritanceMode).toBe("portable_context");
+      expect(launchLog.length).toBe(launchCountBeforeDefect + 1);
+      expect(linkCalls).toBe(1);
+
+      const retryAttempt = yield* launchDiscussionImplementation({
+        input: defectInput,
+        discussion: baseDiscussion,
+        discussionTitle: "PRIVATE_TURN_0_SECRET",
+        steps,
+        idempotencyStore,
+        linkImplementation: () =>
+          Effect.sync(() => {
+            linkCalls += 1;
+          }),
+      }).pipe(Effect.provide(servicesLayer), Effect.provideService(Digest.Digest, digest));
+      expect(retryAttempt.threadId).toBe(firstAttempt.threadId);
+      expect(retryAttempt.linkError).toBeUndefined();
+      // Retry did NOT re-launch the thread — it ONLY completed the missing link!
+      expect(launchLog.length).toBe(launchCountBeforeDefect + 1);
+      expect(linkCalls).toBe(2);
+    }).pipe(Effect.provide(layerNode)),
 );

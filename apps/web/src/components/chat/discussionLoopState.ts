@@ -21,6 +21,7 @@ import {
   ProjectId,
   ThreadId,
   resolveDiscussionImplementationThreads,
+  type DiscussionImplementationInheritedFrom,
   type ModelSelection,
   type OrchestrationMessageContext,
   type RuntimeMode,
@@ -40,12 +41,17 @@ import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { readThreadShell } from "../../state/entities";
 import { readEnvironmentScope } from "../../state/session";
 import { serverEnvironment } from "../../state/server";
-import { environmentThreadShells, threadEnvironment } from "../../state/threads";
+import {
+  environmentThreadDetails,
+  environmentThreadShells,
+  threadEnvironment,
+} from "../../state/threads";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { DEFAULT_INTERACTION_MODE } from "../../types";
 import { ensureWorktreeLayoutApproved } from "../../worktreeLayoutApproval";
 import { openProjectDiscussion } from "../sidebar/discussionNavigation";
 import { stackedThreadToast, toastManager } from "../ui/toast";
+import { resolveDiscussionImplementationInheritedFrom } from "./discussion.logic";
 
 export interface StagedDiscussionReview {
   readonly environmentId: EnvironmentId;
@@ -99,6 +105,18 @@ export function readRememberedDiscussionImplementationSource(
 ): RememberedDiscussionImplementationSource | null {
   if (environmentId === null || threadId === null) return null;
   return rememberedSourcesByThreadKey.get(implThreadKey(environmentId, threadId)) ?? null;
+}
+
+export function forgetRememberedDiscussionImplementationSource(
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  runId?: string,
+): void {
+  const key = implThreadKey(environmentId, threadId);
+  const existing = rememberedSourcesByThreadKey.get(key);
+  if (existing === undefined) return;
+  if (runId !== undefined && existing.runId !== runId) return;
+  rememberedSourcesByThreadKey.delete(key);
 }
 
 function discussionScopeKey(environmentId: EnvironmentId, runId: string): string {
@@ -599,6 +617,7 @@ async function linkImplementationNonUnmounting(input: {
   readonly threadId: ThreadId;
   readonly label?: string | undefined;
   readonly member?: number | undefined;
+  readonly inheritedFrom?: DiscussionImplementationInheritedFrom | undefined;
   readonly errorTitle: string;
   readonly onLinked?: (() => void) | undefined;
 }): Promise<boolean> {
@@ -621,6 +640,7 @@ async function linkImplementationNonUnmounting(input: {
             turn: input.turn,
             ...(trimmedLabel !== undefined ? { label: trimmedLabel } : {}),
             ...(input.member !== undefined ? { member: input.member } : {}),
+            ...(input.inheritedFrom !== undefined ? { inheritedFrom: input.inheritedFrom } : {}),
           },
         },
       },
@@ -655,7 +675,13 @@ async function linkImplementationNonUnmounting(input: {
 
 export type DispatchDiscussionImplementationResult =
   | { readonly ok: true; readonly threadId: ThreadId }
-  | { readonly ok: false; readonly cancelled?: true; readonly error?: string };
+  | {
+      readonly ok: false;
+      readonly cancelled?: true;
+      readonly error?: string;
+      readonly threadId?: ThreadId;
+      readonly linkError?: string;
+    };
 
 export async function dispatchStartDiscussionImplementation(input: {
   readonly environmentId: EnvironmentId;
@@ -676,6 +702,7 @@ export async function dispatchStartDiscussionImplementation(input: {
   readonly member?: number | undefined;
   readonly inheritMemberMemory: boolean;
   readonly useSwarm: boolean;
+  readonly suppressFreshFallbackNotice?: boolean | undefined;
   readonly router: AnyRouter;
   readonly onLinked?: (() => void) | undefined;
 }): Promise<DispatchDiscussionImplementationResult> {
@@ -744,34 +771,19 @@ export async function dispatchStartDiscussionImplementation(input: {
   }
 
   const value = result.value;
+  const trimmedLinkError = value.linkError?.trim() || undefined;
   appAtomRegistry.refresh(
     serverEnvironment.workflowRun({
       environmentId: input.environmentId,
       input: { runId: input.runId },
     }),
   );
-  input.onLinked?.();
 
-  if (value.linkError) {
-    toastManager.add(
-      stackedThreadToast({
-        type: "warning",
-        title: m(msg("Implementation started, but could not link to discussion")),
-        description: value.linkError,
-      }),
-    );
-  } else {
-    rememberDiscussionImplementationSource({
-      environmentId: input.environmentId,
-      projectId: input.projectId,
-      threadId: value.threadId,
-      runId: input.runId,
-      title: input.discussionTitle,
-      label: trimmedLabel,
-    });
-  }
-
-  if (input.inheritMemberMemory && value.inheritanceMode === "fresh") {
+  if (
+    input.inheritMemberMemory &&
+    value.inheritanceMode === "fresh" &&
+    input.suppressFreshFallbackNotice !== true
+  ) {
     toastManager.add(
       stackedThreadToast({
         type: "info",
@@ -786,6 +798,32 @@ export async function dispatchStartDiscussionImplementation(input: {
       }),
     );
   }
+
+  if (trimmedLinkError !== undefined) {
+    toastManager.add(
+      stackedThreadToast({
+        type: "warning",
+        title: m(msg("Implementation started, but could not link to discussion")),
+        description: trimmedLinkError,
+      }),
+    );
+    return {
+      ok: false,
+      threadId: value.threadId,
+      linkError: trimmedLinkError,
+      error: trimmedLinkError,
+    };
+  }
+
+  input.onLinked?.();
+  rememberDiscussionImplementationSource({
+    environmentId: input.environmentId,
+    projectId: input.projectId,
+    threadId: value.threadId,
+    runId: input.runId,
+    title: input.discussionTitle,
+    label: trimmedLabel,
+  });
 
   await input.router.navigate({
     to: "/$environmentId/$threadId",
@@ -923,7 +961,7 @@ export async function dispatchNewDiscussionImplementation(input: {
   await input.router.navigate({
     to: "/$environmentId/$threadId",
     params: buildThreadRouteParams(scopeThreadRef(input.environmentId, threadId)),
-    search: { discussionRoom: input.runId },
+    search: linked ? { discussionRoom: input.runId } : {},
   });
   return { ok: true, threadId };
 }
@@ -940,6 +978,7 @@ export async function dispatchContinueDiscussionImplementation(input: {
   readonly fallbackRuntimeMode: RuntimeMode;
   readonly label?: string | undefined;
   readonly member?: number | undefined;
+  readonly inheritedFrom?: DiscussionImplementationInheritedFrom | undefined;
   readonly router: AnyRouter;
   readonly onLinked?: (() => void) | undefined;
 }): Promise<DispatchDiscussionImplementationResult> {
@@ -987,6 +1026,16 @@ export async function dispatchContinueDiscussionImplementation(input: {
     };
   }
 
+  const liveProjection =
+    appAtomRegistry.get(
+      environmentThreadDetails.quietThreadAtom(scopeThreadRef(input.environmentId, input.threadId)),
+    )?.projection ?? null;
+  const preservedInheritedFrom = resolveDiscussionImplementationInheritedFrom({
+    inheritedFrom: input.inheritedFrom,
+    threadId: input.threadId,
+    contextTransfers: liveProjection?.contextTransfers,
+  });
+
   const linked = await linkImplementationNonUnmounting({
     environmentId: input.environmentId,
     runId: input.runId,
@@ -994,6 +1043,7 @@ export async function dispatchContinueDiscussionImplementation(input: {
     threadId: input.threadId,
     label: input.label,
     member: input.member,
+    inheritedFrom: preservedInheritedFrom,
     errorTitle: m(msg("Follow-up sent, but could not update discussion link")),
     onLinked: input.onLinked,
   });

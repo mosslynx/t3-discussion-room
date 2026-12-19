@@ -1967,12 +1967,23 @@ describe("client-runtime discussion logic", () => {
     expect(clampDiscussionFollowUps(51)).toBe(50);
     expect(clampDiscussionFollowUps(Number.NaN, 3)).toBe(3);
 
-    expect(sanitizeDiscussionFollowUpsInput(" 15abc-! ")).toBe("15");
+    expect(sanitizeDiscussionFollowUpsInput(" 15 ")).toBe("15");
+    expect(sanitizeDiscussionFollowUpsInput("")).toBe("");
+    expect(sanitizeDiscussionFollowUpsInput("1.5")).toBe("");
+    expect(sanitizeDiscussionFollowUpsInput("-10")).toBe("");
+    expect(sanitizeDiscussionFollowUpsInput(" 15abc-! ")).toBe("");
+    expect(sanitizeDiscussionFollowUpsInput("1.5", "12")).toBe("12");
+    expect(sanitizeDiscussionFollowUpsInput("-10", "12")).toBe("12");
+    expect(sanitizeDiscussionFollowUpsInput("abc", "7")).toBe("7");
+    expect(sanitizeDiscussionFollowUpsInput("25", "7")).toBe("25");
     expect(parseDiscussionFollowUpsInput("")).toBeNull();
     expect(parseDiscussionFollowUpsInput("abc")).toBeNull();
+    expect(parseDiscussionFollowUpsInput("1.5")).toBeNull();
+    expect(parseDiscussionFollowUpsInput("-10")).toBeNull();
+    expect(parseDiscussionFollowUpsInput("15abc")).toBeNull();
     expect(parseDiscussionFollowUpsInput("0")).toBe(1);
     expect(parseDiscussionFollowUpsInput("99")).toBe(50);
-    expect(parseDiscussionFollowUpsInput("25")).toBe(25);
+    expect(parseDiscussionFollowUpsInput(" 25 ")).toBe(25);
     expect(parseDiscussionFollowUpsInput("0", { clamp: false })).toBeNull();
     expect(parseDiscussionFollowUpsInput("51", { clamp: false })).toBeNull();
     expect(parseDiscussionFollowUpsInput("50", { clamp: false })).toBe(50);

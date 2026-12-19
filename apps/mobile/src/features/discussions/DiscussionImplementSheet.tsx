@@ -55,10 +55,13 @@ export interface DiscussionImplementSheetProps {
   readonly continueCandidates: ReadonlyArray<DiscussionLinkableImplementation>;
   readonly submitting: boolean;
   readonly error: string | null;
+  readonly pendingLinkThreadId?: ThreadId | null;
+  readonly isLinkRetryReady?: boolean;
   readonly onChangeDraft: (
     updater: (current: DiscussionImplementDraft) => DiscussionImplementDraft,
   ) => void;
   readonly onOpenOtherModelPicker: () => void;
+  readonly onOpenPendingThread?: (threadId: ThreadId) => void;
   readonly onSubmit: () => void;
   readonly onClose: () => void;
 }
@@ -196,9 +199,11 @@ export function DiscussionImplementSheet(props: DiscussionImplementSheetProps) {
       ? selectedContinueTarget?.isRunning
         ? gt`Queue revisions`
         : gt`Send revisions`
-      : effectiveUseSwarm
-        ? gt`Implement with /swarm`
-        : gt`Start implementation`;
+      : props.isLinkRetryReady === true
+        ? gt`Retry`
+        : effectiveUseSwarm
+          ? gt`Implement with /swarm`
+          : gt`Start implementation`;
 
   const selectedModelSummary = activeModelSelection
     ? [
@@ -626,6 +631,20 @@ export function DiscussionImplementSheet(props: DiscussionImplementSheetProps) {
             props.onSubmit();
           }}
         />
+        {props.pendingLinkThreadId && props.onOpenPendingThread ? (
+          <Button
+            tone="secondary"
+            fullWidth
+            label={gt`Open thread`}
+            disabled={disabled}
+            onPress={() => {
+              void Haptics.selectionAsync();
+              if (props.pendingLinkThreadId) {
+                props.onOpenPendingThread?.(props.pendingLinkThreadId);
+              }
+            }}
+          />
+        ) : null}
       </SheetScrollView>
     </Sheet>
   );

@@ -3,7 +3,6 @@ import {
   clampDiscussionFollowUps,
   isDiscussionFollowUpPreset,
   parseDiscussionFollowUpsInput,
-  sanitizeDiscussionFollowUpsInput,
 } from "@t3tools/client-runtime/discussion";
 import {
   MAX_DISCUSSION_FOLLOW_UPS,
@@ -29,7 +28,7 @@ import { SheetScrollView } from "../../components/ui/SheetScrollView";
 import { cn } from "../../lib/cn";
 import type { RuntimeModeChoice } from "../threads/thread-settings-options";
 import type { DiscussionResponseMode } from "./contracts";
-import { modelDisplayLabel } from "./discussionHelpers";
+import { modelDisplayLabel, nextCustomFollowUpsDraft } from "./discussionHelpers";
 
 export interface DiscussionTurnOptionsSheetProps {
   readonly responseMode: DiscussionResponseMode;
@@ -211,10 +210,13 @@ export function DiscussionTurnOptionsSheet(props: DiscussionTurnOptionsSheetProp
                         placeholder={customPlaceholder}
                         accessibilityLabel={gt`Custom follow-up rounds`}
                         onChangeText={(raw) => {
-                          const digits = sanitizeDiscussionFollowUpsInput(raw);
-                          if (customDraft === null && digits === String(canonicalFollowUps)) return;
-                          setCustomDraft(digits);
-                          const parsed = parseDiscussionFollowUpsInput(digits, { clamp: false });
+                          const nextDraft = nextCustomFollowUpsDraft(raw);
+                          if (nextDraft === null) return;
+                          if (customDraft === null && nextDraft === String(canonicalFollowUps)) {
+                            return;
+                          }
+                          setCustomDraft(nextDraft);
+                          const parsed = parseDiscussionFollowUpsInput(nextDraft, { clamp: false });
                           if (parsed !== null) {
                             applyFollowUps(parsed);
                           }

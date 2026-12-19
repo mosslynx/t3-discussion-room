@@ -8,7 +8,7 @@ import {
   type DiscussionImplementationMode,
   type DiscussionImplementationThreadShell,
 } from "@t3tools/client-runtime/discussion";
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   clampManagedRuntimeMode,
   type DiscussionInput,
@@ -43,6 +43,7 @@ import { useProject } from "../../state/entities";
 import { useEnvironment } from "../../state/environments";
 import { useManagedPolicy } from "../../state/managedPolicy";
 import { serverEnvironment } from "../../state/server";
+import { buildThreadRouteParams } from "../../threadRoutes";
 import { formatOutgoingPrompt, getAntigravitySendBlockReason } from "../ChatView.logic";
 import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
@@ -199,6 +200,17 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
   const [summaryPrepopulated, setSummaryPrepopulated] = useState(initialBriefState.includesSummary);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [pendingLinkRetry, setPendingLinkRetry] = useState<{
+    readonly threadId: ThreadId;
+    readonly baseRef: string | null;
+    readonly dirty: boolean;
+  } | null>(null);
+
+  const markPendingLinkRetryDirty = () => {
+    setPendingLinkRetry((current) =>
+      current !== null && !current.dirty ? { ...current, dirty: true } : current,
+    );
+  };
 
   const selectedContinueCandidate =
     selectedContinueThreadId !== null
@@ -266,6 +278,7 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
           modelOptions: customSelection.options,
           allowPromptInjectedEffort: false,
           onModelOptionsChange: (nextOptions) => {
+            markPendingLinkRetryDirty();
             setCustomSelection({
               instanceId: customSelection.instanceId,
               model: customSelection.model,
@@ -280,12 +293,15 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
     setMode(nextMode);
     setError(null);
     if (nextMode === "continue") {
+      setPendingLinkRetry(null);
       setUseSwarm(false);
       if (selectedContinueCandidate === null) {
         setSelectedContinueThreadId(
           defaultContinueTarget?.link.threadId ?? continueCandidates.at(-1)?.link.threadId ?? null,
         );
       }
+    } else {
+      markPendingLinkRetryDirty();
     }
     if (!briefTouched) {
       const nextBriefState = formatDiscussionImplementationInitialBrief({
@@ -301,6 +317,7 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
 
   const handleSelectMember = (memberIndex: number) => {
     setSelectedMemberIndex(memberIndex);
+    markPendingLinkRetryDirty();
     setError(null);
     const member = props.members[memberIndex];
     const provider = member
@@ -313,6 +330,7 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
 
   const handleSelectCustomModel = (instanceId: ProviderInstanceId, model: string) => {
     setSelectedMemberIndex(null);
+    markPendingLinkRetryDirty();
     setCustomSelection((previous) =>
       previous && previous.instanceId === instanceId && previous.model === model
         ? previous
@@ -367,6 +385,7 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
         fallbackRuntimeMode: projectDefaultRuntimeMode,
         label: selectedContinueCandidate.link.label,
         member: selectedContinueCandidate.link.member,
+        inheritedFrom: selectedContinueCandidate.link.inheritedFrom,
         router,
         onLinked: props.onLinked,
       });
@@ -455,6 +474,8 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
 
     setSubmitting(true);
     setError(null);
+    const isRetryingPendingLink = pendingLinkRetry !== null && !pendingLinkRetry.dirty;
+    const effectiveBaseRef = isRetryingPendingLink ? pendingLinkRetry.baseRef : props.baseRef;
     let outcome;
     if (supportsDiscussionMemberFork) {
       const payloadSignature = JSON.stringify([
@@ -466,7 +487,7 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
         effectiveModelSelection,
         resolvedRuntimeMode,
         workspace,
-        props.baseRef,
+        effectiveBaseRef,
         linkLabel,
         selectedMemberIndex,
         effectiveInheritMemberMemory,
@@ -481,7 +502,7 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
         environmentId: props.environmentId,
         projectId: props.projectId,
         projectTitle: projectRecord?.title ?? gt`Project`,
-        baseRef: props.baseRef,
+        baseRef: effectiveBaseRef,
         runId: props.runId,
         discussionTitle: props.discussionTitle,
         idempotencyKey,
@@ -496,6 +517,7 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
         member: selectedMemberIndex !== null ? selectedMemberIndex : undefined,
         inheritMemberMemory: effectiveInheritMemberMemory,
         useSwarm: effectiveUseSwarm,
+        suppressFreshFallbackNotice: isRetryingPendingLink,
         router,
         onLinked: props.onLinked,
       });
@@ -523,10 +545,18 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
     }
     setSubmitting(false);
     if (!outcome.ok) {
+      if (outcome.threadId !== undefined && outcome.linkError !== undefined) {
+        setPendingLinkRetry({
+          threadId: outcome.threadId,
+          baseRef: effectiveBaseRef,
+          dirty: false,
+        });
+      }
       if (!outcome.cancelled && outcome.error) setError(outcome.error);
       return;
     }
     submitAttemptRef.current = null;
+    setPendingLinkRetry(null);
     props.onClose();
   };
 
@@ -541,12 +571,15 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
     selectedMemberIndex === null && customSelection
       ? modelDisplayName(customSelection, props.providers, props.options)
       : gt`Other model…`;
+  const isLinkRetryReady = mode === "new" && pendingLinkRetry !== null && !pendingLinkRetry.dirty;
   const confirmLabel =
     mode === "continue"
       ? selectedContinueCandidate?.isRunning
         ? gt`Queue revisions`
         : gt`Send revisions`
-      : gt`Start implementation`;
+      : isLinkRetryReady
+        ? gt`Retry`
+        : gt`Start implementation`;
 
   return (
     <Dialog
@@ -797,7 +830,10 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
                       type="button"
                       disabled={submitting}
                       aria-pressed={workspace === "worktree"}
-                      onClick={() => setWorkspace("worktree")}
+                      onClick={() => {
+                        setWorkspace("worktree");
+                        markPendingLinkRetryDirty();
+                      }}
                       className={cn(
                         "inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md px-2.5 transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60",
                         workspace === "worktree"
@@ -812,7 +848,10 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
                       type="button"
                       disabled={submitting}
                       aria-pressed={workspace === "root"}
-                      onClick={() => setWorkspace("root")}
+                      onClick={() => {
+                        setWorkspace("root");
+                        markPendingLinkRetryDirty();
+                      }}
                       className={cn(
                         "inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md px-2.5 transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60",
                         workspace === "root"
@@ -830,7 +869,10 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
                       <Checkbox
                         checked={effectiveUseSwarm}
                         disabled={submitting}
-                        onCheckedChange={(checked) => setUseSwarm(checked === true)}
+                        onCheckedChange={(checked) => {
+                          setUseSwarm(checked === true);
+                          markPendingLinkRetryDirty();
+                        }}
                       />
                       <span className="inline-flex items-center gap-1 font-mono text-xs">
                         <UsersIcon className="size-3.5 text-muted-foreground" aria-hidden />
@@ -853,9 +895,10 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
                       <Checkbox
                         checked={effectiveInheritMemberMemory}
                         disabled={submitting || !canInheritSelectedMemberMemory}
-                        onCheckedChange={(checked) =>
-                          setInheritMemberMemoryOverride(checked === true)
-                        }
+                        onCheckedChange={(checked) => {
+                          setInheritMemberMemoryOverride(checked === true);
+                          markPendingLinkRetryDirty();
+                        }}
                       />
                       <span className="min-w-0 truncate" dir="auto">
                         {selectedMember
@@ -917,6 +960,7 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
                 onChange={(event) => {
                   setBrief(event.target.value);
                   setBriefTouched(true);
+                  markPendingLinkRetryDirty();
                   if (error) setError(null);
                 }}
               />
@@ -956,6 +1000,27 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
           <Button variant="ghost" disabled={submitting} onClick={props.onClose}>
             <T>Cancel</T>
           </Button>
+          {pendingLinkRetry !== null ? (
+            <Button
+              variant="outline"
+              disabled={submitting}
+              onClick={() => {
+                const targetThreadId = pendingLinkRetry.threadId;
+                submitAttemptRef.current = null;
+                setPendingLinkRetry(null);
+                void router.navigate({
+                  to: "/$environmentId/$threadId",
+                  params: buildThreadRouteParams(
+                    scopeThreadRef(props.environmentId, targetThreadId),
+                  ),
+                  search: {},
+                });
+                props.onClose();
+              }}
+            >
+              <T>Open thread</T>
+            </Button>
+          ) : null}
           <Button
             disabled={submitting || !brief.trim() || isContinueTargetStale}
             onClick={() => void handleSubmit()}

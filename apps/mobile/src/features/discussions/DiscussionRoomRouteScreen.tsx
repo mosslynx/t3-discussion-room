@@ -149,8 +149,10 @@ import {
   providerDisplayNamesMap,
   providerForInstance,
   reconcileComposerRoomState,
+  resolveDiscussionImplementationInheritedFrom,
   resolveDiscussionImplementationRuntimeMode,
   resolveDiscussionImplementSheetDefaults,
+  resolveDiscussionImplementSubmitTransition,
   resolveDiscussionJumpPlan,
   resolveDiscussionMemberMemoryToggleState,
   resolveDiscussionPublicTurns,
@@ -171,6 +173,7 @@ import {
   type DiscussionDestructiveSnapshot,
   type DiscussionFeedRow,
   type DiscussionImplementationLaunchNotice,
+  type DiscussionImplementPendingLinkRetry,
   type DiscussionIndependentTabSelection,
   type DiscussionProviderLimitsState,
   type DiscussionTurn,
@@ -1161,6 +1164,8 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const [implementSheetOpen, setImplementSheetOpen] = useState(false);
   const [implementSubmitting, setImplementSubmitting] = useState(false);
   const [implementError, setImplementError] = useState<string | null>(null);
+  const [implementPendingLink, setImplementPendingLink] =
+    useState<DiscussionImplementPendingLinkRetry | null>(null);
   const [consumedReviewStagedAt, setConsumedReviewStagedAt] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [mutatingMembers, setMutatingMembers] = useState(false);
@@ -2409,6 +2414,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       briefIncludesSummarySeed: defaults.mode === "new" && Boolean(summaryMarkdown?.trim()),
     });
     setImplementError(null);
+    setImplementPendingLink(null);
     setImplementSheetOpen(true);
   };
 
@@ -2437,6 +2443,9 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         onSelectModel: (selection) => {
           const nextDriver =
             providerForInstance(serverConfig, selection.instanceId)?.driver ?? null;
+          setImplementPendingLink((current) =>
+            current !== null && !current.dirty ? { ...current, dirty: true } : current,
+          );
           setImplementDraft((current) =>
             current
               ? applyDiscussionImplementCustomModelSelection(current, selection, nextDriver)
@@ -2444,6 +2453,9 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
           );
         },
         onUpdateOptionSelections: (options) => {
+          setImplementPendingLink((current) =>
+            current !== null && !current.dirty ? { ...current, dirty: true } : current,
+          );
           setImplementDraft((current) =>
             current
               ? applyDiscussionImplementCustomModelOptions(current, options, selections)
@@ -2480,6 +2492,17 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       }
       const targetDriver =
         providerForInstance(serverConfig, targetShell.modelSelection.instanceId)?.driver ?? null;
+      const liveProjection =
+        appAtomRegistry.get(
+          environmentThreadDetails.quietThreadAtom(
+            scopeThreadRef(environmentId, targetImpl.link.threadId),
+          ),
+        )?.projection ?? null;
+      const preservedInheritedFrom = resolveDiscussionImplementationInheritedFrom({
+        inheritedFrom: targetImpl.link.inheritedFrom,
+        threadId: targetImpl.link.threadId,
+        contextTransfers: liveProjection?.contextTransfers,
+      });
       const result = await dispatchDiscussionImplementation({
         mode: "continue",
         environmentId,
@@ -2493,6 +2516,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         driverKind: targetDriver,
         label: formatDiscussionImplementationLabel(targetImpl, members, gt`Implementation`),
         ...(targetImpl.link.member !== undefined ? { member: targetImpl.link.member } : {}),
+        ...(preservedInheritedFrom !== undefined ? { inheritedFrom: preservedInheritedFrom } : {}),
         resolve: m,
       });
       setImplementSubmitting(false);
@@ -2503,6 +2527,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         return;
       }
       implementAttemptRef.current = null;
+      setImplementPendingLink(null);
       setImplementSheetOpen(false);
       setImplementDraft(null);
       openImplementationThreadRoute(navigation, environmentId, result.threadId);
@@ -2538,8 +2563,10 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     const useSwarm = canUseDiscussionSwarmToggle(driverKind, "new") && implementDraft.useSwarm;
     const inheritMemberMemory =
       supportsDiscussionMemberFork && memoryToggle.effectiveInheritMemberMemory;
-    const effectiveBaseRef =
-      implementDraft.workspaceMode === "worktree"
+    const isRetryingPendingLink = implementPendingLink !== null && !implementPendingLink.dirty;
+    const effectiveBaseRef = isRetryingPendingLink
+      ? implementPendingLink.baseRef
+      : implementDraft.workspaceMode === "worktree"
         ? (normalizeBaseRefSha(implementVcsStatus.data?.headSha ?? null) ??
           input?.baseRef?.trim() ??
           undefined)
@@ -2591,19 +2618,31 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       resolve: m,
     });
     setImplementSubmitting(false);
-    if (!result.ok) {
-      if (!result.interrupted && result.error) {
-        setImplementError(result.error);
-      }
-      return;
+    const transition = resolveDiscussionImplementSubmitTransition({
+      result,
+      effectiveBaseRef,
+    });
+    if (!transition.keepAttemptKey) {
+      implementAttemptRef.current = null;
     }
-    implementAttemptRef.current = null;
-    setImplementSheetOpen(false);
-    setImplementDraft(null);
-    if (result.notice) {
-      showNoticeToast(result.notice);
+    if (transition.pendingLinkRetry !== null) {
+      setImplementPendingLink(transition.pendingLinkRetry);
+    } else if (transition.closeSheet) {
+      setImplementPendingLink(null);
     }
-    openImplementationThreadRoute(navigation, environmentId, result.threadId);
+    if (transition.error !== null) {
+      setImplementError(transition.error);
+    }
+    if (transition.closeSheet) {
+      setImplementSheetOpen(false);
+      setImplementDraft(null);
+    }
+    if (transition.notice) {
+      showNoticeToast(transition.notice);
+    }
+    if (transition.navigateToThreadId !== null) {
+      openImplementationThreadRoute(navigation, environmentId, transition.navigateToThreadId);
+    }
   };
 
   const handleOpenImplementationThread = (threadId: ThreadId) => {
@@ -3651,10 +3690,31 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 continueCandidates={resolvedImplementations.continueCandidates}
                 submitting={implementSubmitting}
                 error={implementError}
-                onChangeDraft={(updater) =>
-                  setImplementDraft((current) => (current ? updater(current) : current))
+                pendingLinkThreadId={implementPendingLink?.threadId ?? null}
+                isLinkRetryReady={
+                  implementDraft.mode === "new" &&
+                  implementPendingLink !== null &&
+                  !implementPendingLink.dirty
                 }
+                onChangeDraft={(updater) => {
+                  const next = updater(implementDraft);
+                  setImplementDraft(next);
+                  if (next.mode === "continue") {
+                    setImplementPendingLink(null);
+                  } else if (next !== implementDraft) {
+                    setImplementPendingLink((pending) =>
+                      pending !== null && !pending.dirty ? { ...pending, dirty: true } : pending,
+                    );
+                  }
+                }}
                 onOpenOtherModelPicker={handleOpenImplementOtherModelPicker}
+                onOpenPendingThread={(pendingThreadId) => {
+                  implementAttemptRef.current = null;
+                  setImplementPendingLink(null);
+                  setImplementSheetOpen(false);
+                  setImplementDraft(null);
+                  openImplementationThreadRoute(navigation, environmentId, pendingThreadId);
+                }}
                 onSubmit={() => void handleSubmitImplementation()}
                 onClose={() => {
                   if (!implementSubmitting) {

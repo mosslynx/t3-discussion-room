@@ -713,6 +713,10 @@ export const DiscussionImplementationFork = Context.Reference<
       readonly modelSelection: ModelSelection;
       readonly runtimeMode: RuntimeMode;
       readonly title: string;
+      readonly initialMessage?: Extract<
+        OrchestrationV2Command,
+        { readonly type: "thread.create" }
+      >["initialMessage"];
     }
   | undefined
 >("t3/orchestration-v2/DiscussionImplementationFork", { defaultValue: () => undefined });
@@ -9382,14 +9386,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // Messages after failed or stopped worktree setup must wait for a worktree,
     // rather than start in the project checkout.
     const latestRun = latestExecutedRun(projection.runs);
+    const unstartedCancelledWorktreeRun =
+      latestRun === null
+        ? projection.runs.findLast(
+            (run) =>
+              run.status === "cancelled" &&
+              run.startedAt === null &&
+              run.workspacePreparation?.type === "worktree",
+          )
+        : undefined;
     const worktreeMissingRun =
       activeRun === undefined &&
       (dispatchMode.type === "queue_after_active" || dispatchMode.type === "start_immediately") &&
-      (latestRun?.status === "failed" || latestRun?.status === "interrupted") &&
-      latestRun.startedAt === null &&
-      latestRun.workspacePreparation?.type === "worktree" &&
-      projection.thread.worktreePath === null
-        ? latestRun
+      projection.thread.worktreePath === null &&
+      ((latestRun !== null &&
+        (latestRun.status === "failed" || latestRun.status === "interrupted") &&
+        latestRun.startedAt === null &&
+        latestRun.workspacePreparation?.type === "worktree") ||
+        unstartedCancelledWorktreeRun !== undefined)
+        ? (latestRun ?? unstartedCancelledWorktreeRun)
         : undefined;
     // A launch without a message prepares its worktree with no run to queue behind; a message
     // now would start in the project checkout and lose its turn when the worktree is bound, or
@@ -14878,6 +14893,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Run ${command.runId} is not awaiting workspace preparation.`,
         });
       }
+      if (
+        state.run.workspacePreparation?.type === "worktree" &&
+        (projection.thread.worktreePath === null || projection.thread.branch === null)
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: `Run ${command.runId} cannot be released before its worktree and branch are bound.`,
+        });
+      }
       const now = yield* DateTime.now;
       const checkpointCwd = yield* resolveCheckpointCwd(
         projection.thread,
@@ -19163,9 +19188,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.interrupt.unresponsive":
         yield* dispatchInterruptUnresponsive(command, events);
         break;
-      case "thread.fork":
+      case "thread.fork": {
         yield* dispatchThreadFork(command, events);
+        const discussionImpl = yield* DiscussionImplementationFork;
+        if (discussionImpl?.initialMessage !== undefined) {
+          const { workspaceStrategy, ...message } = discussionImpl.initialMessage;
+          cancelUnsettledEffects = yield* dispatchMessage(
+            withoutGuestAttribution({
+              ...message,
+              type: "message.dispatch",
+              commandId: command.commandId,
+              threadId: command.targetThreadId,
+              modelSelection: discussionImpl.modelSelection,
+              dispatchMode:
+                workspaceStrategy === undefined
+                  ? { type: "start_immediately" }
+                  : { type: "defer_start", workspaceStrategy },
+              createdBy: command.createdBy,
+              creationSource: command.creationSource,
+            }),
+            events,
+            effects,
+          );
+        }
         break;
+      }
       case "thread.merge_back":
         yield* dispatchThreadMergeBack(command, events);
         break;

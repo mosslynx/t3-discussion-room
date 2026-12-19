@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import {
   discussionBranchSummaries,
   discussionMemberSummaries,
@@ -8,6 +9,8 @@ import {
   type DiscussionLinkableImplementation,
   type DiscussionTimeline,
 } from "@t3tools/client-runtime/discussion";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import type { EnvironmentThreadStructure } from "@t3tools/client-runtime/state/models";
 import type {
   DiscussionInput,
   EnvironmentId,
@@ -16,6 +19,7 @@ import type {
   ThreadId,
   WorkflowStep,
 } from "@t3tools/contracts";
+import { Atom } from "effect/reactivity";
 import * as Haptics from "expo-haptics";
 import { part, plural, T, useGT } from "gt-react-native";
 import { useState } from "react";
@@ -32,6 +36,7 @@ import { SelectionRow } from "../../components/ui/SelectionRow";
 import { Sheet } from "../../components/ui/Sheet";
 import { useSheetContentBottomInset } from "../../components/ui/useBarInset";
 import { cn } from "../../lib/cn";
+import { environmentThreadDetails } from "../../state/threads";
 import type { DiscussionAudience } from "./contracts";
 import {
   audienceScopeKey,
@@ -41,9 +46,187 @@ import {
   isDiscussionImplementationReviewed,
   modelDisplayLabel,
   providerForInstance,
+  resolveDiscussionImplementationInheritanceMode,
   sameAudience,
   validatePrivateGroupSelection,
 } from "./discussionHelpers";
+
+const EMPTY_THREAD_STRUCTURE_ATOM = Atom.make<EnvironmentThreadStructure | null>(null).pipe(
+  Atom.withLabel("mobile-discussion-room-sheet:empty-thread-structure"),
+);
+
+function DiscussionRoomSheetImplementationRow(props: {
+  readonly environmentId: EnvironmentId;
+  readonly impl: DiscussionLinkableImplementation;
+  readonly isLast: boolean;
+  readonly members: DiscussionInput["participants"];
+  readonly steps: ReadonlyArray<WorkflowStep>;
+  readonly fallbackImplLabel: string;
+  readonly runActive: boolean;
+  readonly canStageReview: boolean | undefined;
+  readonly canReopenForReview: boolean | undefined;
+  readonly onOpenImplementation: ((threadId: ThreadId) => void) | undefined;
+  readonly onReviewImplementation: ((impl: DiscussionLinkableImplementation) => void) | undefined;
+  readonly onClose: () => void;
+}) {
+  const gt = useGT();
+  const { impl, isLast } = props;
+  const shouldObserveForkTransfer =
+    impl.status !== "unavailable" && impl.link.inheritedFrom?.mode === "native_fork";
+  const quietThread = useAtomValue(
+    shouldObserveForkTransfer
+      ? environmentThreadDetails.quietThreadAtom(
+          scopeThreadRef(props.environmentId, impl.link.threadId),
+        )
+      : EMPTY_THREAD_STRUCTURE_ATOM,
+  );
+  const resolvedInheritanceMode = resolveDiscussionImplementationInheritanceMode({
+    inheritedFrom: impl.link.inheritedFrom,
+    threadId: impl.link.threadId,
+    contextTransfers: quietThread?.projection.contextTransfers,
+  });
+  const implLabel = formatDiscussionImplementationLabel(
+    impl,
+    props.members,
+    props.fallbackImplLabel,
+  );
+  const rowTitle = impl.thread?.title?.trim() || implLabel;
+  const reviewed = impl.status === "ready" && isDiscussionImplementationReviewed(impl, props.steps);
+  const statusLabel =
+    impl.status === "needs_approval"
+      ? gt`Needs approval`
+      : impl.status === "implementing"
+        ? gt`Implementing…`
+        : impl.status === "failed"
+          ? gt`Failed`
+          : impl.status === "unavailable"
+            ? gt`Unavailable`
+            : reviewed
+              ? gt`Reviewed`
+              : gt`Ready`;
+  const branchLabel = impl.thread?.branch?.trim() || null;
+  const subtitleParts = [
+    statusLabel,
+    branchLabel,
+    rowTitle !== implLabel ? implLabel : null,
+  ].filter((entry): entry is string => Boolean(entry));
+  const inheritedBadgeLabel =
+    resolvedInheritanceMode === "native_fork"
+      ? gt({
+          context:
+            "compact badge for implementation thread forked natively from a discussion member",
+        })`Fork`
+      : resolvedInheritanceMode === "portable_context"
+        ? gt({
+            context:
+              "compact badge for implementation thread carrying summarized public discussion context",
+          })`Summary`
+        : null;
+  const canOfferReview =
+    impl.canReview &&
+    !impl.isRunning &&
+    props.onReviewImplementation !== undefined &&
+    (props.canStageReview === true || (!props.runActive && props.canReopenForReview === true));
+
+  return (
+    <View
+      className={cn(
+        "flex-row items-center gap-2.5 bg-grouped-card px-3.5 py-2.5",
+        !isLast && "border-b border-border-subtle",
+      )}
+    >
+      <View
+        className={cn(
+          "size-2.5 shrink-0 rounded-full",
+          impl.status === "needs_approval"
+            ? "bg-warning-foreground"
+            : impl.status === "implementing"
+              ? "bg-primary"
+              : impl.status === "failed"
+                ? "bg-danger-foreground"
+                : impl.status === "unavailable"
+                  ? "bg-icon-subtle"
+                  : "bg-adaptive-emerald-600-400",
+        )}
+      />
+      <View className="min-w-0 flex-1 gap-0.5">
+        <Text
+          numberOfLines={1}
+          className={cn(
+            "font-t3-medium text-sm",
+            impl.status === "unavailable" ? "text-foreground-muted" : "text-foreground",
+          )}
+        >
+          {rowTitle}
+        </Text>
+        <View className="flex-row items-center gap-1.5">
+          <Text
+            numberOfLines={1}
+            className={cn(
+              "min-w-0 shrink text-xs",
+              impl.status === "needs_approval"
+                ? "text-warning-foreground"
+                : impl.status === "failed"
+                  ? "text-danger-foreground"
+                  : "text-foreground-muted",
+            )}
+          >
+            {subtitleParts.join(" · ")}
+          </Text>
+          {inheritedBadgeLabel ? (
+            <View className="shrink-0 rounded-full border border-border-subtle bg-card px-1.5 py-0.5">
+              <Text className="font-t3-medium text-3xs leading-none text-foreground-secondary">
+                {inheritedBadgeLabel}
+              </Text>
+            </View>
+          ) : null}
+        </View>
+      </View>
+      {impl.status !== "unavailable" ? (
+        <View className="shrink-0 flex-row items-center gap-1.5">
+          {canOfferReview ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={!props.runActive ? gt`Reopen and review` : gt`Review`}
+              hitSlop={6}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                props.onClose();
+                props.onReviewImplementation?.(impl);
+              }}
+              className="rounded-full bg-primary px-2.5 py-1 active:opacity-75"
+            >
+              <Text className="font-t3-semibold text-2xs text-primary-foreground">
+                {!props.runActive
+                  ? gt`Reopen & review`
+                  : gt({
+                      context: "verb, stage implementation for discussion review",
+                    })`Review`}
+              </Text>
+            </Pressable>
+          ) : null}
+          {props.onOpenImplementation ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={gt`Open implementation thread`}
+              hitSlop={6}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                props.onClose();
+                props.onOpenImplementation?.(impl.link.threadId);
+              }}
+              className="rounded-full border border-border bg-card px-2.5 py-1 active:opacity-75"
+            >
+              <Text className="font-t3-medium text-2xs text-foreground-secondary">
+                {gt({ context: "verb, opens the implementation thread" })`Open`}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+    </View>
+  );
+}
 
 export type DiscussionRoomSheetTab = "channels" | "rounds" | "members";
 
@@ -236,158 +419,23 @@ export function DiscussionRoomSheet(props: DiscussionRoomSheetProps) {
 
             {implementations.length > 0 ? (
               <ListSection title={gt`Implementation`}>
-                {implementations.map((impl, idx) => {
-                  const isLast = idx === implementations.length - 1;
-                  const implLabel = formatDiscussionImplementationLabel(
-                    impl,
-                    props.members,
-                    fallbackImplLabel,
-                  );
-                  const rowTitle = impl.thread?.title?.trim() || implLabel;
-                  const reviewed =
-                    impl.status === "ready" &&
-                    isDiscussionImplementationReviewed(impl, props.steps);
-                  const statusLabel =
-                    impl.status === "needs_approval"
-                      ? gt`Needs approval`
-                      : impl.status === "implementing"
-                        ? gt`Implementing…`
-                        : impl.status === "failed"
-                          ? gt`Failed`
-                          : impl.status === "unavailable"
-                            ? gt`Unavailable`
-                            : reviewed
-                              ? gt`Reviewed`
-                              : gt`Ready`;
-                  const branchLabel = impl.thread?.branch?.trim() || null;
-                  const subtitleParts = [
-                    statusLabel,
-                    branchLabel,
-                    rowTitle !== implLabel ? implLabel : null,
-                  ].filter((part): part is string => Boolean(part));
-                  const inheritedBadgeLabel =
-                    impl.link.inheritedFrom?.mode === "native_fork"
-                      ? gt({
-                          context:
-                            "compact badge for implementation thread forked natively from a discussion member",
-                        })`Fork`
-                      : impl.link.inheritedFrom?.mode === "portable_context"
-                        ? gt({
-                            context:
-                              "compact badge for implementation thread carrying summarized public discussion context",
-                          })`Summary`
-                        : null;
-                  const canOfferReview =
-                    impl.canReview &&
-                    !impl.isRunning &&
-                    props.onReviewImplementation !== undefined &&
-                    (props.canStageReview === true ||
-                      (!props.runActive && props.canReopenForReview === true));
-
-                  return (
-                    <View
-                      key={`channel-impl:${impl.link.threadId}`}
-                      className={cn(
-                        "flex-row items-center gap-2.5 bg-grouped-card px-3.5 py-2.5",
-                        !isLast && "border-b border-border-subtle",
-                      )}
-                    >
-                      <View
-                        className={cn(
-                          "size-2.5 shrink-0 rounded-full",
-                          impl.status === "needs_approval"
-                            ? "bg-warning-foreground"
-                            : impl.status === "implementing"
-                              ? "bg-primary"
-                              : impl.status === "failed"
-                                ? "bg-danger-foreground"
-                                : impl.status === "unavailable"
-                                  ? "bg-icon-subtle"
-                                  : "bg-adaptive-emerald-600-400",
-                        )}
-                      />
-                      <View className="min-w-0 flex-1 gap-0.5">
-                        <Text
-                          numberOfLines={1}
-                          className={cn(
-                            "font-t3-medium text-sm",
-                            impl.status === "unavailable"
-                              ? "text-foreground-muted"
-                              : "text-foreground",
-                          )}
-                        >
-                          {rowTitle}
-                        </Text>
-                        <View className="flex-row items-center gap-1.5">
-                          <Text
-                            numberOfLines={1}
-                            className={cn(
-                              "min-w-0 shrink text-xs",
-                              impl.status === "needs_approval"
-                                ? "text-warning-foreground"
-                                : impl.status === "failed"
-                                  ? "text-danger-foreground"
-                                  : "text-foreground-muted",
-                            )}
-                          >
-                            {subtitleParts.join(" · ")}
-                          </Text>
-                          {inheritedBadgeLabel ? (
-                            <View className="shrink-0 rounded-full border border-border-subtle bg-card px-1.5 py-0.5">
-                              <Text className="font-t3-medium text-3xs leading-none text-foreground-secondary">
-                                {inheritedBadgeLabel}
-                              </Text>
-                            </View>
-                          ) : null}
-                        </View>
-                      </View>
-                      {impl.status !== "unavailable" ? (
-                        <View className="shrink-0 flex-row items-center gap-1.5">
-                          {canOfferReview ? (
-                            <Pressable
-                              accessibilityRole="button"
-                              accessibilityLabel={
-                                !props.runActive ? gt`Reopen and review` : gt`Review`
-                              }
-                              hitSlop={6}
-                              onPress={() => {
-                                void Haptics.selectionAsync();
-                                props.onClose();
-                                props.onReviewImplementation?.(impl);
-                              }}
-                              className="rounded-full bg-primary px-2.5 py-1 active:opacity-75"
-                            >
-                              <Text className="font-t3-semibold text-2xs text-primary-foreground">
-                                {!props.runActive
-                                  ? gt`Reopen & review`
-                                  : gt({
-                                      context: "verb, stage implementation for discussion review",
-                                    })`Review`}
-                              </Text>
-                            </Pressable>
-                          ) : null}
-                          {props.onOpenImplementation ? (
-                            <Pressable
-                              accessibilityRole="button"
-                              accessibilityLabel={gt`Open implementation thread`}
-                              hitSlop={6}
-                              onPress={() => {
-                                void Haptics.selectionAsync();
-                                props.onClose();
-                                props.onOpenImplementation?.(impl.link.threadId);
-                              }}
-                              className="rounded-full border border-border bg-card px-2.5 py-1 active:opacity-75"
-                            >
-                              <Text className="font-t3-medium text-2xs text-foreground-secondary">
-                                {gt({ context: "verb, opens the implementation thread" })`Open`}
-                              </Text>
-                            </Pressable>
-                          ) : null}
-                        </View>
-                      ) : null}
-                    </View>
-                  );
-                })}
+                {implementations.map((impl, idx) => (
+                  <DiscussionRoomSheetImplementationRow
+                    key={`channel-impl:${impl.link.threadId}`}
+                    environmentId={props.environmentId}
+                    impl={impl}
+                    isLast={idx === implementations.length - 1}
+                    members={props.members}
+                    steps={props.steps}
+                    fallbackImplLabel={fallbackImplLabel}
+                    runActive={props.runActive}
+                    canStageReview={props.canStageReview}
+                    canReopenForReview={props.canReopenForReview}
+                    onOpenImplementation={props.onOpenImplementation}
+                    onReviewImplementation={props.onReviewImplementation}
+                    onClose={props.onClose}
+                  />
+                ))}
               </ListSection>
             ) : null}
 

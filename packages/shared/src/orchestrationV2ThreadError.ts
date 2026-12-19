@@ -80,14 +80,22 @@ export function orchestrationV2WorktreePending(
   worktreePath: string | null,
   runs: ReadonlyArray<OrchestrationV2Run>,
 ): boolean {
+  if (worktreePath !== null) return false;
   const latest = latestExecutedRun(runs);
-  return (
-    worktreePath === null &&
-    (latest?.status === "preparing" ||
-      latest?.status === "failed" ||
-      latest?.status === "interrupted") &&
-    latest.startedAt === null &&
-    latest.workspacePreparation?.type === "worktree"
+  if (latest !== null) {
+    return (
+      (latest.status === "preparing" ||
+        latest.status === "failed" ||
+        latest.status === "interrupted") &&
+      latest.startedAt === null &&
+      latest.workspacePreparation?.type === "worktree"
+    );
+  }
+  return runs.some(
+    (run) =>
+      run.status === "cancelled" &&
+      run.startedAt === null &&
+      run.workspacePreparation?.type === "worktree",
   );
 }
 

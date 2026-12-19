@@ -1868,6 +1868,8 @@ export const layer: Layer.Layer<
         !projection.attempts.some(
           (candidate) => candidate.runId === followUp.id && candidate.reason === "steering_restart",
         );
+      const discussionInheritedImpl =
+        projection.thread.lineage.hideInheritedForkHistory === true && opensThread;
       const promptMessage = withMessageReferences(providerMessage, session, opensThread);
       // Keep the item ID in the handoff so the next turn knows the retry delivered it.
       const historyWithPromptReference = (items: ReadonlyArray<OrchestrationV2TurnItem>) =>
@@ -2164,10 +2166,16 @@ export const layer: Layer.Layer<
           missedRuns,
           missedRunIds,
           budget: Effect.gen(function* () {
+            const budgetContext = [
+              turnContext,
+              discussionInheritedImpl ? DISCUSSION_IMPLEMENTATION_ROLE_PROMOTION_DIRECTIVE : "",
+            ]
+              .filter((part) => part !== "")
+              .join("\n\n");
             return handoffBudget({
               tokenCap,
               modelContextWindow,
-              userText: turnContext === "" ? userText : `${turnContext}\n\n${userText}`,
+              userText: budgetContext === "" ? userText : `${budgetContext}\n\n${userText}`,
               attachments: promptAttachments,
               providerThread: budgetProviderThread,
               nativeContextEstimate:
@@ -3003,7 +3011,8 @@ export const layer: Layer.Layer<
         retryHandoff.attachments.length > 0 ||
         sideChatHandoffForThread(loadedProviderThread) !== undefined ||
         turnContext !== "" ||
-        noteContinuation;
+        noteContinuation ||
+        discussionInheritedImpl;
       // Pending context turns the resume into a prompted turn, which needs no native resume.
       if (
         manualResume &&
@@ -3253,8 +3262,6 @@ export const layer: Layer.Layer<
           const { providerThread: targetThread, retryHandoff } = deliveryTarget;
           const retryHandoffIds = new Set(retryHandoff.handoffs.map((handoff) => handoff.id));
           const promptBearingSwarm = splitPromptBearingSwarmCommand(userText);
-          const discussionInheritedImpl =
-            projection.thread.lineage.hideInheritedForkHistory === true && opensThread;
           const allowInlineAfterLeadingSwarm =
             promptBearingSwarm !== null &&
             (discussionInheritedImpl ||

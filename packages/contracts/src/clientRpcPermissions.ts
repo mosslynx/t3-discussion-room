@@ -18,6 +18,7 @@ import {
 import { PeerLinkLinkPairingInput } from "./peerLink.ts";
 import { ORCHESTRATION_V2_WS_METHODS } from "./orchestrationV2.ts";
 import { WS_METHODS } from "./rpc.ts";
+import type { WorkflowStartDiscussionImplementationInput } from "./workflow.ts";
 
 /** Incremental client enforcement; the server still authorizes every request. */
 export const CLIENT_GUARDED_RPC_SCOPES = {
@@ -162,6 +163,18 @@ export function clientRpcRequiredScopes(
   }
   if (method === WS_METHODS.customSyncRelayConfigure) {
     return [AuthRelayConfigureScope, AuthRelayWriteScope];
+  }
+  if (method === WS_METHODS.workflowsStartDiscussionImplementation && input !== undefined) {
+    const payload = input as Partial<WorkflowStartDiscussionImplementationInput>;
+    if (typeof payload.text === "string") {
+      const promptText =
+        payload.useSwarm === true && !/^\s*\/swarm(?:\s+|$)/i.test(payload.text)
+          ? `/swarm ${payload.text.trimStart()}`
+          : payload.text;
+      if (promptText.trim().toLowerCase() === "/logout") {
+        return [AuthOrchestrationOperateScope, AuthProvidersManageScope];
+      }
+    }
   }
   return Object.hasOwn(CLIENT_GUARDED_RPC_SCOPES, method)
     ? [CLIENT_GUARDED_RPC_SCOPES[method as ClientGuardedRpcTag]]

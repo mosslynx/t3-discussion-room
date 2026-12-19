@@ -6,6 +6,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import {
   AuthOrchestrationOperateScope,
+  type DiscussionImplementationInheritedFrom,
   type EnvironmentId,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -51,6 +52,7 @@ async function linkDiscussionImplementationWithRetry(input: {
   readonly turn: number;
   readonly label?: string | undefined;
   readonly member?: number | undefined;
+  readonly inheritedFrom?: DiscussionImplementationInheritedFrom | undefined;
   readonly resolve: M;
 }): Promise<
   | { readonly ok: true }
@@ -68,6 +70,7 @@ async function linkDiscussionImplementationWithRetry(input: {
         turn: input.turn,
         ...(trimmedLabel ? { label: trimmedLabel } : {}),
         ...(input.member !== undefined ? { member: input.member } : {}),
+        ...(input.inheritedFrom !== undefined ? { inheritedFrom: input.inheritedFrom } : {}),
       },
     },
   };

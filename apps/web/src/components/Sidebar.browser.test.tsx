@@ -3095,7 +3095,9 @@ describe("discussionRoom in-room implementation sidebar switching", () => {
     const appProject = project("app");
     const impl1Id = ThreadId.make("impl-thread-1");
     const impl2Id = ThreadId.make("impl-thread-2");
+    const unrelatedThreadId = ThreadId.make("unrelated-thread-3");
     const runId = "run-room-1";
+    const loadingRunId = "run-loading-42";
     const missingRunId = "run-deleted-99";
     const agyId = ProviderInstanceId.make("antigravity");
     const codexId = ProviderInstanceId.make("codex");
@@ -3247,6 +3249,7 @@ describe("discussionRoom in-room implementation sidebar switching", () => {
     };
 
     const validDetailAtom = Atom.make(AsyncResult.success(detail));
+    const loadingDetailAtom = Atom.make(AsyncResult.initial<WorkflowRunDetail, Error>(true));
     const missingDetailAtom = Atom.make(
       AsyncResult.failure<WorkflowRunDetail, Error>(
         Cause.fail(new Error("Workflow run not found")),
@@ -3255,7 +3258,11 @@ describe("discussionRoom in-room implementation sidebar switching", () => {
     const workflowRunSpy = vi
       .spyOn(serverEnvironment, "workflowRun")
       .mockImplementation(({ input }) =>
-        input.runId === runId ? validDetailAtom : (missingDetailAtom as never),
+        input.runId === runId
+          ? validDetailAtom
+          : input.runId === loadingRunId
+            ? (loadingDetailAtom as never)
+            : (missingDetailAtom as never),
       );
     stack.defer(() => workflowRunSpy.mockRestore());
 
@@ -3418,15 +3425,15 @@ describe("discussionRoom in-room implementation sidebar switching", () => {
       disableGlobalCatchBoundary: true,
     });
     routerRef = router;
+    await router.load();
 
-    await using screen = await render(
-      <I18nProvider>
-        <RouterProvider router={router} />
-      </I18nProvider>,
-      { router: false, locale: false },
-    );
+    // Uses a custom memory router with route search validation for discussionRoom navigation.
+    await using screen = await render(<RouterProvider router={router} />, { router: false });
 
     // 1. Sidebar stays in DiscussionRoomSidebar with impl1 highlighted and Main room NOT highlighted.
+    await vi.waitFor(() => {
+      expect(screen.container.querySelector("[data-discussion-room-sidebar]")).not.toBeNull();
+    });
     await expect
       .element(screen.container.querySelector<HTMLElement>("[data-discussion-room-sidebar]")!)
       .toBeVisible();
@@ -3492,7 +3499,7 @@ describe("discussionRoom in-room implementation sidebar switching", () => {
     });
     await expect.element(screen.getByTestId("sidebar-tab-sessions")).toBeVisible();
 
-    // 6. Missing/deleted run in ?discussionRoom falls back smoothly to the normal global sidebar.
+    // 6. Missing/deleted run in ?discussionRoom falls back to the global sidebar AND clears the stale URL param.
     await router.navigate({
       to: "/$environmentId/$threadId",
       params: { environmentId: envId, threadId: impl1Id },
@@ -3500,5 +3507,35 @@ describe("discussionRoom in-room implementation sidebar switching", () => {
     });
     await expect.element(screen.getByTestId("sidebar-tab-sessions")).toBeVisible();
     expect(screen.container.querySelector("[data-discussion-room-sidebar]")).toBeNull();
+    await vi.waitFor(() => {
+      expect(router.state.location.search).toEqual({});
+    });
+
+    // 7. Unlinked thread with a valid ?discussionRoom= releases the slot and strips ?discussionRoom= from the URL.
+    await router.navigate({
+      to: "/$environmentId/$threadId",
+      params: { environmentId: envId, threadId: unrelatedThreadId },
+      search: { discussionRoom: runId },
+    });
+    await expect.element(screen.getByTestId("sidebar-tab-sessions")).toBeVisible();
+    expect(screen.container.querySelector("[data-discussion-room-sidebar]")).toBeNull();
+    await vi.waitFor(() => {
+      expect(router.state.location.pathname).toBe(`/${envId}/${unrelatedThreadId}`);
+      expect(router.state.location.search).toEqual({});
+    });
+
+    // 8. Initial loading state keeps ?discussionRoom= intact until workflowRun settles.
+    await router.navigate({
+      to: "/$environmentId/$threadId",
+      params: { environmentId: envId, threadId: impl1Id },
+      search: { discussionRoom: loadingRunId },
+    });
+    await vi.waitFor(() => {
+      expect(screen.container.querySelector("[data-discussion-room-sidebar]")).not.toBeNull();
+    });
+    await expect
+      .element(screen.container.querySelector<HTMLElement>("[data-discussion-room-sidebar]")!)
+      .toBeVisible();
+    expect(router.state.location.search).toEqual({ discussionRoom: loadingRunId });
   });
 });

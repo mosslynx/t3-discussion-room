@@ -30,8 +30,8 @@ import {
   DISCUSSION_FOLLOW_UP_PRESETS,
   clampDiscussionFollowUps,
   isDiscussionFollowUpPreset,
+  nextCustomFollowUpsDraft,
   parseDiscussionFollowUpsInput,
-  sanitizeDiscussionFollowUpsInput,
   shareSelection,
   type DiscussionSource,
 } from "./discussion.logic";
@@ -211,10 +211,11 @@ function FollowUpCustomControl({
             placeholder={rangeLabel}
             aria-label={gt`Custom follow-up count`}
             onChange={(event) => {
-              const digits = sanitizeDiscussionFollowUpsInput(event.target.value);
-              if (draftText === null && digits === String(canonical)) return;
-              onDraftTextChange(digits);
-              const parsed = parseDiscussionFollowUpsInput(digits, { clamp: false });
+              const nextDraft = nextCustomFollowUpsDraft(event.target.value);
+              if (nextDraft === null) return;
+              if (draftText === null && nextDraft === String(canonical)) return;
+              onDraftTextChange(nextDraft);
+              const parsed = parseDiscussionFollowUpsInput(nextDraft, { clamp: false });
               if (parsed !== null) {
                 onSelect(parsed);
               }

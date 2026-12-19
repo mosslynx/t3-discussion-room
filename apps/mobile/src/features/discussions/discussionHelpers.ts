@@ -67,6 +67,7 @@ import {
   resolveDiscussionRoster,
   ThreadId,
   type DiscussionImplementationInheritanceMode,
+  type DiscussionImplementationInheritedFrom,
   type DiscussionInput,
   type DiscussionMemberSyncStatus,
   type DiscussionMessage,
@@ -2421,6 +2422,7 @@ export interface DispatchDiscussionImplementationContinueInput {
   readonly driverKind: ProviderDriverKind | string | null | undefined;
   readonly label?: string | undefined;
   readonly member?: number | undefined;
+  readonly inheritedFrom?: DiscussionImplementationInheritedFrom | undefined;
   readonly resolve: M;
 }
 
@@ -2520,6 +2522,7 @@ export interface DiscussionImplementationDispatchDeps {
     readonly turn: number;
     readonly label?: string | undefined;
     readonly member?: number | undefined;
+    readonly inheritedFrom?: DiscussionImplementationInheritedFrom | undefined;
     readonly resolve: M;
   }) => void;
 }
@@ -2634,6 +2637,7 @@ export async function executeDiscussionImplementationDispatch(
     const metadata = deps.createNewTurnMetadata();
     const cleanedTitle =
       input.discussionTitle.trim() || stripLeadingDiscussionSwarmCommand(input.brief).trim();
+    const legacyBranch = input.workspaceMode === "worktree" ? input.baseRef?.trim() || null : null;
     const startInput = buildProjectThreadStartTurnInput(
       {
         ...metadata,
@@ -2647,7 +2651,7 @@ export async function executeDiscussionImplementationDispatch(
         runtimeMode: input.runtimeMode,
         interactionMode: "default",
         workspaceMode: input.workspaceMode,
-        branch: null,
+        branch: legacyBranch,
         worktreePath: null,
         startFromOrigin: false,
       },
@@ -2740,6 +2744,7 @@ export async function executeDiscussionImplementationDispatch(
     turn: input.turn,
     label: input.label,
     member: input.member,
+    ...(input.inheritedFrom !== undefined ? { inheritedFrom: input.inheritedFrom } : {}),
     resolve: input.resolve,
   });
   return {
@@ -2747,6 +2752,127 @@ export async function executeDiscussionImplementationDispatch(
     threadId: targetThreadId,
     mode: "continue",
   };
+}
+
+export interface DiscussionForkTransferSnapshot {
+  readonly type: string;
+  readonly targetThreadId: ThreadId;
+  readonly status: string;
+  readonly resolution: { readonly strategy: string } | null;
+}
+
+/**
+ * Resolves the effective implementation inheritance badge mode, preferring a live resolved fork
+ * context transfer over the initially recorded link mode when an async fallback switched to
+ * portable context.
+ */
+export function resolveDiscussionImplementationInheritanceMode(input: {
+  readonly inheritedFrom: DiscussionImplementationInheritedFrom | undefined;
+  readonly threadId: ThreadId;
+  readonly contextTransfers?: ReadonlyArray<DiscussionForkTransferSnapshot> | null | undefined;
+}): DiscussionImplementationInheritedFrom["mode"] | null {
+  const recordedMode = input.inheritedFrom?.mode ?? null;
+  if (recordedMode === null) return null;
+  const forkTransfer = input.contextTransfers?.find(
+    (transfer) => transfer.type === "fork" && transfer.targetThreadId === input.threadId,
+  );
+  if (forkTransfer !== undefined) {
+    if (
+      forkTransfer.resolution?.strategy === "portable_context" ||
+      forkTransfer.status === "resolved_portable"
+    ) {
+      return "portable_context";
+    }
+    if (
+      forkTransfer.resolution?.strategy === "native_fork" ||
+      forkTransfer.status === "resolved_native"
+    ) {
+      return "native_fork";
+    }
+  }
+  return recordedMode;
+}
+
+export function resolveDiscussionImplementationInheritedFrom(input: {
+  readonly inheritedFrom: DiscussionImplementationInheritedFrom | undefined;
+  readonly threadId: ThreadId;
+  readonly contextTransfers?: ReadonlyArray<DiscussionForkTransferSnapshot> | null | undefined;
+}): DiscussionImplementationInheritedFrom | undefined {
+  if (input.inheritedFrom === undefined) return undefined;
+  const mode = resolveDiscussionImplementationInheritanceMode(input);
+  if (mode === null) return input.inheritedFrom;
+  return mode === input.inheritedFrom.mode
+    ? input.inheritedFrom
+    : { member: input.inheritedFrom.member, mode };
+}
+
+export interface DiscussionImplementPendingLinkRetry {
+  readonly threadId: ThreadId;
+  readonly baseRef: string | undefined;
+  readonly dirty: boolean;
+}
+
+export interface DiscussionImplementSubmitTransition {
+  readonly keepAttemptKey: boolean;
+  readonly closeSheet: boolean;
+  readonly navigateToThreadId: ThreadId | null;
+  readonly pendingLinkRetry: DiscussionImplementPendingLinkRetry | null;
+  readonly error: string | null;
+  readonly notice: DiscussionImplementationLaunchNotice | null;
+}
+
+export function resolveDiscussionImplementSubmitTransition(input: {
+  readonly result: DispatchDiscussionImplementationResult;
+  readonly effectiveBaseRef: string | undefined;
+}): DiscussionImplementSubmitTransition {
+  const { result, effectiveBaseRef } = input;
+  if (!result.ok) {
+    return {
+      keepAttemptKey: true,
+      closeSheet: false,
+      navigateToThreadId: null,
+      pendingLinkRetry: null,
+      error: !result.interrupted && result.error ? result.error : null,
+      notice: null,
+    };
+  }
+  if (result.linkError !== undefined) {
+    const errorMessage = result.notice
+      ? result.notice.description && result.notice.description !== result.notice.message
+        ? `${result.notice.message}\n${result.notice.description}`
+        : result.notice.message
+      : result.linkError;
+    return {
+      keepAttemptKey: true,
+      closeSheet: false,
+      navigateToThreadId: null,
+      pendingLinkRetry: {
+        threadId: result.threadId,
+        baseRef: effectiveBaseRef,
+        dirty: false,
+      },
+      error: errorMessage,
+      notice: null,
+    };
+  }
+  return {
+    keepAttemptKey: false,
+    closeSheet: true,
+    navigateToThreadId: result.threadId,
+    pendingLinkRetry: null,
+    error: null,
+    notice: result.notice ?? null,
+  };
+}
+
+/**
+ * Accepts only empty input (allowing temporary clear while typing) or pure non-negative ASCII
+ * integer digits (ignoring decimals, signs, letters, or whitespace-only pastes).
+ */
+export function nextCustomFollowUpsDraft(raw: string): string | null {
+  if (raw === "") return "";
+  const trimmed = raw.trim();
+  return /^\d+$/.test(trimmed) ? trimmed : null;
 }
 
 export function selectDiscussionImplementationTargetTurn(input: {
