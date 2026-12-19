@@ -399,17 +399,19 @@ export function DiscussionRoomSidebarHost(props: DiscussionRoomSidebarHostProps)
     const isActive = item.link.threadId === activeThreadId;
     if (isActive) removingActiveThreadRef.current = true;
     try {
-      const deleted = await deleteThread(scopeThreadRef(environmentId, item.link.threadId));
-      if (deleted._tag !== "Success") {
-        if (isActive) removingActiveThreadRef.current = false;
-        return;
-      }
-      await unlinkDiscussionImplementation({
-        environmentId,
-        runId,
-        threadId: item.link.threadId,
-        onUnlinked: detail.refresh,
+      const deleted = await deleteThread(scopeThreadRef(environmentId, item.link.threadId), {
+        onThreadDeleted: async () => {
+          await unlinkDiscussionImplementation({
+            environmentId,
+            runId,
+            threadId: item.link.threadId,
+            onUnlinked: detail.refresh,
+          });
+        },
       });
+      if (deleted._tag !== "Success" && isActive) {
+        removingActiveThreadRef.current = false;
+      }
     } catch (error) {
       if (isActive) removingActiveThreadRef.current = false;
       throw error;

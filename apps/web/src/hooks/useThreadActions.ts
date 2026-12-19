@@ -551,7 +551,10 @@ export function useThreadActions() {
 
   const deleteThread = async (
     target: ScopedThreadRef,
-    opts: { deletedThreadKeys?: ReadonlySet<string> } = {},
+    opts: {
+      deletedThreadKeys?: ReadonlySet<string>;
+      onThreadDeleted?: () => Promise<void> | void;
+    } = {},
   ) => {
     const permissionFailure = threadOperationFailure(target, m);
     if (permissionFailure) return permissionFailure;
@@ -596,6 +599,11 @@ export function useThreadActions() {
         refreshArchivedThreadsForEnvironment(target.environmentId);
         clearTerminalUiState(target);
         clearDeletedThreadPanelState(target);
+        try {
+          await opts.onThreadDeleted?.();
+        } catch (error) {
+          console.error("Post-delete hook failed after thread deletion", error);
+        }
       }
       return result;
     }
@@ -831,6 +839,12 @@ export function useThreadActions() {
     );
     clearTerminalUiState(threadRef);
     clearDeletedThreadPanelState(threadRef);
+
+    try {
+      await opts.onThreadDeleted?.();
+    } catch (error) {
+      console.error("Post-delete hook failed after thread deletion", error);
+    }
 
     if (shouldNavigateToFallback && !navigatedDuringDelete) {
       if (preservedDiscussionParam !== null) {

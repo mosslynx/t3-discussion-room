@@ -1523,12 +1523,14 @@ export function DiscussionComposer({
   };
   const handleDeleteImplementationThread = async (item: DiscussionLinkableImplementation) => {
     if (!run) return;
-    const deleted = await deleteThread(scopeThreadRef(environmentId, item.link.threadId));
-    if (deleted._tag !== "Success") return;
-    await unlinkDiscussionImplementation({
-      environmentId,
-      runId: run.runId,
-      threadId: item.link.threadId,
+    await deleteThread(scopeThreadRef(environmentId, item.link.threadId), {
+      onThreadDeleted: async () => {
+        await unlinkDiscussionImplementation({
+          environmentId,
+          runId: run.runId,
+          threadId: item.link.threadId,
+        });
+      },
     });
   };
   const handleReviewImplementationThread = async (item: DiscussionLinkableImplementation) => {
