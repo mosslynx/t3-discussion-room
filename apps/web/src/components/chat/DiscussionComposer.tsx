@@ -1639,7 +1639,10 @@ export function DiscussionComposer({
       input: {
         runId: run.runId,
         turn: queuedDiscussion.turn,
-        action: { _tag: "dequeue" },
+        action: {
+          _tag: "dequeue",
+          stageReviewId: queuedDiscussion.message.reviewTarget?.stageReviewId ?? null,
+        },
       },
     });
     if (result._tag === "Failure") setError(formatEnvironmentQueryError(result.cause, m));

@@ -134,6 +134,7 @@ export const TurnWatch = Schema.Struct({
     quietMs: Schema.optional(Schema.Number),
     owesOutput: Schema.Boolean,
     onFailure: Schema.Literals(["pause", "return"]),
+    stopPending: Schema.optional(Schema.Boolean),
   }),
 });
 export type TurnWatch = typeof TurnWatch.Type;
@@ -349,13 +350,14 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
     thread: AgentThread | undefined,
     fallback?: AgentLaunch["forkFallback"],
   ) => {
+    const fullKey = `${run.runId}/${name}/${key}`;
     const request = Effect.gen(function* () {
       const { brief, materials } = fallback
         ? yield* discussionTranscript(fallback)
         : { brief: prompt, materials: options.materials };
       const initial = fallback ? launch : (fork ?? launch);
       return yield* agents.start({
-        key: `${run.runId}/${name}/${key}`,
+        key: fullKey,
         origin: { runId: run.runId, workflow: run.workflow, step: name },
         title: options.title ?? `${run.workflow}: ${name}`,
         // Only the step's own `thread` is refused them; a correction on the thread it made is not.
@@ -376,35 +378,66 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
         issue: options.issue,
       });
     });
-    return request.pipe(
-      Effect.provideContext(touches),
-      (launchTurn) =>
-        chatTurn
-          ? Effect.flatMap(stopped, (stop) =>
-              stop
-                ? Effect.fail(new WorkflowAgentError({ reason: "Discussion turn stopped." }))
-                : Effect.andThen(ensureStageReviewThreadAlive, launchTurn),
+    const startOrAttach = Effect.gen(function* () {
+      // On crash recovery before `journaled("start")` commits, reattach to an already-persisted
+      // deterministic turn rather than failing liveness checks and orphaning the live run.
+      const existingTurn =
+        chatTurn && agents.findStartedTurn !== undefined
+          ? yield* Effect.orDie(
+              agents.findStartedTurn({
+                key: fullKey,
+                thread: thread?.threadId,
+                environment: thread === undefined ? options.environment : thread.environment,
+              }),
             )
-          : launchTurn,
-      Effect.tap((turn) =>
-        run.store.stepThread(run.runId, name, turn.threadId, turn.environment ?? null, turn.turnId),
-      ),
-      Effect.tap((turn) =>
-        chatTurn
-          ? Effect.flatMap(stopped, (stop) => (stop ? agents.interrupt(turn) : Effect.void))
-          : Effect.void,
-      ),
-      Effect.zipWith(Clock.currentTimeMillis, (turn, startedAt): AgentTurn => ({
-        ...turn,
-        startedAt,
-      })),
-      // No machine, no project, no link: for a step that takes failure as an answer, that is one.
-      onFailure === "pause"
-        ? identity
-        : Effect.catch((error) =>
-            Effect.succeed<AgentTurn>({ threadId: "", turnId: "", failed: text(error) }),
-          ),
-    );
+          : undefined;
+      if (existingTurn !== undefined) {
+        return existingTurn;
+      }
+      if (chatTurn) {
+        if (yield* stopped) {
+          return yield* new WorkflowAgentError({ reason: "Discussion turn stopped." });
+        }
+        yield* ensureStageReviewThreadAlive;
+      }
+      return yield* request;
+    });
+    return Effect.gen(function* () {
+      const launched = yield* startOrAttach.pipe(
+        Effect.provideContext(touches),
+        // No machine, no project, no link: for a step that takes failure as an answer, that is one.
+        // Catch only pre-launch failures; once a real turn exists, preserve its identity so
+        // `runningThreads` keeps tracking it even if a post-launch interrupt fails.
+        onFailure === "pause"
+          ? identity
+          : Effect.catch((error) =>
+              Effect.succeed<AgentTurn>({ threadId: "", turnId: "", failed: text(error) }),
+            ),
+      );
+      if (launched.failed !== undefined) {
+        return launched;
+      }
+      yield* run.store.stepThread(
+        run.runId,
+        name,
+        launched.threadId,
+        launched.environment ?? null,
+        launched.turnId,
+      );
+      let turn = launched;
+      if (chatTurn && (yield* stopped)) {
+        const interrupted = yield* Effect.result(agents.interrupt(turn));
+        if (Result.isFailure(interrupted)) {
+          yield* Effect.logWarning(
+            "Post-launch discussion turn interruption failed; keeping turn tracked",
+            { runId: run.runId, step: name, turn, error: interrupted.failure },
+          );
+          turn = { ...turn, stopPending: true };
+        }
+      }
+      const startedAt = yield* Clock.currentTimeMillis;
+      return { ...turn, startedAt };
+    });
   };
   /**
    * The turn's result. The engine watches the turn outside the run and wakes the run once it
@@ -426,6 +459,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
           quietMs: quiet === undefined ? undefined : Duration.toMillis(quiet),
           owesOutput: outputSchema !== undefined,
           onFailure,
+          ...(turn.stopPending ? { stopPending: true } : {}),
         },
       }).pipe(Effect.orDie),
     );

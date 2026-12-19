@@ -198,6 +198,28 @@ const make = Effect.gen(function* () {
   });
 
   const agents = WorkflowAgents.of({
+    findStartedTurn: Effect.fn("WorkflowAgentThreads.findStartedTurn")(function* (input) {
+      const id = yield* idOf(input.key);
+      const environment = elsewhere(input.environment);
+      if (environment !== undefined) return undefined;
+      const targetThreadId = ThreadId.make(input.thread ?? id);
+      const shell = yield* threads
+        .getThreadShell(targetThreadId)
+        .pipe(
+          Effect.provideService(SqlClient.SafeIntegers, false),
+          Effect.mapError(failed("Could not inspect existing workflow turn")),
+        );
+      if (shell === null || shell.deletedAt !== null) return undefined;
+      const records = yield* threads
+        .getThreadRecords(targetThreadId, ["runs"])
+        .pipe(
+          Effect.provideService(SqlClient.SafeIntegers, false),
+          Effect.mapError(failed("Could not inspect existing workflow runs")),
+        );
+      const existing = records.runs.find((run) => run.userMessageId === MessageId.make(id));
+      if (existing === undefined) return undefined;
+      return { threadId: targetThreadId, turnId: existing.id };
+    }),
     start: Effect.fn("WorkflowAgentThreads.start")(function* (input) {
       const id = yield* idOf(input.key);
       const environment = elsewhere(input.environment);
@@ -669,6 +691,9 @@ const make = Effect.gen(function* () {
         };
       },
     ),
+    findStartedTurn: Effect.fnUntraced(function* (input) {
+      return yield* withoutRoutineSpans(agents.findStartedTurn!(input));
+    }),
     start: Effect.fnUntraced(function* (input) {
       return yield* withoutRoutineSpans(agents.start(input));
     }),

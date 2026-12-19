@@ -64,7 +64,7 @@ import {
   resolveDiscussionRoster,
   resolveDiscussionStageReviews,
   type MessageId,
-  type ProjectId,
+  ProjectId,
   type PullRequestListCursors,
   type RunId,
   type RuntimeMode,
@@ -84,6 +84,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import {
+  DISCUSSION_IMPL_BASELINE_KEY_PREFIX,
   DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX,
   DiscussionImplementationError,
   discussionImplementationDerivedIds,
@@ -141,7 +142,7 @@ import {
   EngineLink,
   layerEngineLink,
 } from "./stepServices.ts";
-import { WorkflowAgents } from "./WorkflowAgents.ts";
+import { isProjectPath, WorkflowAgents } from "./WorkflowAgents.ts";
 import { answerProblem, settleTurn, TurnEnd, TurnWatch } from "./workflowAgent.ts";
 import {
   type Issue,
@@ -193,11 +194,24 @@ const StageReviewLaunchIntent = Schema.Struct({
   createdAt: Schema.String,
 });
 type StageReviewLaunchIntent = typeof StageReviewLaunchIntent.Type;
+const DiscussionImplLaunchBaseline = Schema.Struct({
+  discussionExecutionId: Schema.String,
+  initialImplStepSeq: Schema.Number,
+  continueWasLinked: Schema.Boolean,
+  requestFingerprint: Schema.String,
+});
+type DiscussionImplLaunchBaseline = typeof DiscussionImplLaunchBaseline.Type;
 const decodeStoredJsonString = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.String));
 const decodeStoredFingerprint = (raw: string): string =>
   Option.getOrElse(decodeStoredJsonString(raw), () => raw);
 const decodeStageReviewLaunchIntent = Schema.decodeUnknownOption(
   Schema.fromJsonString(StageReviewLaunchIntent),
+);
+const decodeDiscussionImplLaunchBaseline = Schema.decodeUnknownOption(
+  Schema.fromJsonString(DiscussionImplLaunchBaseline),
+);
+const encodeDiscussionImplLaunchBaseline = Schema.encodeSync(
+  Schema.toCodecJson(DiscussionImplLaunchBaseline),
 );
 const decodeDiscussionImplUnlink = Schema.decodeUnknownOption(DiscussionImplementationUnlink);
 const hasUnlinkForThreadSince = (
@@ -493,7 +507,31 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       watchingTurns.delete(id);
       return;
     }
-    const fiber = yield* settleTurn(watch.value).pipe(
+    const settle = watch.value.agent.stopPending
+      ? Effect.scoped(
+          Effect.andThen(
+            Effect.forkScoped(
+              stopTurn(watch.value.agent.turn).pipe(
+                Effect.retry({
+                  schedule: Schedule.spaced(STOP_RETRY_EVERY),
+                  times: 20,
+                  while: (error) => error.final !== true,
+                }),
+                Effect.catchCause((cause) =>
+                  Cause.hasInterruptsOnly(cause)
+                    ? Effect.void
+                    : Effect.logWarning("Could not retry discussion turn stop", cause).pipe(
+                        Effect.annotateLogs({ wait: id }),
+                      ),
+                ),
+                Effect.asVoid,
+              ),
+            ),
+            settleTurn(watch.value),
+          ),
+        )
+      : settleTurn(watch.value);
+    const fiber = yield* settle.pipe(
       Effect.flatMap(encodeTurnEnd),
       Effect.catch((error) => encodeTurnEnd({ lost: text(error) })),
       Effect.flatMap(
@@ -2186,6 +2224,95 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       }
     },
   );
+  const resolveDiscussionProjectWorkspaceRoot = Effect.fn(
+    "WorkflowEngine.resolveDiscussionProjectWorkspaceRoot",
+  )(function* (discussionProject: string | undefined): Effect.fn.Return<string | null> {
+    if (discussionProject === undefined) return null;
+    if (isProjectPath(discussionProject)) return discussionProject;
+    if (Option.isNone(projectService)) return null;
+    const found = yield* projectService.value.getById(ProjectId.make(discussionProject)).pipe(
+      Effect.provideService(SqlClient.SafeIntegers, false),
+      Effect.orElseSucceed(() => Option.none()),
+    );
+    return Option.isSome(found) ? found.value.workspaceRoot : null;
+  });
+  const cleanupUnpublishedStageReviewResources = Effect.fn(
+    "WorkflowEngine.cleanupUnpublishedStageReviewResources",
+  )(function* (input: {
+    readonly runId: string;
+    readonly reviewId: string;
+    readonly record?: DiscussionStageReviewRecord | undefined;
+    readonly attachments?: ReadonlyArray<ChatAttachment> | undefined;
+    readonly snapshotRef?: string | null | undefined;
+    readonly implCwd?: string | null | undefined;
+    readonly discussionProject?: string | undefined;
+  }): Effect.fn.Return<void> {
+    const latestSteps = yield* store.steps(input.runId);
+    const latestRecord =
+      stageReviewsOf(latestSteps).find((item) => item.reviewId === input.reviewId) ?? input.record;
+    if (latestRecord === undefined) return;
+    const isTerminalRejected =
+      latestRecord.status === "cancelled" || latestRecord.status === "failed";
+    const hasExplicitInFlight =
+      (input.attachments !== undefined && input.attachments.length > 0) ||
+      (input.snapshotRef !== undefined && input.snapshotRef !== null);
+    if (!isTerminalRejected && !hasExplicitInFlight) return;
+    const consumed = findConsumedStageReviewTurn(latestSteps, input.reviewId) !== null;
+    const checkTurn = latestRecord.reviewTurn ?? latestRecord.preparedTurn;
+    const publishedToQueueOrClaim =
+      checkTurn !== undefined &&
+      (yield* store.mailOrSignalState(
+        { runId: input.runId, wait: discussionMessageStep(checkTurn) },
+        [stageReviewSignalId(input.reviewId, checkTurn), `stage-review:${input.reviewId}`],
+      )) !== "absent";
+    if (consumed || publishedToQueueOrClaim) return;
+
+    const attachmentsToClean =
+      input.attachments !== undefined && input.attachments.length > 0
+        ? input.attachments
+        : (latestRecord.preparedAttachments ?? []);
+    if (attachmentsToClean.length > 0) {
+      yield* cleanupPendingStageReviewAttachments(attachmentsToClean).pipe(
+        provideDiscussionImplServices,
+        Effect.ignore,
+      );
+    }
+
+    const refToClean = input.snapshotRef ?? latestRecord.snapshotRef ?? null;
+    if (refToClean !== null) {
+      let discussionProject = input.discussionProject;
+      if (discussionProject === undefined) {
+        const row = yield* store.run(input.runId);
+        if (row?.input_json != null) {
+          const decoded = decodeDiscussion(WorkflowStore.jsonValue(row.input_json));
+          if (Option.isSome(decoded)) discussionProject = decoded.value.project;
+        }
+      }
+      let cleanupCwd = input.implCwd ?? null;
+      if (cleanupCwd === null && discussionProject !== undefined) {
+        const validated = yield* Effect.result(
+          validateDiscussionImplementationThread({
+            discussionProject,
+            threadId: latestRecord.threadId,
+          }).pipe(provideDiscussionImplServices),
+        );
+        if (Result.isSuccess(validated)) {
+          cleanupCwd = validated.success.cwd;
+        }
+      }
+      // Fall back to the discussion project's main repository when the implementation thread or
+      // worktree was already deleted, since git worktrees share refs with the main repository.
+      if (cleanupCwd === null) {
+        cleanupCwd = yield* resolveDiscussionProjectWorkspaceRoot(discussionProject);
+      }
+      if (cleanupCwd !== null) {
+        yield* deleteStageReviewSnapshotRef(cleanupCwd, refToClean).pipe(
+          provideDiscussionImplServices,
+          Effect.ignore,
+        );
+      }
+    }
+  });
   const recordStageReviewLocked = Effect.fn("WorkflowEngine.recordStageReviewLocked")(function* (
     runId: string,
     record: DiscussionStageReviewRecord,
@@ -2198,6 +2325,17 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       discussionStageReviewStep(seq),
       encodeStageReviewRecord(record),
     );
+    if (
+      (record.status === "cancelled" || record.status === "failed") &&
+      ((record.preparedAttachments !== undefined && record.preparedAttachments.length > 0) ||
+        (record.snapshotRef !== undefined && record.snapshotRef !== null))
+    ) {
+      yield* cleanupUnpublishedStageReviewResources({
+        runId,
+        reviewId: record.reviewId,
+        record,
+      });
+    }
   });
   const cancelStageReviewForMailLocked = Effect.fn("WorkflowEngine.cancelStageReviewForMailLocked")(
     function* (
@@ -3130,8 +3268,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 // Persist frozen snapshot and chosen turn BEFORE signalling so a post-signal crash
                 // recovers the exact turn, snapshot, and attachments without re-reading disk.
                 const now = yield* nowIsoTimestamp;
+                let activeRecord = current;
                 if (current.preparedTurn !== turn) {
-                  yield* recordStageReviewLocked(runId, {
+                  activeRecord = {
                     ...current,
                     status: "armed",
                     settledRunId: preparedPayload.settledRunId,
@@ -3146,7 +3285,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                     report: preparedPayload.report,
                     stale: current.stale === true || preparedPayload.alreadyStale,
                     updatedAt: now,
-                  });
+                  };
+                  yield* recordStageReviewLocked(runId, activeRecord);
                   keepPersistedForRestart = true;
                 }
                 const { models, runtimeMode } = latestDiscussionMessageDefaults(
@@ -3154,21 +3294,21 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                   steps,
                   roster.participants,
                 );
-                const automatic = current.followUps > 0 && activeMembers.length >= 2;
+                const automatic = activeRecord.followUps > 0 && activeMembers.length >= 2;
                 const implementerLabel =
                   link.label ??
                   (link.member !== undefined ? roster.participants[link.member]?.name : undefined);
                 const question = buildStageReviewServerQuestion({
-                  stage: current.stage,
-                  focus: current.focus,
+                  stage: activeRecord.stage,
+                  focus: activeRecord.focus,
                   implementerLabel,
                   branch: preparedPayload.branch,
                 });
                 const reviewTarget: DiscussionReviewTarget = {
-                  threadId: current.threadId,
-                  stageReviewId: current.reviewId,
-                  stage: current.stage,
-                  ...(current.focus === undefined ? {} : { focus: current.focus }),
+                  threadId: activeRecord.threadId,
+                  stageReviewId: activeRecord.reviewId,
+                  stage: activeRecord.stage,
+                  ...(activeRecord.focus === undefined ? {} : { focus: activeRecord.focus }),
                   frozenTargetOid: preparedPayload.targetOid,
                   frozenSnapshotRef: preparedPayload.snapshotRef,
                   frozenBranch: preparedPayload.branch,
@@ -3180,7 +3320,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                   visibility: "public",
                   recipients: activeMembers,
                   automatic,
-                  ...(automatic ? { followUps: current.followUps, autoSummarize: true } : {}),
+                  ...(automatic ? { followUps: activeRecord.followUps, autoSummarize: true } : {}),
                   quotes: [],
                   models,
                   runtimeMode,
@@ -3202,7 +3342,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 );
                 if (Result.isFailure(sent)) {
                   yield* recordStageReviewLocked(runId, {
-                    ...current,
+                    ...activeRecord,
                     status: "failed",
                     reasonCode: "dispatch_failed",
                     reason: sent.failure.problem,
@@ -3288,39 +3428,16 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               );
               const stillArmedForRestart =
                 keepPersistedForRestart && latestRecord?.status === "armed";
-              const consumed = findConsumedStageReviewTurn(latestSteps, reviewId) !== null;
-              const checkTurn = latestRecord?.reviewTurn ?? latestRecord?.preparedTurn;
-              const publishedToQueueOrClaim =
-                checkTurn !== undefined &&
-                (yield* store.mailOrSignalState({ runId, wait: discussionMessageStep(checkTurn) }, [
-                  stageReviewSignalId(reviewId, checkTurn),
-                  `stage-review:${reviewId}`,
-                ])) !== "absent";
-              if (stillArmedForRestart || consumed || publishedToQueueOrClaim) return;
-              if (activeAttachments.length > 0) {
-                yield* cleanupPendingStageReviewAttachments(activeAttachments).pipe(
-                  provideDiscussionImplServices,
-                );
-              }
-              if (activeSnapshotRef !== null) {
-                let cleanupCwd = activeImplCwd;
-                if (cleanupCwd === null) {
-                  const validated = yield* Effect.result(
-                    validateDiscussionImplementationThread({
-                      discussionProject: activeDiscussionProject,
-                      threadId: record.threadId,
-                    }).pipe(provideDiscussionImplServices),
-                  );
-                  if (Result.isSuccess(validated)) {
-                    cleanupCwd = validated.success.cwd;
-                  }
-                }
-                if (cleanupCwd !== null) {
-                  yield* deleteStageReviewSnapshotRef(cleanupCwd, activeSnapshotRef).pipe(
-                    provideDiscussionImplServices,
-                  );
-                }
-              }
+              if (stillArmedForRestart) return;
+              yield* cleanupUnpublishedStageReviewResources({
+                runId,
+                reviewId,
+                record: latestRecord ?? record,
+                attachments: activeAttachments,
+                snapshotRef: activeSnapshotRef,
+                implCwd: activeImplCwd,
+                discussionProject: activeDiscussionProject,
+              });
             }),
           ),
         );
@@ -3396,21 +3513,43 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         yield* keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
         continue;
       }
-      // Verify requestFingerprint against the persisted idempotency record so a conflicting
-      // retry can never hijack recovery for an earlier run with the same deterministic messageId.
+      // Refuse automatic recovery for legacy fingerprintless intents or any fingerprint mismatch
+      // against the persisted idempotency / baseline record so a conflicting retry can never
+      // hijack recovery for an earlier run with the same deterministic messageId.
+      if (intent.requestFingerprint === undefined) {
+        yield* keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+        continue;
+      }
       const idempotencyKeyForIntent = `${DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX}${intent.runId}:${expectedKeyHash}`;
       const rawStoredFp = yield* keyValues
         .get(idempotencyKeyForIntent)
         .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
       const storedFp = rawStoredFp === undefined ? undefined : decodeStoredFingerprint(rawStoredFp);
+      const baselineKeyForIntent = `${DISCUSSION_IMPL_BASELINE_KEY_PREFIX}${intent.runId}:${expectedKeyHash}`;
+      const rawBaselineForIntent = yield* keyValues
+        .get(baselineKeyForIntent)
+        .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+      const baselineForIntent =
+        rawBaselineForIntent === undefined
+          ? undefined
+          : Option.getOrUndefined(decodeDiscussionImplLaunchBaseline(rawBaselineForIntent));
       if (
-        storedFp !== undefined &&
-        intent.requestFingerprint !== undefined &&
-        storedFp !== intent.requestFingerprint
+        storedFp === undefined ||
+        storedFp !== intent.requestFingerprint ||
+        (baselineForIntent !== undefined &&
+          baselineForIntent.requestFingerprint !== intent.requestFingerprint)
       ) {
         yield* keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
         continue;
       }
+      const expectedExecutionId =
+        baselineForIntent?.discussionExecutionId ?? intent.discussionExecutionId;
+      const expectedInitialImplStepSeq =
+        baselineForIntent?.initialImplStepSeq ?? intent.initialImplStepSeq ?? 0;
+      const expectedContinueWasLinked =
+        baselineForIntent?.continueWasLinked ??
+        intent.continueWasLinked ??
+        intent.continueThreadId !== undefined;
       const targetThreadId = intent.continueThreadId ?? intent.expectedThreadId;
       const shellResult = yield* Effect.result(
         threadManagement.value
@@ -3446,7 +3585,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             row.ended_at !== null ||
             row.status === "paused" ||
             isDiscussionArchived(toRun(row)) ||
-            executionId !== intent.discussionExecutionId
+            executionId !== expectedExecutionId
           ) {
             yield* keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
             return undefined;
@@ -3461,18 +3600,15 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
               })),
           );
-          const initialImplStepSeq = intent.initialImplStepSeq ?? 0;
           const unlinkedAfterStart = hasUnlinkForThreadSince(
             steps,
             targetThreadId,
-            initialImplStepSeq,
+            expectedInitialImplStepSeq,
           );
-          const continueWasLinked =
-            intent.continueWasLinked ?? intent.continueThreadId !== undefined;
           if (
             unlinkedAfterStart ||
             (intent.continueThreadId !== undefined &&
-              continueWasLinked &&
+              expectedContinueWasLinked &&
               !existingLinks.some((item) => item.threadId === intent.continueThreadId))
           ) {
             yield* keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
@@ -3651,6 +3787,13 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         return yield* reopenDiscussion(row);
       }
       if (action._tag === "unlinkImplementation") {
+        // Stop and cancel active stage reviews BEFORE persisting the unlink tombstone so a
+        // failed stop never locks out retries behind the early return below.
+        yield* cancelActiveStageReviewsLocked(runId, {
+          threadId: action.threadId,
+          reasonCode: "thread_unlinked",
+          reason: "Implementation thread was unlinked.",
+        });
         const implSteps = yield* store.steps(runId);
         const existing = resolveDiscussionImplementations(
           implSteps
@@ -3671,11 +3814,6 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           unlinkedAt: DateTime.formatIso(yield* DateTime.now),
         };
         yield* store.recordDiscussionChange(runId, discussionImplStep(nextStepSeq), unlinkRecord);
-        yield* cancelActiveStageReviewsLocked(runId, {
-          threadId: action.threadId,
-          reasonCode: "thread_unlinked",
-          reason: "Implementation thread was unlinked.",
-        });
         return;
       }
       if (action._tag === "cancelStageReview") {
@@ -3779,19 +3917,29 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         const wait = discussionMessageStep(targetTurn);
         const pending = yield* store.mailNext([{ runId, wait }]);
         if (pending) {
-          yield* cancelStageReviewForMailLocked(
-            runId,
-            pending,
-            targetTurn,
-            "Queued stage review was cancelled.",
-            "queued_cancelled",
-          );
-        } else if (action._tag === "dequeue") {
-          // Mail may have been claimed by deliverEarly right before mailNext ran; check if an
-          // active stage review owns targetTurn and stop/cancel it cleanly.
+          const pendingReviewId = stageReviewIdFromMail(pending);
+          const skipMismatchedDequeue =
+            action._tag === "dequeue" &&
+            ((action.stageReviewId === null && pendingReviewId !== null) ||
+              (typeof action.stageReviewId === "string" &&
+                pendingReviewId !== action.stageReviewId));
+          if (!skipMismatchedDequeue) {
+            yield* cancelStageReviewForMailLocked(
+              runId,
+              pending,
+              targetTurn,
+              "Queued stage review was cancelled.",
+              "queued_cancelled",
+            );
+          }
+        } else if (action._tag === "dequeue" && typeof action.stageReviewId === "string") {
+          // Mail may have been claimed by deliverEarly right before mailNext ran; only cancel
+          // the exact stage review explicitly named by the dequeue request.
+          const expectedReviewId = action.stageReviewId;
           const currentSteps = yield* store.steps(runId);
           const claimedStageReview = stageReviewsOf(currentSteps).find(
             (item) =>
+              item.reviewId === expectedReviewId &&
               (item.status === "armed" || item.status === "reviewing") &&
               (item.reviewTurn ?? item.preparedTurn) === targetTurn,
           );
@@ -3944,6 +4092,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         const derivedIds = discussionImplementationDerivedIds(keyHash);
         const requestFingerprint = discussionImplementationRequestFingerprint(input);
         const idempotencyRecordKey = `${DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX}${input.runId}:${keyHash}`;
+        const baselineKey = `${DISCUSSION_IMPL_BASELINE_KEY_PREFIX}${input.runId}:${keyHash}`;
         const stageReviewId =
           input.stageReview === undefined ? undefined : derivedIds.stageReviewId;
         const needsIntent =
@@ -3968,6 +4117,23 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               }
             }
 
+            const rawBaseline = yield* keyValues
+              .get(baselineKey)
+              .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+            const existingBaseline =
+              rawBaseline === undefined
+                ? undefined
+                : Option.getOrUndefined(decodeDiscussionImplLaunchBaseline(rawBaseline));
+            if (
+              existingBaseline !== undefined &&
+              existingBaseline.requestFingerprint !== requestFingerprint
+            ) {
+              return yield* new WorkflowInputError({
+                problem:
+                  "Idempotency key was already used with different implementation parameters.",
+              });
+            }
+
             const existingIntents = yield* readLaunchIntents(
               `${DISCUSSION_STAGE_REVIEW_INTENT_KEY_PREFIX}${input.runId}:`,
             );
@@ -3983,6 +4149,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                   "Idempotency key was already used with different implementation parameters.",
               });
             }
+            const verifiedSameKeyIntent =
+              existingSameKeyIntent?.requestFingerprint === requestFingerprint
+                ? existingSameKeyIntent
+                : undefined;
 
             const currentExecutionId = yield* store.discussionExecutionId(input.runId);
             const existingReviews = stageReviewsOf(currentSteps);
@@ -3995,15 +4165,20 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                   result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
                 })),
             );
-            // On same-key, same-fingerprint retries, preserve the original execution ID, unlink
-            // step baseline, and link state from the first durable intent rather than resetting them.
+            // Persist the original execution ID, unlink step baseline, and link state across the
+            // full idempotency-key lifecycle so repeated retries or post-recovery retries cannot
+            // reset the unlink baseline after the temporary launch intent is cleared.
             const initialExecutionId =
-              existingSameKeyIntent?.discussionExecutionId ?? currentExecutionId;
+              existingBaseline?.discussionExecutionId ??
+              verifiedSameKeyIntent?.discussionExecutionId ??
+              currentExecutionId;
             const initialImplStepSeq =
-              existingSameKeyIntent?.initialImplStepSeq ??
+              existingBaseline?.initialImplStepSeq ??
+              verifiedSameKeyIntent?.initialImplStepSeq ??
               nextDiscussionImplementationSeq(currentSteps);
             const continueWasLinked =
-              existingSameKeyIntent?.continueWasLinked ??
+              existingBaseline?.continueWasLinked ??
+              verifiedSameKeyIntent?.continueWasLinked ??
               (input.continueThreadId !== undefined &&
                 existingLinks.some((item) => item.threadId === input.continueThreadId));
 
@@ -4070,8 +4245,25 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               }
             }
 
+            const createdBaseline = existingBaseline === undefined;
+            if (createdBaseline) {
+              yield* keyValues
+                .set(
+                  baselineKey,
+                  WorkflowStore.jsonText(
+                    encodeDiscussionImplLaunchBaseline({
+                      discussionExecutionId: initialExecutionId,
+                      initialImplStepSeq,
+                      continueWasLinked,
+                      requestFingerprint,
+                    }),
+                  ),
+                )
+                .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+            }
+
             if (needsIntent) {
-              if (existingSameKeyIntent === undefined) {
+              if (verifiedSameKeyIntent === undefined) {
                 const intentRecord: StageReviewLaunchIntent = {
                   runId: input.runId,
                   idempotencyKey: input.idempotencyKey,
@@ -4109,6 +4301,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               initialExecutionId,
               initialImplStepSeq,
               continueWasLinked,
+              createdBaseline,
             };
           }),
         );
@@ -4230,11 +4423,11 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           );
 
           if (Result.isFailure(launchedResult)) {
-            // Only delete the durable intent if we positively confirm the deterministic messageId
-            // was NEVER persisted to the target thread. On uncertain post-dispatch read errors or
-            // when the message already landed, keep the durable intent for crash recovery.
-            let confirmedNotDispatched = !needsIntent;
-            if (needsIntent && Option.isSome(threadManagement)) {
+            // Only delete the durable intent and newly created baseline if we positively confirm
+            // the deterministic messageId was NEVER persisted to the target thread. On uncertain
+            // post-dispatch read errors or when the message already landed, keep both durable rows.
+            let confirmedNotDispatched = false;
+            if (Option.isSome(threadManagement)) {
               const targetThreadId = input.continueThreadId ?? derivedIds.threadId;
               const shellCheck = yield* Effect.result(
                 threadManagement.value
@@ -4259,7 +4452,17 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 }
               }
             }
-            yield* discussionUpdates.withLock(input.runId, clearIntent(confirmedNotDispatched));
+            yield* discussionUpdates.withLock(
+              input.runId,
+              Effect.gen(function* () {
+                yield* clearIntent(confirmedNotDispatched);
+                if (confirmedNotDispatched && precheck.createdBaseline) {
+                  yield* keyValues
+                    .delete(baselineKey)
+                    .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
+                }
+              }),
+            );
             finalized = true;
             return yield* launchedResult.failure;
           }
@@ -4624,6 +4827,15 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     row: WorkflowStore.RunRow,
   ) {
     yield* retireDiscussion(row);
+    const stepsBeforeDelete = yield* store.steps(row.run_id);
+    for (const review of stageReviewsOf(stepsBeforeDelete)) {
+      if (review.preparedAttachments && review.preparedAttachments.length > 0) {
+        yield* cleanupPendingStageReviewAttachments(review.preparedAttachments).pipe(
+          provideDiscussionImplServices,
+          Effect.ignore,
+        );
+      }
+    }
     if (agents.deleteDiscussion)
       yield* agents
         .deleteDiscussion(row.run_id, row.idempotency_key)
@@ -4633,6 +4845,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       .list(`${DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX}${row.run_id}:`)
       .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
     for (const entry of idempotencyEntries) {
+      yield* keyValues.delete(entry.key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+    }
+    const baselineEntries = yield* keyValues
+      .list(`${DISCUSSION_IMPL_BASELINE_KEY_PREFIX}${row.run_id}:`)
+      .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+    for (const entry of baselineEntries) {
       yield* keyValues.delete(entry.key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
     }
     const intentEntries = yield* keyValues
@@ -4924,7 +5142,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       yield* keyValues.delete(key);
     }),
     watch,
-    sweep: Effect.all([sweep, recoverCancels], { concurrency: 2, discard: true }),
+    sweep: Effect.all([sweep, recoverCancels, recoverStageReviews], {
+      concurrency: 3,
+      discard: true,
+    }),
   });
 });
 

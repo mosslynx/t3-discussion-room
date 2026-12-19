@@ -27,13 +27,14 @@ import {
 
 export const RESERVED_WORKFLOW_STORE_KEY_PREFIXES = [
   "discussion-impl:idempotency:",
+  "discussion-impl:baseline:",
   "discussion-stage-review-intent:",
 ] as const;
 
 export const isReservedWorkflowStoreKey = (key: string): boolean =>
   RESERVED_WORKFLOW_STORE_KEY_PREFIXES.some((prefix) => key.startsWith(prefix));
 
-const guardStepKeyValues = (raw: KeyValues["Service"]): KeyValues["Service"] =>
+export const guardStepKeyValues = (raw: KeyValues["Service"]): KeyValues["Service"] =>
   KeyValues.of({
     get: Effect.fn("KeyValues.guardedGet")((key) =>
       isReservedWorkflowStoreKey(key) ? Effect.undefined : raw.get(key),
@@ -383,35 +384,40 @@ const entry = <A, I>(key: string, schema: Schema.Codec<A, I>) => {
   const encode = Schema.encodeEffect(codec);
   const invalid = (error: unknown) => new StoreValueError({ key, problem: String(error) });
   const read = (store: KeyValues["Service"]) =>
-    Effect.flatMap(store.get(key), (text) =>
+    Effect.flatMap(guardStepKeyValues(store).get(key), (text) =>
       text === undefined
         ? Effect.succeed(Option.none<A>())
         : Effect.mapBoth(decode(text), { onFailure: invalid, onSuccess: Option.some }),
     );
   const write = (store: KeyValues["Service"], value: A) =>
-    encode(value).pipe(
-      Effect.mapError(invalid),
-      Effect.flatMap((text) => store.set(key, text)),
-    );
+    isReservedWorkflowStoreKey(key)
+      ? Effect.die(new Error(`Storage key "${key}" uses a reserved internal workflow namespace.`))
+      : encode(value).pipe(
+          Effect.mapError(invalid),
+          Effect.flatMap((text) => guardStepKeyValues(store).set(key, text)),
+        );
   return {
     key,
     get: Effect.flatMap(KeyValues, read),
     set: (value: A) => Effect.flatMap(KeyValues, (store) => write(store, value)),
-    delete: Effect.flatMap(KeyValues, (store) => store.delete(key)),
+    delete: Effect.flatMap(KeyValues, (store) => guardStepKeyValues(store).delete(key)),
     update: (change: (current: Option.Option<A>) => A | undefined) =>
-      Effect.flatMap(KeyValues, (store) =>
-        store.transaction(
-          Effect.gen(function* () {
-            const next = change(yield* read(store));
-            if (next === undefined) {
-              yield* store.delete(key);
-              return Option.none<A>();
-            }
-            yield* write(store, next);
-            return Option.some(next);
+      isReservedWorkflowStoreKey(key)
+        ? Effect.die(new Error(`Storage key "${key}" uses a reserved internal workflow namespace.`))
+        : Effect.flatMap(KeyValues, (store) => {
+            const guarded = guardStepKeyValues(store);
+            return guarded.transaction(
+              Effect.gen(function* () {
+                const next = change(yield* read(guarded));
+                if (next === undefined) {
+                  yield* guarded.delete(key);
+                  return Option.none<A>();
+                }
+                yield* write(guarded, next);
+                return Option.some(next);
+              }),
+            );
           }),
-        ),
-      ),
   };
 };
 
@@ -420,7 +426,7 @@ const entries = <A, I>(prefix: string, schema: Schema.Codec<A, I>) => {
   const codec = Schema.fromJsonString(Schema.toCodecJson(schema));
   const decode = Schema.decodeEffect(codec);
   return Effect.flatMap(KeyValues, (store) =>
-    Effect.flatMap(store.list(prefix), (rows) =>
+    Effect.flatMap(guardStepKeyValues(store).list(prefix), (rows) =>
       Effect.forEach(rows, (row) =>
         Effect.mapBoth(decode(row.valueJson), {
           onFailure: (error) => new StoreValueError({ key: row.key, problem: String(error) }),

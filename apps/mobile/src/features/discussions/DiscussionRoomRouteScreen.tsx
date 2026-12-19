@@ -2117,7 +2117,10 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       input: {
         runId: run.runId,
         turn: queuedTurn,
-        action: { _tag: "dequeue" },
+        action: {
+          _tag: "dequeue",
+          stageReviewId: queuedMessage.reviewTarget?.stageReviewId ?? null,
+        },
       },
     });
     setBusy(false);

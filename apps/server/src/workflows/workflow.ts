@@ -19,6 +19,7 @@ import { checkOptions, durationOf } from "./options.ts";
 import {
   EngineLink,
   forStep,
+  guardStepKeyValues,
   type InFlight,
   type InStep,
   KeyValues,
@@ -1123,7 +1124,7 @@ export const layerDefinition = (definition: WorkflowDefinition, engine: EngineWo
     const runId = payload.discussionRunId ?? executionId;
     return Effect.gen(function* () {
       const store = yield* WorkflowStore.WorkflowStore;
-      const keyValues = yield* KeyValues;
+      const guardedKeyValues = guardStepKeyValues(yield* KeyValues);
       const link = yield* EngineLink;
       const forge = Option.getOrElse(yield* Effect.serviceOption(WorkflowForge), () => unavailable);
       if (!payload.discussionRunId)
@@ -1196,6 +1197,7 @@ export const layerDefinition = (definition: WorkflowDefinition, engine: EngineWo
                 }),
               ),
         ),
+        Effect.provideService(KeyValues, guardedKeyValues),
         Effect.provideService(
           RunContext,
           RunContext.of({
@@ -1203,7 +1205,7 @@ export const layerDefinition = (definition: WorkflowDefinition, engine: EngineWo
             workflow: definition.name,
             store,
             names: new Set(),
-            forStep: (name) => forStep(store, keyValues, link, forge, runId, name),
+            forStep: (name) => forStep(store, guardedKeyValues, link, forge, runId, name),
             inFlight: link.inFlight,
             watchTurn: Effect.fn("RunContext.watchTurn")(function* (wait: string) {
               if (link.current !== undefined) yield* link.current.watchTurn(runId, wait);

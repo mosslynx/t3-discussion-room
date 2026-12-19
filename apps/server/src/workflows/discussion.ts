@@ -875,8 +875,17 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
             summaryReplies,
             summaryQuotes,
           );
-          yield* summarizeDiscussion(name, { ...options, timeout: "10 minutes" }, (reply) =>
-            unwrapMarkdownFence(reply) ? parseDiscussionSummaryResult(reply, by) : null,
+          yield* summarizeDiscussion(
+            name,
+            {
+              ...options,
+              timeout: "10 minutes",
+              ...(message.reviewTarget?.stageReviewId !== undefined
+                ? { stageReviewThreadId: message.reviewTarget.threadId }
+                : {}),
+            },
+            (reply) =>
+              unwrapMarkdownFence(reply) ? parseDiscussionSummaryResult(reply, by) : null,
           );
         }
       }

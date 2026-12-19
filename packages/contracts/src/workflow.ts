@@ -735,7 +735,9 @@ export const DiscussionAction = Schema.Struct({
       message: DiscussionMessage,
       interrupt: Schema.optionalKey(Schema.Boolean),
     }),
-    Schema.TaggedStruct("dequeue", {}),
+    Schema.TaggedStruct("dequeue", {
+      stageReviewId: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+    }),
     Schema.TaggedStruct("stop", {}),
     Schema.TaggedStruct("summarize", {
       member: Schema.optionalKey(NonNegativeInt),

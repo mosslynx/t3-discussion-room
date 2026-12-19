@@ -19,13 +19,17 @@ import {
   ThreadId,
   discussionImplStep,
   discussionReviewStep,
+  discussionStageReviewStep,
+  nextDiscussionStageReviewSeq,
   resolveActiveDiscussionStageReview,
   resolveDiscussionImplementations,
   resolveDiscussionReviewSnapshot,
   resolveDiscussionStageReviewByTurn,
   resolveDiscussionStageReviews,
+  type ChatAttachment,
   type DiscussionMessage,
   type DiscussionStageReport,
+  DiscussionStageReviewRecord,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
@@ -45,6 +49,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import { expect } from "vite-plus/test";
@@ -72,14 +77,17 @@ import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { discussion } from "./discussion.ts";
 import {
+  DISCUSSION_IMPL_BASELINE_KEY_PREFIX,
   DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX,
   DISCUSSION_REVIEW_MAX_PROMPT_BYTES,
   cleanupDiscussionReviewRefs,
+  discussionImplementationDerivedIds,
   discussionMemberBranchName,
   discussionReviewRef,
   discussionReviewRefPrefix,
   inferInheritanceModeFromProjection,
   launchDiscussionImplementation,
+  matchesDiscussionImplementationFingerprint,
   prepareDiscussionReview,
   rebuildDiscussionReviewFromSnapshot,
   resolveDiscussionPublicTitle,
@@ -91,12 +99,16 @@ import {
   hasNewerImplementationRun,
   ingestStageReviewScreenshots,
 } from "./discussionStageReview.ts";
-import { type AgentResult, WorkflowAgents } from "./WorkflowAgents.ts";
+import { type AgentResult, WorkflowAgentError, WorkflowAgents } from "./WorkflowAgents.ts";
+import { workflow } from "./workflow.ts";
 import * as WorkflowEngine from "./WorkflowEngine.ts";
 import * as Workflows from "./Workflows.ts";
 import * as WorkflowStore from "./WorkflowStore.ts";
 import * as StepServices from "./stepServices.ts";
 
+const encodeStageReviewRecord = Schema.encodeEffect(
+  Schema.toCodecJson(DiscussionStageReviewRecord),
+);
 const layerNode = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
 const layerServerConfig = ServerConfig.ServerConfig.layerTest(process.cwd(), {
   prefix: "t3-discussion-impl-test-",
@@ -5307,6 +5319,20 @@ it.live(
             ),
           ).toBe(false);
           expect(resolveActiveDiscussionStageReview(afterRetryUnlink.steps)).toBeNull();
+
+          // P1-R4: a 2nd same-key retry after clearIntent(true) MUST still preserve the original
+          // unlink baseline from discussion-impl:baseline and refuse to re-link or arm.
+          const retryAfterUnlink2 =
+            yield* workflows.startDiscussionImplementation(uncertainRequest);
+          expect(retryAfterUnlink2.linkError).toBeDefined();
+          expect(retryAfterUnlink2.stageReviewId).toBeUndefined();
+          const afterRetryUnlink2 = yield* workflows.get(runId);
+          expect(
+            resolveDiscussionImplementations(afterRetryUnlink2.steps).some(
+              (item) => item.threadId === launched.threadId,
+            ),
+          ).toBe(false);
+          expect(resolveActiveDiscussionStageReview(afterRetryUnlink2.steps)).toBeNull();
         }).pipe(
           Effect.provide(
             Layer.mergeAll(
@@ -5314,6 +5340,922 @@ it.live(
               mockThreads,
               database,
               WorkflowStore.layer.pipe(Layer.provide(database)),
+              StepServices.layerKeyValues.pipe(Layer.provide(database)),
+            ),
+          ),
+        ),
+      );
+    }).pipe(Effect.provide(layerGitEnv)),
+);
+
+it.live(
+  "WorkflowEngine stage review hardening: R3, R4 recovery baseline, R7 reattach & auto-summary, R1 stop retries, R9 direct cleanup, R15 body KV guard, and N1 dequeue identity",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const {
+        root,
+        repoDir: repo,
+        implDir,
+        baseSha,
+      } = yield* initRepoWithWorktrees({
+        member0Branch: discussionMemberBranchName("hardening-m0"),
+        member1Branch: discussionMemberBranchName("hardening-m1"),
+      });
+      yield* fs.writeFileString(
+        NodePath.join(implDir, "hardening.ts"),
+        "export const ok = true;\n",
+      );
+      yield* runGit(implDir, ["add", "."]);
+      yield* runGit(implDir, ["commit", "-m", "hardening work"]);
+      const implHead = yield* runGit(implDir, ["rev-parse", "HEAD"]);
+
+      // P1-R3 unit: legacy JSON fingerprint must NOT match requests with new stage-review fields.
+      const legacyInputBase = {
+        idempotencyKey: "legacy-k",
+        runId: "run-legacy",
+        turn: 1,
+        titleSeed: "Legacy impl",
+        text: "Do work",
+        modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+        runtimeMode: "full-access" as const,
+        workspace: "worktree" as const,
+      };
+      const legacyJson = JSON.stringify({
+        runId: "run-legacy",
+        turn: 1,
+        member: null,
+        workspace: "worktree",
+        baseRef: null,
+        modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4", options: [] },
+        runtimeMode: "full-access",
+        inheritMemberMemory: false,
+        useSwarm: false,
+        text: "Do work",
+      });
+      expect(matchesDiscussionImplementationFingerprint(legacyJson, legacyInputBase)).toBe(true);
+      expect(
+        matchesDiscussionImplementationFingerprint(legacyJson, {
+          ...legacyInputBase,
+          stageReview: { stage: "P1", followUps: 0 },
+        }),
+      ).toBe(false);
+      expect(
+        matchesDiscussionImplementationFingerprint(legacyJson, {
+          ...legacyInputBase,
+          continueThreadId: ThreadId.make("thread:cont"),
+        }),
+      ).toBe(false);
+      expect(
+        matchesDiscussionImplementationFingerprint(legacyJson, {
+          ...legacyInputBase,
+          resolveStageReviewId: "stage-review:prior",
+        }),
+      ).toBe(false);
+
+      const projectsMap = new Map<ProjectId, Project>([[PROJ_A, makeProject(PROJ_A, repo)]]);
+      const mockProjects = Layer.succeed(ProjectService.ProjectService, {
+        getById: (id: ProjectId) => Effect.succeed(Option.fromNullishOr(projectsMap.get(id))),
+        getByWorkspaceRoot: (workspaceRoot: string) =>
+          Effect.succeed(
+            Option.fromNullishOr(
+              [...projectsMap.values()].find((p) => p.workspaceRoot === workspaceRoot),
+            ),
+          ),
+      } as unknown as ProjectService.ProjectService["Service"]);
+
+      const threads = new Map<ThreadId, OrchestrationV2ThreadShell>();
+      const runsByThread = new Map<ThreadId, Array<OrchestrationV2Run>>();
+      const waitDeferredByRunId = new Map<RunId, Deferred.Deferred<OrchestrationV2Run>>();
+      let runCounter = 0;
+      let failAfterNextSendPersist = false;
+      const makeMockRun = (threadId: ThreadId, messageId: MessageId): OrchestrationV2Run => {
+        runCounter += 1;
+        const createdAt = DateTime.makeUnsafe(
+          `2026-06-02T10:00:${String(runCounter).padStart(2, "0")}.000Z`,
+        );
+        return {
+          id: RunId.make(`run:hardening:${runCounter}`),
+          threadId,
+          ordinal: runCounter,
+          status: "running",
+          userMessageId: messageId,
+          assistantMessageId: null,
+          contextHandoffId: null,
+          workspacePreparation: { type: "worktree" },
+          createdAt,
+          startedAt: createdAt,
+          completedAt: null,
+          output: undefined,
+        } as unknown as OrchestrationV2Run;
+      };
+
+      const mockThreads = Layer.succeed(ThreadManagement.ThreadManagementService, {
+        getThreadShell: (id: ThreadId) => Effect.succeed(threads.get(id) ?? null),
+        getThreadRecords: (id: ThreadId) =>
+          Effect.succeed({
+            thread: threads.get(id)!,
+            runs: runsByThread.get(id) ?? [],
+            checkpoints: [],
+            messages: [],
+            contextTransfers: [],
+            contextHandoffs: [],
+          }),
+        sendToThread: (input: { readonly threadId: ThreadId; readonly messageId: MessageId }) =>
+          Effect.gen(function* () {
+            const run = makeMockRun(input.threadId, input.messageId);
+            runsByThread.set(input.threadId, [...(runsByThread.get(input.threadId) ?? []), run]);
+            waitDeferredByRunId.set(run.id, yield* Deferred.make<OrchestrationV2Run>());
+            if (failAfterNextSendPersist) {
+              failAfterNextSendPersist = false;
+              return yield* Effect.fail({
+                _tag: "MockPostDispatchReadError",
+                message: "Transient post-dispatch failure.",
+              });
+            }
+            return { run, delivery: "queued" as const };
+          }),
+        waitForThread: (input: { readonly threadId: ThreadId; readonly runId?: RunId }) =>
+          Effect.gen(function* () {
+            const deferred = input.runId ? waitDeferredByRunId.get(input.runId) : undefined;
+            if (!deferred) {
+              const found = (runsByThread.get(input.threadId) ?? []).find(
+                (r) => r.id === input.runId,
+              );
+              return { threadId: input.threadId, run: found ?? null, timedOut: false };
+            }
+            const settled = yield* Deferred.await(deferred);
+            return { threadId: input.threadId, run: settled, resultRun: settled, timedOut: false };
+          }),
+      } as unknown as ThreadManagement.ThreadManagementService["Service"]);
+
+      const mockLaunches = Layer.succeed(ThreadLaunch.ThreadLaunchService, {
+        checkWorktreeBase: () => Effect.void,
+        launch: (input: {
+          readonly threadId: ThreadId;
+          readonly projectId: ProjectId;
+          readonly title: string;
+          readonly initialMessage: { readonly messageId: MessageId };
+        }) =>
+          Effect.gen(function* () {
+            const shell = makeThreadShell({
+              id: input.threadId,
+              projectId: input.projectId,
+              title: input.title,
+              branch: "feat/hardening",
+              worktreePath: implDir,
+            });
+            threads.set(input.threadId, shell);
+            const run = makeMockRun(input.threadId, input.initialMessage.messageId);
+            runsByThread.set(input.threadId, [run]);
+            waitDeferredByRunId.set(run.id, yield* Deferred.make<OrchestrationV2Run>());
+            return {
+              threadId: input.threadId,
+              projection: { thread: shell, runs: [run], contextTransfers: [], contextHandoffs: [] },
+            };
+          }),
+      } as unknown as ThreadLaunch.ThreadLaunchService["Service"]);
+
+      const mockTaskFolders = Layer.succeed(TaskFolders.TaskFolders, {
+        plan: () => Effect.succeed(null),
+      } as unknown as TaskFolders.TaskFolders["Service"]);
+
+      const dbFile = NodePath.join(root, "hardening.sqlite");
+      const database = NodeSqliteClient.layer({ filename: dbFile });
+      yield* Effect.provide(
+        WorkflowsMigration.pipe(
+          Effect.andThen(WorkflowSkippedRunsMigration),
+          Effect.andThen(WorkflowRunTagsMigration),
+          Effect.andThen(WorkflowMailSenderMigration),
+          Effect.andThen(WorkflowPoolsMigration),
+          Effect.andThen(WorkflowRunSubjectMigration),
+          Effect.andThen(WorkflowOpenedRunReceiptsMigration),
+          Effect.andThen(WorkflowRunTagIndexMigration),
+          Effect.andThen(WorkflowRunResultPreviewsMigration),
+        ),
+        database,
+      );
+
+      // P2-R15: Real workflow definitions calling StepServices.store directly in the workflow body
+      // (outside `step`) must never read, list, write, or delete reserved internal namespaces.
+      const bodyKvProbe = workflow(
+        "body-kv-probe",
+        {
+          version: 1,
+          payload: Schema.Struct({ intentKey: Schema.String, baselineKey: Schema.String }),
+          returns: Schema.Struct({
+            intentFound: Schema.Boolean,
+            baselineFound: Schema.Boolean,
+            listCount: Schema.Number,
+          }),
+        },
+        (input) =>
+          Effect.gen(function* () {
+            const intent = yield* StepServices.store.entry(input.intentKey, Schema.Json).get;
+            const baseline = yield* StepServices.store.entry(input.baselineKey, Schema.Json).get;
+            const listed = yield* StepServices.store.entries(
+              "discussion-stage-review-intent:",
+              Schema.Json,
+            );
+            return {
+              intentFound: Option.isSome(intent),
+              baselineFound: Option.isSome(baseline),
+              listCount: listed.length,
+            };
+          }) as never,
+      );
+      const bodyKvWriter = workflow(
+        "body-kv-writer",
+        {
+          version: 1,
+          payload: Schema.Struct({ targetKey: Schema.String }),
+          returns: Schema.Boolean,
+        },
+        (input) =>
+          Effect.gen(function* () {
+            yield* StepServices.store.entry(input.targetKey, Schema.Json).set({ hijacked: true });
+            return true;
+          }) as never,
+      );
+
+      type Started = Parameters<WorkflowAgents["Service"]["start"]>[0];
+      const starts = yield* Queue.unbounded<Started>();
+      const startedSteps: Array<Started> = [];
+      const turns = new Map<string, Deferred.Deferred<AgentResult>>();
+      const prestartedByStep = new Map<
+        string,
+        { readonly threadId: string; readonly turnId: string; readonly onMatch?: () => void }
+      >();
+      let startGateByStep: {
+        readonly step: string;
+        readonly entered: Deferred.Deferred<void>;
+        readonly release: Deferred.Deferred<void>;
+      } | null = null;
+      let failNextInterruptCount = 0;
+      const interruptCalls: Array<{ readonly threadId: string; readonly turnId: string }> = [];
+
+      const agentsLayer = Layer.succeed(
+        WorkflowAgents,
+        WorkflowAgents.of({
+          findStartedTurn: (input) =>
+            Effect.sync(() => {
+              for (const [stepName, found] of prestartedByStep) {
+                if (input.key.includes(`/${stepName}/`)) {
+                  found.onMatch?.();
+                  return { threadId: found.threadId, turnId: found.turnId };
+                }
+              }
+              return undefined;
+            }),
+          start: (input) =>
+            Effect.gen(function* () {
+              if (startGateByStep !== null && input.origin.step === startGateByStep.step) {
+                const gate = startGateByStep;
+                yield* Deferred.succeed(gate.entered, undefined);
+                yield* Deferred.await(gate.release);
+              }
+              const deferred = yield* Deferred.make<AgentResult>();
+              turns.set(input.key, deferred);
+              startedSteps.push(input);
+              yield* Queue.offer(starts, input);
+              const threadId = input.thread ?? input.origin.step;
+              return { threadId, turnId: input.key };
+            }),
+          result: ({ turnId }) =>
+            Effect.gen(function* () {
+              let deferred = turns.get(turnId);
+              if (deferred === undefined) {
+                deferred = yield* Deferred.make<AgentResult>();
+                turns.set(turnId, deferred);
+              }
+              return yield* Deferred.await(deferred);
+            }),
+          interrupt: (target) =>
+            Effect.gen(function* () {
+              interruptCalls.push({ threadId: target.threadId, turnId: target.turnId ?? "" });
+              if (failNextInterruptCount > 0) {
+                failNextInterruptCount -= 1;
+                return yield* new WorkflowAgentError({
+                  reason: "Transient stop error",
+                });
+              }
+              const deferred = target.turnId !== undefined ? turns.get(target.turnId) : undefined;
+              if (deferred !== undefined) {
+                yield* Deferred.succeed(deferred, {
+                  ending: "stopped",
+                  detail: "Stopped by test",
+                  reply: "",
+                });
+              }
+              return "stopped" as const;
+            }),
+        }),
+      );
+
+      const makeEngineLayer = () =>
+        WorkflowEngine.layer([discussion, bodyKvProbe, bodyKvWriter]).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              database,
+              agentsLayer,
+              layerGitEnv,
+              mockProjects,
+              mockThreads,
+              mockLaunches,
+              mockTaskFolders,
+            ),
+          ),
+        );
+
+      let runId = "";
+      let implThreadId = ThreadId.make("thread:unset");
+      const recoveryUnlinkKey = "hardening-recovery-unlink";
+
+      // Session 1: exercise R15 body KV guard, P2-N1 dequeue identity, P1-R1 unlink stop retry +
+      // post-launch interrupt retry, P2-R9 direct cleanup on deleted thread, P1-R7 prestarted
+      // reattach + auto-summary archive guard, and seed P1-R3 + P1-R4 state for restart recovery.
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          const workflowStore = yield* WorkflowStore.WorkflowStore;
+          const rawKv = yield* StepServices.KeyValues;
+          const serverConfig = yield* ServerConfig.ServerConfig;
+          const digest = yield* Digest.Digest;
+
+          // P2-R15: real workflow body reads/writes against reserved namespaces.
+          const probeIntentKey = "discussion-stage-review-intent:probe:1";
+          const probeBaselineKey = `${DISCUSSION_IMPL_BASELINE_KEY_PREFIX}probe:1`;
+          yield* rawKv.set(probeIntentKey, JSON.stringify({ secret: "intent" }));
+          yield* rawKv.set(probeBaselineKey, JSON.stringify({ secret: "baseline" }));
+          const readerStart = yield* workflows.start(
+            "body-kv-probe",
+            { intentKey: probeIntentKey, baselineKey: probeBaselineKey },
+            { idempotencyKey: "probe-read-1" },
+          );
+          const readerDone = yield* workflows.waitFor(
+            readerStart.runId,
+            (run) => run.endedAt !== null || run.status === "paused",
+          );
+          expect(readerDone.status).toBe("completed");
+          expect(readerDone.result).toEqual({
+            intentFound: false,
+            baselineFound: false,
+            listCount: 0,
+          });
+          const writerStart = yield* workflows.start(
+            "body-kv-writer",
+            { targetKey: probeBaselineKey },
+            { idempotencyKey: "probe-write-1" },
+          );
+          const writerPaused = yield* workflows.waitFor(
+            writerStart.runId,
+            (run) => run.status === "paused" || run.endedAt !== null,
+          );
+          expect(writerPaused.status).toBe("paused");
+          expect(yield* rawKv.get(probeBaselineKey)).toBe(JSON.stringify({ secret: "baseline" }));
+          yield* workflows.cancel(writerStart.runId, "cleanup probe");
+          yield* rawKv.delete(probeIntentKey);
+          yield* rawKv.delete(probeBaselineKey);
+
+          // Start discussion and finish Turn 0.
+          const started = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: baseSha,
+              question: "Hardening verification",
+              mode: "chat",
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+              participants: [
+                { name: "Codex", instanceId: PROVIDER_A, model: "gpt-5.4" },
+                { name: "Neon", instanceId: PROVIDER_B, model: "gemini-4-neon" },
+              ],
+            },
+            { idempotencyKey: "disc-hardening-1" },
+          );
+          runId = started.runId;
+          const t0a = yield* Queue.take(starts);
+          const t0b = yield* Queue.take(starts);
+          yield* Deferred.succeed(turns.get(t0a.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Turn 0 a",
+          });
+          yield* Deferred.succeed(turns.get(t0b.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Turn 0 b",
+          });
+          yield* workflows.waitFor(
+            runId,
+            (run) => run.status === "waiting" && run.detail === "message-1",
+          );
+
+          // Launch implementation thread for hardening tests.
+          const launched = yield* workflows.startDiscussionImplementation({
+            idempotencyKey: "hardening-impl-base",
+            runId,
+            turn: 0,
+            titleSeed: "Hardening impl",
+            text: "Build hardening base",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access",
+            workspace: "worktree",
+            label: "Codex",
+            member: 0,
+          });
+          implThreadId = launched.threadId;
+          runsByThread.set(
+            implThreadId,
+            (runsByThread.get(implThreadId) ?? []).map((r) => ({
+              ...r,
+              status: "completed" as const,
+              completedAt: DateTime.makeUnsafe("2026-06-02T10:01:00.000Z"),
+            })),
+          );
+
+          // P2-R9: persisted preparedAttachments + snapshotRef cleaned directly on
+          // cancelStageReview BEFORE any watcher exists AND when impl thread was already deleted.
+          const r9Ref = `refs/t3/review/${runId}/cleanup-r9`;
+          yield* runGit(repo, ["update-ref", r9Ref, implHead]);
+          const r9PendingFile = NodePath.join(serverConfig.attachmentsDir, "pending-r9-shot.png");
+          NodeFS.mkdirSync(serverConfig.attachmentsDir, { recursive: true });
+          NodeFS.writeFileSync(r9PendingFile, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+          const r9PendingAttachment: ChatAttachment = {
+            type: "image",
+            id: "pending-r9-shot",
+            name: "shot.png",
+            mimeType: "image/png",
+            sizeBytes: 4,
+          };
+          const deletedThreadId = ThreadId.make("thread:deleted-r9");
+          const currentStepsR9 = yield* workflowStore.steps(runId);
+          const r9Record: DiscussionStageReviewRecord = {
+            reviewId: "stage-review:cleanup-r9",
+            threadId: deletedThreadId,
+            stage: "Phase R9",
+            followUps: 0,
+            preparedTurn: 99,
+            preparedAttachments: [r9PendingAttachment],
+            snapshotRef: r9Ref,
+            status: "armed",
+            createdAt: "2026-06-02T10:01:10.000Z",
+            updatedAt: "2026-06-02T10:01:10.000Z",
+          };
+          yield* workflowStore.recordDiscussionChange(
+            runId,
+            discussionStageReviewStep(nextDiscussionStageReviewSeq(currentStepsR9)),
+            yield* encodeStageReviewRecord(r9Record),
+          );
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 0,
+            action: { _tag: "cancelStageReview", reviewId: r9Record.reviewId },
+          });
+          expect(NodeFS.existsSync(r9PendingFile)).toBe(false);
+          const refVerifyAfterR9 = yield* Effect.result(
+            runGit(repo, ["rev-parse", "--verify", r9Ref]),
+          );
+          expect(refVerifyAfterR9._tag).toBe("Failure");
+
+          // P2-N1: stale dequeue without matching stageReviewId cannot cancel a queued OR
+          // already-claimed stage review on the same turn.
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 1,
+            action: {
+              _tag: "send",
+              id: "busy-t1-n1",
+              message: {
+                visibility: "public",
+                recipients: [0, 1],
+                automatic: false,
+                quotes: [],
+                question: "Busy turn 1",
+                models: [{ model: "gpt-5.4" }, { model: "gemini-4-neon" }],
+              },
+            },
+          });
+          const t1a = yield* Queue.take(starts);
+          const t1b = yield* Queue.take(starts);
+
+          const n1Stage = yield* workflows.startDiscussionImplementation({
+            idempotencyKey: "hardening-n1-stage",
+            runId,
+            turn: 0,
+            titleSeed: "Stage N1",
+            text: "Build N1",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access",
+            workspace: "worktree",
+            continueThreadId: implThreadId,
+            stageReview: { stage: "Phase N1", followUps: 0 },
+          });
+          const n1Run = (runsByThread.get(implThreadId) ?? []).find(
+            (r) => r.id === n1Stage.implementationRunId,
+          )!;
+          const completedN1: OrchestrationV2Run = {
+            ...n1Run,
+            status: "completed",
+            completedAt: DateTime.makeUnsafe("2026-06-02T10:02:00.000Z"),
+            output: {
+              value: {
+                stage: "Phase N1",
+                status: "ready_for_review",
+                completed: ["N1 done"],
+                verification: ["OK"],
+              },
+              submittedAt: "2026-06-02T10:01:55.000Z",
+            },
+          } as unknown as OrchestrationV2Run;
+          runsByThread.set(
+            implThreadId,
+            (runsByThread.get(implThreadId) ?? []).map((r) =>
+              r.id === n1Run.id ? completedN1 : r,
+            ),
+          );
+          yield* Deferred.succeed(waitDeferredByRunId.get(n1Run.id)!, completedN1);
+          const n1Queued = yield* workflows.watch.pipe(
+            Stream.mapEffect(() => workflows.get(runId)),
+            Stream.map((detail) =>
+              resolveDiscussionStageReviews(detail.steps).find(
+                (r) => r.reviewId === n1Stage.stageReviewId,
+              ),
+            ),
+            Stream.filter((found) => found?.status === "reviewing"),
+            Stream.runHead,
+          );
+          expect(Option.getOrNull(n1Queued)?.reviewTurn).toBe(2);
+
+          // Late dequeue for a regular user message (stageReviewId: null) or wrong reviewId must
+          // NOT cancel the queued stage review on turn 2.
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 2,
+            action: { _tag: "dequeue", stageReviewId: null },
+          });
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 2,
+            action: { _tag: "dequeue", stageReviewId: "stage-review:wrong" },
+          });
+          const afterSkippedQueuedDequeue = yield* workflows.get(runId);
+          expect(
+            afterSkippedQueuedDequeue.queuedDiscussion?.message.reviewTarget?.stageReviewId,
+          ).toBe(n1Stage.stageReviewId);
+          expect(
+            resolveDiscussionStageReviews(afterSkippedQueuedDequeue.steps).find(
+              (r) => r.reviewId === n1Stage.stageReviewId,
+            )?.status,
+          ).toBe("reviewing");
+
+          // Complete Turn 1 so Turn 2 (stage review N1) is claimed and running.
+          yield* Deferred.succeed(turns.get(t1a.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Turn 1 a",
+          });
+          yield* Deferred.succeed(turns.get(t1b.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Turn 1 b",
+          });
+          const t2a = yield* Queue.take(starts);
+          const t2b = yield* Queue.take(starts);
+          expect(t2a.origin.step.startsWith("reply-2-0-")).toBe(true);
+
+          // Now Turn 2 is claimed/running: stale dequeue without identity (old client) OR with
+          // stageReviewId: null OR wrong reviewId must NOT retroactively cancel rev N1!
+          yield* workflows.updateDiscussion({ runId, turn: 2, action: { _tag: "dequeue" } });
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 2,
+            action: { _tag: "dequeue", stageReviewId: null },
+          });
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 2,
+            action: { _tag: "dequeue", stageReviewId: "stage-review:wrong" },
+          });
+          const afterSkippedClaimedDequeue = yield* workflows.get(runId);
+          expect(
+            resolveDiscussionStageReviews(afterSkippedClaimedDequeue.steps).find(
+              (r) => r.reviewId === n1Stage.stageReviewId,
+            )?.status,
+          ).toBe("reviewing");
+
+          // P1-R1 (unlink retry): failing stop on unlinkImplementation must NOT persist unlink,
+          // so retrying unlinkImplementation retries stopping and succeeds.
+          failNextInterruptCount = 1;
+          const failedUnlinkExit = yield* Effect.exit(
+            workflows.updateDiscussion({
+              runId,
+              turn: 0,
+              action: { _tag: "unlinkImplementation", threadId: implThreadId },
+            }),
+          );
+          expect(failedUnlinkExit._tag).toBe("Failure");
+          const afterFailedUnlink = yield* workflows.get(runId);
+          expect(
+            resolveDiscussionImplementations(afterFailedUnlink.steps).some(
+              (item) => item.threadId === implThreadId,
+            ),
+          ).toBe(true);
+          expect(
+            resolveDiscussionStageReviews(afterFailedUnlink.steps).find(
+              (r) => r.reviewId === n1Stage.stageReviewId,
+            )?.status,
+          ).toBe("reviewing");
+
+          // Retry unlinkImplementation: now stop succeeds, stage review cancels, and unlink lands.
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 0,
+            action: { _tag: "unlinkImplementation", threadId: implThreadId },
+          });
+          const afterRetryUnlinkSuccess = yield* workflows.get(runId);
+          expect(
+            resolveDiscussionImplementations(afterRetryUnlinkSuccess.steps).some(
+              (item) => item.threadId === implThreadId,
+            ),
+          ).toBe(false);
+          expect(
+            resolveDiscussionStageReviews(afterRetryUnlinkSuccess.steps).find(
+              (r) => r.reviewId === n1Stage.stageReviewId,
+            )?.status,
+          ).toBe("cancelled");
+          expect(t2b.origin.step.startsWith("reply-2-0-")).toBe(true);
+          yield* workflows.waitFor(
+            runId,
+            (run) => run.status === "waiting" && run.detail === "message-3",
+          );
+
+          // Re-link implThreadId cleanly for subsequent tests.
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 2,
+            action: { _tag: "linkImplementation", threadId: implThreadId, turn: 2, label: "Codex" },
+          });
+
+          // P1-R1 (post-launch interrupt failure in workflowAgent.ts + seeTurn stopPending retry):
+          // Stop arrives while agents.start is in flight; 1st interrupt inside start fails,
+          // real turn identity stays tracked in runningThreads, and seeTurn retries stop!
+          const gateEntered = yield* Deferred.make<void>();
+          const gateRelease = yield* Deferred.make<void>();
+          startGateByStep = {
+            step: "reply-3-0-0",
+            entered: gateEntered,
+            release: gateRelease,
+          };
+          interruptCalls.length = 0;
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 3,
+            action: {
+              _tag: "send",
+              id: "inflight-stop-t3",
+              message: {
+                visibility: "public",
+                recipients: [0],
+                automatic: false,
+                quotes: [],
+                question: "In-flight launch interrupted",
+                models: [{ model: "gpt-5.4" }, { model: "gemini-4-neon" }],
+              },
+            },
+          });
+          yield* Deferred.await(gateEntered);
+          yield* workflows.updateDiscussion({ runId, turn: 3, action: { _tag: "stop" } });
+          failNextInterruptCount = 1;
+          yield* Deferred.succeed(gateRelease, undefined);
+          const t3a = yield* Queue.take(starts);
+          startGateByStep = null;
+          yield* workflows.waitFor(
+            runId,
+            (run) => run.status === "waiting" && run.detail === "message-4",
+          );
+          const matchingInterrupts = interruptCalls.filter((call) => call.turnId === t3a.key);
+          expect(matchingInterrupts.length).toBeGreaterThanOrEqual(2);
+          const t3Step = (yield* workflows.get(runId)).steps.find((s) => s.name === "reply-3-0-0");
+          expect(t3Step?.threadId).toBeTruthy();
+          expect(t3Step?.turnId).toBe(t3a.key);
+
+          // P1-R7 (prestarted unjournaled turn reattaches despite archived stageReviewThreadId,
+          // while brand-new member launch and auto-summary refuse to launch when archived):
+          const r7Stage = yield* workflows.startDiscussionImplementation({
+            idempotencyKey: "hardening-r7-stage",
+            runId,
+            turn: 3,
+            titleSeed: "Stage R7",
+            text: "Build R7",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access",
+            workspace: "worktree",
+            continueThreadId: implThreadId,
+            stageReview: { stage: "Phase R7", followUps: 2 },
+          });
+          const r7Run = (runsByThread.get(implThreadId) ?? []).find(
+            (r) => r.id === r7Stage.implementationRunId,
+          )!;
+          // Pre-register reply-4-0-0 as an already-persisted deterministic run and archive
+          // implThreadId right as reply-4-0-0 attaches; reply-4-0-0 must still complete while
+          // follow-up/auto-summary must never start brand-new turns on the archived thread!
+          const prestartedTurnId = "prestarted-r7-m0";
+          const prestartedDeferred = yield* Deferred.make<AgentResult>();
+          turns.set(prestartedTurnId, prestartedDeferred);
+          prestartedByStep.set("reply-4-0-0", {
+            threadId: "prestarted-thread-m0",
+            turnId: prestartedTurnId,
+            onMatch: () => {
+              const shell = threads.get(implThreadId);
+              if (shell) threads.set(implThreadId, { ...shell, archivedAt: NOW });
+            },
+          });
+          const completedR7: OrchestrationV2Run = {
+            ...r7Run,
+            status: "completed",
+            completedAt: DateTime.makeUnsafe("2026-06-02T10:04:00.000Z"),
+            output: {
+              value: {
+                stage: "Phase R7",
+                status: "ready_for_review",
+                completed: ["R7 done"],
+                verification: ["OK"],
+              },
+              submittedAt: "2026-06-02T10:03:55.000Z",
+            },
+          } as unknown as OrchestrationV2Run;
+          runsByThread.set(
+            implThreadId,
+            (runsByThread.get(implThreadId) ?? []).map((r) =>
+              r.id === r7Run.id ? completedR7 : r,
+            ),
+          );
+          yield* Deferred.succeed(waitDeferredByRunId.get(r7Run.id)!, completedR7);
+          yield* workflows.watch.pipe(
+            Stream.mapEffect(() => workflows.get(runId)),
+            Stream.filter((detail) =>
+              detail.steps.some((s) => s.name === "reply-4-0-0" && s.turnId === prestartedTurnId),
+            ),
+            Stream.runHead,
+          );
+          yield* Deferred.succeed(prestartedDeferred, {
+            ending: "completed",
+            detail: "",
+            reply: "Prestarted reply 0 completed",
+          });
+          // Complete reply-4-0-1 if it happened to enter start before onMatch archived implThreadId.
+          for (const startedStep of startedSteps) {
+            if (startedStep.origin.step === "reply-4-0-1") {
+              const d = turns.get(startedStep.key);
+              if (d) {
+                yield* Deferred.succeed(d, {
+                  ending: "completed",
+                  detail: "",
+                  reply: "Reply 1 completed",
+                });
+              }
+            }
+          }
+          yield* workflows.waitFor(
+            runId,
+            (run) => run.status === "waiting" && run.detail === "message-5",
+          );
+          const afterR7 = yield* workflows.get(runId);
+          const reply40Step = afterR7.steps.find((s) => s.name === "reply-4-0-0");
+          expect(reply40Step?.turnId).toBe(prestartedTurnId);
+          expect(reply40Step?.threadId).toBe("prestarted-thread-m0");
+          // Neither pass 1 nor auto-summary `summary-4` may ever launch on an archived impl thread.
+          expect(startedSteps.some((s) => s.origin.step === "summary-4")).toBe(false);
+          expect(startedSteps.some((s) => s.origin.step.startsWith("reply-4-1-"))).toBe(false);
+          const summaryStep4 = afterR7.steps.find((s) => s.name === "summary-4");
+          if (summaryStep4 !== undefined) {
+            expect(summaryStep4.status).toBe("failed");
+          }
+          prestartedByStep.clear();
+          // Ensure r7Stage finishes cancelling on archived implThreadId before restoring it.
+          yield* workflows.watch.pipe(
+            Stream.mapEffect(() => workflows.get(runId)),
+            Stream.map((detail) =>
+              resolveDiscussionStageReviews(detail.steps).find(
+                (r) => r.reviewId === r7Stage.stageReviewId,
+              ),
+            ),
+            Stream.filter((found) => found?.status === "cancelled" || found?.status === "failed"),
+            Stream.runHead,
+          );
+
+          // Restore implThreadId and seed P1-R4 (uncertain post-dispatch failure + unlink BEFORE
+          // restart recovery sweep) and P1-R3 (legacy fingerprintless intent).
+          threads.set(implThreadId, { ...threads.get(implThreadId)!, archivedAt: null });
+
+          // Seed P1-R4: uncertain post-dispatch failure -> user unlinks BEFORE restart recovery!
+          failAfterNextSendPersist = true;
+          const recoveryUnlinkExit = yield* Effect.exit(
+            workflows.startDiscussionImplementation({
+              idempotencyKey: recoveryUnlinkKey,
+              runId,
+              turn: 4,
+              titleSeed: "Recovery unlink baseline",
+              text: "Dispatch before recovery sweep unlink",
+              modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+              runtimeMode: "full-access",
+              workspace: "worktree",
+              continueThreadId: implThreadId,
+              stageReview: { stage: "Phase Recovery Unlink", followUps: 0 },
+            }),
+          );
+          expect(recoveryUnlinkExit._tag).toBe("Failure");
+          expect(failAfterNextSendPersist).toBe(false);
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 0,
+            action: { _tag: "unlinkImplementation", threadId: implThreadId },
+          });
+
+          // Seed P1-R3 legacy fingerprintless intent pointing to an existing persisted run on implThreadId!
+          const legacyIntentKeyHash = yield* digest.digestHex(
+            Digest.sha256,
+            new TextEncoder().encode(`${runId}\0legacy-fingerprintless-intent-key`),
+          );
+          const legacyDerived = discussionImplementationDerivedIds(legacyIntentKeyHash);
+          const legacyRun = makeMockRun(implThreadId, legacyDerived.messageId);
+          runsByThread.set(implThreadId, [...(runsByThread.get(implThreadId) ?? []), legacyRun]);
+          const legacyIntentStorageKey = `discussion-stage-review-intent:${runId}:${legacyIntentKeyHash}`;
+          yield* rawKv.set(
+            legacyIntentStorageKey,
+            JSON.stringify({
+              runId,
+              idempotencyKey: "legacy-fingerprintless-intent-key",
+              discussionExecutionId: yield* workflowStore.discussionExecutionId(runId),
+              expectedThreadId: legacyDerived.threadId,
+              continueThreadId: implThreadId,
+              messageId: legacyDerived.messageId,
+              turn: 4,
+              stageReviewId: legacyDerived.stageReviewId,
+              stageReview: { stage: "Legacy Fingerprintless", followUps: 0 },
+              createdAt: "2026-06-02T10:05:00.000Z",
+            }),
+          );
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              makeEngineLayer(),
+              database,
+              WorkflowStore.layer.pipe(Layer.provide(database)),
+              StepServices.layerKeyValues.pipe(Layer.provide(database)),
+              layerGitEnv,
+            ),
+          ),
+        ),
+      );
+
+      // Session 2 (restart): run sweep deterministically to execute recoverOrphanedStageReviewIntents!
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          const rawKv = yield* StepServices.KeyValues;
+          yield* workflows.sweep;
+
+          // P1-R3: legacy fingerprintless intent was refused & deleted, and NEVER armed a review!
+          const remainingIntents = yield* rawKv.list(`discussion-stage-review-intent:${runId}:`);
+          expect(remainingIntents.length).toBe(0);
+          const afterRestart = yield* workflows.get(runId);
+          expect(resolveActiveDiscussionStageReview(afterRestart.steps)).toBeNull();
+          expect(
+            resolveDiscussionImplementations(afterRestart.steps).some(
+              (item) => item.threadId === implThreadId,
+            ),
+          ).toBe(false);
+
+          // P1-R4: EVEN AFTER recovery sweep deleted the intent, retrying the same key STILL
+          // preserves the durable baseline and refuses to re-link or arm!
+          const retryAfterRecoverySweep = yield* workflows.startDiscussionImplementation({
+            idempotencyKey: recoveryUnlinkKey,
+            runId,
+            turn: 4,
+            titleSeed: "Recovery unlink baseline",
+            text: "Dispatch before recovery sweep unlink",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access",
+            workspace: "worktree",
+            continueThreadId: implThreadId,
+            stageReview: { stage: "Phase Recovery Unlink", followUps: 0 },
+          });
+          expect(retryAfterRecoverySweep.linkError).toBeDefined();
+          expect(retryAfterRecoverySweep.stageReviewId).toBeUndefined();
+          const afterPostRecoveryRetry = yield* workflows.get(runId);
+          expect(
+            resolveDiscussionImplementations(afterPostRecoveryRetry.steps).some(
+              (item) => item.threadId === implThreadId,
+            ),
+          ).toBe(false);
+          expect(resolveActiveDiscussionStageReview(afterPostRecoveryRetry.steps)).toBeNull();
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              makeEngineLayer(),
+              database,
               StepServices.layerKeyValues.pipe(Layer.provide(database)),
             ),
           ),

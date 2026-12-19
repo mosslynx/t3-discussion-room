@@ -1800,6 +1800,7 @@ function canonicalizeJsonValue(value: unknown): unknown {
 }
 
 export const DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX = "discussion-impl:idempotency:";
+export const DISCUSSION_IMPL_BASELINE_KEY_PREFIX = "discussion-impl:baseline:";
 
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/u;
 
@@ -1870,6 +1871,13 @@ export function matchesDiscussionImplementationFingerprint(
 ): boolean {
   const current = discussionImplementationRequestFingerprint(input);
   if (storedFingerprint === current) return true;
+  if (
+    input.continueThreadId !== undefined ||
+    input.stageReview !== undefined ||
+    input.resolveStageReviewId !== undefined
+  ) {
+    return false;
+  }
   return (
     !SHA256_HEX_PATTERN.test(storedFingerprint) &&
     storedFingerprint === discussionImplementationLegacyFingerprint(input)
@@ -2070,10 +2078,7 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
         ? undefined
         : yield* params.idempotencyStore.read(idempotencyRecordKey);
     if (storedFingerprint !== undefined && storedFingerprint !== requestFingerprint) {
-      const matchesLegacy =
-        !SHA256_HEX_PATTERN.test(storedFingerprint) &&
-        storedFingerprint === discussionImplementationLegacyFingerprint(input);
-      if (!matchesLegacy) {
+      if (!matchesDiscussionImplementationFingerprint(storedFingerprint, input)) {
         return yield* new DiscussionImplementationError({
           reason: "Idempotency key was already used with different implementation parameters.",
         });

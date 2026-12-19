@@ -76,6 +76,8 @@ export const AgentTurn = Schema.Struct({
   startedAt: Schema.optional(Schema.Number),
   /** Why no turn was started, for a step that takes that as an answer. The ids are then empty. */
   failed: Schema.optional(Schema.String),
+  /** True when a post-launch stop arrived and interrupting this turn failed; engine retries stop. */
+  stopPending: Schema.optional(Schema.Boolean),
 });
 export type AgentTurn = typeof AgentTurn.Type;
 
@@ -120,6 +122,12 @@ export class WorkflowAgents extends Context.Service<
       runId: string,
       idempotencyKey: string,
     ) => Effect.Effect<void, WorkflowAgentError>;
+    /** Look up an already-persisted deterministic turn for `key` before starting a new launch. */
+    readonly findStartedTurn?: (input: {
+      readonly key: string;
+      readonly thread: string | undefined;
+      readonly environment: string | undefined;
+    }) => Effect.Effect<AgentTurn | undefined, WorkflowAgentError>;
     /** Start a turn. The same `key` is the same turn, however often it is asked for. */
     readonly start: (input: {
       readonly key: string;
