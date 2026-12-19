@@ -374,6 +374,7 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
         ? null
         : (scopePreviousReviewOid.get(reviewBaselineKey(scope, message.reviewTarget.threadId)) ??
           null);
+    let stopped = false;
     let preparedReview: PreparedDiscussionReviewPayload | null = null;
     if (turn < replayUntil) {
       const savedStep = recorded.get(discussionReviewStep(turn));
@@ -406,109 +407,125 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
       }
     } else if (message.reviewTarget !== undefined && !message.shareOnly && speakers.length > 0) {
       const reviewTarget = message.reviewTarget;
-      const reviewBranchScope = isolated ? `independent-turn-${turn}` : scope;
-      const reviewRecipients = speakers.map((member) => {
-        const key = `${reviewBranchScope}/${member}`;
-        const current = threads.get(key);
-        return {
-          member,
-          name: turnMembers[member]!.name,
-          threadId: current?.thread.threadId ?? null,
-        };
-      });
-      preparedReview = yield* Activity.make({
-        name: `discussion/prepare-review/${turn}`,
-        success: Schema.NullOr(PreparedDiscussionReviewPayload),
-        execute: Effect.gen(function* () {
-          const existingSteps = yield* run.store.steps(run.runId);
-          const alreadyRecorded = resolveDiscussionReviewSnapshot(
-            existingSteps.map(({ name, status, result_json }) => ({
-              name,
-              status,
-              result: result_json === null ? null : jsonValue(result_json),
-            })),
-            turn,
-          );
-          if (alreadyRecorded !== null) {
-            const rebuilt = yield* rebuildDiscussionReviewFromSnapshot({
+      const stageReviewPreStopped =
+        reviewTarget.stageReviewId !== undefined
+          ? yield* Activity.make({
+              name: `discussion/stage-review-stopped/${turn}`,
+              success: Schema.Boolean,
+              execute: run.store.marked(run.runId, discussionStopKey(turn)),
+            })
+          : false;
+      if (stageReviewPreStopped) {
+        speakers = [];
+        stopped = true;
+      } else {
+        const reviewBranchScope = isolated ? `independent-turn-${turn}` : scope;
+        const reviewRecipients = speakers.map((member) => {
+          const key = `${reviewBranchScope}/${member}`;
+          const current = threads.get(key);
+          return {
+            member,
+            name: turnMembers[member]!.name,
+            threadId: current?.thread.threadId ?? null,
+          };
+        });
+        preparedReview = yield* Activity.make({
+          name: `discussion/prepare-review/${turn}`,
+          success: Schema.NullOr(PreparedDiscussionReviewPayload),
+          execute: Effect.gen(function* () {
+            const existingSteps = yield* run.store.steps(run.runId);
+            const alreadyRecorded = resolveDiscussionReviewSnapshot(
+              existingSteps.map(({ name, status, result_json }) => ({
+                name,
+                status,
+                result: result_json === null ? null : jsonValue(result_json),
+              })),
+              turn,
+            );
+            if (alreadyRecorded !== null) {
+              const rebuilt = yield* rebuildDiscussionReviewFromSnapshot({
+                runId: run.runId,
+                discussionProject: project,
+                previousReviewOid: turnPreviousReviewOid,
+                snapshot: alreadyRecorded,
+                reviewTarget,
+                recipients: reviewRecipients,
+              });
+              return {
+                snapshot: rebuilt.snapshot,
+                historyMarker: rebuilt.historyMarker,
+                promptBody: rebuilt.promptBody,
+              };
+            }
+            const prepared = yield* prepareDiscussionReview({
               runId: run.runId,
+              turn,
               discussionProject: project,
+              baseRef,
               previousReviewOid: turnPreviousReviewOid,
-              snapshot: alreadyRecorded,
               reviewTarget,
               recipients: reviewRecipients,
             });
+            yield* run.store.recordDiscussionChange(
+              run.runId,
+              discussionReviewStep(turn),
+              prepared.snapshot,
+            );
             return {
-              snapshot: rebuilt.snapshot,
-              historyMarker: rebuilt.historyMarker,
-              promptBody: rebuilt.promptBody,
+              snapshot: prepared.snapshot,
+              historyMarker: prepared.historyMarker,
+              promptBody: prepared.promptBody,
+            };
+          }).pipe(
+            Effect.provideService(SqlClient.SafeIntegers, false),
+            Effect.catch((error) =>
+              Effect.logWarning(
+                "Discussion review preparation failed; continuing without snapshot",
+                {
+                  runId: run.runId,
+                  turn,
+                  error,
+                },
+              ).pipe(Effect.as(null)),
+            ),
+          ),
+        });
+        if (preparedReview !== null) {
+          // Re-verify live worktree sync outside Activity.make so post-Activity crash replays
+          // report current cwd truth instead of a stale journal-cached "synced" status.
+          if (preparedReview.snapshot.targetOid !== null) {
+            const liveMemberSync = yield* verifyDiscussionReviewMemberSync({
+              runId: run.runId,
+              discussionProject: project,
+              snapshot: preparedReview.snapshot,
+              recipients: reviewRecipients,
+            }).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+            preparedReview = {
+              ...preparedReview,
+              snapshot: {
+                ...preparedReview.snapshot,
+                memberSync: liveMemberSync,
+              },
             };
           }
-          const prepared = yield* prepareDiscussionReview({
-            runId: run.runId,
-            turn,
-            discussionProject: project,
-            baseRef,
-            previousReviewOid: turnPreviousReviewOid,
-            reviewTarget,
-            recipients: reviewRecipients,
-          });
-          yield* run.store.recordDiscussionChange(
-            run.runId,
-            discussionReviewStep(turn),
-            prepared.snapshot,
-          );
-          return {
-            snapshot: prepared.snapshot,
-            historyMarker: prepared.historyMarker,
-            promptBody: prepared.promptBody,
-          };
-        }).pipe(
-          Effect.provideService(SqlClient.SafeIntegers, false),
-          Effect.catch((error) =>
-            Effect.logWarning("Discussion review preparation failed; continuing without snapshot", {
-              runId: run.runId,
-              turn,
-              error,
-            }).pipe(Effect.as(null)),
-          ),
-        ),
-      });
-      if (preparedReview !== null) {
-        // Re-verify live worktree sync outside Activity.make so post-Activity crash replays
-        // report current cwd truth instead of a stale journal-cached "synced" status.
-        if (preparedReview.snapshot.targetOid !== null) {
-          const liveMemberSync = yield* verifyDiscussionReviewMemberSync({
-            runId: run.runId,
-            discussionProject: project,
-            snapshot: preparedReview.snapshot,
-            recipients: reviewRecipients,
-          }).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
-          preparedReview = {
-            ...preparedReview,
-            snapshot: {
-              ...preparedReview.snapshot,
-              memberSync: liveMemberSync,
-            },
-          };
+          if (!isolated && preparedReview.snapshot.targetOid !== null) {
+            scopeBaseRef.set(scope, preparedReview.snapshot.targetOid);
+            scopePreviousReviewOid.set(
+              reviewBaselineKey(scope, preparedReview.snapshot.threadId),
+              preparedReview.snapshot.targetOid,
+            );
+          }
+          if (!isolated) {
+            history.push({
+              scope,
+              entry: { author: "system", text: preparedReview.historyMarker },
+            });
+          }
+        } else if (reviewTarget.stageReviewId !== undefined) {
+          // Automated stage reviews must fail closed rather than collecting blind reviews without
+          // the frozen snapshot or untrusted report when the implementation thread became unavailable.
+          speakers = [];
         }
-        if (!isolated && preparedReview.snapshot.targetOid !== null) {
-          scopeBaseRef.set(scope, preparedReview.snapshot.targetOid);
-          scopePreviousReviewOid.set(
-            reviewBaselineKey(scope, preparedReview.snapshot.threadId),
-            preparedReview.snapshot.targetOid,
-          );
-        }
-        if (!isolated) {
-          history.push({
-            scope,
-            entry: { author: "system", text: preparedReview.historyMarker },
-          });
-        }
-      } else if (reviewTarget.stageReviewId !== undefined) {
-        // Automated stage reviews must fail closed rather than collecting blind reviews without
-        // the frozen snapshot or untrusted report when the implementation thread became unavailable.
-        speakers = [];
       }
     }
     const memberBaseRef = isolated
@@ -530,7 +547,6 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
       (a, b) => turnMembers[b]!.name.length - turnMembers[a]!.name.length,
     );
     const summaryReplies: DiscussionSummaryReply[] = [];
-    let stopped = false;
     for (let pass = 0; !message.shareOnly && speakers.length; pass++) {
       const plans = speakers.map((member) => {
         const key = `${branchScope}/${member}`;

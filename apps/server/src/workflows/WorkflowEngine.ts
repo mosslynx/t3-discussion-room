@@ -2170,6 +2170,50 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       yield* interruptStageReviewWatchers(runId, existing.reviewId);
     },
   );
+  const stopOwnedStageReviewTurnLocked = Effect.fn("WorkflowEngine.stopOwnedStageReviewTurnLocked")(
+    function* (
+      runId: string,
+      steps: ReadonlyArray<WorkflowStore.StepRow>,
+      reviewId: string,
+      candidateTurn: number,
+    ) {
+      const pending = yield* store.mailNext([
+        { runId, wait: discussionMessageStep(candidateTurn) },
+      ]);
+      if (
+        pending &&
+        (isStageReviewSignalId(pending.signalId, reviewId) ||
+          stageReviewIdFromMail(pending) === reviewId)
+      ) {
+        yield* store.mailDelete(pending.signalId);
+      }
+      const completedMessageStep = steps.find(
+        (step) =>
+          step.name === discussionMessageStep(candidateTurn) &&
+          step.status === "completed" &&
+          step.result_json !== null,
+      );
+      if (completedMessageStep !== undefined) {
+        if (turnBelongsToStageReview(steps, candidateTurn, reviewId)) {
+          yield* stopDiscussionTurn(runId, candidateTurn, true);
+        }
+        return;
+      }
+      // Mail can be claimed by waitSignalled/mailDeliver in the window before message-<turn>
+      // writes its completed step row. `signalSeen` flips atomically in the claiming transaction,
+      // proving this review owns candidateTurn so we can mark the turn stopped before it runs.
+      const claimedByThisReview =
+        (yield* store.signalSeen(stageReviewSignalId(reviewId, candidateTurn))) ||
+        (yield* store.signalSeen(`stage-review:${reviewId}`));
+      if (
+        claimedByThisReview &&
+        !steps.some((step) => step.name === discussionMessageStep(candidateTurn + 1))
+      ) {
+        yield* store.mark(runId, discussionStopKey(candidateTurn));
+        yield* stopDiscussionTurn(runId, candidateTurn, true);
+      }
+    },
+  );
   const cancelActiveStageReviewsLocked = Effect.fn("WorkflowEngine.cancelActiveStageReviewsLocked")(
     function* (
       runId: string,
@@ -2186,23 +2230,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       for (const item of active) {
         const candidateTurn = item.reviewTurn ?? item.preparedTurn;
         if (candidateTurn !== undefined) {
-          const pending = yield* store.mailNext([
-            { runId, wait: discussionMessageStep(candidateTurn) },
-          ]);
-          if (
-            pending &&
-            (isStageReviewSignalId(pending.signalId, item.reviewId) ||
-              stageReviewIdFromMail(pending) === item.reviewId)
-          ) {
-            yield* store.mailDelete(pending.signalId);
-          }
-          if (
-            item.status === "reviewing" &&
-            item.reviewTurn !== undefined &&
-            turnBelongsToStageReview(steps, item.reviewTurn, item.reviewId)
-          ) {
-            yield* stopDiscussionTurn(runId, item.reviewTurn, true);
-          }
+          yield* stopOwnedStageReviewTurnLocked(runId, steps, item.reviewId, candidateTurn).pipe(
+            Effect.ignore,
+          );
         }
         yield* recordStageReviewLocked(runId, {
           ...item,
@@ -2272,19 +2302,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             const current = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
             if (!current || current.status !== "reviewing") return;
             if (current.reviewTurn !== undefined) {
-              const pending = yield* store.mailNext([
-                { runId, wait: discussionMessageStep(current.reviewTurn) },
-              ]);
-              if (
-                pending &&
-                (isStageReviewSignalId(pending.signalId, reviewId) ||
-                  stageReviewIdFromMail(pending) === reviewId)
-              ) {
-                yield* store.mailDelete(pending.signalId);
-              }
-              if (turnBelongsToStageReview(steps, current.reviewTurn, reviewId)) {
-                yield* stopDiscussionTurn(runId, current.reviewTurn, true).pipe(Effect.ignore);
-              }
+              yield* stopOwnedStageReviewTurnLocked(
+                runId,
+                steps,
+                reviewId,
+                current.reviewTurn,
+              ).pipe(Effect.ignore);
             }
             yield* recordStageReviewLocked(runId, {
               ...current,
@@ -2869,6 +2892,30 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                     });
                     return "sent" as const;
                   }
+                  // Crash recovery check 3: was the signal already claimed at preparedTurn before
+                  // message-<preparedTurn> wrote its completed step row?
+                  const alreadyClaimed =
+                    (yield* store.signalSeen(
+                      stageReviewSignalId(reviewId, current.preparedTurn),
+                    )) || (yield* store.signalSeen(`stage-review:${reviewId}`));
+                  if (alreadyClaimed) {
+                    const claimedAttachmentIds = preparedPayload.attachments.map((item) => item.id);
+                    yield* recordStageReviewLocked(runId, {
+                      ...current,
+                      status: "reviewing",
+                      settledRunId: preparedPayload.settledRunId,
+                      reviewTurn: current.preparedTurn,
+                      snapshotOid: preparedPayload.targetOid,
+                      snapshotRef: preparedPayload.snapshotRef,
+                      report: preparedPayload.report,
+                      stale: current.stale === true || preparedPayload.alreadyStale,
+                      ...(claimedAttachmentIds.length > 0
+                        ? { screenshotAttachmentIds: claimedAttachmentIds }
+                        : {}),
+                      updatedAt: yield* nowIsoTimestamp,
+                    });
+                    return "sent" as const;
+                  }
                 }
                 if (row.status === "paused") {
                   yield* recordStageReviewLocked(runId, {
@@ -3390,23 +3437,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         }
         const candidateTurn = existing.reviewTurn ?? existing.preparedTurn;
         if (candidateTurn !== undefined) {
-          const pending = yield* store.mailNext([
-            { runId, wait: discussionMessageStep(candidateTurn) },
-          ]);
-          if (
-            pending &&
-            (isStageReviewSignalId(pending.signalId, existing.reviewId) ||
-              stageReviewIdFromMail(pending) === existing.reviewId)
-          ) {
-            yield* store.mailDelete(pending.signalId);
-          }
-          if (
-            existing.status === "reviewing" &&
-            existing.reviewTurn !== undefined &&
-            turnBelongsToStageReview(steps, existing.reviewTurn, existing.reviewId)
-          ) {
-            yield* stopDiscussionTurn(runId, existing.reviewTurn, true);
-          }
+          yield* stopOwnedStageReviewTurnLocked(runId, steps, existing.reviewId, candidateTurn);
         }
         yield* recordStageReviewLocked(runId, {
           ...existing,

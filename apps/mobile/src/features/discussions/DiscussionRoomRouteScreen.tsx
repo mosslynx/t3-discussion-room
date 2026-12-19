@@ -2577,6 +2577,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         onSelectModel: (selection) => {
           const nextDriver =
             providerForInstance(serverConfig, selection.instanceId)?.driver ?? null;
+          setFrozenImplementAttempt(null);
           setImplementPendingLink((current) =>
             current !== null && !current.dirty ? { ...current, dirty: true } : current,
           );
@@ -2587,6 +2588,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
           );
         },
         onUpdateOptionSelections: (options) => {
+          setFrozenImplementAttempt(null);
           setImplementPendingLink((current) =>
             current !== null && !current.dirty ? { ...current, dirty: true } : current,
           );
