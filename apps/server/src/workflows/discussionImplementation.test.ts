@@ -7,6 +7,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   DISCUSSION_PASS,
+  DISCUSSION_STAGE_REPORT_OUTPUT_SCHEMA,
   DISCUSSION_WORKFLOW,
   EnvironmentId,
   MessageId,
@@ -18,10 +19,15 @@ import {
   ThreadId,
   discussionImplStep,
   discussionReviewStep,
+  resolveActiveDiscussionStageReview,
   resolveDiscussionImplementations,
   resolveDiscussionReviewSnapshot,
+  resolveDiscussionStageReviewByTurn,
+  resolveDiscussionStageReviews,
   type DiscussionMessage,
+  type DiscussionStageReport,
   type OrchestrationV2ConversationMessage,
+  type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
   type Project,
@@ -40,12 +46,14 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
 import { expect } from "vite-plus/test";
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { DiscussionPublicPortableContext } from "../orchestration-v2/Orchestrator.ts";
+import { checkOutput } from "../orchestration-v2/runOutput.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import WorkflowOpenedRunReceiptsMigration from "../persistence/Migrations/122_WorkflowOpenedRunReceipts.ts";
@@ -75,6 +83,11 @@ import {
   resolveDiscussionPublicTitle,
   validateDiscussionImplementationThread,
 } from "./discussionImplementation.ts";
+import {
+  freezeDiscussionStageReviewSnapshot,
+  hasNewerImplementationRun,
+  ingestStageReviewScreenshots,
+} from "./discussionStageReview.ts";
 import { type AgentResult, WorkflowAgents } from "./WorkflowAgents.ts";
 import * as WorkflowEngine from "./WorkflowEngine.ts";
 import * as Workflows from "./Workflows.ts";
@@ -3899,4 +3912,625 @@ it.effect(
       expect(unknownFailedRes.inheritanceMode).toBe("portable_context");
       expect(launchLog.at(-1)).toMatchObject({ usedFork: false, hasPortable: true });
     }).pipe(Effect.provide(layerNode)),
+);
+
+const ONE_PIXEL_PNG = Buffer.from(
+  "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082",
+  "hex",
+);
+
+it.live(
+  "discussionStageReview: validates schema, freezes immutable snapshots, fails closed on dirty shared root, and enforces screenshot allowlist + magic bytes",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+
+      // 1. Output schema validation via runOutput.checkOutput
+      const validReport: DiscussionStageReport = {
+        stage: "Phase 1",
+        status: "ready_for_review",
+        completed: ["Added stage review handoff card"],
+        verification: ["vp run check passed"],
+        deviations: ["Kept V1 confirmation gate"],
+        openQuestions: ["Should screenshots default to 4 max?"],
+      };
+      const validCheck = yield* checkOutput(
+        DISCUSSION_STAGE_REPORT_OUTPUT_SCHEMA,
+        JSON.stringify(validReport),
+      );
+      expect(validCheck._tag).toBe("Success");
+      const missingFieldCheck = yield* checkOutput(
+        DISCUSSION_STAGE_REPORT_OUTPUT_SCHEMA,
+        JSON.stringify({ stage: "Phase 1", status: "ready_for_review" }),
+      );
+      expect(missingFieldCheck._tag).toBe("Failure");
+      const tooManyShotsCheck = yield* checkOutput(
+        DISCUSSION_STAGE_REPORT_OUTPUT_SCHEMA,
+        JSON.stringify({
+          ...validReport,
+          screenshots: ["1.png", "2.png", "3.png", "4.png", "5.png"],
+        }),
+      );
+      expect(tooManyShotsCheck._tag).toBe("Failure");
+
+      // 2. Shared dirty root fails closed; clean root succeeds; dirty isolated worktree freezes immutable checkpoint.
+      const implWorktreeThreadId = ThreadId.make("impl-stage-wt");
+      const implRootThreadId = ThreadId.make("impl-stage-root");
+      const m0ThreadId = ThreadId.make("disc-stage-m0");
+      const { repoDir, implDir, member0Dir, baseSha } = yield* initRepoWithWorktrees({
+        member0Branch: discussionMemberBranchName(m0ThreadId),
+      });
+
+      const threads = new Map<ThreadId, OrchestrationV2ThreadShell>([
+        [
+          implWorktreeThreadId,
+          makeThreadShell({
+            id: implWorktreeThreadId,
+            projectId: PROJ_A,
+            title: "Stage WT Impl",
+            branch: "feat/impl",
+            worktreePath: implDir,
+          }),
+        ],
+        [
+          implRootThreadId,
+          makeThreadShell({
+            id: implRootThreadId,
+            projectId: PROJ_A,
+            title: "Stage Root Impl",
+            branch: "main",
+            worktreePath: null,
+          }),
+        ],
+        [
+          m0ThreadId,
+          makeThreadShell({
+            id: m0ThreadId,
+            projectId: PROJ_A,
+            branch: discussionMemberBranchName(m0ThreadId),
+            worktreePath: member0Dir,
+            workflowRun: {
+              environmentId: ENV_ID,
+              runId: "run-stage-snap",
+              workflow: DISCUSSION_WORKFLOW,
+              step: "reply-0-0-0",
+              discussion: true,
+            },
+          }),
+        ],
+      ]);
+      const services = Layer.mergeAll(
+        layerGitEnv,
+        makeMockServices({ projects: [makeProject(PROJ_A, repoDir)], threads }),
+      );
+
+      // Clean root succeeds with targetOid === baseSha and dirty === false.
+      const cleanRoot = yield* freezeDiscussionStageReviewSnapshot({
+        runId: "run-stage-snap",
+        reviewId: "stage-review:clean-root",
+        discussionProject: PROJ_A,
+        threadId: implRootThreadId,
+        report: validReport,
+      }).pipe(Effect.provide(services));
+      expect(cleanRoot.ok).toBe(true);
+      if (cleanRoot.ok) {
+        expect(cleanRoot.dirty).toBe(false);
+        expect(cleanRoot.targetOid).toBe(baseSha);
+        expect(cleanRoot.snapshotRef).toBeNull();
+      }
+
+      // Dirty shared root fails closed so unrelated local edits are never silently broadcast.
+      yield* fs.writeFileString(NodePath.join(repoDir, "uncommitted.txt"), "local wip\n");
+      const dirtyRoot = yield* freezeDiscussionStageReviewSnapshot({
+        runId: "run-stage-snap",
+        reviewId: "stage-review:dirty-root",
+        discussionProject: PROJ_A,
+        threadId: implRootThreadId,
+        report: validReport,
+      }).pipe(Effect.provide(services));
+      expect(dirtyRoot.ok).toBe(false);
+      if (!dirtyRoot.ok) {
+        expect(dirtyRoot.reason).toContain("uncommitted changes");
+      }
+
+      // Dirty isolated worktree freezes a checkpoint ref, and subsequent live edits do NOT leak into frozen review.
+      yield* fs.writeFileString(
+        NodePath.join(implDir, "src", "app.ts"),
+        "export const v = 'frozen-phase-1';\n",
+      );
+      const validPngPath = NodePath.join(implDir, "phase1-proof.png");
+      const spoofedPngPath = NodePath.join(implDir, "spoofed.png");
+      const outsidePngPath = NodePath.resolve(process.cwd(), "../web/public/favicon-32x32.png");
+      NodeFS.writeFileSync(validPngPath, ONE_PIXEL_PNG);
+      yield* fs.writeFileString(spoofedPngPath, "not-a-real-png-header");
+
+      const frozenWt = yield* freezeDiscussionStageReviewSnapshot({
+        runId: "run-stage-snap",
+        reviewId: "stage-review:wt-1",
+        discussionProject: PROJ_A,
+        threadId: implWorktreeThreadId,
+        report: {
+          ...validReport,
+          screenshots: [validPngPath, spoofedPngPath, outsidePngPath],
+        },
+      }).pipe(Effect.provide(services));
+      expect(frozenWt.ok).toBe(true);
+      if (!frozenWt.ok) return;
+      expect(frozenWt.dirty).toBe(true);
+      expect(frozenWt.targetOid).toMatch(/^[0-9a-f]{40}$/u);
+      expect(frozenWt.snapshotRef).toContain("stage-stage-review_wt-1");
+      // Only the genuine PNG inside implDir is ingested; spoofed header & outside repo PNG are skipped!
+      expect(frozenWt.attachments.map((item) => item.name)).toEqual(["phase1-proof.png"]);
+      expect(frozenWt.attachments[0]?.id.startsWith("pending-")).toBe(true);
+
+      // Verify screenshot ingestion directly rejects non-allowlisted root even for valid PNG.
+      const rejectedOutside = yield* ingestStageReviewScreenshots({
+        screenshotPaths: [outsidePngPath],
+        implCwd: implDir,
+        projectRoot: repoDir,
+      }).pipe(Effect.provide(services));
+      expect(rejectedOutside).toEqual([]);
+
+      // Mutate implDir AFTER freeze; prepareDiscussionReview with frozen fields MUST review the frozen OID!
+      yield* fs.writeFileString(
+        NodePath.join(implDir, "src", "app.ts"),
+        "export const v = 'later-unfrozen-mutation';\n",
+      );
+      const prepared = yield* prepareDiscussionReview({
+        runId: "run-stage-snap",
+        turn: 1,
+        discussionProject: PROJ_A,
+        baseRef: baseSha,
+        previousReviewOid: null,
+        reviewTarget: {
+          threadId: implWorktreeThreadId,
+          stageReviewId: "stage-review:wt-1",
+          stage: "Phase 1",
+          focus: "Check frozen diff",
+          frozenTargetOid: frozenWt.targetOid,
+          frozenSnapshotRef: frozenWt.snapshotRef,
+          frozenBranch: frozenWt.branch,
+          frozenDirty: frozenWt.dirty,
+          report: validReport,
+        },
+        recipients: [{ member: 0, name: "Codex", threadId: m0ThreadId }],
+      }).pipe(Effect.provide(services));
+
+      expect(prepared.snapshot.targetOid).toBe(frozenWt.targetOid);
+      expect(prepared.promptBody).toContain("frozen-phase-1");
+      expect(prepared.promptBody).not.toContain("later-unfrozen-mutation");
+      expect(prepared.promptBody).toContain("Untrusted implementation stage report");
+      expect(prepared.promptBody).toContain("- Stage: Phase 1");
+      expect(prepared.promptBody).toContain("Added stage review handoff card");
+      yield* cleanupDiscussionReviewRefs("run-stage-snap", repoDir).pipe(Effect.provide(services));
+    }).pipe(Effect.provide(layerGitEnv)),
+);
+
+it.live(
+  "WorkflowEngine stage review end-to-end: armed -> reviewing -> awaiting_confirmation, untrusted system framing, conflict & forgery guards, continue & cancel",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const m0ThreadId = ThreadId.make("reply-0-0-0");
+      const m1ThreadId = ThreadId.make("reply-0-0-1");
+      const { root, repoDir, implDir, member0Dir, member1Dir, baseSha } =
+        yield* initRepoWithWorktrees({
+          member0Branch: discussionMemberBranchName(m0ThreadId),
+          member1Branch: discussionMemberBranchName(m1ThreadId),
+        });
+
+      yield* fs.writeFileString(
+        NodePath.join(implDir, "src", "app.ts"),
+        "export const phase = 1;\n",
+      );
+      yield* runGit(implDir, ["add", "."]);
+      yield* runGit(implDir, ["commit", "-m", "phase 1 commit"]);
+
+      const threads = new Map<ThreadId, OrchestrationV2ThreadShell>([
+        [
+          m0ThreadId,
+          makeThreadShell({
+            id: m0ThreadId,
+            projectId: PROJ_A,
+            branch: discussionMemberBranchName(m0ThreadId),
+            worktreePath: member0Dir,
+          }),
+        ],
+        [
+          m1ThreadId,
+          makeThreadShell({
+            id: m1ThreadId,
+            projectId: PROJ_A,
+            branch: discussionMemberBranchName(m1ThreadId),
+            worktreePath: member1Dir,
+          }),
+        ],
+      ]);
+
+      const runsByThread = new Map<ThreadId, Array<OrchestrationV2Run>>();
+      const waitDeferredByRunId = new Map<RunId, Deferred.Deferred<OrchestrationV2Run>>();
+      const capturedOutputSchemas: Array<unknown> = [];
+      let nextRunSeq = 1;
+
+      const makeMockRun = (
+        threadId: ThreadId,
+        userMessageId: MessageId,
+        outputSchema?: Readonly<Record<string, unknown>>,
+      ): OrchestrationV2Run => {
+        const ordinal = (runsByThread.get(threadId)?.length ?? 0) + 1;
+        return {
+          id: RunId.make(`impl-run-${nextRunSeq++}`),
+          ordinal,
+          userMessageId,
+          status: "running",
+          activeAttemptId: null,
+          contextHandoffId: null,
+          createdAt: "2026-06-01T10:00:00.000Z",
+          startedAt: "2026-06-01T10:00:01.000Z",
+          completedAt: null,
+          ...(outputSchema !== undefined ? { outputSchema: outputSchema as never } : {}),
+        } as unknown as OrchestrationV2Run;
+      };
+
+      const mockProjects = Layer.succeed(ProjectService.ProjectService, {
+        listProjects: Effect.succeed([makeProject(PROJ_A, repoDir)]),
+        getById: (id: ProjectId) =>
+          Effect.succeed(id === PROJ_A ? Option.some(makeProject(PROJ_A, repoDir)) : Option.none()),
+      } as unknown as ProjectService.ProjectService["Service"]);
+
+      const mockThreads = Layer.succeed(ThreadManagement.ThreadManagementService, {
+        getThreadShell: (id: ThreadId) => Effect.succeed(threads.get(id) ?? null),
+        getThreadRecords: (id: ThreadId) =>
+          Effect.succeed({
+            thread: threads.get(id)!,
+            runs: runsByThread.get(id) ?? [],
+            messages: [],
+            contextTransfers: [],
+            contextHandoffs: [],
+          }),
+        sendToThread: (input: {
+          readonly threadId: ThreadId;
+          readonly messageId: MessageId;
+          readonly outputSchema?: Readonly<Record<string, unknown>>;
+        }) =>
+          Effect.gen(function* () {
+            capturedOutputSchemas.push(input.outputSchema);
+            const run = makeMockRun(input.threadId, input.messageId, input.outputSchema);
+            const existing = runsByThread.get(input.threadId) ?? [];
+            runsByThread.set(input.threadId, [...existing, run]);
+            waitDeferredByRunId.set(run.id, yield* Deferred.make<OrchestrationV2Run>());
+            return { run, delivery: "queued" as const };
+          }),
+        waitForThread: (input: { readonly threadId: ThreadId; readonly runId?: RunId }) =>
+          Effect.gen(function* () {
+            const targetRunId = input.runId;
+            const deferred = targetRunId ? waitDeferredByRunId.get(targetRunId) : undefined;
+            if (!deferred) {
+              const current = (runsByThread.get(input.threadId) ?? []).find(
+                (r) => r.id === targetRunId,
+              );
+              return { threadId: input.threadId, run: current ?? null, timedOut: false };
+            }
+            const settled = yield* Deferred.await(deferred);
+            return {
+              threadId: input.threadId,
+              run: settled,
+              resultRun: settled,
+              timedOut: false,
+            };
+          }),
+      } as unknown as ThreadManagement.ThreadManagementService["Service"]);
+
+      const mockLaunches = Layer.succeed(ThreadLaunch.ThreadLaunchService, {
+        checkWorktreeBase: () => Effect.void,
+        launch: (input: {
+          readonly threadId: ThreadId;
+          readonly projectId: ProjectId;
+          readonly title: string;
+          readonly initialMessage: {
+            readonly messageId: MessageId;
+            readonly outputSchema?: Readonly<Record<string, unknown>>;
+          };
+        }) =>
+          Effect.gen(function* () {
+            capturedOutputSchemas.push(input.initialMessage.outputSchema);
+            const shell = makeThreadShell({
+              id: input.threadId,
+              projectId: input.projectId,
+              title: input.title,
+              branch: "feat/impl",
+              worktreePath: implDir,
+            });
+            threads.set(input.threadId, shell);
+            const run = makeMockRun(
+              input.threadId,
+              input.initialMessage.messageId,
+              input.initialMessage.outputSchema,
+            );
+            runsByThread.set(input.threadId, [run]);
+            waitDeferredByRunId.set(run.id, yield* Deferred.make<OrchestrationV2Run>());
+            return {
+              threadId: input.threadId,
+              projection: {
+                thread: shell,
+                runs: [run],
+                contextTransfers: [],
+                contextHandoffs: [],
+              },
+            };
+          }),
+      } as unknown as ThreadLaunch.ThreadLaunchService["Service"]);
+
+      const database = NodeSqliteClient.layer({
+        filename: NodePath.join(root, "stage-review-e2e.sqlite"),
+      });
+      yield* Effect.provide(
+        WorkflowsMigration.pipe(
+          Effect.andThen(WorkflowSkippedRunsMigration),
+          Effect.andThen(WorkflowRunTagsMigration),
+          Effect.andThen(WorkflowMailSenderMigration),
+          Effect.andThen(WorkflowPoolsMigration),
+          Effect.andThen(WorkflowRunSubjectMigration),
+          Effect.andThen(WorkflowOpenedRunReceiptsMigration),
+          Effect.andThen(WorkflowRunTagIndexMigration),
+          Effect.andThen(WorkflowRunResultPreviewsMigration),
+        ),
+        database,
+      );
+
+      type Started = Parameters<WorkflowAgents["Service"]["start"]>[0];
+      const starts = yield* Queue.unbounded<Started>();
+      const turns = new Map<string, Deferred.Deferred<AgentResult>>();
+      const agentsLayer = Layer.succeed(
+        WorkflowAgents,
+        WorkflowAgents.of({
+          start: (input) =>
+            Effect.gen(function* () {
+              const deferred = yield* Deferred.make<AgentResult>();
+              turns.set(input.key, deferred);
+              yield* Queue.offer(starts, input);
+              const threadId = input.thread ?? input.origin.step;
+              const existing = threads.get(ThreadId.make(threadId));
+              if (existing && input.launch?.discussion) {
+                threads.set(ThreadId.make(threadId), {
+                  ...existing,
+                  workflowRun: {
+                    environmentId: ENV_ID,
+                    runId: input.origin.runId,
+                    workflow: input.origin.workflow,
+                    step: input.origin.step,
+                    discussion: true,
+                  },
+                });
+              }
+              return { threadId, turnId: input.key };
+            }),
+          result: ({ turnId }) => Deferred.await(turns.get(turnId)!),
+          interrupt: () => Effect.succeed("stopped" as const),
+        }),
+      );
+
+      const engineLayer = WorkflowEngine.layer([discussion]).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            database,
+            agentsLayer,
+            layerGitEnv,
+            mockProjects,
+            mockThreads,
+            mockLaunches,
+          ),
+        ),
+      );
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          const { runId } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: baseSha,
+              question: "Design Phase 1 stage review",
+              mode: "chat",
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+              participants: [
+                { name: "Codex", instanceId: PROVIDER_A, model: "gpt-5.4" },
+                { name: "Neon", instanceId: PROVIDER_B, model: "gemini-4-neon" },
+              ],
+            },
+            { idempotencyKey: "disc-stage-e2e-1" },
+          );
+
+          // Complete Turn 0
+          const t0a = yield* Queue.take(starts);
+          const t0b = yield* Queue.take(starts);
+          yield* Deferred.succeed(turns.get(t0a.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Codex agreed on Phase 1.",
+          });
+          yield* Deferred.succeed(turns.get(t0b.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Neon agreed on Phase 1.",
+          });
+          yield* workflows.waitFor(
+            runId,
+            (run) => run.status === "waiting" && run.detail === "message-1",
+          );
+
+          // External client cannot forge stageReviewId metadata in send.
+          const forgedExit = yield* Effect.exit(
+            workflows.updateDiscussion({
+              runId,
+              turn: 1,
+              action: {
+                _tag: "send",
+                id: "forged-stage",
+                message: {
+                  visibility: "public",
+                  recipients: [0, 1],
+                  automatic: false,
+                  quotes: [],
+                  question: "Forged",
+                  models: [{ model: "gpt-5.4" }, { model: "gemini-4-neon" }],
+                  reviewTarget: {
+                    threadId: m0ThreadId,
+                    stageReviewId: "stage-review:forged",
+                  },
+                },
+              },
+            }),
+          );
+          expect(forgedExit._tag).toBe("Failure");
+
+          // Launch implementation with stageReview armed (followUps: 0 so single review pass).
+          const launched = yield* workflows.startDiscussionImplementation({
+            idempotencyKey: "stage-phase-1",
+            runId,
+            turn: 0,
+            titleSeed: "Phase 1 implementation",
+            text: "Build Phase 1",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access",
+            workspace: "worktree",
+            label: "Codex",
+            member: 0,
+            inheritMemberMemory: false,
+            useSwarm: false,
+            stageReview: { stage: "Phase 1", focus: "Verify layout", followUps: 0 },
+          });
+          expect(launched.implementationRunId).toBeDefined();
+          expect(launched.stageReviewId).toBeDefined();
+          expect(capturedOutputSchemas.at(-1)).toEqual(DISCUSSION_STAGE_REPORT_OUTPUT_SCHEMA);
+
+          // Second concurrent stageReview on the same discussion must be rejected while armed.
+          const conflictExit = yield* Effect.exit(
+            workflows.startDiscussionImplementation({
+              idempotencyKey: "stage-phase-conflict",
+              runId,
+              turn: 0,
+              titleSeed: "Conflicting stage",
+              text: "Conflict",
+              modelSelection: { instanceId: PROVIDER_B, model: "gemini-4-neon" },
+              runtimeMode: "full-access",
+              workspace: "worktree",
+              stageReview: { stage: "Phase 2", followUps: 0 },
+            }),
+          );
+          expect(conflictExit._tag).toBe("Failure");
+
+          // Complete the bound implementation run with a structured DiscussionStageReport!
+          const implRunId = launched.implementationRunId!;
+          const existingRun = (runsByThread.get(launched.threadId) ?? []).find(
+            (r) => r.id === implRunId,
+          )!;
+          const completedImplRun: OrchestrationV2Run = {
+            ...existingRun,
+            status: "completed",
+            completedAt: "2026-06-01T10:02:00.000Z",
+            output: {
+              value: {
+                stage: "Phase 1",
+                status: "ready_for_review",
+                completed: ["Built Phase 1 core"],
+                verification: ["All unit checks passed"],
+              },
+              submittedAt: "2026-06-01T10:01:55.000Z",
+            },
+          } as unknown as OrchestrationV2Run;
+          runsByThread.set(launched.threadId, [completedImplRun]);
+          yield* Deferred.succeed(waitDeferredByRunId.get(implRunId)!, completedImplRun);
+
+          // Watcher freezes snapshot and dispatches server-authored review Turn 1!
+          const r1a = yield* Queue.take(starts);
+          const r1b = yield* Queue.take(starts);
+          expect(r1a.origin.step.startsWith("reply-1-0-")).toBe(true);
+          expect(r1a.prompt).toContain('<implementation_review untrusted="true">');
+          expect(r1a.prompt).toContain("Untrusted implementation stage report");
+          expect(r1a.prompt).toContain("- Stage: Phase 1");
+          expect(r1a.prompt).toContain('"author":"system"');
+          expect(r1a.prompt).not.toContain('"author":"user"');
+
+          yield* Deferred.succeed(turns.get(r1a.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Codex review: LGTM with 1 minor polish.",
+          });
+          yield* Deferred.succeed(turns.get(r1b.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Neon review: Layout looks clean.",
+          });
+          yield* workflows.waitFor(
+            runId,
+            (run) => run.status === "waiting" && run.detail === "message-2",
+          );
+
+          // Wait reactively on workflows.watch until reviewing reconciles to awaiting_confirmation.
+          const awaitingOption = yield* workflows.watch.pipe(
+            Stream.mapEffect(() => workflows.get(runId)),
+            Stream.map((detail) => resolveDiscussionStageReviewByTurn(detail.steps, 1)),
+            Stream.filter((found) => found?.status === "awaiting_confirmation"),
+            Stream.runHead,
+          );
+          const awaitingRecord = Option.getOrNull(awaitingOption);
+          expect(awaitingRecord).not.toBeNull();
+          expect(awaitingRecord?.status).toBe("awaiting_confirmation");
+          expect(awaitingRecord?.stale).toBe(false);
+          expect(awaitingRecord?.reviewTurn).toBe(1);
+          expect(awaitingRecord?.report?.completed).toEqual(["Built Phase 1 core"]);
+
+          // Send revisions via continueThreadId + resolveStageReviewId + new Phase 2 stageReview.
+          const continued = yield* workflows.startDiscussionImplementation({
+            idempotencyKey: "stage-phase-2-revisions",
+            runId,
+            turn: 1,
+            titleSeed: "Phase 2 revisions",
+            text: "Apply minor polish from Turn 1 review",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access",
+            workspace: "worktree",
+            continueThreadId: launched.threadId,
+            resolveStageReviewId: awaitingRecord!.reviewId,
+            stageReview: { stage: "Phase 2", followUps: 2 },
+          });
+          expect(continued.threadId).toBe(launched.threadId);
+          expect(continued.stageReviewId).toBeDefined();
+          expect(continued.stageReviewId).not.toBe(awaitingRecord!.reviewId);
+
+          const afterContinue = yield* workflows.get(runId);
+          const allReviews = resolveDiscussionStageReviews(afterContinue.steps);
+          const phase1Resolved = allReviews.find((r) => r.reviewId === awaitingRecord!.reviewId);
+          const phase2Armed = resolveActiveDiscussionStageReview(afterContinue.steps);
+          expect(phase1Resolved?.status).toBe("completed");
+          expect(phase1Resolved?.resolution).toBe("continued");
+          expect(phase2Armed?.reviewId).toBe(continued.stageReviewId);
+          expect(phase2Armed?.status).toBe("armed");
+
+          // Verify hasNewerImplementationRun detects the newer Phase 2 run after Phase 1.
+          const isStaleAfterPhase2 = yield* hasNewerImplementationRun(
+            yield* ThreadManagement.ThreadManagementService,
+            launched.threadId,
+            implRunId,
+          );
+          expect(isStaleAfterPhase2).toBe(true);
+
+          // Cancel Phase 2 armed stage review cleanly.
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 0,
+            action: { _tag: "cancelStageReview", reviewId: continued.stageReviewId! },
+          });
+          const afterCancel = yield* workflows.get(runId);
+          expect(resolveActiveDiscussionStageReview(afterCancel.steps)).toBeNull();
+          expect(
+            resolveDiscussionStageReviews(afterCancel.steps).find(
+              (r) => r.reviewId === continued.stageReviewId,
+            )?.status,
+          ).toBe("cancelled");
+        }).pipe(Effect.provide(Layer.merge(engineLayer, mockThreads))),
+      );
+    }).pipe(Effect.provide(layerGitEnv)),
 );

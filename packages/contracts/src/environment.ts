@@ -114,6 +114,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   sideChats: Schema.optionalKey(Schema.Boolean),
   /** Serves `workflows.startDiscussionImplementation` with member memory inheritance. */
   discussionMemberFork: Schema.optionalKey(Schema.Boolean),
+  /** Serves explicit stage review handoffs between implementation threads and discussions. */
+  discussionStageReview: Schema.optionalKey(Schema.Boolean),
   vcsBranchStatus: Schema.optionalKey(Schema.Boolean),
   /** Every protocol-2 server sends this; older mobile builds still read it. */
   inlineMessageContext: Schema.optionalKey(Schema.Boolean),

@@ -11,8 +11,11 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  RunId,
   ThreadId,
+  discussionStageReviewStep,
   type DiscussionInput,
+  type DiscussionStageReviewRecord,
   type ModelSelection,
   type ServerProviderModel,
   type WorkflowRunDetail,
@@ -4061,4 +4064,339 @@ it("updates DiscussionRoomSidebar badge from Fork to Summary when live fork tran
 
   await expect.element(screen.getByText("Summary", { exact: true })).toBeVisible();
   await expect.element(screen.getByText("Fork", { exact: true })).not.toBeInTheDocument();
+});
+
+it("renders DiscussionStageHandoffCard and ConfirmationBar with stale warning and actions", async () => {
+  const implThreadId = ThreadId.make("impl-stage-ui-1");
+  const reviewId = "stage-review:ui-test-1";
+  const stageRecord: DiscussionStageReviewRecord = {
+    reviewId,
+    threadId: implThreadId,
+    implementationRunId: RunId.make("impl-run-ui-1"),
+    stage: "Phase 1",
+    focus: "Check typography and layout",
+    followUps: 2,
+    discussionExecutionId: "exec-1",
+    status: "awaiting_confirmation",
+    reviewTurn: 1,
+    snapshotOid: "f".repeat(40),
+    stale: true,
+    report: {
+      stage: "Phase 1",
+      status: "ready_for_review",
+      completed: ["Implemented stage handoff card"],
+      verification: ["vp run check passed"],
+      deviations: ["Skipped V2 autonomous retries"],
+      openQuestions: ["Is follow-up budget default 2 optimal?"],
+    },
+    createdAt: "2026-06-01T10:00:00.000Z",
+    updatedAt: "2026-06-01T10:05:00.000Z",
+  };
+
+  const models = [{ model: "gemini-4-neon" }, { model: "gpt-5.4" }];
+  const discussion: DiscussionInput = {
+    project: "project-1",
+    baseRef: "a".repeat(40),
+    question: "Plan Phase 1",
+    mode: "chat",
+    chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+    participants: [
+      { name: "Antigravity", instanceId: agyInstanceId, model: "gemini-4-neon" },
+      { name: "Codex", instanceId: codexInstanceId, model: "gpt-5.4" },
+    ],
+  };
+
+  const steps: WorkflowStep[] = [
+    completedStep("reply-0-0-0", "t-agy-0", "Agreed."),
+    completedStep("reply-0-0-1", "t-codex-0", "Agreed."),
+    completedStep("message-1", null, {
+      visibility: "public",
+      recipients: [0, 1],
+      automatic: true,
+      followUps: 2,
+      autoSummarize: true,
+      quotes: [],
+      question: "Stage review for Phase 1",
+      models,
+      reviewTarget: {
+        threadId: implThreadId,
+        stageReviewId: reviewId,
+        stage: "Phase 1",
+        focus: "Check typography and layout",
+        frozenTargetOid: "f".repeat(40),
+        frozenBranch: "feat/stage-review",
+        frozenDirty: false,
+        report: stageRecord.report,
+      },
+    }),
+    completedStep("reply-1-0-0", "t-agy-1", "Looks clean."),
+    completedStep("reply-1-0-1", "t-codex-1", "Suggest one spacing polish."),
+    completedStep("summary-1", "t-sum-1", {
+      model: "gpt-5.4",
+      headline: "Phase 1 review summary",
+      conclusions: [{ text: "Core layout passes." }],
+      disagreements: [],
+      decisions: ["Polish button spacing."],
+      markdown: "## Phase 1 Review\n- Polish button spacing.",
+    }),
+    completedStep(discussionStageReviewStep(0), null, stageRecord),
+  ];
+
+  const data: WorkflowRunDetail = {
+    run: {
+      runId: "run-stage-ui",
+      workflow: DISCUSSION_WORKFLOW,
+      version: 1,
+      title: "Stage review UI test",
+      status: "waiting",
+      detail: "message-2",
+      result: null,
+      pauses: 0,
+      retired: false,
+      resumesAt: null,
+      parentRunId: null,
+      parentStep: null,
+      startedAt: "2026-06-01T10:00:00.000Z",
+      updatedAt: "2026-06-01T10:05:00.000Z",
+      endedAt: null,
+    },
+    discussion,
+    references: [],
+    questions: [],
+    steps,
+  };
+
+  const timeline = discussionTimeline(discussion, steps);
+  const sources = discussionSources(timeline, discussion.participants);
+  const onEditRevisions = vi.fn();
+  const onAccept = vi.fn();
+  const onCancel = vi.fn();
+  const onOpenImpl = vi.fn();
+  const registry = AtomRegistry.make();
+
+  function Harness() {
+    const jumpToEnd = useRef<(() => void) | null>(null);
+    return (
+      <RegistryContext.Provider value={registry}>
+        <SharedTooltipProvider>
+          <SidebarProvider defaultOpen={true}>
+            <DiscussionMessages
+              environmentId={environmentId}
+              data={data}
+              jumpToEnd={jumpToEnd}
+              timeline={timeline}
+              viewTimeline={timeline}
+              allTimeline={timeline}
+              audience={null}
+              onViewAudience={vi.fn()}
+              sources={sources}
+              onShare={vi.fn()}
+              selectedQuotes={[]}
+              labels={labels}
+              providers={providers}
+              options={options}
+              onQuote={vi.fn()}
+              onReply={vi.fn()}
+              disabled={false}
+              findOpen={false}
+              findQuery=""
+              activeFindMatch={null}
+              findNavigationId={0}
+              showScrollToBottom={false}
+              onShowScrollToBottomChange={vi.fn()}
+              onOpenImplementationThread={onOpenImpl}
+              onEditStageRevisions={onEditRevisions}
+              onAcceptStageReview={onAccept}
+              onCancelStageReview={onCancel}
+            />
+          </SidebarProvider>
+        </SharedTooltipProvider>
+      </RegistryContext.Provider>
+    );
+  }
+
+  await using screen = await render(<Harness />);
+  await expect.element(screen.getByText("Implemented stage handoff card")).toBeVisible();
+  await expect.element(screen.getByText("vp run check passed")).toBeVisible();
+  await expect.element(screen.getByText("Skipped V2 autonomous retries")).toBeVisible();
+  await expect
+    .element(screen.getByText("Untrusted implementation report · Frozen snapshot"))
+    .toBeVisible();
+  await expect
+    .element(screen.getByText(/New turns ran on the implementation thread after this snapshot/))
+    .toBeVisible();
+
+  await userEvent.click(screen.getByRole("button", { name: "Edit & send revisions…" }));
+  expect(onEditRevisions).toHaveBeenCalledTimes(1);
+  expect(onEditRevisions.mock.calls[0]?.[0]?.reviewId).toBe(reviewId);
+  expect(onEditRevisions.mock.calls[0]?.[1]).toContain("Polish button spacing");
+
+  await userEvent.click(screen.getByRole("button", { name: "Accept current result" }));
+  expect(onAccept).toHaveBeenCalledTimes(1);
+  expect(onAccept.mock.calls[0]?.[0]?.reviewId).toBe(reviewId);
+
+  await userEvent.click(screen.getByRole("button", { name: "End handoff" }));
+  expect(onCancel).toHaveBeenCalledTimes(1);
+  expect(onCancel.mock.calls[0]?.[0]?.reviewId).toBe(reviewId);
+});
+
+it("shows opt-in Auto-review controls in DiscussionImplementDialog and disables when another stage review is active", async () => {
+  using stack = new DisposableStack();
+  const style = document.createElement("style");
+  style.textContent = appCss;
+  document.head.append(style);
+  stack.defer(() => style.remove());
+
+  const stageCapablePresentationAtom = Atom.make({
+    entry: {
+      id: environmentId,
+      enabled: true,
+      pinned: false,
+      target: { _tag: "PrimaryConnectionTarget" as const, label: "Local" },
+    },
+    connection: { phase: "connected" as const, error: null, traceId: null },
+    serverConfig: {
+      cwd: "/repo",
+      keybindingsConfigPath: "/repo/keybindings.json",
+      keybindings: [],
+      issues: [],
+      providers: providers.map((p) => p.snapshot),
+      availableEditors: [],
+      settings: DEFAULT_SERVER_SETTINGS,
+      environment: {
+        environmentId,
+        label: "Local",
+        platform: { os: "linux" as const, arch: "x64" },
+        serverVersion: "0.1.17",
+        capabilities: {
+          discussionMemberFork: true,
+          discussionStageReview: true,
+        },
+      },
+    },
+  } as never) as unknown as ReturnType<typeof environmentPresentations.presentationAtom>;
+  using _presentationSpy = vi
+    .spyOn(environmentPresentations, "presentationAtom")
+    .mockImplementation(() => stageCapablePresentationAtom);
+  const permAtom = Atom.make(true);
+  using _permSpy = vi
+    .spyOn(serverEnvironment.startDiscussionImplementation, "permissionAtom")
+    .mockImplementation(() => permAtom as never);
+
+  const discussion: DiscussionInput = {
+    project: "project-1",
+    baseRef: "a".repeat(40),
+    question: "Plan Phase 1",
+    mode: "chat",
+    chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+    participants: [
+      { name: "Antigravity", instanceId: agyInstanceId, model: "gemini-4-neon" },
+      { name: "Codex", instanceId: codexInstanceId, model: "gpt-5.4" },
+    ],
+  };
+
+  // 1. Default OFF -> checking expands stage name, focus, and follow-up presets.
+  {
+    await using _screen = await render(
+      <ToastProvider timeout={0}>
+        <SharedTooltipProvider>
+          <DiscussionImplementDialog
+            environmentId={environmentId}
+            projectId={ProjectId.make("project-1")}
+            gitCwd="/repo"
+            baseRef={"a".repeat(40)}
+            runId="run-dialog-stage"
+            discussionInput={discussion}
+            discussionTitle="Plan Phase 1"
+            request={{ turn: 0 }}
+            steps={[]}
+            threadsById={new Map()}
+            members={discussion.participants}
+            activeMemberIndices={[0, 1]}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={providers}
+            visibleProviders={providers}
+            options={options}
+            pickerOptions={options}
+            onClose={vi.fn()}
+          />
+        </SharedTooltipProvider>
+      </ToastProvider>,
+      { router: `/${environmentId}/host-thread?discussion=run-dialog-stage` },
+    );
+
+    const toggle = page.getByRole("checkbox", { name: "Auto-review in discussion when done" });
+    await expect.element(toggle).toBeVisible();
+    await expect.element(toggle).not.toBeChecked();
+    await expect.element(page.getByLabelText("Stage name")).not.toBeInTheDocument();
+
+    await userEvent.click(toggle);
+    await expect.element(toggle).toBeChecked();
+    await expect.element(page.getByLabelText("Stage name")).toBeVisible();
+    await expect.element(page.getByLabelText("Review focus (optional)")).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Single pass" })).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "2 rounds" }))
+      .toHaveAttribute("aria-pressed", "true");
+
+    // Switching to Current workspace reveals the clean-commit requirement hint.
+    await userEvent.click(page.getByRole("button", { name: "Current workspace" }));
+    await expect
+      .element(page.getByText(/Current workspace requires a clean commit before auto-review/))
+      .toBeVisible();
+  }
+
+  // 2. When another stage review is already armed, the opt-in toggle is disabled with clear explanation.
+  {
+    const armedStep = completedStep(discussionStageReviewStep(0), null, {
+      reviewId: "stage-review:active-other",
+      threadId: ThreadId.make("impl-other"),
+      stage: "Phase 0",
+      followUps: 2,
+      status: "armed",
+      createdAt: "2026-06-01T10:00:00.000Z",
+      updatedAt: "2026-06-01T10:00:00.000Z",
+    });
+    await using _screen = await render(
+      <ToastProvider timeout={0}>
+        <SharedTooltipProvider>
+          <DiscussionImplementDialog
+            environmentId={environmentId}
+            projectId={ProjectId.make("project-1")}
+            gitCwd="/repo"
+            baseRef={"a".repeat(40)}
+            runId="run-dialog-stage-blocked"
+            discussionInput={discussion}
+            discussionTitle="Plan Phase 1"
+            request={{ turn: 0 }}
+            steps={[armedStep]}
+            threadsById={new Map()}
+            members={discussion.participants}
+            activeMemberIndices={[0, 1]}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={providers}
+            visibleProviders={providers}
+            options={options}
+            pickerOptions={options}
+            onClose={vi.fn()}
+          />
+        </SharedTooltipProvider>
+      </ToastProvider>,
+      { router: `/${environmentId}/host-thread?discussion=run-dialog-stage-blocked` },
+    );
+
+    const toggle = page.getByRole("checkbox", { name: "Auto-review in discussion when done" });
+    await expect.element(toggle).toBeDisabled();
+    await expect
+      .element(
+        page.getByText("Another automatic stage review is already active in this discussion."),
+      )
+      .toBeVisible();
+  }
 });

@@ -35,14 +35,18 @@ import { discussionChipCopyTarget } from "@t3tools/client-runtime/thread-referen
 import {
   AuthOrchestrationOperateScope,
   DISCUSSION_PASS,
+  DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
   DISCUSSION_WORKFLOW,
   ThreadId,
   discussionMessageStep,
   discussionScope,
   isDiscussionArchived,
   isDiscussionPinned,
+  resolveActiveDiscussionStageReview,
   resolveDiscussionRoster,
   resolveDiscussionSummaryModel,
+  type DiscussionStageReviewRecord,
+  type DiscussionStageReviewRequest,
   type EnvironmentId,
   type ModelSelection,
   type ProviderOptionSelection,
@@ -184,9 +188,11 @@ import {
   type DraftMentionPin,
 } from "./discussionHelpers";
 import {
+  cancelDiscussionStageReview,
   deleteAndUnlinkDiscussionImplementation,
   dispatchDiscussionImplementation,
   reopenAndStageDiscussionReview,
+  resolveDiscussionStageReview,
   unlinkDiscussionImplementation,
 } from "./discussionImplementationActions";
 import {
@@ -1406,6 +1412,10 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const canEditModels = !ended && canUpdate;
   const supportsDiscussionMemberFork =
     serverConfig?.environment.capabilities.discussionMemberFork === true;
+  const supportsDiscussionStageReview =
+    serverConfig?.environment.capabilities.discussionStageReview === true;
+  const activeStageReview = data ? resolveActiveDiscussionStageReview(data.steps) : null;
+  const [mutatingStageReview, setMutatingStageReview] = useState(false);
   const canImplement = Boolean(
     run &&
     input?.mode === "chat" &&
@@ -2370,6 +2380,8 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     readonly turn?: number;
     readonly summaryMarkdown?: string | null;
     readonly preferredMember?: number | null;
+    readonly targetThreadId?: ThreadId | null;
+    readonly resolveStageReviewId?: string | null;
   }) => {
     if (!canImplement || !data) return;
     const targetTurn = selectDiscussionImplementationTargetTurn({
@@ -2398,30 +2410,83 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       activeMembers,
       preferredMember: options?.preferredMember,
     });
+    const preferredTarget =
+      options?.targetThreadId != null &&
+      resolvedForSheet.continueCandidates.some(
+        (candidate) => candidate.link.threadId === options.targetThreadId,
+      )
+        ? options.targetThreadId
+        : null;
+    const effectiveInitialMode = preferredTarget !== null ? "continue" : defaults.mode;
+    const effectiveTargetThreadId = preferredTarget ?? defaults.targetThreadId;
+    const includeSummaryInContinue = Boolean(options?.resolveStageReviewId);
     const brief = buildDiscussionImplementDefaultBrief({
-      mode: defaults.mode,
+      mode: effectiveInitialMode,
       summaryMarkdown,
       newInstruction: gt`Implement the agreed plan from this discussion.`,
       continueInstruction: gt`Apply the latest feedback from this discussion.`,
+      includeSummaryInContinue,
     });
     setImplementDraft({
       draftId: uuidv4(),
       turn: targetTurn,
       summaryMarkdown,
-      mode: defaults.mode,
-      targetThreadId: defaults.targetThreadId,
+      mode: effectiveInitialMode,
+      targetThreadId: effectiveTargetThreadId,
       selectedMemberIndex: defaults.selectedMemberIndex,
       customModelSelection: null,
       workspaceMode: "worktree",
       inheritMemberMemory: true,
       useSwarm: false,
+      stageReviewEnabled: false,
+      stageName: "",
+      stageFocus: "",
+      stageFollowUps: DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
+      resolveStageReviewId: options?.resolveStageReviewId ?? null,
       brief,
       briefEditedByUser: false,
-      briefIncludesSummarySeed: defaults.mode === "new" && Boolean(summaryMarkdown?.trim()),
+      briefIncludesSummarySeed:
+        (effectiveInitialMode === "new" || includeSummaryInContinue) &&
+        Boolean(summaryMarkdown?.trim()),
     });
     setImplementError(null);
     setImplementPendingLink(null);
     setImplementSheetOpen(true);
+  };
+
+  const handleCancelStageReview = async (review: DiscussionStageReviewRecord) => {
+    if (!run || mutatingStageReview) return;
+    setMutatingStageReview(true);
+    const result = await cancelDiscussionStageReview({
+      environmentId,
+      runId: run.runId,
+      reviewId: review.reviewId,
+      resolve: m,
+    });
+    setMutatingStageReview(false);
+    if (!result.ok) {
+      Dialog.alert(gt`Could not cancel stage review`, result.error);
+      return;
+    }
+    detail.refresh();
+  };
+
+  const handleAcceptStageReview = async (review: DiscussionStageReviewRecord) => {
+    if (!run || mutatingStageReview) return;
+    setMutatingStageReview(true);
+    const result = await resolveDiscussionStageReview({
+      environmentId,
+      runId: run.runId,
+      reviewId: review.reviewId,
+      resolution: "accepted",
+      resolve: m,
+    });
+    setMutatingStageReview(false);
+    if (!result.ok) {
+      Dialog.alert(gt`Could not update stage review`, result.error);
+      return;
+    }
+    detail.refresh();
   };
 
   const handleOpenImplementOtherModelPicker = () => {
@@ -2479,6 +2544,24 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     setImplementSubmitting(true);
     setImplementError(null);
 
+    const hasBlockingStageReviewForSubmit =
+      activeStageReview !== null &&
+      (activeStageReview.status === "armed" || activeStageReview.status === "reviewing") &&
+      activeStageReview.reviewId !== implementDraft.resolveStageReviewId;
+    const stageReviewRequest: DiscussionStageReviewRequest | undefined =
+      supportsDiscussionStageReview &&
+      implementDraft.stageReviewEnabled &&
+      !hasBlockingStageReviewForSubmit
+        ? {
+            ...(implementDraft.stageName.trim() ? { stage: implementDraft.stageName.trim() } : {}),
+            ...(implementDraft.stageFocus.trim()
+              ? { focus: implementDraft.stageFocus.trim() }
+              : {}),
+            followUps: implementDraft.stageFollowUps,
+          }
+        : undefined;
+    const resolveStageReviewId = implementDraft.resolveStageReviewId?.trim() || undefined;
+
     if (effectiveMode === "continue") {
       const targetImpl =
         implementDraft.targetThreadId !== null
@@ -2509,6 +2592,24 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         threadId: targetImpl.link.threadId,
         contextTransfers: liveProjection?.contextTransfers,
       });
+      const continuePayloadKey = JSON.stringify([
+        "continue",
+        implementDraft.draftId,
+        run.runId,
+        implementDraft.turn,
+        targetImpl.link.threadId,
+        implementDraft.brief,
+        stageReviewRequest,
+        resolveStageReviewId,
+      ]);
+      const continueIdempotencyKey =
+        implementAttemptRef.current?.payload === continuePayloadKey
+          ? implementAttemptRef.current.id
+          : uuidv4();
+      implementAttemptRef.current = {
+        payload: continuePayloadKey,
+        id: continueIdempotencyKey,
+      };
       const result = await dispatchDiscussionImplementation({
         mode: "continue",
         environmentId,
@@ -2520,6 +2621,10 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         targetThread: targetShell,
         targetIsRunning: targetImpl.isRunning,
         driverKind: targetDriver,
+        idempotencyKey: continueIdempotencyKey,
+        supportsStageReview: supportsDiscussionStageReview,
+        ...(stageReviewRequest !== undefined ? { stageReview: stageReviewRequest } : {}),
+        ...(resolveStageReviewId !== undefined ? { resolveStageReviewId } : {}),
         label: formatDiscussionImplementationLabel(targetImpl, members, gt`Implementation`),
         ...(targetImpl.link.member !== undefined ? { member: targetImpl.link.member } : {}),
         ...(preservedInheritedFrom !== undefined ? { inheritedFrom: preservedInheritedFrom } : {}),
@@ -2598,6 +2703,8 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         memberIndex,
         inheritMemberMemory,
         useSwarm,
+        stageReviewRequest,
+        resolveStageReviewId,
       ]);
       const idempotencyKey =
         implementAttemptRef.current?.payload === payloadKey
@@ -2622,6 +2729,8 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         supportsMemberMemoryFork: supportsDiscussionMemberFork,
         inheritMemberMemory,
         useSwarm,
+        ...(stageReviewRequest !== undefined ? { stageReview: stageReviewRequest } : {}),
+        ...(resolveStageReviewId !== undefined ? { resolveStageReviewId } : {}),
         label,
         ...(memberIndex !== null ? { member: memberIndex } : {}),
       };
@@ -3532,6 +3641,80 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
               </View>
             ) : null}
 
+            {audience === null && activeStageReview && !ended && run?.status !== "paused" ? (
+              <View className="mx-3.5 mt-2 gap-2 rounded-2xl border border-border-subtle bg-grouped-card px-3.5 py-2.5">
+                <View className="flex-row items-center justify-between gap-2">
+                  <Text
+                    numberOfLines={1}
+                    className="min-w-0 flex-1 font-t3-semibold text-xs text-foreground"
+                  >
+                    {activeStageReview.status === "armed"
+                      ? gt`Auto-review armed · ${{ stage: activeStageReview.stage }}`
+                      : activeStageReview.status === "reviewing"
+                        ? gt`Stage review in progress · ${{ stage: activeStageReview.stage }}`
+                        : gt`Stage review complete · ${{ stage: activeStageReview.stage }}`}
+                  </Text>
+                </View>
+                {activeStageReview.status === "awaiting_confirmation" ? (
+                  <View className="flex-row flex-wrap items-center gap-2">
+                    {canImplement ? (
+                      <Button
+                        tone="primary"
+                        size="compact"
+                        label={gt`Edit & send revisions…`}
+                        disabled={mutatingStageReview}
+                        onPress={() =>
+                          openImplementSheet({
+                            ...(activeStageReview.reviewTurn !== undefined
+                              ? { turn: activeStageReview.reviewTurn }
+                              : {}),
+                            targetThreadId: activeStageReview.threadId,
+                            resolveStageReviewId: activeStageReview.reviewId,
+                          })
+                        }
+                      />
+                    ) : null}
+                    {canUpdate ? (
+                      <Button
+                        tone="secondary"
+                        size="compact"
+                        label={gt`Accept`}
+                        disabled={mutatingStageReview}
+                        onPress={() => void handleAcceptStageReview(activeStageReview)}
+                      />
+                    ) : null}
+                    {canUpdate ? (
+                      <Button
+                        tone="secondary"
+                        size="compact"
+                        label={gt`End handoff`}
+                        disabled={mutatingStageReview}
+                        onPress={() => void handleCancelStageReview(activeStageReview)}
+                      />
+                    ) : null}
+                  </View>
+                ) : (
+                  <View className="flex-row items-center gap-2">
+                    <Button
+                      tone="secondary"
+                      size="compact"
+                      label={gt`Open thread`}
+                      onPress={() => handleOpenImplementationThread(activeStageReview.threadId)}
+                    />
+                    {canUpdate ? (
+                      <Button
+                        tone="secondary"
+                        size="compact"
+                        label={gt`Cancel`}
+                        disabled={mutatingStageReview}
+                        onPress={() => void handleCancelStageReview(activeStageReview)}
+                      />
+                    ) : null}
+                  </View>
+                )}
+              </View>
+            ) : null}
+
             {/* Flattened scrollable transcript + floating scroll-to-bottom button */}
             <View className="relative flex-1">
               <LegendList
@@ -3759,6 +3942,13 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 selections={selections}
                 serverConfig={serverConfig}
                 supportsMemberMemoryFork={supportsDiscussionMemberFork}
+                supportsStageReview={supportsDiscussionStageReview}
+                hasBlockingStageReview={
+                  activeStageReview !== null &&
+                  (activeStageReview.status === "armed" ||
+                    activeStageReview.status === "reviewing") &&
+                  activeStageReview.reviewId !== implementDraft.resolveStageReviewId
+                }
                 memberMemoryEligibility={implementMemberMemoryEligibility}
                 continueCandidates={resolvedImplementations.continueCandidates}
                 submitting={implementSubmitting}

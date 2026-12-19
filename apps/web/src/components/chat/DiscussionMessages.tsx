@@ -1,14 +1,17 @@
 import {
   DISCUSSION_PASS,
   discussionAudienceOf,
+  type ChatAttachment,
   type DiscussionInput,
   type DiscussionMessage,
   type DiscussionReviewSnapshot,
+  type DiscussionStageReviewRecord,
   discussionMessageStep,
   discussionScope,
   discussionSummaryStep,
   resolveDiscussionReviewSnapshot,
   resolveDiscussionRoster,
+  resolveDiscussionStageReviewByTurn,
   type EnvironmentId,
   type ModelSelection,
   type ProviderInstanceId,
@@ -23,8 +26,10 @@ import {
   AlertCircleIcon,
   AlertTriangleIcon,
   ArrowRightIcon,
+  CheckCircle2Icon,
   Columns2Icon,
   GitBranchIcon,
+  ImageIcon,
   ListIcon,
   LockKeyholeIcon,
   MergeIcon,
@@ -52,6 +57,7 @@ import {
   type RefObject,
 } from "react";
 import { useClientSettings } from "../../hooks/useSettings";
+import { useAssetUrlState } from "../../assets/assetUrls";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { observeResize } from "../../lib/observeResize";
 import { useOwnerWindow } from "../../lib/ownerWindow";
@@ -61,6 +67,7 @@ import type { ProviderInstanceEntry } from "../../providerInstances";
 import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
 import { readThreadShell } from "../../state/entities";
 import ChatMarkdown from "../ChatMarkdown";
+import { AttachmentImage } from "../media/AttachmentImage";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Group, GroupSeparator } from "../ui/group";
@@ -83,6 +90,7 @@ import {
   discussionRunningScopes,
   discussionStepEnvironmentId,
   discussionStepTimestamp,
+  discussionSummaryMarkdown,
   discussionTurnSummary,
   discussionTurnTimestamp,
   discussionVisibleTurnFromRects,
@@ -330,6 +338,430 @@ function DiscussionReviewSnapshotBadge({
   );
 }
 
+function toKeyedStageReportLines(
+  section: string,
+  items: ReadonlyArray<string>,
+): ReadonlyArray<{ readonly key: string; readonly text: string }> {
+  const counts = new Map<string, number>();
+  return items.map((text) => {
+    const next = (counts.get(text) ?? 0) + 1;
+    counts.set(text, next);
+    return { key: `${section}:${text}:${next}`, text };
+  });
+}
+
+function DiscussionStageScreenshotTile({
+  environmentId,
+  attachment,
+  onExpand,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly attachment: Extract<ChatAttachment, { readonly type: "image" }>;
+  readonly onExpand: (preview: ExpandedImagePreview) => void;
+}) {
+  const gt = useGT();
+  const resource = {
+    _tag: "attachment" as const,
+    attachmentId: attachment.id,
+    fileName: attachment.name,
+    mimeType: attachment.mimeType,
+  };
+  const assetUrl = useAssetUrlState(environmentId, resource);
+  const resolvedUrl = assetUrl._tag === "Success" ? assetUrl.url : null;
+
+  return (
+    <button
+      type="button"
+      disabled={resolvedUrl === null}
+      onClick={() => {
+        if (resolvedUrl === null) return;
+        onExpand({
+          images: [
+            {
+              src: resolvedUrl,
+              name: attachment.name,
+              mimeType: attachment.mimeType,
+              actionsSource: {
+                kind: "image",
+                name: attachment.name,
+                src: resolvedUrl,
+                asset: { environmentId, resource },
+              },
+            },
+          ],
+          index: 0,
+        });
+      }}
+      className="group/shot flex min-w-0 cursor-pointer flex-col overflow-hidden rounded-lg border border-border/60 bg-background/70 text-left transition-colors hover:border-border focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default"
+      aria-label={gt`Inspect screenshot ${{ name: attachment.name }}`}
+    >
+      <div className="relative aspect-video w-full overflow-hidden bg-muted/40">
+        {resolvedUrl ? (
+          <AttachmentImage
+            src={resolvedUrl}
+            alt={attachment.name}
+            name={attachment.name}
+            mimeType={attachment.mimeType}
+            className="size-full object-cover transition-transform duration-200 group-hover/shot:scale-[1.02]"
+          />
+        ) : (
+          <div className="flex size-full items-center justify-center text-muted-foreground">
+            <ImageIcon className="size-4" aria-hidden />
+          </div>
+        )}
+      </div>
+      <span className="truncate px-2 py-1 text-2xs text-muted-foreground" dir="auto">
+        {attachment.name}
+      </span>
+    </button>
+  );
+}
+
+function DiscussionStageHandoffCard({
+  rowId,
+  findActive,
+  environmentId,
+  message,
+  turnReviewSnapshot,
+  members,
+  timestamp,
+  onOpenImplementationThread,
+  onExpandImage,
+}: {
+  readonly rowId: string;
+  readonly findActive: boolean;
+  readonly environmentId: EnvironmentId;
+  readonly message: DiscussionMessage;
+  readonly turnReviewSnapshot: DiscussionReviewSnapshot | null;
+  readonly members: DiscussionInput["participants"];
+  readonly timestamp: {
+    readonly dateTime: string;
+    readonly label: string;
+    readonly tooltip: string;
+  } | null;
+  readonly onOpenImplementationThread?: ((threadId: ThreadId) => void) | undefined;
+  readonly onExpandImage: (preview: ExpandedImagePreview) => void;
+}) {
+  const gt = useGT();
+  const reviewTarget = message.reviewTarget;
+  if (!reviewTarget?.stageReviewId) return null;
+  const report = reviewTarget.report;
+  const stageLabel = reviewTarget.stage?.trim() || gt`Stage review`;
+  const branchLabel = reviewTarget.frozenBranch ?? turnReviewSnapshot?.branch ?? null;
+  const shortSha =
+    (reviewTarget.frozenTargetOid ?? turnReviewSnapshot?.targetOid)?.slice(0, 7) ?? null;
+  const refLabel = [branchLabel, shortSha].filter(Boolean).join(" · ") || null;
+  const imageAttachments = (message.materials?.attachments ?? []).filter(
+    (attachment): attachment is Extract<ChatAttachment, { readonly type: "image" }> =>
+      attachment.type === "image",
+  );
+  const reportStatusBadge =
+    report?.status === "ready_for_review"
+      ? { label: gt`Ready for review`, variant: "success" as const }
+      : report?.status === "partial"
+        ? { label: gt`Partial progress`, variant: "warning" as const }
+        : report?.status === "blocked"
+          ? { label: gt`Blocked`, variant: "error" as const }
+          : null;
+
+  return (
+    <section
+      data-timeline-row-id={rowId}
+      data-discussion-stage-handoff={reviewTarget.stageReviewId}
+      data-find-active={findActive ? "true" : undefined}
+      className={cn(
+        "overflow-hidden rounded-xl border border-border/75 bg-card/80 shadow-xs transition-shadow duration-300 data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background",
+        findActive && "ring-2 ring-primary/40 ring-offset-2 ring-offset-background",
+      )}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/50 bg-muted/25 px-3.5 py-2 text-xs">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <GitBranchIcon className="size-3.5 shrink-0 text-info" aria-hidden />
+          <span className="font-medium text-foreground">
+            <T>Stage review</T>
+          </span>
+          <Badge size="sm" variant="secondary" className="max-w-44">
+            <span className="truncate">{stageLabel}</span>
+          </Badge>
+          {reportStatusBadge ? (
+            <Badge size="sm" variant={reportStatusBadge.variant}>
+              {reportStatusBadge.label}
+            </Badge>
+          ) : null}
+          {refLabel ? (
+            <span className="truncate font-mono text-2xs text-muted-foreground">{refLabel}</span>
+          ) : null}
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5 text-muted-foreground">
+          {turnReviewSnapshot ? (
+            <DiscussionReviewSnapshotBadge snapshot={turnReviewSnapshot} members={members} />
+          ) : null}
+          {onOpenImplementationThread ? (
+            <Button
+              size="xs"
+              variant="ghost-muted"
+              onClick={() => onOpenImplementationThread(reviewTarget.threadId)}
+            >
+              <T>Open thread</T>
+              <ArrowRightIcon aria-hidden />
+            </Button>
+          ) : null}
+          {timestamp ? (
+            <SharedTooltipTrigger
+              render={
+                <time
+                  dateTime={timestamp.dateTime}
+                  className="shrink-0 text-xs text-muted-foreground tabular-nums"
+                />
+              }
+              label={timestamp.tooltip}
+              disabled={!timestamp.tooltip}
+            >
+              {timestamp.label}
+            </SharedTooltipTrigger>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="space-y-3 px-3.5 py-3 text-sm" data-thread-find-text="true" dir="auto">
+        {report ? (
+          <>
+            {reviewTarget.focus ? (
+              <p className="rounded-lg border border-border/50 bg-muted/25 px-2.5 py-1.5 text-xs text-muted-foreground">
+                <span className="font-medium text-foreground/85">
+                  <T>Review focus:</T>
+                </span>{" "}
+                {reviewTarget.focus}
+              </p>
+            ) : null}
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              {report.completed.length > 0 ? (
+                <div className="space-y-1">
+                  <h4 className="text-2xs font-medium text-muted-foreground">
+                    <T>Completed</T>
+                  </h4>
+                  <ul className="space-y-1 text-xs leading-relaxed text-foreground/90">
+                    {toKeyedStageReportLines("completed", report.completed).map((entry) => (
+                      <li key={entry.key} className="flex items-start gap-1.5">
+                        <CheckIcon className="mt-0.5 size-3 shrink-0 text-success" aria-hidden />
+                        <span className="min-w-0 wrap-anywhere">{entry.text}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+              {report.verification.length > 0 ? (
+                <div className="space-y-1">
+                  <h4 className="text-2xs font-medium text-muted-foreground">
+                    <T>Verification</T>
+                  </h4>
+                  <ul className="space-y-1 text-xs leading-relaxed text-foreground/90">
+                    {toKeyedStageReportLines("verification", report.verification).map((entry) => (
+                      <li key={entry.key} className="flex items-start gap-1.5">
+                        <CheckCircle2Icon
+                          className="mt-0.5 size-3 shrink-0 text-info"
+                          aria-hidden
+                        />
+                        <span className="min-w-0 wrap-anywhere">{entry.text}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+              {report.deviations && report.deviations.length > 0 ? (
+                <div className="space-y-1">
+                  <h4 className="text-2xs font-medium text-warning">
+                    <T>Deviations</T>
+                  </h4>
+                  <ul className="space-y-1 text-xs leading-relaxed text-foreground/90">
+                    {toKeyedStageReportLines("deviations", report.deviations).map((entry) => (
+                      <li key={entry.key} className="flex items-start gap-1.5">
+                        <AlertTriangleIcon
+                          className="mt-0.5 size-3 shrink-0 text-warning"
+                          aria-hidden
+                        />
+                        <span className="min-w-0 wrap-anywhere">{entry.text}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+              {report.openQuestions && report.openQuestions.length > 0 ? (
+                <div className="space-y-1">
+                  <h4 className="text-2xs font-medium text-info">
+                    <T>Open questions</T>
+                  </h4>
+                  <ul className="space-y-1 text-xs leading-relaxed text-foreground/90">
+                    {toKeyedStageReportLines("openQuestions", report.openQuestions).map((entry) => (
+                      <li key={entry.key} className="flex items-start gap-1.5">
+                        <AlertCircleIcon className="mt-0.5 size-3 shrink-0 text-info" aria-hidden />
+                        <span className="min-w-0 wrap-anywhere">{entry.text}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+            </div>
+          </>
+        ) : (
+          <p className="whitespace-pre-wrap leading-relaxed text-foreground">{message.question}</p>
+        )}
+
+        {imageAttachments.length > 0 ? (
+          <div className="space-y-1.5">
+            <h4 className="text-2xs font-medium text-muted-foreground">
+              <T>Visual verification</T>
+            </h4>
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              {imageAttachments.map((attachment) => (
+                <DiscussionStageScreenshotTile
+                  key={attachment.id}
+                  environmentId={environmentId}
+                  attachment={attachment}
+                  onExpand={onExpandImage}
+                />
+              ))}
+            </div>
+          </div>
+        ) : null}
+      </div>
+
+      <div className="flex items-center justify-between gap-2 border-t border-border/40 bg-muted/15 px-3.5 py-1.5 text-2xs text-muted-foreground">
+        <span>
+          <T>Untrusted implementation report · Frozen snapshot</T>
+        </span>
+      </div>
+    </section>
+  );
+}
+
+function DiscussionStageReviewConfirmationBar({
+  stageReview,
+  summaryMarkdown,
+  busy,
+  onEditRevisions,
+  onAccept,
+  onCancel,
+}: {
+  readonly stageReview: DiscussionStageReviewRecord;
+  readonly summaryMarkdown: string | null;
+  readonly busy: boolean;
+  readonly onEditRevisions?:
+    | ((review: DiscussionStageReviewRecord, summaryMarkdown?: string | null) => void)
+    | undefined;
+  readonly onAccept?: ((review: DiscussionStageReviewRecord) => void) | undefined;
+  readonly onCancel?: ((review: DiscussionStageReviewRecord) => void) | undefined;
+}) {
+  const gt = useGT();
+  if (stageReview.status === "awaiting_confirmation") {
+    return (
+      <div
+        data-discussion-stage-review-confirmation={stageReview.reviewId}
+        className={cn(
+          "flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 shadow-xs",
+          stageReview.stale ? "border-warning/45 bg-warning/8" : "border-border/75 bg-card/90",
+        )}
+      >
+        <div className="flex min-w-0 flex-1 items-start gap-2.5">
+          {stageReview.stale ? (
+            <AlertTriangleIcon className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden />
+          ) : (
+            <CheckCircle2Icon className="mt-0.5 size-4 shrink-0 text-success" aria-hidden />
+          )}
+          <div className="min-w-0 space-y-0.5">
+            <p className="text-xs font-medium text-foreground">
+              {gt`Stage review complete · ${{ stage: stageReview.stage }}`}
+            </p>
+            <p className="text-2xs leading-relaxed text-muted-foreground">
+              {stageReview.stale ? (
+                <T>
+                  New turns ran on the implementation thread after this snapshot was frozen. Check
+                  the latest changes before sending revisions.
+                </T>
+              ) : (
+                <T>
+                  Review the summary above, then edit and send revisions back to implementation or
+                  accept this stage.
+                </T>
+              )}
+            </p>
+          </div>
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          {onEditRevisions ? (
+            <Button
+              size="xs"
+              variant="default"
+              disabled={busy}
+              onClick={() => onEditRevisions(stageReview, summaryMarkdown)}
+            >
+              <PlayIcon aria-hidden />
+              <T>Edit & send revisions…</T>
+            </Button>
+          ) : null}
+          {onAccept ? (
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={busy}
+              onClick={() => onAccept(stageReview)}
+            >
+              <CheckIcon aria-hidden />
+              <T>Accept current result</T>
+            </Button>
+          ) : null}
+          {onCancel ? (
+            <Button
+              size="xs"
+              variant="ghost-muted"
+              disabled={busy}
+              onClick={() => onCancel(stageReview)}
+            >
+              <T>End handoff</T>
+            </Button>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
+  if (stageReview.status === "completed") {
+    return (
+      <div
+        data-discussion-stage-review-settled={stageReview.reviewId}
+        className="flex items-center gap-2 rounded-lg border border-border/50 bg-muted/20 px-3 py-1.5 text-xs text-muted-foreground"
+      >
+        <CheckIcon className="size-3.5 shrink-0 text-success" aria-hidden />
+        <span>
+          {stageReview.resolution === "continued" ? (
+            <T>Revisions sent back to implementation.</T>
+          ) : (
+            <T>Stage result accepted.</T>
+          )}
+        </span>
+      </div>
+    );
+  }
+  if (stageReview.status === "cancelled" || stageReview.status === "failed") {
+    return (
+      <div
+        data-discussion-stage-review-settled={stageReview.reviewId}
+        className="flex items-center gap-2 rounded-lg border border-border/50 bg-muted/20 px-3 py-1.5 text-xs text-muted-foreground"
+      >
+        {stageReview.status === "failed" ? (
+          <AlertTriangleIcon className="size-3.5 shrink-0 text-warning" aria-hidden />
+        ) : (
+          <AlertCircleIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+        )}
+        <span className="min-w-0 truncate">
+          {stageReview.reason ??
+            (stageReview.status === "failed" ? gt`Stage review failed.` : gt`Stage handoff ended.`)}
+        </span>
+      </div>
+    );
+  }
+  return null;
+}
+
 function DiscussionImplementationMilestoneStrip({
   turn,
   items,
@@ -524,6 +956,10 @@ export function DiscussionMessages({
   onImplementTurn,
   onOpenImplementationThread,
   onReviewImplementationThread,
+  mutatingStageReviewId,
+  onEditStageRevisions,
+  onAcceptStageReview,
+  onCancelStageReview,
 }: {
   environmentId: EnvironmentId;
   workspaceRoot?: string | null | undefined;
@@ -579,6 +1015,12 @@ export function DiscussionMessages({
   onImplementTurn?: ((turn: number, summaryMarkdown?: string | null) => void) | undefined;
   onOpenImplementationThread?: ((threadId: ThreadId) => void) | undefined;
   onReviewImplementationThread?: ((item: DiscussionLinkableImplementation) => void) | undefined;
+  mutatingStageReviewId?: string | null | undefined;
+  onEditStageRevisions?:
+    | ((review: DiscussionStageReviewRecord, summaryMarkdown?: string | null) => void)
+    | undefined;
+  onAcceptStageReview?: ((review: DiscussionStageReviewRecord) => void) | undefined;
+  onCancelStageReview?: ((review: DiscussionStageReviewRecord) => void) | undefined;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -1608,16 +2050,43 @@ export function DiscussionMessages({
                     onContinueOpenFloor !== undefined &&
                     summaryInfo.status !== "running";
                   const isPublicTurn = isDiscussionPublicTurn(message, members.length);
+                  const turnReviewSnapshot = resolveDiscussionReviewSnapshot(data.steps, turn);
+                  const turnStageReview =
+                    audience === null ? resolveDiscussionStageReviewByTurn(data.steps, turn) : null;
+                  const hasAwaitingStageConfirmation =
+                    turnStageReview !== null && turnStageReview.status === "awaiting_confirmation";
                   const showImplementFallbackAction =
                     audience === null &&
                     isPublicTurn &&
                     canImplement &&
+                    !hasAwaitingStageConfirmation &&
                     onImplementTurn !== undefined &&
                     !isTurnRunning &&
                     completedReplies.length > 0 &&
                     !hasCompletedSummary &&
                     summaryInfo.status !== "running";
-                  const turnReviewSnapshot = resolveDiscussionReviewSnapshot(data.steps, turn);
+                  const turnSummaryMarkdown = summaryInfo.summary
+                    ? discussionSummaryMarkdown(summaryInfo.summary)
+                    : null;
+                  const stageReviewConfirmationRow =
+                    turnStageReview !== null ? (
+                      <div
+                        className={
+                          message.visibility === "independent"
+                            ? "mx-auto w-full min-w-0 max-w-(--chat-content-max-width)"
+                            : undefined
+                        }
+                      >
+                        <DiscussionStageReviewConfirmationBar
+                          stageReview={turnStageReview}
+                          summaryMarkdown={turnSummaryMarkdown}
+                          busy={mutatingStageReviewId === turnStageReview.reviewId}
+                          onEditRevisions={onEditStageRevisions}
+                          onAccept={onAcceptStageReview}
+                          onCancel={onCancelStageReview}
+                        />
+                      </div>
+                    ) : null;
                   const turnImplementations =
                     audience === null ? (implementationsByTurn?.get(turn) ?? []) : [];
                   const summaryRowId = discussionSummaryStep(turn);
@@ -2175,11 +2644,16 @@ export function DiscussionMessages({
                             audience === null &&
                             isPublicTurn &&
                             canImplement &&
+                            !hasAwaitingStageConfirmation &&
                             onImplementTurn !== undefined
                           }
                           hasContinueTarget={hasContinueTarget}
                           onImplement={
-                            audience === null && isPublicTurn && canImplement && onImplementTurn
+                            audience === null &&
+                            isPublicTurn &&
+                            canImplement &&
+                            !hasAwaitingStageConfirmation &&
+                            onImplementTurn
                               ? (summaryMarkdown) => onImplementTurn(turn, summaryMarkdown)
                               : undefined
                           }
@@ -2516,101 +2990,116 @@ export function DiscussionMessages({
                         </>
                       ) : (
                         <>
-                          <div className="ml-auto w-fit max-w-[85%] space-y-1.5">
-                            <div className="flex flex-wrap items-center justify-end gap-1.5 text-xs text-muted-foreground">
-                              {turnReviewSnapshot ? (
-                                <DiscussionReviewSnapshotBadge
-                                  snapshot={turnReviewSnapshot}
-                                  members={members}
-                                />
-                              ) : null}
-                              {canReply && question ? (
-                                <Button
-                                  size="xs"
-                                  variant="ghost-muted"
-                                  onClick={() => onShare(question)}
-                                >
-                                  <ShareIcon />
-                                  <T>Share</T>
-                                </Button>
-                              ) : null}
-                              {audience === null ? (
-                                <>
-                                  <Icon className="size-3.5" />
-                                  {labels[message.visibility]}
-                                </>
-                              ) : null}
-                              {audience === null && scope ? (
-                                <span className="flex items-center gap-1">
-                                  <LockKeyholeIcon className="size-3" />
-                                  {scope.map((i) => members[i]?.name).join(", ")}
-                                </span>
-                              ) : null}
-                              {message.shareOnly ? (
-                                <T>Share only</T>
-                              ) : message.recipients.length ===
-                                (scope?.length ?? turnFullAudience.length) ? null : (
-                                <span className="inline-flex flex-wrap items-center gap-1">
-                                  <span aria-hidden="true">·</span>
-                                  {message.recipients
-                                    .filter((i) => Boolean(members[i]?.name))
-                                    .map((i, idx) => (
-                                      <span
-                                        key={`${i}:${members[i]!.name}`}
-                                        className="inline-flex items-center"
-                                      >
-                                        {idx > 0 ? (
-                                          <span className="mr-1 text-muted-foreground">,</span>
-                                        ) : null}
-                                        <span
-                                          className={cn(
-                                            "font-medium",
-                                            discussionMemberMentionTextClass(i),
-                                          )}
-                                        >
-                                          @{members[i]!.name}
-                                        </span>
-                                      </span>
-                                    ))}
-                                </span>
-                              )}
-                              {message.automatic
-                                ? " · " + (message.followUps ? gt`Open floor` : gt`Auto follow-up`)
-                                : null}
-                              {turnTs ? (
-                                <>
-                                  {audience === null ||
-                                  message.shareOnly ||
-                                  message.recipients.length !==
-                                    (scope?.length ?? turnFullAudience.length) ||
-                                  message.automatic ? (
-                                    <span aria-hidden="true">·</span>
-                                  ) : null}
-                                  <SharedTooltipTrigger
-                                    render={
-                                      <time
-                                        dateTime={turnTs.dateTime}
-                                        className="shrink-0 text-xs text-muted-foreground tabular-nums"
-                                      />
-                                    }
-                                    label={turnTs.tooltip}
-                                    disabled={!turnTs.tooltip}
-                                  >
-                                    {turnTs.label}
-                                  </SharedTooltipTrigger>
-                                </>
-                              ) : null}
-                            </div>
-                            <DiscussionUserBubble
+                          {message.reviewTarget?.stageReviewId ? (
+                            <DiscussionStageHandoffCard
                               rowId={questionRowId}
                               findActive={isQuestionFindActive}
+                              environmentId={environmentId}
                               message={message}
-                              text={question?.text ?? message.question}
-                              byId={byId}
-                              quotes={quotes}
+                              turnReviewSnapshot={turnReviewSnapshot}
                               members={members}
+                              timestamp={turnTs}
+                              onOpenImplementationThread={onOpenImplementationThread}
+                              onExpandImage={setExpandedImage}
                             />
-                          </div>
+                          ) : (
+                            <div className="ml-auto w-fit max-w-[85%] space-y-1.5">
+                              <div className="flex flex-wrap items-center justify-end gap-1.5 text-xs text-muted-foreground">
+                                {turnReviewSnapshot ? (
+                                  <DiscussionReviewSnapshotBadge
+                                    snapshot={turnReviewSnapshot}
+                                    members={members}
+                                  />
+                                ) : null}
+                                {canReply && question ? (
+                                  <Button
+                                    size="xs"
+                                    variant="ghost-muted"
+                                    onClick={() => onShare(question)}
+                                  >
+                                    <ShareIcon />
+                                    <T>Share</T>
+                                  </Button>
+                                ) : null}
+                                {audience === null ? (
+                                  <>
+                                    <Icon className="size-3.5" />
+                                    {labels[message.visibility]}
+                                  </>
+                                ) : null}
+                                {audience === null && scope ? (
+                                  <span className="flex items-center gap-1">
+                                    <LockKeyholeIcon className="size-3" />
+                                    {scope.map((i) => members[i]?.name).join(", ")}
+                                  </span>
+                                ) : null}
+                                {message.shareOnly ? (
+                                  <T>Share only</T>
+                                ) : message.recipients.length ===
+                                  (scope?.length ?? turnFullAudience.length) ? null : (
+                                  <span className="inline-flex flex-wrap items-center gap-1">
+                                    <span aria-hidden="true">·</span>
+                                    {message.recipients
+                                      .filter((i) => Boolean(members[i]?.name))
+                                      .map((i, idx) => (
+                                        <span
+                                          key={`${i}:${members[i]!.name}`}
+                                          className="inline-flex items-center"
+                                        >
+                                          {idx > 0 ? (
+                                            <span className="mr-1 text-muted-foreground">,</span>
+                                          ) : null}
+                                          <span
+                                            className={cn(
+                                              "font-medium",
+                                              discussionMemberMentionTextClass(i),
+                                            )}
+                                          >
+                                            @{members[i]!.name}
+                                          </span>
+                                        </span>
+                                      ))}
+                                  </span>
+                                )}
+                                {message.automatic
+                                  ? " · " +
+                                    (message.followUps ? gt`Open floor` : gt`Auto follow-up`)
+                                  : null}
+                                {turnTs ? (
+                                  <>
+                                    {audience === null ||
+                                    message.shareOnly ||
+                                    message.recipients.length !==
+                                      (scope?.length ?? turnFullAudience.length) ||
+                                    message.automatic ? (
+                                      <span aria-hidden="true">·</span>
+                                    ) : null}
+                                    <SharedTooltipTrigger
+                                      render={
+                                        <time
+                                          dateTime={turnTs.dateTime}
+                                          className="shrink-0 text-xs text-muted-foreground tabular-nums"
+                                        />
+                                      }
+                                      label={turnTs.tooltip}
+                                      disabled={!turnTs.tooltip}
+                                    >
+                                      {turnTs.label}
+                                    </SharedTooltipTrigger>
+                                  </>
+                                ) : null}
+                              </div>
+                              <DiscussionUserBubble
+                                rowId={questionRowId}
+                                findActive={isQuestionFindActive}
+                                message={message}
+                                text={question?.text ?? message.question}
+                                byId={byId}
+                                quotes={quotes}
+                                members={members}
+                              />
+                            </div>
+                          )}
                           {hasCollapsibleProcess && !isProcessExpanded ? (
                             <>
                               <button
@@ -2672,6 +3161,7 @@ export function DiscussionMessages({
                               </button>
                               {summaryCard}
                               {wrapUpRow}
+                              {stageReviewConfirmationRow}
                               {implementationMilestoneRow}
                             </>
                           ) : hasCollapsibleProcess ? (
@@ -2724,6 +3214,7 @@ export function DiscussionMessages({
                               {renderedReplies}
                               {summaryCard}
                               {wrapUpRow}
+                              {stageReviewConfirmationRow}
                               {implementationMilestoneRow}
                             </div>
                           ) : (
@@ -2731,6 +3222,7 @@ export function DiscussionMessages({
                               {renderedReplies}
                               {summaryCard}
                               {wrapUpRow}
+                              {stageReviewConfirmationRow}
                               {implementationMilestoneRow}
                             </>
                           )}

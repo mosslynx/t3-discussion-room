@@ -6,6 +6,8 @@ import {
   discussionTimeline,
   findDiscussionSourcesFromMessages,
   resolveDiscussionPublicTitle,
+  resolveDiscussionStageReviewForThread,
+  resolveStageReviewReplyProgress,
 } from "@t3tools/client-runtime/discussion";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
@@ -32,7 +34,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { MessagesSquareIcon, WifiOffIcon } from "lucide-react";
+import { AlertTriangleIcon, MessagesSquareIcon, WifiOffIcon } from "lucide-react";
 import type { NewThreadHandler } from "../../hooks/useHandleNewThread";
 import { openProjectDiscussion } from "../sidebar/discussionNavigation";
 import { stackedThreadToast, toastManager } from "../ui/toast";
@@ -49,7 +51,9 @@ import { useWorkflowEnvironmentIds } from "../workflows/useWorkflowEnvironmentId
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
 import { collectDiscussionPublicTurns } from "./discussion.logic";
 import {
+  cancelDiscussionStageReview,
   readRememberedDiscussionImplementationSource,
+  stageDiscussionAudience,
   stageDiscussionReviewAndOpen,
   useDiscussionWorkflowRunDetails,
   type RememberedDiscussionImplementationSource,
@@ -218,6 +222,32 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
       : EMPTY_FALSE_ATOM,
   );
   const [stagingDiscussionReview, setStagingDiscussionReview] = useState(false);
+  const [cancellingStageReview, setCancellingStageReview] = useState(false);
+  const threadStageReview =
+    resolvedDiscussionBackLink?.detail && discussionBackLink
+      ? resolveDiscussionStageReviewForThread(
+          resolvedDiscussionBackLink.detail.steps,
+          discussionBackLink.thread.id,
+        )
+      : null;
+  const threadStageReviewMemberCount =
+    resolvedDiscussionBackLink?.detail?.discussion !== undefined
+      ? resolveDiscussionRoster(
+          resolvedDiscussionBackLink.detail.discussion.participants,
+          resolvedDiscussionBackLink.detail.steps,
+        ).activeMembers.length
+      : 0;
+  const threadStageReviewProgress =
+    threadStageReview?.status === "reviewing" &&
+    threadStageReview.reviewTurn !== undefined &&
+    resolvedDiscussionBackLink?.detail !== null &&
+    resolvedDiscussionBackLink?.detail !== undefined
+      ? resolveStageReviewReplyProgress(
+          resolvedDiscussionBackLink.detail.steps,
+          threadStageReview.reviewTurn,
+          threadStageReviewMemberCount,
+        )
+      : null;
   const discussionIsEnded =
     resolvedDiscussionBackLink?.detail !== null &&
     resolvedDiscussionBackLink?.detail !== undefined &&
@@ -259,6 +289,39 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
     });
   };
   const handleOpenSourceDiscussionStable = useStableCallback(handleOpenSourceDiscussion);
+
+  const handleOpenStageReviewInDiscussion = async () => {
+    if (!resolvedDiscussionBackLink || !discussionBackLink) return;
+    if (threadStageReview?.reviewTurn !== undefined) {
+      stageDiscussionAudience({
+        environmentId: resolvedDiscussionBackLink.environmentId,
+        runId: resolvedDiscussionBackLink.runId,
+        audience: null,
+        jumpTarget: {
+          kind: "turn",
+          turn: threadStageReview.reviewTurn,
+          audience: null,
+          rowId: `message-${threadStageReview.reviewTurn}`,
+        },
+      });
+    }
+    await handleOpenSourceDiscussion();
+  };
+  const handleOpenStageReviewInDiscussionStable = useStableCallback(
+    handleOpenStageReviewInDiscussion,
+  );
+
+  const handleCancelStageReview = async () => {
+    if (!resolvedDiscussionBackLink || !threadStageReview || cancellingStageReview) return;
+    setCancellingStageReview(true);
+    await cancelDiscussionStageReview({
+      environmentId: resolvedDiscussionBackLink.environmentId,
+      runId: resolvedDiscussionBackLink.runId,
+      reviewId: threadStageReview.reviewId,
+    });
+    setCancellingStageReview(false);
+  };
+  const handleCancelStageReviewStable = useStableCallback(handleCancelStageReview);
 
   const handleReviewInDiscussion = async () => {
     if (!resolvedDiscussionBackLink || !discussionBackLink || stagingDiscussionReview) return;
@@ -504,37 +567,162 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
       sourceDiscussionTitle !== null
     ) {
       const canReviewNow = !discussionIsEnded || canUpdateSourceDiscussion;
-      items.push({
-        id: `discussion-source:${resolvedDiscussionBackLink.environmentId}:${resolvedDiscussionBackLink.runId}:${discussionBackLink.thread.id}`,
-        variant: "default",
-        group: "attention",
-        icon: <MessagesSquareIcon />,
-        title: discussionBackLink.isWorking
-          ? gt`From: ${{ title: sourceDiscussionTitle }}`
-          : gt({ context: "implementation thread ready for review" })`Ready`,
-        ...(!discussionBackLink.isWorking ? { description: sourceDiscussionTitle } : {}),
-        actions: (
-          <>
-            {canReviewNow ? (
+      const stageStatus = threadStageReview?.status ?? null;
+      const showFailedStageReview =
+        stageStatus === "failed" &&
+        !discussionBackLink.isWorking &&
+        (threadStageReview?.implementationRunId === undefined ||
+          discussionBackLink.thread.latestRun?.runId === threadStageReview.implementationRunId);
+
+      if (threadStageReview && stageStatus === "armed") {
+        items.push({
+          id: `discussion-source:${resolvedDiscussionBackLink.environmentId}:${resolvedDiscussionBackLink.runId}:${discussionBackLink.thread.id}`,
+          variant: "info",
+          group: "attention",
+          icon: <MessagesSquareIcon />,
+          title: gt`Auto-review armed · ${{ stage: threadStageReview.stage }}`,
+          description: gt`Will send a frozen snapshot to ${{ title: sourceDiscussionTitle }} when this run finishes.`,
+          actions: (
+            <>
+              {canUpdateSourceDiscussion ? (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={cancellingStageReview}
+                  onClick={() => void handleCancelStageReviewStable()}
+                >
+                  <T>Cancel auto-review</T>
+                </Button>
+              ) : null}
               <Button
                 size="xs"
-                variant={discussionBackLink.isWorking ? "outline" : "default"}
-                disabled={stagingDiscussionReview || !canUpdateSourceDiscussion}
-                onClick={() => void handleReviewInDiscussionStable()}
+                variant="ghost"
+                onClick={() => void handleOpenSourceDiscussionStable()}
               >
-                {discussionIsEnded ? <T>Reopen & review</T> : <T>Review in discussion</T>}
+                <T context="verb, opens the source discussion">Open</T>
               </Button>
-            ) : null}
+            </>
+          ),
+        });
+      } else if (threadStageReview && stageStatus === "reviewing") {
+        const progressLabel =
+          threadStageReviewProgress && threadStageReviewProgress.total > 0
+            ? gt`Discussion reviewing · ${{ stage: threadStageReview.stage }} (${{
+                replied: threadStageReviewProgress.replied,
+              }}/${{ total: threadStageReviewProgress.total }})`
+            : gt`Discussion reviewing · ${{ stage: threadStageReview.stage }}`;
+        items.push({
+          id: `discussion-source:${resolvedDiscussionBackLink.environmentId}:${resolvedDiscussionBackLink.runId}:${discussionBackLink.thread.id}`,
+          variant: "info",
+          group: "attention",
+          icon: <MessagesSquareIcon />,
+          title: progressLabel,
+          description: sourceDiscussionTitle,
+          actions: (
+            <>
+              <Button
+                size="xs"
+                variant="default"
+                onClick={() => void handleOpenStageReviewInDiscussionStable()}
+              >
+                <T>Open discussion</T>
+              </Button>
+              {canUpdateSourceDiscussion ? (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={cancellingStageReview}
+                  onClick={() => void handleCancelStageReviewStable()}
+                >
+                  <T>Cancel</T>
+                </Button>
+              ) : null}
+            </>
+          ),
+        });
+      } else if (threadStageReview && stageStatus === "awaiting_confirmation") {
+        items.push({
+          id: `discussion-source:${resolvedDiscussionBackLink.environmentId}:${resolvedDiscussionBackLink.runId}:${discussionBackLink.thread.id}`,
+          variant: threadStageReview.stale ? "warning" : "default",
+          group: "attention",
+          icon: threadStageReview.stale ? <AlertTriangleIcon /> : <MessagesSquareIcon />,
+          title: gt`Stage review ready · ${{ stage: threadStageReview.stage }}`,
+          description: threadStageReview.stale
+            ? gt`New turns ran after this review snapshot was captured · ${{ title: sourceDiscussionTitle }}`
+            : sourceDiscussionTitle,
+          actions: (
             <Button
               size="xs"
-              variant="ghost"
-              onClick={() => void handleOpenSourceDiscussionStable()}
+              variant="default"
+              onClick={() => void handleOpenStageReviewInDiscussionStable()}
             >
-              <T context="verb, opens the source discussion">Open</T>
+              <T>View review</T>
             </Button>
-          </>
-        ),
-      });
+          ),
+        });
+      } else if (threadStageReview && showFailedStageReview) {
+        items.push({
+          id: `discussion-source:${resolvedDiscussionBackLink.environmentId}:${resolvedDiscussionBackLink.runId}:${discussionBackLink.thread.id}`,
+          variant: "warning",
+          group: "attention",
+          icon: <AlertTriangleIcon />,
+          title: gt`Auto-review skipped · ${{ stage: threadStageReview.stage }}`,
+          description: threadStageReview.reason ?? sourceDiscussionTitle,
+          actions: (
+            <>
+              {canReviewNow ? (
+                <Button
+                  size="xs"
+                  variant="default"
+                  disabled={stagingDiscussionReview || !canUpdateSourceDiscussion}
+                  onClick={() => void handleReviewInDiscussionStable()}
+                >
+                  {discussionIsEnded ? <T>Reopen & review</T> : <T>Review in discussion</T>}
+                </Button>
+              ) : null}
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => void handleOpenSourceDiscussionStable()}
+              >
+                <T context="verb, opens the source discussion">Open</T>
+              </Button>
+            </>
+          ),
+        });
+      } else {
+        items.push({
+          id: `discussion-source:${resolvedDiscussionBackLink.environmentId}:${resolvedDiscussionBackLink.runId}:${discussionBackLink.thread.id}`,
+          variant: "default",
+          group: "attention",
+          icon: <MessagesSquareIcon />,
+          title: discussionBackLink.isWorking
+            ? gt`From: ${{ title: sourceDiscussionTitle }}`
+            : gt({ context: "implementation thread ready for review" })`Ready`,
+          ...(!discussionBackLink.isWorking ? { description: sourceDiscussionTitle } : {}),
+          actions: (
+            <>
+              {canReviewNow ? (
+                <Button
+                  size="xs"
+                  variant={discussionBackLink.isWorking ? "outline" : "default"}
+                  disabled={stagingDiscussionReview || !canUpdateSourceDiscussion}
+                  onClick={() => void handleReviewInDiscussionStable()}
+                >
+                  {discussionIsEnded ? <T>Reopen & review</T> : <T>Review in discussion</T>}
+                </Button>
+              ) : null}
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => void handleOpenSourceDiscussionStable()}
+              >
+                <T context="verb, opens the source discussion">Open</T>
+              </Button>
+            </>
+          ),
+        });
+      }
     }
     return items;
   })() as ComposerBannerStackItem[];

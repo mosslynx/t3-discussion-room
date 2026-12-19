@@ -2,25 +2,35 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
-import { ThreadId } from "./baseSchemas.ts";
+import { ThreadId, RunId } from "./baseSchemas.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 import {
+  DISCUSSION_STAGE_REPORT_OUTPUT_SCHEMA,
   DiscussionAction,
   DiscussionImplementationInheritanceMode,
   DiscussionImplementationLink,
   DiscussionInput,
   DiscussionMessage,
   DiscussionReviewSnapshot,
+  DiscussionStageReport,
+  DiscussionStageReviewRecord,
   MAX_DISCUSSION_FOLLOW_UPS,
   MIN_DISCUSSION_FOLLOW_UPS,
   WorkflowStartDiscussionImplementationInput,
   WorkflowStartDiscussionImplementationResult,
   discussionImplStep,
   discussionReviewStep,
+  discussionStageReviewStep,
+  isDiscussionStageReviewActive,
   nextDiscussionImplementationSeq,
+  nextDiscussionStageReviewSeq,
+  resolveActiveDiscussionStageReview,
   resolveDiscussionImplementationThreads,
   resolveDiscussionImplementations,
   resolveDiscussionReviewSnapshot,
+  resolveDiscussionStageReviewByTurn,
+  resolveDiscussionStageReviewForThread,
+  resolveDiscussionStageReviews,
 } from "./workflow.ts";
 
 const decodeAction = Schema.decodeSync(DiscussionAction);
@@ -315,5 +325,128 @@ describe("discussion implementation & review workflow contracts", () => {
     for (const invalid of [0, -1, 51]) {
       expect(Option.isNone(decodeMessageOption({ ...baseMessage, followUps: invalid }))).toBe(true);
     }
+  });
+
+  it("decodes stage review contracts, actions, and step resolvers", () => {
+    const decodeReportOption = Schema.decodeUnknownOption(DiscussionStageReport);
+    const decodeRecord = Schema.decodeSync(DiscussionStageReviewRecord);
+    const decodeStartInput = Schema.decodeSync(WorkflowStartDiscussionImplementationInput);
+    const decodeStartResult = Schema.decodeSync(WorkflowStartDiscussionImplementationResult);
+
+    expect(DISCUSSION_STAGE_REPORT_OUTPUT_SCHEMA.type).toBe("object");
+    expect(
+      Option.isSome(
+        decodeReportOption({
+          stage: "Phase 1",
+          status: "ready_for_review",
+          completed: ["Implemented stage handoff card"],
+          verification: ["vp run check passed"],
+          deviations: ["Skipped legacy endpoint"],
+          openQuestions: ["Should follow-ups default to 2?"],
+          screenshots: ["/tmp/stage-1.png"],
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      Option.isNone(
+        decodeReportOption({
+          stage: "Phase 1",
+          status: "unknown_status",
+          completed: [],
+          verification: [],
+        }),
+      ),
+    ).toBe(true);
+
+    const cancelAction = decodeAction({
+      runId: "run-1",
+      turn: 0,
+      action: { _tag: "cancelStageReview", reviewId: "stage-review:abc" },
+    });
+    expect(cancelAction.action).toEqual({
+      _tag: "cancelStageReview",
+      reviewId: "stage-review:abc",
+    });
+
+    const resolveAction = decodeAction({
+      runId: "run-1",
+      turn: 0,
+      action: { _tag: "resolveStageReview", reviewId: "stage-review:abc", resolution: "accepted" },
+    });
+    expect(resolveAction.action).toEqual({
+      _tag: "resolveStageReview",
+      reviewId: "stage-review:abc",
+      resolution: "accepted",
+    });
+
+    const startInput = decodeStartInput({
+      idempotencyKey: "impl-stage-1",
+      runId: "run-disc-1",
+      turn: 2,
+      titleSeed: "Phase 1",
+      text: "Implement phase 1",
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-5.4",
+      },
+      runtimeMode: "full-access",
+      workspace: "worktree",
+      continueThreadId: "thread-impl-1",
+      stageReview: {
+        stage: "Phase 1",
+        focus: "Check visual layout",
+        followUps: 2,
+      },
+      resolveStageReviewId: "stage-review:prev",
+    });
+    expect(startInput.continueThreadId).toBe(ThreadId.make("thread-impl-1"));
+    expect(startInput.stageReview).toEqual({
+      stage: "Phase 1",
+      focus: "Check visual layout",
+      followUps: 2,
+    });
+    expect(startInput.resolveStageReviewId).toBe("stage-review:prev");
+
+    const startResult = decodeStartResult({
+      threadId: "thread-impl-1",
+      inheritanceMode: "fresh",
+      implementationRunId: "run-impl-1",
+      stageReviewId: "stage-review:abc",
+    });
+    expect(startResult.implementationRunId).toBe(RunId.make("run-impl-1"));
+    expect(startResult.stageReviewId).toBe("stage-review:abc");
+
+    const t1 = ThreadId.make("thread-impl-1");
+    const armed = decodeRecord({
+      reviewId: "stage-review:1",
+      threadId: t1,
+      implementationRunId: "run-impl-1",
+      stage: "Phase 1",
+      followUps: 2,
+      discussionExecutionId: "exec-1",
+      status: "armed",
+      createdAt: "2026-06-01T10:00:00.000Z",
+      updatedAt: "2026-06-01T10:00:00.000Z",
+    });
+    const awaiting = decodeRecord({
+      ...armed,
+      status: "awaiting_confirmation",
+      reviewTurn: 3,
+      snapshotOid: "a".repeat(40),
+      stale: false,
+      updatedAt: "2026-06-01T10:05:00.000Z",
+    });
+    const steps = [
+      { name: discussionStageReviewStep(1), status: "completed", result: awaiting },
+      { name: discussionStageReviewStep(0), status: "completed", result: armed },
+      { name: discussionStageReviewStep(2), status: "failed", result: { bad: true } },
+    ];
+    expect(nextDiscussionStageReviewSeq(steps)).toBe(3);
+    expect(resolveDiscussionStageReviews(steps)).toEqual([awaiting]);
+    expect(isDiscussionStageReviewActive(awaiting)).toBe(true);
+    expect(resolveActiveDiscussionStageReview(steps)).toEqual(awaiting);
+    expect(resolveDiscussionStageReviewByTurn(steps, 3)).toEqual(awaiting);
+    expect(resolveDiscussionStageReviewByTurn(steps, 2)).toBeNull();
+    expect(resolveDiscussionStageReviewForThread(steps, t1)).toEqual(awaiting);
   });
 });

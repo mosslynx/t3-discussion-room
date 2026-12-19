@@ -336,6 +336,7 @@ export class WorkflowStore extends Context.Service<
       executionId: string,
     ) => Effect.Effect<void>;
     readonly discussionExecutionId: (runId: string) => Effect.Effect<string>;
+    readonly activeStageReviewDiscussionRunIds: Effect.Effect<ReadonlyArray<string>>;
     readonly deleteDiscussion: (runId: string) => Effect.Effect<void>;
     /** What the run is about from now on, in place of anything it said before. */
     readonly runSubject: (runId: string, subject: ReferenceInput) => Effect.Effect<void>;
@@ -1247,6 +1248,17 @@ export const make = Effect.gen(function* () {
         SELECT name FROM workflow_marks WHERE run_id = ${runId} AND name GLOB ${DISCUSSION_REOPEN + "*"}
       `.pipe(Effect.orDie);
       return mark ? mark.name.slice(DISCUSSION_REOPEN.length) : runId;
+    }),
+    activeStageReviewDiscussionRunIds: Effect.gen(function* () {
+      const rows = yield* sql<{ run_id: string }>`
+        SELECT DISTINCT r.run_id
+        FROM workflow_runs r
+        INNER JOIN workflow_steps s ON s.run_id = r.run_id
+        WHERE r.workflow = ${DISCUSSION_WORKFLOW}
+          AND r.ended_at IS NULL
+          AND s.name GLOB 'stage-review-*'
+      `.pipe(Effect.orDie);
+      return rows.map((row) => row.run_id);
     }),
     reopenDiscussion: Effect.fn("WorkflowStore.reopenDiscussion")(
       function* (runId, nextTurn, executionId) {

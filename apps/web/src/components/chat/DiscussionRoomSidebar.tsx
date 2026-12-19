@@ -8,8 +8,10 @@ import {
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import {
   AuthOrchestrationOperateScope,
+  resolveDiscussionStageReviewForThread,
   resolveEnvironmentMachineKind,
   type DiscussionInput,
+  type DiscussionStageReviewRecord,
   type EditorId,
   type EnvironmentId,
   type ModelSelection,
@@ -396,6 +398,7 @@ function AddMemberAction({
 function DiscussionImplementationRow({
   environmentId,
   item,
+  stageReview,
   isActiveImplementation,
   isEnded,
   canUpdateDiscussion,
@@ -408,6 +411,7 @@ function DiscussionImplementationRow({
 }: {
   readonly environmentId: EnvironmentId;
   readonly item: DiscussionLinkableImplementation;
+  readonly stageReview: DiscussionStageReviewRecord | null;
   readonly isActiveImplementation: boolean;
   readonly isEnded: boolean | undefined;
   readonly canUpdateDiscussion: boolean;
@@ -460,9 +464,29 @@ function DiscussionImplementationRow({
             context: "discussion implementation inheritance badge",
           })`Summary`
         : null;
+  const stageReviewBadge =
+    stageReview?.status === "armed"
+      ? {
+          label: gt({ context: "sidebar badge for armed stage review" })`Auto-review`,
+          tone: "bg-info/12 text-info",
+        }
+      : stageReview?.status === "reviewing"
+        ? {
+            label: gt({ context: "sidebar badge for running stage review" })`Reviewing…`,
+            tone: "bg-info/15 text-info",
+          }
+        : stageReview?.status === "awaiting_confirmation"
+          ? {
+              label: gt({ context: "sidebar badge for completed stage review" })`Review ready`,
+              tone: "bg-success/15 text-success",
+            }
+          : null;
   const canOpen = item.status !== "unavailable" && onOpenImplementationThread !== undefined;
+  const hasAutoReviewInFlight =
+    stageReview?.status === "armed" || stageReview?.status === "reviewing";
   const canReview =
     item.canReview &&
+    !hasAutoReviewInFlight &&
     item.status !== "unavailable" &&
     onReviewImplementationThread !== undefined &&
     (isEnded !== true || canUpdateDiscussion);
@@ -496,11 +520,23 @@ function DiscussionImplementationRow({
             aria-hidden="true"
           />
           <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
-            <span
-              className="w-full min-w-0 truncate font-medium leading-4 text-foreground/85"
-              dir="auto"
-            >
-              {label}
+            <span className="flex w-full min-w-0 items-center gap-1.5">
+              <span
+                className="min-w-0 truncate font-medium leading-4 text-foreground/85"
+                dir="auto"
+              >
+                {label}
+              </span>
+              {stageReviewBadge ? (
+                <span
+                  className={cn(
+                    "shrink-0 rounded px-1 py-px text-3xs font-medium leading-3.5",
+                    stageReviewBadge.tone,
+                  )}
+                >
+                  {stageReviewBadge.label}
+                </span>
+              ) : null}
             </span>
             <span className="flex w-full min-w-0 items-center gap-1 text-2xs font-normal leading-3.5 text-muted-foreground">
               <span className="min-w-0 truncate">{subtitle}</span>
@@ -2093,6 +2129,14 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                           key={item.link.threadId}
                           environmentId={props.environmentId}
                           item={item}
+                          stageReview={
+                            props.steps
+                              ? resolveDiscussionStageReviewForThread(
+                                  props.steps,
+                                  item.link.threadId,
+                                )
+                              : null
+                          }
                           isActiveImplementation={
                             props.activeImplementationThreadId === item.link.threadId
                           }

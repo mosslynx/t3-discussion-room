@@ -5,6 +5,7 @@ import * as Schema from "effect/Schema";
 import {
   DISCUSSION_FOLLOW_UPS,
   DISCUSSION_PASS,
+  DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
   DISCUSSION_WORKFLOW,
   DiscussionMessage,
   DiscussionRoundSummary,
@@ -21,15 +22,25 @@ import {
   discussionSummaryStep,
   isDiscussionArchived,
   isDiscussionPinned,
+  isDiscussionStageReviewActive,
+  resolveActiveDiscussionStageReview,
   resolveDiscussionImplementationThreads,
   resolveDiscussionImplementations,
   resolveDiscussionRoster,
+  resolveDiscussionStageReviewByTurn,
+  resolveDiscussionStageReviewForThread,
+  resolveDiscussionStageReviews,
   type ComposerContextRecord,
   type ContextMenuItem,
   type DiscussionContextRecord,
   type DiscussionImplementationLink,
   type DiscussionInput,
   type DiscussionReviewTarget,
+  type DiscussionStageReport,
+  type DiscussionStageReviewRecord,
+  type DiscussionStageReviewRequest,
+  type DiscussionStageReviewResolution,
+  type DiscussionStageReviewStatus,
   type ModelSelection,
   type OrchestrationMessageContext,
   type ProviderDriverKind,
@@ -2772,6 +2783,7 @@ export interface DiscussionOutlineTurn {
   readonly visibility: DiscussionMessage["visibility"];
   readonly automatic: boolean;
   readonly title: string;
+  readonly stageReviewStage?: string | null | undefined;
   readonly rowId: string;
   readonly replies: ReadonlyArray<DiscussionOutlineReply>;
   readonly summary: DiscussionOutlineSummary | null;
@@ -2842,6 +2854,9 @@ export function discussionOutlineTurns(
       visibility: message.visibility,
       automatic: message.automatic,
       title: discussionOutlineTurnTitle(message.question, 36, participants),
+      ...(message.reviewTarget?.stageReviewId
+        ? { stageReviewStage: message.reviewTarget.stage?.trim() || null }
+        : {}),
       rowId: discussionMessageStep(turn),
       replies: outlineReplies,
       summary,
@@ -5919,4 +5934,56 @@ export function findDiscussionSourceFromMessages(
   }>,
 ): DiscussionSourceFromMessages | null {
   return findDiscussionSourcesFromMessages(messages)[0] ?? null;
+}
+
+export {
+  DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
+  isDiscussionStageReviewActive,
+  resolveActiveDiscussionStageReview,
+  resolveDiscussionStageReviewByTurn,
+  resolveDiscussionStageReviewForThread,
+  resolveDiscussionStageReviews,
+  type DiscussionStageReport,
+  type DiscussionStageReviewRecord,
+  type DiscussionStageReviewRequest,
+  type DiscussionStageReviewResolution,
+  type DiscussionStageReviewStatus,
+};
+
+export interface StageReviewReplyProgress {
+  readonly replied: number;
+  readonly total: number;
+  readonly summarized: boolean;
+}
+
+const decodeStageReviewDiscussionMessage = Schema.decodeUnknownOption(DiscussionMessage);
+
+export function resolveStageReviewReplyProgress(
+  steps: ReadonlyArray<Pick<WorkflowStep, "name" | "status" | "result">>,
+  reviewTurn: number,
+  fallbackMemberCount: number,
+): StageReviewReplyProgress {
+  const messageStep = steps.find(
+    (step) => step.name === discussionMessageStep(reviewTurn) && step.status === "completed",
+  );
+  const decodedMessage =
+    messageStep?.result !== undefined && messageStep.result !== null
+      ? Option.getOrNull(decodeStageReviewDiscussionMessage(messageStep.result))
+      : null;
+  const total = decodedMessage?.recipients.length ?? Math.max(0, fallbackMemberCount);
+  const repliedMembers = new Set<number>();
+  const prefix = `reply-${reviewTurn}-0-`;
+  for (const step of steps) {
+    if (step.status !== "completed" || !step.name.startsWith(prefix)) continue;
+    const member = Number(step.name.slice(prefix.length));
+    if (Number.isInteger(member)) repliedMembers.add(member);
+  }
+  const summarized = steps.some(
+    (step) => step.name === discussionSummaryStep(reviewTurn) && step.status === "completed",
+  );
+  return {
+    replied: repliedMembers.size,
+    total,
+    summarized,
+  };
 }

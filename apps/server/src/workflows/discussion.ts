@@ -316,6 +316,9 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
   const sources = new Map<string, Spoken>();
   const resources = new Map<Spoken, DiscussionMaterials>();
   const scopeBaseRef = new Map<string, string>();
+  // Isolate incremental diff baselines by `(scope, implementationThreadId)` so alternating
+  // reviews across multiple implementation threads never compare thread B against thread A.
+  const reviewBaselineKey = (turnScope: string, threadId: string) => `${turnScope}\0${threadId}`;
   const scopePreviousReviewOid = new Map<string, string>();
   let message = first;
   for (let turn = 0; ; turn++) {
@@ -347,7 +350,11 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
     }
     const quoted = selections.map((id) => sources.get(id)!);
     // Share only the explicitly selected text. Quoted history never follows a second share.
-    const source = { author: "user", text: question };
+    // Automated stage reviews originate from the server handoff, never impersonating user input.
+    const source = {
+      author: message.reviewTarget?.stageReviewId !== undefined ? "system" : "user",
+      text: question,
+    };
     sources.set(messageName, source);
     // A share into an independent round does not grant access to it in a later private chat.
     const post = {
@@ -362,7 +369,11 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
     if (postMaterials) resources.set(post, postMaterials);
     if (!isolated) history.push({ scope, entry: post });
     let speakers = message.recipients.filter((member) => turnMembers[member] !== undefined);
-    const turnPreviousReviewOid = isolated ? null : (scopePreviousReviewOid.get(scope) ?? null);
+    const turnPreviousReviewOid =
+      isolated || message.reviewTarget === undefined
+        ? null
+        : (scopePreviousReviewOid.get(reviewBaselineKey(scope, message.reviewTarget.threadId)) ??
+          null);
     let preparedReview: PreparedDiscussionReviewPayload | null = null;
     if (turn < replayUntil) {
       const savedStep = recorded.get(discussionReviewStep(turn));
@@ -381,7 +392,10 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
       if (savedSnapshot !== null) {
         if (!isolated && savedSnapshot.targetOid !== null) {
           scopeBaseRef.set(scope, savedSnapshot.targetOid);
-          scopePreviousReviewOid.set(scope, savedSnapshot.targetOid);
+          scopePreviousReviewOid.set(
+            reviewBaselineKey(scope, savedSnapshot.threadId),
+            savedSnapshot.targetOid,
+          );
         }
         if (!isolated) {
           history.push({
@@ -421,6 +435,7 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
               discussionProject: project,
               previousReviewOid: turnPreviousReviewOid,
               snapshot: alreadyRecorded,
+              reviewTarget,
               recipients: reviewRecipients,
             });
             return {
@@ -479,7 +494,10 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
         }
         if (!isolated && preparedReview.snapshot.targetOid !== null) {
           scopeBaseRef.set(scope, preparedReview.snapshot.targetOid);
-          scopePreviousReviewOid.set(scope, preparedReview.snapshot.targetOid);
+          scopePreviousReviewOid.set(
+            reviewBaselineKey(scope, preparedReview.snapshot.threadId),
+            preparedReview.snapshot.targetOid,
+          );
         }
         if (!isolated) {
           history.push({

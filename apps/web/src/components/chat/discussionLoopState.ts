@@ -22,6 +22,8 @@ import {
   ThreadId,
   resolveDiscussionImplementationThreads,
   type DiscussionImplementationInheritedFrom,
+  type DiscussionStageReviewRequest,
+  type DiscussionStageReviewResolution,
   type ModelSelection,
   type OrchestrationMessageContext,
   type RuntimeMode,
@@ -718,6 +720,100 @@ export async function unlinkDiscussionImplementation(input: {
   return false;
 }
 
+export async function cancelDiscussionStageReview(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly reviewId: string;
+  readonly onUpdated?: (() => void) | undefined;
+}): Promise<boolean> {
+  const m = await getMessages();
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    serverEnvironment.updateDiscussion,
+    {
+      environmentId: input.environmentId,
+      input: {
+        runId: input.runId,
+        turn: 0,
+        action: {
+          _tag: "cancelStageReview",
+          reviewId: input.reviewId,
+        },
+      },
+    },
+    { reportFailure: false },
+  );
+  if (result._tag === "Success") {
+    appAtomRegistry.refresh(
+      serverEnvironment.workflowRun({
+        environmentId: input.environmentId,
+        input: { runId: input.runId },
+      }),
+    );
+    input.onUpdated?.();
+    return true;
+  }
+  if (!isAtomCommandInterrupted(result)) {
+    toastManager.add(
+      stackedThreadToast({
+        type: "error",
+        title: m(msg("Could not cancel stage review")),
+        description:
+          thrownErrorMessage(squashAtomCommandFailure(result), m) ?? m(msg("An error occurred.")),
+      }),
+    );
+  }
+  return false;
+}
+
+export async function resolveDiscussionStageReview(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly reviewId: string;
+  readonly resolution: DiscussionStageReviewResolution;
+  readonly onUpdated?: (() => void) | undefined;
+}): Promise<boolean> {
+  const m = await getMessages();
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    serverEnvironment.updateDiscussion,
+    {
+      environmentId: input.environmentId,
+      input: {
+        runId: input.runId,
+        turn: 0,
+        action: {
+          _tag: "resolveStageReview",
+          reviewId: input.reviewId,
+          resolution: input.resolution,
+        },
+      },
+    },
+    { reportFailure: false },
+  );
+  if (result._tag === "Success") {
+    appAtomRegistry.refresh(
+      serverEnvironment.workflowRun({
+        environmentId: input.environmentId,
+        input: { runId: input.runId },
+      }),
+    );
+    input.onUpdated?.();
+    return true;
+  }
+  if (!isAtomCommandInterrupted(result)) {
+    toastManager.add(
+      stackedThreadToast({
+        type: "error",
+        title: m(msg("Could not update stage review")),
+        description:
+          thrownErrorMessage(squashAtomCommandFailure(result), m) ?? m(msg("An error occurred.")),
+      }),
+    );
+  }
+  return false;
+}
+
 export type DispatchDiscussionImplementationResult =
   | { readonly ok: true; readonly threadId: ThreadId }
   | {
@@ -747,6 +843,9 @@ export async function dispatchStartDiscussionImplementation(input: {
   readonly member?: number | undefined;
   readonly inheritMemberMemory: boolean;
   readonly useSwarm: boolean;
+  readonly continueThreadId?: ThreadId | undefined;
+  readonly stageReview?: DiscussionStageReviewRequest | undefined;
+  readonly resolveStageReviewId?: string | undefined;
   readonly suppressFreshFallbackNotice?: boolean | undefined;
   readonly router: AnyRouter;
   readonly onLinked?: (() => void) | undefined;
@@ -762,7 +861,7 @@ export async function dispatchStartDiscussionImplementation(input: {
       error: m(msg("This connection cannot change threads or projects.")),
     };
   }
-  if (input.workspace === "worktree") {
+  if (input.workspace === "worktree" && input.continueThreadId === undefined) {
     const approval = await ensureWorktreeLayoutApproved({
       environmentId: input.environmentId,
       projectId: input.projectId,
@@ -798,6 +897,13 @@ export async function dispatchStartDiscussionImplementation(input: {
         ...(input.member !== undefined ? { member: input.member } : {}),
         inheritMemberMemory: input.inheritMemberMemory,
         useSwarm: input.useSwarm,
+        ...(input.continueThreadId !== undefined
+          ? { continueThreadId: input.continueThreadId }
+          : {}),
+        ...(input.stageReview !== undefined ? { stageReview: input.stageReview } : {}),
+        ...(input.resolveStageReviewId !== undefined
+          ? { resolveStageReviewId: input.resolveStageReviewId }
+          : {}),
       },
     },
     { reportFailure: false },
@@ -825,6 +931,7 @@ export async function dispatchStartDiscussionImplementation(input: {
   );
 
   if (
+    input.continueThreadId === undefined &&
     input.inheritMemberMemory &&
     value.inheritanceMode === "fresh" &&
     input.suppressFreshFallbackNotice !== true

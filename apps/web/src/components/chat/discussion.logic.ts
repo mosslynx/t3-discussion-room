@@ -44,16 +44,23 @@ export function formatDiscussionImplementationInitialBrief(input: {
   readonly defaultNewInstruction: string;
   readonly defaultContinueInstruction: string;
   readonly summaryMarkdown?: string | null | undefined;
+  readonly includeSummaryInContinue?: boolean | undefined;
 }): { readonly brief: string; readonly includesSummary: boolean } {
+  const summary = input.summaryMarkdown
+    ? truncateDiscussionSummaryForBrief(input.summaryMarkdown)
+    : "";
   if (input.mode === "continue") {
+    if (input.includeSummaryInContinue && summary) {
+      return {
+        brief: `${input.defaultContinueInstruction}\n\n${summary}`,
+        includesSummary: true,
+      };
+    }
     return {
       brief: input.defaultContinueInstruction,
       includesSummary: false,
     };
   }
-  const summary = input.summaryMarkdown
-    ? truncateDiscussionSummaryForBrief(input.summaryMarkdown)
-    : "";
   if (!summary) {
     return {
       brief: input.defaultNewInstruction,

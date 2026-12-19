@@ -11,6 +11,7 @@ import {
   isDiscussionArchived,
   type EnvironmentId,
   PROVIDER_DISPLAY_NAMES,
+  resolveActiveDiscussionStageReview,
   resolveDiscussionRoster,
   resolveDiscussionSummaryModel,
   ThreadId,
@@ -18,11 +19,13 @@ import {
   discussionMessageStep,
   type DiscussionMessage,
   type DiscussionRoundSummary,
+  type DiscussionStageReviewRecord,
   type ModelSelection,
   type ProviderInstanceId,
   type RuntimeMode,
   type WorkflowRunDetail,
 } from "@t3tools/contracts";
+import { resolveStageReviewReplyProgress } from "@t3tools/client-runtime/discussion";
 import { useRouter } from "@tanstack/react-router";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react";
 import {
@@ -201,12 +204,14 @@ import {
   toggleDiscussionModel,
 } from "./discussion.logic";
 import {
+  cancelDiscussionStageReview,
   clearStagedDiscussionAudience,
   clearStagedDiscussionReview,
   readStagedDiscussionAudience,
   readStagedDiscussionReview,
   registerDiscussionImplementController,
   rememberDiscussionImplementationSource,
+  resolveDiscussionStageReview,
   stageDiscussionReviewAndOpen,
   unlinkDiscussionImplementation,
   useDiscussionImplementationShells,
@@ -2388,10 +2393,106 @@ export function DiscussionComposer({
           },
         ]
       : [];
+  const activeStageReview = data ? resolveActiveDiscussionStageReview(data.steps) : null;
+  const activeStageReviewProgress =
+    activeStageReview?.status === "reviewing" &&
+    activeStageReview.reviewTurn !== undefined &&
+    data !== null &&
+    data !== undefined
+      ? resolveStageReviewReplyProgress(
+          data.steps,
+          activeStageReview.reviewTurn,
+          activeMemberIndices.length,
+        )
+      : null;
+  const [mutatingStageReviewId, setMutatingStageReviewId] = useState<string | null>(null);
+  const handleCancelStageReview = async (review: DiscussionStageReviewRecord) => {
+    if (!run || mutatingStageReviewId !== null) return;
+    setMutatingStageReviewId(review.reviewId);
+    await cancelDiscussionStageReview({
+      environmentId,
+      runId: run.runId,
+      reviewId: review.reviewId,
+      onUpdated: refresh,
+    });
+    setMutatingStageReviewId(null);
+  };
+  const handleAcceptStageReview = async (review: DiscussionStageReviewRecord) => {
+    if (!run || mutatingStageReviewId !== null) return;
+    setMutatingStageReviewId(review.reviewId);
+    await resolveDiscussionStageReview({
+      environmentId,
+      runId: run.runId,
+      reviewId: review.reviewId,
+      resolution: "accepted",
+      onUpdated: refresh,
+    });
+    setMutatingStageReviewId(null);
+  };
+  const handleEditStageRevisions = (
+    review: DiscussionStageReviewRecord,
+    summaryMarkdown?: string | null,
+  ) => {
+    const targetTurn = review.reviewTurn ?? timeline.at(-1)?.turn ?? 0;
+    setImplementDialogRequest({
+      turn: targetTurn,
+      summaryMarkdown: summaryMarkdown ?? null,
+      initialContinueThreadId: review.threadId,
+      resolveStageReviewId: review.reviewId,
+    });
+  };
+  const stageReviewBannerItems: readonly ComposerBannerStackItem[] =
+    run &&
+    activeStageReview &&
+    !ended &&
+    run.status !== "paused" &&
+    (activeStageReview.status === "armed" || activeStageReview.status === "reviewing")
+      ? [
+          {
+            id: `discussion-stage-review:${run.runId}:${activeStageReview.reviewId}:${activeStageReview.status}`,
+            variant: "info",
+            icon: <GitBranchIcon />,
+            title:
+              activeStageReview.status === "armed"
+                ? gt`Waiting for implementation · ${{ stage: activeStageReview.stage }}`
+                : activeStageReviewProgress && activeStageReviewProgress.total > 0
+                  ? gt`Stage review in progress · ${{ stage: activeStageReview.stage }} (${{
+                      replied: activeStageReviewProgress.replied,
+                    }}/${{ total: activeStageReviewProgress.total }})`
+                  : gt`Stage review in progress · ${{ stage: activeStageReview.stage }}`,
+            description:
+              activeStageReview.status === "armed"
+                ? gt`Will automatically bring the frozen snapshot back to this discussion once finished.`
+                : undefined,
+            actions: (
+              <>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => handleOpenImplementationThread(activeStageReview.threadId)}
+                >
+                  <T>Open thread</T>
+                </Button>
+                {canUpdate ? (
+                  <Button
+                    size="xs"
+                    variant="ghost-muted"
+                    disabled={mutatingStageReviewId === activeStageReview.reviewId}
+                    onClick={() => void handleCancelStageReview(activeStageReview)}
+                  >
+                    <T>Cancel</T>
+                  </Button>
+                ) : null}
+              </>
+            ),
+          },
+        ]
+      : [];
   const discussionBannerItems: readonly ComposerBannerStackItem[] = [
     ...(usageLimitsBanner ? [usageLimitsBanner] : []),
     ...archivedBannerItems,
     ...queuedBannerItems,
+    ...stageReviewBannerItems,
     ...reviewBannerItems,
     ...replyQuoteBannerItems,
   ];
@@ -2634,6 +2735,14 @@ export function DiscussionComposer({
           onImplementTurn={canDispatchImplementation ? openImplementDialogForTurn : undefined}
           onOpenImplementationThread={handleOpenImplementationThread}
           onReviewImplementationThread={(item) => void handleReviewImplementationThread(item)}
+          mutatingStageReviewId={mutatingStageReviewId}
+          onEditStageRevisions={canDispatchImplementation ? handleEditStageRevisions : undefined}
+          onAcceptStageReview={
+            canUpdate && !ended ? (review) => void handleAcceptStageReview(review) : undefined
+          }
+          onCancelStageReview={
+            canUpdate && !ended ? (review) => void handleCancelStageReview(review) : undefined
+          }
         />
       ) : null}
       {ended || run?.status === "paused" ? (

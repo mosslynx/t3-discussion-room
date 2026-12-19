@@ -73,6 +73,7 @@ import {
   type DiscussionMessage,
   type DiscussionReviewSnapshot,
   type DiscussionReviewTarget,
+  type DiscussionStageReviewRequest,
   type EnvironmentId,
   type ModelSelection,
   type OrchestrationV2ExecutionNode,
@@ -2038,11 +2039,15 @@ export function buildDiscussionImplementDefaultBrief(input: {
   readonly summaryMarkdown?: string | null | undefined;
   readonly newInstruction: string;
   readonly continueInstruction: string;
+  readonly includeSummaryInContinue?: boolean | undefined;
 }): string {
+  const summary = input.summaryMarkdown?.trim() ?? "";
   if (input.mode === "continue") {
+    if (input.includeSummaryInContinue && summary) {
+      return `${input.continueInstruction}\n\n${truncateSummaryForEditableBrief(summary)}`;
+    }
     return input.continueInstruction;
   }
-  const summary = input.summaryMarkdown?.trim() ?? "";
   if (!summary) return input.newInstruction;
   return `${input.newInstruction}\n\n${truncateSummaryForEditableBrief(summary)}`;
 }
@@ -2404,6 +2409,8 @@ export interface DispatchDiscussionImplementationNewInput {
   readonly supportsMemberMemoryFork?: boolean | undefined;
   readonly inheritMemberMemory?: boolean | undefined;
   readonly useSwarm: boolean;
+  readonly stageReview?: DiscussionStageReviewRequest | undefined;
+  readonly resolveStageReviewId?: string | undefined;
   readonly label?: string | undefined;
   readonly member?: number | undefined;
   readonly resolve: M;
@@ -2420,6 +2427,10 @@ export interface DispatchDiscussionImplementationContinueInput {
   readonly targetThread: EnvironmentThreadShell;
   readonly targetIsRunning: boolean;
   readonly driverKind: ProviderDriverKind | string | null | undefined;
+  readonly idempotencyKey?: string | undefined;
+  readonly supportsStageReview?: boolean | undefined;
+  readonly stageReview?: DiscussionStageReviewRequest | undefined;
+  readonly resolveStageReviewId?: string | undefined;
   readonly label?: string | undefined;
   readonly member?: number | undefined;
   readonly inheritedFrom?: DiscussionImplementationInheritedFrom | undefined;
@@ -2453,6 +2464,7 @@ export type DiscussionImplementationCommandOutcome<T = void> =
 export interface DiscussionImplementationDispatchDeps {
   readonly hasOperatePermission: (environmentId: EnvironmentId) => boolean;
   readonly supportsMemberMemoryFork: (environmentId: EnvironmentId) => boolean;
+  readonly supportsStageReview?: ((environmentId: EnvironmentId) => boolean) | undefined;
   readonly createIdempotencyKey: () => string;
   readonly createNewTurnMetadata: () => {
     readonly commandId: string;
@@ -2585,6 +2597,10 @@ export async function executeDiscussionImplementationDispatch(
         ...(input.member !== undefined ? { member: input.member } : {}),
         inheritMemberMemory: requestedInheritMemberMemory,
         useSwarm: built.usedSwarm,
+        ...(input.stageReview !== undefined ? { stageReview: input.stageReview } : {}),
+        ...(input.resolveStageReviewId !== undefined
+          ? { resolveStageReviewId: input.resolveStageReviewId }
+          : {}),
       };
       const launched = await deps.startDiscussionImplementation({
         environmentId: input.environmentId,
@@ -2693,6 +2709,73 @@ export async function executeDiscussionImplementationDispatch(
       ok: true,
       threadId: targetThreadId,
       mode: "new",
+    };
+  }
+
+  const supportsStageReview =
+    input.supportsStageReview ?? deps.supportsStageReview?.(input.environmentId) ?? false;
+  if (
+    supportsStageReview &&
+    (input.stageReview !== undefined || input.resolveStageReviewId !== undefined)
+  ) {
+    const idempotencyKey = input.idempotencyKey?.trim() || deps.createIdempotencyKey();
+    const titleSeed =
+      input.targetThread.title.trim() ||
+      input.label?.trim() ||
+      input.discussionTitle.trim() ||
+      input.resolve(msg("Implementation"));
+    const trimmedLabel = input.label?.trim() || undefined;
+    const rpcInput: WorkflowStartDiscussionImplementationInput = {
+      idempotencyKey,
+      runId: input.runId,
+      turn: input.turn,
+      titleSeed,
+      text: built.text,
+      modelSelection: input.targetThread.modelSelection,
+      runtimeMode: input.targetThread.runtimeMode,
+      workspace: input.targetThread.worktreePath === null ? "root" : "worktree",
+      ...(trimmedLabel !== undefined ? { label: trimmedLabel } : {}),
+      ...(input.member !== undefined ? { member: input.member } : {}),
+      inheritMemberMemory: false,
+      useSwarm: false,
+      continueThreadId: input.targetThread.id,
+      ...(input.stageReview !== undefined ? { stageReview: input.stageReview } : {}),
+      ...(input.resolveStageReviewId !== undefined
+        ? { resolveStageReviewId: input.resolveStageReviewId }
+        : {}),
+    };
+    const launched = await deps.startDiscussionImplementation({
+      environmentId: input.environmentId,
+      input: rpcInput,
+    });
+    if (!launched.ok) {
+      if (launched.interrupted) {
+        return { ok: false, interrupted: true, error: null };
+      }
+      return {
+        ok: false,
+        interrupted: false,
+        error:
+          launched.error ??
+          input.resolve(msg("Could not send revisions to the implementation thread.")),
+      };
+    }
+    const targetThreadId = launched.value.threadId;
+    deps.armLiveActivity(input.environmentId, titleSeed);
+    deps.rememberSource(input.environmentId, targetThreadId, {
+      environmentId: input.environmentId,
+      runId: input.runId,
+      projectId: input.projectId,
+      title: input.discussionTitle,
+      linking: true,
+    });
+    void deps.refreshWorkflowRun(input.environmentId, input.runId).finally(() => {
+      deps.markSourceLinked(input.environmentId, targetThreadId, input.runId);
+    });
+    return {
+      ok: true,
+      threadId: targetThreadId,
+      mode: "continue",
     };
   }
 

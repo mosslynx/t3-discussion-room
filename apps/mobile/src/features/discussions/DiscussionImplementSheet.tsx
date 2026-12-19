@@ -39,10 +39,17 @@ export interface DiscussionImplementDraft {
   readonly workspaceMode: "worktree" | "local";
   readonly inheritMemberMemory: boolean;
   readonly useSwarm: boolean;
+  readonly stageReviewEnabled: boolean;
+  readonly stageName: string;
+  readonly stageFocus: string;
+  readonly stageFollowUps: number;
+  readonly resolveStageReviewId: string | null;
   readonly brief: string;
   readonly briefEditedByUser: boolean;
   readonly briefIncludesSummarySeed: boolean;
 }
+
+const STAGE_REVIEW_FOLLOW_UP_PRESETS = [0, 2, 4] as const;
 
 export interface DiscussionImplementSheetProps {
   readonly draft: DiscussionImplementDraft;
@@ -51,6 +58,8 @@ export interface DiscussionImplementSheetProps {
   readonly selections: ReadonlyArray<ModelSelection>;
   readonly serverConfig: ServerConfig | null;
   readonly supportsMemberMemoryFork: boolean;
+  readonly supportsStageReview?: boolean;
+  readonly hasBlockingStageReview?: boolean;
   readonly memberMemoryEligibility: ReadonlyMap<number, DiscussionMemberMemoryEligibility>;
   readonly continueCandidates: ReadonlyArray<DiscussionLinkableImplementation>;
   readonly submitting: boolean;
@@ -136,6 +145,7 @@ export function DiscussionImplementSheet(props: DiscussionImplementSheetProps) {
       const nextUseSwarm = canUseDiscussionSwarmToggle(nextDriver, nextMode)
         ? current.useSwarm
         : false;
+      const includeSummaryInContinue = Boolean(current.resolveStageReviewId);
       const nextBrief = current.briefEditedByUser
         ? current.brief
         : buildDiscussionImplementDefaultBrief({
@@ -143,9 +153,10 @@ export function DiscussionImplementSheet(props: DiscussionImplementSheetProps) {
             summaryMarkdown: current.summaryMarkdown,
             newInstruction: newDefaultInstruction,
             continueInstruction: continueDefaultInstruction,
+            includeSummaryInContinue,
           });
       const nextBriefIncludesSummarySeed =
-        nextMode === "new" &&
+        (nextMode === "new" || includeSummaryInContinue) &&
         !current.briefEditedByUser &&
         Boolean(current.summaryMarkdown?.trim());
       const currentTargetIsLive =
@@ -588,7 +599,97 @@ export function DiscussionImplementSheet(props: DiscussionImplementSheetProps) {
           </View>
         ) : null}
 
-        {/* 4. Editable Brief */}
+        {/* 4. Auto-review on completion (opt-in) */}
+        {props.supportsStageReview === true ? (
+          <View className="gap-2.5 rounded-2xl border border-border-subtle bg-grouped-card px-3 py-2.5">
+            <View className="flex-row items-center justify-between gap-3">
+              <View className="min-w-0 flex-1 gap-0.5">
+                <Text className="font-t3-semibold text-xs text-foreground">
+                  {gt`Auto-review in discussion when done`}
+                </Text>
+                <Text className="text-2xs text-foreground-muted">
+                  {props.hasBlockingStageReview === true
+                    ? gt`Another automatic stage review is already active in this discussion.`
+                    : gt`Freezes the completed snapshot and brings the stage report back for review.`}
+                </Text>
+              </View>
+              <ThemedSwitch
+                accessibilityLabel={gt`Auto-review in discussion when done`}
+                disabled={disabled || props.hasBlockingStageReview === true || continueTargetStale}
+                value={draft.stageReviewEnabled && props.hasBlockingStageReview !== true}
+                onValueChange={(nextValue) => {
+                  void Haptics.selectionAsync();
+                  props.onChangeDraft((current) => ({
+                    ...current,
+                    stageReviewEnabled: nextValue,
+                  }));
+                }}
+              />
+            </View>
+            {draft.stageReviewEnabled && props.hasBlockingStageReview !== true ? (
+              <View className="gap-2 border-t border-border-subtle pt-2.5">
+                <TextInput
+                  value={draft.stageName}
+                  onChangeText={(nextText) =>
+                    props.onChangeDraft((current) => ({ ...current, stageName: nextText }))
+                  }
+                  placeholder={gt`Stage name (e.g. Phase 1)`}
+                  editable={!disabled}
+                  className="rounded-xl border border-input-border bg-input px-3 py-2 text-xs text-foreground"
+                />
+                <TextInput
+                  value={draft.stageFocus}
+                  onChangeText={(nextText) =>
+                    props.onChangeDraft((current) => ({ ...current, stageFocus: nextText }))
+                  }
+                  placeholder={gt`Review focus (optional)`}
+                  editable={!disabled}
+                  className="rounded-xl border border-input-border bg-input px-3 py-2 text-xs text-foreground"
+                />
+                <View className="flex-row items-center justify-between gap-2">
+                  <Text className="text-2xs text-foreground-muted">{gt`Discussion follow-ups`}</Text>
+                  <View className="flex-row items-center gap-1">
+                    {STAGE_REVIEW_FOLLOW_UP_PRESETS.map((preset) => {
+                      const selected = draft.stageFollowUps === preset;
+                      return (
+                        <Pressable
+                          key={preset}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected }}
+                          disabled={disabled}
+                          onPress={() => {
+                            void Haptics.selectionAsync();
+                            props.onChangeDraft((current) => ({
+                              ...current,
+                              stageFollowUps: preset,
+                            }));
+                          }}
+                          className={cn(
+                            "rounded-full border px-2.5 py-1 active:opacity-75",
+                            selected
+                              ? "border-primary bg-primary"
+                              : "border-border-subtle bg-input",
+                          )}
+                        >
+                          <Text
+                            className={cn(
+                              "font-t3-medium text-2xs",
+                              selected ? "text-primary-foreground" : "text-foreground-secondary",
+                            )}
+                          >
+                            {preset === 0 ? gt`Single pass` : gt`${{ count: preset }} rounds`}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </View>
+              </View>
+            ) : null}
+          </View>
+        ) : null}
+
+        {/* 5. Editable Brief */}
         <View className="gap-1.5">
           <Text className="font-t3-semibold text-xs text-foreground-secondary">
             {effectiveMode === "continue" ? gt`Revision instructions` : gt`Brief`}

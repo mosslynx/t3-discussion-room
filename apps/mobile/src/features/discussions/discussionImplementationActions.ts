@@ -7,6 +7,7 @@ import {
 import {
   AuthOrchestrationOperateScope,
   type DiscussionImplementationInheritedFrom,
+  type DiscussionStageReviewResolution,
   type EnvironmentId,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -132,6 +133,9 @@ export async function dispatchDiscussionImplementation(
     supportsMemberMemoryFork: (environmentId) =>
       appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId)?.environment.capabilities
         .discussionMemberFork === true,
+    supportsStageReview: (environmentId) =>
+      appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId)?.environment.capabilities
+        .discussionStageReview === true,
     createIdempotencyKey: uuidv4,
     createNewTurnMetadata: makeTurnCommandMetadata,
     createContinueMetadata: makeQueuedMessageMetadata,
@@ -367,4 +371,84 @@ export async function deleteAndUnlinkDiscussionImplementation(input: {
     };
   }
   return unlinkDiscussionImplementation(input);
+}
+
+export async function cancelDiscussionStageReview(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly reviewId: string;
+  readonly resolve: M;
+}): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: string }> {
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    serverEnvironment.updateDiscussion,
+    {
+      environmentId: input.environmentId,
+      input: {
+        runId: input.runId,
+        turn: 0,
+        action: {
+          _tag: "cancelStageReview",
+          reviewId: input.reviewId,
+        },
+      },
+    },
+    { label: "discussion cancel stage review", reportFailure: false },
+  );
+  if (result._tag === "Success") {
+    appAtomRegistry.refresh(
+      serverEnvironment.workflowRun({
+        environmentId: input.environmentId,
+        input: { runId: input.runId },
+      }),
+    );
+    return { ok: true };
+  }
+  return {
+    ok: false,
+    error:
+      thrownErrorMessage(squashAtomCommandFailure(result), input.resolve) ??
+      input.resolve(msg("Could not cancel stage review.")),
+  };
+}
+
+export async function resolveDiscussionStageReview(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly reviewId: string;
+  readonly resolution: DiscussionStageReviewResolution;
+  readonly resolve: M;
+}): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: string }> {
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    serverEnvironment.updateDiscussion,
+    {
+      environmentId: input.environmentId,
+      input: {
+        runId: input.runId,
+        turn: 0,
+        action: {
+          _tag: "resolveStageReview",
+          reviewId: input.reviewId,
+          resolution: input.resolution,
+        },
+      },
+    },
+    { label: "discussion resolve stage review", reportFailure: false },
+  );
+  if (result._tag === "Success") {
+    appAtomRegistry.refresh(
+      serverEnvironment.workflowRun({
+        environmentId: input.environmentId,
+        input: { runId: input.runId },
+      }),
+    );
+    return { ok: true };
+  }
+  return {
+    ok: false,
+    error:
+      thrownErrorMessage(squashAtomCommandFailure(result), input.resolve) ??
+      input.resolve(msg("Could not update stage review.")),
+  };
 }

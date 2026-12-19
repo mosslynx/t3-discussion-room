@@ -1,7 +1,7 @@
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-import { NonNegativeInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { NonNegativeInt, RunId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { ChatAttachment, PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "./chatAttachment.ts";
 import { OrchestrationMessageContext } from "./composerContext.ts";
 import { IssueRef } from "./issue.ts";
@@ -152,8 +152,148 @@ const discussionAudience = Schema.Struct({
   runtimeMode: Schema.optionalKey(RuntimeMode),
   quotes: Schema.Array(TrimmedNonEmptyString),
 });
+export const DISCUSSION_STAGE_REVIEW_MAX_SCREENSHOTS = 4;
+export const DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS = 2;
+
+export const DiscussionStageReviewRequest = Schema.Struct({
+  stage: Schema.optionalKey(TrimmedNonEmptyString),
+  focus: Schema.optionalKey(TrimmedNonEmptyString),
+  followUps: Schema.optionalKey(
+    NonNegativeInt.check(
+      Schema.isBetween({
+        minimum: 0,
+        maximum: MAX_DISCUSSION_FOLLOW_UPS,
+      }),
+    ),
+  ),
+});
+export type DiscussionStageReviewRequest = typeof DiscussionStageReviewRequest.Type;
+
+export const DiscussionStageReportStatus = Schema.Literals([
+  "ready_for_review",
+  "blocked",
+  "partial",
+]);
+export type DiscussionStageReportStatus = typeof DiscussionStageReportStatus.Type;
+
+export const DiscussionStageReport = Schema.Struct({
+  stage: TrimmedNonEmptyString,
+  status: DiscussionStageReportStatus,
+  completed: Schema.Array(TrimmedNonEmptyString).check(Schema.isMaxLength(20)),
+  verification: Schema.Array(TrimmedNonEmptyString).check(Schema.isMaxLength(20)),
+  deviations: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString).check(Schema.isMaxLength(20))),
+  openQuestions: Schema.optionalKey(
+    Schema.Array(TrimmedNonEmptyString).check(Schema.isMaxLength(20)),
+  ),
+  screenshots: Schema.optionalKey(
+    Schema.Array(TrimmedNonEmptyString).check(
+      Schema.isMaxLength(DISCUSSION_STAGE_REVIEW_MAX_SCREENSHOTS),
+    ),
+  ),
+});
+export type DiscussionStageReport = typeof DiscussionStageReport.Type;
+
+export const DISCUSSION_STAGE_REPORT_OUTPUT_SCHEMA: Readonly<Record<string, Schema.Json>> = {
+  type: "object",
+  additionalProperties: false,
+  required: ["stage", "status", "completed", "verification"],
+  properties: {
+    stage: {
+      type: "string",
+      minLength: 1,
+      description: "Name of the completed milestone or stage (for example, 'Phase 1').",
+    },
+    status: {
+      type: "string",
+      enum: ["ready_for_review", "blocked", "partial"],
+      description:
+        "Whether the stage is ready for discussion review, partially complete, or blocked.",
+    },
+    completed: {
+      type: "array",
+      maxItems: 20,
+      items: { type: "string", minLength: 1 },
+      description: "Concise list of concrete deliverables finished in this stage.",
+    },
+    verification: {
+      type: "array",
+      maxItems: 20,
+      items: { type: "string", minLength: 1 },
+      description: "Checks, tests, or manual visual checks performed and what remains unverified.",
+    },
+    deviations: {
+      type: "array",
+      maxItems: 20,
+      items: { type: "string", minLength: 1 },
+      description: "Any deviations from the agreed discussion plan and why.",
+    },
+    openQuestions: {
+      type: "array",
+      maxItems: 20,
+      items: { type: "string", minLength: 1 },
+      description: "Open trade-offs or risks you want the discussion room to review.",
+    },
+    screenshots: {
+      type: "array",
+      maxItems: DISCUSSION_STAGE_REVIEW_MAX_SCREENSHOTS,
+      items: { type: "string", minLength: 1 },
+      description:
+        "Optional absolute paths to up to 4 local visual verification screenshots (.png/.jpg/.webp) to attach for visual review.",
+    },
+  },
+};
+
+export const DiscussionStageReviewStatus = Schema.Literals([
+  "armed",
+  "reviewing",
+  "awaiting_confirmation",
+  "completed",
+  "cancelled",
+  "failed",
+]);
+export type DiscussionStageReviewStatus = typeof DiscussionStageReviewStatus.Type;
+
+export const DiscussionStageReviewResolution = Schema.Literals(["accepted", "continued"]);
+export type DiscussionStageReviewResolution = typeof DiscussionStageReviewResolution.Type;
+
+export const DiscussionStageReviewRecord = Schema.Struct({
+  reviewId: TrimmedNonEmptyString,
+  threadId: ThreadId,
+  implementationRunId: Schema.optionalKey(RunId),
+  settledRunId: Schema.optionalKey(RunId),
+  stage: TrimmedNonEmptyString,
+  focus: Schema.optionalKey(TrimmedNonEmptyString),
+  followUps: NonNegativeInt.check(
+    Schema.isBetween({
+      minimum: 0,
+      maximum: MAX_DISCUSSION_FOLLOW_UPS,
+    }),
+  ),
+  discussionExecutionId: Schema.optionalKey(TrimmedNonEmptyString),
+  status: DiscussionStageReviewStatus,
+  reviewTurn: Schema.optionalKey(NonNegativeInt),
+  snapshotOid: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  snapshotRef: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  report: Schema.optionalKey(DiscussionStageReport),
+  screenshotAttachmentIds: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+  reason: Schema.optionalKey(TrimmedNonEmptyString),
+  stale: Schema.optionalKey(Schema.Boolean),
+  resolution: Schema.optionalKey(DiscussionStageReviewResolution),
+  createdAt: Schema.String,
+  updatedAt: Schema.String,
+});
+export type DiscussionStageReviewRecord = typeof DiscussionStageReviewRecord.Type;
+
 export const DiscussionReviewTarget = Schema.Struct({
   threadId: ThreadId,
+  stageReviewId: Schema.optionalKey(TrimmedNonEmptyString),
+  stage: Schema.optionalKey(TrimmedNonEmptyString),
+  focus: Schema.optionalKey(TrimmedNonEmptyString),
+  frozenTargetOid: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  frozenSnapshotRef: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  frozenBranch: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  frozenDirty: Schema.optionalKey(Schema.Boolean),
+  report: Schema.optionalKey(DiscussionStageReport),
 });
 export type DiscussionReviewTarget = typeof DiscussionReviewTarget.Type;
 
@@ -203,6 +343,9 @@ export const WorkflowStartDiscussionImplementationInput = Schema.Struct({
   member: Schema.optionalKey(NonNegativeInt),
   inheritMemberMemory: Schema.optionalKey(Schema.Boolean),
   useSwarm: Schema.optionalKey(Schema.Boolean),
+  continueThreadId: Schema.optionalKey(ThreadId),
+  stageReview: Schema.optionalKey(DiscussionStageReviewRequest),
+  resolveStageReviewId: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type WorkflowStartDiscussionImplementationInput =
   typeof WorkflowStartDiscussionImplementationInput.Type;
@@ -212,6 +355,8 @@ export const WorkflowStartDiscussionImplementationResult = Schema.Struct({
   inheritanceMode: DiscussionImplementationInheritanceMode,
   fallbackReason: Schema.optionalKey(TrimmedNonEmptyString),
   linkError: Schema.optionalKey(TrimmedNonEmptyString),
+  implementationRunId: Schema.optionalKey(RunId),
+  stageReviewId: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type WorkflowStartDiscussionImplementationResult =
   typeof WorkflowStartDiscussionImplementationResult.Type;
@@ -238,10 +383,98 @@ export type DiscussionReviewSnapshot = typeof DiscussionReviewSnapshot.Type;
 
 export const discussionImplStep = (seq: number) => `impl-${seq}`;
 export const discussionReviewStep = (turn: number) => `review-${turn}`;
+export const discussionStageReviewStep = (seq: number) => `stage-review-${seq}`;
 
 const decodeImplementationLink = Schema.decodeUnknownOption(DiscussionImplementationLink);
 const decodeImplementationUnlink = Schema.decodeUnknownOption(DiscussionImplementationUnlink);
 const decodeReviewSnapshot = Schema.decodeUnknownOption(DiscussionReviewSnapshot);
+const decodeStageReviewRecord = Schema.decodeUnknownOption(DiscussionStageReviewRecord);
+
+export function nextDiscussionStageReviewSeq(
+  steps: ReadonlyArray<Pick<DiscussionStep, "name">>,
+): number {
+  let nextStepSeq = 0;
+  for (const step of steps) {
+    const match = /^stage-review-(\d+)$/.exec(step.name);
+    if (!match) continue;
+    const seq = Number(match[1]);
+    if (!Number.isSafeInteger(seq)) continue;
+    nextStepSeq = Math.max(nextStepSeq, seq + 1);
+  }
+  return nextStepSeq;
+}
+
+export function isDiscussionStageReviewActive(
+  record: Pick<DiscussionStageReviewRecord, "status">,
+): boolean {
+  return (
+    record.status === "armed" ||
+    record.status === "reviewing" ||
+    record.status === "awaiting_confirmation"
+  );
+}
+
+/**
+ * Latest stage-review handoff state per `reviewId`, replaying append-only `stage-review-<seq>`
+ * steps in ascending sequence order.
+ */
+export function resolveDiscussionStageReviews(
+  steps: ReadonlyArray<DiscussionStep>,
+): DiscussionStageReviewRecord[] {
+  const entries: Array<{ readonly seq: number; readonly record: DiscussionStageReviewRecord }> = [];
+  for (const step of steps) {
+    const match = /^stage-review-(\d+)$/.exec(step.name);
+    if (!match || step.status !== "completed") continue;
+    const seq = Number(match[1]);
+    if (!Number.isSafeInteger(seq)) continue;
+    const decoded = decodeStageReviewRecord(step.result);
+    if (Option.isSome(decoded)) {
+      entries.push({ seq, record: decoded.value });
+    }
+  }
+  entries.sort((left, right) => left.seq - right.seq);
+  const byReviewId = new Map<string, DiscussionStageReviewRecord>();
+  for (const entry of entries) {
+    byReviewId.set(entry.record.reviewId, entry.record);
+  }
+  return [...byReviewId.values()];
+}
+
+export function resolveActiveDiscussionStageReview(
+  steps: ReadonlyArray<DiscussionStep>,
+): DiscussionStageReviewRecord | null {
+  const reviews = resolveDiscussionStageReviews(steps);
+  for (let index = reviews.length - 1; index >= 0; index -= 1) {
+    const candidate = reviews[index]!;
+    if (isDiscussionStageReviewActive(candidate)) return candidate;
+  }
+  return null;
+}
+
+export function resolveDiscussionStageReviewByTurn(
+  steps: ReadonlyArray<DiscussionStep>,
+  turn: number,
+): DiscussionStageReviewRecord | null {
+  const reviews = resolveDiscussionStageReviews(steps);
+  for (let index = reviews.length - 1; index >= 0; index -= 1) {
+    const candidate = reviews[index]!;
+    if (candidate.reviewTurn === turn) return candidate;
+  }
+  return null;
+}
+
+export function resolveDiscussionStageReviewForThread(
+  steps: ReadonlyArray<DiscussionStep>,
+  threadId: ThreadId,
+): DiscussionStageReviewRecord | null {
+  const reviews = resolveDiscussionStageReviews(steps).filter((item) => item.threadId === threadId);
+  if (reviews.length === 0) return null;
+  for (let index = reviews.length - 1; index >= 0; index -= 1) {
+    const candidate = reviews[index]!;
+    if (isDiscussionStageReviewActive(candidate)) return candidate;
+  }
+  return reviews.at(-1) ?? null;
+}
 
 export function nextDiscussionImplementationSeq(
   steps: ReadonlyArray<Pick<DiscussionStep, "name">>,
@@ -428,6 +661,13 @@ export const DiscussionAction = Schema.Struct({
     }),
     Schema.TaggedStruct("unlinkImplementation", {
       threadId: ThreadId,
+    }),
+    Schema.TaggedStruct("cancelStageReview", {
+      reviewId: TrimmedNonEmptyString,
+    }),
+    Schema.TaggedStruct("resolveStageReview", {
+      reviewId: TrimmedNonEmptyString,
+      resolution: DiscussionStageReviewResolution,
     }),
   ]),
 });

@@ -10,8 +10,11 @@ import {
 } from "@t3tools/client-runtime/discussion";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
+  DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
   clampManagedRuntimeMode,
+  resolveActiveDiscussionStageReview,
   type DiscussionInput,
+  type DiscussionStageReviewRequest,
   type EnvironmentId,
   type ModelSelection,
   type OrchestrationMessageContext,
@@ -41,7 +44,7 @@ import { useEnvironmentSettings } from "../../hooks/useSettings";
 import { cn, randomUUID } from "../../lib/utils";
 import type { AppModelOption } from "../../modelSelection";
 import { isProviderInstancePickerReady, type ProviderInstanceEntry } from "../../providerInstances";
-import { useProject } from "../../state/entities";
+import { readThreadShell, useProject } from "../../state/entities";
 import { useEnvironment } from "../../state/environments";
 import { useManagedPolicy } from "../../state/managedPolicy";
 import { serverEnvironment } from "../../state/server";
@@ -59,6 +62,7 @@ import {
   DialogTitle,
 } from "../ui/dialog";
 import { PopoverTrigger } from "../ui/popover";
+import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Textarea } from "../ui/textarea";
 import { ComposerEffortColumn, ComposerModelTraitsFooter } from "./ComposerModelEffort";
@@ -94,12 +98,20 @@ interface FrozenDiscussionImplementationRequest {
   readonly member: number | undefined;
   readonly inheritMemberMemory: boolean;
   readonly useSwarm: boolean;
+  readonly continueThreadId?: ThreadId | undefined;
+  readonly stageReview?: DiscussionStageReviewRequest | undefined;
+  readonly resolveStageReviewId?: string | undefined;
 }
+
+const STAGE_REVIEW_FOLLOW_UP_PRESETS = [0, 2, 4] as const;
 
 export interface DiscussionImplementDialogRequest {
   readonly turn: number;
   readonly preferredMember?: number | null | undefined;
   readonly summaryMarkdown?: string | null | undefined;
+  readonly initialContinueThreadId?: ThreadId | null | undefined;
+  readonly resolveStageReviewId?: string | null | undefined;
+  readonly initialStageName?: string | null | undefined;
 }
 
 export interface DiscussionImplementDialogProps {
@@ -185,8 +197,16 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
     return props.activeMemberIndices[0] ?? null;
   })();
 
+  const preferredContinueCandidate =
+    props.request.initialContinueThreadId != null
+      ? (continueCandidates.find(
+          (item) => item.link.threadId === props.request.initialContinueThreadId,
+        ) ?? null)
+      : null;
+  const resolvedDefaultContinueTarget = preferredContinueCandidate ?? defaultContinueTarget;
+
   const initialMode: DiscussionImplementationMode =
-    defaultContinueTarget !== null ? "continue" : "new";
+    resolvedDefaultContinueTarget !== null ? "continue" : "new";
   const defaultNewInstruction = gt`Implement the agreed approach from the discussion.`;
   const defaultContinueInstruction = gt`Apply the latest revisions from the discussion.`;
 
@@ -195,13 +215,16 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
     defaultNewInstruction,
     defaultContinueInstruction,
     summaryMarkdown: props.request.summaryMarkdown,
+    includeSummaryInContinue: Boolean(props.request.resolveStageReviewId),
   });
 
   const [mode, setMode] = useState<DiscussionImplementationMode>(initialMode);
   const [selectedContinueThreadId, setSelectedContinueThreadId] = useState<ThreadId | null>(() =>
     initialMode === "continue"
-      ? (defaultContinueTarget?.link.threadId ?? null)
-      : (defaultContinueTarget?.link.threadId ?? continueCandidates.at(-1)?.link.threadId ?? null),
+      ? (resolvedDefaultContinueTarget?.link.threadId ?? null)
+      : (resolvedDefaultContinueTarget?.link.threadId ??
+        continueCandidates.at(-1)?.link.threadId ??
+        null),
   );
   const [selectedMemberIndex, setSelectedMemberIndex] = useState<number | null>(initialMemberIndex);
   const [customSelection, setCustomSelection] = useState<ModelSelection | null>(() => {
@@ -214,6 +237,12 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
   const [useSwarm, setUseSwarm] = useState(false);
   const [inheritMemberMemoryOverride, setInheritMemberMemoryOverride] = useState<boolean | null>(
     null,
+  );
+  const [stageReviewEnabled, setStageReviewEnabled] = useState(false);
+  const [stageName, setStageName] = useState(() => props.request.initialStageName?.trim() ?? "");
+  const [stageFocus, setStageFocus] = useState("");
+  const [stageFollowUps, setStageFollowUps] = useState<number>(
+    DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
   );
   const [brief, setBrief] = useState(initialBriefState.brief);
   const [briefTouched, setBriefTouched] = useState(false);
@@ -264,6 +293,19 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
   const effectiveUseSwarm = showSwarmToggle && useSwarm;
   const supportsDiscussionMemberFork =
     environment?.serverConfig?.environment.capabilities.discussionMemberFork === true;
+  const supportsDiscussionStageReview =
+    environment?.serverConfig?.environment.capabilities.discussionStageReview === true;
+  const activeStageReview = resolveActiveDiscussionStageReview(props.steps);
+  const hasBlockingStageReview =
+    activeStageReview !== null &&
+    (activeStageReview.status === "armed" || activeStageReview.status === "reviewing") &&
+    activeStageReview.reviewId !== props.request.resolveStageReviewId;
+  const effectiveStageReviewEnabled =
+    supportsDiscussionStageReview && stageReviewEnabled && !hasBlockingStageReview;
+  const targetUsesRootWorkspace =
+    mode === "new"
+      ? workspace === "root"
+      : selectedContinueCandidate?.thread?.worktreePath === null;
   const memberMemoryEligibility = supportsDiscussionMemberFork
     ? resolveDiscussionMemberMemoryEligibility(props.discussionInput, props.steps, {
         throughTurn: props.request.turn,
@@ -330,6 +372,7 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
         defaultNewInstruction,
         defaultContinueInstruction,
         summaryMarkdown: props.request.summaryMarkdown,
+        includeSummaryInContinue: Boolean(props.request.resolveStageReviewId),
       });
       setBrief(nextBriefState.brief);
       setSummaryPrepopulated(nextBriefState.includesSummary);
@@ -377,6 +420,15 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
       return;
     }
 
+    const stageReviewRequest: DiscussionStageReviewRequest | undefined = effectiveStageReviewEnabled
+      ? {
+          ...(stageName.trim() ? { stage: stageName.trim() } : {}),
+          ...(stageFocus.trim() ? { focus: stageFocus.trim() } : {}),
+          followUps: stageFollowUps,
+        }
+      : undefined;
+    const resolveStageReviewId = props.request.resolveStageReviewId?.trim() || undefined;
+
     if (mode === "continue") {
       if (!selectedContinueCandidate) {
         setError(gt`The selected implementation thread is no longer active.`);
@@ -396,27 +448,106 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
       }
       setSubmitting(true);
       setError(null);
-      const outcome = await dispatchContinueDiscussionImplementation({
-        environmentId: props.environmentId,
-        projectId: props.projectId,
-        runId: props.runId,
-        discussionTitle: props.discussionTitle,
-        turn: props.request.turn,
-        threadId: selectedContinueCandidate.link.threadId,
-        isRunning: selectedContinueCandidate.isRunning,
-        text: built.text,
-        fallbackRuntimeMode: projectDefaultRuntimeMode,
-        label: selectedContinueCandidate.link.label,
-        member: selectedContinueCandidate.link.member,
-        inheritedFrom: selectedContinueCandidate.link.inheritedFrom,
-        router,
-        onLinked: props.onLinked,
-      });
+      let outcome;
+      if (
+        supportsDiscussionStageReview &&
+        (stageReviewRequest !== undefined || resolveStageReviewId !== undefined)
+      ) {
+        if (!canStartDiscussionImplementation) {
+          setSubmitting(false);
+          setError(gt`This connection cannot change threads or projects.`);
+          return;
+        }
+        const liveShell = readThreadShell(
+          scopeThreadRef(props.environmentId, selectedContinueCandidate.link.threadId),
+        );
+        const fallbackModelSelection: ModelSelection | null =
+          liveShell?.modelSelection ??
+          activeSelection ??
+          (props.members[0]
+            ? {
+                instanceId: props.members[0].instanceId,
+                model: props.members[0].model,
+              }
+            : null);
+        if (!fallbackModelSelection) {
+          setSubmitting(false);
+          setError(gt`Choose an available model to implement with.`);
+          return;
+        }
+        const continueRuntimeMode = liveShell?.runtimeMode ?? projectDefaultRuntimeMode;
+        const continueWorkspace: "worktree" | "root" =
+          selectedContinueCandidate.thread?.worktreePath === null ? "root" : "worktree";
+        const continueTitleSeed =
+          selectedContinueCandidate.thread?.title.trim() ||
+          selectedContinueCandidate.link.label?.trim() ||
+          discussionDisplayTitle(props.discussionTitle) ||
+          gt`Implementation`;
+        const payloadSignature = JSON.stringify([
+          "continue",
+          props.runId,
+          props.request.turn,
+          selectedContinueCandidate.link.threadId,
+          built.text,
+          continueRuntimeMode,
+          stageReviewRequest,
+          resolveStageReviewId,
+        ]);
+        const idempotencyKey =
+          submitAttemptRef.current?.payload === payloadSignature
+            ? submitAttemptRef.current.key
+            : randomUUID();
+        submitAttemptRef.current = { payload: payloadSignature, key: idempotencyKey };
+        outcome = await dispatchStartDiscussionImplementation({
+          environmentId: props.environmentId,
+          projectId: props.projectId,
+          projectTitle: projectRecord?.title ?? gt`Project`,
+          baseRef: props.baseRef,
+          runId: props.runId,
+          discussionTitle: props.discussionTitle,
+          idempotencyKey,
+          turn: props.request.turn,
+          titleSeed: continueTitleSeed,
+          text: built.text,
+          context: undefined,
+          modelSelection: fallbackModelSelection,
+          runtimeMode: continueRuntimeMode,
+          workspace: continueWorkspace,
+          label: selectedContinueCandidate.link.label,
+          member: selectedContinueCandidate.link.member,
+          inheritMemberMemory: false,
+          useSwarm: false,
+          continueThreadId: selectedContinueCandidate.link.threadId,
+          stageReview: stageReviewRequest,
+          resolveStageReviewId,
+          suppressFreshFallbackNotice: true,
+          router,
+          onLinked: props.onLinked,
+        });
+      } else {
+        outcome = await dispatchContinueDiscussionImplementation({
+          environmentId: props.environmentId,
+          projectId: props.projectId,
+          runId: props.runId,
+          discussionTitle: props.discussionTitle,
+          turn: props.request.turn,
+          threadId: selectedContinueCandidate.link.threadId,
+          isRunning: selectedContinueCandidate.isRunning,
+          text: built.text,
+          fallbackRuntimeMode: projectDefaultRuntimeMode,
+          label: selectedContinueCandidate.link.label,
+          member: selectedContinueCandidate.link.member,
+          inheritedFrom: selectedContinueCandidate.link.inheritedFrom,
+          router,
+          onLinked: props.onLinked,
+        });
+      }
       setSubmitting(false);
       if (!outcome.ok) {
         if (!outcome.cancelled && outcome.error) setError(outcome.error);
         return;
       }
+      submitAttemptRef.current = null;
       props.onClose();
       return;
     }
@@ -549,6 +680,8 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
         selectedMemberIndex,
         effectiveInheritMemberMemory,
         effectiveUseSwarm,
+        stageReviewRequest,
+        resolveStageReviewId,
       ]);
       const idempotencyKey =
         submitAttemptRef.current?.payload === payloadSignature
@@ -571,6 +704,8 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
         member: selectedMemberIndex !== null ? selectedMemberIndex : undefined,
         inheritMemberMemory: effectiveInheritMemberMemory,
         useSwarm: effectiveUseSwarm,
+        ...(stageReviewRequest !== undefined ? { stageReview: stageReviewRequest } : {}),
+        ...(resolveStageReviewId !== undefined ? { resolveStageReviewId } : {}),
       };
       outcome = await dispatchStartDiscussionImplementation({
         environmentId: props.environmentId,
@@ -1005,6 +1140,140 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
                   </div>
                 ) : null}
               </>
+            ) : null}
+
+            {supportsDiscussionStageReview ? (
+              <div
+                data-discussion-stage-review-section="true"
+                className="grid gap-2.5 rounded-lg border border-border/60 bg-muted/20 px-3 py-2.5"
+              >
+                <div className="grid gap-1">
+                  <label
+                    className={cn(
+                      "flex items-center gap-2 text-xs font-medium text-foreground",
+                      submitting || hasBlockingStageReview || isContinueTargetStale
+                        ? "cursor-not-allowed text-muted-foreground"
+                        : "cursor-pointer",
+                    )}
+                  >
+                    <Checkbox
+                      checked={effectiveStageReviewEnabled}
+                      disabled={submitting || hasBlockingStageReview || isContinueTargetStale}
+                      onCheckedChange={(checked) => {
+                        setStageReviewEnabled(checked === true);
+                        markPendingLinkRetryDirty();
+                        if (error) setError(null);
+                      }}
+                    />
+                    <span className="min-w-0 truncate">
+                      <T>Auto-review in discussion when done</T>
+                    </span>
+                  </label>
+                  <p className="ps-6 text-2xs leading-relaxed text-muted-foreground">
+                    {hasBlockingStageReview ? (
+                      <T>Another automatic stage review is already active in this discussion.</T>
+                    ) : (
+                      <T>
+                        Freezes the completed snapshot and sends the stage report back to this
+                        discussion for review. You confirm before sending revisions.
+                      </T>
+                    )}
+                  </p>
+                </div>
+
+                {effectiveStageReviewEnabled ? (
+                  <div className="grid gap-2.5 border-t border-border/50 pt-2.5">
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-[10rem_minmax(0,1fr)]">
+                      <div className="grid gap-1">
+                        <label
+                          htmlFor="discussion-stage-review-stage"
+                          className="text-2xs font-medium text-muted-foreground"
+                        >
+                          <T>Stage name</T>
+                        </label>
+                        <Input
+                          id="discussion-stage-review-stage"
+                          size="compact"
+                          dir="auto"
+                          maxLength={80}
+                          disabled={submitting}
+                          value={stageName}
+                          placeholder={gt`Phase 1`}
+                          onChange={(event) => {
+                            setStageName(event.target.value);
+                            markPendingLinkRetryDirty();
+                          }}
+                        />
+                      </div>
+                      <div className="grid gap-1">
+                        <label
+                          htmlFor="discussion-stage-review-focus"
+                          className="text-2xs font-medium text-muted-foreground"
+                        >
+                          <T>Review focus (optional)</T>
+                        </label>
+                        <Input
+                          id="discussion-stage-review-focus"
+                          size="compact"
+                          dir="auto"
+                          maxLength={400}
+                          disabled={submitting}
+                          value={stageFocus}
+                          placeholder={gt`Visual layout, edge cases, regressions…`}
+                          onChange={(event) => {
+                            setStageFocus(event.target.value);
+                            markPendingLinkRetryDirty();
+                          }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-2xs font-medium text-muted-foreground">
+                        <T>Discussion follow-ups</T>
+                      </span>
+                      <div
+                        role="group"
+                        aria-label={gt`Discussion follow-ups`}
+                        className="inline-flex items-center rounded-lg bg-muted/50 p-0.5 text-xs"
+                      >
+                        {STAGE_REVIEW_FOLLOW_UP_PRESETS.map((preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            disabled={submitting}
+                            aria-pressed={stageFollowUps === preset}
+                            onClick={() => {
+                              setStageFollowUps(preset);
+                              markPendingLinkRetryDirty();
+                            }}
+                            className={cn(
+                              "inline-flex h-6 cursor-pointer items-center rounded-md px-2.5 text-xs transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60",
+                              stageFollowUps === preset
+                                ? "bg-background font-medium text-foreground shadow-xs"
+                                : "text-muted-foreground hover:text-foreground",
+                            )}
+                          >
+                            {preset === 0 ? <T>Single pass</T> : gt`${{ count: preset }} rounds`}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {targetUsesRootWorkspace ? (
+                      <p className="flex items-start gap-1.5 text-2xs leading-relaxed text-warning">
+                        <AlertTriangleIcon className="mt-0.5 size-3 shrink-0" aria-hidden />
+                        <span>
+                          <T>
+                            Current workspace requires a clean commit before auto-review.
+                            Uncommitted local edits will fall back to manual review.
+                          </T>
+                        </span>
+                      </p>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
             ) : null}
 
             <div className="grid gap-1.5">

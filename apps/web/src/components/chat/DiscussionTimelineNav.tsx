@@ -175,7 +175,9 @@ export function DiscussionTimelineNav({
                   <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                     <span className="flex w-full min-w-0 items-center gap-1.5">
                       <span className="min-w-0 flex-1 truncate font-medium leading-4" dir="auto">
-                        {item.title}
+                        {item.stageReviewStage
+                          ? gt`Stage review · ${{ stage: item.stageReviewStage }}`
+                          : item.title}
                       </span>
                       {!formattedTimestamp && scopeBadge ? (
                         <span className="max-w-18 shrink-0 truncate rounded bg-muted/70 px-1 py-px text-3xs font-normal text-muted-foreground">
