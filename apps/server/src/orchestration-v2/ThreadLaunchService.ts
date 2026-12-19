@@ -1980,6 +1980,11 @@ const make = Effect.gen(function* () {
   const prepareRun: ThreadLaunchService["Service"]["prepareRun"] = Effect.fn(
     "ThreadLaunchService.prepareRun",
   )(function* (input) {
+    // Reserve ownership before any read so a duplicate recovery/watcher probe never fails an
+    // active preparation if a transient read error occurs before deduplication.
+    const reservation = preparationReservationKey(input.threadId, input.runId, input.commandId);
+    if (!(yield* reservePreparation(reservation))) return;
+    let handedOff = false;
     const scheduled = yield* Effect.gen(function* () {
       const { thread, runs } = yield* threads.getThreadRecords(input.threadId, ["runs"], {
         runIds: [input.runId],
@@ -1987,13 +1992,25 @@ const make = Effect.gen(function* () {
       const run = runs.find((candidate) => candidate.id === input.runId);
       const workspacePreparation = run?.workspacePreparation;
       if (run?.status !== "preparing" || workspacePreparation === undefined) return;
-      const reservation = preparationReservationKey(input.threadId, run.id, input.commandId);
-      if (!(yield* reservePreparation(reservation))) return;
-      yield* scheduleRunPreparation(input, thread, run, workspacePreparation, reservation).pipe(
-        Effect.onError(() => releasePreparation(reservation)),
+      yield* Effect.uninterruptibleMask((restore) =>
+        restore(scheduleRunPreparation(input, thread, run, workspacePreparation, reservation)).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              handedOff = true;
+            }),
+          ),
+        ),
       );
-    }).pipe(Effect.exit);
+    }).pipe(
+      Effect.ensuring(
+        Effect.suspend(() => (handedOff ? Effect.void : releasePreparation(reservation))),
+      ),
+      Effect.exit,
+    );
     if (Exit.isFailure(scheduled)) {
+      if (Cause.hasInterruptsOnly(scheduled.cause)) {
+        return yield* Effect.interrupt;
+      }
       yield* failPreparedRun(
         input,
         input.threadId,

@@ -7472,3 +7472,111 @@ it.effect(
       }),
     ),
 );
+
+it.effect(
+  "WorkflowEngine keeps turn in runningThreads even when first post-launch interrupt succeeds with stopped (interrupt_requested)",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const startEntered = yield* Deferred.make<void>();
+        const startRelease = yield* Deferred.make<void>();
+        const watchInterruptSeen = yield* Deferred.make<void>();
+        let interruptCallCount = 0;
+        let interruptOutcome: "stopped" | "ended" = "stopped";
+        const db = NodeSqliteClient.layer({ filename: ":memory:" });
+        const agentsLayer = Layer.succeed(
+          WorkflowAgents,
+          WorkflowAgents.of({
+            start: () =>
+              Effect.gen(function* () {
+                yield* Deferred.succeed(startEntered, undefined);
+                yield* Deferred.await(startRelease);
+                return { threadId: "t-stop-accepted", turnId: "r-stop-accepted" };
+              }),
+            result: () =>
+              Effect.fail(
+                new WorkflowAgentError({ reason: "result read failed permanently", final: true }),
+              ),
+            interrupt: () =>
+              Effect.gen(function* () {
+                interruptCallCount += 1;
+                // Call 1 (post-launch) succeeds directly with `"stopped"` (`interrupt_requested`).
+                // Call 2 is the initial `settleTurn` watch seeing `"stopped"` while result fails.
+                if (interruptCallCount === 2) {
+                  yield* Deferred.succeed(watchInterruptSeen, undefined);
+                }
+                return interruptOutcome;
+              }),
+          }),
+        );
+        const migratedDb = Layer.effectDiscard(
+          WorkflowsMigration.pipe(
+            Effect.andThen(WorkflowSkippedRunsMigration),
+            Effect.andThen(WorkflowRunTagsMigration),
+            Effect.andThen(WorkflowMailSenderMigration),
+            Effect.andThen(WorkflowPoolsMigration),
+            Effect.andThen(WorkflowRunSubjectMigration),
+            Effect.andThen(WorkflowOpenedRunReceiptsMigration),
+            Effect.andThen(WorkflowRunTagIndexMigration),
+            Effect.andThen(WorkflowRunResultPreviewsMigration),
+          ),
+        ).pipe(Layer.provideMerge(db));
+        const engineLayer = WorkflowEngine.layer([discussion]).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              migratedDb,
+              agentsLayer,
+              Layer.succeed(WorkflowForge, unavailableForge),
+              layerGitEnv,
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          const store = yield* WorkflowStore.WorkflowStore;
+          const started = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: "main",
+              question: "Verify post-launch stopped still sets stopPending",
+              mode: "chat",
+              chat: { visibility: "public", recipients: [0], automatic: false, quotes: [] },
+              participants: [
+                { name: "Codex", instanceId: PROVIDER_A, model: "gpt-5.4" },
+                { name: "Neon", instanceId: PROVIDER_B, model: "gemini-4-neon" },
+              ],
+            },
+            { idempotencyKey: "stop-accepted-e2e-1" },
+          );
+          yield* Deferred.await(startEntered);
+          yield* store.mark(started.runId, "discussion-stop-0");
+          yield* Deferred.succeed(startRelease, undefined);
+          yield* Deferred.await(watchInterruptSeen);
+          yield* TestClock.adjust("1 second");
+          // Even though post-launch interrupt returned `"stopped"` without throwing, the run may
+          // still be active and MUST remain in `runningThreads` when `agents.result` fails!
+          const trackedBeforeEnd = yield* store.runningThreads(started.runId);
+          expect(trackedBeforeEnd).toEqual([
+            expect.objectContaining({
+              turn: expect.objectContaining({
+                threadId: "t-stop-accepted",
+                turnId: "r-stop-accepted",
+              }),
+            }),
+          ]);
+          const changes = yield* PubSub.subscribe(store.changes);
+          interruptOutcome = "ended";
+          yield* workflows.sweep;
+          while ((yield* store.runningThreads(started.runId)).length > 0) {
+            yield* PubSub.take(changes);
+          }
+          expect(yield* store.runningThreads(started.runId)).toEqual([]);
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(engineLayer, WorkflowStore.layer.pipe(Layer.provide(migratedDb))),
+          ),
+        );
+      }),
+    ),
+);

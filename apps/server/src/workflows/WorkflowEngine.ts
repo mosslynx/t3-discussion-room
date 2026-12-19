@@ -3494,14 +3494,11 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     for (const { key, intent } of intents) {
       if (Option.isNone(threadManagement)) continue;
       const launchLockKey = `${intent.runId}\0${intent.idempotencyKey}`;
-      // Never block another discussion's recovery or active watcher re-attachment behind an
-      // in-flight launch holding this key lock; the next sweep will re-check it.
-      const activeLaunchKeys = yield* discussionImplLaunches.activeKeys;
-      if (activeLaunchIntents.has(key) || activeLaunchKeys.includes(launchLockKey)) continue;
-      // Serialize recovery with concurrent same-key `startDiscussionImplementation` calls under
-      // the exact same lock hierarchy (`discussionImplLaunches` -> `discussionUpdates`) so a
-      // stale scan can never delete an intent reused or created by an overlapping launch.
-      const recovered = yield* discussionImplLaunches.withLock(
+      if (activeLaunchIntents.has(key)) continue;
+      // Atomically try the per-key lock without blocking so an in-flight launch on one discussion
+      // can never stall another discussion's recovery or active watcher re-attachment, while still
+      // serializing recovery against overlapping same-key launches under `discussionImplLaunches`.
+      const recoveredOption = yield* discussionImplLaunches.tryWithLock(
         launchLockKey,
         Effect.gen(function* () {
           if (activeLaunchIntents.has(key)) return null;
@@ -3799,6 +3796,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           return outcome;
         }),
       );
+      const recovered = Option.getOrElse(recoveredOption, () => null);
       if (recovered?.armedReviewId !== undefined) {
         yield* watchStageReview(recovered.runId, recovered.armedReviewId);
       }

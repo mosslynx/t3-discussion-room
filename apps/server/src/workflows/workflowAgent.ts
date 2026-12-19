@@ -536,6 +536,10 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
             { runId: run.runId, step: name, turn, error: interrupted.failure },
           );
           turn = { ...turn, stopPending: true };
+        } else if (interrupted.success === "stopped") {
+          // Interrupt was accepted (`interrupt_requested`) while the live run may still be
+          // settling; keep stopPending so a result read failure never drops `runningThreads`.
+          turn = { ...turn, stopPending: true };
         }
       }
       const startedAt = yield* Clock.currentTimeMillis;

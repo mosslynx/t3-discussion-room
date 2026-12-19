@@ -3,6 +3,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Scope from "effect/Scope";
@@ -138,5 +139,64 @@ describe("KeyedLock", () => {
       yield* Scope.close(callerScope, Exit.void);
       assert.isTrue(yield* Ref.get(finalized));
     }),
+  );
+
+  it.effect(
+    "tryWithLock skips a busy key without blocking and serializes withLock while held",
+    () =>
+      Effect.gen(function* () {
+        const lock = yield* KeyedLock.make<string>();
+        const events = yield* Ref.make<ReadonlyArray<string>>([]);
+        const record = (event: string) => Ref.update(events, (current) => [...current, event]);
+        const holderEntered = yield* Deferred.make<void>();
+        const holderRelease = yield* Deferred.make<void>();
+
+        const holder = yield* lock
+          .withLock(
+            "key",
+            Deferred.succeed(holderEntered, undefined).pipe(
+              Effect.andThen(Deferred.await(holderRelease)),
+            ),
+          )
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(holderEntered);
+
+        // While held, tryWithLock returns Option.none() immediately without running its effect.
+        const skipped = yield* lock.tryWithLock("key", record("skipped"));
+        assert.isTrue(Option.isNone(skipped));
+        assert.deepStrictEqual(yield* Ref.get(events), []);
+
+        yield* Deferred.succeed(holderRelease, undefined);
+        yield* Fiber.join(holder);
+        assert.deepStrictEqual(yield* lock.activeKeys, []);
+
+        // Once free, tryWithLock acquires the permit and blocks concurrent withLock until done.
+        const tryEntered = yield* Deferred.make<void>();
+        const tryRelease = yield* Deferred.make<void>();
+        const tryFiber = yield* lock
+          .tryWithLock(
+            "key",
+            record("try:start").pipe(
+              Effect.andThen(Deferred.succeed(tryEntered, undefined)),
+              Effect.andThen(Deferred.await(tryRelease)),
+              Effect.andThen(record("try:end")),
+              Effect.as("acquired"),
+            ),
+          )
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(tryEntered);
+
+        const waiter = yield* lock
+          .withLock("key", record("waiter"))
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        assert.deepStrictEqual(yield* Ref.get(events), ["try:start"]);
+
+        yield* Deferred.succeed(tryRelease, undefined);
+        const tryOutcome = yield* Fiber.join(tryFiber);
+        yield* Fiber.join(waiter);
+        assert.deepStrictEqual(tryOutcome, Option.some("acquired"));
+        assert.deepStrictEqual(yield* Ref.get(events), ["try:start", "try:end", "waiter"]);
+        assert.deepStrictEqual(yield* lock.activeKeys, []);
+      }),
   );
 });

@@ -64,6 +64,9 @@ interface LaunchFixtureOptions {
   readonly generateBranchName?: TextGeneration.TextGeneration["Service"]["generateBranchName"];
   readonly serverSettings?: Parameters<typeof ServerSettings.layerTest>[0];
   readonly isScratch?: boolean;
+  readonly wrapThreads?: (
+    service: ThreadManagement.ThreadManagementService["Service"],
+  ) => ThreadManagement.ThreadManagementService["Service"];
 }
 
 const makeLaunchFixture = (options: LaunchFixtureOptions) => {
@@ -93,6 +96,12 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
     ...(options.serverSettings === undefined ? {} : { settings: options.serverSettings }),
   });
   const overrides = Layer.mergeAll(
+    Layer.effect(
+      ThreadManagement.ThreadManagementService,
+      Effect.map(ThreadManagement.ThreadManagementService, (service) =>
+        options.wrapThreads === undefined ? service : options.wrapThreads(service),
+      ),
+    ),
     Layer.effect(
       ProjectService.ProjectService,
       Effect.map(ProjectService.ProjectService, (service) =>
@@ -959,6 +968,76 @@ it.live(
             { concurrency: "unbounded" },
           );
           assert.equal(fixture.setupCalls.length, 1);
+
+          yield* Deferred.succeed(allowSetup, undefined);
+          const settled = yield* preparationSettled(launched.threadId);
+          assert.equal(settled.runs[0]?.status, "starting");
+          assert.equal(fixture.setupCalls.length, 1);
+          assert.isNotNull((yield* threads.getThreadShell(launched.threadId))?.worktreePath);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+);
+
+it.live(
+  "overlapping prepareRun checks reservation before reading runs and never fails an active preparation on transient read errors",
+  () =>
+    withGitRepo("launch-prepare-reservation-first-", ({ repo }) =>
+      Effect.gen(function* () {
+        const setupEntered = yield* Deferred.make<void>();
+        const allowSetup = yield* Deferred.make<void>();
+        let failRunReads = false;
+        let runReadsWhileArmed = 0;
+        const fixture = makeLaunchFixture({
+          workspaceRoot: repo,
+          runSetup: () =>
+            Deferred.succeed(setupEntered, undefined).pipe(
+              Effect.andThen(Deferred.await(allowSetup)),
+              Effect.as({ status: "no-script" as const }),
+            ),
+          wrapThreads: (service) => ({
+            ...service,
+            getThreadRecords: ((threadId, sections, opts) => {
+              if (failRunReads) {
+                runReadsWhileArmed += 1;
+                return Effect.fail({
+                  _tag: "MockTransientReadError",
+                  message: "Transient projection read outage",
+                }) as never;
+              }
+              return service.getThreadRecords(threadId, sections, opts);
+            }) as ThreadManagement.ThreadManagementService["Service"]["getThreadRecords"],
+          }),
+        });
+        yield* Effect.gen(function* () {
+          const launches = yield* ThreadLaunch.ThreadLaunchService;
+          const threads = yield* ThreadManagement.ThreadManagementService;
+          const launched = yield* launches.launch(
+            launchInput({
+              command: CommandId.make("command:launch:res-first:initial"),
+              thread: "thread:res-first",
+              message: "Prepare with active reservation",
+              workspace: { type: "worktree", baseRef: "main" },
+            }),
+          );
+          const runId = launched.projection.runs[0]!.id;
+          yield* Deferred.await(setupEntered);
+
+          // Simulate a transient getThreadRecords outage while an overlapping recovery/watcher
+          // probe calls prepareRun for the already-reserved preparation: prepareRun MUST return
+          // immediately without reading runs or dispatching `prepared-run.fail`!
+          failRunReads = true;
+          yield* launches.prepareRun({
+            commandId: CommandId.make("command:launch:res-first:watcher-probe"),
+            threadId: launched.threadId,
+            runId,
+          });
+          failRunReads = false;
+          assert.equal(runReadsWhileArmed, 0);
+          assert.equal(
+            (yield* threads.getThreadProjection(launched.threadId)).runs[0]?.status,
+            "preparing",
+          );
 
           yield* Deferred.succeed(allowSetup, undefined);
           const settled = yield* preparationSettled(launched.threadId);
