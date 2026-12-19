@@ -22,6 +22,7 @@ import {
   discussionImplStep,
   discussionReviewStep,
   discussionStageReviewStep,
+  indexDiscussionStageReviews,
   indexDiscussionStageReviewsByTurn,
   isDiscussionStageReviewActive,
   isDiscussionValidReplyText,
@@ -454,6 +455,27 @@ describe("discussion implementation & review workflow contracts", () => {
     expect(resolveDiscussionStageReviewByTurn(steps, 2)).toBeNull();
     expect(indexDiscussionStageReviewsByTurn(steps).get(3)).toEqual([awaiting]);
     expect(resolveDiscussionStageReviewForThread(steps, t1)).toEqual(awaiting);
+    const indexed = indexDiscussionStageReviews(steps);
+    expect(indexed.all).toEqual([awaiting]);
+    expect(indexed.active).toEqual(awaiting);
+    expect(indexed.latestFailed).toBeNull();
+    expect(indexed.byTurn.get(3)).toEqual([awaiting]);
+    expect(indexed.latestByThread.get(t1)).toEqual(awaiting);
+    const failedWithReasonCode = decodeRecord({
+      ...armed,
+      reviewId: "stage-review:2",
+      status: "failed",
+      reasonCode: "shared_root_dirty",
+      reason: "Current workspace has uncommitted changes.",
+      updatedAt: "2026-06-01T10:06:00.000Z",
+    });
+    expect(failedWithReasonCode.reasonCode).toBe("shared_root_dirty");
+    expect(
+      indexDiscussionStageReviews([
+        ...steps,
+        { name: discussionStageReviewStep(3), status: "completed", result: failedWithReasonCode },
+      ]).latestFailed,
+    ).toEqual(failedWithReasonCode);
 
     // V1 followUps must be strictly 0 | 2 | 4, and standalone resolveStageReview only accepts "accepted".
     const decodeStageReq = Schema.decodeUnknownOption(DiscussionStageReviewRequest);

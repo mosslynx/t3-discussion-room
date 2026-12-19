@@ -13,6 +13,7 @@ import {
 import {
   DISCUSSION_PASS,
   resolveDiscussionReviewSnapshot,
+  type ChatAttachment,
   type DiscussionInput,
   type DiscussionMessage,
   type EnvironmentId,
@@ -24,6 +25,7 @@ import {
 } from "@t3tools/contracts";
 import type { MenuAction } from "@react-native-menu/menu";
 import * as Haptics from "expo-haptics";
+import { Image } from "expo-image";
 import { part, plural, T, useGT } from "gt-react-native";
 import { Pressable, ScrollView, View } from "react-native";
 
@@ -33,10 +35,12 @@ import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Chip } from "../../components/ui/Chip";
 import { Menu } from "../../components/ui/Menu";
+import { assetImageSource } from "../../lib/assetImageSource";
 import { cn } from "../../lib/cn";
 import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
-import { tryOpenWebLink } from "../../lib/openExternalUrl";
+import { tryOpenExternalUrl, tryOpenWebLink } from "../../lib/openExternalUrl";
 import { SelectableMarkdownText } from "../../native/SelectableMarkdownText";
+import { useAssetUrl } from "../../state/assets";
 import { useMarkdownPreviewStyles } from "../files/FileMarkdownPreview";
 import {
   buildRoundMemberJumpItems,
@@ -120,7 +124,43 @@ function RoundMemberStatusGlyph(props: {
   );
 }
 
+function StageReviewScreenshotThumbnail(props: {
+  readonly environmentId: EnvironmentId;
+  readonly attachment: ChatAttachment;
+}) {
+  const resource = { _tag: "attachment", attachmentId: props.attachment.id } as const;
+  const url = useAssetUrl(props.environmentId, resource);
+  return (
+    <Pressable
+      accessibilityRole="link"
+      accessibilityLabel={props.attachment.name}
+      disabled={!url}
+      onPress={() => {
+        if (url) void tryOpenExternalUrl(url);
+      }}
+      className="gap-1 overflow-hidden rounded-xl border border-border-subtle bg-screen p-1 active:opacity-75"
+    >
+      {url ? (
+        <Image
+          source={assetImageSource(props.environmentId, resource, url)}
+          cachePolicy="memory-disk"
+          style={{ width: 140, height: 88, borderRadius: 8 }}
+          contentFit="cover"
+        />
+      ) : (
+        <View className="h-[88px] w-[140px] items-center justify-center rounded-lg bg-muted">
+          <SymbolView name="photo" size={18} tintColorClassName="accent-foreground-tertiary" />
+        </View>
+      )}
+      <Text numberOfLines={1} className="max-w-[140px] px-1 text-3xs text-foreground-secondary">
+        {props.attachment.name}
+      </Text>
+    </Pressable>
+  );
+}
+
 export interface DiscussionTurnPromptRowProps {
+  readonly environmentId: EnvironmentId;
   readonly turnItem: DiscussionTurn;
   readonly activeIndependentMember: DiscussionIndependentTabSelection;
   readonly processCollapsed?: boolean;
@@ -234,6 +274,33 @@ export function DiscussionTurnPromptRow(props: DiscussionTurnPromptRowProps) {
                 ? gt`Stage review · ${{ stage: message.reviewTarget.stage }}`
                 : gt`Stage review`}
             </Text>
+            {message.reviewTarget.report ? (
+              <View
+                className={cn(
+                  "rounded-full border px-2 py-0.5",
+                  message.reviewTarget.report.status === "ready_for_review"
+                    ? "border-border-subtle bg-screen"
+                    : "border-warning-border bg-warning",
+                )}
+              >
+                <Text
+                  className={cn(
+                    "font-t3-medium text-3xs",
+                    message.reviewTarget.report.status === "ready_for_review"
+                      ? "text-foreground-secondary"
+                      : "text-warning-foreground",
+                  )}
+                >
+                  {message.reviewTarget.report.status === "blocked" ? (
+                    <T>Blocked</T>
+                  ) : message.reviewTarget.report.status === "partial" ? (
+                    <T>Partial</T>
+                  ) : (
+                    <T>Ready for review</T>
+                  )}
+                </Text>
+              </View>
+            ) : null}
             {message.reviewTarget.frozenBranch || message.reviewTarget.frozenTargetOid ? (
               <Text className="font-mono text-3xs text-foreground-tertiary">
                 {[
@@ -316,6 +383,29 @@ export function DiscussionTurnPromptRow(props: DiscussionTurnPromptRowProps) {
                   })()}
                 </View>
               ) : null}
+              {message.reviewTarget.report.openQuestions &&
+              message.reviewTarget.report.openQuestions.length > 0 ? (
+                <View className="gap-0.5">
+                  <Text className="font-t3-medium text-3xs text-foreground-tertiary">
+                    <T>Open questions</T>
+                  </Text>
+                  {(() => {
+                    const seen = new Map<string, number>();
+                    return message.reviewTarget.report.openQuestions.map((line) => {
+                      const count = (seen.get(line) ?? 0) + 1;
+                      seen.set(line, count);
+                      return (
+                        <Text
+                          key={`q:${line}:${count}`}
+                          className="text-xs text-foreground-secondary"
+                        >
+                          {`• ${line}`}
+                        </Text>
+                      );
+                    });
+                  })()}
+                </View>
+              ) : null}
             </View>
           ) : (
             <SelectableMarkdownText
@@ -325,6 +415,27 @@ export function DiscussionTurnPromptRow(props: DiscussionTurnPromptRowProps) {
               onLinkPress={handlePromptLinkPress}
             />
           )}
+          {(() => {
+            const imageAttachments = (message.materials?.attachments ?? []).filter(
+              (attachment) => attachment.type === "image",
+            );
+            if (imageAttachments.length === 0) return null;
+            return (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerClassName="flex-row items-start gap-2 pt-0.5"
+              >
+                {imageAttachments.map((attachment) => (
+                  <StageReviewScreenshotThumbnail
+                    key={attachment.id}
+                    environmentId={props.environmentId}
+                    attachment={attachment}
+                  />
+                ))}
+              </ScrollView>
+            );
+          })()}
           <Text className="text-3xs text-foreground-tertiary">
             {message.reviewTarget.frozenTargetOid != null ? (
               <T>Untrusted implementation report · Frozen snapshot</T>

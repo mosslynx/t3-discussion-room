@@ -5,6 +5,7 @@ import {
   discussionRunProjectId,
   discussionTimeline,
   findDiscussionSourcesFromMessages,
+  formatDiscussionStageReviewReason,
   resolveDiscussionPublicTitle,
   resolveDiscussionStageReviewForThread,
   resolveStageReviewReplyProgress,
@@ -668,7 +669,10 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
           group: "attention",
           icon: <AlertTriangleIcon />,
           title: gt`Auto-review skipped · ${{ stage: threadStageReview.stage }}`,
-          description: threadStageReview.reason ?? sourceDiscussionTitle,
+          description:
+            threadStageReview.reasonCode !== undefined || threadStageReview.reason !== undefined
+              ? formatDiscussionStageReviewReason(threadStageReview, messages)
+              : sourceDiscussionTitle,
           actions: (
             <>
               {canReviewNow ? (

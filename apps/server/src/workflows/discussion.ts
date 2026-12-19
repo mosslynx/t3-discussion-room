@@ -20,9 +20,11 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Activity } from "effect/workflow";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import {
   buildDiscussionReviewMemberPrefix,
   formatDiscussionReviewHistoryMarker,
@@ -525,6 +527,40 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
           // Automated stage reviews must fail closed rather than collecting blind reviews without
           // the frozen snapshot or untrusted report when the implementation thread became unavailable.
           speakers = [];
+        }
+      }
+    }
+    // Outside Activity.make: on crash replays after prepare-review completed, verify live thread
+    // availability and stop marks so an archived/deleted implementation or cancelled stage review
+    // never starts member replies.
+    if (
+      turn >= replayUntil &&
+      message.reviewTarget?.stageReviewId !== undefined &&
+      !message.shareOnly &&
+      speakers.length > 0
+    ) {
+      if (yield* run.store.marked(run.runId, discussionStopKey(turn))) {
+        speakers = [];
+        stopped = true;
+      } else {
+        const threadManagement = yield* Effect.serviceOption(
+          ThreadManagement.ThreadManagementService,
+        );
+        if (Option.isSome(threadManagement)) {
+          const shellResult = yield* Effect.result(
+            threadManagement.value
+              .getThreadShell(message.reviewTarget.threadId)
+              .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+          );
+          if (
+            Result.isSuccess(shellResult) &&
+            (shellResult.success === null ||
+              shellResult.success.archivedAt !== null ||
+              shellResult.success.deletedAt !== null)
+          ) {
+            speakers = [];
+            stopped = true;
+          }
         }
       }
     }

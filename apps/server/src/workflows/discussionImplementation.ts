@@ -358,16 +358,30 @@ const readLatestAssistantSummary = Effect.fn("DiscussionImplementation.readLates
   },
 );
 
+export type WorkspaceRepoLayout = "single" | "multi" | "unavailable";
+
+export const inspectWorkspaceRepoLayout = Effect.fn(
+  "DiscussionImplementation.inspectWorkspaceRepoLayout",
+)(function* (projectId: ProjectId): Effect.fn.Return<WorkspaceRepoLayout> {
+  const taskFoldersOption = yield* Effect.serviceOption(TaskFolders.TaskFolders);
+  if (Option.isNone(taskFoldersOption)) return "unavailable" as const;
+  const planResult = yield* Effect.result(
+    taskFoldersOption.value
+      .plan({ projectId })
+      .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+  );
+  if (Result.isFailure(planResult)) return "unavailable" as const;
+  const plan = planResult.success;
+  if (plan === null) return "unavailable" as const;
+  return !plan.projectIsRepository || plan.repositories.length > 0
+    ? ("multi" as const)
+    : ("single" as const);
+});
+
 export const isMultiRepoTaskFolderProject = Effect.fn(
   "DiscussionImplementation.isMultiRepoTaskFolder",
 )(function* (projectId: ProjectId) {
-  const taskFoldersOption = yield* Effect.serviceOption(TaskFolders.TaskFolders);
-  if (Option.isNone(taskFoldersOption)) return false;
-  const plan = yield* taskFoldersOption.value.plan({ projectId }).pipe(
-    Effect.provideService(SqlClient.SafeIntegers, false),
-    Effect.orElseSucceed(() => null),
-  );
-  return plan !== null && (!plan.projectIsRepository || plan.repositories.length > 0);
+  return (yield* inspectWorkspaceRepoLayout(projectId)) === "multi";
 });
 
 const resolveCommitOid = Effect.fn("DiscussionImplementation.resolveCommitOid")(function* (
@@ -898,6 +912,14 @@ export const rebuildDiscussionReviewFromSnapshot = Effect.fn(
   );
   const git = Option.getOrNull(yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver));
   const { thread: implThread, project, cwd: implCwd } = validated;
+  if (
+    input.reviewTarget?.stageReviewId !== undefined &&
+    (implThread.archivedAt !== null || implThread.deletedAt !== null)
+  ) {
+    return yield* new DiscussionImplementationError({
+      reason: "Implementation thread was archived or deleted before stage review.",
+    });
+  }
   const stageReportSection =
     input.reviewTarget?.report !== undefined
       ? formatUntrustedStageReportSection(input.reviewTarget.report, input.reviewTarget.focus)

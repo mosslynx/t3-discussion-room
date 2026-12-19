@@ -21,6 +21,7 @@ import {
   discussionReplyStep,
   discussionScope,
   discussionSummaryStep,
+  indexDiscussionStageReviews,
   indexDiscussionStageReviewsByTurn,
   isDiscussionArchived,
   isDiscussionPinned,
@@ -41,6 +42,8 @@ import {
   type DiscussionReviewTarget,
   type DiscussionStageReport,
   type DiscussionStageReviewFollowUps,
+  type DiscussionStageReviewIndex,
+  type DiscussionStageReviewReasonCode,
   type DiscussionStageReviewRecord,
   type DiscussionStageReviewRequest,
   type DiscussionStageReviewResolution,
@@ -5943,6 +5946,7 @@ export function findDiscussionSourceFromMessages(
 export {
   DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
   DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS,
+  indexDiscussionStageReviews,
   indexDiscussionStageReviewsByTurn,
   isDiscussionStageReviewActive,
   isDiscussionValidReplyText,
@@ -5952,6 +5956,8 @@ export {
   resolveDiscussionStageReviews,
   type DiscussionStageReport,
   type DiscussionStageReviewFollowUps,
+  type DiscussionStageReviewIndex,
+  type DiscussionStageReviewReasonCode,
   type DiscussionStageReviewRecord,
   type DiscussionStageReviewRequest,
   type DiscussionStageReviewResolution,
@@ -6008,4 +6014,95 @@ export function resolveStageReviewReplyProgress(
     total,
     summarized,
   };
+}
+
+export function formatDiscussionStageReviewReason(
+  record: Pick<DiscussionStageReviewRecord, "status" | "reasonCode" | "reason">,
+  resolve: M = mSource,
+): string {
+  switch (record.reasonCode) {
+    case "cancelled_by_user":
+      return resolve(msg("Stage review cancelled."));
+    case "discussion_archived":
+      return resolve(msg("Discussion was archived before stage review finished."));
+    case "discussion_reopened":
+      return resolve(msg("Discussion was reopened before stage review finished."));
+    case "discussion_paused":
+      return resolve(msg("Discussion is paused. Resume it and trigger review manually."));
+    case "discussion_ended":
+      return resolve(msg("Discussion ended before stage review finished."));
+    case "discussion_busy":
+      return resolve(
+        msg("Discussion remained busy with queued messages. Trigger review manually when ready."),
+      );
+    case "no_active_members":
+      return resolve(msg("No active discussion members were available to review this stage."));
+    case "thread_unlinked":
+      return resolve(msg("Implementation thread was unlinked from this discussion."));
+    case "thread_deleted_or_archived":
+      return resolve(msg("Implementation thread was deleted or archived."));
+    case "implementation_stopped":
+      return resolve(
+        msg(
+          "Implementation stopped before submitting a stage report. You can still review the changes manually.",
+        ),
+      );
+    case "implementation_failed":
+      return resolve(
+        msg(
+          "Implementation ended before submitting a stage report. You can still review the changes manually.",
+        ),
+      );
+    case "missing_stage_report":
+      return resolve(
+        msg(
+          "Implementation finished without submitting a structured stage report. You can still review the changes manually.",
+        ),
+      );
+    case "workspace_unavailable":
+      return resolve(
+        msg("Implementation workspace could not be verified for auto-review. Review manually."),
+      );
+    case "multi_repo_unsupported":
+      return resolve(
+        msg("Automatic stage review requires a single Git repository workspace. Review manually."),
+      );
+    case "git_unavailable":
+      return resolve(
+        msg("Git checkpointing could not be verified for this workspace. Review manually."),
+      );
+    case "shared_root_dirty":
+      return resolve(
+        msg(
+          "Current workspace has uncommitted changes. Commit them or review manually so unrelated edits are not shared.",
+        ),
+      );
+    case "newer_run_started":
+      return resolve(
+        msg(
+          "A newer run started on the implementation thread before a clean snapshot could be frozen. Review manually.",
+        ),
+      );
+    case "snapshot_freeze_failed":
+      return resolve(
+        msg("Could not freeze a code snapshot for the implementation worktree. Review manually."),
+      );
+    case "queued_replaced":
+      return resolve(msg("Queued stage review was replaced by another message."));
+    case "queued_cancelled":
+      return resolve(msg("Queued stage review was cancelled before starting."));
+    case "round_stopped":
+      return resolve(msg("Stage review round was stopped."));
+    case "no_valid_reply":
+      return resolve(msg("No discussion member completed a valid review reply for this stage."));
+    case "dispatch_failed":
+      return record.reason ?? resolve(msg("Could not send the stage review to the discussion."));
+    default:
+      return (
+        record.reason ??
+        (record.status === "failed"
+          ? resolve(msg("Stage review failed."))
+          : resolve(msg("Stage handoff ended.")))
+      );
+  }
 }

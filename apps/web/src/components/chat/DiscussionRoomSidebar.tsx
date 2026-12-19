@@ -8,7 +8,7 @@ import {
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import {
   AuthOrchestrationOperateScope,
-  resolveDiscussionStageReviewForThread,
+  indexDiscussionStageReviews,
   resolveEnvironmentMachineKind,
   type DiscussionInput,
   type DiscussionStageReviewRecord,
@@ -2124,36 +2124,41 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                       aria-label={gt`Linked implementation threads`}
                       className="m-0 flex list-none flex-col gap-0.5 p-0"
                     >
-                      {props.implementations.toReversed().map((item) => (
-                        <DiscussionImplementationRow
-                          key={item.link.threadId}
-                          environmentId={props.environmentId}
-                          item={item}
-                          stageReview={
-                            props.steps
-                              ? resolveDiscussionStageReviewForThread(
-                                  props.steps,
-                                  item.link.threadId,
-                                )
-                              : null
-                          }
-                          isActiveImplementation={
-                            props.activeImplementationThreadId === item.link.threadId
-                          }
-                          isEnded={props.isEnded}
-                          canUpdateDiscussion={canUpdateDiscussion}
-                          removing={removingThreadId === item.link.threadId}
-                          onOpenImplementationThread={props.onOpenImplementationThread}
-                          onOpenImplementationInAllThreads={props.onOpenImplementationInAllThreads}
-                          onReviewImplementationThread={props.onReviewImplementationThread}
-                          onRequestRemoveImplementation={
-                            props.onUnlinkImplementationThread || props.onDeleteImplementationThread
-                              ? handleRequestRemoveImplementation
-                              : undefined
-                          }
-                          onCloseMobile={props.onCloseMobile}
-                        />
-                      ))}
+                      {(() => {
+                        const stageReviewIndex = props.steps
+                          ? indexDiscussionStageReviews(props.steps)
+                          : null;
+                        return props.implementations
+                          .toReversed()
+                          .map((item) => (
+                            <DiscussionImplementationRow
+                              key={item.link.threadId}
+                              environmentId={props.environmentId}
+                              item={item}
+                              stageReview={
+                                stageReviewIndex?.latestByThread.get(item.link.threadId) ?? null
+                              }
+                              isActiveImplementation={
+                                props.activeImplementationThreadId === item.link.threadId
+                              }
+                              isEnded={props.isEnded}
+                              canUpdateDiscussion={canUpdateDiscussion}
+                              removing={removingThreadId === item.link.threadId}
+                              onOpenImplementationThread={props.onOpenImplementationThread}
+                              onOpenImplementationInAllThreads={
+                                props.onOpenImplementationInAllThreads
+                              }
+                              onReviewImplementationThread={props.onReviewImplementationThread}
+                              onRequestRemoveImplementation={
+                                props.onUnlinkImplementationThread ||
+                                props.onDeleteImplementationThread
+                                  ? handleRequestRemoveImplementation
+                                  : undefined
+                              }
+                              onCloseMobile={props.onCloseMobile}
+                            />
+                          ));
+                      })()}
                     </ul>
                   </section>
                 ) : null}

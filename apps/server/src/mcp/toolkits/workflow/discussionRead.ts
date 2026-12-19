@@ -368,7 +368,7 @@ function extractChatTurns(
 
     sources.set(discussionMessageStep(turn), {
       step: discussionMessageStep(turn),
-      author: "user",
+      author: message.reviewTarget?.stageReviewId !== undefined ? "system" : "user",
       text: message.question,
     });
 

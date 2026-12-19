@@ -16,6 +16,7 @@ import {
   discussionTimeline,
   discussionTurnSummary,
   discussionViewItems,
+  formatDiscussionStageReviewReason,
   isDiscussionPublicTurn,
   isDiscussionTurnRunning,
   nextDiscussionMemberName,
@@ -40,13 +41,11 @@ import {
   ThreadId,
   discussionMessageStep,
   discussionScope,
-  indexDiscussionStageReviewsByTurn,
+  indexDiscussionStageReviews,
   isDiscussionArchived,
   isDiscussionPinned,
   isDiscussionValidReplyText,
-  resolveActiveDiscussionStageReview,
   resolveDiscussionRoster,
-  resolveDiscussionStageReviews,
   resolveDiscussionSummaryModel,
   type DiscussionStageReviewRecord,
   type DiscussionStageReviewRequest,
@@ -1431,17 +1430,11 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     serverConfig?.environment.capabilities.discussionMemberFork === true;
   const supportsDiscussionStageReview =
     serverConfig?.environment.capabilities.discussionStageReview === true;
-  const activeStageReview = data ? resolveActiveDiscussionStageReview(data.steps) : null;
-  const latestFailedStageReview = data
-    ? (() => {
-        const all = resolveDiscussionStageReviews(data.steps);
-        const latest = all.at(-1);
-        return latest?.status === "failed" ? latest : null;
-      })()
-    : null;
-  const stageReviewsByTurn = data
-    ? indexDiscussionStageReviewsByTurn(data.steps)
-    : new Map<number, ReadonlyArray<DiscussionStageReviewRecord>>();
+  const stageReviewIndex = data ? indexDiscussionStageReviews(data.steps) : null;
+  const activeStageReview = stageReviewIndex?.active ?? null;
+  const latestFailedStageReview = stageReviewIndex?.latestFailed ?? null;
+  const stageReviewsByTurn =
+    stageReviewIndex?.byTurn ?? new Map<number, ReadonlyArray<DiscussionStageReviewRecord>>();
   const [mutatingStageReview, setMutatingStageReview] = useState(false);
   const canImplement = Boolean(
     run &&
@@ -2153,7 +2146,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     if (!run || !data || !queuedDiscussion || !canMutateQueue) return;
     const queuedStageReviewId = queuedDiscussion.message.reviewTarget?.stageReviewId ?? null;
     if (queuedStageReviewId !== null) {
-      const matchingReview = resolveDiscussionStageReviews(data.steps).find(
+      const matchingReview = stageReviewIndex?.all.find(
         (item) => item.reviewId === queuedStageReviewId,
       );
       if (matchingReview) {
@@ -3292,6 +3285,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         latestScopedTurnItem !== null && row.turn.turn === latestScopedTurnItem.turn;
       return (
         <DiscussionTurnPromptRow
+          environmentId={environmentId}
           turnItem={row.turn}
           activeIndependentMember={row.activeIndependentMember}
           processCollapsed={row.processCollapsed}
@@ -3865,9 +3859,10 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 >
                   {gt`Auto-review skipped · ${{ stage: latestFailedStageReview.stage }}`}
                 </Text>
-                {latestFailedStageReview.reason ? (
+                {latestFailedStageReview.reasonCode !== undefined ||
+                latestFailedStageReview.reason !== undefined ? (
                   <Text className="text-2xs text-warning-foreground">
-                    {latestFailedStageReview.reason}
+                    {formatDiscussionStageReviewReason(latestFailedStageReview, m)}
                   </Text>
                 ) : null}
               </View>

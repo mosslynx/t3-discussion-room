@@ -255,6 +255,33 @@ export type DiscussionStageReviewStatus = typeof DiscussionStageReviewStatus.Typ
 export const DiscussionStageReviewResolution = Schema.Literals(["accepted", "continued"]);
 export type DiscussionStageReviewResolution = typeof DiscussionStageReviewResolution.Type;
 
+export const DiscussionStageReviewReasonCode = Schema.Literals([
+  "cancelled_by_user",
+  "discussion_archived",
+  "discussion_reopened",
+  "discussion_paused",
+  "discussion_ended",
+  "discussion_busy",
+  "no_active_members",
+  "thread_unlinked",
+  "thread_deleted_or_archived",
+  "implementation_stopped",
+  "implementation_failed",
+  "missing_stage_report",
+  "workspace_unavailable",
+  "multi_repo_unsupported",
+  "git_unavailable",
+  "shared_root_dirty",
+  "newer_run_started",
+  "snapshot_freeze_failed",
+  "queued_replaced",
+  "queued_cancelled",
+  "round_stopped",
+  "no_valid_reply",
+  "dispatch_failed",
+]);
+export type DiscussionStageReviewReasonCode = typeof DiscussionStageReviewReasonCode.Type;
+
 export const DiscussionStageReviewRecord = Schema.Struct({
   reviewId: TrimmedNonEmptyString,
   threadId: ThreadId,
@@ -279,6 +306,7 @@ export const DiscussionStageReviewRecord = Schema.Struct({
   snapshotRef: Schema.optionalKey(Schema.NullOr(Schema.String)),
   report: Schema.optionalKey(DiscussionStageReport),
   screenshotAttachmentIds: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+  reasonCode: Schema.optionalKey(DiscussionStageReviewReasonCode),
   reason: Schema.optionalKey(TrimmedNonEmptyString),
   stale: Schema.optionalKey(Schema.Boolean),
   resolution: Schema.optionalKey(DiscussionStageReviewResolution),
@@ -418,41 +446,83 @@ export function isDiscussionStageReviewActive(
   );
 }
 
+export interface DiscussionStageReviewIndex {
+  readonly all: ReadonlyArray<DiscussionStageReviewRecord>;
+  readonly active: DiscussionStageReviewRecord | null;
+  readonly latestFailed: DiscussionStageReviewRecord | null;
+  readonly byTurn: ReadonlyMap<number, ReadonlyArray<DiscussionStageReviewRecord>>;
+  readonly latestByThread: ReadonlyMap<ThreadId, DiscussionStageReviewRecord>;
+}
+
 /**
- * Latest stage-review handoff state per `reviewId`, replaying append-only `stage-review-<seq>`
- * steps in ascending sequence order.
+ * Latest stage-review handoff state per `reviewId`, scanning append-only `stage-review-<seq>`
+ * steps in a single pass and tracking the highest sequence number per review without sorting all
+ * historical steps.
  */
 export function resolveDiscussionStageReviews(
   steps: ReadonlyArray<DiscussionStep>,
 ): DiscussionStageReviewRecord[] {
-  const entries: Array<{ readonly seq: number; readonly record: DiscussionStageReviewRecord }> = [];
+  const latestByReviewId = new Map<
+    string,
+    { readonly seq: number; readonly record: DiscussionStageReviewRecord }
+  >();
   for (const step of steps) {
     const match = /^stage-review-(\d+)$/.exec(step.name);
     if (!match || step.status !== "completed") continue;
     const seq = Number(match[1]);
     if (!Number.isSafeInteger(seq)) continue;
     const decoded = decodeStageReviewRecord(step.result);
-    if (Option.isSome(decoded)) {
-      entries.push({ seq, record: decoded.value });
+    if (Option.isNone(decoded)) continue;
+    const prev = latestByReviewId.get(decoded.value.reviewId);
+    if (prev === undefined || seq >= prev.seq) {
+      latestByReviewId.set(decoded.value.reviewId, { seq, record: decoded.value });
     }
   }
-  entries.sort((left, right) => left.seq - right.seq);
-  const byReviewId = new Map<string, DiscussionStageReviewRecord>();
-  for (const entry of entries) {
-    byReviewId.set(entry.record.reviewId, entry.record);
+  if (latestByReviewId.size <= 1) {
+    return [...latestByReviewId.values()].map((entry) => entry.record);
   }
-  return [...byReviewId.values()];
+  return [...latestByReviewId.values()]
+    .sort((left, right) => left.seq - right.seq)
+    .map((entry) => entry.record);
+}
+
+/**
+ * Parses `stage-review-<seq>` steps once and builds lookup indexes by turn, thread, and status.
+ */
+export function indexDiscussionStageReviews(
+  steps: ReadonlyArray<DiscussionStep>,
+): DiscussionStageReviewIndex {
+  const all = resolveDiscussionStageReviews(steps);
+  let active: DiscussionStageReviewRecord | null = null;
+  const byTurn = new Map<number, Array<DiscussionStageReviewRecord>>();
+  const latestByThread = new Map<ThreadId, DiscussionStageReviewRecord>();
+  for (const review of all) {
+    if (isDiscussionStageReviewActive(review)) {
+      active = review;
+    }
+    if (review.reviewTurn !== undefined) {
+      const list = byTurn.get(review.reviewTurn);
+      if (list) list.push(review);
+      else byTurn.set(review.reviewTurn, [review]);
+    }
+    const existingForThread = latestByThread.get(review.threadId);
+    if (
+      existingForThread === undefined ||
+      isDiscussionStageReviewActive(review) ||
+      !isDiscussionStageReviewActive(existingForThread)
+    ) {
+      latestByThread.set(review.threadId, review);
+    }
+  }
+  const latest = all.at(-1);
+  const latestFailed = latest?.status === "failed" ? latest : null;
+  return { all, active, latestFailed, byTurn, latestByThread };
 }
 
 export function resolveActiveDiscussionStageReview(
   steps: ReadonlyArray<DiscussionStep>,
 ): DiscussionStageReviewRecord | null {
-  const reviews = resolveDiscussionStageReviews(steps);
-  for (let index = reviews.length - 1; index >= 0; index -= 1) {
-    const candidate = reviews[index]!;
-    if (isDiscussionStageReviewActive(candidate)) return candidate;
-  }
-  return null;
+  return indexDiscussionStageReviews(steps).active;
 }
 
 export function isDiscussionValidReplyText(value: unknown): value is string {
@@ -464,14 +534,7 @@ export function isDiscussionValidReplyText(value: unknown): value is string {
 export function indexDiscussionStageReviewsByTurn(
   steps: ReadonlyArray<DiscussionStep>,
 ): ReadonlyMap<number, ReadonlyArray<DiscussionStageReviewRecord>> {
-  const byTurn = new Map<number, Array<DiscussionStageReviewRecord>>();
-  for (const review of resolveDiscussionStageReviews(steps)) {
-    if (review.reviewTurn === undefined) continue;
-    const list = byTurn.get(review.reviewTurn);
-    if (list) list.push(review);
-    else byTurn.set(review.reviewTurn, [review]);
-  }
-  return byTurn;
+  return indexDiscussionStageReviews(steps).byTurn;
 }
 
 export function resolveDiscussionStageReviewByTurn(
@@ -479,10 +542,10 @@ export function resolveDiscussionStageReviewByTurn(
   turn: number,
   expectedReviewId?: string | null,
 ): DiscussionStageReviewRecord | null {
-  const reviews = resolveDiscussionStageReviews(steps);
-  for (let index = reviews.length - 1; index >= 0; index -= 1) {
-    const candidate = reviews[index]!;
-    if (candidate.reviewTurn !== turn) continue;
+  const list = indexDiscussionStageReviews(steps).byTurn.get(turn);
+  if (!list || list.length === 0) return null;
+  for (let index = list.length - 1; index >= 0; index -= 1) {
+    const candidate = list[index]!;
     if (expectedReviewId != null && candidate.reviewId !== expectedReviewId) continue;
     return candidate;
   }
@@ -493,13 +556,7 @@ export function resolveDiscussionStageReviewForThread(
   steps: ReadonlyArray<DiscussionStep>,
   threadId: ThreadId,
 ): DiscussionStageReviewRecord | null {
-  const reviews = resolveDiscussionStageReviews(steps).filter((item) => item.threadId === threadId);
-  if (reviews.length === 0) return null;
-  for (let index = reviews.length - 1; index >= 0; index -= 1) {
-    const candidate = reviews[index]!;
-    if (isDiscussionStageReviewActive(candidate)) return candidate;
-  }
-  return reviews.at(-1) ?? null;
+  return indexDiscussionStageReviews(steps).latestByThread.get(threadId) ?? null;
 }
 
 export function nextDiscussionImplementationSeq(

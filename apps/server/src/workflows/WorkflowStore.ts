@@ -529,6 +529,13 @@ export class WorkflowStore extends Context.Service<
     /** Who sent the kept signal and when it came. Undefined when none is kept, or it kept neither. */
     readonly mailSender: (signalId: string) => Effect.Effect<SignalSender | undefined>;
     readonly mailDelete: (signalId: string) => Effect.Effect<void>;
+    /** Atomically deletes a buffered signal and returns whether a row was actually removed. */
+    readonly mailDeleteIfPresent: (signalId: string) => Effect.Effect<boolean>;
+    /** Atomically checks whether any of `signalIds` is buffered for `address` or already claimed. */
+    readonly mailOrSignalState: (
+      address: SignalAddress,
+      signalIds: ReadonlyArray<string>,
+    ) => Effect.Effect<"buffered" | "seen" | "absent">;
     readonly mailExpire: Effect.Effect<void>;
     readonly run: (runId: string) => Effect.Effect<RunRow | undefined>;
     readonly runExists: (runId: string) => Effect.Effect<boolean>;
@@ -681,7 +688,7 @@ export const make = Effect.gen(function* () {
   const removeMail = Effect.fn("WorkflowStore.removeMail")(
     function* (where: Statement.Fragment) {
       const at = yield* now;
-      const changed = yield* sql.withTransaction(
+      const { deletedCount, changed } = yield* sql.withTransaction(
         Effect.gen(function* () {
           const removed = yield* sql<{ run_id: string | null }>`
         DELETE FROM workflow_mail WHERE ${where}
@@ -691,10 +698,11 @@ export const make = Effect.gen(function* () {
       `;
           const runs = new Set(removed.flatMap(({ run_id }) => (run_id === null ? [] : [run_id])));
           for (const runId of runs) yield* touchDiscussion(runId, at);
-          return runs;
+          return { deletedCount: removed.length, changed: runs };
         }),
       );
       for (const runId of changed) yield* PubSub.publish(changes, runId);
+      return deletedCount;
     },
     Effect.orDie,
     Effect.uninterruptible,
@@ -1281,7 +1289,14 @@ export const make = Effect.gen(function* () {
               yield* discussionTags(runId, "unarchive");
               yield* sql`DELETE FROM workflow_steps WHERE run_id = ${runId} AND name = ${discussionMessageStep(nextTurn)}`;
               yield* sql`DELETE FROM workflow_marks WHERE run_id = ${runId}
-                AND (name = ${CANCEL_STOP_PASS} OR name GLOB ${DISCUSSION_REOPEN + "*"})`;
+                AND (
+                  name = ${CANCEL_STOP_PASS}
+                  OR name GLOB ${DISCUSSION_REOPEN + "*"}
+                  OR (
+                    name GLOB 'discussion-stop-[0-9]*'
+                    AND CAST(SUBSTR(name, 17) AS INTEGER) >= ${nextTurn}
+                  )
+                )`;
               yield* sql`
                 INSERT INTO workflow_marks (run_id, name, count)
                 VALUES (${runId}, ${DISCUSSION_REOPEN + executionId}, ${nextTurn})
@@ -2033,8 +2048,36 @@ export const make = Effect.gen(function* () {
       return kept === undefined || kept === null ? undefined : senderOf(kept);
     }),
     mailDelete: Effect.fn("WorkflowStore.mailDelete")((signalId) =>
-      removeMail(sql`signal_id = ${signalId}`),
+      removeMail(sql`signal_id = ${signalId}`).pipe(Effect.asVoid),
     ),
+    mailDeleteIfPresent: Effect.fn("WorkflowStore.mailDeleteIfPresent")((signalId) =>
+      removeMail(sql`signal_id = ${signalId}`).pipe(Effect.map((count) => count > 0)),
+    ),
+    mailOrSignalState: Effect.fn("WorkflowStore.mailOrSignalState")(function* (address, signalIds) {
+      if (signalIds.length === 0) return "absent" as const;
+      const at = yield* now;
+      const encodedAddress = mailAddress(address);
+      return yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const buffered = yield* sql`
+              SELECT 1 FROM workflow_mail
+              WHERE address = ${encodedAddress}
+                AND expires_at > ${at}
+                AND ${sql.in("signal_id", signalIds)}
+              LIMIT 1
+            `;
+            if (buffered.length > 0) return "buffered" as const;
+            const seen = yield* sql`
+              SELECT 1 FROM workflow_signals
+              WHERE ${sql.in("signal_id", signalIds)}
+              LIMIT 1
+            `;
+            return seen.length > 0 ? ("seen" as const) : ("absent" as const);
+          }),
+        )
+        .pipe(Effect.orDie);
+    }),
     mailExpire: Effect.gen(function* () {
       const at = yield* DateTime.now;
       yield* removeMail(sql`expires_at <= ${DateTime.formatIso(at)}`);

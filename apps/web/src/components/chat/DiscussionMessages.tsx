@@ -9,7 +9,7 @@ import {
   discussionMessageStep,
   discussionScope,
   discussionSummaryStep,
-  indexDiscussionStageReviewsByTurn,
+  indexDiscussionStageReviews,
   isDiscussionValidReplyText,
   resolveDiscussionReviewSnapshot,
   resolveDiscussionRoster,
@@ -20,6 +20,7 @@ import {
   type WorkflowStep,
   type WorkflowRunDetail,
 } from "@t3tools/contracts";
+import { formatDiscussionStageReviewReason } from "@t3tools/client-runtime/discussion";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { part, plural, T, useGT, useMessages } from "gt-react";
@@ -660,6 +661,7 @@ function DiscussionStageReviewConfirmationBar({
   readonly onCancel?: ((review: DiscussionStageReviewRecord) => void) | undefined;
 }) {
   const gt = useGT();
+  const m = useMessages();
   if (stageReview.status === "awaiting_confirmation") {
     return (
       <div
@@ -765,8 +767,7 @@ function DiscussionStageReviewConfirmationBar({
           <AlertCircleIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
         )}
         <span className="min-w-0 truncate">
-          {stageReview.reason ??
-            (stageReview.status === "failed" ? gt`Stage review failed.` : gt`Stage handoff ended.`)}
+          {formatDiscussionStageReviewReason(stageReview, m)}
         </span>
       </div>
     );
@@ -1086,7 +1087,7 @@ export function DiscussionMessages({
   const collapseAnchorFrameRef = useRef<number | null>(null);
 
   const activeScope = audience === null ? "public" : [...audience].sort((a, b) => a - b).join(",");
-  const stageReviewsByTurn = indexDiscussionStageReviewsByTurn(data.steps);
+  const stageReviewsByTurn = indexDiscussionStageReviews(data.steps).byTurn;
   const jumpTargetScope = jumpRequest
     ? jumpRequest.target.audience === null
       ? "public"

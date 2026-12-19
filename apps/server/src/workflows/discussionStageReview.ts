@@ -9,6 +9,7 @@ import {
   getProviderAttachmentLimitError,
   type ChatAttachment,
   type DiscussionStageReport,
+  type DiscussionStageReviewReasonCode,
   type OrchestrationV2Checkpoint,
   type OrchestrationV2Run,
   type RunId,
@@ -31,7 +32,7 @@ import { branchNameFromHeadRef } from "../vcs/gitRefs.ts";
 import { fileHeaderMimeType } from "../workspace/fileHeaderMimeType.ts";
 import {
   discussionReviewRefPrefix,
-  isMultiRepoTaskFolderProject,
+  inspectWorkspaceRepoLayout,
   validateDiscussionImplementationThread,
 } from "./discussionImplementation.ts";
 
@@ -144,10 +145,26 @@ export const ingestStageReviewScreenshots = Effect.fn("DiscussionStageReview.ing
           let fd: number | null = null;
           let targetFile: string | null = null;
           try {
-            fd = NodeFS.openSync(realPath, NodeFS.constants.O_RDONLY);
+            // Reject special files (FIFOs, sockets, devices, symlinks) before opening so POSIX
+            // openSync can never block the Node event loop on an unbuffered named pipe.
+            const preStat = NodeFS.lstatSync(realPath, { bigint: true });
+            if (
+              !preStat.isFile() ||
+              preStat.size <= 0n ||
+              preStat.size > BigInt(MAX_STAGE_SCREENSHOT_BYTES)
+            ) {
+              return null;
+            }
+            const openFlags =
+              NodeFS.constants.O_RDONLY |
+              (NodeFS.constants.O_NONBLOCK ?? 0) |
+              (NodeFS.constants.O_NOFOLLOW ?? 0);
+            fd = NodeFS.openSync(realPath, openFlags);
             const fstat = NodeFS.fstatSync(fd, { bigint: true });
             if (
               !fstat.isFile() ||
+              fstat.dev !== preStat.dev ||
+              fstat.ino !== preStat.ino ||
               fstat.size <= 0n ||
               fstat.size > BigInt(MAX_STAGE_SCREENSHOT_BYTES)
             ) {
@@ -440,6 +457,7 @@ export type FreezeStageReviewSnapshotResult =
   | {
       readonly ok: false;
       readonly reason: string;
+      readonly reasonCode: DiscussionStageReviewReasonCode;
       readonly status?: "failed" | "cancelled";
     };
 
@@ -461,27 +479,41 @@ export const freezeDiscussionStageReviewSnapshot = Effect.fn(
     }),
   );
   if (Result.isFailure(validated)) {
-    return { ok: false, reason: validated.failure.reason };
+    return {
+      ok: false,
+      reasonCode: "workspace_unavailable",
+      reason: validated.failure.reason,
+    };
   }
   const { thread: implThread, cwd: implCwd } = validated.success;
   if (implThread.archivedAt !== null || implThread.deletedAt !== null) {
     return {
       ok: false,
       status: "cancelled",
+      reasonCode: "thread_deleted_or_archived",
       reason: "Implementation thread was deleted or archived.",
     };
   }
   if (implCwd === null) {
     return {
       ok: false,
+      reasonCode: "workspace_unavailable",
       reason: "Implementation workspace directory is unavailable; review manually.",
     };
   }
-  const multiRepo = yield* isMultiRepoTaskFolderProject(implThread.projectId);
-  if (multiRepo) {
+  const repoLayout = yield* inspectWorkspaceRepoLayout(implThread.projectId);
+  if (repoLayout === "multi") {
     return {
       ok: false,
+      reasonCode: "multi_repo_unsupported",
       reason: "Automatic stage review requires a single Git repository workspace; review manually.",
+    };
+  }
+  if (repoLayout === "unavailable") {
+    return {
+      ok: false,
+      reasonCode: "workspace_unavailable",
+      reason: "Could not verify single-repository layout for this workspace; review manually.",
     };
   }
   const checkpoints = Option.getOrNull(
@@ -495,6 +527,7 @@ export const freezeDiscussionStageReviewSnapshot = Effect.fn(
   if (checkpoints === null || git === null) {
     return {
       ok: false,
+      reasonCode: "git_unavailable",
       reason: "Git checkpointing is unavailable on this server; review manually.",
     };
   }
@@ -503,6 +536,7 @@ export const freezeDiscussionStageReviewSnapshot = Effect.fn(
   if (Result.isFailure(isGitResult)) {
     return {
       ok: false,
+      reasonCode: "git_unavailable",
       reason:
         "Could not verify Git repository state for the implementation workspace; review manually.",
     };
@@ -513,201 +547,228 @@ export const freezeDiscussionStageReviewSnapshot = Effect.fn(
   let snapshotRef: string | null = null;
   let dirty = false;
   let alreadyStale = false;
+  let allowLiveScreenshots = true;
+  let createdAttachments: ReadonlyArray<ChatAttachment> = [];
+  let createdRefToClean: string | null = null;
+  let transferredOwnership = false;
 
   const anchor = {
     implementationRunId: input.implementationRunId,
     settledRunId: input.settledRunId,
   };
 
-  if (isGitResult.success) {
-    if (branch === null) {
-      const headRef = yield* git
-        .execute({
-          operation: "DiscussionStageReview.readBranch",
-          cwd: implCwd,
-          args: ["symbolic-ref", "--quiet", "HEAD"],
-          allowNonZeroExit: true,
-          timeoutMs: GIT_STAGE_FREEZE_TIMEOUT_MS,
-        })
-        .pipe(Effect.orElseSucceed(() => null));
-      if (headRef !== null && headRef.exitCode === 0) {
-        branch = branchNameFromHeadRef(headRef.stdout);
-      }
-    }
-
-    const threadRecords =
-      threads !== null &&
-      (anchor.implementationRunId !== undefined || anchor.settledRunId !== undefined)
-        ? yield* Effect.result(
-            threads
-              .getThreadRecords(input.threadId, ["runs", "checkpoints"])
-              .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
-          )
-        : null;
-    if (threadRecords !== null && Result.isFailure(threadRecords)) {
-      return {
-        ok: false,
-        reason:
-          "Could not verify implementation run history before freezing snapshot; review manually.",
-      };
-    }
-
-    const preFreezeNewer =
-      threadRecords !== null && Result.isSuccess(threadRecords)
-        ? detectNewerRunInRecords(threadRecords.success.runs, anchor)
-        : false;
-    const boundCheckpointRef =
-      threadRecords !== null && Result.isSuccess(threadRecords)
-        ? findBoundRunCheckpointRef(
-            threadRecords.success.runs,
-            threadRecords.success.checkpoints,
-            anchor,
-          )
-        : null;
-
-    if (preFreezeNewer) {
-      if (boundCheckpointRef === null) {
-        return {
-          ok: false,
-          reason:
-            "A newer run already started on the implementation thread before a snapshot could be frozen; review manually.",
-        };
-      }
-      const checkpointOid = yield* git
-        .execute({
-          operation: "DiscussionStageReview.resolveBoundCheckpointOid",
-          cwd: implCwd,
-          args: ["rev-parse", "--verify", `${boundCheckpointRef}^{commit}`],
-          allowNonZeroExit: true,
-          timeoutMs: GIT_STAGE_FREEZE_TIMEOUT_MS,
-        })
-        .pipe(
-          Effect.map((res) => (res.exitCode === 0 ? res.stdout.trim() || null : null)),
-          Effect.orElseSucceed(() => null),
-        );
-      if (checkpointOid === null) {
-        return {
-          ok: false,
-          reason:
-            "A newer run already started on the implementation thread and the bound checkpoint could not be resolved; review manually.",
-        };
-      }
-      targetOid = checkpointOid;
-      snapshotRef = null;
-      dirty = false;
-      alreadyStale = true;
-    } else {
-      const cleanHeadResult = yield* Effect.result(checkpoints.resolveCleanHead(implCwd));
-      if (Result.isSuccess(cleanHeadResult) && cleanHeadResult.success !== null) {
-        targetOid = cleanHeadResult.success;
-        dirty = false;
-        snapshotRef = null;
-      } else {
-        dirty = true;
-        // Shared project root with uncommitted changes could include unrelated local user edits;
-        // degrade cleanly to manual review rather than silently snapshotting the shared workspace.
-        if (implThread.worktreePath === null) {
-          return {
-            ok: false,
-            reason:
-              "Current workspace has uncommitted changes; commit them or review manually so unrelated edits are not shared.",
-          };
+  return yield* Effect.gen(function* () {
+    if (isGitResult.success) {
+      if (branch === null) {
+        const headRef = yield* git
+          .execute({
+            operation: "DiscussionStageReview.readBranch",
+            cwd: implCwd,
+            args: ["symbolic-ref", "--quiet", "HEAD"],
+            allowNonZeroExit: true,
+            timeoutMs: GIT_STAGE_FREEZE_TIMEOUT_MS,
+          })
+          .pipe(Effect.orElseSucceed(() => null));
+        if (headRef !== null && headRef.exitCode === 0) {
+          branch = branchNameFromHeadRef(headRef.stdout);
         }
-        const ref = stageReviewCheckpointRef(input.runId, input.reviewId);
-        const captured = yield* checkpoints
-          .captureCheckpoint({ cwd: implCwd, checkpointRef: ref })
-          .pipe(
-            Effect.timeout("30 seconds"),
-            Effect.andThen(
-              git
-                .execute({
-                  operation: "DiscussionStageReview.resolveFrozenOid",
-                  cwd: implCwd,
-                  args: ["rev-parse", "--verify", `${ref}^{commit}`],
-                  allowNonZeroExit: true,
-                  timeoutMs: GIT_STAGE_FREEZE_TIMEOUT_MS,
-                })
-                .pipe(
-                  Effect.map((res) => (res.exitCode === 0 ? res.stdout.trim() || null : null)),
-                  Effect.orElseSucceed(() => null),
-                ),
-            ),
-            Effect.catch((cause) =>
-              Effect.logWarning("Stage review snapshot freeze failed", {
-                runId: input.runId,
-                reviewId: input.reviewId,
-                cwd: implCwd,
-                cause,
-              }).pipe(Effect.as(null)),
-            ),
-          );
-        if (captured === null) {
-          return {
-            ok: false,
-            reason: "Could not freeze a code snapshot for the implementation worktree.",
-          };
-        }
-        targetOid = captured;
-        snapshotRef = ref;
       }
 
-      // Re-verify no newer independent run started while reading live HEAD / worktree state.
-      if (
+      const threadRecords =
         threads !== null &&
         (anchor.implementationRunId !== undefined || anchor.settledRunId !== undefined)
-      ) {
-        const postFreezeCheck = yield* checkNewerImplementationRun(threads, input.threadId, anchor);
-        if (postFreezeCheck !== "none") {
-          if (snapshotRef !== null) {
-            yield* deleteStageReviewSnapshotRef(implCwd, snapshotRef);
-          }
+          ? yield* Effect.result(
+              threads
+                .getThreadRecords(input.threadId, ["runs", "checkpoints"])
+                .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+            )
+          : null;
+      if (threadRecords !== null && Result.isFailure(threadRecords)) {
+        return {
+          ok: false as const,
+          reasonCode: "snapshot_freeze_failed" as const,
+          reason:
+            "Could not verify implementation run history before freezing snapshot; review manually.",
+        };
+      }
+
+      const preFreezeNewer =
+        threadRecords !== null && Result.isSuccess(threadRecords)
+          ? detectNewerRunInRecords(threadRecords.success.runs, anchor)
+          : false;
+      const boundCheckpointRef =
+        threadRecords !== null && Result.isSuccess(threadRecords)
+          ? findBoundRunCheckpointRef(
+              threadRecords.success.runs,
+              threadRecords.success.checkpoints,
+              anchor,
+            )
+          : null;
+
+      if (preFreezeNewer) {
+        // On a shared project root, synthetic checkpoints stage the whole working tree and may
+        // contain unrelated user edits, so never fall back to a bound checkpoint there.
+        if (implThread.worktreePath === null) {
           return {
-            ok: false,
-            status: postFreezeCheck === "thread_gone" ? "cancelled" : "failed",
+            ok: false as const,
+            reasonCode: "newer_run_started" as const,
             reason:
-              postFreezeCheck === "thread_gone"
-                ? "Implementation thread was deleted during snapshot capture."
-                : "A newer run started on the implementation thread while freezing the snapshot; review manually.",
+              "A newer run already started on the shared workspace before a clean snapshot could be proven; review manually.",
           };
+        }
+        if (boundCheckpointRef === null) {
+          return {
+            ok: false as const,
+            reasonCode: "newer_run_started" as const,
+            reason:
+              "A newer run already started on the implementation thread before a snapshot could be frozen; review manually.",
+          };
+        }
+        const checkpointOid = yield* git
+          .execute({
+            operation: "DiscussionStageReview.resolveBoundCheckpointOid",
+            cwd: implCwd,
+            args: ["rev-parse", "--verify", `${boundCheckpointRef}^{commit}`],
+            allowNonZeroExit: true,
+            timeoutMs: GIT_STAGE_FREEZE_TIMEOUT_MS,
+          })
+          .pipe(
+            Effect.map((res) => (res.exitCode === 0 ? res.stdout.trim() || null : null)),
+            Effect.orElseSucceed(() => null),
+          );
+        if (checkpointOid === null) {
+          return {
+            ok: false as const,
+            reasonCode: "newer_run_started" as const,
+            reason:
+              "A newer run already started on the implementation thread and the bound checkpoint could not be resolved; review manually.",
+          };
+        }
+        targetOid = checkpointOid;
+        snapshotRef = null;
+        dirty = false;
+        alreadyStale = true;
+        // A newer run has already mutated implCwd; drop live screenshots rather than mixing them
+        // with an older bound code checkpoint.
+        allowLiveScreenshots = false;
+      } else {
+        const cleanHeadResult = yield* Effect.result(checkpoints.resolveCleanHead(implCwd));
+        if (Result.isSuccess(cleanHeadResult) && cleanHeadResult.success !== null) {
+          targetOid = cleanHeadResult.success;
+          dirty = false;
+          snapshotRef = null;
+        } else {
+          dirty = true;
+          // Shared project root with uncommitted changes could include unrelated local user edits;
+          // degrade cleanly to manual review rather than silently snapshotting the shared workspace.
+          if (implThread.worktreePath === null) {
+            return {
+              ok: false as const,
+              reasonCode: "shared_root_dirty" as const,
+              reason:
+                "Current workspace has uncommitted changes; commit them or review manually so unrelated edits are not shared.",
+            };
+          }
+          const ref = stageReviewCheckpointRef(input.runId, input.reviewId);
+          // Register ref for cleanup BEFORE capturing so interrupts or OID-resolution failures
+          // never orphan the temporary git ref.
+          createdRefToClean = ref;
+          const captured = yield* checkpoints
+            .captureCheckpoint({ cwd: implCwd, checkpointRef: ref })
+            .pipe(
+              Effect.timeout("30 seconds"),
+              Effect.andThen(
+                git
+                  .execute({
+                    operation: "DiscussionStageReview.resolveFrozenOid",
+                    cwd: implCwd,
+                    args: ["rev-parse", "--verify", `${ref}^{commit}`],
+                    allowNonZeroExit: true,
+                    timeoutMs: GIT_STAGE_FREEZE_TIMEOUT_MS,
+                  })
+                  .pipe(
+                    Effect.map((res) => (res.exitCode === 0 ? res.stdout.trim() || null : null)),
+                    Effect.orElseSucceed(() => null),
+                  ),
+              ),
+              Effect.catch((cause) =>
+                Effect.logWarning("Stage review snapshot freeze failed", {
+                  runId: input.runId,
+                  reviewId: input.reviewId,
+                  cwd: implCwd,
+                  cause,
+                }).pipe(Effect.as(null)),
+              ),
+            );
+          if (captured === null) {
+            return {
+              ok: false as const,
+              reasonCode: "snapshot_freeze_failed" as const,
+              reason: "Could not freeze a code snapshot for the implementation worktree.",
+            };
+          }
+          targetOid = captured;
+          snapshotRef = ref;
         }
       }
     }
-  } else if (implThread.worktreePath === null) {
-    // Non-Git shared workspace: still fail-closed against concurrent newer runs if tracked.
+
+    if (allowLiveScreenshots) {
+      createdAttachments = yield* ingestStageReviewScreenshots({
+        screenshotPaths: input.report.screenshots,
+        implCwd,
+      });
+    }
+
+    // Re-verify no newer independent run started during freeze OR screenshot ingestion so code
+    // snapshot and live screenshots are guaranteed to belong to the bound run.
     if (
+      allowLiveScreenshots &&
       threads !== null &&
       (anchor.implementationRunId !== undefined || anchor.settledRunId !== undefined)
     ) {
-      const check = yield* checkNewerImplementationRun(threads, input.threadId, anchor);
-      if (check !== "none") {
+      const postFreezeCheck = yield* checkNewerImplementationRun(threads, input.threadId, anchor);
+      if (postFreezeCheck !== "none") {
         return {
-          ok: false,
-          status: check === "thread_gone" ? "cancelled" : "failed",
+          ok: false as const,
+          status: postFreezeCheck === "thread_gone" ? ("cancelled" as const) : ("failed" as const),
+          reasonCode:
+            postFreezeCheck === "thread_gone"
+              ? ("thread_deleted_or_archived" as const)
+              : ("newer_run_started" as const),
           reason:
-            check === "thread_gone"
-              ? "Implementation thread was deleted."
-              : "A newer run already started on the implementation thread; review manually.",
+            postFreezeCheck === "thread_gone"
+              ? "Implementation thread was deleted during snapshot capture."
+              : "A newer run started on the implementation thread while freezing the snapshot; review manually.",
         };
       }
     }
-  }
 
-  const attachments = yield* ingestStageReviewScreenshots({
-    screenshotPaths: input.report.screenshots,
-    implCwd,
-  });
-
-  return {
-    ok: true,
-    threadTitle: implThread.title,
-    implCwd,
-    targetOid,
-    snapshotRef,
-    branch,
-    dirty,
-    alreadyStale,
-    attachments,
-  };
+    transferredOwnership = true;
+    return {
+      ok: true as const,
+      threadTitle: implThread.title,
+      implCwd,
+      targetOid,
+      snapshotRef,
+      branch,
+      dirty,
+      alreadyStale,
+      attachments: createdAttachments,
+    };
+  }).pipe(
+    Effect.ensuring(
+      Effect.gen(function* () {
+        if (transferredOwnership) return;
+        if (createdAttachments.length > 0) {
+          yield* cleanupPendingStageReviewAttachments(createdAttachments);
+        }
+        if (createdRefToClean !== null) {
+          yield* deleteStageReviewSnapshotRef(implCwd, createdRefToClean);
+        }
+      }),
+    ),
+  );
 });
 
 export const nowIsoTimestamp = Effect.map(DateTime.now, DateTime.formatIso);
