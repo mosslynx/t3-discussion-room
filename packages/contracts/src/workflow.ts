@@ -6,6 +6,7 @@ import { ChatAttachment, PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "./chatAttach
 import { OrchestrationMessageContext } from "./composerContext.ts";
 import { IssueRef } from "./issue.ts";
 import { ProviderOptionSelection } from "./model.ts";
+import { ModelSelection } from "./modelSelection.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 import { RuntimeMode } from "./providerPolicy.ts";
 import { PullRequestRef } from "./pullRequest.ts";
@@ -148,14 +149,58 @@ export const DiscussionReviewTarget = Schema.Struct({
 });
 export type DiscussionReviewTarget = typeof DiscussionReviewTarget.Type;
 
+export const DiscussionImplementationInheritanceMode = Schema.Literals([
+  "native_fork",
+  "portable_context",
+  "fresh",
+]);
+export type DiscussionImplementationInheritanceMode =
+  typeof DiscussionImplementationInheritanceMode.Type;
+
+export const DiscussionImplementationInheritedFrom = Schema.Struct({
+  member: NonNegativeInt,
+  mode: Schema.Literals(["native_fork", "portable_context"]),
+});
+export type DiscussionImplementationInheritedFrom =
+  typeof DiscussionImplementationInheritedFrom.Type;
+
 export const DiscussionImplementationLink = Schema.Struct({
   threadId: ThreadId,
   turn: NonNegativeInt,
   label: Schema.optionalKey(TrimmedNonEmptyString),
   member: Schema.optionalKey(NonNegativeInt),
+  inheritedFrom: Schema.optionalKey(DiscussionImplementationInheritedFrom),
   linkedAt: Schema.String,
 });
 export type DiscussionImplementationLink = typeof DiscussionImplementationLink.Type;
+
+export const WorkflowStartDiscussionImplementationInput = Schema.Struct({
+  idempotencyKey: TrimmedNonEmptyString,
+  runId: TrimmedNonEmptyString,
+  turn: NonNegativeInt,
+  titleSeed: TrimmedNonEmptyString,
+  text: question,
+  context: Schema.optionalKey(OrchestrationMessageContext),
+  modelSelection: ModelSelection,
+  runtimeMode: RuntimeMode,
+  workspace: Schema.Literals(["worktree", "root"]),
+  baseRef: Schema.optionalKey(TrimmedNonEmptyString),
+  label: Schema.optionalKey(TrimmedNonEmptyString),
+  member: Schema.optionalKey(NonNegativeInt),
+  inheritMemberMemory: Schema.optionalKey(Schema.Boolean),
+  useSwarm: Schema.optionalKey(Schema.Boolean),
+});
+export type WorkflowStartDiscussionImplementationInput =
+  typeof WorkflowStartDiscussionImplementationInput.Type;
+
+export const WorkflowStartDiscussionImplementationResult = Schema.Struct({
+  threadId: ThreadId,
+  inheritanceMode: DiscussionImplementationInheritanceMode,
+  fallbackReason: Schema.optionalKey(TrimmedNonEmptyString),
+  linkError: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type WorkflowStartDiscussionImplementationResult =
+  typeof WorkflowStartDiscussionImplementationResult.Type;
 
 export const DiscussionMemberSyncStatus = Schema.Literals([
   "synced",
@@ -349,6 +394,7 @@ export const DiscussionAction = Schema.Struct({
       turn: NonNegativeInt,
       label: Schema.optionalKey(TrimmedNonEmptyString),
       member: Schema.optionalKey(NonNegativeInt),
+      inheritedFrom: Schema.optionalKey(DiscussionImplementationInheritedFrom),
     }),
   ]),
 });

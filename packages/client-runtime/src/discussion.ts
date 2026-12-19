@@ -5320,6 +5320,117 @@ export function annotateDiscussionMemberMentionsMarkdown(
   return out + markdown.slice(cursor);
 }
 
+export function isDiscussionPublicTurn(
+  message: DiscussionMessage,
+  participantCount: number,
+): boolean {
+  const turnMemberCount = discussionMessageMemberCount(message, participantCount);
+  return message.visibility === "public" && discussionScope(message, turnMemberCount) === "public";
+}
+
+export interface DiscussionMemberMemoryEligibility {
+  readonly member: number;
+  readonly eligible: boolean;
+  readonly latestPublicTurn: number | null;
+  readonly latestPublicPass: number | null;
+  readonly latestPublicStepName: string | null;
+  readonly threadId: ThreadId | null;
+  readonly turnId: string | null;
+}
+
+/**
+ * Resolves per-member public-trunk memory inheritance eligibility by scanning strict public turns'
+ * completed `reply-<turn>-<pass>-<member>` steps (including `[[PASS]]` follow-up replies, and
+ * excluding private, group, independent, running, and failed steps).
+ */
+export function resolveDiscussionMemberMemoryEligibility(
+  input: DiscussionInput,
+  steps: ReadonlyArray<Pick<WorkflowStep, "name" | "status" | "threadId" | "turnId" | "result">>,
+  options?: { readonly throughTurn?: number | null | undefined },
+): ReadonlyMap<number, DiscussionMemberMemoryEligibility> {
+  const roster = resolveDiscussionRoster(input.participants, steps);
+  const results = new Map<number, DiscussionMemberMemoryEligibility>();
+  for (let member = 0; member < roster.participants.length; member += 1) {
+    results.set(member, {
+      member,
+      eligible: false,
+      latestPublicTurn: null,
+      latestPublicPass: null,
+      latestPublicStepName: null,
+      threadId: null,
+      turnId: null,
+    });
+  }
+  if (input.mode !== "chat" || !input.chat) {
+    return results;
+  }
+
+  const messagesByTurn = new Map<number, DiscussionMessage>();
+  messagesByTurn.set(0, {
+    ...(input.runtimeMode !== undefined ? { runtimeMode: input.runtimeMode } : {}),
+    ...input.chat,
+    question: input.question,
+    models: input.participants,
+  });
+  for (const step of steps) {
+    if (step.status !== "completed") continue;
+    const match = /^message-(\d+)$/.exec(step.name);
+    if (!match) continue;
+    const turn = Number(match[1]);
+    if (!Number.isSafeInteger(turn) || turn === 0) continue;
+    const decoded = decodeMessage(step.result);
+    if (Option.isSome(decoded)) messagesByTurn.set(turn, decoded.value);
+  }
+
+  const publicTurns = new Set<number>();
+  const throughTurn = options?.throughTurn;
+  for (const [turn, message] of messagesByTurn) {
+    if (throughTurn !== undefined && throughTurn !== null && turn > throughTurn) continue;
+    if (isDiscussionPublicTurn(message, roster.participants.length)) {
+      publicTurns.add(turn);
+    }
+  }
+
+  for (const step of steps) {
+    if (step.status !== "completed" || step.threadId === null || !step.threadId.trim()) continue;
+    const match = /^reply-(\d+)-(\d+)-(\d+)$/.exec(step.name);
+    if (!match) continue;
+    const turn = Number(match[1]);
+    const pass = Number(match[2]);
+    const member = Number(match[3]);
+    if (
+      !Number.isSafeInteger(turn) ||
+      !Number.isSafeInteger(pass) ||
+      !Number.isSafeInteger(member) ||
+      !publicTurns.has(turn)
+    ) {
+      continue;
+    }
+    const existing = results.get(member);
+    if (
+      existing !== undefined &&
+      existing.eligible &&
+      existing.latestPublicTurn !== null &&
+      existing.latestPublicPass !== null &&
+      (turn < existing.latestPublicTurn ||
+        (turn === existing.latestPublicTurn && pass < existing.latestPublicPass))
+    ) {
+      continue;
+    }
+    results.set(member, {
+      member,
+      eligible: true,
+      latestPublicTurn: turn,
+      latestPublicPass: pass,
+      latestPublicStepName: step.name,
+      threadId: ThreadId.make(step.threadId),
+      turnId: step.turnId?.trim() ? step.turnId : null,
+    });
+  }
+
+  return results;
+}
+
 export const MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS = 6_000;
 const DISCUSSION_SUMMARY_TRUNCATION_SUFFIX = "\n...[truncated]";
 const LEADING_SWARM_COMMAND = /^\s*\/swarm(?:\s+|$)/i;

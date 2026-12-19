@@ -3,16 +3,40 @@ import * as NodeCrypto from "node:crypto";
 
 import {
   CheckpointRef,
+  CommandId,
+  DISCUSSION_PASS,
+  DISCUSSION_WORKFLOW,
+  DiscussionMessage,
   DiscussionReviewSnapshot,
+  DiscussionRoundSummary,
+  MessageId,
   ProjectId,
+  RunId,
   ThreadId,
+  TurnItemId,
+  discussionMessageStep,
+  discussionScope,
+  isCompactionCommandMessage,
+  resolveDiscussionRoster,
+  type DiscussionImplementationInheritanceMode,
+  type DiscussionImplementationLink,
+  type DiscussionInput,
   type DiscussionMemberSyncStatus,
+  type DiscussionParticipant,
+  type EnvironmentId,
+  type OrchestrationMessageContext,
+  type OrchestrationV2HistoricalMessage,
   type OrchestrationV2ThreadShell,
   type Project,
+  type WorkflowStartDiscussionImplementationInput,
+  type WorkflowStartDiscussionImplementationResult,
 } from "@t3tools/contracts";
+import { discussionContextRecord } from "@t3tools/shared/composerContextReferences";
 import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
+import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -21,6 +45,12 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import {
+  DiscussionImplementationFork,
+  DiscussionPublicPortableContext,
+} from "../orchestration-v2/Orchestrator.ts";
+import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -28,6 +58,7 @@ import { branchNameFromHeadRef } from "../vcs/gitRefs.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import { withGitCheckoutLease } from "../workspace/workspaceLease.ts";
 import { isProjectPath } from "./WorkflowAgents.ts";
+import { jsonValue, type StepRow } from "./WorkflowStore.ts";
 
 const DISCUSSION_REVIEW_REF_NAMESPACE = "refs/t3/discussion-review";
 const COMMIT_OID_PATTERN = /^[0-9a-f]{40,64}$/i;
@@ -1040,5 +1071,909 @@ export const cleanupDiscussionReviewRefs = Effect.fn("DiscussionImplementation.c
           .pipe(Effect.ignore),
       { discard: true },
     );
+  },
+);
+
+const LEADING_SWARM_PREFIX = /^\s*\/swarm(?:\s+|$)/i;
+const decodeDiscussionMessage = Schema.decodeUnknownOption(DiscussionMessage);
+const decodeDiscussionSummary = Schema.decodeUnknownOption(DiscussionRoundSummary);
+
+interface PublicTrunkCandidate {
+  readonly turn: number;
+  readonly pass: number;
+  readonly stepName: string;
+  readonly threadId: ThreadId;
+  readonly turnId: RunId | null;
+}
+
+interface PublicDiscussionQuote {
+  readonly step: string;
+  readonly author: string;
+  readonly text: string;
+}
+
+interface PublicDiscussionReply {
+  readonly step: string;
+  readonly pass: number;
+  readonly member: number;
+  readonly author: string;
+  readonly text: string;
+}
+
+interface PublicDiscussionTurn {
+  readonly turn: number;
+  readonly question: string;
+  readonly quotes: ReadonlyArray<PublicDiscussionQuote>;
+  readonly replies: ReadonlyArray<PublicDiscussionReply>;
+  readonly summary?: { readonly step: string; readonly author: string; readonly text: string };
+}
+
+function formatSummaryText(summary: DiscussionRoundSummary): string {
+  if (summary.markdown !== undefined && summary.markdown.trim().length > 0) {
+    return summary.markdown.trim();
+  }
+  const sections: Array<string> = [summary.headline];
+  if (summary.conclusions.length > 0) {
+    sections.push(
+      `### Conclusions\n${summary.conclusions.map((point) => `- ${point.text}`).join("\n")}`,
+    );
+  }
+  if (summary.disagreements.length > 0) {
+    sections.push(
+      `### Disagreements\n${summary.disagreements
+        .map(
+          (item) =>
+            `- **${item.topic}**: ${item.positions.map((pos) => `${pos.member}: ${pos.stance}`).join("; ")}`,
+        )
+        .join("\n")}`,
+    );
+  }
+  if (summary.decisions.length > 0) {
+    sections.push(
+      `### Decisions\n${summary.decisions.map((decision) => `- ${decision}`).join("\n")}`,
+    );
+  }
+  return sections.join("\n\n");
+}
+
+function resolveDiscussionPublicTrunk(input: {
+  readonly discussion: DiscussionInput;
+  readonly steps: ReadonlyArray<
+    Pick<StepRow, "name" | "status" | "thread_id" | "turn_id" | "result_json">
+  >;
+  readonly member: number;
+  readonly throughTurn: number;
+}): {
+  readonly roster: ReturnType<typeof resolveDiscussionRoster>;
+  readonly candidate: PublicTrunkCandidate | null;
+  readonly nonPublicThreadIds: ReadonlySet<string>;
+  readonly publicTurnIdsByThread: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly publicTurns: ReadonlyArray<PublicDiscussionTurn>;
+} {
+  const decodedSteps = input.steps.map((step) => ({
+    ...step,
+    result: step.result_json === null ? null : jsonValue(step.result_json),
+  }));
+  const roster = resolveDiscussionRoster(input.discussion.participants, decodedSteps);
+
+  const messagesByTurn = new Map<number, DiscussionMessage>();
+  if (input.discussion.mode === "chat" && input.discussion.chat !== undefined) {
+    messagesByTurn.set(0, {
+      ...input.discussion.chat,
+      question: input.discussion.question,
+      models: input.discussion.participants.map(({ model, options }) => ({
+        model,
+        ...(options ? { options } : {}),
+      })),
+    });
+  }
+
+  interface ParsedReplyStep {
+    readonly step: string;
+    readonly turn: number;
+    readonly pass: number;
+    readonly member: number;
+    readonly status: string;
+    readonly threadId: string | null;
+    readonly turnId: string | null;
+    readonly text: string | null;
+    readonly order: number;
+  }
+
+  const repliesByTurn = new Map<number, Array<ParsedReplyStep>>();
+  const summariesByTurn = new Map<
+    number,
+    { readonly step: string; readonly summary: DiscussionRoundSummary }
+  >();
+  const nonReplyThreads = new Set<string>();
+
+  for (const [order, step] of decodedSteps.entries()) {
+    const messageMatch = /^message-(\d+)$/.exec(step.name);
+    if (messageMatch) {
+      if (step.status === "completed") {
+        const turn = Number(messageMatch[1]);
+        if (Number.isSafeInteger(turn) && turn > 0) {
+          const decoded = decodeDiscussionMessage(step.result);
+          if (Option.isSome(decoded)) messagesByTurn.set(turn, decoded.value);
+        }
+      }
+      continue;
+    }
+    const replyMatch = /^reply-(\d+)-(\d+)-(\d+)$/.exec(step.name);
+    if (replyMatch) {
+      const turn = Number(replyMatch[1]);
+      const pass = Number(replyMatch[2]);
+      const member = Number(replyMatch[3]);
+      if (
+        Number.isSafeInteger(turn) &&
+        Number.isSafeInteger(pass) &&
+        Number.isSafeInteger(member)
+      ) {
+        const list = repliesByTurn.get(turn) ?? [];
+        list.push({
+          step: step.name,
+          turn,
+          pass,
+          member,
+          status: step.status,
+          threadId: step.thread_id,
+          turnId: step.turn_id,
+          text: typeof step.result === "string" ? step.result : null,
+          order,
+        });
+        repliesByTurn.set(turn, list);
+      }
+      continue;
+    }
+    const summaryMatch = /^summary-(\d+)$/.exec(step.name);
+    if (summaryMatch) {
+      if (step.thread_id !== null) nonReplyThreads.add(step.thread_id);
+      if (step.status === "completed") {
+        const turn = Number(summaryMatch[1]);
+        if (Number.isSafeInteger(turn)) {
+          const decoded = decodeDiscussionSummary(step.result);
+          if (Option.isSome(decoded)) {
+            summariesByTurn.set(turn, { step: step.name, summary: decoded.value });
+          }
+        }
+      }
+      continue;
+    }
+    if (step.thread_id !== null) {
+      nonReplyThreads.add(step.thread_id);
+    }
+  }
+
+  const nonPublicThreadIds = new Set<string>(nonReplyThreads);
+  const publicTurnIdsByThread = new Map<string, Set<string>>();
+  let candidate: PublicTrunkCandidate | null = null;
+
+  const sources = new Map<string, PublicDiscussionQuote>();
+  const publicTurns: Array<PublicDiscussionTurn> = [];
+
+  const sortedTurns = [...messagesByTurn.entries()].toSorted(([a], [b]) => a - b);
+  for (const [turn, message] of sortedTurns) {
+    const turnMembers: ReadonlyArray<DiscussionParticipant> =
+      message.members ?? input.discussion.participants;
+    const isPublic =
+      message.visibility === "public" && discussionScope(message, turnMembers.length) === "public";
+    const selections = [...new Set([...message.quotes, ...(message.shares ?? [])])].filter((id) =>
+      sources.has(id),
+    );
+    const quotes = selections.map((id) => sources.get(id)!);
+    sources.set(discussionMessageStep(turn), {
+      step: discussionMessageStep(turn),
+      author: "user",
+      text: message.question,
+    });
+
+    const turnStepReplies = (repliesByTurn.get(turn) ?? []).toSorted(
+      (left, right) => left.pass - right.pass || left.order - right.order,
+    );
+    const publicReplies: Array<PublicDiscussionReply> = [];
+    for (const entry of turnStepReplies) {
+      const participant = turnMembers[entry.member] ?? roster.participants[entry.member];
+      const author = participant?.name ?? `Member ${entry.member}`;
+      if (entry.status === "completed" && entry.text !== null) {
+        const trimmed = entry.text.trim();
+        if (trimmed.length > 0 && trimmed !== DISCUSSION_PASS) {
+          sources.set(entry.step, { step: entry.step, author, text: entry.text });
+          if (isPublic) {
+            publicReplies.push({
+              step: entry.step,
+              pass: entry.pass,
+              member: entry.member,
+              author,
+              text: entry.text,
+            });
+          }
+        }
+      }
+      if (!isPublic) {
+        if (entry.threadId !== null) nonPublicThreadIds.add(entry.threadId);
+        continue;
+      }
+      if (entry.status !== "completed" || entry.threadId === null || !entry.threadId.trim()) {
+        continue;
+      }
+      if (entry.turnId !== null && entry.turnId.trim()) {
+        const existing = publicTurnIdsByThread.get(entry.threadId);
+        if (existing) existing.add(entry.turnId);
+        else publicTurnIdsByThread.set(entry.threadId, new Set([entry.turnId]));
+      }
+      if (entry.member === input.member && turn <= input.throughTurn) {
+        if (
+          candidate === null ||
+          turn > candidate.turn ||
+          (turn === candidate.turn && entry.pass >= candidate.pass)
+        ) {
+          candidate = {
+            turn,
+            pass: entry.pass,
+            stepName: entry.step,
+            threadId: ThreadId.make(entry.threadId),
+            turnId: entry.turnId !== null && entry.turnId.trim() ? RunId.make(entry.turnId) : null,
+          };
+        }
+      }
+    }
+
+    if (!isPublic || turn > input.throughTurn) continue;
+    const rawSummary = summariesByTurn.get(turn);
+    const summaryParticipant =
+      rawSummary?.summary.member === undefined
+        ? undefined
+        : (turnMembers[rawSummary.summary.member] ??
+          roster.participants[rawSummary.summary.member]);
+    const summary =
+      rawSummary === undefined
+        ? undefined
+        : {
+            step: rawSummary.step,
+            author:
+              rawSummary.summary.author ?? summaryParticipant?.name ?? rawSummary.summary.model,
+            text: formatSummaryText(rawSummary.summary),
+          };
+    publicTurns.push({
+      turn,
+      question: message.question,
+      quotes,
+      replies: publicReplies,
+      ...(summary === undefined ? {} : { summary }),
+    });
+  }
+
+  for (const [turn, entries] of repliesByTurn) {
+    if (messagesByTurn.has(turn)) continue;
+    for (const entry of entries) {
+      if (entry.threadId !== null) nonPublicThreadIds.add(entry.threadId);
+    }
+  }
+
+  return { roster, candidate, nonPublicThreadIds, publicTurnIdsByThread, publicTurns };
+}
+
+function buildPublicDiscussionHistoricalMessages(input: {
+  readonly runId: string;
+  readonly publicTurns: ReadonlyArray<PublicDiscussionTurn>;
+  readonly member: number;
+  readonly memberName: string;
+}): ReadonlyArray<OrchestrationV2HistoricalMessage> {
+  const discussionThreadId = ThreadId.make(`discussion:${input.runId}`);
+  const messages: Array<OrchestrationV2HistoricalMessage> = [];
+  for (const turn of input.publicTurns) {
+    const quoteLines = turn.quotes.map((quote) => `[Quoted ${quote.author}]: ${quote.text}`);
+    const userText =
+      quoteLines.length > 0 ? `${quoteLines.join("\n\n")}\n\n${turn.question}` : turn.question;
+    messages.push({
+      role: "user",
+      kind: "user_message",
+      threadId: discussionThreadId,
+      runId: null,
+      providerThreadId: null,
+      status: "completed",
+      itemId: TurnItemId.make(`discussion:${input.runId}:message-${turn.turn}`),
+      text: userText,
+    });
+    for (const reply of turn.replies) {
+      const tag = reply.member === input.member ? `${input.memberName} (you)` : reply.author;
+      messages.push({
+        role: "assistant",
+        kind: "assistant_message",
+        threadId: discussionThreadId,
+        runId: null,
+        providerThreadId: null,
+        status: "completed",
+        itemId: TurnItemId.make(`discussion:${input.runId}:${reply.step}`),
+        text: `[${tag}]\n${reply.text}`,
+      });
+    }
+    if (turn.summary !== undefined) {
+      messages.push({
+        role: "assistant",
+        kind: "assistant_message",
+        threadId: discussionThreadId,
+        runId: null,
+        providerThreadId: null,
+        status: "completed",
+        itemId: TurnItemId.make(`discussion:${input.runId}:${turn.summary.step}`),
+        text: `[Summary by ${turn.summary.author}]\n${turn.summary.text}`,
+      });
+    }
+  }
+  return messages;
+}
+
+const verifyPurePublicMemberLineage = Effect.fn(
+  "DiscussionImplementation.verifyPurePublicMemberLineage",
+)(function* (input: {
+  readonly threads: ThreadManagement.ThreadManagementService["Service"];
+  readonly discussionRunId: string;
+  readonly candidate: PublicTrunkCandidate;
+  readonly nonPublicThreadIds: ReadonlySet<string>;
+  readonly publicTurnIdsByThread: ReadonlyMap<string, ReadonlySet<string>>;
+}): Effect.fn.Return<
+  | { readonly purePublic: true; readonly sourceThreadId: ThreadId; readonly sourceRunId: RunId }
+  | { readonly purePublic: false; readonly reason: "non_public_ancestor" | "source_unavailable" }
+> {
+  const visited = new Set<string>();
+  let currentThreadId: ThreadId = input.candidate.threadId;
+  let expectedRunId: RunId | null = input.candidate.turnId;
+  let headSourceRunId: RunId | null = null;
+
+  while (true) {
+    if (visited.has(currentThreadId)) {
+      return { purePublic: false, reason: "non_public_ancestor" };
+    }
+    visited.add(currentThreadId);
+
+    if (input.nonPublicThreadIds.has(currentThreadId)) {
+      return { purePublic: false, reason: "non_public_ancestor" };
+    }
+
+    const records = yield* input.threads
+      .getThreadRecords(currentThreadId, ["runs", "messages"])
+      .pipe(
+        Effect.provideService(SqlClient.SafeIntegers, false),
+        Effect.orElseSucceed(() => null),
+      );
+    if (records === null || records.thread.deletedAt !== null) {
+      return { purePublic: false, reason: "source_unavailable" };
+    }
+    if (
+      records.thread.workflowRun?.discussion !== true ||
+      records.thread.workflowRun.workflow !== DISCUSSION_WORKFLOW ||
+      records.thread.workflowRun.runId !== input.discussionRunId
+    ) {
+      return { purePublic: false, reason: "non_public_ancestor" };
+    }
+
+    const cutRun =
+      expectedRunId !== null
+        ? records.runs.find((run) => run.id === expectedRunId)
+        : records.runs
+            .filter((run) => run.status === "completed" || run.status === "waiting")
+            .toSorted((left, right) => right.ordinal - left.ordinal)[0];
+    if (cutRun === undefined) {
+      return { purePublic: false, reason: "source_unavailable" };
+    }
+    if (headSourceRunId === null) {
+      headSourceRunId = cutRun.id;
+    }
+
+    const knownPublicTurnIds = input.publicTurnIdsByThread.get(currentThreadId);
+    if (knownPublicTurnIds !== undefined && knownPublicTurnIds.size > 0) {
+      const messagesById = new Map(records.messages.map((message) => [message.id, message]));
+      for (const run of records.runs) {
+        if (run.ordinal > cutRun.ordinal) continue;
+        if (knownPublicTurnIds.has(run.id)) continue;
+        const message = messagesById.get(run.userMessageId);
+        if (message !== undefined && isCompactionCommandMessage(message)) continue;
+        return { purePublic: false, reason: "non_public_ancestor" };
+      }
+    }
+
+    const forkedFrom = records.thread.forkedFrom;
+    if (forkedFrom === null) {
+      return {
+        purePublic: true,
+        sourceThreadId: input.candidate.threadId,
+        sourceRunId: headSourceRunId,
+      };
+    }
+    if (forkedFrom.type !== "run") {
+      return { purePublic: false, reason: "non_public_ancestor" };
+    }
+    currentThreadId = forkedFrom.threadId;
+    expectedRunId = forkedFrom.runId;
+  }
+});
+
+const resolveDiscussionProjectId = Effect.fn("DiscussionImplementation.resolveProjectId")(
+  function* (discussionProject: string) {
+    const projectsOption = yield* Effect.serviceOption(ProjectService.ProjectService);
+    if (isProjectPath(discussionProject)) {
+      if (Option.isNone(projectsOption)) {
+        return yield* new DiscussionImplementationError({
+          reason: "Project service is unavailable.",
+        });
+      }
+      const found = yield* projectsOption.value.getByWorkspaceRoot(discussionProject).pipe(
+        Effect.provideService(SqlClient.SafeIntegers, false),
+        Effect.mapError(
+          (cause) =>
+            new DiscussionImplementationError({
+              reason: "Could not resolve the discussion project.",
+              cause,
+            }),
+        ),
+      );
+      if (Option.isNone(found)) {
+        return yield* new DiscussionImplementationError({
+          reason: "Discussion project was not found.",
+        });
+      }
+      return found.value.id;
+    }
+    const projectId = ProjectId.make(discussionProject);
+    if (Option.isSome(projectsOption)) {
+      const found = yield* projectsOption.value.getById(projectId).pipe(
+        Effect.provideService(SqlClient.SafeIntegers, false),
+        Effect.mapError(
+          (cause) =>
+            new DiscussionImplementationError({
+              reason: "Could not resolve the discussion project.",
+              cause,
+            }),
+        ),
+      );
+      if (Option.isNone(found)) {
+        return yield* new DiscussionImplementationError({
+          reason: "Discussion project was not found.",
+        });
+      }
+    }
+    return projectId;
+  },
+);
+
+function normalizeImplementationPromptText(text: string, useSwarm: boolean | undefined): string {
+  if (useSwarm === true && !LEADING_SWARM_PREFIX.test(text)) {
+    return `/swarm ${text.trimStart()}`;
+  }
+  return text;
+}
+
+function withDiscussionContextRecord(input: {
+  readonly context: OrchestrationMessageContext | undefined;
+  readonly environmentId: EnvironmentId | null;
+  readonly runId: string;
+  readonly discussionTitle: string;
+}): OrchestrationMessageContext | undefined {
+  if (
+    input.context?.records.some(
+      (record) => record.kind === "discussion" && "runId" in record && record.runId === input.runId,
+    )
+  ) {
+    return input.context;
+  }
+  if (input.environmentId === null) {
+    return input.context;
+  }
+  const record = discussionContextRecord(
+    { environmentId: input.environmentId, runId: input.runId },
+    input.discussionTitle,
+  );
+  if (input.context === undefined) {
+    return { version: 1, records: [record] };
+  }
+  return {
+    ...input.context,
+    records: [...input.context.records, record],
+  };
+}
+
+function inferInheritanceModeFromProjection(projection: {
+  readonly runs: ReadonlyArray<{ readonly contextHandoffId: string | null }>;
+  readonly contextTransfers: ReadonlyArray<{
+    readonly type: string;
+    readonly targetThreadId: ThreadId;
+    readonly status: string;
+    readonly resolution: { readonly strategy: string } | null;
+  }>;
+  readonly contextHandoffs: ReadonlyArray<unknown>;
+  readonly thread: { readonly id: ThreadId };
+}): DiscussionImplementationInheritanceMode {
+  const forkTransfer = projection.contextTransfers.find(
+    (transfer) => transfer.type === "fork" && transfer.targetThreadId === projection.thread.id,
+  );
+  if (forkTransfer !== undefined) {
+    if (
+      forkTransfer.resolution?.strategy === "portable_context" ||
+      projection.runs.some((run) => run.contextHandoffId !== null)
+    ) {
+      return "portable_context";
+    }
+    return "native_fork";
+  }
+  if (
+    projection.contextHandoffs.length > 0 ||
+    projection.runs.some((run) => run.contextHandoffId !== null)
+  ) {
+    return "portable_context";
+  }
+  return "fresh";
+}
+
+export const launchDiscussionImplementation = Effect.fn("DiscussionImplementation.launch")(
+  function* (params: {
+    readonly input: WorkflowStartDiscussionImplementationInput;
+    readonly discussion: DiscussionInput;
+    readonly discussionTitle: string;
+    readonly steps: ReadonlyArray<StepRow>;
+    readonly linkImplementation: (
+      link: DiscussionImplementationLink,
+    ) => Effect.Effect<void, DiscussionImplementationError>;
+  }): Effect.fn.Return<
+    WorkflowStartDiscussionImplementationResult,
+    DiscussionImplementationError,
+    Digest.Digest
+  > {
+    const threadsOption = yield* Effect.serviceOption(ThreadManagement.ThreadManagementService);
+    const launchesOption = yield* Effect.serviceOption(ThreadLaunch.ThreadLaunchService);
+    if (Option.isNone(threadsOption) || Option.isNone(launchesOption)) {
+      return yield* new DiscussionImplementationError({
+        reason: "Thread launch services are unavailable.",
+      });
+    }
+    const threads = threadsOption.value;
+    const launches = launchesOption.value;
+    const environmentOption = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+    const environmentId = Option.isSome(environmentOption)
+      ? yield* environmentOption.value.getEnvironmentId
+      : null;
+    const digest = yield* Digest.Digest;
+
+    const { input, discussion, steps } = params;
+    const projectId = yield* resolveDiscussionProjectId(discussion.project);
+
+    const decodedSteps = steps.map((step) => ({
+      name: step.name,
+      status: step.status,
+      result: step.result_json === null ? null : jsonValue(step.result_json),
+    }));
+    const roster = resolveDiscussionRoster(discussion.participants, decodedSteps);
+    if (input.member !== undefined && input.member >= roster.participants.length) {
+      return yield* new DiscussionImplementationError({
+        reason: "Choose a member of this discussion.",
+      });
+    }
+
+    const keyHash = Hex.encode(
+      yield* digest
+        .digest(Digest.sha256, new TextEncoder().encode(`${input.runId}\0${input.idempotencyKey}`))
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new DiscussionImplementationError({
+                reason: "Could not derive implementation thread identity.",
+                cause,
+              }),
+          ),
+        ),
+    );
+    const suffix = keyHash.slice(0, 32);
+    const implThreadId = ThreadId.make(`thread:discussion-impl:${suffix}`);
+    const forkCommandId = CommandId.make(`command:discussion-impl-fork:${suffix}`);
+    const launchCommandId = CommandId.make(`command:discussion-impl-launch:${suffix}`);
+    const messageId = MessageId.make(`message:discussion-impl:${suffix}`);
+
+    const workspaceStrategy: ThreadLaunch.ThreadLaunchWorkspaceStrategy =
+      input.workspace === "worktree"
+        ? { type: "worktree", baseRef: input.baseRef ?? discussion.baseRef }
+        : { type: "root" };
+    const promptText = normalizeImplementationPromptText(input.text, input.useSwarm);
+    const messageContext = withDiscussionContextRecord({
+      context: input.context,
+      environmentId,
+      runId: input.runId,
+      discussionTitle: params.discussionTitle,
+    });
+
+    const recordLink = Effect.fnUntraced(function* (
+      inheritanceMode: DiscussionImplementationInheritanceMode,
+    ) {
+      const linkedAt = DateTime.formatIso(yield* DateTime.now);
+      const link: DiscussionImplementationLink = {
+        threadId: implThreadId,
+        turn: input.turn,
+        ...(input.label === undefined ? {} : { label: input.label }),
+        ...(input.member === undefined ? {} : { member: input.member }),
+        ...(input.member !== undefined && inheritanceMode !== "fresh"
+          ? { inheritedFrom: { member: input.member, mode: inheritanceMode } }
+          : {}),
+        linkedAt,
+      };
+      const linked = yield* Effect.result(params.linkImplementation(link));
+      return Result.isFailure(linked) ? linked.failure.message : undefined;
+    });
+
+    const existingShell = yield* threads.getThreadShell(implThreadId).pipe(
+      Effect.provideService(SqlClient.SafeIntegers, false),
+      Effect.mapError(
+        (cause) =>
+          new DiscussionImplementationError({
+            reason: `Could not inspect existing implementation thread ${implThreadId}.`,
+            cause,
+          }),
+      ),
+    );
+
+    if (existingShell !== null) {
+      if (existingShell.projectId !== projectId) {
+        return yield* new DiscussionImplementationError({
+          reason: "Idempotency key belongs to a different project.",
+        });
+      }
+      const existingRecords = yield* threads
+        .getThreadRecords(implThreadId, ["runs", "contextTransfers", "contextHandoffs"])
+        .pipe(
+          Effect.provideService(SqlClient.SafeIntegers, false),
+          Effect.mapError(
+            (cause) =>
+              new DiscussionImplementationError({
+                reason: `Could not read implementation thread ${implThreadId}.`,
+                cause,
+              }),
+          ),
+        );
+      let projection = existingRecords;
+      if (existingRecords.runs.length === 0) {
+        if (workspaceStrategy.type === "worktree") {
+          yield* launches
+            .checkWorktreeBase({ projectId, commandId: launchCommandId, workspaceStrategy })
+            .pipe(
+              Effect.provideService(SqlClient.SafeIntegers, false),
+              Effect.mapError(
+                (cause) =>
+                  new DiscussionImplementationError({
+                    reason: cause.message,
+                    cause,
+                  }),
+              ),
+            );
+        }
+        const resumed = yield* launches
+          .launch({
+            commandId: launchCommandId,
+            threadId: implThreadId,
+            reuseExistingThread: true,
+            projectId,
+            title: input.titleSeed,
+            generateTitle: true,
+            modelSelection: input.modelSelection,
+            runtimeMode: input.runtimeMode,
+            interactionMode: "default",
+            workspaceStrategy,
+            createdBy: "user",
+            creationSource: "web",
+            initialMessage: {
+              messageId,
+              text: promptText,
+              attachments: [],
+              ...(messageContext === undefined ? {} : { context: messageContext }),
+            },
+          })
+          .pipe(
+            Effect.provideService(SqlClient.SafeIntegers, false),
+            Effect.mapError(
+              (cause) =>
+                new DiscussionImplementationError({
+                  reason: cause.message,
+                  cause,
+                }),
+            ),
+          );
+        projection = resumed.projection;
+      }
+      const inheritanceMode = inferInheritanceModeFromProjection(projection);
+      const linkError = yield* recordLink(inheritanceMode);
+      return {
+        threadId: implThreadId,
+        inheritanceMode,
+        ...(linkError === undefined ? {} : { linkError }),
+      };
+    }
+
+    if (workspaceStrategy.type === "worktree") {
+      yield* launches
+        .checkWorktreeBase({ projectId, commandId: launchCommandId, workspaceStrategy })
+        .pipe(
+          Effect.provideService(SqlClient.SafeIntegers, false),
+          Effect.mapError(
+            (cause) =>
+              new DiscussionImplementationError({
+                reason: cause.message,
+                cause,
+              }),
+          ),
+        );
+    }
+
+    const launchFresh = Effect.fnUntraced(function* (publicPortable?: {
+      readonly discussionRunId: string;
+      readonly environmentId?: EnvironmentId | null;
+      readonly coveredRunOrdinals: { readonly from: number; readonly to: number };
+      readonly messages: ReadonlyArray<OrchestrationV2HistoricalMessage>;
+    }) {
+      return yield* launches
+        .launch({
+          commandId: launchCommandId,
+          threadId: implThreadId,
+          projectId,
+          title: input.titleSeed,
+          generateTitle: true,
+          modelSelection: input.modelSelection,
+          runtimeMode: input.runtimeMode,
+          interactionMode: "default",
+          workspaceStrategy,
+          createdBy: "user",
+          creationSource: "web",
+          initialMessage: {
+            messageId,
+            text: promptText,
+            attachments: [],
+            ...(messageContext === undefined ? {} : { context: messageContext }),
+          },
+        })
+        .pipe(
+          publicPortable === undefined
+            ? (self) => self
+            : Effect.provideService(DiscussionPublicPortableContext, publicPortable),
+          Effect.provideService(SqlClient.SafeIntegers, false),
+          Effect.mapError(
+            (cause) =>
+              new DiscussionImplementationError({
+                reason: cause.message,
+                cause,
+              }),
+          ),
+        );
+    });
+
+    let inheritanceMode: DiscussionImplementationInheritanceMode = "fresh";
+    let fallbackReason: string | undefined;
+
+    if (input.inheritMemberMemory !== true) {
+      yield* launchFresh();
+    } else if (input.member === undefined) {
+      fallbackReason = "No discussion member was selected.";
+      yield* launchFresh();
+    } else {
+      const resolved = resolveDiscussionPublicTrunk({
+        discussion,
+        steps,
+        member: input.member,
+        throughTurn: input.turn,
+      });
+      if (resolved.candidate === null) {
+        fallbackReason = "Member has no completed public reply yet.";
+        yield* launchFresh();
+      } else {
+        const lineage = yield* verifyPurePublicMemberLineage({
+          threads,
+          discussionRunId: input.runId,
+          candidate: resolved.candidate,
+          nonPublicThreadIds: resolved.nonPublicThreadIds,
+          publicTurnIdsByThread: resolved.publicTurnIdsByThread,
+        });
+        if (lineage.purePublic) {
+          yield* threads
+            .dispatch({
+              type: "thread.fork",
+              commandId: forkCommandId,
+              sourceThreadId: lineage.sourceThreadId,
+              sourcePoint: { type: "run", runId: lineage.sourceRunId },
+              targetThreadId: implThreadId,
+              title: input.titleSeed,
+              createdBy: "user",
+              creationSource: "web",
+            })
+            .pipe(
+              Effect.provideService(DiscussionImplementationFork, {
+                projectId,
+                discussionRunId: input.runId,
+                modelSelection: input.modelSelection,
+                runtimeMode: input.runtimeMode,
+                title: input.titleSeed,
+              }),
+              Effect.provideService(SqlClient.SafeIntegers, false),
+              Effect.mapError(
+                (cause) =>
+                  new DiscussionImplementationError({
+                    reason: "Could not fork the discussion member thread.",
+                    cause,
+                  }),
+              ),
+            );
+          const launched = yield* launches
+            .launch({
+              commandId: launchCommandId,
+              threadId: implThreadId,
+              reuseExistingThread: true,
+              projectId,
+              title: input.titleSeed,
+              generateTitle: true,
+              modelSelection: input.modelSelection,
+              runtimeMode: input.runtimeMode,
+              interactionMode: "default",
+              workspaceStrategy,
+              createdBy: "user",
+              creationSource: "web",
+              initialMessage: {
+                messageId,
+                text: promptText,
+                attachments: [],
+                ...(messageContext === undefined ? {} : { context: messageContext }),
+              },
+            })
+            .pipe(
+              Effect.provideService(SqlClient.SafeIntegers, false),
+              Effect.mapError(
+                (cause) =>
+                  new DiscussionImplementationError({
+                    reason: cause.message,
+                    cause,
+                  }),
+              ),
+            );
+          inheritanceMode = inferInheritanceModeFromProjection(launched.projection);
+          const forkTransfer = launched.projection.contextTransfers.find(
+            (transfer) => transfer.type === "fork" && transfer.targetThreadId === implThreadId,
+          );
+          if (
+            inheritanceMode === "portable_context" &&
+            forkTransfer?.sourceProviderInstanceId !== null &&
+            forkTransfer?.sourceProviderInstanceId !== undefined &&
+            forkTransfer.sourceProviderInstanceId !== input.modelSelection.instanceId
+          ) {
+            fallbackReason = "Selected model uses a different provider; carried public context.";
+          }
+        } else {
+          const memberName =
+            resolved.roster.participants[input.member]?.name ?? `Member ${input.member}`;
+          const publicMessages = buildPublicDiscussionHistoricalMessages({
+            runId: input.runId,
+            publicTurns: resolved.publicTurns,
+            member: input.member,
+            memberName,
+          });
+          if (publicMessages.length > 0) {
+            yield* launchFresh({
+              discussionRunId: input.runId,
+              environmentId,
+              coveredRunOrdinals: { from: 1, to: Math.max(1, resolved.publicTurns.length) },
+              messages: publicMessages,
+            });
+            inheritanceMode = "portable_context";
+            fallbackReason =
+              lineage.reason === "non_public_ancestor"
+                ? "Used public-only context because the member session had non-public ancestry."
+                : "Source discussion thread was unavailable; carried public context.";
+          } else {
+            fallbackReason = "No public discussion messages were available to inherit.";
+            yield* launchFresh();
+          }
+        }
+      }
+    }
+
+    const linkError = yield* recordLink(inheritanceMode);
+    return {
+      threadId: implThreadId,
+      inheritanceMode,
+      ...(fallbackReason === undefined ? {} : { fallbackReason }),
+      ...(linkError === undefined ? {} : { linkError }),
+    };
   },
 );

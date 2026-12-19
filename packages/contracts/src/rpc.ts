@@ -485,6 +485,8 @@ import {
   WorkflowCounts,
   WorkflowRunsUpdate,
   WorkflowRunsSubscribeInput,
+  WorkflowStartDiscussionImplementationInput,
+  WorkflowStartDiscussionImplementationResult,
 } from "./workflow.ts";
 import {
   ScheduledTaskDeleteInput,
@@ -720,6 +722,7 @@ export const WS_METHODS = {
   workflowsGet: "workflows.get",
   workflowsAbout: "workflows.about",
   workflowsStartDiscussion: "workflows.startDiscussion",
+  workflowsStartDiscussionImplementation: "workflows.startDiscussionImplementation",
   workflowsUpdateDiscussion: "workflows.updateDiscussion",
   workflowsAnswer: "workflows.answer",
   workflowsResume: "workflows.resume",
@@ -2674,6 +2677,14 @@ const WsWorkflowsStartDiscussionRpc = Rpc.make(WS_METHODS.workflowsStartDiscussi
   success: Schema.Struct({ runId: Schema.String }),
   error: Schema.Union([WorkflowRequestError, EnvironmentAuthorizationError]),
 });
+const WsWorkflowsStartDiscussionImplementationRpc = Rpc.make(
+  WS_METHODS.workflowsStartDiscussionImplementation,
+  {
+    payload: WorkflowStartDiscussionImplementationInput,
+    success: WorkflowStartDiscussionImplementationResult,
+    error: Schema.Union([WorkflowRequestError, EnvironmentAuthorizationError]),
+  },
+);
 const WsWorkflowsUpdateDiscussionRpc = Rpc.make(WS_METHODS.workflowsUpdateDiscussion, {
   payload: DiscussionAction,
   success: Schema.Void,
@@ -2926,6 +2937,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsWorkflowsGetRpc,
   WsWorkflowsAboutRpc,
   WsWorkflowsStartDiscussionRpc,
+  WsWorkflowsStartDiscussionImplementationRpc,
   WsWorkflowsUpdateDiscussionRpc,
   WsWorkflowsAnswerRpc,
   WsWorkflowsResumeRpc,

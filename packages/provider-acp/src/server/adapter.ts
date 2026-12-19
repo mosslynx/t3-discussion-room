@@ -3233,6 +3233,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         const configuredRuntimeMode = yield* Ref.make<
           ProviderAdapter.ProviderAdapterRuntimePolicy["runtimeMode"] | null
         >(null);
+        let pendingForkUnsetDefaults = false;
         const promptInstructionStates = yield* Ref.make(new Map<string, T3AcpInstructionState>());
         const promptRuntimeInstructions = yield* Ref.make(new Map<string, string>());
         const deliveredAppContext = yield* Ref.make(new Map<string, ReadonlyMap<string, string>>());
@@ -12796,12 +12797,15 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               yield* Ref.set(activeSessionId, activated.sessionId);
               yield* Ref.set(loadingSessionId, null);
               yield* setActiveSessionSetup(activated);
+              const unsetDefaults = pendingForkUnsetDefaults ? unsetOptionDefaults : [];
+              pendingForkUnsetDefaults = false;
               // An activation reply can lack a usable model list. After a failed configure, the
               // next send activates again instead of reusing that list.
               yield* configureSession(
                 activated,
                 turnInput.modelSelection,
                 turnInput.runtimePolicy,
+                unsetDefaults,
               ).pipe(Effect.onError(() => Ref.set(activeSessionId, null)));
               yield* Ref.set(activeSelection, turnInput.modelSelection);
               yield* Ref.set(activeInteractionMode, turnInput.runtimePolicy.interactionMode);
@@ -12821,10 +12825,13 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     detail: `ACP session ${requestedSessionId} has no active setup metadata`,
                   });
                 }
+                const unsetDefaults = pendingForkUnsetDefaults ? unsetOptionDefaults : [];
+                pendingForkUnsetDefaults = false;
                 yield* configureSession(
                   currentSessionSetup,
                   turnInput.modelSelection,
                   turnInput.runtimePolicy,
+                  unsetDefaults,
                 );
                 yield* Ref.set(activeSelection, turnInput.modelSelection);
                 yield* Ref.set(activeInteractionMode, turnInput.runtimePolicy.interactionMode);
@@ -14613,9 +14620,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 Effect.gen(function* () {
                   yield* awaitRuntimeTeardown();
                   useProviderThreadIdentity(forkInput.sourceProviderThread);
-                  yield* restartRuntimeAfterTeardownIfRequired(
-                    forkInput.sourceProviderThread.appThreadId,
-                  ).pipe(Effect.ensuring(Effect.suspend(() => reportStartupPhase(undefined))));
+                  yield* restartRuntimeAfterTeardownIfRequired(forkInput.targetThreadId).pipe(
+                    Effect.ensuring(Effect.suspend(() => reportStartupPhase(undefined))),
+                  );
                   if (!capabilities.threads.canForkThread) {
                     return yield* new ProviderAdapter.ProviderAdapterProtocolError({
                       driver,
@@ -14645,6 +14652,12 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     acpMcpActivation(mcpContext),
                     forkMeta,
                   );
+                  if (forked.sessionId === sourceSessionId) {
+                    return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                      driver,
+                      detail: `ACP session/fork returned source session id ${sourceSessionId}`,
+                    });
+                  }
                   rememberTerminalEnvironment(
                     forked.sessionId,
                     yield* readSessionTerminalEnvironment(forkInput.targetThreadId),
@@ -14653,6 +14666,27 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   yield* setActiveSessionSetup(forked);
                   yield* Ref.set(activeSelection, null);
                   yield* Ref.set(activeInteractionMode, null);
+                  yield* Ref.set(configuredRuntimeMode, null);
+                  if (forkInput.runtimePolicy !== undefined) {
+                    latestRuntimePolicy = forkInput.runtimePolicy;
+                  }
+                  // session/fork resets model, thought_level, and mode to profile defaults.
+                  if (
+                    forkInput.modelSelection !== undefined &&
+                    forkInput.runtimePolicy !== undefined
+                  ) {
+                    pendingForkUnsetDefaults = false;
+                    yield* configureSession(
+                      forked,
+                      forkInput.modelSelection,
+                      forkInput.runtimePolicy,
+                      unsetOptionDefaults,
+                    );
+                    yield* Ref.set(activeSelection, forkInput.modelSelection);
+                    yield* Ref.set(activeInteractionMode, forkInput.runtimePolicy.interactionMode);
+                  } else {
+                    pendingForkUnsetDefaults = true;
+                  }
                   itemIdentityVersion = 2;
                   const now = yield* DateTime.now;
                   const providerThread = makeProviderThread({

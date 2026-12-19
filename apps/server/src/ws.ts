@@ -3916,6 +3916,10 @@ const layerWsRpc = (
             workflows
               .start(DISCUSSION_WORKFLOW, discussion, { idempotencyKey, version: 1 })
               .pipe(Effect.mapError(toWorkflowRequestError)),
+          [WS_METHODS.workflowsStartDiscussionImplementation]: (input) =>
+            workflows
+              .startDiscussionImplementation(input)
+              .pipe(Effect.mapError(toWorkflowRequestError)),
           [WS_METHODS.workflowsUpdateDiscussion]: (input) =>
             workflows.updateDiscussion(input).pipe(Effect.mapError(toWorkflowRequestError)),
           [WS_METHODS.workflowsAnswer]: (input) =>

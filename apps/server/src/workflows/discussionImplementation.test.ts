@@ -6,6 +6,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
+  DISCUSSION_PASS,
   DISCUSSION_WORKFLOW,
   EnvironmentId,
   MessageId,
@@ -21,6 +22,7 @@ import {
   resolveDiscussionReviewSnapshot,
   type DiscussionMessage,
   type OrchestrationV2ConversationMessage,
+  type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
   type Project,
   type VcsError,
@@ -30,6 +32,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -39,6 +42,12 @@ import { expect } from "vite-plus/test";
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../config.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import {
+  DiscussionImplementationFork,
+  DiscussionPublicPortableContext,
+} from "../orchestration-v2/Orchestrator.ts";
+import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import WorkflowOpenedRunReceiptsMigration from "../persistence/Migrations/122_WorkflowOpenedRunReceipts.ts";
 import WorkflowRunResultPreviewsMigration from "../persistence/Migrations/131_WorkflowRunResultPreviews.ts";
@@ -1942,4 +1951,594 @@ it.live(
         }).pipe(Effect.provide(engineLayer2)),
       );
     }).pipe(Effect.provide(layerGitEnv), Effect.scoped),
+);
+
+it.live(
+  "Workflows.startDiscussionImplementation enforces public-trunk resolution, pure-public ancestry, idempotent retries, and fresh/worktree guards",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-disc-member-fork-" });
+      const database = NodeSqliteClient.layer({
+        filename: NodePath.join(root, "member-fork.sqlite"),
+      });
+      yield* Effect.provide(
+        WorkflowsMigration.pipe(
+          Effect.andThen(WorkflowSkippedRunsMigration),
+          Effect.andThen(WorkflowRunTagsMigration),
+          Effect.andThen(WorkflowMailSenderMigration),
+          Effect.andThen(WorkflowPoolsMigration),
+          Effect.andThen(WorkflowRunSubjectMigration),
+          Effect.andThen(WorkflowOpenedRunReceiptsMigration),
+          Effect.andThen(WorkflowRunTagIndexMigration),
+          Effect.andThen(WorkflowRunResultPreviewsMigration),
+        ),
+        database,
+      );
+
+      // Build an in-memory mock orchestration layer that captures DiscussionImplementationFork
+      // and DiscussionPublicPortableContext directly, plus tracks launched threads & fork calls.
+      const threadsById = new Map<ThreadId, OrchestrationV2ThreadShell>();
+      const runsByThread = new Map<
+        ThreadId,
+        Array<{
+          readonly id: RunId;
+          readonly ordinal: number;
+          readonly status: "completed" | "preparing";
+          readonly userMessageId: MessageId;
+          readonly contextHandoffId: string | null;
+        }>
+      >();
+      const messagesByThread = new Map<ThreadId, Array<OrchestrationV2ConversationMessage>>();
+      const transfersByThread = new Map<
+        ThreadId,
+        Array<{
+          readonly type: "fork";
+          readonly targetThreadId: ThreadId;
+          readonly sourceProviderInstanceId: ProviderInstanceId | null;
+          readonly status: "pending" | "consumed";
+          readonly resolution: { readonly strategy: "native_fork" | "portable_context" } | null;
+        }>
+      >();
+      const handoffsByThread = new Map<ThreadId, Array<unknown>>();
+
+      const forkDispatches: Array<{
+        readonly sourceThreadId: ThreadId;
+        readonly sourceRunId: RunId | undefined;
+        readonly targetThreadId: ThreadId;
+        readonly hasContextRef: boolean;
+      }> = [];
+      const launchCalls: Array<{
+        readonly threadId: ThreadId;
+        readonly reuseExistingThread: boolean;
+        readonly workspaceType: string;
+        readonly text: string;
+        readonly hasDiscussionContextRecord: boolean;
+        readonly publicPortableMessages: ReadonlyArray<string> | null;
+      }> = [];
+      let failWorktreeCheck = false;
+
+      const project = makeProject(PROJ_A, root);
+      const layerProjects = Layer.succeed(
+        ProjectService.ProjectService,
+        ProjectService.ProjectService.of({
+          getById: (id: ProjectId) =>
+            Effect.succeed(id === PROJ_A ? Option.some(project) : Option.none()),
+          getByWorkspaceRoot: (ws: string) =>
+            Effect.succeed(ws === root ? Option.some(project) : Option.none()),
+        } as unknown as ProjectService.ProjectService["Service"]),
+      );
+      const layerEnv = Layer.succeed(
+        ServerEnvironment.ServerEnvironment,
+        ServerEnvironment.ServerEnvironment.of({
+          getEnvironmentId: Effect.succeed(ENV_ID),
+        } as unknown as ServerEnvironment.ServerEnvironment["Service"]),
+      );
+      const layerThreads = Layer.succeed(
+        ThreadManagement.ThreadManagementService,
+        ThreadManagement.ThreadManagementService.of({
+          getThreadShell: (id: ThreadId) => Effect.succeed(threadsById.get(id) ?? null),
+          getThreadRecords: (id: ThreadId) =>
+            Effect.succeed({
+              thread: threadsById.get(id)!,
+              runs: runsByThread.get(id) ?? [],
+              messages: messagesByThread.get(id) ?? [],
+              contextTransfers: transfersByThread.get(id) ?? [],
+              contextHandoffs: handoffsByThread.get(id) ?? [],
+            }),
+          dispatch: (command: {
+            readonly type: string;
+            readonly sourceThreadId: ThreadId;
+            readonly sourcePoint: { readonly type: string; readonly runId?: RunId };
+            readonly targetThreadId: ThreadId;
+            readonly title?: string;
+          }) =>
+            Effect.gen(function* () {
+              const ctx = yield* DiscussionImplementationFork;
+              forkDispatches.push({
+                sourceThreadId: command.sourceThreadId,
+                sourceRunId: command.sourcePoint.runId,
+                targetThreadId: command.targetThreadId,
+                hasContextRef: ctx !== undefined,
+              });
+              const source = threadsById.get(command.sourceThreadId)!;
+              const target = makeThreadShell({
+                id: command.targetThreadId,
+                projectId: ctx?.projectId ?? source.projectId,
+                title: ctx?.title ?? command.title ?? "Fork",
+              });
+              threadsById.set(command.targetThreadId, target);
+              transfersByThread.set(command.targetThreadId, [
+                {
+                  type: "fork",
+                  targetThreadId: command.targetThreadId,
+                  sourceProviderInstanceId: source.providerInstanceId,
+                  status: "pending",
+                  resolution: null,
+                },
+              ]);
+              return { storedEvents: [] };
+            }),
+        } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+      );
+      const layerLaunches = Layer.succeed(
+        ThreadLaunch.ThreadLaunchService,
+        ThreadLaunch.ThreadLaunchService.of({
+          checkWorktreeBase: () =>
+            failWorktreeCheck
+              ? Effect.fail(
+                  new ThreadLaunch.ThreadLaunchNotRepositoryError({
+                    projectId: PROJ_A,
+                    projectTitle: "Project A",
+                    workspaceRoot: root,
+                  }),
+                )
+              : Effect.void,
+          launch: (launchInput: ThreadLaunch.ThreadLaunchInput) =>
+            Effect.gen(function* () {
+              const publicPortable = yield* DiscussionPublicPortableContext;
+              const threadId = launchInput.threadId!;
+              const text = launchInput.initialMessage?.text ?? "";
+              const hasDiscussionContextRecord =
+                launchInput.initialMessage?.context?.records.some(
+                  (record) => record.kind === "discussion",
+                ) ?? false;
+              launchCalls.push({
+                threadId,
+                reuseExistingThread: launchInput.reuseExistingThread === true,
+                workspaceType: launchInput.workspaceStrategy.type,
+                text,
+                hasDiscussionContextRecord,
+                publicPortableMessages:
+                  publicPortable === undefined
+                    ? null
+                    : publicPortable.messages.map((message) => message.text),
+              });
+              if (!threadsById.has(threadId)) {
+                threadsById.set(
+                  threadId,
+                  makeThreadShell({
+                    id: threadId,
+                    projectId: launchInput.projectId,
+                    title: launchInput.title,
+                  }),
+                );
+              }
+              const transfers = transfersByThread.get(threadId) ?? [];
+              const forkTransfer = transfers.find((t) => t.type === "fork");
+              const crossProvider =
+                forkTransfer !== undefined &&
+                forkTransfer.sourceProviderInstanceId !== null &&
+                forkTransfer.sourceProviderInstanceId !== launchInput.modelSelection.instanceId;
+              if (forkTransfer !== undefined && crossProvider) {
+                transfersByThread.set(threadId, [
+                  {
+                    ...forkTransfer,
+                    status: "consumed",
+                    resolution: { strategy: "portable_context" },
+                  },
+                ]);
+              }
+              const handoffId =
+                publicPortable !== undefined || crossProvider ? `handoff-${threadId}` : null;
+              if (handoffId !== null) {
+                handoffsByThread.set(threadId, [{ id: handoffId }]);
+              }
+              const runId = RunId.make(`run-impl-${threadId}`);
+              runsByThread.set(threadId, [
+                {
+                  id: runId,
+                  ordinal: 1,
+                  status: "preparing",
+                  userMessageId: launchInput.initialMessage!.messageId!,
+                  contextHandoffId: handoffId,
+                },
+              ]);
+              return {
+                threadId,
+                resumed: false,
+                projection: {
+                  thread: threadsById.get(threadId)!,
+                  runs: runsByThread.get(threadId)!,
+                  contextTransfers: transfersByThread.get(threadId) ?? [],
+                  contextHandoffs: handoffsByThread.get(threadId) ?? [],
+                } as unknown as OrchestrationV2ThreadProjection,
+              };
+            }),
+        } as unknown as ThreadLaunch.ThreadLaunchService["Service"]),
+      );
+
+      // Turn 0 is independent (t-ind-1); Turn 1 is public sharing reply-0-0-1:
+      // m0 is pure-public (with [[PASS]]), m1 forks from t-ind-1, m2 fails.
+      const tInd1 = ThreadId.make("thread-ind-member-1");
+      const tPub0 = ThreadId.make("thread-pub-member-0");
+      const tPub1 = ThreadId.make("thread-pub-member-1-contaminated");
+      const runInd1 = RunId.make("run-ind-1");
+      const runPub0Pass0 = RunId.make("run-pub-0-p0");
+      const runPub0Pass1 = RunId.make("run-pub-0-p1");
+      const runPub1Pass0 = RunId.make("run-pub-1-p0");
+
+      const registerMemberThread = (
+        id: ThreadId,
+        providerInstanceId: ProviderInstanceId,
+        runId: string,
+        runs: Array<{ readonly id: RunId; readonly ordinal: number }>,
+        forkedFrom: OrchestrationV2ThreadShell["forkedFrom"] = null,
+      ) => {
+        const shell: OrchestrationV2ThreadShell = {
+          ...makeThreadShell({
+            id,
+            projectId: PROJ_A,
+            workflowRun: {
+              environmentId: ENV_ID,
+              runId,
+              workflow: DISCUSSION_WORKFLOW,
+              step: "reply-0-0-0",
+              discussion: true,
+            },
+          }),
+          providerInstanceId,
+          forkedFrom,
+        };
+        threadsById.set(id, shell);
+        runsByThread.set(
+          id,
+          runs.map((run) => ({
+            id: run.id,
+            ordinal: run.ordinal,
+            status: "completed",
+            userMessageId: MessageId.make(`msg-${run.id}`),
+            contextHandoffId: null,
+          })),
+        );
+        messagesByThread.set(
+          id,
+          runs.map((run) => ({
+            id: MessageId.make(`msg-${run.id}`),
+            threadId: id,
+            runId: run.id,
+            nodeId: NodeId.make(`node-${run.id}`),
+            role: "user",
+            text: `prompt-${run.id}`,
+            attachments: [],
+            streaming: false,
+            createdAt: NOW,
+            updatedAt: NOW,
+            createdBy: "system",
+            creationSource: "server",
+          })),
+        );
+      };
+
+      type Started = Parameters<WorkflowAgents["Service"]["start"]>[0];
+      const starts = yield* Queue.unbounded<Started>();
+      const turns = new Map<string, Deferred.Deferred<AgentResult>>();
+      const agentsLayer = Layer.succeed(
+        WorkflowAgents,
+        WorkflowAgents.of({
+          start: (input) =>
+            Effect.gen(function* () {
+              const deferred = yield* Deferred.make<AgentResult>();
+              turns.set(input.key, deferred);
+              yield* Queue.offer(starts, input);
+              if (input.origin.step === "reply-0-0-1") {
+                registerMemberThread(tInd1, PROVIDER_B, input.origin.runId, [
+                  { id: runInd1, ordinal: 1 },
+                ]);
+                turns.set(runInd1, deferred);
+                return { threadId: tInd1, turnId: runInd1 };
+              }
+              if (input.origin.step === "reply-1-0-0") {
+                registerMemberThread(tPub0, PROVIDER_A, input.origin.runId, [
+                  { id: runPub0Pass0, ordinal: 1 },
+                ]);
+                turns.set(runPub0Pass0, deferred);
+                return { threadId: tPub0, turnId: runPub0Pass0 };
+              }
+              if (input.origin.step === "reply-1-1-0") {
+                registerMemberThread(tPub0, PROVIDER_A, input.origin.runId, [
+                  { id: runPub0Pass0, ordinal: 1 },
+                  { id: runPub0Pass1, ordinal: 2 },
+                ]);
+                turns.set(runPub0Pass1, deferred);
+                return { threadId: tPub0, turnId: runPub0Pass1 };
+              }
+              if (input.origin.step === "reply-1-0-1") {
+                registerMemberThread(
+                  tPub1,
+                  PROVIDER_B,
+                  input.origin.runId,
+                  [{ id: runPub1Pass0, ordinal: 1 }],
+                  { type: "run", threadId: tInd1, runId: runInd1 },
+                );
+                turns.set(runPub1Pass0, deferred);
+                return { threadId: tPub1, turnId: runPub1Pass0 };
+              }
+              return { threadId: input.thread ?? input.origin.step, turnId: input.key };
+            }),
+          result: ({ turnId }) => Deferred.await(turns.get(turnId)!),
+          interrupt: () => Effect.succeed("stopped" as const),
+        }),
+      );
+
+      const engineLayer = WorkflowEngine.layer([discussion]).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            database,
+            agentsLayer,
+            layerProjects,
+            layerEnv,
+            layerThreads,
+            layerLaunches,
+          ),
+        ),
+      );
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          const { runId } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: "a".repeat(40),
+              question: "SECRET_INDEPENDENT_PROMPT_DO_NOT_LEAK",
+              mode: "chat",
+              chat: {
+                visibility: "independent",
+                recipients: [1, 2],
+                automatic: false,
+                quotes: [],
+              },
+              participants: [
+                { name: "Codex", instanceId: PROVIDER_A, model: "gpt-5.4" },
+                { name: "Neon", instanceId: PROVIDER_B, model: "gemini-4-neon" },
+                { name: "Claude", instanceId: PROVIDER_A, model: "claude-sonnet-4" },
+              ],
+            },
+            { idempotencyKey: "disc-impl-fork-suite" },
+          );
+
+          // Complete Turn 0 (independent, members 1 and 2).
+          const t0a = yield* Queue.take(starts);
+          const t0b = yield* Queue.take(starts);
+          for (const started of [t0a, t0b]) {
+            yield* Deferred.succeed(turns.get(started.key)!, {
+              ending: "completed",
+              detail: "",
+              reply:
+                started.origin.step === "reply-0-0-1"
+                  ? "SHARED_EXCERPT_ONLY"
+                  : "UNSHARED_MEMBER_2_INDEPENDENT",
+            });
+          }
+          yield* workflows.waitFor(
+            runId,
+            (run) => run.status === "waiting" && run.detail === "message-1",
+          );
+
+          // Turn 1 (public): all 3 members are in the public audience (strict public scope);
+          // members 0 and 1 complete pass 0, member 2 fails (no completed public reply),
+          // and member 0 completes pass 1 with [[PASS]].
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 1,
+            action: {
+              _tag: "send",
+              id: "turn-1-public",
+              message: {
+                visibility: "public",
+                recipients: [0, 1, 2],
+                automatic: true,
+                followUps: 1,
+                quotes: [],
+                shares: ["reply-0-0-1"],
+                question: "Public consensus round",
+                models: [
+                  { model: "gpt-5.4" },
+                  { model: "gemini-4-neon" },
+                  { model: "claude-sonnet-4" },
+                ],
+              },
+            },
+          });
+
+          const turn1Pass0 = [
+            yield* Queue.take(starts),
+            yield* Queue.take(starts),
+            yield* Queue.take(starts),
+          ];
+          for (const started of turn1Pass0) {
+            if (started.origin.step === "reply-1-0-2") {
+              yield* Deferred.succeed(turns.get(started.key)!, {
+                ending: "failed",
+                detail: "provider offline",
+                reply: "",
+              });
+            } else {
+              yield* Deferred.succeed(turns.get(started.key)!, {
+                ending: "completed",
+                detail: "",
+                reply:
+                  started.origin.step === "reply-1-0-0"
+                    ? "Codex public design"
+                    : "Neon public design",
+              });
+            }
+          }
+          // Pass 1 follow-ups: settle any follow-ups until discussion waits for message-2.
+          const responder = yield* Effect.forkScoped(
+            Effect.forever(
+              Effect.gen(function* () {
+                const followUp = yield* Queue.take(starts);
+                if (followUp.origin.step.endsWith("-2")) {
+                  yield* Deferred.succeed(turns.get(followUp.key)!, {
+                    ending: "failed",
+                    detail: "provider offline",
+                    reply: "",
+                  });
+                } else {
+                  yield* Deferred.succeed(turns.get(followUp.key)!, {
+                    ending: "completed",
+                    detail: "",
+                    reply: DISCUSSION_PASS,
+                  });
+                }
+              }),
+            ),
+          );
+          yield* workflows.waitFor(
+            runId,
+            (run) => run.status === "waiting" && run.detail === "message-2",
+          );
+          yield* Fiber.interrupt(responder);
+
+          // Case 1: Pure-public Member 0 -> native_fork using pass 1 [[PASS]] runId, preserves DiscussionContextRecord, links inheritedFrom.
+          const nativeRes = yield* workflows.startDiscussionImplementation({
+            idempotencyKey: "impl-pure-public-m0",
+            runId,
+            turn: 1,
+            titleSeed: "Implement Codex design",
+            text: "Build the caching layer",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access",
+            workspace: "worktree",
+            label: "Codex",
+            member: 0,
+            inheritMemberMemory: true,
+          });
+          expect(nativeRes.inheritanceMode).toBe("native_fork");
+          expect(forkDispatches).toHaveLength(1);
+          expect(forkDispatches[0]).toEqual({
+            sourceThreadId: tPub0,
+            sourceRunId: runPub0Pass1,
+            targetThreadId: nativeRes.threadId,
+            hasContextRef: true,
+          });
+          expect(launchCalls.at(-1)?.reuseExistingThread).toBe(true);
+          expect(launchCalls.at(-1)?.hasDiscussionContextRecord).toBe(true);
+
+          // Case 2: Idempotent retry with same idempotencyKey returns SAME threadId with ZERO duplicate launch or fork!
+          const retryRes = yield* workflows.startDiscussionImplementation({
+            idempotencyKey: "impl-pure-public-m0",
+            runId,
+            turn: 1,
+            titleSeed: "Implement Codex design",
+            text: "Build the caching layer",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access",
+            workspace: "worktree",
+            label: "Codex",
+            member: 0,
+            inheritMemberMemory: true,
+          });
+          expect(retryRes.threadId).toBe(nativeRes.threadId);
+          expect(retryRes.inheritanceMode).toBe("native_fork");
+          expect(forkDispatches).toHaveLength(1);
+          expect(launchCalls).toHaveLength(1);
+
+          // Case 3: Contaminated ancestor (Member 1 forked from independent Turn 0) -> FORBIDS native_fork,
+          // constructs public-only portable_context with ZERO secret independent prompt leakage!
+          const contaminatedRes = yield* workflows.startDiscussionImplementation({
+            idempotencyKey: "impl-contaminated-m1",
+            runId,
+            turn: 1,
+            titleSeed: "Implement Neon design",
+            text: "Ship Neon changes",
+            modelSelection: { instanceId: PROVIDER_B, model: "gemini-4-neon" },
+            runtimeMode: "full-access",
+            workspace: "root",
+            label: "Neon",
+            member: 1,
+            inheritMemberMemory: true,
+            useSwarm: true,
+          });
+          expect(contaminatedRes.inheritanceMode).toBe("portable_context");
+          expect(contaminatedRes.fallbackReason).toContain("non-public ancestry");
+          // Did NOT call thread.fork on contaminated thread!
+          expect(forkDispatches).toHaveLength(1);
+          const contaminatedLaunch = launchCalls.at(-1)!;
+          expect(contaminatedLaunch.reuseExistingThread).toBe(false);
+          expect(contaminatedLaunch.text.startsWith("/swarm ")).toBe(true);
+          expect(contaminatedLaunch.publicPortableMessages).not.toBeNull();
+          const joinedPublic = contaminatedLaunch.publicPortableMessages!.join("\n");
+          expect(joinedPublic).toContain("Public consensus round");
+          expect(joinedPublic).toContain("SHARED_EXCERPT_ONLY");
+          expect(joinedPublic).not.toContain("SECRET_INDEPENDENT_PROMPT_DO_NOT_LEAK");
+
+          // Case 4: Member 2 has NO completed public reply -> fresh fallback with fallbackReason.
+          const freshFallbackRes = yield* workflows.startDiscussionImplementation({
+            idempotencyKey: "impl-no-reply-m2",
+            runId,
+            turn: 1,
+            titleSeed: "Implement fresh",
+            text: "Start fresh",
+            modelSelection: { instanceId: PROVIDER_A, model: "claude-sonnet-4" },
+            runtimeMode: "full-access",
+            workspace: "root",
+            label: "Claude",
+            member: 2,
+            inheritMemberMemory: true,
+          });
+          expect(freshFallbackRes.inheritanceMode).toBe("fresh");
+          expect(freshFallbackRes.fallbackReason).toContain("no completed public reply");
+
+          // Case 5: Worktree failure fails explicitly (never silently falls back to root!).
+          failWorktreeCheck = true;
+          const worktreeFailure = yield* workflows
+            .startDiscussionImplementation({
+              idempotencyKey: "impl-bad-worktree",
+              runId,
+              turn: 1,
+              titleSeed: "Should fail",
+              text: "Fail worktree",
+              modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+              runtimeMode: "full-access",
+              workspace: "worktree",
+              member: 0,
+              inheritMemberMemory: true,
+            })
+            .pipe(Effect.flip);
+          expect(worktreeFailure.message).toContain("not a Git repository");
+          failWorktreeCheck = false;
+
+          // Verify recorded impl-* links carry inheritedFrom metadata cleanly!
+          const detail = yield* workflows.get(runId);
+          const links = resolveDiscussionImplementations(detail.steps);
+          expect(links.find((l) => l.threadId === nativeRes.threadId)?.inheritedFrom).toEqual({
+            member: 0,
+            mode: "native_fork",
+          });
+          expect(links.find((l) => l.threadId === contaminatedRes.threadId)?.inheritedFrom).toEqual(
+            {
+              member: 1,
+              mode: "portable_context",
+            },
+          );
+          expect(
+            links.find((l) => l.threadId === freshFallbackRes.threadId)?.inheritedFrom,
+          ).toBeUndefined();
+        }).pipe(Effect.provide(engineLayer)),
+      );
+    }).pipe(Effect.provide(layerNode), Effect.scoped),
 );

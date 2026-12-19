@@ -88,10 +88,12 @@ import {
   latestNativeContextUsage,
 } from "@t3tools/provider-core/server/handoffBudget";
 import {
+  DISCUSSION_IMPLEMENTATION_ROLE_PROMOTION_DIRECTIVE,
   deliverContextHandoffs,
   isSlashCommandMessage,
   scheduledResponseContext,
-  withInlineContext,
+  splitPromptBearingSwarmCommand,
+  withInlineContextAfterLeadingSwarm,
 } from "./ContextHandoffDelivery.ts";
 import { isProviderCommand, outputInstructions } from "./runOutput.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -207,6 +209,46 @@ function nextProviderTurnOrdinal(
   const unstored =
     started.length - 1 - started.findLastIndex((attempt) => storedAttemptIds.has(attempt.id));
   return Math.max(0, ...turns.map((turn) => turn.ordinal)) + 1 + unstored;
+}
+
+const DETERMINISTIC_FORK_FAILURE_PATTERN =
+  /did not negotiate session\/fork|only fork the current session head|returned source session id|does not support native fork|method not found|invalid params|unsupported/i;
+
+function isDeterministicForkThreadFailure(error: ProviderAdapter.ProviderAdapterError): boolean {
+  if (error._tag !== "ProviderAdapterForkThreadError") return false;
+  let current: unknown = error.cause;
+  for (let depth = 0; depth < 6 && current !== undefined && current !== null; depth += 1) {
+    if (typeof current === "object") {
+      const record = current as {
+        readonly _tag?: unknown;
+        readonly code?: unknown;
+        readonly detail?: unknown;
+        readonly message?: unknown;
+        readonly errorMessage?: unknown;
+        readonly cause?: unknown;
+      };
+      if (record._tag === "ProviderAdapterProtocolError") return true;
+      if (
+        record._tag === "AcpRequestError" &&
+        (record.code === -32600 || record.code === -32601 || record.code === -32602)
+      ) {
+        return true;
+      }
+      if (record._tag === "AcpTransportError" || record._tag === "AcpModelSelectionError") {
+        return false;
+      }
+      const text = [record.detail, record.errorMessage, record.message]
+        .filter((part): part is string => typeof part === "string")
+        .join(" ");
+      if (DETERMINISTIC_FORK_FAILURE_PATTERN.test(text)) return true;
+      current = record.cause;
+    } else if (typeof current === "string") {
+      return DETERMINISTIC_FORK_FAILURE_PATTERN.test(current);
+    } else {
+      break;
+    }
+  }
+  return false;
 }
 
 /**
@@ -2224,6 +2266,14 @@ export const layer: Layer.Layer<
           }
           const handoff = yield* contextHandoffService.prepareProviderHandoff({
             threadId: projection.thread.id,
+            ...(projection.thread.workflowRun?.discussion === true
+              ? {
+                  discussionSource: {
+                    runId: projection.thread.workflowRun.runId,
+                    environmentId: projection.thread.workflowRun.environmentId,
+                  },
+                }
+              : {}),
             targetRunId: run.id,
             transferId,
             fromProviderThreadIds: [providerThread.id],
@@ -2432,7 +2482,9 @@ export const layer: Layer.Layer<
               }),
             );
             if (forked._tag === "Success") return forked.success;
-            if (input.willRetry === true) return yield* forked.failure;
+            if (input.willRetry === true && !isDeterministicForkThreadFailure(forked.failure)) {
+              return yield* forked.failure;
+            }
             if (!(yield* isCurrentAttemptInStatus("starting"))) return undefined;
             if (projection.thread.workflowRun?.discussion === true) {
               // Discussion forks retry on a fresh branch via workflowAgent's forkFallback with raw materials intact.
@@ -2486,6 +2538,14 @@ export const layer: Layer.Layer<
           const createdAt = yield* DateTime.now;
           const handoff = yield* contextHandoffService.prepareProviderHandoff({
             threadId: projection.thread.id,
+            ...(sourceProjection.thread.workflowRun?.discussion === true
+              ? {
+                  discussionSource: {
+                    runId: sourceProjection.thread.workflowRun.runId,
+                    environmentId: sourceProjection.thread.workflowRun.environmentId,
+                  },
+                }
+              : {}),
             targetRunId: run.id,
             transferId: nativeForkTransfer.id,
             fromProviderThreadIds: [sourceProviderThread.id],
@@ -3192,9 +3252,22 @@ export const layer: Layer.Layer<
         function* (turnInput: Parameters<typeof session.startTurn>[0], compact = false) {
           const { providerThread: targetThread, retryHandoff } = deliveryTarget;
           const retryHandoffIds = new Set(retryHandoff.handoffs.map((handoff) => handoff.id));
+          const promptBearingSwarm = splitPromptBearingSwarmCommand(userText);
+          const discussionInheritedImpl =
+            projection.thread.lineage.hideInheritedForkHistory === true && opensThread;
+          const allowInlineAfterLeadingSwarm =
+            promptBearingSwarm !== null &&
+            (discussionInheritedImpl ||
+              projection.contextTransfers.some(
+                (transfer) =>
+                  transfer.type === "fork" &&
+                  transfer.targetThreadId === projection.thread.id &&
+                  (transfer.targetRunId === run.id || transfer.status === "pending"),
+              ));
+          const deferInline = compact || (slashCommand && !allowInlineAfterLeadingSwarm);
           const delivery = yield* deliverContextHandoffs({
             handoffs: [...effectiveHandoffs, ...retryHandoff.handoffs],
-            deferInline: compact || slashCommand,
+            deferInline,
             providerThread: targetThread,
             runId: run.id,
             budget: deliveryTarget.budget,
@@ -3240,7 +3313,11 @@ export const layer: Layer.Layer<
             ),
             ...(pendingSideChatHandoff === undefined ? [] : [pendingSideChatHandoff]),
           ];
-          const context = [delivery.context, sideChatContext, turnContext]
+          const rolePromotionContext =
+            discussionInheritedImpl && !compact
+              ? DISCUSSION_IMPLEMENTATION_ROLE_PROMOTION_DIRECTIVE
+              : "";
+          const context = [delivery.context, sideChatContext, turnContext, rolePromotionContext]
             .filter((part) => part !== "")
             .join("\n\n");
           const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = turnInput;
@@ -3259,7 +3336,16 @@ export const layer: Layer.Layer<
           // A resume that must be prompted still needs a request, or the agent has nothing to do.
           const requestText =
             turnInput.resume && prompted && userText === "" ? RESUME_PROMPT : userText;
-          const text = slashCommand ? userText : withInlineContext(context, requestText);
+          const text =
+            slashCommand && !allowInlineAfterLeadingSwarm
+              ? userText
+              : withInlineContextAfterLeadingSwarm(context, requestText);
+          const inlineContextLength =
+            text === userText
+              ? undefined
+              : allowInlineAfterLeadingSwarm && promptBearingSwarm !== null
+                ? text.length - promptBearingSwarm.body.length
+                : text.length - userText.length;
           const operation =
             turnInput.resume && !prompted
               ? (session.resumeTurn?.({ ...resumeInput, messageId: resumeMessage.messageId }) ??
@@ -3278,9 +3364,7 @@ export const layer: Layer.Layer<
                       ? {}
                       : { attachments: [...missedAttachments, ...turnInput.message.attachments] }),
                   },
-                  ...(text === userText
-                    ? {}
-                    : { inlineContextLength: text.length - userText.length }),
+                  ...(inlineContextLength === undefined ? {} : { inlineContextLength }),
                 });
           yield* operation.pipe(
             // Clear pending handoff markers for refused prompts so the next turn retains the native session.

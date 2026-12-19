@@ -55,10 +55,16 @@ import {
   workflowQuestionKey,
 } from "@t3tools/contracts";
 
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { checkOutput, rejectionText } from "../orchestration-v2/runOutput.ts";
+import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
-import { validateDiscussionImplementationThread } from "./discussionImplementation.ts";
+import {
+  DiscussionImplementationError,
+  launchDiscussionImplementation,
+  validateDiscussionImplementationThread,
+} from "./discussionImplementation.ts";
 import { discussionMessageProblem, discussionStopKey } from "./discussionMessage.ts";
 import {
   discussionSummaryAgent,
@@ -195,15 +201,23 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   const messages = yield* Effect.serviceOption(MessageStorage.MessageStorage);
   const sharding = yield* Effect.serviceOption(Sharding.Sharding);
   const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  const threadLaunch = yield* Effect.serviceOption(ThreadLaunch.ThreadLaunchService);
   const threadManagement = yield* Effect.serviceOption(ThreadManagement.ThreadManagementService);
   const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
+  const serverEnvironment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
   const provideDiscussionImplServices = <A, E>(effect: Effect.Effect<A, E>) =>
     effect.pipe(
+      Option.isSome(threadLaunch)
+        ? Effect.provideService(ThreadLaunch.ThreadLaunchService, threadLaunch.value)
+        : (self) => self,
       Option.isSome(threadManagement)
         ? Effect.provideService(ThreadManagement.ThreadManagementService, threadManagement.value)
         : (self) => self,
       Option.isSome(projectService)
         ? Effect.provideService(ProjectService.ProjectService, projectService.value)
+        : (self) => self,
+      Option.isSome(serverEnvironment)
+        ? Effect.provideService(ServerEnvironment.ServerEnvironment, serverEnvironment.value)
         : (self) => self,
       Effect.provideService(SqlClient.SafeIntegers, false),
     );
@@ -230,6 +244,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   });
   const scope = yield* Scope.Scope;
   const discussionUpdates = yield* KeyedLock.make<string>();
+  const discussionImplLaunches = yield* KeyedLock.make<string>();
   const agents = yield* WorkflowAgents;
   const stopTurn = plain(agents.interrupt);
   const random = yield* SecureRandom.SecureRandom;
@@ -2030,6 +2045,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           turn: action.turn,
           ...(action.label === undefined ? {} : { label: action.label }),
           ...(action.member === undefined ? {} : { member: action.member }),
+          ...(action.inheritedFrom === undefined ? {} : { inheritedFrom: action.inheritedFrom }),
           linkedAt: DateTime.formatIso(yield* DateTime.now),
         };
         yield* store.recordDiscussionChange(runId, discussionImplStep(nextStepSeq), implLink);
@@ -2079,6 +2095,65 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     },
     (effect, { runId }) => discussionUpdates.withLock(runId, effect),
   );
+  const startDiscussionImplementation: Workflows["Service"]["startDiscussionImplementation"] =
+    Effect.fn("Workflows.startDiscussionImplementation")(
+      function* (input) {
+        const row = yield* requireRun(input.runId);
+        if (row.workflow !== DISCUSSION_WORKFLOW) {
+          return yield* new WorkflowInputError({ problem: "Choose a discussion run." });
+        }
+        const discussion = yield* discussionInput(row, true);
+        const steps = yield* store.steps(input.runId);
+        return yield* launchDiscussionImplementation({
+          input,
+          discussion,
+          discussionTitle: row.title,
+          steps,
+          linkImplementation: (link) =>
+            discussionUpdates.withLock(
+              input.runId,
+              Effect.gen(function* () {
+                const currentRow = yield* store.run(input.runId);
+                if (currentRow === undefined) {
+                  return yield* new DiscussionImplementationError({
+                    reason: "Discussion run no longer exists.",
+                  });
+                }
+                const implSteps = yield* store.steps(input.runId);
+                const existing = resolveDiscussionImplementations(
+                  implSteps
+                    .filter((step) => step.name.startsWith("impl-"))
+                    .map(({ name, status, result_json }) => ({
+                      name,
+                      status,
+                      result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
+                    })),
+                );
+                if (
+                  existing.some(
+                    (item) => item.threadId === link.threadId && item.turn === link.turn,
+                  )
+                ) {
+                  return;
+                }
+                const nextStepSeq = nextDiscussionImplementationSeq(implSteps);
+                yield* store.recordDiscussionChange(
+                  input.runId,
+                  discussionImplStep(nextStepSeq),
+                  link,
+                );
+              }),
+            ),
+        }).pipe(
+          Effect.provideService(Digest.Digest, digest),
+          provideDiscussionImplServices,
+          Effect.mapError((error) => new WorkflowInputError({ problem: error.reason })),
+        );
+      },
+      // Serialize duplicate retries for the same (runId, idempotencyKey) without holding discussionUpdates across worktree creation.
+      (effect, input) =>
+        discussionImplLaunches.withLock(`${input.runId}\0${input.idempotencyKey}`, effect),
+    );
   const answer: Workflows["Service"]["answer"] = Effect.fn("Workflows.answer")(
     function* (runId, name, value, answeredBy) {
       const wait = yield* store.waitAt({ runId, wait: name });
@@ -2385,6 +2460,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     deliver,
     signal,
     updateDiscussion,
+    startDiscussionImplementation,
     answer,
     resume,
     cancel,

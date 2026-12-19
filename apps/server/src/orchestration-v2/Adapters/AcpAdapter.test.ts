@@ -22,7 +22,7 @@ import {
   ACP_EMPTY_OPTION_VALUE,
   ACP_LITERAL_EMPTY_OPTION_VALUE,
 } from "@t3tools/provider-acp/server/sessionConfig";
-import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
+import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import {
   AcpProviderCapabilities,
   type AcpAdapterExtensionContext,
@@ -3756,6 +3756,154 @@ describe("AcpAdapter", () => {
         "thread-acp-native-fork-target\nBearer target-thread-token",
       );
     }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "forkThread restarts torn-down runtimes with targetThreadId, rejects aliased sessionId, merges _meta, and reapplies configOptions",
+    () =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("acp-fork-fixes");
+        const sourceThreadId = ThreadId.make("thread-acp-fork-source-fix");
+        const targetThreadId = ThreadId.make("thread-acp-fork-target-fix");
+        yield* setMcpSession({
+          id: "fork-source-fix",
+          threadId: sourceThreadId,
+          instanceId,
+          toolsDisabled: true,
+          token: "Bearer source-readonly-token",
+        });
+        yield* setMcpSession({
+          id: "fork-target-fix",
+          threadId: targetThreadId,
+          instanceId,
+          token: "Bearer target-writable-token",
+        });
+
+        // Deep-merging _meta preserves eagerMcpServers alongside fork metadata.
+        assert.deepEqual(
+          AcpSessionRuntime.mergeAcpMeta(
+            {
+              antigravity: {
+                eagerMcpServers: ["t3-code"],
+                systemPrompt: { append: "PR instructions" },
+              },
+            },
+            {
+              antigravity: { forkFlag: true },
+              kiro: { fromTurn: 2 },
+            },
+          ),
+          {
+            antigravity: {
+              eagerMcpServers: ["t3-code"],
+              systemPrompt: { append: "PR instructions" },
+              forkFlag: true,
+            },
+            kiro: { fromTurn: 2 },
+          },
+        );
+
+        const restartedEnvTokens: Array<string | undefined> = [];
+        const configWrites: Array<{ readonly id: string; readonly value: string | boolean }> = [];
+        let returnSameSessionId = true;
+        const forkResetOptions = (): ReadonlyArray<EffectAcpSchema.SessionConfigOption> => [
+          selectOpt("model", "Model", "model", "default", [
+            ["default", "Default"],
+            ["composer-2", "Composer 2"],
+          ]),
+          selectOpt("thought_level", "Thought Level", "thought_level", "high", [
+            ["low", "Low"],
+            ["high", "High"],
+          ]),
+          selectOpt("mode", "Mode", "mode", "ask", [
+            ["ask", "Ask"],
+            ["code", "Code"],
+          ]),
+        ];
+
+        const acp = yield* openAcpHarness({
+          instanceId,
+          threadId: sourceThreadId,
+          runtimeMode: "approval-required",
+          flavor: {
+            sessionConfigForPolicy: (policy) =>
+              policy.runtimeMode === "full-access" ? [{ id: "mode", value: "code" }] : [],
+          },
+          runtime: (index, runtimeInput) => {
+            if (index > 0) {
+              const t3Server = (runtimeInput.mcpServers ?? []).find(
+                (server) => server.name === "t3-code",
+              );
+              const env =
+                t3Server !== undefined && !("type" in t3Server) ? t3Server.env : undefined;
+              const authEntry = Array.isArray(env)
+                ? env.find(
+                    (entry): entry is { readonly name: string; readonly value: string } =>
+                      typeof entry === "object" &&
+                      entry !== null &&
+                      "name" in entry &&
+                      "value" in entry &&
+                      entry.name === "T3_ACP_MCP_AUTHORIZATION",
+                  )
+                : undefined;
+              restartedEnvTokens.push(authEntry?.value);
+            }
+            return {
+              configOptions: forkResetOptions(),
+              onForkSession: (id) =>
+                Effect.succeed(
+                  acpStartResult(returnSameSessionId ? id : `${id}-forked`, {
+                    configOptions: forkResetOptions(),
+                  }),
+                ),
+              onSetConfigOption: (configId, value) =>
+                Effect.sync(() => {
+                  configWrites.push({ id: configId, value });
+                  return { configOptions: forkResetOptions() };
+                }),
+            };
+          },
+        });
+
+        const sourceProviderThread = acp.thread.currentProviderThread();
+        // Trigger teardown so forkThread exercises restartRuntimeAfterTeardownIfRequired.
+        yield* acp.controller().terminate(acpTransportError("agent exited before fork"));
+
+        const aliased = yield* acp.harness.session
+          .forkThread({
+            sourceProviderThread,
+            targetThreadId,
+          })
+          .pipe(Effect.flip);
+        assert.equal(aliased._tag, "ProviderAdapterForkThreadError");
+        // The restarted runtime must have bound to targetThreadId's writable MCP token, never source's!
+        assert.deepEqual(restartedEnvTokens, ["Bearer target-writable-token"]);
+
+        returnSameSessionId = false;
+        configWrites.length = 0;
+        const targetSelection: ModelSelection = {
+          instanceId,
+          model: "composer-2",
+          options: [{ id: "thought_level", value: "low" }],
+        };
+        const forked = yield* acp.harness.session.forkThread({
+          sourceProviderThread,
+          targetThreadId,
+          modelSelection: targetSelection,
+          runtimePolicy: {
+            cwd: process.cwd(),
+            runtimeMode: "full-access",
+            interactionMode: "default",
+          },
+        });
+        assert.equal(forked.nativeThreadRef?.nativeId, `${SESSION_ID}-forked`);
+        // Forked session must immediately reapply target model, thought_level, and policy mode.
+        assert.deepEqual(configWrites, [
+          { id: "model", value: "composer-2" },
+          { id: "thought_level", value: "low" },
+          { id: "mode", value: "code" },
+        ]);
+      }).pipe(Effect.provide(layerTest)),
   );
 
   // Kept as it.live for loopback NodeHttp SSE server (zero agent subprocesses!).

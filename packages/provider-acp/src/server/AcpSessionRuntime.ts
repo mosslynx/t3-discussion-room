@@ -2709,12 +2709,14 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       start.pipe(
         Effect.tap(() => cancelLateSessionLoad),
         Effect.flatMap((started) => {
+          const setupFields = sessionSetupFields(started.initializeResult);
+          const mergedMeta = mergeAcpMeta(setupFields._meta, meta);
           const requestPayload = {
             sessionId,
             cwd: options.cwd,
-            ...sessionSetupFields(started.initializeResult),
+            ...setupFields,
             mcpServers: sessionMcpServers(started.initializeResult, activationOptions),
-            ...(meta === undefined ? {} : { _meta: meta }),
+            ...(mergedMeta === undefined ? {} : { _meta: mergedMeta }),
           } satisfies EffectAcpSchema.ForkSessionRequest;
           return runLoggedRequest(
             "session/fork",
@@ -2993,6 +2995,29 @@ export const layer = (
   EffectAcpErrors.AcpError,
   ChildProcessSpawner.ChildProcessSpawner | SecureRandom.SecureRandom
 > => Layer.effect(AcpSessionRuntime, make(options));
+
+type AcpMetaRecord = Readonly<Record<string, Schema.Json>>;
+
+function isPlainMetaRecord(value: Schema.Json | undefined): value is AcpMetaRecord {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function mergeAcpMeta(
+  base: AcpMetaRecord | null | undefined,
+  override: AcpMetaRecord | null | undefined,
+): AcpMetaRecord | undefined {
+  if (base == null) return override ?? undefined;
+  if (override == null) return base;
+  const merged: Record<string, Schema.Json> = { ...base };
+  for (const [key, value] of Object.entries(override)) {
+    const existing = merged[key];
+    merged[key] =
+      isPlainMetaRecord(existing) && isPlainMetaRecord(value)
+        ? (mergeAcpMeta(existing, value) ?? value)
+        : value;
+  }
+  return merged;
+}
 
 function sessionConfigOptionsFromSetup(
   response:

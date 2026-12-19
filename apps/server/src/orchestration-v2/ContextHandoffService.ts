@@ -1,6 +1,7 @@
 import {
   type OrchestrationV2AppThread,
   OrchestrationV2ContextHandoff,
+  type OrchestrationV2HistoricalMessage,
   type OrchestrationV2TurnItem,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
@@ -77,6 +78,11 @@ export interface ContextHandoffServiceV2Shape {
     readonly threadId: ThreadId;
     /** Thread that shows the items, when `threadId` does not (a side chat's parent). */
     readonly sourceThreadId?: ThreadId;
+    /** Public discussion recovery coordinates when the source thread is an internal discussion member. */
+    readonly discussionSource?: {
+      readonly runId: string;
+      readonly environmentId?: string | null | undefined;
+    };
     readonly targetRunId: RunId;
     readonly transferId: OrchestrationV2ContextHandoff["transferId"];
     readonly fromProviderThreadIds: ReadonlyArray<ProviderThreadId>;
@@ -90,6 +96,20 @@ export interface ContextHandoffServiceV2Shape {
       "delta_since_target_last_seen" | "full_thread_summary"
     >;
     readonly items: ReadonlyArray<ProviderSwitchHistoryItem>;
+    readonly createdAt: DateTime.Utc;
+  }) => Effect.Effect<OrchestrationV2ContextHandoff, ContextHandoffServiceV2Error>;
+  /** Public-only portable discussion context when native fork is unavailable or forbidden by ancestry. */
+  readonly prepareDiscussionPublicContext: (input: {
+    readonly threadId: ThreadId;
+    readonly targetRunId: RunId;
+    readonly toProviderThreadId: ProviderThreadId;
+    readonly toProviderInstanceId: ProviderInstanceId;
+    readonly discussionSource: {
+      readonly runId: string;
+      readonly environmentId?: string | null | undefined;
+    };
+    readonly coveredRunOrdinals: OrchestrationV2ContextHandoff["coveredRunOrdinals"];
+    readonly messages: ReadonlyArray<OrchestrationV2HistoricalMessage>;
     readonly createdAt: DateTime.Utc;
   }) => Effect.Effect<OrchestrationV2ContextHandoff, ContextHandoffServiceV2Error>;
   /** Parent activity after the fork point, prepended to a side chat's first provider turn. */
@@ -610,6 +630,10 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
     )(function* (input: {
       readonly threadId: ThreadId;
       readonly sourceThreadId?: ThreadId;
+      readonly discussionSource?: {
+        readonly runId: string;
+        readonly environmentId?: string | null | undefined;
+      };
       readonly targetRunId: RunId;
       readonly transferId: OrchestrationV2ContextHandoff["transferId"];
       readonly fromProviderThreadIds: ReadonlyArray<ProviderThreadId>;
@@ -647,6 +671,9 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
       const coverage = handoffCoverage({
         ...input,
         threadId: input.sourceThreadId ?? input.threadId,
+        ...(input.discussionSource === undefined
+          ? {}
+          : { discussionSource: input.discussionSource }),
       });
       const selected = selectHistory({
         messages: input.items.flatMap((item) => {
@@ -737,10 +764,69 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
       } satisfies OrchestrationV2ContextHandoff;
     });
 
+    const prepareDiscussionPublicContext = Effect.fn(
+      "orchestrationV2.contextHandoff.prepareDiscussionPublicContext",
+    )(function* (
+      input: Parameters<ContextHandoffServiceV2Shape["prepareDiscussionPublicContext"]>[0],
+    ) {
+      const handoffId = yield* idAllocator.allocate
+        .contextHandoff({
+          threadId: input.threadId,
+          fromProviderInstanceId: ProviderInstanceId.make("discussion"),
+          toProviderInstanceId: input.toProviderInstanceId,
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new ContextHandoffPrepareError({
+                threadId: input.threadId,
+                targetRunId: input.targetRunId,
+                fromProviderThreadIds: [],
+                toProviderThreadId: input.toProviderThreadId,
+                cause,
+              }),
+          ),
+        );
+      const coverage = handoffCoverage({
+        threadId: input.threadId,
+        coveredRunOrdinals: input.coveredRunOrdinals,
+        items: input.messages.map((message) => ({ id: message.itemId })),
+        discussionSource: input.discussionSource,
+      });
+      const selected = selectHistory({
+        messages: input.messages,
+        coverage,
+        budget: historyBudget,
+      });
+      return {
+        id: handoffId,
+        transferId: null,
+        threadId: input.threadId,
+        targetRunId: input.targetRunId,
+        fromProviderThreadIds: [],
+        toProviderThreadId: input.toProviderThreadId,
+        coveredRunOrdinals: input.coveredRunOrdinals,
+        strategy: "full_thread_summary",
+        status: "ready",
+        summaryMessageId: null,
+        summaryText: renderHistory(selected.messages, selected.context),
+        history: {
+          messages: selected.messages,
+          coverage,
+          omittedItems: selected.omittedItems,
+          omittedItemIds: selected.omittedItemIds,
+        },
+        createdByProviderInstanceId: null,
+        createdAt: input.createdAt,
+        updatedAt: input.createdAt,
+      } satisfies OrchestrationV2ContextHandoff;
+    });
+
     return ContextHandoffServiceV2.of({
       prepareLegacyImport,
       prepareForkDelta,
       prepareProviderHandoff,
+      prepareDiscussionPublicContext,
       prepareSideChatContext,
     });
   },

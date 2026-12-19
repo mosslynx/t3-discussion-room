@@ -2128,6 +2128,14 @@ export function createServerEnvironmentAtoms<R, E>(
         key: ({ environmentId, input }) => JSON.stringify([environmentId, input.idempotencyKey]),
       },
     }),
+    startDiscussionImplementation: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:workflows:start-discussion-implementation",
+      tag: WS_METHODS.workflowsStartDiscussionImplementation,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input.idempotencyKey]),
+      },
+    }),
     updateDiscussion: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:workflows:update-discussion",
       tag: WS_METHODS.workflowsUpdateDiscussion,

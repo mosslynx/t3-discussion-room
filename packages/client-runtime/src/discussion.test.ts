@@ -6,6 +6,7 @@ import {
 } from "@t3tools/shared/composerContextReferences";
 import {
   DISCUSSION_ARCHIVED_TAG,
+  DISCUSSION_PASS,
   DISCUSSION_PINNED_TAG,
   DISCUSSION_WORKFLOW,
   EnvironmentId,
@@ -17,8 +18,11 @@ import {
   ThreadId,
   discussionImplStep,
   discussionMemberStep,
+  discussionMessageStep,
   discussionProjectTag,
+  discussionReplyStep,
   type DiscussionImplementationLink,
+  type DiscussionInput,
   type DiscussionMessage,
   type ServerProvider,
   type WorkflowRun,
@@ -86,6 +90,7 @@ import {
   formatDiscussionReplyToQuestion,
   groupSidebarProjectEntries,
   independentTurnState,
+  isDiscussionPublicTurn,
   isScratchDiscussionProject,
   isTypingLeadingDiscussionMention,
   mergeSidebarSearchResults,
@@ -96,6 +101,7 @@ import {
   removeDiscussionDraftQuote,
   resolveDiscussionPublicTitle,
   resolveDiscussionLinkableImplementations,
+  resolveDiscussionMemberMemoryEligibility,
   resolveDiscussionReviewStagedState,
   resolveDiscussionSummaryAttribution,
   resolveNewDiscussionProjects,
@@ -1793,5 +1799,154 @@ describe("client-runtime discussion logic", () => {
         publicTurns: [{ turn: 0, question: "Public turn zero question" }],
       }),
     ).toBe("Public turn zero title");
+  });
+
+  it("classifies strict public turns and resolves per-member memory inheritance eligibility", () => {
+    const models = [{ model: "gpt-5.4" }, { model: "gemini-4-neon" }, { model: "claude-sonnet-4" }];
+    const baseMessage = (overrides: {
+      readonly visibility?: DiscussionMessage["visibility"];
+      readonly audience?: ReadonlyArray<number>;
+      readonly recipients?: ReadonlyArray<number>;
+      readonly question?: string;
+    }) => ({
+      visibility: overrides.visibility ?? ("public" as const),
+      ...(overrides.audience === undefined ? {} : { audience: [...overrides.audience] }),
+      recipients: overrides.recipients ? [...overrides.recipients] : [0, 1, 2],
+      automatic: true,
+      quotes: [],
+      question: overrides.question ?? "Turn question",
+      models,
+    });
+
+    // Only visibility === "public" AND discussionScope === "public" is a strict public turn.
+    expect(isDiscussionPublicTurn(baseMessage({ visibility: "public" }), 3)).toBe(true);
+    expect(isDiscussionPublicTurn(baseMessage({ visibility: "independent" }), 3)).toBe(false);
+    expect(
+      isDiscussionPublicTurn(baseMessage({ visibility: "group", audience: [0, 1, 2] }), 3),
+    ).toBe(false);
+    expect(isDiscussionPublicTurn(baseMessage({ visibility: "single", recipients: [0] }), 3)).toBe(
+      false,
+    );
+
+    const input: DiscussionInput = {
+      project: "proj-1",
+      baseRef: "main",
+      question: "Public opening question",
+      mode: "chat",
+      chat: {
+        visibility: "public",
+        recipients: [0, 1],
+        automatic: true,
+        quotes: [],
+      },
+      participants: [
+        { name: "Codex", instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+        {
+          name: "Neon",
+          instanceId: ProviderInstanceId.make("antigravity"),
+          model: "gemini-4-neon",
+        },
+        {
+          name: "Claude",
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-sonnet-4",
+        },
+      ],
+    };
+
+    const step = (
+      name: string,
+      status: WorkflowStep["status"],
+      threadId: string | null,
+      result: WorkflowStep["result"],
+      turnId?: string,
+    ): Pick<WorkflowStep, "name" | "status" | "threadId" | "turnId" | "result"> => ({
+      name,
+      status,
+      threadId,
+      ...(turnId === undefined ? {} : { turnId }),
+      result,
+    });
+
+    const steps = [
+      // Turn 0 (public): member 0 completed reply + [[PASS]] follow-up; member 1 failed.
+      step(discussionReplyStep(0, 0, 0), "completed", "thread-pub-0", "My public reply", "run-0"),
+      step(discussionReplyStep(0, 1, 0), "completed", "thread-pub-0", DISCUSSION_PASS, "run-1"),
+      step(discussionReplyStep(0, 0, 1), "failed", "thread-pub-1", null, "run-fail"),
+      // Turn 1 (private single to member 1) and Turn 2 (independent to member 2) must NEVER grant eligibility.
+      step(
+        discussionMessageStep(1),
+        "completed",
+        null,
+        baseMessage({ visibility: "single", recipients: [1], question: "Private DM" }),
+      ),
+      step(discussionReplyStep(1, 0, 1), "completed", "thread-priv-1", "Private reply", "run-priv"),
+      step(
+        discussionMessageStep(2),
+        "completed",
+        null,
+        baseMessage({ visibility: "independent", recipients: [2], question: "Independent Q" }),
+      ),
+      step(
+        discussionReplyStep(2, 0, 2),
+        "completed",
+        "thread-ind-2",
+        "Independent reply",
+        "run-ind",
+      ),
+      // Turn 3 (full-roster group): still NOT public.
+      step(
+        discussionMessageStep(3),
+        "completed",
+        null,
+        baseMessage({
+          visibility: "group",
+          audience: [0, 1, 2],
+          recipients: [1],
+          question: "Group Q",
+        }),
+      ),
+      step(discussionReplyStep(3, 0, 1), "completed", "thread-grp-1", "Group reply", "run-grp"),
+      // Turn 4 (public): member 1 is still running; member 2 completed.
+      step(
+        discussionMessageStep(4),
+        "completed",
+        null,
+        baseMessage({ visibility: "public", recipients: [1, 2], question: "Later public Q" }),
+      ),
+      step(discussionReplyStep(4, 0, 1), "running", "thread-pub-1", null, "run-running"),
+      step(
+        discussionReplyStep(4, 0, 2),
+        "completed",
+        "thread-pub-2",
+        "Public reply 2",
+        "run-pub-2",
+      ),
+    ];
+
+    const eligibility = resolveDiscussionMemberMemoryEligibility(input, steps);
+    expect(eligibility.get(0)).toEqual({
+      member: 0,
+      eligible: true,
+      latestPublicTurn: 0,
+      latestPublicPass: 1,
+      latestPublicStepName: "reply-0-1-0",
+      threadId: ThreadId.make("thread-pub-0"),
+      turnId: "run-1",
+    });
+    expect(eligibility.get(1)?.eligible).toBe(false);
+    expect(eligibility.get(2)).toEqual({
+      member: 2,
+      eligible: true,
+      latestPublicTurn: 4,
+      latestPublicPass: 0,
+      latestPublicStepName: "reply-4-0-2",
+      threadId: ThreadId.make("thread-pub-2"),
+      turnId: "run-pub-2",
+    });
+
+    const throughTurn2 = resolveDiscussionMemberMemoryEligibility(input, steps, { throughTurn: 2 });
+    expect(throughTurn2.get(0)?.eligible).toBe(true);
+    expect(throughTurn2.get(2)?.eligible).toBe(false);
   });
 });

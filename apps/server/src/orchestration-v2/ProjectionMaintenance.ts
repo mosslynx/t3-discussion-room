@@ -489,18 +489,21 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         WHERE deleted_at IS NULL
           AND (CASE WHEN json_valid(payload_json)
             THEN json_extract(payload_json, '$.forkedFrom.type') END) = 'run'
+          AND (CASE WHEN json_valid(payload_json)
+            THEN json_extract(payload_json, '$.lineage.hideInheritedForkHistory') END) IS NOT 1
         UNION
         SELECT transfer.source_thread_id
         FROM orchestration_v2_projection_context_transfers AS transfer
         JOIN orchestration_v2_projection_threads AS target
           ON target.thread_id = transfer.target_thread_id
-        WHERE transfer.type = 'merge_back' AND transfer.status = 'pending'
+        WHERE transfer.type IN ('merge_back', 'fork') AND transfer.status = 'pending'
           AND target.deleted_at IS NULL
         UNION
         SELECT json_extract(fork.payload_json, '$.forkedFrom.threadId')
         FROM shown
         JOIN orchestration_v2_projection_threads AS fork ON fork.thread_id = shown.thread_id
         WHERE json_extract(fork.payload_json, '$.forkedFrom.type') = 'run'
+          AND json_extract(fork.payload_json, '$.lineage.hideInheritedForkHistory') IS NOT 1
       ),
       candidate(thread_id) AS (${
         deletedThreadId === undefined

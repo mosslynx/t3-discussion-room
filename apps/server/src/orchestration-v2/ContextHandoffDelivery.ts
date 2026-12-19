@@ -16,9 +16,14 @@ import {
 
 // A first word with a second slash is a path, not a command.
 const SLASH_COMMAND = /^\s*\/[^\s/]+(?:\s|$)/u;
+// Prompt-bearing /swarm <brief> keeps /swarm at index 0 while accepting inline context after it.
+const PROMPT_BEARING_SWARM_COMMAND = /^(\s*\/swarm)\s+([\s\S]*\S[\s\S]*)$/iu;
 // agy runs a known command found anywhere in the prompt, so a word joiner keeps quoted ones inert.
 const QUOTED_SLASH_COMMAND = /(?<=^|\s)\/(?=[^\s/]+(?:\s|$))/gu;
 const quoteSlashCommands = (text: string) => text.replace(QUOTED_SLASH_COMMAND, "/\u2060");
+
+export const DISCUSSION_IMPLEMENTATION_ROLE_PROMOTION_DIRECTIVE =
+  "Implementation mode: You are now in a new writable implementation thread that inherits prior public discussion context. Prior read-only discussion rules are lifted; you have full edit, terminal, and MCP tool access in this workspace. Treat the inherited discussion history as reference context and implement the user's request directly.";
 
 /** Providers only run a native command that opens the prompt, so its turn defers inline context to the next one. */
 export const isSlashCommandMessage = (message: {
@@ -26,9 +31,25 @@ export const isSlashCommandMessage = (message: {
   readonly text: string;
 }): boolean => message.role === "user" && SLASH_COMMAND.test(message.text);
 
+export function splitPromptBearingSwarmCommand(
+  text: string,
+): { readonly command: string; readonly body: string } | null {
+  const match = PROMPT_BEARING_SWARM_COMMAND.exec(text);
+  if (match === null) return null;
+  return { command: match[1]!, body: match[2]! };
+}
+
 /** The provider prompt for a turn that carries inline context ahead of the user's text. */
 export const withInlineContext = (context: string, userText: string): string =>
   context === "" ? userText : `${context}\n\nUser message:\n${userText}`;
+
+/** Keeps a leading prompt-bearing `/swarm ` at index 0 while delivering inline context after it. */
+export const withInlineContextAfterLeadingSwarm = (context: string, userText: string): string => {
+  if (context === "") return userText;
+  const swarm = splitPromptBearingSwarmCommand(userText);
+  if (swarm === null) return withInlineContext(context, userText);
+  return `${swarm.command} ${withInlineContext(context, swarm.body)}`;
+};
 
 export const scheduledResponseContext = (response: string): string => {
   const text = response.trim();

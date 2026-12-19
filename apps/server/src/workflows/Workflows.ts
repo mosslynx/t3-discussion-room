@@ -8,6 +8,8 @@ import {
   applyWorkflowRunsUpdate,
   type WorkflowRunsSnapshot,
   type WorkflowRunsUpdate,
+  type WorkflowStartDiscussionImplementationInput,
+  type WorkflowStartDiscussionImplementationResult,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import type * as Duration from "effect/Duration";
@@ -121,6 +123,9 @@ export class Workflows extends Context.Service<
       answeredBy?: { readonly label: string; readonly sessionId?: string | undefined },
     ) => Effect.Effect<void, WorkflowInputError>;
     readonly updateDiscussion: (input: DiscussionAction) => Effect.Effect<void, WorkflowError>;
+    readonly startDiscussionImplementation: (
+      input: WorkflowStartDiscussionImplementationInput,
+    ) => Effect.Effect<WorkflowStartDiscussionImplementationResult, WorkflowError>;
     /** Run a paused run's failed step again. */
     readonly resume: (runId: string) => Effect.Effect<void, WorkflowError>;
     readonly cancel: (runId: string, reason?: string) => Effect.Effect<void, WorkflowError>;
@@ -223,6 +228,7 @@ export const disabled = Workflows.of({
   start: refuse,
   signal: refuse,
   updateDiscussion: refuse,
+  startDiscussionImplementation: refuse,
   answer: refuse,
   resume: refuse,
   cancel: refuse,
@@ -283,6 +289,7 @@ export const off = Workflows.of({
   start: refuseOff,
   signal: refuseOff,
   updateDiscussion: refuseOff,
+  startDiscussionImplementation: refuseOff,
   answer: refuseOff,
   resume: refuseOff,
   cancel: refuseOff,

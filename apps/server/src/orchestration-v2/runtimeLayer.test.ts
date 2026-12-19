@@ -109,6 +109,8 @@ import {
 } from "../../testkit/PersistenceFixtures.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ProjectionReplay from "../../testkit/ProjectionReplay.ts";
+import * as EffectAcpErrors from "effect-acp/errors";
+import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { resolveAutoSettlementAt } from "./ThreadSettlementService.ts";
 import * as ProjectStore from "./ProjectStore.ts";
@@ -6663,4 +6665,400 @@ it.layer(layerQueueResumeDisabledInstanceTest)(
       }),
     );
   },
+);
+
+it.effect(
+  "DiscussionImplementationFork locks down discussion forks, supports defer_start worktree release, hides internal timeline, purges deleted source, and fast-falls back /swarm Turn 1 inline with t3_discussion_read",
+  () =>
+    Effect.gen(function* () {
+      const driver = ProviderDriverKind.make("antigravity");
+      const instanceId = ProviderInstanceId.make("antigravity");
+      const modelSelection: ModelSelection = { instanceId, model: "gemini-4-neon" };
+      let forkCalls = 0;
+      const startedPrompts: Array<string> = [];
+      const openedCwds: Array<string | null> = [];
+      const adapter = {
+        instanceId,
+        driver,
+        getCapabilities: () =>
+          Effect.succeed({
+            ...CodexProviderCapabilities,
+            threads: { ...CodexProviderCapabilities.threads, canForkThread: true },
+          }),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+        openSession: (openInput: ProviderAdapter.ProviderAdapterOpenSessionInput) =>
+          Effect.sync(() => {
+            openedCwds.push(openInput.runtimePolicy.cwd);
+            return {
+              instanceId,
+              driver,
+              providerSessionId: openInput.providerSessionId,
+              providerSession: makeProviderSession(
+                openInput.providerSessionId,
+                DateTime.makeUnsafe("2026-03-24T00:00:00.000Z"),
+                {
+                  driver,
+                  providerInstanceId: instanceId,
+                  cwd: openInput.runtimePolicy.cwd ?? process.cwd(),
+                  capabilities: {
+                    ...CodexProviderCapabilities,
+                    threads: { ...CodexProviderCapabilities.threads, canForkThread: true },
+                  },
+                },
+              ),
+              events: Stream.never,
+              ensureThread: (ensureInput: ProviderAdapter.ProviderAdapterEnsureThreadInput) =>
+                Effect.succeed(
+                  makeProviderThread(
+                    ensureInput.threadId,
+                    ensureInput.existingProviderThread?.id ??
+                      ProviderThreadId.make("impl-portable-pt"),
+                    DateTime.makeUnsafe("2026-03-24T00:00:00.000Z"),
+                    {
+                      driver,
+                      providerInstanceId: instanceId,
+                      providerSessionId: openInput.providerSessionId,
+                      nativeThreadRef: {
+                        driver,
+                        nativeId: "impl-portable-native",
+                        strength: "strong",
+                      },
+                    },
+                  ),
+                ),
+              resumeThread: () => Effect.die("unused resumeThread"),
+              startTurn: (turnInput: ProviderAdapter.ProviderAdapterTurnInput) =>
+                Effect.sync(() => {
+                  startedPrompts.push(turnInput.message.text);
+                }),
+              interruptTurn: () => Effect.void,
+              steerTurn: () => Effect.die("unused steerTurn"),
+              respondToRuntimeRequest: () => Effect.die("unused respondToRuntimeRequest"),
+              readThreadSnapshot: () => Effect.die("unused readThreadSnapshot"),
+              rollbackThread: () => Effect.die("unused rollbackThread"),
+              forkThread: (forkInput: ProviderAdapter.ProviderAdapterForkThreadInput) =>
+                Effect.sync(() => {
+                  forkCalls += 1;
+                }).pipe(
+                  Effect.andThen(
+                    Effect.fail(
+                      new ProviderAdapter.ProviderAdapterForkThreadError({
+                        driver,
+                        providerThreadId: forkInput.sourceProviderThread.id,
+                        cause: new EffectAcpErrors.AcpRequestError({
+                          code: -32602,
+                          errorMessage: "Cross-workspace session/fork rejected",
+                        }),
+                      }),
+                    ),
+                  ),
+                ),
+            };
+          }),
+      } as unknown as ProviderAdapter.ProviderAdapter["Service"];
+
+      const layerDatabase = SqlitePersistence.layerMemory;
+      const layerHarness = Layer.mergeAll(
+        NodeServices.layer,
+        layerDatabase,
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "discussion-impl-fork-harness" },
+          ProviderAdapterRegistry.layerFromAdapters([adapter]),
+          {
+            databaseLayer: layerDatabase,
+            runEffectWorker: false,
+            settings: {
+              ...ProviderReplayHarness.enabledInstanceSettings({ driver, modelSelection }),
+              threadGroupsEnabled: true,
+            },
+          },
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const now = yield* DateTime.now;
+        const projectId = ProjectId.make("disc-impl-fork-project");
+        const sourceThreadId = ThreadId.make("disc-impl-fork-source");
+        const blockedTargetId = ThreadId.make("disc-impl-fork-blocked");
+        const targetThreadId = ThreadId.make("disc-impl-fork-target");
+        const discussionRunId = "disc-impl-run-42";
+        const envId = EnvironmentId.make("env-disc-impl");
+
+        const session = makeProviderSession(ProviderSessionId.make("disc-impl-session"), now, {
+          driver,
+          providerInstanceId: instanceId,
+          capabilities: {
+            ...CodexProviderCapabilities,
+            threads: { ...CodexProviderCapabilities.threads, canForkThread: true },
+          },
+        });
+        const sourceProviderThread = makeProviderThread(
+          sourceThreadId,
+          ProviderThreadId.make("disc-impl-source-pt"),
+          now,
+          {
+            driver,
+            providerInstanceId: instanceId,
+            providerSessionId: session.id,
+            nativeThreadRef: { driver, nativeId: "disc-impl-source-native", strength: "strong" },
+          },
+        );
+        const sourceRunId = RunId.make("disc-impl-source-run-1");
+        const sourceUserMsg = makeMessage(sourceThreadId, MessageId.make("disc-impl-src-u1"), now, {
+          runId: sourceRunId,
+          role: "user",
+          text: 'Discuss only. Do not modify files. [{"author":"user","text":"Use /help carefully"}]',
+        });
+        const sourceAsstMsg = makeMessage(sourceThreadId, MessageId.make("disc-impl-src-a1"), now, {
+          runId: sourceRunId,
+          role: "assistant",
+          text: "Let's implement the cache invalidation fix.",
+        });
+        const sourceRun = makeRun(sourceThreadId, sourceRunId, now, {
+          ordinal: 1,
+          providerInstanceId: instanceId,
+          modelSelection,
+          providerThreadId: sourceProviderThread.id,
+          userMessageId: sourceUserMsg.id,
+        });
+        const workflowRun = {
+          runId: discussionRunId,
+          workflow: DISCUSSION_WORKFLOW,
+          step: "reply-0-0-0",
+          environmentId: envId,
+          discussion: true,
+        } as const;
+
+        yield* eventSink.write({
+          events: [
+            threadCreatedEvent(
+              "disc-impl:created",
+              makeThread(sourceThreadId, now, {
+                projectId,
+                providerInstanceId: instanceId,
+                modelSelection,
+                runtimeMode: "approval-required",
+                branch: "discussion-source-branch",
+                worktreePath: "/tmp/discussion-source-wt",
+                activeProviderThreadId: sourceProviderThread.id,
+                workflowRun,
+              }),
+            ),
+            {
+              id: EventId.make("disc-impl:attached"),
+              type: "provider-session.attached",
+              threadId: sourceThreadId,
+              driver,
+              occurredAt: now,
+              payload: session,
+            },
+            providerThreadUpdatedEvent("disc-impl:pt", sourceProviderThread),
+            messageUpdatedEvent("disc-impl:u1", sourceUserMsg),
+            messageUpdatedEvent("disc-impl:a1", sourceAsstMsg),
+            {
+              id: EventId.make("disc-impl:item-u1"),
+              type: "turn-item.updated",
+              threadId: sourceThreadId,
+              runId: sourceRunId,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                createdBy: "system",
+                creationSource: "server",
+                id: TurnItemId.make("disc-impl-item-u1"),
+                threadId: sourceThreadId,
+                runId: sourceRunId,
+                nodeId: NodeId.make("disc-impl-node-1"),
+                providerThreadId: sourceProviderThread.id,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 100,
+                status: "completed",
+                title: null,
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+                type: "user_message",
+                messageId: sourceUserMsg.id,
+                inputIntent: "turn_start",
+                text: sourceUserMsg.text,
+                attachments: [],
+              },
+            },
+            {
+              id: EventId.make("disc-impl:item-a1"),
+              type: "turn-item.updated",
+              threadId: sourceThreadId,
+              runId: sourceRunId,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                id: TurnItemId.make("disc-impl-item-a1"),
+                threadId: sourceThreadId,
+                runId: sourceRunId,
+                nodeId: NodeId.make("disc-impl-node-1"),
+                providerThreadId: sourceProviderThread.id,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 101,
+                status: "completed",
+                title: null,
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+                type: "assistant_message",
+                messageId: sourceAsstMsg.id,
+                text: sourceAsstMsg.text,
+                streaming: false,
+              },
+            },
+            runEvent("disc-impl:run", "run.created", sourceRun),
+          ],
+        });
+
+        // 1. Unprivileged client thread.fork on internal discussion thread MUST be rejected!
+        const blocked = yield* orchestrator
+          .dispatch({
+            type: "thread.fork",
+            commandId: CommandId.make("disc-impl:blocked-fork"),
+            sourceThreadId,
+            sourcePoint: { type: "run", runId: sourceRunId },
+            targetThreadId: blockedTargetId,
+            title: "Unauthorized fork",
+            createdBy: "user",
+            creationSource: "web",
+          })
+          .pipe(Effect.flip);
+        assert.include(String(blocked.cause), "cannot be forked directly");
+
+        // 2. Server-only DiscussionImplementationFork strips workflowRun, worktreePath, branch, group,
+        // sets explicit modelSelection/runtimeMode, and hides internal discussion timeline rows.
+        yield* orchestrator
+          .dispatch({
+            type: "thread.fork",
+            commandId: CommandId.make("disc-impl:allowed-fork"),
+            sourceThreadId,
+            sourcePoint: { type: "run", runId: sourceRunId },
+            targetThreadId,
+            title: "Implement cache fix",
+            createdBy: "user",
+            creationSource: "web",
+          })
+          .pipe(
+            Effect.provideService(Orchestrator.DiscussionImplementationFork, {
+              projectId,
+              discussionRunId,
+              modelSelection,
+              runtimeMode: "full-access",
+              title: "Implement cache fix",
+            }),
+          );
+
+        const forkedThread = (yield* orchestrator.getThreadProjection(targetThreadId)).thread;
+        assert.isUndefined(forkedThread.workflowRun);
+        assert.isUndefined(forkedThread.lineage.workflowStep);
+        assert.isUndefined(forkedThread.group);
+        assert.isNull(forkedThread.worktreePath);
+        assert.isNull(forkedThread.branch);
+        assert.isNull(forkedThread.lineage.parentThreadId);
+        assert.isNull(forkedThread.lineage.relationshipToParent);
+        assert.equal(forkedThread.lineage.rootThreadId, targetThreadId);
+        assert.equal(forkedThread.lineage.hideInheritedForkHistory, true);
+        assert.equal(forkedThread.runtimeMode, "full-access");
+        assert.equal(forkedThread.interactionMode, "default");
+
+        // Source discussion thread must remain ungrouped.
+        const sourceAfterFork = (yield* orchestrator.getThreadProjection(sourceThreadId)).thread;
+        assert.isUndefined(sourceAfterFork.group);
+
+        // 3. Worktree defer_start in fork branch: run stays "preparing", no provider-turn.start yet.
+        const userMessageText = "/swarm Implement the cache invalidation fix";
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("disc-impl:send-deferred"),
+          threadId: targetThreadId,
+          messageId: MessageId.make("disc-impl-target-msg-1"),
+          text: userMessageText,
+          attachments: [],
+          modelSelection,
+          dispatchMode: {
+            type: "defer_start",
+            workspaceStrategy: { type: "worktree", baseRef: "main" },
+          },
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+        const preparing = yield* orchestrator.getThreadProjection(targetThreadId);
+        const implRun = preparing.runs[0]!;
+        assert.equal(implRun.status, "preparing");
+        assert.deepEqual(implRun.workspacePreparation, { type: "worktree", baseRef: "main" });
+        assert.isEmpty(preparing.checkpointScopes);
+        assert.isFalse(yield* worker.runOnce());
+        assert.equal(forkCalls, 0);
+
+        // Bind NEW worktree path and release prepared run.
+        const fs = yield* FileSystem.FileSystem;
+        const newWorktreePath = yield* fs.makeTempDirectoryScoped({ prefix: "t3-impl-wt-" });
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make("disc-impl:bind-wt"),
+          threadId: targetThreadId,
+          branch: "feat/cache-fix",
+          worktreePath: newWorktreePath,
+        });
+        yield* orchestrator.dispatch({
+          type: "prepared-run.release",
+          commandId: CommandId.make("disc-impl:release"),
+          threadId: targetThreadId,
+          runId: implRun.id,
+        });
+
+        // Drain worker: deterministic AcpRequestError(-32602) must fall back to portable_context in 1 attempt!
+        while (yield* worker.runOnce()) {}
+        assert.equal(forkCalls, 1);
+        assert.deepEqual(openedCwds, [newWorktreePath]);
+        assert.equal(startedPrompts.length, 1);
+
+        const deliveredPrompt = startedPrompts[0]!;
+        // Leading /swarm stays strictly at index 0!
+        assert.isTrue(deliveredPrompt.startsWith("/swarm "));
+        // Embedded /help in discussion history is quoted inertly, history & role-promotion delivered inline on Turn 1!
+        assert.include(deliveredPrompt, "Let's implement the cache invalidation fix.");
+        assert.include(deliveredPrompt, "Implementation mode:");
+        assert.include(deliveredPrompt, "/\u2060help");
+        // Coverage points to t3_discussion_read (NOT blocked t3_thread_read)!
+        assert.include(deliveredPrompt, "t3_discussion_read");
+        assert.include(deliveredPrompt, discussionRunId);
+        assert.notInclude(deliveredPrompt, `t3_thread_read({threadId:"${sourceThreadId}"`);
+
+        // Visible timeline of the implementation thread starts cleanly at the user's prompt (no internal discussion rows!).
+        const timeline = yield* projectionStore.getTimelinePage(targetThreadId, { limit: 50 });
+        assert.isFalse(timeline.items.some((row) => row.sourceThreadId === sourceThreadId));
+        const visibleUserItem = timeline.items.find((row) => row.item.type === "user_message");
+        assert.equal(
+          visibleUserItem?.item.type === "user_message" ? visibleUserItem.item.text : "",
+          userMessageText,
+        );
+
+        // Deleting the discussion member thread later must purge cleanly (not pinned by hideInheritedForkHistory impl thread).
+        assert.isAbove(yield* projectionStore.getMessageCount(sourceThreadId), 0);
+        yield* orchestrator.dispatch({
+          type: "thread.delete",
+          commandId: CommandId.make("disc-impl:delete-source"),
+          threadId: sourceThreadId,
+        });
+        while (yield* worker.runOnce()) {}
+        yield* maintenance.purgeDeletedThread(sourceThreadId);
+        assert.equal(yield* projectionStore.getMessageCount(sourceThreadId), 0);
+        assert.equal(yield* projectionStore.getRunCount(sourceThreadId), 0);
+      }).pipe(Effect.provide(layerHarness), Effect.scoped);
+    }),
 );

@@ -3,11 +3,15 @@ import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import { ThreadId } from "./baseSchemas.ts";
+import { ProviderInstanceId } from "./providerInstance.ts";
 import {
   DiscussionAction,
+  DiscussionImplementationInheritanceMode,
   DiscussionImplementationLink,
   DiscussionMessage,
   DiscussionReviewSnapshot,
+  WorkflowStartDiscussionImplementationInput,
+  WorkflowStartDiscussionImplementationResult,
   discussionImplStep,
   discussionReviewStep,
   nextDiscussionImplementationSeq,
@@ -157,5 +161,89 @@ describe("discussion implementation & review workflow contracts", () => {
     expect(resolveDiscussionReviewSnapshot(steps, 2)).toBeNull();
     expect(resolveDiscussionReviewSnapshot(steps, 3)).toBeNull();
     expect(resolveDiscussionReviewSnapshot(steps, 4)).toBeNull();
+  });
+
+  it("decodes DiscussionImplementationLink with and without inheritedFrom and validates startDiscussionImplementation contracts", () => {
+    const decodeLink = Schema.decodeUnknownSync(DiscussionImplementationLink);
+    const decodeLinkOption = Schema.decodeUnknownOption(DiscussionImplementationLink);
+    const decodeStartInput = Schema.decodeUnknownSync(WorkflowStartDiscussionImplementationInput);
+    const decodeStartInputOption = Schema.decodeUnknownOption(
+      WorkflowStartDiscussionImplementationInput,
+    );
+    const decodeStartResult = Schema.decodeUnknownSync(WorkflowStartDiscussionImplementationResult);
+    const decodeMode = Schema.decodeUnknownSync(DiscussionImplementationInheritanceMode);
+
+    expect(decodeMode("native_fork")).toBe("native_fork");
+    expect(decodeMode("portable_context")).toBe("portable_context");
+    expect(decodeMode("fresh")).toBe("fresh");
+
+    // Existing SQLite rows without inheritedFrom stay backwards-compatible.
+    const legacyLink = decodeLink({
+      threadId: "thread-legacy",
+      turn: 0,
+      label: "Neon",
+      member: 1,
+      linkedAt: "2026-06-01T10:00:00.000Z",
+    });
+    expect(legacyLink.inheritedFrom).toBeUndefined();
+
+    const inheritedLink = decodeLink({
+      threadId: "thread-inherited",
+      turn: 2,
+      member: 1,
+      inheritedFrom: { member: 1, mode: "native_fork" },
+      linkedAt: "2026-06-01T10:05:00.000Z",
+    });
+    expect(inheritedLink.inheritedFrom).toEqual({ member: 1, mode: "native_fork" });
+    expect(
+      Option.isNone(
+        decodeLinkOption({
+          threadId: "thread-bad-mode",
+          turn: 0,
+          inheritedFrom: { member: 0, mode: "fresh" },
+          linkedAt: "2026-06-01T10:05:00.000Z",
+        }),
+      ),
+    ).toBe(true);
+
+    const startInput = decodeStartInput({
+      idempotencyKey: "impl-key-1",
+      runId: "run-disc-1",
+      turn: 1,
+      titleSeed: "Implement caching fix",
+      text: "/swarm Implement caching fix",
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("antigravity"),
+        model: "gemini-4-neon",
+      },
+      runtimeMode: "full-access",
+      workspace: "worktree",
+      baseRef: "main",
+      label: "Neon",
+      member: 1,
+      inheritMemberMemory: true,
+      useSwarm: true,
+    });
+    expect(startInput.inheritMemberMemory).toBe(true);
+    expect(startInput.useSwarm).toBe(true);
+    expect(
+      Option.isNone(
+        decodeStartInputOption({
+          ...startInput,
+          text: "   ",
+        }),
+      ),
+    ).toBe(true);
+
+    const result = decodeStartResult({
+      threadId: "thread-impl-new",
+      inheritanceMode: "portable_context",
+      fallbackReason: "Used public-only context.",
+    });
+    expect(result).toEqual({
+      threadId: ThreadId.make("thread-impl-new"),
+      inheritanceMode: "portable_context",
+      fallbackReason: "Used public-only context.",
+    });
   });
 });
