@@ -3759,10 +3759,31 @@ describe("discussion member memory inheritance UI & dispatch", () => {
     }
     expect(linkErrorMock.rememberSource).not.toHaveBeenCalled();
 
-    // P2 #2: linkError keeps the retry idempotencyKey intact, keeps the sheet open, and avoids auto-navigating.
+    // P2 #2: linkError freezes the full submitted payload (including idempotencyKey & discussionTitle)
+    // so Retry replays the exact request even if another device renames the discussion title.
+    const submittedPayload = {
+      environmentId: envId,
+      runId: "run-1",
+      turn: 0,
+      projectId,
+      projectCwd: "/repo/app",
+      discussionTitle: "Ship memory inheritance",
+      brief: "Implement the plan.",
+      modelSelection: codexSelection,
+      runtimeMode: "auto" as const,
+      driverKind: "codex" as const,
+      workspaceMode: "worktree" as const,
+      baseRef,
+      idempotencyKey: "mobile-idem-1",
+      supportsMemberMemoryFork: true,
+      inheritMemberMemory: true,
+      useSwarm: false,
+      label: "Codex",
+      member: 0,
+    };
     const linkErrorTransition = resolveDiscussionImplementSubmitTransition({
       result: linkErrorResult,
-      effectiveBaseRef: baseRef,
+      submittedPayload,
     });
     expect(linkErrorTransition).toEqual({
       keepAttemptKey: true,
@@ -3770,16 +3791,26 @@ describe("discussion member memory inheritance UI & dispatch", () => {
       navigateToThreadId: null,
       pendingLinkRetry: {
         threadId: implThreadId,
-        baseRef,
+        payload: submittedPayload,
         dirty: false,
       },
       error:
         "Implementation started, but could not link to this discussion.\nDiscussion already ended.",
       notice: null,
     });
+    // A transient failure while retrying preserves the frozen retry payload cleanly.
+    const transientRetryTransition = resolveDiscussionImplementSubmitTransition({
+      result: { ok: false, interrupted: false, error: "Temporary network timeout" },
+      submittedPayload,
+      previousPendingLinkRetry: linkErrorTransition.pendingLinkRetry,
+    });
+    expect(transientRetryTransition.pendingLinkRetry).toEqual(linkErrorTransition.pendingLinkRetry);
+    expect(transientRetryTransition.error).toBe("Temporary network timeout");
+
     const cleanLaunchTransition = resolveDiscussionImplementSubmitTransition({
       result: forkResult,
-      effectiveBaseRef: baseRef,
+      submittedPayload,
+      previousPendingLinkRetry: linkErrorTransition.pendingLinkRetry,
     });
     expect(cleanLaunchTransition).toEqual({
       keepAttemptKey: false,
@@ -3930,6 +3961,33 @@ describe("discussion member memory inheritance UI & dispatch", () => {
         ],
       }),
     ).toEqual({ member: 0, mode: "portable_context" });
+    // Later provider_handoff or merge_back transfers must NOT downgrade an initial native_fork badge.
+    expect(
+      resolveDiscussionImplementationInheritanceMode({
+        inheritedFrom: { member: 0, mode: "native_fork" },
+        threadId: existingThread.id,
+        contextTransfers: [
+          {
+            type: "provider_handoff",
+            targetThreadId: existingThread.id,
+            status: "resolved_portable",
+            resolution: { strategy: "portable_context" },
+          },
+          {
+            type: "merge_back",
+            targetThreadId: existingThread.id,
+            status: "resolved_portable",
+            resolution: { strategy: "portable_context" },
+          },
+          {
+            type: "fork",
+            targetThreadId: existingThread.id,
+            status: "consumed",
+            resolution: { strategy: "native_fork" },
+          },
+        ],
+      }),
+    ).toBe("native_fork");
 
     // P2 #6: strict integer draft guard rejects decimals, signs, letters, and whitespace-only pastes.
     expect(nextCustomFollowUpsDraft("")).toBe("");

@@ -32,6 +32,7 @@ import {
   SourceControlProviderKind,
   RunId,
   ThreadId,
+  WorkflowRequestError,
   type ScopedThreadRef,
   type WorkflowRun,
   type WorkflowRunDetail,
@@ -83,7 +84,10 @@ import {
 } from "./chat/discussion.logic";
 import {
   clearStagedDiscussionAudience,
+  forgetRememberedDiscussionImplementationSource,
+  readRememberedDiscussionImplementationSource,
   readStagedDiscussionAudience,
+  rememberDiscussionImplementationSource,
 } from "./chat/discussionLoopState";
 import { DiscussionRoomSidebarHost } from "./chat/DiscussionRoomSidebarHost";
 import Sidebar from "./Sidebar";
@@ -3098,6 +3102,7 @@ describe("discussionRoom in-room implementation sidebar switching", () => {
     const unrelatedThreadId = ThreadId.make("unrelated-thread-3");
     const runId = "run-room-1";
     const loadingRunId = "run-loading-42";
+    const transientErrorRunId = "run-transient-77";
     const missingRunId = "run-deleted-99";
     const agyId = ProviderInstanceId.make("antigravity");
     const codexId = ProviderInstanceId.make("codex");
@@ -3250,9 +3255,18 @@ describe("discussionRoom in-room implementation sidebar switching", () => {
 
     const validDetailAtom = Atom.make(AsyncResult.success(detail));
     const loadingDetailAtom = Atom.make(AsyncResult.initial<WorkflowRunDetail, Error>(true));
-    const missingDetailAtom = Atom.make(
+    const transientErrorDetailAtom = Atom.make(
       AsyncResult.failure<WorkflowRunDetail, Error>(
-        Cause.fail(new Error("Workflow run not found")),
+        Cause.fail(new Error("WebSocket disconnected")),
+      ),
+    );
+    const missingDetailAtom = Atom.make(
+      AsyncResult.failure<WorkflowRunDetail, WorkflowRequestError>(
+        Cause.fail(
+          new WorkflowRequestError({
+            message: `Workflow run ${missingRunId} was not found.`,
+          }),
+        ),
       ),
     );
     const workflowRunSpy = vi
@@ -3262,7 +3276,9 @@ describe("discussionRoom in-room implementation sidebar switching", () => {
           ? validDetailAtom
           : input.runId === loadingRunId
             ? (loadingDetailAtom as never)
-            : (missingDetailAtom as never),
+            : input.runId === transientErrorRunId
+              ? (transientErrorDetailAtom as never)
+              : (missingDetailAtom as never),
       );
     stack.defer(() => workflowRunSpy.mockRestore());
 
@@ -3313,6 +3329,7 @@ describe("discussionRoom in-room implementation sidebar switching", () => {
       vi.mocked(useServerConfigs).mockRestore();
       vi.mocked(useSidebarDiscussions).mockRestore();
       clearStagedDiscussionAudience(envId, runId);
+      forgetRememberedDiscussionImplementationSource(envId, impl1Id);
     });
 
     const hostProviders = [
@@ -3375,6 +3392,7 @@ describe("discussionRoom in-room implementation sidebar switching", () => {
         threadRef: scopeThreadRef(envId, activeThreadId),
       };
     });
+    const onInvalidDiscussionRoom = vi.fn();
     const registry = AtomRegistry.make();
     const RouteShell = () => {
       const location = useLocation();
@@ -3400,6 +3418,7 @@ describe("discussionRoom in-room implementation sidebar switching", () => {
                     workspaceHost={null}
                     hasWorkingTreeChanges={false}
                     handleNewThread={vi.fn().mockResolvedValue(null)}
+                    onInvalidDiscussionRoom={onInvalidDiscussionRoom}
                   />
                 ) : null}
               </SidebarProvider>
@@ -3499,7 +3518,15 @@ describe("discussionRoom in-room implementation sidebar switching", () => {
     });
     await expect.element(screen.getByTestId("sidebar-tab-sessions")).toBeVisible();
 
-    // 6. Missing/deleted run in ?discussionRoom falls back to the global sidebar AND clears the stale URL param.
+    // 6. Missing/deleted run (definitive WorkflowRequestError) falls back to the global sidebar,
+    // clears remembered discussion source, and clears the stale URL param.
+    rememberDiscussionImplementationSource({
+      environmentId: envId,
+      projectId: appProject.id,
+      threadId: impl1Id,
+      runId: missingRunId,
+      title: "Deleted discussion",
+    });
     await router.navigate({
       to: "/$environmentId/$threadId",
       params: { environmentId: envId, threadId: impl1Id },
@@ -3510,6 +3537,8 @@ describe("discussionRoom in-room implementation sidebar switching", () => {
     await vi.waitFor(() => {
       expect(router.state.location.search).toEqual({});
     });
+    expect(readRememberedDiscussionImplementationSource(envId, impl1Id)).toBeNull();
+    expect(onInvalidDiscussionRoom).toHaveBeenCalledWith(missingRunId);
 
     // 7. Unlinked thread with a valid ?discussionRoom= releases the slot and strips ?discussionRoom= from the URL.
     await router.navigate({
@@ -3537,5 +3566,28 @@ describe("discussionRoom in-room implementation sidebar switching", () => {
       .element(screen.container.querySelector<HTMLElement>("[data-discussion-room-sidebar]")!)
       .toBeVisible();
     expect(router.state.location.search).toEqual({ discussionRoom: loadingRunId });
+
+    // 9. Transient network/disconnect errors MUST NOT wipe ?discussionRoom= or discussion memory.
+    onInvalidDiscussionRoom.mockClear();
+    rememberDiscussionImplementationSource({
+      environmentId: envId,
+      projectId: appProject.id,
+      threadId: impl1Id,
+      runId: transientErrorRunId,
+      title: "Temporarily disconnected discussion",
+    });
+    await router.navigate({
+      to: "/$environmentId/$threadId",
+      params: { environmentId: envId, threadId: impl1Id },
+      search: { discussionRoom: transientErrorRunId },
+    });
+    await vi.waitFor(() => {
+      expect(screen.container.querySelector("[data-discussion-room-sidebar]")).not.toBeNull();
+    });
+    expect(router.state.location.search).toEqual({ discussionRoom: transientErrorRunId });
+    expect(readRememberedDiscussionImplementationSource(envId, impl1Id)?.runId).toBe(
+      transientErrorRunId,
+    );
+    expect(onInvalidDiscussionRoom).not.toHaveBeenCalled();
   });
 });

@@ -7696,3 +7696,145 @@ it.effect(
       }).pipe(Effect.provide(layerHarness), Effect.scoped);
     }),
 );
+
+it.effect(
+  "blocks queue.resume and queued-run.start on archived-then-restored cancelled worktree setup and allows prepared-run.retry",
+  () =>
+    Effect.gen(function* () {
+      const driver = ProviderDriverKind.make("codex");
+      const instanceId = ProviderInstanceId.make("codex");
+      const modelSelection: ModelSelection = { instanceId, model: "gpt-5.4" };
+      const projectId = ProjectId.make("proj-cancelled-wt-retry");
+      const threadId = ThreadId.make("thread-cancelled-wt-retry");
+      const adapter: ProviderAdapter.ProviderAdapter["Service"] = {
+        instanceId,
+        driver,
+        getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+        openSession: () => Effect.die("unused openSession"),
+      };
+      const layerDatabase = SqlitePersistence.layerMemory;
+      const layerHarness = Layer.mergeAll(
+        NodeServices.layer,
+        layerDatabase,
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "cancelled-wt-retry-harness" },
+          ProviderAdapterRegistry.layerFromAdapters([adapter]),
+          {
+            databaseLayer: layerDatabase,
+            runEffectWorker: false,
+            settings: ProviderReplayHarness.enabledInstanceSettings({ driver, modelSelection }),
+          },
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cancelled-wt:create"),
+          threadId,
+          projectId,
+          title: "Archived worktree thread",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+          initialMessage: {
+            messageId: MessageId.make("cancelled-wt:m1"),
+            text: "Prepare worktree",
+            attachments: [],
+            workspaceStrategy: { type: "worktree", baseRef: "main" },
+          },
+        });
+        const prepRun = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        assert.equal(prepRun.status, "preparing");
+
+        // Archiving while preparing cancels the unstarted worktree-prep run.
+        yield* orchestrator.dispatch({
+          type: "thread.archive",
+          commandId: CommandId.make("cancelled-wt:archive"),
+          threadId,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.unarchive",
+          commandId: CommandId.make("cancelled-wt:unarchive"),
+          threadId,
+        });
+        const afterRestore = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(afterRestore.runs[0]?.status, "cancelled");
+        assert.isNull(afterRestore.runs[0]?.startedAt);
+
+        // Sending a follow-up queues & holds it behind the unresolved cancelled worktree setup.
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cancelled-wt:m2-cmd"),
+          threadId,
+          messageId: MessageId.make("cancelled-wt:m2"),
+          text: "Follow up while still unbound",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const withQueued = yield* orchestrator.getThreadProjection(threadId);
+        const queuedRun = withQueued.runs.find(
+          (run) => run.userMessageId === MessageId.make("cancelled-wt:m2"),
+        )!;
+        assert.equal(queuedRun.status, "queued");
+        assert.isTrue(queuedRun.queueHeld);
+
+        // BOTH queue.resume and queued-run.start MUST refuse while the cancelled setup is unresolved!
+        const resumeBlocked = yield* orchestrator
+          .dispatch({
+            type: "queue.resume",
+            commandId: CommandId.make("cancelled-wt:resume-blocked"),
+            threadId,
+          })
+          .pipe(Effect.flip);
+        assert.include(String(resumeBlocked.cause), "Retry worktree setup");
+
+        const startBlocked = yield* orchestrator
+          .dispatch({
+            type: "queued-run.start",
+            commandId: CommandId.make("cancelled-wt:start-blocked"),
+            threadId,
+            runId: queuedRun.id,
+          })
+          .pipe(Effect.flip);
+        assert.include(String(startBlocked.cause), "Retry worktree setup");
+
+        // prepared-run.retry MUST accept the unstarted cancelled worktree run and unhold the queued follow-up.
+        yield* orchestrator.dispatch({
+          type: "prepared-run.retry",
+          commandId: CommandId.make("cancelled-wt:retry"),
+          threadId,
+          runId: prepRun.id,
+        });
+        const afterRetry = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(afterRetry.runs.find((run) => run.id === prepRun.id)?.status, "preparing");
+        assert.isFalse(afterRetry.runs.find((run) => run.id === queuedRun.id)?.queueHeld ?? false);
+
+        const fs = yield* FileSystem.FileSystem;
+        const boundWt = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cancelled-wt-" });
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make("cancelled-wt:bind"),
+          threadId,
+          worktreePath: boundWt,
+          branch: "feat/cancelled-wt",
+        });
+        yield* orchestrator.dispatch({
+          type: "prepared-run.release",
+          commandId: CommandId.make("cancelled-wt:release"),
+          threadId,
+          runId: prepRun.id,
+        });
+        const afterRelease = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(afterRelease.runs.find((run) => run.id === prepRun.id)?.status, "starting");
+      }).pipe(Effect.provide(layerHarness), Effect.scoped);
+    }),
+);

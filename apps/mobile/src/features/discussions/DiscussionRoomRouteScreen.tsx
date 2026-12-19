@@ -173,6 +173,7 @@ import {
   type DiscussionDestructiveSnapshot,
   type DiscussionFeedRow,
   type DiscussionImplementationLaunchNotice,
+  type DiscussionImplementFrozenNewPayload,
   type DiscussionImplementPendingLinkRetry,
   type DiscussionIndependentTabSelection,
   type DiscussionProviderLimitsState,
@@ -2534,93 +2535,103 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       return;
     }
 
-    const memoryToggle = resolveDiscussionMemberMemoryToggleState({
-      selectedMemberIndex: implementDraft.selectedMemberIndex,
-      customModelSelection: implementDraft.customModelSelection,
-      inheritMemberMemory: implementDraft.inheritMemberMemory,
-      eligibility: implementMemberMemoryEligibility,
-    });
-    const memberIndex = memoryToggle.selectedMemberIndex;
-    const modelSelection =
-      implementDraft.customModelSelection ??
-      (memberIndex !== null ? (selections[memberIndex] ?? null) : null);
-    if (!modelSelection) {
-      setImplementSubmitting(false);
-      setImplementError(gt`Choose a model before starting implementation.`);
-      return;
-    }
-    const selectedProvider = providerForInstance(serverConfig, modelSelection.instanceId);
-    const driverKind = selectedProvider?.driver ?? null;
-    const implRuntimeMode = resolveDiscussionImplementationRuntimeMode({
-      defaultRuntimeMode: projectDefaults.projectSettings.settings.defaultRuntimeMode,
-      serverConfig,
-      instanceId: modelSelection.instanceId,
-    });
-    const label =
-      memberIndex !== null
-        ? (members[memberIndex]?.name ?? modelDisplayLabel(serverConfig, modelSelection))
-        : modelDisplayLabel(serverConfig, modelSelection);
-    const useSwarm = canUseDiscussionSwarmToggle(driverKind, "new") && implementDraft.useSwarm;
-    const inheritMemberMemory =
-      supportsDiscussionMemberFork && memoryToggle.effectiveInheritMemberMemory;
     const isRetryingPendingLink = implementPendingLink !== null && !implementPendingLink.dirty;
-    const effectiveBaseRef = isRetryingPendingLink
-      ? implementPendingLink.baseRef
-      : implementDraft.workspaceMode === "worktree"
-        ? (normalizeBaseRefSha(implementVcsStatus.data?.headSha ?? null) ??
-          input?.baseRef?.trim() ??
-          undefined)
-        : undefined;
-    const payloadKey = JSON.stringify([
-      implementDraft.draftId,
-      run.runId,
-      implementDraft.turn,
-      implementDraft.brief,
-      implementDraft.briefIncludesSummarySeed ? null : (implementDraft.summaryMarkdown ?? null),
-      modelSelection,
-      implRuntimeMode,
-      implementDraft.workspaceMode,
-      effectiveBaseRef ?? null,
-      label,
-      memberIndex,
-      inheritMemberMemory,
-      useSwarm,
-    ]);
-    const idempotencyKey =
-      implementAttemptRef.current?.payload === payloadKey
-        ? implementAttemptRef.current.id
-        : uuidv4();
-    implementAttemptRef.current = { payload: payloadKey, id: idempotencyKey };
+    let submittedPayload: DiscussionImplementFrozenNewPayload;
+    if (isRetryingPendingLink) {
+      submittedPayload = implementPendingLink.payload;
+    } else {
+      const memoryToggle = resolveDiscussionMemberMemoryToggleState({
+        selectedMemberIndex: implementDraft.selectedMemberIndex,
+        customModelSelection: implementDraft.customModelSelection,
+        inheritMemberMemory: implementDraft.inheritMemberMemory,
+        eligibility: implementMemberMemoryEligibility,
+      });
+      const memberIndex = memoryToggle.selectedMemberIndex;
+      const modelSelection =
+        implementDraft.customModelSelection ??
+        (memberIndex !== null ? (selections[memberIndex] ?? null) : null);
+      if (!modelSelection) {
+        setImplementSubmitting(false);
+        setImplementError(gt`Choose a model before starting implementation.`);
+        return;
+      }
+      const selectedProvider = providerForInstance(serverConfig, modelSelection.instanceId);
+      const driverKind = selectedProvider?.driver ?? null;
+      const implRuntimeMode = resolveDiscussionImplementationRuntimeMode({
+        defaultRuntimeMode: projectDefaults.projectSettings.settings.defaultRuntimeMode,
+        serverConfig,
+        instanceId: modelSelection.instanceId,
+      });
+      const label =
+        memberIndex !== null
+          ? (members[memberIndex]?.name ?? modelDisplayLabel(serverConfig, modelSelection))
+          : modelDisplayLabel(serverConfig, modelSelection);
+      const useSwarm = canUseDiscussionSwarmToggle(driverKind, "new") && implementDraft.useSwarm;
+      const inheritMemberMemory =
+        supportsDiscussionMemberFork && memoryToggle.effectiveInheritMemberMemory;
+      const effectiveBaseRef =
+        implementDraft.workspaceMode === "worktree"
+          ? (normalizeBaseRefSha(implementVcsStatus.data?.headSha ?? null) ??
+            input?.baseRef?.trim() ??
+            undefined)
+          : undefined;
+      const summaryMarkdown = implementDraft.briefIncludesSummarySeed
+        ? undefined
+        : implementDraft.summaryMarkdown;
+      const payloadKey = JSON.stringify([
+        implementDraft.draftId,
+        run.runId,
+        publicDiscussionTitle,
+        implementDraft.turn,
+        implementDraft.brief,
+        summaryMarkdown ?? null,
+        modelSelection,
+        implRuntimeMode,
+        implementDraft.workspaceMode,
+        effectiveBaseRef ?? null,
+        label,
+        memberIndex,
+        inheritMemberMemory,
+        useSwarm,
+      ]);
+      const idempotencyKey =
+        implementAttemptRef.current?.payload === payloadKey
+          ? implementAttemptRef.current.id
+          : uuidv4();
+      implementAttemptRef.current = { payload: payloadKey, id: idempotencyKey };
+      submittedPayload = {
+        environmentId,
+        runId: run.runId,
+        turn: implementDraft.turn,
+        projectId: project.id,
+        projectCwd: project.workspaceRoot,
+        discussionTitle: publicDiscussionTitle,
+        brief: implementDraft.brief,
+        summaryMarkdown,
+        modelSelection,
+        runtimeMode: implRuntimeMode,
+        driverKind,
+        workspaceMode: implementDraft.workspaceMode,
+        baseRef: effectiveBaseRef,
+        idempotencyKey,
+        supportsMemberMemoryFork: supportsDiscussionMemberFork,
+        inheritMemberMemory,
+        useSwarm,
+        label,
+        ...(memberIndex !== null ? { member: memberIndex } : {}),
+      };
+    }
 
     const result = await dispatchDiscussionImplementation({
       mode: "new",
-      environmentId,
-      runId: run.runId,
-      turn: implementDraft.turn,
-      projectId: project.id,
-      projectCwd: project.workspaceRoot,
-      discussionTitle: publicDiscussionTitle,
-      brief: implementDraft.brief,
-      summaryMarkdown: implementDraft.briefIncludesSummarySeed
-        ? undefined
-        : implementDraft.summaryMarkdown,
-      modelSelection,
-      runtimeMode: implRuntimeMode,
-      driverKind,
-      workspaceMode: implementDraft.workspaceMode,
-      baseRef: effectiveBaseRef,
-      idempotencyKey,
-      supportsMemberMemoryFork: supportsDiscussionMemberFork,
-      inheritMemberMemory,
-      useSwarm,
-      label,
-      ...(memberIndex !== null ? { member: memberIndex } : {}),
+      ...submittedPayload,
       resolve: m,
     });
     setImplementSubmitting(false);
     const transition = resolveDiscussionImplementSubmitTransition({
       result,
-      effectiveBaseRef,
+      submittedPayload,
+      previousPendingLinkRetry: implementPendingLink,
     });
     if (!transition.keepAttemptKey) {
       implementAttemptRef.current = null;

@@ -2142,10 +2142,21 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           steps,
           idempotencyStore: {
             read: (key) =>
-              keyValues.get(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+              keyValues.get(key).pipe(
+                Effect.map((raw) => {
+                  if (raw === undefined) return undefined;
+                  try {
+                    const parsed = JSON.parse(raw);
+                    return typeof parsed === "string" ? parsed : raw;
+                  } catch {
+                    return raw;
+                  }
+                }),
+                Effect.provideService(SqlClient.SafeIntegers, false),
+              ),
             write: (key, fingerprint) =>
               keyValues
-                .set(key, fingerprint)
+                .set(key, WorkflowStore.jsonText(fingerprint))
                 .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
             delete: (key) =>
               keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false)),

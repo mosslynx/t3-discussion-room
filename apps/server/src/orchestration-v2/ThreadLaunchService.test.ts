@@ -905,3 +905,164 @@ it.live(
       }).pipe(Effect.provide(fixture.layer));
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
+
+it.live(
+  "deduplicates concurrent background worktree preparations by runId across distinct commandIds",
+  () =>
+    withGitRepo("launch-dedup-runid-", ({ repo }) =>
+      Effect.gen(function* () {
+        const setupEntered = yield* Deferred.make<void>();
+        const allowSetup = yield* Deferred.make<void>();
+        const fixture = makeLaunchFixture({
+          workspaceRoot: repo,
+          runSetup: () =>
+            Deferred.succeed(setupEntered, undefined).pipe(
+              Effect.andThen(Deferred.await(allowSetup)),
+              Effect.as({ status: "no-script" as const }),
+            ),
+        });
+        yield* Effect.gen(function* () {
+          const launches = yield* ThreadLaunch.ThreadLaunchService;
+          const threads = yield* ThreadManagement.ThreadManagementService;
+          const initialCommandId = CommandId.make("command:launch:dedup-runid:initial");
+          const launched = yield* launches.launch(
+            launchInput({
+              command: initialCommandId,
+              thread: "thread:dedup-runid",
+              message: "Prepare once",
+              workspace: { type: "worktree", baseRef: "main" },
+            }),
+          );
+          const runId = launched.projection.runs[0]!.id;
+          yield* Deferred.await(setupEntered);
+          assert.equal(fixture.setupCalls.length, 1);
+
+          // Concurrent prepareRun calls with BOTH fresh and original commandIds must be deduplicated by runId.
+          yield* Effect.all(
+            [
+              launches.prepareRun({
+                commandId: initialCommandId,
+                threadId: launched.threadId,
+                runId,
+              }),
+              launches.prepareRun({
+                commandId: CommandId.make("command:launch:dedup-runid:fresh-1"),
+                threadId: launched.threadId,
+                runId,
+              }),
+              launches.prepareRun({
+                commandId: CommandId.make("command:launch:dedup-runid:fresh-2"),
+                threadId: launched.threadId,
+                runId,
+              }),
+            ],
+            { concurrency: "unbounded" },
+          );
+          assert.equal(fixture.setupCalls.length, 1);
+
+          yield* Deferred.succeed(allowSetup, undefined);
+          const settled = yield* preparationSettled(launched.threadId);
+          assert.equal(settled.runs[0]?.status, "starting");
+          assert.equal(fixture.setupCalls.length, 1);
+          assert.isNotNull((yield* threads.getThreadShell(launched.threadId))?.worktreePath);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+);
+
+it.live(
+  "retries cancelled unstarted worktree preparation and deduplicates retryPreparation against concurrent prepareRun",
+  () =>
+    withGitRepo("launch-retry-cancelled-dedup-", ({ repo }) =>
+      Effect.gen(function* () {
+        let setupCount = 0;
+        const firstSetupEntered = yield* Deferred.make<void>();
+        const retrySetupEntered = yield* Deferred.make<void>();
+        const allowRetrySetup = yield* Deferred.make<void>();
+        const fixture = makeLaunchFixture({
+          workspaceRoot: repo,
+          runSetup: () =>
+            Effect.suspend(() => {
+              setupCount += 1;
+              if (setupCount === 1) {
+                return Deferred.succeed(firstSetupEntered, undefined).pipe(
+                  Effect.andThen(Effect.never),
+                );
+              }
+              return Deferred.succeed(retrySetupEntered, undefined).pipe(
+                Effect.andThen(Deferred.await(allowRetrySetup)),
+                Effect.as({ status: "no-script" as const }),
+              );
+            }),
+        });
+        yield* Effect.gen(function* () {
+          const launches = yield* ThreadLaunch.ThreadLaunchService;
+          const threads = yield* ThreadManagement.ThreadManagementService;
+          const initialCommandId = CommandId.make("command:launch:retry-cancelled:initial");
+          const launched = yield* launches.launch(
+            launchInput({
+              command: initialCommandId,
+              thread: "thread:retry-cancelled",
+              message: "Prepare then archive",
+              workspace: { type: "worktree", baseRef: "main" },
+            }),
+          );
+          const runId = launched.projection.runs[0]!.id;
+          yield* Deferred.await(firstSetupEntered);
+
+          // Archive while preparing cancels the unstarted worktree-prep run and cleans up its checkout.
+          yield* threads.dispatch({
+            type: "thread.archive",
+            commandId: CommandId.make("command:launch:retry-cancelled:archive"),
+            threadId: launched.threadId,
+          });
+          yield* threads.dispatch({
+            type: "thread.unarchive",
+            commandId: CommandId.make("command:launch:retry-cancelled:unarchive"),
+            threadId: launched.threadId,
+          });
+          assert.equal(
+            (yield* threads.getThreadProjection(launched.threadId)).runs[0]?.status,
+            "cancelled",
+          );
+
+          // retryPreparation with a fresh commandId re-prepares the cancelled run; a concurrent
+          // prepareRun with the original launchCommandId must NOT launch an overlapping worktree!
+          yield* launches.retryPreparation({
+            commandId: CommandId.make("command:launch:retry-cancelled:retry-1"),
+            threadId: launched.threadId,
+            runId,
+          });
+          yield* Deferred.await(retrySetupEntered);
+          assert.equal(fixture.setupCalls.length, 2);
+
+          yield* launches.prepareRun({
+            commandId: initialCommandId,
+            threadId: launched.threadId,
+            runId,
+          });
+          assert.equal(fixture.setupCalls.length, 2);
+
+          const afterRetrySequence = yield* threads.getThreadEventSequence(launched.threadId);
+          yield* Deferred.succeed(allowRetrySetup, undefined);
+          yield* threads
+            .streamStoredEventsFrom({
+              threadId: launched.threadId,
+              afterSequence: afterRetrySequence,
+            })
+            .pipe(
+              Stream.filter(
+                (stored) =>
+                  stored.event.type === "run.updated" && stored.event.payload.status === "starting",
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+            );
+          const settled = yield* threads.getThreadProjection(launched.threadId);
+          assert.equal(settled.runs[0]?.status, "starting");
+          assert.equal(fixture.setupCalls.length, 2);
+          assert.isNotNull((yield* threads.getThreadShell(launched.threadId))?.worktreePath);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+);

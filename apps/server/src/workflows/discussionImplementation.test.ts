@@ -27,6 +27,7 @@ import {
   type Project,
   type VcsError,
 } from "@t3tools/contracts";
+import { discussionContextRecord } from "@t3tools/shared/composerContextReferences";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Digest from "effect/crypto/Digest";
@@ -67,6 +68,7 @@ import {
   discussionMemberBranchName,
   discussionReviewRef,
   discussionReviewRefPrefix,
+  inferInheritanceModeFromProjection,
   launchDiscussionImplementation,
   prepareDiscussionReview,
   rebuildDiscussionReviewFromSnapshot,
@@ -1984,7 +1986,7 @@ it.live(
         Array<{
           readonly id: RunId;
           readonly ordinal: number;
-          readonly status: "completed" | "preparing" | "failed" | "interrupted";
+          readonly status: "completed" | "preparing" | "failed" | "interrupted" | "cancelled";
           readonly startedAt: DateTime.Utc | null;
           readonly completedAt: DateTime.Utc | null;
           readonly userMessageId: MessageId;
@@ -1996,7 +1998,8 @@ it.live(
       const transfersByThread = new Map<
         ThreadId,
         Array<{
-          readonly type: "fork";
+          readonly id?: string | undefined;
+          readonly type: "fork" | "provider_handoff" | "merge_back";
           readonly targetThreadId: ThreadId;
           readonly sourceProviderInstanceId: ProviderInstanceId | null;
           readonly status: "pending" | "consumed" | "resolved_portable";
@@ -2505,26 +2508,57 @@ it.live(
           expect(forkDispatches).toHaveLength(1);
           expect(launchCalls).toHaveLength(1);
 
-          // Case 2b (P2 #1): Retrying the SAME idempotencyKey with DIFFERENT parameters MUST fail with a conflict error!
-          const conflictErr = yield* workflows
-            .startDiscussionImplementation({
-              idempotencyKey: "impl-pure-public-m0",
-              runId,
-              turn: 1,
-              titleSeed: "Implement Codex design",
-              text: "Build the caching layer",
-              modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
-              runtimeMode: "full-access",
-              workspace: "root",
-              label: "Codex",
-              member: 0,
-              inheritMemberMemory: true,
-            })
-            .pipe(Effect.flip);
-          expect(conflictErr.message).toContain("different implementation parameters");
+          // Case 2b (P2 #1): Retrying the SAME idempotencyKey with DIFFERENT parameters (workspace,
+          // titleSeed, label, or context) MUST fail with a conflict error, and KeyValues MUST store
+          // ONLY a SHA-256 hex hash (never raw prompt plaintext) readable via workflows.stored().
+          const mismatchedInputs = [
+            { workspace: "root" as const },
+            { titleSeed: "Different title seed" },
+            { label: "Different label" },
+            {
+              context: {
+                version: 1 as const,
+                records: [
+                  discussionContextRecord(
+                    { environmentId: ENV_ID, runId: "other-run" },
+                    "Different context payload",
+                  ),
+                ],
+              },
+            },
+          ] as const;
+          for (const mismatched of mismatchedInputs) {
+            const conflictErr = yield* workflows
+              .startDiscussionImplementation({
+                idempotencyKey: "impl-pure-public-m0",
+                runId,
+                turn: 1,
+                titleSeed: "Implement Codex design",
+                text: "Build the caching layer",
+                modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+                runtimeMode: "full-access",
+                workspace: "worktree",
+                label: "Codex",
+                member: 0,
+                inheritMemberMemory: true,
+                ...mismatched,
+              })
+              .pipe(Effect.flip);
+            expect(conflictErr.message).toContain("different implementation parameters");
+          }
+          const storedIdempotency = yield* workflows.stored(
+            `discussion-impl:idempotency:${runId}:`,
+          );
+          expect(storedIdempotency.length).toBeGreaterThan(0);
+          for (const entry of storedIdempotency) {
+            expect(typeof entry.value).toBe("string");
+            expect(entry.value).toMatch(/^[0-9a-f]{64}$/);
+            expect(String(entry.value)).not.toContain("Build the caching layer");
+          }
 
-          // Case 2c (P1 #2): If an unstarted preparing worktree run failed (e.g. server restart before binding),
-          // idempotent retry MUST re-prepare the worktree via retryPreparation instead of reusing an unbound thread!
+          // Case 2c (P1 #2): If an unstarted preparing worktree run failed OR was cancelled (e.g.
+          // archived-then-restored / legacy recovery), idempotent retry MUST re-prepare the worktree
+          // via retryPreparation instead of reusing an unbound thread!
           const existingNativeRun = runsByThread.get(nativeRes.threadId)![0]!;
           runsByThread.set(nativeRes.threadId, [
             {
@@ -2550,6 +2584,35 @@ it.live(
           });
           expect(retryWorktreeRes.threadId).toBe(nativeRes.threadId);
           expect(retryPreparationCalls).toEqual([
+            { threadId: nativeRes.threadId, runId: existingNativeRun.id },
+          ]);
+          expect(runsByThread.get(nativeRes.threadId)![0]?.status).toBe("preparing");
+
+          runsByThread.set(nativeRes.threadId, [
+            {
+              ...existingNativeRun,
+              status: "cancelled",
+              startedAt: null,
+              completedAt: NOW,
+              workspacePreparation: { type: "worktree", baseRef: "a".repeat(40) },
+            },
+          ]);
+          const retryCancelledWorktreeRes = yield* workflows.startDiscussionImplementation({
+            idempotencyKey: "impl-pure-public-m0",
+            runId,
+            turn: 1,
+            titleSeed: "Implement Codex design",
+            text: "Build the caching layer",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access",
+            workspace: "worktree",
+            label: "Codex",
+            member: 0,
+            inheritMemberMemory: true,
+          });
+          expect(retryCancelledWorktreeRes.threadId).toBe(nativeRes.threadId);
+          expect(retryPreparationCalls).toEqual([
+            { threadId: nativeRes.threadId, runId: existingNativeRun.id },
             { threadId: nativeRes.threadId, runId: existingNativeRun.id },
           ]);
           expect(runsByThread.get(nativeRes.threadId)![0]?.status).toBe("preparing");
@@ -2636,9 +2699,71 @@ it.live(
             links.find((l) => l.threadId === freshFallbackRes.threadId)?.inheritedFrom,
           ).toBeUndefined();
 
+          // Case 5b (P2 #3): Later provider_handoff / merge_back transfers with run.contextHandoffId
+          // MUST NOT falsely downgrade an initial native_fork link to portable_context!
+          const existingTransfer = transfersByThread.get(nativeRes.threadId)![0]!;
+          const nativeRunsBeforeSwitch = runsByThread.get(nativeRes.threadId)!;
+          runsByThread.set(nativeRes.threadId, [
+            ...nativeRunsBeforeSwitch,
+            {
+              ...nativeRunsBeforeSwitch[0]!,
+              id: RunId.make("run-provider-switch-turn-2"),
+              ordinal: 2,
+              status: "completed",
+              contextHandoffId: "handoff-provider-switch-2",
+            },
+          ]);
+          transfersByThread.set(nativeRes.threadId, [
+            {
+              ...existingTransfer,
+              status: "consumed",
+              resolution: { strategy: "native_fork" },
+            },
+            {
+              type: "provider_handoff",
+              targetThreadId: nativeRes.threadId,
+              sourceProviderInstanceId: PROVIDER_A,
+              status: "resolved_portable",
+              resolution: { strategy: "portable_context" },
+            },
+          ]);
+          const detailAfterProviderSwitch = yield* workflows.get(runId);
+          const linksAfterProviderSwitch = resolveDiscussionImplementations(
+            detailAfterProviderSwitch.steps,
+          );
+          expect(
+            linksAfterProviderSwitch.find((l) => l.threadId === nativeRes.threadId)?.inheritedFrom,
+          ).toEqual({
+            member: 0,
+            mode: "native_fork",
+          });
+          expect(
+            inferInheritanceModeFromProjection({
+              thread: { id: freshFallbackRes.threadId },
+              runs: [
+                { ordinal: 1, contextHandoffId: null },
+                { ordinal: 2, contextHandoffId: "handoff-provider-switch-fresh" },
+              ],
+              contextTransfers: [
+                {
+                  id: "transfer-provider-switch-fresh",
+                  type: "provider_handoff",
+                  targetThreadId: freshFallbackRes.threadId,
+                  status: "resolved_portable",
+                  resolution: { strategy: "portable_context" },
+                },
+              ],
+              contextHandoffs: [
+                {
+                  id: "handoff-provider-switch-fresh",
+                  transferId: "transfer-provider-switch-fresh",
+                },
+              ],
+            }),
+          ).toBe("fresh");
+
           // Case 6 (P2 #3): Once native_fork asynchronously falls back to portable_context in
           // ProviderTurnStartService, workflows.get() and continue links MUST report portable_context!
-          const existingTransfer = transfersByThread.get(nativeRes.threadId)![0]!;
           transfersByThread.set(nativeRes.threadId, [
             {
               ...existingTransfer,

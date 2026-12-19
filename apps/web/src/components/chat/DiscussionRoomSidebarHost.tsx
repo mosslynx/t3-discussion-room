@@ -8,6 +8,7 @@ import {
   isDiscussionArchived,
   resolveDiscussionRoster,
   resolveDiscussionSummaryModel,
+  WorkflowRequestError,
   type EnvironmentId,
   type ModelSelection,
   type ProjectId,
@@ -15,6 +16,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { useRouter } from "@tanstack/react-router";
+import * as Schema from "effect/Schema";
 import { useGT, useMessages } from "gt-react";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -59,6 +61,8 @@ import {
 } from "./discussionLoopState";
 import { DiscussionRoomSidebar, type DiscussionWorkspaceHostProps } from "./DiscussionRoomSidebar";
 import type { Audience } from "./DiscussionShare";
+
+const isWorkflowRequestError = Schema.is(WorkflowRequestError);
 
 export interface DiscussionRoomSidebarHostProps {
   readonly environmentId: EnvironmentId;
@@ -119,10 +123,19 @@ export function DiscussionRoomSidebarHost(props: DiscussionRoomSidebarHostProps)
     rememberedSource.environmentId === environmentId &&
     rememberedSource.projectId === projectId &&
     rememberedSource.runId === runId;
+  // Only a definitive server refusal (WorkflowRequestError) or a settled non-matching/unlinked
+  // payload invalidates the room; transient disconnects/timeouts keep ?discussionRoom= intact.
+  const isDefinitiveFailure =
+    detail.error !== null && !detail.isPending && isWorkflowRequestError(detail.failure);
+  const hasTransientError =
+    detail.error !== null && !detail.isPending && !isWorkflowRequestError(detail.failure);
   const isWaitingForFreshLink =
-    isValidDiscussion && !isThreadLinkedInDetail && isRememberedMatch && detail.isPending;
+    isValidDiscussion &&
+    !isThreadLinkedInDetail &&
+    isRememberedMatch &&
+    (detail.isPending || hasTransientError);
   const isMissingOrInvalid =
-    (detail.error !== null && !detail.isPending) ||
+    isDefinitiveFailure ||
     (detail.isSuccess &&
       (!isValidDiscussion || (!isThreadLinkedInDetail && !isWaitingForFreshLink)));
   const isLoading = (!data || isWaitingForFreshLink) && !isMissingOrInvalid;

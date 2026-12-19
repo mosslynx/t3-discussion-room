@@ -3542,7 +3542,8 @@ it("renders DiscussionImplementDialog member memory inheritance toggle, handles 
       .element(page.getByText("Started fresh implementation thread"))
       .not.toBeInTheDocument();
 
-    // 2. Fallback to "fresh" + linkError keeps dialog open with Retry (reusing idempotencyKey) and Open thread.
+    // 2. Fallback to "fresh" + linkError keeps dialog open with Retry (reusing full frozen payload
+    // even if another device renames the discussion title or updates baseRef) and Open thread.
     startImplSpy
       .mockImplementationOnce(() =>
         Effect.succeed({
@@ -3574,14 +3575,65 @@ it("renders DiscussionImplementDialog member memory inheritance toggle, handles 
     await expect.element(page.getByRole("button", { name: "Open thread" })).toBeVisible();
     expect(onClose).toHaveBeenCalledTimes(1);
     const failedLinkCall = startImplSpy.mock.calls[1]![1];
-    // Retrying submits the exact same idempotencyKey to complete linking without relaunching.
+
+    // Simulate another device renaming the discussion title and advancing baseRef before Retry.
+    await screen.rerender(
+      <ToastProvider timeout={0}>
+        <SharedTooltipProvider>
+          <DiscussionImplementDialog
+            key="capable-fallback"
+            {...baseProps}
+            discussionTitle="Renamed from another device"
+            baseRef={"b".repeat(40)}
+          />
+        </SharedTooltipProvider>
+      </ToastProvider>,
+    );
+    await expect.element(page.getByRole("button", { name: "Retry" })).toBeVisible();
+
+    // Retrying replays the EXACT frozen request payload without relaunching or drifting fingerprint.
     await userEvent.click(page.getByRole("button", { name: "Retry" }));
     await vi.waitFor(() => expect(startImplSpy).toHaveBeenCalledTimes(3));
     const retryLinkCall = startImplSpy.mock.calls[2]![1];
-    expect(retryLinkCall.input.idempotencyKey).toBe(failedLinkCall.input.idempotencyKey);
+    expect(retryLinkCall.input).toEqual(failedLinkCall.input);
     expect(onClose).toHaveBeenCalledTimes(2);
     expect(screen.router?.state.location.pathname).toBe(`/${environmentId}/${implThreadFresh}`);
     expect(screen.router?.state.location.search).toEqual({ discussionRoom: runId });
+
+    // 2b. Explicitly editing a dialog field after linkError clears Retry readiness and submits a new key.
+    startImplSpy
+      .mockImplementationOnce(() =>
+        Effect.succeed({
+          threadId: implThreadFresh,
+          inheritanceMode: "native_fork" as const,
+          linkError: "Transient lock",
+        }),
+      )
+      .mockImplementationOnce(() =>
+        Effect.succeed({
+          threadId: ThreadId.make("impl-after-edit"),
+          inheritanceMode: "native_fork" as const,
+        }),
+      );
+    await screen.rerender(
+      <ToastProvider timeout={0}>
+        <SharedTooltipProvider>
+          <DiscussionImplementDialog key="capable-edit-after-link-error" {...baseProps} />
+        </SharedTooltipProvider>
+      </ToastProvider>,
+    );
+    await userEvent.click(page.getByRole("button", { name: "Start implementation" }));
+    await expect.element(page.getByRole("button", { name: "Retry" })).toBeVisible();
+    const beforeEditCall = startImplSpy.mock.calls[3]![1];
+    const briefInput = page.getByLabelText("Brief");
+    await userEvent.fill(briefInput, "Updated instructions after link error");
+    await expect.element(page.getByRole("button", { name: "Start implementation" })).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Start implementation" }));
+    await vi.waitFor(() => expect(startImplSpy).toHaveBeenCalledTimes(5));
+    const afterEditCall = startImplSpy.mock.calls[4]![1];
+    expect(afterEditCall.input.idempotencyKey).not.toBe(beforeEditCall.input.idempotencyKey);
+    expect(afterEditCall.input.text).toContain("Updated instructions after link error");
+    expect(onClose).toHaveBeenCalledTimes(3);
 
     // 3. Continue mode hides memory inheritance checkbox and preserves inheritedFrom on linkImplementation.
     const continueSteps: ReadonlyArray<WorkflowStep> = [

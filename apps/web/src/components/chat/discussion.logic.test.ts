@@ -4155,6 +4155,33 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
         ],
       }),
     ).toEqual({ member: 0, mode: "portable_context" });
+    // Later provider_handoff or merge_back transfers must never downgrade an initial native_fork.
+    expect(
+      resolveDiscussionImplementationInheritanceMode({
+        inheritedFrom: { member: 0, mode: "native_fork" },
+        threadId: implThreadId,
+        contextTransfers: [
+          {
+            type: "provider_handoff",
+            targetThreadId: implThreadId,
+            status: "resolved_portable",
+            resolution: { strategy: "portable_context" },
+          },
+          {
+            type: "merge_back",
+            targetThreadId: implThreadId,
+            status: "resolved_portable",
+            resolution: { strategy: "portable_context" },
+          },
+          {
+            type: "fork",
+            targetThreadId: implThreadId,
+            status: "consumed",
+            resolution: { strategy: "native_fork" },
+          },
+        ],
+      }),
+    ).toBe("native_fork");
 
     const detail: WorkflowRunDetail = {
       run: {

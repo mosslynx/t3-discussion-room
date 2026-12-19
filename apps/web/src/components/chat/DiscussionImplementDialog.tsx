@@ -14,8 +14,10 @@ import {
   type DiscussionInput,
   type EnvironmentId,
   type ModelSelection,
+  type OrchestrationMessageContext,
   type ProjectId,
   type ProviderInstanceId,
+  type RuntimeMode,
   type ThreadId,
   type WorkflowStep,
 } from "@t3tools/contracts";
@@ -75,6 +77,24 @@ import {
   runtimeModeDenial,
 } from "./runtimeModeConfig";
 import type { TraitsSelectionInput } from "./TraitsPicker";
+
+interface FrozenDiscussionImplementationRequest {
+  readonly idempotencyKey: string;
+  readonly runId: string;
+  readonly discussionTitle: string;
+  readonly turn: number;
+  readonly titleSeed: string;
+  readonly text: string;
+  readonly context: OrchestrationMessageContext | undefined;
+  readonly modelSelection: ModelSelection;
+  readonly runtimeMode: RuntimeMode;
+  readonly workspace: "worktree" | "root";
+  readonly baseRef: string | null;
+  readonly label: string | undefined;
+  readonly member: number | undefined;
+  readonly inheritMemberMemory: boolean;
+  readonly useSwarm: boolean;
+}
 
 export interface DiscussionImplementDialogRequest {
   readonly turn: number;
@@ -202,7 +222,7 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
   const [error, setError] = useState<string | null>(null);
   const [pendingLinkRetry, setPendingLinkRetry] = useState<{
     readonly threadId: ThreadId;
-    readonly baseRef: string | null;
+    readonly payload: FrozenDiscussionImplementationRequest;
     readonly dirty: boolean;
   } | null>(null);
 
@@ -289,6 +309,7 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
       : null;
 
   const handleModeChange = (nextMode: DiscussionImplementationMode) => {
+    if (nextMode === mode) return;
     if (nextMode === "continue" && continueCandidates.length === 0) return;
     setMode(nextMode);
     setError(null);
@@ -316,8 +337,10 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
   };
 
   const handleSelectMember = (memberIndex: number) => {
-    setSelectedMemberIndex(memberIndex);
-    markPendingLinkRetryDirty();
+    if (selectedMemberIndex !== memberIndex) {
+      setSelectedMemberIndex(memberIndex);
+      markPendingLinkRetryDirty();
+    }
     setError(null);
     const member = props.members[memberIndex];
     const provider = member
@@ -398,6 +421,41 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
       return;
     }
 
+    if (supportsDiscussionMemberFork && pendingLinkRetry !== null && !pendingLinkRetry.dirty) {
+      if (!canStartDiscussionImplementation) {
+        setError(gt`This connection cannot change threads or projects.`);
+        return;
+      }
+      const frozen = pendingLinkRetry.payload;
+      setSubmitting(true);
+      setError(null);
+      const outcome = await dispatchStartDiscussionImplementation({
+        environmentId: props.environmentId,
+        projectId: props.projectId,
+        projectTitle: projectRecord?.title ?? gt`Project`,
+        ...frozen,
+        suppressFreshFallbackNotice: true,
+        router,
+        onLinked: props.onLinked,
+      });
+      setSubmitting(false);
+      if (!outcome.ok) {
+        if (outcome.threadId !== undefined && outcome.linkError !== undefined) {
+          setPendingLinkRetry({
+            threadId: outcome.threadId,
+            payload: frozen,
+            dirty: false,
+          });
+        }
+        if (!outcome.cancelled && outcome.error) setError(outcome.error);
+        return;
+      }
+      submitAttemptRef.current = null;
+      setPendingLinkRetry(null);
+      props.onClose();
+      return;
+    }
+
     if (!activeSelection || !activeProvider || !isProviderInstancePickerReady(activeProvider)) {
       setError(gt`Choose an available model to implement with.`);
       return;
@@ -474,9 +532,8 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
 
     setSubmitting(true);
     setError(null);
-    const isRetryingPendingLink = pendingLinkRetry !== null && !pendingLinkRetry.dirty;
-    const effectiveBaseRef = isRetryingPendingLink ? pendingLinkRetry.baseRef : props.baseRef;
     let outcome;
+    let submittedRequest: FrozenDiscussionImplementationRequest | null = null;
     if (supportsDiscussionMemberFork) {
       const payloadSignature = JSON.stringify([
         props.runId,
@@ -487,7 +544,7 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
         effectiveModelSelection,
         resolvedRuntimeMode,
         workspace,
-        effectiveBaseRef,
+        props.baseRef,
         linkLabel,
         selectedMemberIndex,
         effectiveInheritMemberMemory,
@@ -498,14 +555,10 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
           ? submitAttemptRef.current.key
           : randomUUID();
       submitAttemptRef.current = { payload: payloadSignature, key: idempotencyKey };
-      outcome = await dispatchStartDiscussionImplementation({
-        environmentId: props.environmentId,
-        projectId: props.projectId,
-        projectTitle: projectRecord?.title ?? gt`Project`,
-        baseRef: effectiveBaseRef,
+      submittedRequest = {
+        idempotencyKey,
         runId: props.runId,
         discussionTitle: props.discussionTitle,
-        idempotencyKey,
         turn: props.request.turn,
         titleSeed,
         text: outgoingText,
@@ -513,11 +566,18 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
         modelSelection: effectiveModelSelection,
         runtimeMode: resolvedRuntimeMode,
         workspace,
+        baseRef: props.baseRef,
         label: linkLabel,
         member: selectedMemberIndex !== null ? selectedMemberIndex : undefined,
         inheritMemberMemory: effectiveInheritMemberMemory,
         useSwarm: effectiveUseSwarm,
-        suppressFreshFallbackNotice: isRetryingPendingLink,
+      };
+      outcome = await dispatchStartDiscussionImplementation({
+        environmentId: props.environmentId,
+        projectId: props.projectId,
+        projectTitle: projectRecord?.title ?? gt`Project`,
+        ...submittedRequest,
+        suppressFreshFallbackNotice: false,
         router,
         onLinked: props.onLinked,
       });
@@ -545,10 +605,14 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
     }
     setSubmitting(false);
     if (!outcome.ok) {
-      if (outcome.threadId !== undefined && outcome.linkError !== undefined) {
+      if (
+        submittedRequest !== null &&
+        outcome.threadId !== undefined &&
+        outcome.linkError !== undefined
+      ) {
         setPendingLinkRetry({
           threadId: outcome.threadId,
-          baseRef: effectiveBaseRef,
+          payload: submittedRequest,
           dirty: false,
         });
       }
@@ -831,8 +895,10 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
                       disabled={submitting}
                       aria-pressed={workspace === "worktree"}
                       onClick={() => {
-                        setWorkspace("worktree");
-                        markPendingLinkRetryDirty();
+                        if (workspace !== "worktree") {
+                          setWorkspace("worktree");
+                          markPendingLinkRetryDirty();
+                        }
                       }}
                       className={cn(
                         "inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md px-2.5 transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60",
@@ -849,8 +915,10 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
                       disabled={submitting}
                       aria-pressed={workspace === "root"}
                       onClick={() => {
-                        setWorkspace("root");
-                        markPendingLinkRetryDirty();
+                        if (workspace !== "root") {
+                          setWorkspace("root");
+                          markPendingLinkRetryDirty();
+                        }
                       }}
                       className={cn(
                         "inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md px-2.5 transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60",

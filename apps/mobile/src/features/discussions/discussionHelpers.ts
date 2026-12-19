@@ -2806,9 +2806,16 @@ export function resolveDiscussionImplementationInheritedFrom(input: {
     : { member: input.inheritedFrom.member, mode };
 }
 
+export type DiscussionImplementFrozenNewPayload = Omit<
+  DispatchDiscussionImplementationNewInput,
+  "mode" | "resolve" | "idempotencyKey"
+> & {
+  readonly idempotencyKey: string;
+};
+
 export interface DiscussionImplementPendingLinkRetry {
   readonly threadId: ThreadId;
-  readonly baseRef: string | undefined;
+  readonly payload: DiscussionImplementFrozenNewPayload;
   readonly dirty: boolean;
 }
 
@@ -2823,15 +2830,19 @@ export interface DiscussionImplementSubmitTransition {
 
 export function resolveDiscussionImplementSubmitTransition(input: {
   readonly result: DispatchDiscussionImplementationResult;
-  readonly effectiveBaseRef: string | undefined;
+  readonly submittedPayload: DiscussionImplementFrozenNewPayload;
+  readonly previousPendingLinkRetry?: DiscussionImplementPendingLinkRetry | null | undefined;
 }): DiscussionImplementSubmitTransition {
-  const { result, effectiveBaseRef } = input;
+  const { result, submittedPayload, previousPendingLinkRetry = null } = input;
   if (!result.ok) {
     return {
       keepAttemptKey: true,
       closeSheet: false,
       navigateToThreadId: null,
-      pendingLinkRetry: null,
+      pendingLinkRetry:
+        previousPendingLinkRetry !== null && !previousPendingLinkRetry.dirty
+          ? previousPendingLinkRetry
+          : null,
       error: !result.interrupted && result.error ? result.error : null,
       notice: null,
     };
@@ -2848,7 +2859,7 @@ export function resolveDiscussionImplementSubmitTransition(input: {
       navigateToThreadId: null,
       pendingLinkRetry: {
         threadId: result.threadId,
-        baseRef: effectiveBaseRef,
+        payload: submittedPayload,
         dirty: false,
       },
       error: errorMessage,

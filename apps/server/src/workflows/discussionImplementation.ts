@@ -1,4 +1,4 @@
-// oxlint-disable-next-line effecttsgo/node-builtin-import -- synchronous pure ref-name hashing outside Effect services.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- synchronous pure hashing outside Effect services.
 import * as NodeCrypto from "node:crypto";
 
 import {
@@ -1608,16 +1608,35 @@ export function resolveDiscussionPublicTitle(input: {
     : fallback;
 }
 
+function canonicalizeJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => (item === undefined ? null : canonicalizeJsonValue(item)));
+  }
+  if (value !== null && typeof value === "object") {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).toSorted()) {
+      const entry = (value as Record<string, unknown>)[key];
+      if (entry !== undefined) {
+        sorted[key] = canonicalizeJsonValue(entry);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
 function discussionImplementationRequestFingerprint(
   input: WorkflowStartDiscussionImplementationInput,
 ): string {
   const canonicalOptions = (input.modelSelection.options ?? [])
     .map((option) => [option.id, option.value] as const)
     .toSorted(([leftId], [rightId]) => (leftId < rightId ? -1 : leftId > rightId ? 1 : 0));
-  return JSON.stringify({
+  const canonicalJson = JSON.stringify({
     runId: input.runId,
     turn: input.turn,
     member: input.member ?? null,
+    titleSeed: input.titleSeed,
+    label: input.label ?? null,
     workspace: input.workspace,
     baseRef: input.baseRef ?? null,
     modelSelection: {
@@ -1629,7 +1648,9 @@ function discussionImplementationRequestFingerprint(
     inheritMemberMemory: input.inheritMemberMemory === true,
     useSwarm: input.useSwarm === true,
     text: input.text,
+    context: input.context === undefined ? null : canonicalizeJsonValue(input.context),
   });
+  return NodeCrypto.createHash("sha256").update(canonicalJson).digest("hex");
 }
 
 function normalizeImplementationPromptText(text: string, useSwarm: boolean | undefined): string {
@@ -1669,32 +1690,66 @@ function withDiscussionContextRecord(input: {
 }
 
 export function inferInheritanceModeFromProjection(projection: {
-  readonly runs: ReadonlyArray<{ readonly contextHandoffId: string | null }>;
+  readonly runs: ReadonlyArray<{
+    readonly ordinal?: number | undefined;
+    readonly contextHandoffId: string | null;
+  }>;
   readonly contextTransfers: ReadonlyArray<{
+    readonly id?: string | undefined;
     readonly type: string;
     readonly targetThreadId: ThreadId;
     readonly status: string;
     readonly resolution: { readonly strategy: string } | null;
   }>;
-  readonly contextHandoffs: ReadonlyArray<unknown>;
+  readonly contextHandoffs: ReadonlyArray<{
+    readonly id?: string | undefined;
+    readonly transferId?: string | null | undefined;
+  }>;
   readonly thread: { readonly id: ThreadId };
 }): DiscussionImplementationInheritanceMode {
   const forkTransfer = projection.contextTransfers.find(
     (transfer) => transfer.type === "fork" && transfer.targetThreadId === projection.thread.id,
   );
   if (forkTransfer !== undefined) {
+    // Only the initial fork transfer decides native vs portable inheritance; later provider_handoff
+    // or merge_back transfers on follow-up turns must not downgrade native_fork.
     if (
       forkTransfer.status === "resolved_portable" ||
-      forkTransfer.resolution?.strategy === "portable_context" ||
-      projection.runs.some((run) => run.contextHandoffId !== null)
+      forkTransfer.resolution?.strategy === "portable_context"
     ) {
       return "portable_context";
     }
     return "native_fork";
   }
+  const nonForkTransferIds = new Set(
+    projection.contextTransfers
+      .filter((transfer) => transfer.type !== "fork" && transfer.id !== undefined)
+      .map((transfer) => transfer.id!),
+  );
   if (
-    projection.contextHandoffs.length > 0 ||
-    projection.runs.some((run) => run.contextHandoffId !== null)
+    projection.contextHandoffs.some(
+      (handoff) => handoff.transferId == null || !nonForkTransferIds.has(handoff.transferId),
+    )
+  ) {
+    return "portable_context";
+  }
+  const nonForkHandoffIds = new Set(
+    projection.contextHandoffs
+      .filter(
+        (handoff) =>
+          handoff.id !== undefined &&
+          handoff.transferId != null &&
+          nonForkTransferIds.has(handoff.transferId),
+      )
+      .map((handoff) => handoff.id!),
+  );
+  if (
+    projection.runs.some(
+      (run) =>
+        run.contextHandoffId !== null &&
+        !nonForkHandoffIds.has(run.contextHandoffId) &&
+        (run.ordinal === undefined || run.ordinal === 1),
+    )
   ) {
     return "portable_context";
   }
@@ -1935,12 +1990,20 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
         projection = resumed.projection;
       } else if (workspaceStrategy.type === "worktree" && existingShell.worktreePath === null) {
         const latestRun = latestExecutedRun(existingRecords.runs);
-        if (
-          latestRun !== null &&
-          (latestRun.status === "failed" || latestRun.status === "interrupted") &&
-          latestRun.startedAt === null &&
-          latestRun.workspacePreparation?.type === "worktree"
-        ) {
+        const retryableWorktreeRun =
+          latestRun !== null
+            ? (latestRun.status === "failed" || latestRun.status === "interrupted") &&
+              latestRun.startedAt === null &&
+              latestRun.workspacePreparation?.type === "worktree"
+              ? latestRun
+              : null
+            : (existingRecords.runs.findLast(
+                (run) =>
+                  run.status === "cancelled" &&
+                  run.startedAt === null &&
+                  run.workspacePreparation?.type === "worktree",
+              ) ?? null);
+        if (retryableWorktreeRun !== null) {
           yield* launches
             .checkWorktreeBase({
               projectId,
@@ -1961,7 +2024,7 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
             .retryPreparation({
               commandId: CommandId.make(`${launchCommandId}:retry:${yield* randomUuidV4}`),
               threadId: implThreadId,
-              runId: latestRun.id,
+              runId: retryableWorktreeRun.id,
             })
             .pipe(
               Effect.provideService(SqlClient.SafeIntegers, false),
@@ -1991,7 +2054,7 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
         ) {
           yield* launches
             .prepareRun({
-              commandId: launchCommandId,
+              commandId: CommandId.make(`${launchCommandId}:prepare:${yield* randomUuidV4}`),
               threadId: implThreadId,
               runId: latestRun.id,
             })
