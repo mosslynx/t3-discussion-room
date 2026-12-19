@@ -1437,9 +1437,10 @@ it.live(
           const launches = yield* ThreadLaunch.ThreadLaunchService;
           const threads = yield* ThreadManagement.ThreadManagementService;
           const setupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+          const initialCommandId = CommandId.make("command:competing-retry:initial");
           const launched = yield* launches.launch(
             launchInput({
-              command: CommandId.make("command:competing-retry:initial"),
+              command: initialCommandId,
               thread: "thread:competing-retry",
               message: "Active preparing run",
               workspace: { type: "worktree", baseRef: "main" },
@@ -1447,6 +1448,18 @@ it.live(
           );
           const runId = launched.projection.runs[0]!.id;
           yield* Deferred.await(firstSetupEntered);
+
+          // P2-14-01: Reusing a same-thread accepted commandId from a different commandType
+          // (`thread.create`) MUST fail with OrchestratorDispatchError rather than replaying
+          // `thread.create` as a successful retry!
+          const crossTypeError = yield* launches
+            .retryPreparation({
+              commandId: initialCommandId,
+              threadId: launched.threadId,
+              runId,
+            })
+            .pipe(Effect.flip);
+          assert.equal(crossTypeError._tag, "OrchestratorDispatchError");
 
           // Competing retry B arrives while A's background fiber still holds reservation.
           // Even if an independent `run.interrupt` commits right after B's lock-internal read

@@ -2144,6 +2144,13 @@ const make = Effect.gen(function* () {
         ),
       );
     if (receipt.status === "accepted") {
+      if (receipt.commandType !== "prepared-run.retry") {
+        return yield* new Orchestrator.OrchestratorDispatchError({
+          commandId: input.commandId,
+          commandType: "prepared-run.retry",
+          cause: `Command ${input.commandId} was already used by ${receipt.commandType}.`,
+        });
+      }
       return yield* threads
         .dispatch({
           type: "prepared-run.retry",
@@ -2203,6 +2210,16 @@ const make = Effect.gen(function* () {
                 ),
               );
               if (Option.isSome(existingReceipt)) {
+                if (
+                  existingReceipt.value.status === "accepted" &&
+                  existingReceipt.value.commandType !== "prepared-run.retry"
+                ) {
+                  return yield* new Orchestrator.OrchestratorDispatchError({
+                    commandId: input.commandId,
+                    commandType: "prepared-run.retry",
+                    cause: `Command ${input.commandId} was already used by ${existingReceipt.value.commandType}.`,
+                  });
+                }
                 const replayed = yield* threads
                   .dispatch({
                     type: "prepared-run.retry",
