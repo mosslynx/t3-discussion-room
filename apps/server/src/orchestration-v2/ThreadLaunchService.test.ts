@@ -1061,7 +1061,9 @@ it.live(
         const allowRetrySetup = yield* Deferred.make<void>();
         const staleProbeEntered = yield* Deferred.make<void>();
         const releaseStaleProbe = yield* Deferred.make<void>();
+        const retryInitialReadSeen = yield* Deferred.make<void>();
         let gateNextRunRead = false;
+        let signalRetryInitialRead = false;
         const fixture = makeLaunchFixture({
           workspaceRoot: repo,
           runSetup: () =>
@@ -1082,10 +1084,15 @@ it.live(
             getThreadRecords: ((threadId, sections, opts) =>
               Effect.gen(function* () {
                 const res = yield* service.getThreadRecords(threadId, sections, opts);
-                if (gateNextRunRead && (sections as ReadonlyArray<string>).includes("runs")) {
-                  gateNextRunRead = false;
-                  yield* Deferred.succeed(staleProbeEntered, undefined);
-                  yield* Deferred.await(releaseStaleProbe);
+                if ((sections as ReadonlyArray<string>).includes("runs")) {
+                  if (gateNextRunRead) {
+                    gateNextRunRead = false;
+                    yield* Deferred.succeed(staleProbeEntered, undefined);
+                    yield* Deferred.await(releaseStaleProbe);
+                  } else if (signalRetryInitialRead) {
+                    signalRetryInitialRead = false;
+                    yield* Deferred.succeed(retryInitialReadSeen, undefined);
+                  }
                 }
                 return res;
               })) as ThreadManagement.ThreadManagementService["Service"]["getThreadRecords"],
@@ -1094,6 +1101,7 @@ it.live(
         yield* Effect.gen(function* () {
           const launches = yield* ThreadLaunch.ThreadLaunchService;
           const threads = yield* ThreadManagement.ThreadManagementService;
+          const setupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
           const launched = yield* launches.launch(
             launchInput({
               command: CommandId.make("command:launch:stale-probe:initial"),
@@ -1115,6 +1123,9 @@ it.live(
             commandId: CommandId.make("command:launch:stale-probe:unarchive"),
             threadId: launched.threadId,
           });
+          // Wait for the original background preparation fiber to finish releasing its workspace
+          // hold and reservation before arming the stale probe gate so we never gate cleanup reads.
+          yield* setupTracker.awaitWorkspaceRelease(launched.threadId);
 
           // Start a stale prepareRun probe on the cancelled run and pause it mid-read.
           gateNextRunRead = true;
@@ -1127,7 +1138,9 @@ it.live(
             .pipe(Effect.forkChild);
           yield* Deferred.await(staleProbeEntered);
 
-          // While the stale probe holds the transition lock, start retryPreparation.
+          // While the stale probe holds the transition lock, start retryPreparation and wait until
+          // it completes its initial status read and proceeds to the transition lock.
+          signalRetryInitialRead = true;
           const retryFiber = yield* launches
             .retryPreparation({
               commandId: CommandId.make("command:launch:stale-probe:retry"),
@@ -1135,6 +1148,7 @@ it.live(
               runId,
             })
             .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* Deferred.await(retryInitialReadSeen);
 
           yield* Deferred.succeed(releaseStaleProbe, undefined);
           yield* Fiber.join(staleProbe);
@@ -1160,6 +1174,154 @@ it.live(
               Stream.runDrain,
             );
           assert.isNotNull((yield* threads.getThreadShell(launched.threadId))?.worktreePath);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+);
+
+it.live(
+  "retryPreparation waits for a doomed background reservation spawned after awaitWorkspaceRelease before dispatching retry",
+  () =>
+    withGitRepo("launch-doomed-bg-vs-retry-", ({ repo }) =>
+      Effect.gen(function* () {
+        const probeMessageReadEntered = yield* Deferred.make<void>();
+        const releaseProbeMessageRead = yield* Deferred.make<void>();
+        const retryInitialReadSeen = yield* Deferred.make<void>();
+        const bgCancelledReadEntered = yield* Deferred.make<void>();
+        const releaseBgCancelledExit = yield* Deferred.make<void>();
+        const retrySetupEntered = yield* Deferred.make<void>();
+        const allowRetrySetup = yield* Deferred.make<void>();
+        let gateProbeMessages = false;
+        let signalRetryInitialRead = false;
+        let gateDoomedBgRunRead = false;
+        const fixture = makeLaunchFixture({
+          workspaceRoot: repo,
+          runSetup: () =>
+            Deferred.succeed(retrySetupEntered, undefined).pipe(
+              Effect.andThen(Deferred.await(allowRetrySetup)),
+              Effect.as({ status: "no-script" as const }),
+            ),
+          wrapThreads: (service) => ({
+            ...service,
+            getThreadRecords: ((threadId, sections, opts) =>
+              Effect.gen(function* () {
+                const res = yield* service.getThreadRecords(threadId, sections, opts);
+                const sectionList = sections as ReadonlyArray<string>;
+                if (gateProbeMessages && sectionList.includes("messages")) {
+                  gateProbeMessages = false;
+                  yield* Deferred.succeed(probeMessageReadEntered, undefined);
+                  yield* Deferred.await(releaseProbeMessageRead);
+                } else if (signalRetryInitialRead && sectionList.includes("runs")) {
+                  signalRetryInitialRead = false;
+                  yield* Deferred.succeed(retryInitialReadSeen, undefined);
+                } else if (
+                  gateDoomedBgRunRead &&
+                  sectionList.includes("runs") &&
+                  "runs" in res &&
+                  (res.runs as ReadonlyArray<{ readonly status: string }>)[0]?.status ===
+                    "cancelled"
+                ) {
+                  gateDoomedBgRunRead = false;
+                  yield* Deferred.succeed(bgCancelledReadEntered, undefined);
+                  yield* Deferred.await(releaseBgCancelledExit);
+                }
+                return res;
+              })) as ThreadManagement.ThreadManagementService["Service"]["getThreadRecords"],
+          }),
+        });
+        yield* Effect.gen(function* () {
+          const launches = yield* ThreadLaunch.ThreadLaunchService;
+          const threads = yield* ThreadManagement.ThreadManagementService;
+          const threadId = ThreadId.make("thread:doomed-bg-vs-retry");
+          yield* threads.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("command:doomed-bg:create"),
+            threadId,
+            projectId,
+            title: "Doomed background vs retry",
+            branch: null,
+            worktreePath: null,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            createdBy: "user",
+            creationSource: "web",
+            initialMessage: {
+              messageId: MessageId.make("message:doomed-bg:1"),
+              text: "Unstarted preparing run",
+              attachments: [],
+              workspaceStrategy: { type: "worktree", baseRef: "main" },
+            },
+          });
+          const runId = (yield* threads.getThreadProjection(threadId)).runs[0]!.id;
+
+          // Step 1-2: Probe A acquires transition lock + reservation, reads `preparing`, and pauses
+          // after reading messages (BEFORE `schedulePreparation` creates any workspace hold).
+          gateProbeMessages = true;
+          const probeA = yield* launches
+            .prepareRun({
+              commandId: CommandId.make("command:doomed-bg:probe-a"),
+              threadId,
+              runId,
+            })
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(probeMessageReadEntered);
+
+          // Step 3: Archive and unarchive -> run becomes `cancelled` while A holds no workspace hold.
+          yield* threads.dispatch({
+            type: "thread.archive",
+            commandId: CommandId.make("command:doomed-bg:archive"),
+            threadId,
+          });
+          yield* threads.dispatch({
+            type: "thread.unarchive",
+            commandId: CommandId.make("command:doomed-bg:unarchive"),
+            threadId,
+          });
+
+          // Step 4: Retry B reads `cancelled`, finishes `awaitWorkspaceRelease` immediately, and
+          // blocks waiting on the transition lock held by A.
+          signalRetryInitialRead = true;
+          const retryB = yield* launches
+            .retryPreparation({
+              commandId: CommandId.make("command:doomed-bg:retry-b"),
+              threadId,
+              runId,
+            })
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* Deferred.await(retryInitialReadSeen);
+
+          // Step 5-6: Resume A; A forks a doomed background fiber (holding reservation!) that sees
+          // `cancelled` and pauses BEFORE exiting, while A drops the transition lock so B enters!
+          gateDoomedBgRunRead = true;
+          yield* Deferred.succeed(releaseProbeMessageRead, undefined);
+          yield* Fiber.join(probeA);
+          yield* Deferred.await(bgCancelledReadEntered);
+
+          // Step 7-8: Release A's doomed background fiber. B MUST NOT have swallowed the retry
+          // while A held reservation — once A exits, B re-verifies, dispatches retry, and runs setup!
+          yield* Deferred.succeed(releaseBgCancelledExit, undefined);
+          yield* Fiber.join(retryB);
+          yield* Deferred.await(retrySetupEntered);
+          assert.equal(fixture.setupCalls.length, 1);
+
+          const afterRetrySequence = yield* threads.getThreadEventSequence(threadId);
+          yield* Deferred.succeed(allowRetrySetup, undefined);
+          yield* threads
+            .streamStoredEventsFrom({
+              threadId,
+              afterSequence: afterRetrySequence,
+            })
+            .pipe(
+              Stream.filter(
+                (stored) =>
+                  stored.event.type === "run.updated" && stored.event.payload.status === "starting",
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+            );
+          assert.equal((yield* threads.getThreadProjection(threadId)).runs[0]?.status, "starting");
+          assert.isNotNull((yield* threads.getThreadShell(threadId))?.worktreePath);
         }).pipe(Effect.provide(fixture.layer));
       }),
     ),
