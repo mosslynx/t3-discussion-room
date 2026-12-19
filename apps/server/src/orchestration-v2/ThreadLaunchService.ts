@@ -2119,6 +2119,47 @@ const make = Effect.gen(function* () {
     yield* preparationTransitions.withLock(reservation, prepareRunLocked(input));
   });
 
+  const rejectPreparedRunRetry = Effect.fn("ThreadLaunchService.rejectPreparedRunRetry")(function* (
+    input: ThreadLaunchPreparationInput,
+    reason: string,
+    isStopped: Effect.Effect<boolean>,
+  ) {
+    const rejectedAt = yield* DateTime.now;
+    const receipt = yield* eventSink
+      .commitRejectedCommand({
+        commandId: input.commandId,
+        threadId: input.threadId,
+        commandType: "prepared-run.retry",
+        rejectedAt,
+        error: reason,
+      })
+      .pipe(
+        Effect.mapError(
+          (receiptCause) =>
+            new Orchestrator.OrchestratorDispatchError({
+              commandId: input.commandId,
+              commandType: "prepared-run.retry",
+              cause: receiptCause,
+            }),
+        ),
+      );
+    if (receipt.status === "accepted") {
+      return yield* threads
+        .dispatch({
+          type: "prepared-run.retry",
+          commandId: input.commandId,
+          threadId: input.threadId,
+          runId: input.runId,
+        })
+        .pipe(Effect.provideService(WorktreeSetupTracker.WorkspaceRetryStopped, isStopped));
+    }
+    return yield* new Orchestrator.OrchestratorDispatchError({
+      commandId: input.commandId,
+      commandType: "prepared-run.retry",
+      cause: reason,
+    });
+  }, Effect.uninterruptible);
+
   const retryPreparation: ThreadLaunchService["Service"]["retryPreparation"] = Effect.fn(
     "ThreadLaunchService.retryPreparation",
   )(function* (input) {
@@ -2144,22 +2185,24 @@ const make = Effect.gen(function* () {
           retry.awaitStop,
         );
       // Never dispatch a new `prepared-run.retry` while an active reservation still exists: wait
-      // outside the lock for a doomed terminal reservation to clear, or reject a live preparing
-      // conflict immediately so an intervening `run.interrupt` cannot commit a retry behind it.
+      // outside the lock for a doomed terminal reservation to clear, or persist a rejected receipt
+      // and fail immediately so an intervening `run.interrupt` cannot commit a retry behind it.
       const attempt = yield* preparationTransitions
         .withLock(
           reservation,
           Effect.gen(function* () {
             const activeWaiter = yield* reservationReleaseWaiter(reservation);
             if (activeWaiter !== undefined) {
-              const existingReceipt = yield* receipts
-                .getByCommandId(input.commandId)
-                .pipe(Effect.orElseSucceed(() => Option.none()));
-              if (
-                Option.isSome(existingReceipt) &&
-                existingReceipt.value.status === "accepted" &&
-                existingReceipt.value.commandType === "prepared-run.retry"
-              ) {
+              const existingReceipt = yield* receipts.getByCommandId(input.commandId).pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new Orchestrator.OrchestratorProjectionError({
+                      threadId: input.threadId,
+                      cause,
+                    }),
+                ),
+              );
+              if (Option.isSome(existingReceipt)) {
                 const replayed = yield* threads
                   .dispatch({
                     type: "prepared-run.retry",
@@ -2190,11 +2233,12 @@ const make = Effect.gen(function* () {
               if (status === "interrupted" || status === "cancelled" || status === "failed") {
                 return { _tag: "wait" as const, waiter: activeWaiter };
               }
-              return yield* new Orchestrator.OrchestratorDispatchError({
-                commandId: input.commandId,
-                commandType: "prepared-run.retry",
-                cause: `Run ${input.runId} has no workspace preparation to retry.`,
-              });
+              const replayed = yield* rejectPreparedRunRetry(
+                input,
+                `Run ${input.runId} has no workspace preparation to retry.`,
+                retry.isStopped,
+              );
+              return { _tag: "dispatched" as const, dispatched: replayed };
             }
             const dispatched = yield* threads
               .dispatch({
@@ -2219,11 +2263,11 @@ const make = Effect.gen(function* () {
         retry.awaitStop.pipe(Effect.as("stopped" as const)),
       );
       if (waited === "stopped") {
-        return yield* new Orchestrator.OrchestratorDispatchError({
-          commandId: input.commandId,
-          commandType: "prepared-run.retry",
-          cause: "Workspace preparation retry was stopped.",
-        });
+        return yield* rejectPreparedRunRetry(
+          input,
+          "Workspace preparation retry was stopped.",
+          retry.isStopped,
+        );
       }
     }
   }, Effect.scoped);

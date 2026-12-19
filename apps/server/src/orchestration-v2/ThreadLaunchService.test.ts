@@ -2,6 +2,7 @@ import { assert, it } from "@effect/vitest";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import {
   CommandId,
+  EventId,
   MessageId,
   ProjectId,
   ProviderDriverKind,
@@ -38,6 +39,7 @@ import {
 } from "../workspace/TaskFolders.testkit.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import * as EventSink from "./EventSink.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
@@ -68,6 +70,9 @@ interface LaunchFixtureOptions {
   readonly wrapThreads?: (
     service: ThreadManagement.ThreadManagementService["Service"],
   ) => ThreadManagement.ThreadManagementService["Service"];
+  readonly wrapSetupTracker?: (
+    service: WorktreeSetupTracker.WorktreeSetupTracker["Service"],
+  ) => WorktreeSetupTracker.WorktreeSetupTracker["Service"];
 }
 
 const makeLaunchFixture = (options: LaunchFixtureOptions) => {
@@ -101,6 +106,12 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
       ThreadManagement.ThreadManagementService,
       Effect.map(ThreadManagement.ThreadManagementService, (service) =>
         options.wrapThreads === undefined ? service : options.wrapThreads(service),
+      ),
+    ),
+    Layer.effect(
+      WorktreeSetupTracker.WorktreeSetupTracker,
+      Effect.map(WorktreeSetupTracker.WorktreeSetupTracker, (service) =>
+        options.wrapSetupTracker === undefined ? service : options.wrapSetupTracker(service),
       ),
     ),
     Layer.effect(
@@ -1186,16 +1197,15 @@ it.live(
       Effect.gen(function* () {
         const probeMessageReadEntered = yield* Deferred.make<void>();
         const releaseProbeMessageRead = yield* Deferred.make<void>();
-        const retryInitialReadSeen = yield* Deferred.make<void>();
+        const retryPassedWorkspaceWait = yield* Deferred.make<void>();
         const bgFiberSeqEntered = yield* Deferred.make<void>();
         const releaseBgFiberSeq = yield* Deferred.make<void>();
-        const retryLockCheckSeen = yield* Deferred.make<void>();
+        const retryEnteredReservationWait = yield* Deferred.make<void>();
         const retrySetupEntered = yield* Deferred.make<void>();
         const allowRetrySetup = yield* Deferred.make<void>();
         let gateProbeMessages = false;
-        let signalRetryInitialRead = false;
         let gateBgFiberSeq = false;
-        let signalRetryLockCheck = false;
+        let awaitingReservationWait = false;
         const fixture = makeLaunchFixture({
           workspaceRoot: repo,
           runSetup: () =>
@@ -1203,6 +1213,38 @@ it.live(
               Effect.andThen(Deferred.await(allowRetrySetup)),
               Effect.as({ status: "no-script" as const }),
             ),
+          wrapSetupTracker: (service) => ({
+            ...service,
+            awaitWorkspaceRelease: (threadId) =>
+              service.awaitWorkspaceRelease(threadId).pipe(
+                Effect.tap(() =>
+                  Effect.suspend(() => {
+                    if (awaitingReservationWait) return Effect.void;
+                    awaitingReservationWait = true;
+                    return Deferred.succeed(retryPassedWorkspaceWait, undefined).pipe(
+                      Effect.asVoid,
+                    );
+                  }),
+                ),
+              ),
+            trackWorkspaceRetry: (threadId) =>
+              service.trackWorkspaceRetry(threadId).pipe(
+                Effect.map((retry) => ({
+                  ...retry,
+                  // Armed strictly AFTER B's Step 4 `awaitWorkspaceRelease` finished, so
+                  // subscribing here proves B completed its lock-internal check, exited
+                  // `preparationTransitions`, and entered `Effect.raceFirst(attempt.waiter, retry.awaitStop)`.
+                  awaitStop: Effect.suspend(() => {
+                    if (awaitingReservationWait) {
+                      return Deferred.succeed(retryEnteredReservationWait, undefined).pipe(
+                        Effect.andThen(retry.awaitStop),
+                      );
+                    }
+                    return retry.awaitStop;
+                  }),
+                })),
+              ),
+          }),
           wrapThreads: (service) => ({
             ...service,
             // Only the background preparation fiber calls `getThreadEventSequence`; `retryPreparation`
@@ -1212,7 +1254,6 @@ it.live(
                 const seq = yield* service.getThreadEventSequence(threadId);
                 if (gateBgFiberSeq) {
                   gateBgFiberSeq = false;
-                  signalRetryLockCheck = true;
                   yield* Deferred.succeed(bgFiberSeqEntered, undefined);
                   yield* Deferred.await(releaseBgFiberSeq);
                 }
@@ -1226,14 +1267,6 @@ it.live(
                   gateProbeMessages = false;
                   yield* Deferred.succeed(probeMessageReadEntered, undefined);
                   yield* Deferred.await(releaseProbeMessageRead);
-                } else if (signalRetryInitialRead && sectionList.includes("runs")) {
-                  signalRetryInitialRead = false;
-                  yield* Deferred.succeed(retryInitialReadSeen, undefined);
-                } else if (signalRetryLockCheck && sectionList.includes("runs")) {
-                  // Because A's background fiber is paused inside `getThreadEventSequence`, only
-                  // B's lock-internal status check can reach this read while A holds reservation!
-                  signalRetryLockCheck = false;
-                  yield* Deferred.succeed(retryLockCheckSeen, undefined);
                 }
                 return res;
               })) as ThreadManagement.ThreadManagementService["Service"]["getThreadRecords"],
@@ -1289,9 +1322,8 @@ it.live(
             threadId,
           });
 
-          // Step 4: Retry B reads `cancelled`, finishes `awaitWorkspaceRelease` immediately, and
-          // blocks waiting on the transition lock held by A.
-          signalRetryInitialRead = true;
+          // Step 4: Retry B reads `cancelled`, finishes `awaitWorkspaceRelease` immediately
+          // (`retryPassedWorkspaceWait`), and blocks waiting on the transition lock held by A.
           const retryB = yield* launches
             .retryPreparation({
               commandId: CommandId.make("command:doomed-bg:retry-b"),
@@ -1299,17 +1331,17 @@ it.live(
               runId,
             })
             .pipe(Effect.forkChild({ startImmediately: true }));
-          yield* Deferred.await(retryInitialReadSeen);
+          yield* Deferred.await(retryPassedWorkspaceWait);
 
           // Step 5-6: Resume A; A forks its doomed background fiber (holding reservation!) which
           // pauses exclusively in `getThreadEventSequence`, while A drops the transition lock so
-          // B enters the lock-internal check (`retryLockCheckSeen`), sees `cancelled` + active
-          // reservation, and exits the lock to await reservation release!
+          // B reads `cancelled` + active reservation, exits the transition lock, and ACTUALLY
+          // enters `Effect.raceFirst(Deferred.await(attempt.waiter), retry.awaitStop)`!
           gateBgFiberSeq = true;
           yield* Deferred.succeed(releaseProbeMessageRead, undefined);
           yield* Fiber.join(probeA);
           yield* Deferred.await(bgFiberSeqEntered);
-          yield* Deferred.await(retryLockCheckSeen);
+          yield* Deferred.await(retryEnteredReservationWait);
           assert.isUndefined(retryB.pollUnsafe());
           assert.equal(fixture.setupCalls.length, 0);
 
@@ -1343,12 +1375,14 @@ it.live(
 );
 
 it.live(
-  "retryPreparation rejects a competing retry behind an active preparing reservation even if run.interrupt lands mid-check",
+  "retryPreparation rejects a competing retry behind an active preparing reservation, persists its rejected receipt across stop, and allows a fresh commandId",
   () =>
     withGitRepo("launch-competing-retry-interrupt-", ({ repo }) =>
       Effect.gen(function* () {
-        const setupEntered = yield* Deferred.make<void>();
-        const allowSetup = yield* Deferred.make<void>();
+        let setupCount = 0;
+        const firstSetupEntered = yield* Deferred.make<void>();
+        const retrySetupEntered = yield* Deferred.make<void>();
+        const allowRetrySetup = yield* Deferred.make<void>();
         const lockCheckPaused = yield* Deferred.make<void>();
         const releaseLockCheck = yield* Deferred.make<void>();
         let competingRunReadsRemaining = 0;
@@ -1357,10 +1391,18 @@ it.live(
         const fixture = makeLaunchFixture({
           workspaceRoot: repo,
           runSetup: () =>
-            Deferred.succeed(setupEntered, undefined).pipe(
-              Effect.andThen(Deferred.await(allowSetup)),
-              Effect.as({ status: "no-script" as const }),
-            ),
+            Effect.suspend(() => {
+              setupCount += 1;
+              if (setupCount === 1) {
+                return Deferred.succeed(firstSetupEntered, undefined).pipe(
+                  Effect.andThen(Effect.never),
+                );
+              }
+              return Deferred.succeed(retrySetupEntered, undefined).pipe(
+                Effect.andThen(Deferred.await(allowRetrySetup)),
+                Effect.as({ status: "no-script" as const }),
+              );
+            }),
           wrapThreads: (service) => ({
             ...service,
             getThreadRecords: ((threadId, sections, opts) =>
@@ -1376,7 +1418,7 @@ it.live(
                   competingRunReadsRemaining -= 1;
                   if (competingRunReadsRemaining === 0) {
                     // Pause B's 2nd `runs` read (inside `preparationTransitions`) right after it
-                    // observes `preparing` and before it decides whether to dispatch.
+                    // observes `preparing` and before it decides whether to reject.
                     yield* Deferred.succeed(lockCheckPaused, undefined);
                     yield* Deferred.await(releaseLockCheck);
                   }
@@ -1394,6 +1436,7 @@ it.live(
         yield* Effect.gen(function* () {
           const launches = yield* ThreadLaunch.ThreadLaunchService;
           const threads = yield* ThreadManagement.ThreadManagementService;
+          const setupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
           const launched = yield* launches.launch(
             launchInput({
               command: CommandId.make("command:competing-retry:initial"),
@@ -1403,11 +1446,12 @@ it.live(
             }),
           );
           const runId = launched.projection.runs[0]!.id;
-          yield* Deferred.await(setupEntered);
+          yield* Deferred.await(firstSetupEntered);
 
           // Competing retry B arrives while A's background fiber still holds reservation.
           // Even if an independent `run.interrupt` commits right after B's lock-internal read
-          // observes `preparing`, B MUST reject directly without dispatching behind A!
+          // observes `preparing`, B MUST reject directly without dispatching behind A AND persist
+          // its rejected command receipt!
           competingRunReadsRemaining = 2;
           const retryB = yield* Effect.exit(
             launches.retryPreparation({
@@ -1431,19 +1475,60 @@ it.live(
           assert.isTrue(Exit.isFailure(outcome));
           assert.isFalse(retryBDispatched);
 
-          yield* Deferred.succeed(allowSetup, undefined);
+          // Wait for A's interrupted preparation to finish releasing its workspace + reservation.
+          yield* setupTracker.awaitWorkspaceRelease(launched.threadId);
+
+          // P1-13-01: Resending the SAME previously-rejected commandId after Stop/cleanup MUST
+          // stay rejected with OrchestratorCommandPreviouslyRejectedError and NOT restart setup!
+          const resendError = yield* launches
+            .retryPreparation({
+              commandId: retryBCommandId,
+              threadId: launched.threadId,
+              runId,
+            })
+            .pipe(Effect.flip);
+          assert.equal(resendError._tag, "OrchestratorCommandPreviouslyRejectedError");
+          assert.equal(fixture.setupCalls.length, 1);
+
+          // Contrast: a FRESH commandId succeeds normally and restarts preparation to `starting`!
+          const freshRetryCommandId = CommandId.make("command:competing-retry:retry-fresh");
+          yield* launches.retryPreparation({
+            commandId: freshRetryCommandId,
+            threadId: launched.threadId,
+            runId,
+          });
+          yield* Deferred.await(retrySetupEntered);
+          assert.equal(fixture.setupCalls.length, 2);
+
+          const afterFreshSeq = yield* threads.getThreadEventSequence(launched.threadId);
+          yield* Deferred.succeed(allowRetrySetup, undefined);
+          yield* threads
+            .streamStoredEventsFrom({
+              threadId: launched.threadId,
+              afterSequence: afterFreshSeq,
+            })
+            .pipe(
+              Stream.filter(
+                (stored) =>
+                  stored.event.type === "run.updated" && stored.event.payload.status === "starting",
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+            );
+          assert.isNotNull((yield* threads.getThreadShell(launched.threadId))?.worktreePath);
         }).pipe(Effect.provide(fixture.layer));
       }),
     ),
 );
 
 it.live(
-  "retryPreparation rejects post-release failures promptly without waiting for a long-running async setup script",
+  "retryPreparation rejects post-release provider-start failures promptly while a long-running async setup script remains live",
   () =>
     withGitRepo("launch-async-setup-no-block-", ({ repo }) =>
       Effect.gen(function* () {
         const asyncSetupDone =
           yield* Deferred.make<ProjectSetupScriptRunner.ProjectSetupScriptCompletion>();
+        let asyncSetupInterrupted = false;
         const fixture = makeLaunchFixture({
           workspaceRoot: repo,
           runSetup: (setupInput) =>
@@ -1455,12 +1540,19 @@ it.live(
               scriptCommand: "sleep 999",
               terminalId: "term-async-setup",
               cwd: setupInput.worktreePath,
-              completion: Deferred.await(asyncSetupDone),
+              completion: Deferred.await(asyncSetupDone).pipe(
+                Effect.onInterrupt(() =>
+                  Effect.sync(() => {
+                    asyncSetupInterrupted = true;
+                  }),
+                ),
+              ),
             }),
         });
         yield* Effect.gen(function* () {
           const launches = yield* ThreadLaunch.ThreadLaunchService;
           const threads = yield* ThreadManagement.ThreadManagementService;
+          const eventSink = yield* EventSink.EventSinkV2;
           const launched = yield* launches.launch(
             launchInput({
               command: CommandId.make("command:async-setup:initial"),
@@ -1474,18 +1566,40 @@ it.live(
           // Wait until `prepared-run.release` moves the run to `starting` while `asyncSetupDone`
           // is still unresolved (long-running async setup script still running).
           const settled = yield* preparationSettled(launched.threadId);
-          assert.equal(settled.runs[0]?.status, "starting");
+          const releasedRun = settled.runs[0]!;
+          assert.equal(releasedRun.status, "starting");
 
-          // Interrupt the released run before provider start (`startedAt === null`, preparation
-          // already completed -> Orchestrator rejects retry). retryPreparation MUST reject
-          // immediately rather than blocking on `asyncSetupDone`!
-          yield* threads.dispatch({
-            type: "run.interrupt",
-            commandId: CommandId.make("command:async-setup:interrupt"),
+          // Simulate a post-release provider-start failure (`status: "failed"`, `startedAt: null`,
+          // NO workspace preparation failure turn item — does NOT trigger `interruption` stream).
+          const failedAt = yield* DateTime.now;
+          yield* eventSink.commitCommand({
+            commandId: CommandId.make("command:async-setup:provider-start-fail"),
             threadId: launched.threadId,
-            runId,
-            reason: "Stopped before provider start",
+            commandType: "test.provider-start-failed",
+            acceptedAt: failedAt,
+            events: [
+              {
+                id: EventId.make("event:async-setup:provider-start-fail"),
+                type: "run.updated",
+                threadId: launched.threadId,
+                runId: releasedRun.id,
+                ...(releasedRun.rootNodeId === null ? {} : { nodeId: releasedRun.rootNodeId }),
+                providerInstanceId: releasedRun.providerInstanceId,
+                occurredAt: failedAt,
+                payload: { ...releasedRun, status: "failed", completedAt: failedAt },
+              },
+            ],
+            effects: [],
           });
+          assert.equal(
+            (yield* threads.getThreadProjection(launched.threadId)).runs[0]?.status,
+            "failed",
+          );
+          assert.isFalse(asyncSetupInterrupted);
+
+          // retryPreparation MUST reject immediately while the async setup script is STILL live
+          // and uninterrupted (if reservation had not been released on `prepared-run.release`,
+          // this would time out waiting for `asyncSetupDone`!).
           const retryExit = yield* Effect.exit(
             launches.retryPreparation({
               commandId: CommandId.make("command:async-setup:retry"),
@@ -1495,6 +1609,7 @@ it.live(
           ).pipe(Effect.timeoutOption("2 seconds"));
           assert.isTrue(Option.isSome(retryExit));
           assert.isTrue(Option.isSome(retryExit) && Exit.isFailure(retryExit.value));
+          assert.isFalse(asyncSetupInterrupted);
 
           yield* Deferred.succeed(asyncSetupDone, { exitCode: 0, durationMs: 0 });
         }).pipe(Effect.provide(fixture.layer));
