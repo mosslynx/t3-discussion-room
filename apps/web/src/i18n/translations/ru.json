@@ -25917,7 +25917,7 @@
   "2072aad8e0739b77": "Откройте проект Git хотя бы с одним коммитом.",
   "121f3f16b1984012": "Выберите доступные модели.",
   "80b945047850fa63": "Проверьте имя после @.",
-  "7bfb621dea0d00ce": ["Skill not reported by ", ["members"], " (you can still send)."],
+  "ba6d7cc8910f64bb": ["May not be installed for ", ["members"], " (you can still send)."],
   "3b282a13ddd673f0": "Выберите одного участника",
   "03485526a88e2d7e": "Выберите хотя бы две модели",
   "5a114fc8b0b6ace3": "This provider does not support manual context compaction.",

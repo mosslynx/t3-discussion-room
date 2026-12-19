@@ -24084,7 +24084,7 @@
   "2072aad8e0739b77": "Open a Git project with at least one commit.",
   "121f3f16b1984012": "Choose available models.",
   "80b945047850fa63": "Check the name after @.",
-  "7bfb621dea0d00ce": ["Skill not reported by ", ["members"], " (you can still send)."],
+  "ba6d7cc8910f64bb": ["May not be installed for ", ["members"], " (you can still send)."],
   "3b282a13ddd673f0": "Choose one person",
   "03485526a88e2d7e": "Choose at least two models",
   "5a114fc8b0b6ace3": "This provider does not support manual context compaction.",

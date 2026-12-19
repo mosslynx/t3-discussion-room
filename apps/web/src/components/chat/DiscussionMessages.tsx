@@ -12,10 +12,11 @@ import {
   type EnvironmentId,
   type ModelSelection,
   type ProviderInstanceId,
-  type ThreadId,
+  ThreadId,
   type WorkflowStep,
   type WorkflowRunDetail,
 } from "@t3tools/contracts";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { part, plural, T, useGT, useMessages } from "gt-react";
 import {
@@ -58,6 +59,7 @@ import { cn } from "../../lib/utils";
 import type { AppModelOption } from "../../modelSelection";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
+import { readThreadShell } from "../../state/entities";
 import ChatMarkdown from "../ChatMarkdown";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
@@ -108,6 +110,8 @@ import {
 import type { Audience } from "./DiscussionShare";
 import { SourcePreview } from "./DiscussionShare";
 import { DiscussionTurn } from "./DiscussionTurn";
+import { ExpandedImageDialog } from "./ExpandedImageDialog";
+import { expandedImageKey, type ExpandedImagePreview } from "./ExpandedImagePreview";
 import { useThreadFindHighlights } from "./threadFindHighlights";
 
 export const discussionIcons = {
@@ -454,6 +458,7 @@ function DiscussionImplementationMilestoneStrip({
 
 export function DiscussionMessages({
   environmentId,
+  workspaceRoot,
   data,
   jumpToEnd,
   timeline,
@@ -502,6 +507,7 @@ export function DiscussionMessages({
   onReviewImplementationThread,
 }: {
   environmentId: EnvironmentId;
+  workspaceRoot?: string | null | undefined;
   data: WorkflowRunDetail;
   jumpToEnd: RefObject<(() => void) | null>;
   timeline: DiscussionTimeline;
@@ -582,6 +588,21 @@ export function DiscussionMessages({
   );
   const [lastRevealedKey, setLastRevealedKey] = useState<string | null>(null);
   const [lastHandledJumpId, setLastHandledJumpId] = useState<number | null>(null);
+  const [expandedImage, setExpandedImage] = useState<ExpandedImagePreview | null>(null);
+  const markdownPropsForStep = (step: WorkflowStep) => {
+    const stepEnvId = discussionStepEnvironmentId(step.environmentId, environmentId);
+    const threadRef = step.threadId
+      ? scopeThreadRef(stepEnvId, ThreadId.make(step.threadId))
+      : undefined;
+    const stepCwd =
+      (threadRef ? readThreadShell(threadRef)?.worktreePath : null) ?? workspaceRoot ?? undefined;
+    return {
+      environmentId: stepEnvId,
+      threadRef,
+      cwd: stepCwd,
+      onImageExpand: setExpandedImage,
+    };
+  };
   const follow = useRef(true);
   const lastTop = useRef(0);
   const lastScrolledFindKey = useRef<string | null>(null);
@@ -1388,11 +1409,7 @@ export function DiscussionMessages({
                                         >
                                           <ChatMarkdown
                                             text={step.result}
-                                            cwd={undefined}
-                                            environmentId={discussionStepEnvironmentId(
-                                              step.environmentId,
-                                              environmentId,
-                                            )}
+                                            {...markdownPropsForStep(step)}
                                             className="text-sm leading-relaxed text-foreground/85"
                                           />
                                         </div>
@@ -2007,11 +2024,7 @@ export function DiscussionMessages({
                                 >
                                   <ChatMarkdown
                                     text={step.result}
-                                    cwd={undefined}
-                                    environmentId={discussionStepEnvironmentId(
-                                      step.environmentId,
-                                      environmentId,
-                                    )}
+                                    {...markdownPropsForStep(step)}
                                     className="text-sm leading-relaxed"
                                   />
                                 </div>
@@ -2080,11 +2093,7 @@ export function DiscussionMessages({
                                     >
                                       <ChatMarkdown
                                         text={step.result}
-                                        cwd={undefined}
-                                        environmentId={discussionStepEnvironmentId(
-                                          step.environmentId,
-                                          environmentId,
-                                        )}
+                                        {...markdownPropsForStep(step)}
                                         className="pt-1 text-sm leading-relaxed"
                                       />
                                     </div>
@@ -2099,11 +2108,7 @@ export function DiscussionMessages({
                                 >
                                   <ChatMarkdown
                                     text={step.result}
-                                    cwd={undefined}
-                                    environmentId={discussionStepEnvironmentId(
-                                      step.environmentId,
-                                      environmentId,
-                                    )}
+                                    {...markdownPropsForStep(step)}
                                     className="text-sm leading-relaxed"
                                   />
                                 </div>
@@ -2734,6 +2739,13 @@ export function DiscussionMessages({
             bottom={8}
             summary={scrollToEndSummary}
             onScrollToEnd={() => scrollToEnd(true)}
+          />
+        ) : null}
+        {expandedImage ? (
+          <ExpandedImageDialog
+            key={expandedImageKey(expandedImage)}
+            preview={expandedImage}
+            onClose={() => setExpandedImage(null)}
           />
         ) : null}
       </div>

@@ -690,10 +690,12 @@ export function DiscussionComposer({
         .filter((instanceId): instanceId is ProviderInstanceId => instanceId !== undefined),
     ),
   ];
-  const skillLists = members.map(({ instanceId }) => {
-    const provider = entries.find((item) => item.instanceId === instanceId);
-    return provider ? resolveProviderSkillsForCwd(provider.snapshot, gitCwd) : [];
-  });
+  const memberProviders = members.map(({ instanceId }) =>
+    entries.find((item) => item.instanceId === instanceId),
+  );
+  const skillLists = memberProviders.map((provider) =>
+    provider ? resolveProviderSkillsForCwd(provider.snapshot, gitCwd) : [],
+  );
   const skills = dedupeProviderSkillsByName(skillLists.flat());
   const mentionedSkills = new Set(
     discussionMentionedSkills(question, skills).map(({ name }) => name),
@@ -702,7 +704,16 @@ export function DiscussionComposer({
     .filter((skill) => mentionedSkills.has(skill.name))
     .flatMap((skill) =>
       recipients
-        .filter((i) => !skillLists[i]?.some((s) => s.name === skill.name))
+        .filter((i) => {
+          // Generic ACP registry agents don't scan local skill folders, so an empty list is unknown rather than missing.
+          if (
+            memberProviders[i]?.snapshot.driver === "acpRegistry" &&
+            (skillLists[i]?.length ?? 0) === 0
+          ) {
+            return false;
+          }
+          return !skillLists[i]?.some((s) => s.name === skill.name);
+        })
         .map((i) => `${members[i]?.name} · ${skill.name}`),
     );
   const fallbackActiveIndex = activeEligible[0] ?? activeMemberIndices[0] ?? 0;
@@ -1106,7 +1117,7 @@ export function DiscussionComposer({
   const invalidMentionError = mentioned === null ? gt`Check the name after @.` : null;
   const skillNotice =
     unsupported.length > 0 && effectiveResponse !== "share"
-      ? gt`Skill not reported by ${{ members: unsupported.join(", ") }} (you can still send).`
+      ? gt`May not be installed for ${{ members: unsupported.join(", ") }} (you can still send).`
       : null;
   const blocked = recipients.some((i) => !activeEligible.includes(i))
     ? gt`Choose speakers within the audience.`
@@ -2375,6 +2386,7 @@ export function DiscussionComposer({
       {data ? (
         <DiscussionMessages
           environmentId={environmentId}
+          workspaceRoot={gitCwd}
           jumpToEnd={jumpToEnd}
           data={data}
           timeline={scopedTimeline}

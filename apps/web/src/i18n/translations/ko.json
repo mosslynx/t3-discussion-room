@@ -23165,7 +23165,7 @@
   "2072aad8e0739b77": "커밋이 하나 이상 있는 Git 프로젝트를 여세요.",
   "121f3f16b1984012": "사용 가능한 모델을 선택하세요.",
   "80b945047850fa63": "@ 뒤의 이름을 확인하세요.",
-  "7bfb621dea0d00ce": ["Skill not reported by ", ["members"], " (you can still send)."],
+  "ba6d7cc8910f64bb": ["May not be installed for ", ["members"], " (you can still send)."],
   "3b282a13ddd673f0": "한 명을 선택하세요",
   "03485526a88e2d7e": "모델을 두 개 이상 선택하세요",
   "5a114fc8b0b6ace3": "This provider does not support manual context compaction.",
