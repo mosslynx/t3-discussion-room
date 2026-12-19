@@ -381,9 +381,9 @@ const make = Effect.gen(function* () {
       ? git.currentBranch(workspaceRoot).pipe(Effect.orElseSucceed(() => null))
       : Effect.succeed(strategy.branch ?? null);
   const preparationScope = yield* Scope.make("sequential");
-  const scheduledLaunches = yield* Ref.make<ReadonlyMap<string, Deferred.Deferred<void>>>(
-    new Map(),
-  );
+  const scheduledLaunches = yield* Ref.make<
+    ReadonlyMap<string, { readonly token: symbol; readonly released: Deferred.Deferred<void> }>
+  >(new Map());
   const preparationTransitions = yield* KeyedLock.make<string>();
   yield* Effect.addFinalizer(() => Scope.close(preparationScope, Exit.void));
 
@@ -713,6 +713,7 @@ const make = Effect.gen(function* () {
     threadId: ThreadId,
     runId: RunId | null,
     releaseWorkspace: Effect.Effect<void>,
+    releaseReservation: Effect.Effect<void>,
   ) {
     const project = yield* projects.getById(input.projectId).pipe(
       Effect.mapError(mapError(input, "resolve-project", threadId)),
@@ -1319,6 +1320,9 @@ const make = Effect.gen(function* () {
         }
         workspaceReleased = true;
         yield* releaseWorkspace;
+        // Release the preparation reservation once the run is no longer preparing so a long-running
+        // async setup script never blocks subsequent retry validation on a post-release failure.
+        yield* releaseReservation;
       }).pipe(Effect.uninterruptible);
       yield* setupTracker.stageStatus(threadId, "agent", "done");
       yield* awaitAsyncSetup;
@@ -1509,23 +1513,24 @@ const make = Effect.gen(function* () {
 
   const reservePreparation = (reservation: string) =>
     Deferred.make<void>().pipe(
-      Effect.flatMap((released) =>
-        Ref.modify(scheduledLaunches, (scheduled) => {
-          if (scheduled.has(reservation)) return [false, scheduled] as const;
+      Effect.flatMap((released) => {
+        const token = Symbol(reservation);
+        return Ref.modify(scheduledLaunches, (scheduled) => {
+          if (scheduled.has(reservation)) return [null, scheduled] as const;
           const next = new Map(scheduled);
-          next.set(reservation, released);
-          return [true, next] as const;
-        }),
-      ),
+          next.set(reservation, { token, released });
+          return [token, next] as const;
+        });
+      }),
     );
 
-  const releasePreparation = (reservation: string) =>
+  const releasePreparation = (reservation: string, token: symbol) =>
     Ref.modify(scheduledLaunches, (scheduled) => {
-      const released = scheduled.get(reservation);
-      if (released === undefined) return [undefined, scheduled] as const;
+      const current = scheduled.get(reservation);
+      if (current === undefined || current.token !== token) return [undefined, scheduled] as const;
       const next = new Map(scheduled);
       next.delete(reservation);
-      return [released, next] as const;
+      return [current.released, next] as const;
     }).pipe(
       Effect.flatMap((released) =>
         released === undefined
@@ -1535,19 +1540,23 @@ const make = Effect.gen(function* () {
     );
 
   const reservationReleaseWaiter = (reservation: string) =>
-    Ref.get(scheduledLaunches).pipe(Effect.map((scheduled) => scheduled.get(reservation)));
+    Ref.get(scheduledLaunches).pipe(
+      Effect.map((scheduled) => scheduled.get(reservation)?.released),
+    );
 
   const schedulePreparation = Effect.fn("ThreadLaunchService.schedulePreparation")(function* (
     input: PreparationInput,
     threadId: ThreadId,
     runId: RunId | null,
-    reservation: string = preparationReservationKey(threadId, runId, input.commandId),
+    reservation: string,
+    token: symbol,
   ) {
     // Hold before forking, and bind reservation/hold cleanup to a child scope registered before
     // `forkIn`: normal exit closes it immediately, while pre-closed or early-shutdown scopes
     // still release even if the forked fiber is interrupted before its first instruction.
     const holdsWorkspace =
       input.workspaceStrategy.type === "worktree" || input.reusedWorktree !== undefined;
+    const releaseReservation = releasePreparation(reservation, token);
     yield* Effect.uninterruptible(
       Effect.gen(function* () {
         const releaseWorkspace = holdsWorkspace
@@ -1556,10 +1565,16 @@ const make = Effect.gen(function* () {
         const cleanupScope = yield* Scope.fork(preparationScope);
         yield* Scope.addFinalizer(
           cleanupScope,
-          Effect.andThen(releasePreparation(reservation), releaseWorkspace),
+          Effect.andThen(releaseReservation, releaseWorkspace),
         );
         const preparation = Effect.gen(function* () {
-          const prepare = prepareInBackground(input, threadId, runId, releaseWorkspace);
+          const prepare = prepareInBackground(
+            input,
+            threadId,
+            runId,
+            releaseWorkspace,
+            releaseReservation,
+          );
           if (
             runId === null ||
             (input.workspaceStrategy.type !== "worktree" && input.reusedWorktree === undefined)
@@ -1904,7 +1919,8 @@ const make = Effect.gen(function* () {
             reservation,
             Effect.uninterruptibleMask((restore) =>
               Effect.gen(function* () {
-                if (!(yield* reservePreparation(reservation))) return;
+                const token = yield* reservePreparation(reservation);
+                if (token === null) return;
                 let handedOff = false;
                 yield* Effect.gen(function* () {
                   const prepared = yield* restore(
@@ -1997,12 +2013,12 @@ const make = Effect.gen(function* () {
                     }),
                   );
                   if (prepared === undefined) return;
-                  yield* schedulePreparation(prepared, threadId, runId, reservation);
+                  yield* schedulePreparation(prepared, threadId, runId, reservation, token);
                   handedOff = true;
                 }).pipe(
                   Effect.ensuring(
                     Effect.suspend(() =>
-                      handedOff ? Effect.void : releasePreparation(reservation),
+                      handedOff ? Effect.void : releasePreparation(reservation, token),
                     ),
                   ),
                 );
@@ -2038,7 +2054,8 @@ const make = Effect.gen(function* () {
         // Reserve ownership uninterruptibly BEFORE registering reads/ensuring so a duplicate probe
         // never reads or fails an active preparation, and reservation cannot leak on interrupt.
         const reservation = preparationReservationKey(input.threadId, input.runId, input.commandId);
-        if (!(yield* reservePreparation(reservation))) return;
+        const token = yield* reservePreparation(reservation);
+        if (token === null) return;
         let handedOff = false;
         yield* Effect.gen(function* () {
           const loaded = yield* restore(
@@ -2082,11 +2099,14 @@ const make = Effect.gen(function* () {
             workspacePreparation,
             messages,
             reservation,
+            token,
           );
           handedOff = true;
         }).pipe(
           Effect.ensuring(
-            Effect.suspend(() => (handedOff ? Effect.void : releasePreparation(reservation))),
+            Effect.suspend(() =>
+              handedOff ? Effect.void : releasePreparation(reservation, token),
+            ),
           ),
         );
       }),
@@ -2123,15 +2143,38 @@ const make = Effect.gen(function* () {
           setupTracker.awaitWorkspaceRelease(input.threadId),
           retry.awaitStop,
         );
-      // Re-verify reservation ownership inside the transition lock: if a stale probe spawned a
-      // doomed background fiber for this still-terminal run after `awaitWorkspaceRelease`, release
-      // the lock, wait for that exact reservation to clear, and re-verify before dispatching retry.
+      // Never dispatch a new `prepared-run.retry` while an active reservation still exists: wait
+      // outside the lock for a doomed terminal reservation to clear, or reject a live preparing
+      // conflict immediately so an intervening `run.interrupt` cannot commit a retry behind it.
       const attempt = yield* preparationTransitions
         .withLock(
           reservation,
           Effect.gen(function* () {
             const activeWaiter = yield* reservationReleaseWaiter(reservation);
             if (activeWaiter !== undefined) {
+              const existingReceipt = yield* receipts
+                .getByCommandId(input.commandId)
+                .pipe(Effect.orElseSucceed(() => Option.none()));
+              if (
+                Option.isSome(existingReceipt) &&
+                existingReceipt.value.status === "accepted" &&
+                existingReceipt.value.commandType === "prepared-run.retry"
+              ) {
+                const replayed = yield* threads
+                  .dispatch({
+                    type: "prepared-run.retry",
+                    commandId: input.commandId,
+                    threadId: input.threadId,
+                    runId: input.runId,
+                  })
+                  .pipe(
+                    Effect.provideService(
+                      WorktreeSetupTracker.WorkspaceRetryStopped,
+                      retry.isStopped,
+                    ),
+                  );
+                return { _tag: "dispatched" as const, dispatched: replayed };
+              }
               const current = yield* threads
                 .getThreadRecords(input.threadId, ["runs"], { runIds: [input.runId] })
                 .pipe(
@@ -2147,6 +2190,11 @@ const make = Effect.gen(function* () {
               if (status === "interrupted" || status === "cancelled" || status === "failed") {
                 return { _tag: "wait" as const, waiter: activeWaiter };
               }
+              return yield* new Orchestrator.OrchestratorDispatchError({
+                commandId: input.commandId,
+                commandType: "prepared-run.retry",
+                cause: `Run ${input.runId} has no workspace preparation to retry.`,
+              });
             }
             const dispatched = yield* threads
               .dispatch({
@@ -2171,14 +2219,11 @@ const make = Effect.gen(function* () {
         retry.awaitStop.pipe(Effect.as("stopped" as const)),
       );
       if (waited === "stopped") {
-        return yield* threads
-          .dispatch({
-            type: "prepared-run.retry",
-            commandId: input.commandId,
-            threadId: input.threadId,
-            runId: input.runId,
-          })
-          .pipe(Effect.provideService(WorktreeSetupTracker.WorkspaceRetryStopped, retry.isStopped));
+        return yield* new Orchestrator.OrchestratorDispatchError({
+          commandId: input.commandId,
+          commandType: "prepared-run.retry",
+          cause: "Workspace preparation retry was stopped.",
+        });
       }
     }
   }, Effect.scoped);
@@ -2190,6 +2235,7 @@ const make = Effect.gen(function* () {
     workspacePreparation: ThreadLaunchWorkspaceStrategy,
     messages: OrchestrationV2ThreadProjection["messages"],
     reservation: string,
+    token: symbol,
   ) {
     const message = messages.find((candidate) => candidate.id === run.userMessageId);
     const reuse =
@@ -2230,6 +2276,7 @@ const make = Effect.gen(function* () {
       input.threadId,
       run.id,
       reservation,
+      token,
     );
   });
 
