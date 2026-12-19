@@ -3295,3 +3295,573 @@ it.effect(
       expect(linkCalls).toBe(2);
     }).pipe(Effect.provide(layerNode)),
 );
+
+it.effect(
+  "allows stopped or retried public turns in pure-public fork lineage while keeping non-public and unknown failed runs fail-closed",
+  () =>
+    Effect.gen(function* () {
+      const digest = yield* Digest.Digest.pipe(Effect.provide(NodeCrypto.layer));
+      const runId = "disc-stopped-and-retried-public";
+      const stepMessageId = (stepName: string, round: number) =>
+        digest
+          .digest(Digest.sha256, new TextEncoder().encode(`${runId}/${stepName}/${round}`))
+          .pipe(
+            Effect.map((bytes) => MessageId.make(`workflow:${Buffer.from(bytes).toString("hex")}`)),
+          );
+
+      const project: Project = {
+        id: PROJ_A,
+        title: "Repo",
+        workspaceRoot: "/tmp/repo",
+        defaultModelSelection: null,
+        scripts: [],
+        createdAt: "2026-06-01T00:00:00.000Z",
+        updatedAt: "2026-06-01T00:00:00.000Z",
+        deletedAt: null,
+      };
+      const baseDiscussion = {
+        mode: "chat" as const,
+        baseRef: "main",
+        question: "Initial discussion question",
+        project: PROJ_A,
+        participants: [
+          { name: "Antigravity", model: "gemini-neon", instanceId: PROVIDER_A },
+          { name: "Codex", model: "gpt-5.4", instanceId: PROVIDER_B },
+          { name: "PrivateFail", model: "claude-sonnet-4", instanceId: PROVIDER_A },
+          { name: "UnknownFail", model: "claude-sonnet-4", instanceId: PROVIDER_B },
+        ],
+        chat: {
+          visibility: "public" as const,
+          recipients: [0, 1, 2, 3],
+          automatic: false,
+          quotes: [],
+        },
+      };
+
+      const tStoppedPublic = ThreadId.make("thread-stopped-public");
+      const tRetriedPublic = ThreadId.make("thread-retried-public");
+      const tPrivateFailed = ThreadId.make("thread-private-failed");
+      const tUnknownFailed = ThreadId.make("thread-unknown-failed");
+
+      const rStop1 = RunId.make("run-stop-1");
+      const rStop2Interrupted = RunId.make("run-stop-2-interrupted");
+      const rStop3 = RunId.make("run-stop-3");
+
+      const rRetry1Failed = RunId.make("run-retry-1-failed");
+      const rRetry2Completed = RunId.make("run-retry-2-completed");
+
+      const rPriv1 = RunId.make("run-priv-1");
+      const rPriv2Failed = RunId.make("run-priv-2-failed");
+      const rPriv3 = RunId.make("run-priv-3");
+
+      const rUnk1 = RunId.make("run-unk-1");
+      const rUnk2ManualFailed = RunId.make("run-unk-2-manual-failed");
+      const rUnk3 = RunId.make("run-unk-3");
+
+      const retryRound0MsgId = yield* stepMessageId("reply-1-0-1", 0);
+      const retryRound1MsgId = yield* stepMessageId("reply-1-0-1", 1);
+
+      const threadsById = new Map<ThreadId, OrchestrationV2ThreadShell>([
+        [
+          tStoppedPublic,
+          makeThreadShell({
+            id: tStoppedPublic,
+            projectId: PROJ_A,
+            workflowRun: {
+              environmentId: ENV_ID,
+              runId,
+              workflow: DISCUSSION_WORKFLOW,
+              step: "reply-1-0-0",
+              discussion: true,
+            },
+          }),
+        ],
+        [
+          tRetriedPublic,
+          makeThreadShell({
+            id: tRetriedPublic,
+            projectId: PROJ_A,
+            workflowRun: {
+              environmentId: ENV_ID,
+              runId,
+              workflow: DISCUSSION_WORKFLOW,
+              step: "reply-1-0-1",
+              discussion: true,
+            },
+          }),
+        ],
+        [
+          tPrivateFailed,
+          makeThreadShell({
+            id: tPrivateFailed,
+            projectId: PROJ_A,
+            workflowRun: {
+              environmentId: ENV_ID,
+              runId,
+              workflow: DISCUSSION_WORKFLOW,
+              step: "reply-1-0-2",
+              discussion: true,
+            },
+          }),
+        ],
+        [
+          tUnknownFailed,
+          makeThreadShell({
+            id: tUnknownFailed,
+            projectId: PROJ_A,
+            workflowRun: {
+              environmentId: ENV_ID,
+              runId,
+              workflow: DISCUSSION_WORKFLOW,
+              step: "reply-1-0-3",
+              discussion: true,
+            },
+          }),
+        ],
+      ]);
+
+      const runsByThread = new Map<
+        ThreadId,
+        Array<{
+          readonly id: RunId;
+          readonly ordinal: number;
+          readonly status: "completed" | "preparing" | "failed" | "interrupted";
+          readonly startedAt: DateTime.Utc | null;
+          readonly completedAt: DateTime.Utc | null;
+          readonly userMessageId: MessageId;
+          readonly contextHandoffId: string | null;
+        }>
+      >([
+        [
+          tStoppedPublic,
+          [
+            {
+              id: rStop1,
+              ordinal: 1,
+              status: "completed",
+              startedAt: NOW,
+              completedAt: NOW,
+              userMessageId: MessageId.make("m-stop-1"),
+              contextHandoffId: null,
+            },
+            {
+              id: rStop2Interrupted,
+              ordinal: 2,
+              status: "interrupted",
+              startedAt: NOW,
+              completedAt: NOW,
+              userMessageId: MessageId.make("m-stop-2"),
+              contextHandoffId: null,
+            },
+            {
+              id: rStop3,
+              ordinal: 3,
+              status: "completed",
+              startedAt: NOW,
+              completedAt: NOW,
+              userMessageId: MessageId.make("m-stop-3"),
+              contextHandoffId: null,
+            },
+          ],
+        ],
+        [
+          tRetriedPublic,
+          [
+            {
+              id: rRetry1Failed,
+              ordinal: 1,
+              status: "failed",
+              startedAt: NOW,
+              completedAt: NOW,
+              userMessageId: retryRound0MsgId,
+              contextHandoffId: null,
+            },
+            {
+              id: rRetry2Completed,
+              ordinal: 2,
+              status: "completed",
+              startedAt: NOW,
+              completedAt: NOW,
+              userMessageId: retryRound1MsgId,
+              contextHandoffId: null,
+            },
+          ],
+        ],
+        [
+          tPrivateFailed,
+          [
+            {
+              id: rPriv1,
+              ordinal: 1,
+              status: "completed",
+              startedAt: NOW,
+              completedAt: NOW,
+              userMessageId: MessageId.make("m-priv-1"),
+              contextHandoffId: null,
+            },
+            {
+              id: rPriv2Failed,
+              ordinal: 2,
+              status: "interrupted",
+              startedAt: NOW,
+              completedAt: NOW,
+              userMessageId: MessageId.make("m-priv-2"),
+              contextHandoffId: null,
+            },
+            {
+              id: rPriv3,
+              ordinal: 3,
+              status: "completed",
+              startedAt: NOW,
+              completedAt: NOW,
+              userMessageId: MessageId.make("m-priv-3"),
+              contextHandoffId: null,
+            },
+          ],
+        ],
+        [
+          tUnknownFailed,
+          [
+            {
+              id: rUnk1,
+              ordinal: 1,
+              status: "completed",
+              startedAt: NOW,
+              completedAt: NOW,
+              userMessageId: MessageId.make("m-unk-1"),
+              contextHandoffId: null,
+            },
+            {
+              id: rUnk2ManualFailed,
+              ordinal: 2,
+              status: "failed",
+              startedAt: NOW,
+              completedAt: NOW,
+              userMessageId: MessageId.make("manual-untracked-message"),
+              contextHandoffId: null,
+            },
+            {
+              id: rUnk3,
+              ordinal: 3,
+              status: "completed",
+              startedAt: NOW,
+              completedAt: NOW,
+              userMessageId: MessageId.make("m-unk-3"),
+              contextHandoffId: null,
+            },
+          ],
+        ],
+      ]);
+
+      const handoffsByThread = new Map<ThreadId, Array<unknown>>();
+      const launchLog: Array<{
+        readonly threadId: ThreadId;
+        readonly sourceRunId: RunId | null;
+        readonly usedFork: boolean;
+        readonly hasPortable: boolean;
+      }> = [];
+      const idempotencyMap = new Map<string, string>();
+      const idempotencyStore = {
+        read: (key: string) => Effect.sync(() => idempotencyMap.get(key)),
+        write: (key: string, value: string) =>
+          Effect.sync(() => {
+            idempotencyMap.set(key, value);
+          }),
+        delete: (key: string) =>
+          Effect.sync(() => {
+            idempotencyMap.delete(key);
+          }),
+      };
+
+      const servicesLayer = Layer.mergeAll(
+        Layer.succeed(
+          ProjectService.ProjectService,
+          ProjectService.ProjectService.of({
+            getById: (id: ProjectId) =>
+              Effect.succeed(id === PROJ_A ? Option.some(project) : Option.none()),
+            getByWorkspaceRoot: () => Effect.succeedSome(project),
+          } as unknown as ProjectService.ProjectService["Service"]),
+        ),
+        Layer.succeed(
+          ServerEnvironment.ServerEnvironment,
+          ServerEnvironment.ServerEnvironment.of({
+            getEnvironmentId: Effect.succeed(ENV_ID),
+          } as unknown as ServerEnvironment.ServerEnvironment["Service"]),
+        ),
+        Layer.succeed(
+          ThreadManagement.ThreadManagementService,
+          ThreadManagement.ThreadManagementService.of({
+            getThreadShell: (id: ThreadId) => Effect.succeed(threadsById.get(id) ?? null),
+            getThreadRecords: (id: ThreadId) =>
+              Effect.succeed({
+                thread: threadsById.get(id)!,
+                runs: runsByThread.get(id) ?? [],
+                messages: [],
+                contextTransfers: [],
+                contextHandoffs: handoffsByThread.get(id) ?? [],
+              }),
+          } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+        ),
+        Layer.succeed(
+          ThreadLaunch.ThreadLaunchService,
+          ThreadLaunch.ThreadLaunchService.of({
+            checkWorktreeBase: () => Effect.void,
+            retryPreparation: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
+            prepareRun: () => Effect.void,
+            launch: (launchInput: ThreadLaunch.ThreadLaunchInput) =>
+              Effect.gen(function* () {
+                const portable = yield* DiscussionPublicPortableContext;
+                const threadId = launchInput.threadId!;
+                const fork = launchInput.discussionFork;
+                launchLog.push({
+                  threadId,
+                  sourceRunId: fork?.sourcePoint.type === "run" ? fork.sourcePoint.runId : null,
+                  usedFork: fork !== undefined,
+                  hasPortable: portable !== undefined,
+                });
+                threadsById.set(
+                  threadId,
+                  makeThreadShell({ id: threadId, projectId: PROJ_A, title: launchInput.title }),
+                );
+                if (portable !== undefined) {
+                  handoffsByThread.set(threadId, [{ id: `handoff-${threadId}` }]);
+                }
+                runsByThread.set(threadId, [
+                  {
+                    id: RunId.make(`run-${threadId}`),
+                    ordinal: 1,
+                    status: "preparing",
+                    startedAt: null,
+                    completedAt: null,
+                    userMessageId: launchInput.initialMessage!.messageId!,
+                    contextHandoffId: portable === undefined ? null : `handoff-${threadId}`,
+                  },
+                ]);
+                return {
+                  threadId,
+                  resumed: false,
+                  projection: {
+                    thread: threadsById.get(threadId)!,
+                    runs: runsByThread.get(threadId)!,
+                    contextTransfers: fork
+                      ? [
+                          {
+                            id: `transfer-${threadId}`,
+                            type: "fork",
+                            sourceThreadId: fork.sourceThreadId,
+                            targetThreadId: threadId,
+                            status: "resolved_native",
+                            resolution: { strategy: "native_fork" },
+                          },
+                        ]
+                      : [],
+                    contextHandoffs: handoffsByThread.get(threadId) ?? [],
+                  } as unknown as OrchestrationV2ThreadProjection,
+                };
+              }),
+          } as unknown as ThreadLaunch.ThreadLaunchService["Service"]),
+        ),
+      );
+
+      const makeMessageStep = (
+        turn: number,
+        visibility: "public" | "single",
+        recipients: ReadonlyArray<number>,
+        question: string,
+      ) => ({
+        run_id: runId,
+        name: `message-${turn}`,
+        kind: "wait" as const,
+        status: "completed" as const,
+        attempts: 1,
+        detail: null,
+        thread_id: null,
+        environment_id: null,
+        turn_id: null,
+        result_json: JSON.stringify({
+          visibility,
+          recipients,
+          automatic: false,
+          quotes: [],
+          question,
+          models: baseDiscussion.participants.map(({ model }) => ({ model })),
+        }),
+        said: null,
+        ahead: null,
+        started_at: "2026-06-01T00:00:00.000Z",
+        ended_at: "2026-06-01T00:00:01.000Z",
+      });
+      const makeReplyStep = (
+        name: string,
+        status: "completed" | "failed",
+        threadId: ThreadId,
+        turnId: RunId,
+        attempts = 1,
+        result: string | null = "Public reply",
+      ) => ({
+        run_id: runId,
+        name,
+        kind: "agent" as const,
+        status,
+        attempts,
+        detail: status === "failed" ? "Discussion turn stopped." : null,
+        thread_id: threadId,
+        environment_id: null,
+        turn_id: turnId,
+        result_json: result === null ? null : JSON.stringify(result),
+        said: null,
+        ahead: null,
+        started_at: "2026-06-01T00:00:01.000Z",
+        ended_at: "2026-06-01T00:00:02.000Z",
+      });
+
+      const steps = [
+        makeMessageStep(1, "public", [0, 1, 2, 3], "Public round 1"),
+        makeReplyStep("reply-1-0-0", "completed", tStoppedPublic, rStop1),
+        makeReplyStep("reply-1-0-1", "completed", tRetriedPublic, rRetry2Completed, 2),
+        makeReplyStep("reply-1-0-2", "completed", tPrivateFailed, rPriv1),
+        makeReplyStep("reply-1-0-3", "completed", tUnknownFailed, rUnk1),
+
+        makeMessageStep(2, "public", [0, 1, 2, 3], "Public round 2 (manually stopped)"),
+        makeReplyStep("reply-2-0-0", "failed", tStoppedPublic, rStop2Interrupted, 1, null),
+        makeReplyStep("reply-2-0-3", "completed", tUnknownFailed, rUnk3),
+
+        makeMessageStep(3, "single", [2], "Private DM round 3 (stopped)"),
+        makeReplyStep("reply-3-0-2", "failed", tPrivateFailed, rPriv2Failed, 1, null),
+
+        makeMessageStep(4, "public", [0, 1, 2, 3], "Public round 4"),
+        makeReplyStep("reply-4-0-0", "completed", tStoppedPublic, rStop3),
+        makeReplyStep("reply-4-0-2", "completed", tPrivateFailed, rPriv3),
+      ];
+
+      // 1. Stopped public turn (status: "failed" + interrupted run) followed by a later completed
+      // public turn -> passes pure-public verification and takes native_fork at rStop3.
+      const stoppedPublicRes = yield* launchDiscussionImplementation({
+        input: {
+          idempotencyKey: "stopped-public-through-4",
+          runId,
+          turn: 4,
+          titleSeed: "Implement after stopped public turn",
+          text: "Ship it",
+          modelSelection: { instanceId: PROVIDER_A, model: "gemini-neon" },
+          runtimeMode: "full-access",
+          workspace: "root",
+          member: 0,
+          inheritMemberMemory: true,
+        },
+        discussion: baseDiscussion,
+        discussionTitle: "Public discussion",
+        steps,
+        idempotencyStore,
+        linkImplementation: () => Effect.void,
+      }).pipe(Effect.provide(servicesLayer), Effect.provideService(Digest.Digest, digest));
+      expect(stoppedPublicRes.inheritanceMode).toBe("native_fork");
+      expect(launchLog.at(-1)).toMatchObject({
+        usedFork: true,
+        hasPortable: false,
+        sourceRunId: rStop3,
+      });
+
+      // 2. Launching at the stopped turn itself still picks ONLY the last completed turn (rStop1),
+      // never the failed/interrupted step as the fork cut point.
+      const stoppedAtTurn2Res = yield* launchDiscussionImplementation({
+        input: {
+          idempotencyKey: "stopped-public-through-2",
+          runId,
+          turn: 2,
+          titleSeed: "Implement at stopped turn 2",
+          text: "Ship it",
+          modelSelection: { instanceId: PROVIDER_A, model: "gemini-neon" },
+          runtimeMode: "full-access",
+          workspace: "root",
+          member: 0,
+          inheritMemberMemory: true,
+        },
+        discussion: baseDiscussion,
+        discussionTitle: "Public discussion",
+        steps,
+        idempotencyStore,
+        linkImplementation: () => Effect.void,
+      }).pipe(Effect.provide(servicesLayer), Effect.provideService(Digest.Digest, digest));
+      expect(stoppedAtTurn2Res.inheritanceMode).toBe("native_fork");
+      expect(launchLog.at(-1)).toMatchObject({
+        usedFork: true,
+        hasPortable: false,
+        sourceRunId: rStop1,
+      });
+
+      // 3. Retried public step (attempts: 2, failed attempt 0 overwritten by completed attempt 1)
+      // -> passes pure-public verification via deterministic step-attempt message id and takes native_fork.
+      const retriedPublicRes = yield* launchDiscussionImplementation({
+        input: {
+          idempotencyKey: "retried-public-through-1",
+          runId,
+          turn: 1,
+          titleSeed: "Implement after retried public turn",
+          text: "Ship it",
+          modelSelection: { instanceId: PROVIDER_B, model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          workspace: "root",
+          member: 1,
+          inheritMemberMemory: true,
+        },
+        discussion: baseDiscussion,
+        discussionTitle: "Public discussion",
+        steps,
+        idempotencyStore,
+        linkImplementation: () => Effect.void,
+      }).pipe(Effect.provide(servicesLayer), Effect.provideService(Digest.Digest, digest));
+      expect(retriedPublicRes.inheritanceMode).toBe("native_fork");
+      expect(launchLog.at(-1)).toMatchObject({
+        usedFork: true,
+        hasPortable: false,
+        sourceRunId: rRetry2Completed,
+      });
+
+      // 4. Non-public (private) failed step on the same thread MUST STILL fail closed!
+      const privateFailedRes = yield* launchDiscussionImplementation({
+        input: {
+          idempotencyKey: "private-failed-through-4",
+          runId,
+          turn: 4,
+          titleSeed: "Reject private failed turn",
+          text: "Ship it",
+          modelSelection: { instanceId: PROVIDER_A, model: "claude-sonnet-4" },
+          runtimeMode: "full-access",
+          workspace: "root",
+          member: 2,
+          inheritMemberMemory: true,
+        },
+        discussion: baseDiscussion,
+        discussionTitle: "Public discussion",
+        steps,
+        idempotencyStore,
+        linkImplementation: () => Effect.void,
+      }).pipe(Effect.provide(servicesLayer), Effect.provideService(Digest.Digest, digest));
+      expect(privateFailedRes.inheritanceMode).toBe("portable_context");
+      expect(launchLog.at(-1)).toMatchObject({ usedFork: false, hasPortable: true });
+
+      // 5. Untracked failed run (not from a public workflow step retry) MUST STILL fail closed!
+      const unknownFailedRes = yield* launchDiscussionImplementation({
+        input: {
+          idempotencyKey: "unknown-failed-through-2",
+          runId,
+          turn: 2,
+          titleSeed: "Reject unknown failed run",
+          text: "Ship it",
+          modelSelection: { instanceId: PROVIDER_B, model: "claude-sonnet-4" },
+          runtimeMode: "full-access",
+          workspace: "root",
+          member: 3,
+          inheritMemberMemory: true,
+        },
+        discussion: baseDiscussion,
+        discussionTitle: "Public discussion",
+        steps,
+        idempotencyStore,
+        linkImplementation: () => Effect.void,
+      }).pipe(Effect.provide(servicesLayer), Effect.provideService(Digest.Digest, digest));
+      expect(unknownFailedRes.inheritanceMode).toBe("portable_context");
+      expect(launchLog.at(-1)).toMatchObject({ usedFork: false, hasPortable: true });
+    }).pipe(Effect.provide(layerNode)),
+);

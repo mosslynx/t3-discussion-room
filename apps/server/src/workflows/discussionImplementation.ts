@@ -1139,10 +1139,26 @@ function formatSummaryText(summary: DiscussionRoundSummary): string {
   return sections.join("\n\n");
 }
 
+const MAX_PUBLIC_RETRY_ATTEMPTS = 64;
+
+// Mirrors WorkflowAgentThreads's deterministic `workflow:<sha256(runId/step/round)>` message id
+// so overwritten failed/interrupted retries of public steps stay verifiable in lineage checks.
+function discussionStepAttemptMessageId(
+  discussionRunId: string,
+  stepName: string,
+  round: number,
+): MessageId {
+  const hash = NodeCrypto.createHash("sha256")
+    .update(`${discussionRunId}/${stepName}/${round}`)
+    .digest("hex");
+  return MessageId.make(`workflow:${hash}`);
+}
+
 function resolveDiscussionPublicTrunk(input: {
+  readonly discussionRunId: string;
   readonly discussion: DiscussionInput;
   readonly steps: ReadonlyArray<
-    Pick<StepRow, "name" | "status" | "thread_id" | "turn_id" | "result_json">
+    Pick<StepRow, "name" | "status" | "attempts" | "thread_id" | "turn_id" | "result_json">
   >;
   readonly member: number;
   readonly throughTurn: number;
@@ -1151,6 +1167,7 @@ function resolveDiscussionPublicTrunk(input: {
   readonly candidate: PublicTrunkCandidate | null;
   readonly nonPublicThreadIds: ReadonlySet<string>;
   readonly publicTurnIdsByThread: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly publicRetryMessageIdsByThread: ReadonlyMap<string, ReadonlySet<string>>;
   readonly publicTurns: ReadonlyArray<PublicDiscussionTurn>;
 } {
   const decodedSteps = input.steps.map((step) => ({
@@ -1177,6 +1194,7 @@ function resolveDiscussionPublicTrunk(input: {
     readonly pass: number;
     readonly member: number;
     readonly status: string;
+    readonly attempts: number;
     readonly threadId: string | null;
     readonly turnId: string | null;
     readonly text: string | null;
@@ -1213,12 +1231,14 @@ function resolveDiscussionPublicTrunk(input: {
         Number.isSafeInteger(member)
       ) {
         const list = repliesByTurn.get(turn) ?? [];
+        const parsedAttempts = Number(step.attempts);
         list.push({
           step: step.name,
           turn,
           pass,
           member,
           status: step.status,
+          attempts: Number.isSafeInteger(parsedAttempts) && parsedAttempts > 0 ? parsedAttempts : 1,
           threadId: step.thread_id,
           turnId: step.turn_id,
           text: typeof step.result === "string" ? step.result : null,
@@ -1249,6 +1269,7 @@ function resolveDiscussionPublicTrunk(input: {
 
   const nonPublicThreadIds = new Set<string>(nonReplyThreads);
   const publicTurnIdsByThread = new Map<string, Set<string>>();
+  const publicRetryMessageIdsByThread = new Map<string, Set<string>>();
   let candidate: PublicTrunkCandidate | null = null;
 
   const sources = new Map<string, PublicDiscussionQuote>();
@@ -1296,15 +1317,38 @@ function resolveDiscussionPublicTrunk(input: {
         if (entry.threadId !== null) nonPublicThreadIds.add(entry.threadId);
         continue;
       }
-      if (entry.status !== "completed" || entry.threadId === null || !entry.threadId.trim()) {
+      if (
+        (entry.status !== "completed" && entry.status !== "failed") ||
+        entry.threadId === null ||
+        !entry.threadId.trim()
+      ) {
         continue;
       }
-      if (turn <= input.throughTurn && entry.turnId !== null && entry.turnId.trim()) {
-        const existing = publicTurnIdsByThread.get(entry.threadId);
-        if (existing) existing.add(entry.turnId);
-        else publicTurnIdsByThread.set(entry.threadId, new Set([entry.turnId]));
+      if (turn <= input.throughTurn) {
+        if (entry.turnId !== null && entry.turnId.trim()) {
+          const existing = publicTurnIdsByThread.get(entry.threadId);
+          if (existing) existing.add(entry.turnId);
+          else publicTurnIdsByThread.set(entry.threadId, new Set([entry.turnId]));
+        }
+        if (entry.attempts > 1) {
+          let retryMessageIds = publicRetryMessageIdsByThread.get(entry.threadId);
+          if (retryMessageIds === undefined) {
+            retryMessageIds = new Set<string>();
+            publicRetryMessageIdsByThread.set(entry.threadId, retryMessageIds);
+          }
+          const attemptLimit = Math.min(entry.attempts, MAX_PUBLIC_RETRY_ATTEMPTS);
+          for (let round = 0; round < attemptLimit; round++) {
+            retryMessageIds.add(
+              discussionStepAttemptMessageId(input.discussionRunId, entry.step, round),
+            );
+          }
+        }
       }
-      if (entry.member === input.member && turn <= input.throughTurn) {
+      if (
+        entry.status === "completed" &&
+        entry.member === input.member &&
+        turn <= input.throughTurn
+      ) {
         if (
           candidate === null ||
           turn > candidate.turn ||
@@ -1353,7 +1397,14 @@ function resolveDiscussionPublicTrunk(input: {
     }
   }
 
-  return { roster, candidate, nonPublicThreadIds, publicTurnIdsByThread, publicTurns };
+  return {
+    roster,
+    candidate,
+    nonPublicThreadIds,
+    publicTurnIdsByThread,
+    publicRetryMessageIdsByThread,
+    publicTurns,
+  };
 }
 
 function buildPublicDiscussionHistoricalMessages(input: {
@@ -1415,6 +1466,7 @@ const verifyPurePublicMemberLineage = Effect.fn(
   readonly candidate: PublicTrunkCandidate;
   readonly nonPublicThreadIds: ReadonlySet<string>;
   readonly publicTurnIdsByThread: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly publicRetryMessageIdsByThread: ReadonlyMap<string, ReadonlySet<string>>;
 }): Effect.fn.Return<
   | { readonly purePublic: true; readonly sourceThreadId: ThreadId; readonly sourceRunId: RunId }
   | {
@@ -1471,11 +1523,18 @@ const verifyPurePublicMemberLineage = Effect.fn(
     // Fail closed: every non-compaction run up to the cut point must be verified as public
     // at or before the requested turn.
     const knownPublicTurnIds = input.publicTurnIdsByThread.get(currentThreadId);
+    const knownPublicRetryMessageIds = input.publicRetryMessageIdsByThread.get(currentThreadId);
     const messagesById = new Map(records.messages.map((message) => [message.id, message]));
     for (const run of records.runs) {
       if (run.ordinal > cutRun.ordinal) continue;
       if (knownPublicTurnIds?.has(run.id) === true) {
         verifiedPublicRunCount += 1;
+        continue;
+      }
+      if (
+        (run.status === "failed" || run.status === "interrupted" || run.status === "cancelled") &&
+        knownPublicRetryMessageIds?.has(run.userMessageId) === true
+      ) {
         continue;
       }
       const message = messagesById.get(run.userMessageId);
@@ -2201,6 +2260,7 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
       yield* launchFresh();
     } else {
       const resolved = resolveDiscussionPublicTrunk({
+        discussionRunId: input.runId,
         discussion,
         steps,
         member: input.member,
@@ -2216,6 +2276,7 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
           candidate: resolved.candidate,
           nonPublicThreadIds: resolved.nonPublicThreadIds,
           publicTurnIdsByThread: resolved.publicTurnIdsByThread,
+          publicRetryMessageIdsByThread: resolved.publicRetryMessageIdsByThread,
         });
         if (lineage.purePublic) {
           const launched = yield* withRecordedFingerprint(
