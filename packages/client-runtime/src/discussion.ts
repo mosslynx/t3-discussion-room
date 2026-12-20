@@ -7,6 +7,7 @@ import {
   DISCUSSION_PASS,
   DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
   DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS,
+  DISCUSSION_STAGE_REVIEW_MAX_AUTO_REVISIONS_PRESETS,
   DISCUSSION_WORKFLOW,
   DiscussionMessage,
   DiscussionRoundSummary,
@@ -41,13 +42,17 @@ import {
   type DiscussionInput,
   type DiscussionReviewTarget,
   type DiscussionStageReport,
+  type DiscussionStageReviewAutoStopReason,
   type DiscussionStageReviewFollowUps,
   type DiscussionStageReviewIndex,
+  type DiscussionStageReviewMaxAutoRevisions,
   type DiscussionStageReviewReasonCode,
   type DiscussionStageReviewRecord,
   type DiscussionStageReviewRequest,
   type DiscussionStageReviewResolution,
   type DiscussionStageReviewStatus,
+  type DiscussionStageVerdict,
+  type DiscussionStageVerdictDecision,
   type ModelSelection,
   type OrchestrationMessageContext,
   type ProviderDriverKind,
@@ -5946,6 +5951,7 @@ export function findDiscussionSourceFromMessages(
 export {
   DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
   DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS,
+  DISCUSSION_STAGE_REVIEW_MAX_AUTO_REVISIONS_PRESETS,
   indexDiscussionStageReviews,
   indexDiscussionStageReviewsByTurn,
   isDiscussionStageReviewActive,
@@ -5955,13 +5961,17 @@ export {
   resolveDiscussionStageReviewForThread,
   resolveDiscussionStageReviews,
   type DiscussionStageReport,
+  type DiscussionStageReviewAutoStopReason,
   type DiscussionStageReviewFollowUps,
   type DiscussionStageReviewIndex,
+  type DiscussionStageReviewMaxAutoRevisions,
   type DiscussionStageReviewReasonCode,
   type DiscussionStageReviewRecord,
   type DiscussionStageReviewRequest,
   type DiscussionStageReviewResolution,
   type DiscussionStageReviewStatus,
+  type DiscussionStageVerdict,
+  type DiscussionStageVerdictDecision,
 };
 
 export interface StageReviewReplyProgress {
@@ -6074,7 +6084,7 @@ export function formatDiscussionStageReviewReason(
     case "shared_root_dirty":
       return resolve(
         msg(
-          "Current workspace has uncommitted changes. Commit them or review manually so unrelated edits are not shared.",
+          "Could not confirm the current workspace is on a clean commit (uncommitted changes or unresolved HEAD). Commit cleanly or review manually so unrelated edits are not shared.",
         ),
       );
     case "newer_run_started":
@@ -6105,4 +6115,469 @@ export function formatDiscussionStageReviewReason(
           : resolve(msg("Stage handoff ended.")))
       );
   }
+}
+
+export function formatDiscussionStageReviewAutoStopReason(
+  reason: DiscussionStageReviewAutoStopReason,
+  resolve: M = mSource,
+): string {
+  switch (reason) {
+    case "verdict_unavailable":
+      return resolve(
+        msg(
+          "Could not read a valid structured verdict from the round summary. Review the summary above and decide the next step manually.",
+        ),
+      );
+    case "needs_human":
+      return resolve(
+        msg(
+          "Reviewers flagged trade-offs or disagreements that need your decision before continuing.",
+        ),
+      );
+    case "partial_passed":
+      return resolve(
+        msg(
+          "Reviewers found no blockers, but the implementation reported partial progress. Check the remaining items before accepting.",
+        ),
+      );
+    case "report_blocked":
+      return resolve(
+        msg("Implementation reported that it is blocked and needs your input before continuing."),
+      );
+    case "revision_limit_reached":
+      return resolve(
+        msg(
+          "Reached the automatic revision limit with blocking issues still open. Review the blockers above to continue manually.",
+        ),
+      );
+    case "single_self_review":
+      return resolve(
+        msg(
+          "Only the implementing member completed a review reply. Confirm manually before sending another revision.",
+        ),
+      );
+    case "authorization_changed":
+      return resolve(
+        msg(
+          "Session authorization or execution mode constraints changed, so automatic revisions stopped.",
+        ),
+      );
+    case "implementation_changed":
+      return resolve(
+        msg(
+          "The implementation thread changed or became busy before automatic revisions could be sent. Check the latest thread state manually.",
+        ),
+      );
+    case "discussion_changed":
+      return resolve(
+        msg(
+          "New activity arrived in this discussion before automatic revisions could be sent. Review the latest messages manually.",
+        ),
+      );
+    case "revision_dispatch_failed":
+      return resolve(
+        msg(
+          "Could not send automatic revisions back to the implementation thread. Review and send revisions manually.",
+        ),
+      );
+  }
+}
+
+export function formatDiscussionStageReviewSkippedScreenshots(
+  count: number,
+  resolve: M = mSource,
+): string {
+  return count === 1
+    ? resolve(
+        msg(
+          "Skipped 1 screenshot outside the implementation worktree. Save screenshots inside the implementation worktree to include them.",
+        ),
+      )
+    : resolve(
+        msg`Skipped ${{ count }} screenshots outside the implementation worktree. Save screenshots inside the implementation worktree to include them.`,
+      );
+}
+
+export interface DiscussionStageReviewDisplay {
+  readonly tone: "info" | "success" | "warning" | "default";
+  readonly title: string;
+  readonly description?: string | undefined;
+  readonly verdictBlockers: ReadonlyArray<string>;
+  readonly isAutoReviseChain: boolean;
+  readonly isDispatchingAutoRevision: boolean;
+  readonly stopActionLabel: string;
+}
+
+function truncateDiscussionSummaryText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  if (maxChars <= DISCUSSION_SUMMARY_TRUNCATION_SUFFIX.length) {
+    let end = Math.max(0, maxChars);
+    const prevCode = text.charCodeAt(end - 1);
+    if (end > 0 && prevCode >= 0xd800 && prevCode <= 0xdbff) end -= 1;
+    return text.slice(0, end);
+  }
+  let end = maxChars - DISCUSSION_SUMMARY_TRUNCATION_SUFFIX.length;
+  const prevCode = text.charCodeAt(end - 1);
+  if (end > 0 && prevCode >= 0xd800 && prevCode <= 0xdbff) end -= 1;
+  return `${text.slice(0, end).trimEnd()}${DISCUSSION_SUMMARY_TRUNCATION_SUFFIX}`;
+}
+
+function formatBoundedStageVerdictBlockersSection(
+  heading: string,
+  items: ReadonlyArray<string>,
+  maxChars: number,
+): string {
+  const raw = `### ${heading}\n${items.map((item) => `- ${item}`).join("\n")}`;
+  if (raw.length <= maxChars) return raw;
+  const header = `### ${heading}\n`;
+  const available = maxChars - header.length;
+  if (available <= 0) return truncateDiscussionSummaryText(raw, maxChars);
+  // Overhead per item: "- " (2 chars) plus "\n" between items.
+  const overhead = items.length * 2 + Math.max(0, items.length - 1);
+  const contentBudget = available - overhead;
+  if (contentBudget < items.length) {
+    return truncateDiscussionSummaryText(raw, maxChars);
+  }
+  // Fair-share water-filling keeps short blockers intact while giving every blocker visible space.
+  const lengths = items.map((item) => item.length);
+  const allocated = new Array<number>(items.length).fill(0);
+  const remainingIndices = new Set(items.map((_, index) => index));
+  let budgetLeft = contentBudget;
+  while (remainingIndices.size > 0) {
+    const share = Math.floor(budgetLeft / remainingIndices.size);
+    let settledAny = false;
+    for (const idx of remainingIndices) {
+      if (lengths[idx]! <= share) {
+        allocated[idx] = lengths[idx]!;
+        budgetLeft -= lengths[idx]!;
+        remainingIndices.delete(idx);
+        settledAny = true;
+      }
+    }
+    if (!settledAny) {
+      const baseShare = Math.floor(budgetLeft / remainingIndices.size);
+      let extra = budgetLeft - baseShare * remainingIndices.size;
+      for (const idx of remainingIndices) {
+        allocated[idx] = baseShare + (extra > 0 ? 1 : 0);
+        if (extra > 0) extra -= 1;
+      }
+      break;
+    }
+  }
+  const lines = items.map((item, index) => {
+    const cap = allocated[index]!;
+    if (item.length <= cap) return `- ${item}`;
+    if (cap <= 1) return `- ${item.slice(0, Math.max(0, cap))}`;
+    let end = cap - 1;
+    const prevCode = item.charCodeAt(end - 1);
+    if (end > 0 && prevCode >= 0xd800 && prevCode <= 0xdbff) end -= 1;
+    return `- ${item.slice(0, end).trimEnd()}…`;
+  });
+  return `${header}${lines.join("\n")}`;
+}
+
+export function appendMissingStageVerdictBlockers(
+  summaryMarkdown: string | null,
+  blockers: ReadonlyArray<string> | undefined,
+  resolve: M = mSource,
+  maxChars: number = MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS,
+): string | null {
+  const base = summaryMarkdown?.trim() ?? "";
+  const survivingBase =
+    base.length <= maxChars ? base : truncateDiscussionSummaryText(base, maxChars);
+  if (!blockers || blockers.length === 0) {
+    if (summaryMarkdown === null) return null;
+    return base.length === 0 ? "" : survivingBase;
+  }
+  const cleanedBlockers: Array<string> = [];
+  const seenBlockers = new Set<string>();
+  for (const raw of blockers) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const key = trimmed.replace(/\s+/g, " ").toLowerCase();
+    if (seenBlockers.has(key)) continue;
+    seenBlockers.add(key);
+    cleanedBlockers.push(trimmed);
+  }
+  if (cleanedBlockers.length === 0) {
+    if (summaryMarkdown === null) return null;
+    return base.length === 0 ? "" : survivingBase;
+  }
+
+  const heading = resolve(msg("Remaining blockers"));
+  const missingFrom = (prose: string): Array<string> => {
+    const normalized = prose.replace(/\s+/g, " ").toLowerCase();
+    if (!normalized) return [...cleanedBlockers];
+    return cleanedBlockers.filter(
+      (item) => !normalized.includes(item.replace(/\s+/g, " ").toLowerCase()),
+    );
+  };
+
+  let missing = missingFrom(survivingBase);
+  if (missing.length === 0) {
+    return survivingBase;
+  }
+
+  for (let i = 0; i <= cleanedBlockers.length; i += 1) {
+    const block = formatBoundedStageVerdictBlockersSection(heading, missing, maxChars);
+    if (!base) return block;
+    const availableForBase = maxChars - 2 - block.length;
+    if (availableForBase <= DISCUSSION_SUMMARY_TRUNCATION_SUFFIX.length) {
+      if (missing.length === cleanedBlockers.length) {
+        return block;
+      }
+      missing = [...cleanedBlockers];
+      continue;
+    }
+    const nextSurvivingBase =
+      base.length <= availableForBase
+        ? base
+        : truncateDiscussionSummaryText(base, availableForBase);
+    const nextMissing = missingFrom(nextSurvivingBase);
+    if (
+      nextMissing.length === missing.length &&
+      nextMissing.every((item, index) => item === missing[index])
+    ) {
+      return `${nextSurvivingBase}\n\n${block}`;
+    }
+    missing = nextMissing;
+  }
+
+  const fallbackBlock = formatBoundedStageVerdictBlockersSection(
+    heading,
+    cleanedBlockers,
+    maxChars,
+  );
+  if (!base) return fallbackBlock;
+  const availableForBase = maxChars - 2 - fallbackBlock.length;
+  if (availableForBase <= DISCUSSION_SUMMARY_TRUNCATION_SUFFIX.length) {
+    return fallbackBlock;
+  }
+  return `${truncateDiscussionSummaryText(base, availableForBase)}\n\n${fallbackBlock}`;
+}
+
+export function deriveDiscussionStageReviewDisplay(input: {
+  readonly record: DiscussionStageReviewRecord;
+  readonly progress?: StageReviewReplyProgress | null | undefined;
+  readonly hasSummary?: boolean | undefined;
+  readonly resolve?: M | undefined;
+}): DiscussionStageReviewDisplay {
+  const resolve = input.resolve ?? mSource;
+  const { record, progress } = input;
+  const stage = record.stage;
+  const maxAuto = record.maxAutoRevisions ?? 0;
+  const autoCount = record.autoRevisionCount ?? 0;
+  const isAutoReviseChain = maxAuto > 0;
+  const verdictBlockers = record.verdict?.blockers ?? [];
+
+  if (record.status === "armed") {
+    if (isAutoReviseChain && autoCount > 0) {
+      return {
+        tone: "info",
+        title: resolve(
+          msg`Auto-revising · ${{ stage }} (${{ current: autoCount }}/${{ max: maxAuto }})`,
+        ),
+        description: resolve(
+          msg(
+            "Will freeze the updated snapshot and re-review automatically once this revision finishes.",
+          ),
+        ),
+        verdictBlockers: [],
+        isAutoReviseChain: true,
+        isDispatchingAutoRevision: false,
+        stopActionLabel: resolve(msg("Stop auto-review")),
+      };
+    }
+    if (isAutoReviseChain) {
+      return {
+        tone: "info",
+        title: resolve(
+          msg`Waiting for implementation · ${{ stage }} (up to ${{ max: maxAuto }} auto-revisions)`,
+        ),
+        description: resolve(
+          msg(
+            "Will freeze the completed snapshot, review in this discussion, and send blockers back automatically.",
+          ),
+        ),
+        verdictBlockers: [],
+        isAutoReviseChain: true,
+        isDispatchingAutoRevision: false,
+        stopActionLabel: resolve(msg("Stop auto-review")),
+      };
+    }
+    return {
+      tone: "info",
+      title: resolve(msg`Waiting for implementation · ${{ stage }}`),
+      description: resolve(
+        msg("Will automatically bring the frozen snapshot back to this discussion once finished."),
+      ),
+      verdictBlockers: [],
+      isAutoReviseChain: false,
+      isDispatchingAutoRevision: false,
+      stopActionLabel: resolve(msg("Cancel")),
+    };
+  }
+
+  if (record.status === "reviewing") {
+    if (record.verdict?.decision === "revise" && isAutoReviseChain) {
+      const blockerCount = verdictBlockers.length;
+      return {
+        tone: "info",
+        title:
+          blockerCount === 1
+            ? resolve(msg`1 blocker found · sending back for revision`)
+            : resolve(msg`${{ count: blockerCount }} blockers found · sending back for revision`),
+        description: record.verdict.reason,
+        verdictBlockers,
+        isAutoReviseChain: true,
+        isDispatchingAutoRevision: true,
+        stopActionLabel: resolve(msg("Stop auto-review")),
+      };
+    }
+    const title =
+      progress && progress.total > 0
+        ? resolve(
+            msg`Stage review in progress · ${{ stage }} (${{ replied: progress.replied }}/${{ total: progress.total }})`,
+          )
+        : resolve(msg`Stage review in progress · ${{ stage }}`);
+    const description =
+      isAutoReviseChain && autoCount > 0
+        ? resolve(msg`Re-reviewing auto-revision ${{ current: autoCount }}/${{ max: maxAuto }}.`)
+        : isAutoReviseChain
+          ? resolve(msg`Auto-revise enabled (up to ${{ max: maxAuto }}).`)
+          : undefined;
+    return {
+      tone: "info",
+      title,
+      ...(description === undefined ? {} : { description }),
+      verdictBlockers: [],
+      isAutoReviseChain,
+      isDispatchingAutoRevision: false,
+      stopActionLabel: isAutoReviseChain
+        ? resolve(msg("Stop auto-review"))
+        : resolve(msg("Cancel")),
+    };
+  }
+
+  if (record.status === "awaiting_confirmation") {
+    if (record.stale) {
+      return {
+        tone: "warning",
+        title: resolve(msg`Stage review complete · ${{ stage }}`),
+        description: resolve(
+          msg(
+            "New turns ran on the implementation thread after this snapshot was frozen. Check the latest changes before sending revisions.",
+          ),
+        ),
+        verdictBlockers,
+        isAutoReviseChain,
+        isDispatchingAutoRevision: false,
+        stopActionLabel: resolve(msg("End handoff")),
+      };
+    }
+    if (record.verdict?.decision === "pass" && record.autoStopReason === undefined) {
+      return {
+        tone: "success",
+        title: resolve(msg`Review passed · ready to accept ${{ stage }}`),
+        description: record.verdict.reason,
+        verdictBlockers: [],
+        isAutoReviseChain,
+        isDispatchingAutoRevision: false,
+        stopActionLabel: resolve(msg("End handoff")),
+      };
+    }
+    if (record.autoStopReason === "partial_passed") {
+      return {
+        tone: "warning",
+        title: resolve(msg`Review passed with partial report · ${{ stage }}`),
+        description: formatDiscussionStageReviewAutoStopReason("partial_passed", resolve),
+        verdictBlockers,
+        isAutoReviseChain,
+        isDispatchingAutoRevision: false,
+        stopActionLabel: resolve(msg("End handoff")),
+      };
+    }
+    if (record.autoStopReason === "needs_human") {
+      return {
+        tone: "warning",
+        title: resolve(msg`Decision needed · ${{ stage }}`),
+        description:
+          record.verdict?.reason ??
+          formatDiscussionStageReviewAutoStopReason("needs_human", resolve),
+        verdictBlockers,
+        isAutoReviseChain,
+        isDispatchingAutoRevision: false,
+        stopActionLabel: resolve(msg("End handoff")),
+      };
+    }
+    if (record.autoStopReason === "revision_limit_reached") {
+      const blockerCount = verdictBlockers.length;
+      return {
+        tone: "warning",
+        title:
+          blockerCount === 1
+            ? resolve(
+                msg`Auto-revision limit reached (${{ current: autoCount }}/${{ max: maxAuto }}) · 1 blocker remains`,
+              )
+            : blockerCount > 1
+              ? resolve(
+                  msg`Auto-revision limit reached (${{ current: autoCount }}/${{ max: maxAuto }}) · ${{ count: blockerCount }} blockers remain`,
+                )
+              : resolve(
+                  msg`Auto-revision limit reached (${{ current: autoCount }}/${{ max: maxAuto }})`,
+                ),
+        description:
+          record.verdict?.reason ??
+          formatDiscussionStageReviewAutoStopReason("revision_limit_reached", resolve),
+        verdictBlockers,
+        isAutoReviseChain,
+        isDispatchingAutoRevision: false,
+        stopActionLabel: resolve(msg("End handoff")),
+      };
+    }
+    if (record.autoStopReason !== undefined) {
+      return {
+        tone: "warning",
+        title: resolve(msg`Auto-revise stopped · ${{ stage }}`),
+        description: formatDiscussionStageReviewAutoStopReason(record.autoStopReason, resolve),
+        verdictBlockers,
+        isAutoReviseChain,
+        isDispatchingAutoRevision: false,
+        stopActionLabel: resolve(msg("End handoff")),
+      };
+    }
+    return {
+      tone: "default",
+      title: resolve(msg`Stage review complete · ${{ stage }}`),
+      description:
+        input.hasSummary === true
+          ? resolve(
+              msg(
+                "Review the summary above, then edit and send revisions back to implementation or accept this stage.",
+              ),
+            )
+          : resolve(
+              msg(
+                "Review the replies above, then edit and send revisions back to implementation or accept this stage.",
+              ),
+            ),
+      verdictBlockers,
+      isAutoReviseChain,
+      isDispatchingAutoRevision: false,
+      stopActionLabel: resolve(msg("End handoff")),
+    };
+  }
+
+  return {
+    tone: record.status === "failed" ? "warning" : "default",
+    title:
+      record.status === "failed"
+        ? resolve(msg`Auto-review skipped · ${{ stage }}`)
+        : resolve(msg`Stage review · ${{ stage }}`),
+    description: formatDiscussionStageReviewReason(record, resolve),
+    verdictBlockers: [],
+    isAutoReviseChain,
+    isDispatchingAutoRevision: false,
+    stopActionLabel: resolve(msg("End handoff")),
+  };
 }

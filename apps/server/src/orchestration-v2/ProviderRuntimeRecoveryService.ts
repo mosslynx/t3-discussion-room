@@ -35,6 +35,7 @@ import {
 } from "./RestartContinuation.ts";
 import { isBufferedProviderNotification } from "./NotificationMailbox.ts";
 import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import { isUnattendedStageRevisionRun } from "./StageRevisionAuthorization.ts";
 import {
   endOrphanedNativeSubagent,
   endRunlessRootTurns,
@@ -450,7 +451,8 @@ export const make = Effect.gen(function* () {
       const retryableRuns = unstartedRuns.filter((run) =>
         retryableMessageIds.has(run.userMessageId),
       );
-      // Nobody reviews a delegated, agent-sent or scheduled prompt, so it is sent again instead.
+      // Nobody reviews a delegated, agent-sent, scheduled, or unattended stage-revision prompt,
+      // so an unstarted run is re-enqueued (and re-verified against live bindings before start).
       const unattendedRuns = continueAfterRestart
         ? unstartedRuns.filter((run) =>
             queuedMessages.some(
@@ -459,7 +461,11 @@ export const make = Effect.gen(function* () {
                 !retryableMessageIds.has(message.id) &&
                 message.notification === undefined &&
                 message.delegatedCompletion === undefined &&
-                (message.scheduledTaskId !== undefined || message.creationSource === "mcp"),
+                (message.scheduledTaskId !== undefined ||
+                  message.creationSource === "mcp" ||
+                  (isUnattendedStageRevisionRun(run) &&
+                    message.createdBy === "system" &&
+                    message.creationSource === "server")),
             ),
           )
         : [];

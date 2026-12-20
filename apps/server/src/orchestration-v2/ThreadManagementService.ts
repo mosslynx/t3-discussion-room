@@ -117,7 +117,10 @@ export function withCreationProvenance(
       } = command;
       return { ...rest, ...provenance };
     }
-    case "message.dispatch":
+    case "message.dispatch": {
+      const { requireIdleAfterRun: _requireIdleAfterRun, ...rest } = command;
+      return { ...rest, ...provenance };
+    }
     case "runtime-request.respond":
     case "thread.fork":
     case "thread.merge_back":
@@ -188,6 +191,11 @@ export interface ThreadManagementSendInput {
   readonly freshContext?: boolean;
   /** Ask the run for a result as data matching this JSON Schema; it is queued, never steered. */
   readonly outputSchema?: Readonly<Record<string, Schema.Json>>;
+  /** Server-only guard requiring the thread to be idle immediately after `afterRunId` under lock. */
+  readonly requireIdleAfterRun?: Extract<
+    OrchestrationV2Command,
+    { readonly type: "message.dispatch" }
+  >["requireIdleAfterRun"];
   readonly createdBy: OrchestrationV2Actor;
   readonly creationSource: OrchestrationV2CreationSource;
 }
@@ -1020,7 +1028,9 @@ const make = Effect.gen(function* () {
       OrchestrationV2Command,
       { readonly type: "message.dispatch" }
     >["dispatchMode"];
-    if (!startsNewTurn && (explicitSteer || mode === "auto") && steerableRun !== undefined) {
+    if (input.requireIdleAfterRun !== undefined) {
+      dispatchMode = { type: "start_immediately" };
+    } else if (!startsNewTurn && (explicitSteer || mode === "auto") && steerableRun !== undefined) {
       dispatchMode = {
         type: mode === "restart" ? "restart_active" : "steer_active",
         targetRunId: steerableRun.id,
@@ -1035,8 +1045,10 @@ const make = Effect.gen(function* () {
     }
 
     // Turn start would fail on its own after the send reported success; a replay keeps its answer.
-    // A live steer, a receipt replay without a target turn and a compaction need no workspace.
+    // A live steer, a receipt replay without a target turn, a compaction, or an unattended
+    // requireIdleAfterRun auto-revision must never trigger slow Git worktree recreation here.
     if (
+      input.requireIdleAfterRun === undefined &&
       !missingSteeringTarget &&
       dispatchMode.type !== "steer_active" &&
       !isCompactionCommandMessage({
@@ -1089,9 +1101,16 @@ const make = Effect.gen(function* () {
       ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
       ...(input.freshContext ? { freshContext: true } : {}),
       ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
+      ...(input.requireIdleAfterRun === undefined
+        ? {}
+        : { requireIdleAfterRun: input.requireIdleAfterRun }),
       dispatchMode,
-      ...(mode === "auto" ? { deliveryIntent: "auto" } : {}),
-      ...(mode === "queue" ? { explicitQueue: true as const } : {}),
+      ...(input.requireIdleAfterRun === undefined && mode === "auto"
+        ? { deliveryIntent: "auto" }
+        : {}),
+      ...(input.requireIdleAfterRun === undefined && mode === "queue"
+        ? { explicitQueue: true as const }
+        : {}),
       createdBy: input.createdBy,
       creationSource: input.creationSource,
     });
@@ -2451,6 +2470,9 @@ const layerThreadWorktreeRestoreNoop = Layer.succeed(ThreadWorktreeRestore, {
   }),
   pendingSetup: Effect.fn("ThreadWorktreeRestore.pendingSetup")(function () {
     return Effect.undefined;
+  }),
+  setupState: Effect.fn("ThreadWorktreeRestore.setupState")(function () {
+    return Effect.succeed("clear" as const);
   }),
   setupDone: Effect.fn("ThreadWorktreeRestore.setupDone")(function () {
     return Effect.void;

@@ -7,6 +7,7 @@ import {
   discussionSummaryMarkdown,
   discussionTurnSummary,
   discussionTurnTimestamp,
+  formatDiscussionStageReviewSkippedScreenshots,
   isDiscussionTurnRunning,
   type DiscussionLinkableImplementation,
 } from "@t3tools/client-runtime/discussion";
@@ -26,7 +27,7 @@ import {
 import type { MenuAction } from "@react-native-menu/menu";
 import * as Haptics from "expo-haptics";
 import { Image } from "expo-image";
-import { part, plural, T, useGT } from "gt-react-native";
+import { part, plural, T, useGT, useMessages } from "gt-react-native";
 import { useState } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 
@@ -241,6 +242,7 @@ export interface DiscussionTurnPromptRowProps {
 
 export function DiscussionTurnPromptRow(props: DiscussionTurnPromptRowProps) {
   const gt = useGT();
+  const m = useMessages();
   const markdownStyles = useMarkdownPreviewStyles();
   const { turnItem } = props;
   const { turn, message, replies } = turnItem;
@@ -483,6 +485,21 @@ export function DiscussionTurnPromptRow(props: DiscussionTurnPromptRowProps) {
               (attachment) => attachment.type === "image",
             )}
           />
+          {(message.reviewTarget.skippedOutsideRootScreenshotCount ?? 0) > 0 ? (
+            <View className="flex-row items-start gap-1.5 rounded-xl border border-warning-border bg-warning px-2.5 py-1.5">
+              <SymbolView
+                name="exclamationmark.triangle"
+                size={12}
+                tintColorClassName="accent-warning-foreground"
+              />
+              <Text className="min-w-0 flex-1 text-2xs text-warning-foreground">
+                {formatDiscussionStageReviewSkippedScreenshots(
+                  message.reviewTarget.skippedOutsideRootScreenshotCount ?? 0,
+                  m,
+                )}
+              </Text>
+            </View>
+          ) : null}
           <Text className="text-3xs text-foreground-tertiary">
             {message.reviewTarget.frozenTargetOid != null ? (
               <T>Untrusted implementation report · Frozen snapshot</T>

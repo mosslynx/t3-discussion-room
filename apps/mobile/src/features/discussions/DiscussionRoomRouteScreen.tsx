@@ -1,7 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
+  appendMissingStageVerdictBlockers,
   canUseDiscussionSwarmToggle,
   clampDiscussionFollowUps,
+  deriveDiscussionStageReviewDisplay,
   discussionBranchSummaries,
   discussionDisplayTitle,
   discussionIndependentPriorRoundCount,
@@ -24,6 +26,7 @@ import {
   resolveDiscussionMemberMemoryEligibility,
   resolveDiscussionPublicTitle,
   resolveNewDiscussionProjects,
+  resolveStageReviewReplyProgress,
   shouldShowDiscussionScrollToBottom,
   type DiscussionLinkableImplementation,
   type DiscussionMemberMemoryEligibility,
@@ -68,6 +71,7 @@ import { part, plural, T, useGT, useMessages } from "gt-react-native";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Pressable,
+  ScrollView,
   View,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
@@ -142,6 +146,7 @@ import {
   deriveInitialDraftSelections,
   discussionDestructiveStateSnapshot,
   discussionProcessCollapsedRowKey,
+  discussionPromptRowKey,
   discussionReplyRowKey,
   filterPendingRequestsForTurn,
   findFeedRowIndexByKey,
@@ -208,6 +213,7 @@ import { DiscussionRoomSheet, type DiscussionRoomSheetTab } from "./DiscussionRo
 import {
   cancelPendingDiscussionModelPicker,
   clearDiscussionModelPickerSessionsForOwner,
+  clearRequestedDiscussionPublicFocus,
   clearStagedDiscussionReview,
   fetchFreshDiscussionDetail,
   openDiscussionModelPicker,
@@ -218,6 +224,7 @@ import {
   useDiscussionActions,
   useDiscussionDraftsForRun,
   useDiscussionImplementationThreads,
+  useRequestedDiscussionPublicFocus,
   useStagedDiscussionReview,
 } from "./discussionState";
 import {
@@ -1072,6 +1079,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   });
   const hasLiveImplementation = resolvedImplementations.continueCandidates.length > 0;
   const stagedReview = useStagedDiscussionReview(environmentId, runId);
+  const requestedPublicFocus = useRequestedDiscussionPublicFocus(environmentId, runId);
 
   const roster = input && data ? resolveDiscussionRoster(input.participants, data.steps) : null;
   const members = roster?.participants ?? [];
@@ -1182,6 +1190,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const [implementPendingLink, setImplementPendingLink] =
     useState<DiscussionImplementPendingLinkRetry | null>(null);
   const [consumedReviewStagedAt, setConsumedReviewStagedAt] = useState<number | null>(null);
+  const [consumedPublicFocusToken, setConsumedPublicFocusToken] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [mutatingMembers, setMutatingMembers] = useState(false);
   const [summarizingTurns, setSummarizingTurns] = useState<ReadonlySet<number>>(() => new Set());
@@ -1302,6 +1311,20 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     setActivityOpenState({ scopeKey: "", keys: EMPTY_STRING_SET });
     setProcessOpenOverridesState({ scopeKey: "", overrides: EMPTY_PROCESS_OVERRIDES });
     setRawComposerState((prev) => ({ ...prev, initializedFromDetail: true, audience: null }));
+  }
+
+  if (
+    requestedPublicFocus !== null &&
+    hasChatDetail &&
+    consumedPublicFocusToken !== requestedPublicFocus.token
+  ) {
+    setConsumedPublicFocusToken(requestedPublicFocus.token);
+    if (audience !== null) {
+      setShowScrollToBottom(false);
+      setActivityOpenState({ scopeKey: "", keys: EMPTY_STRING_SET });
+      setProcessOpenOverridesState({ scopeKey: "", overrides: EMPTY_PROCESS_OVERRIDES });
+      setRawComposerState((prev) => ({ ...prev, initializedFromDetail: true, audience: null }));
+    }
   }
 
   const selections: ReadonlyArray<ModelSelection> = roster
@@ -1430,8 +1453,33 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     serverConfig?.environment.capabilities.discussionMemberFork === true;
   const supportsDiscussionStageReview =
     serverConfig?.environment.capabilities.discussionStageReview === true;
+  const supportsDiscussionStageAutoRevise =
+    serverConfig?.environment.capabilities.discussionStageAutoRevise === true;
   const stageReviewIndex = data ? indexDiscussionStageReviews(data.steps) : null;
   const activeStageReview = stageReviewIndex?.active ?? null;
+  const activeStageReviewProgress =
+    activeStageReview?.status === "reviewing" &&
+    activeStageReview.reviewTurn !== undefined &&
+    data !== null &&
+    data !== undefined
+      ? resolveStageReviewReplyProgress(
+          data.steps,
+          activeStageReview.reviewTurn,
+          activeMembers.length,
+          activeStageReview.reviewId,
+        )
+      : null;
+  const activeStageReviewDisplay = activeStageReview
+    ? deriveDiscussionStageReviewDisplay({
+        record: activeStageReview,
+        progress: activeStageReviewProgress,
+        hasSummary:
+          activeStageReview.reviewTurn !== undefined && data !== null && data !== undefined
+            ? discussionTurnSummary(data.steps, activeStageReview.reviewTurn).status === "completed"
+            : false,
+        resolve: m,
+      })
+    : null;
   const latestFailedStageReview = stageReviewIndex?.latestFailed ?? null;
   const stageReviewsByTurn =
     stageReviewIndex?.byTurn ?? new Map<number, ReadonlyArray<DiscussionStageReviewRecord>>();
@@ -1670,6 +1718,34 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       }).canSummarize;
     },
   });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Scroll to the requested stage review turn and clear the external navigation focus atom.
+  useEffect(() => {
+    if (requestedPublicFocus === null || !hasChatDetail) return;
+    clearRequestedDiscussionPublicFocus(environmentId, runId);
+    if (requestedPublicFocus.turn === undefined) return;
+    const targetScopeKey = `${runKey}:public`;
+    const targetRowKey = discussionPromptRowKey(requestedPublicFocus.turn);
+    if (viewScopeKey === targetScopeKey) {
+      const index = findFeedRowIndexByKey(feedRows, targetRowKey);
+      if (index >= 0 && index < feedRows.length) {
+        pendingJumpRef.current = null;
+        listRef.current?.scrollToIndex({ index, animated: true, viewOffset: 8 });
+        return;
+      }
+    }
+    pendingJumpRef.current = { scopeKey: targetScopeKey, rowKey: targetRowKey };
+  }, [
+    environmentId,
+    feedRows,
+    hasChatDetail,
+    listRef,
+    pendingJumpRef,
+    requestedPublicFocus,
+    runId,
+    runKey,
+    viewScopeKey,
+  ]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Scroll to a deferred target row once LegendList commits updated rows after tab switch or process expand/collapse.
   useEffect(() => {
@@ -2454,6 +2530,16 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         }
       }
     }
+    if (options?.resolveStageReviewId) {
+      const targetReview =
+        stageReviewIndex?.all.find((item) => item.reviewId === options.resolveStageReviewId) ??
+        activeStageReview;
+      summaryMarkdown = appendMissingStageVerdictBlockers(
+        summaryMarkdown,
+        targetReview?.verdict?.blockers,
+        m,
+      );
+    }
     const resolvedForSheet = resolveDiscussionLinkableImplementations({
       steps: data.steps,
       threadsById: implThreadsById,
@@ -2501,6 +2587,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       stageName: "",
       stageFocus: "",
       stageFollowUps: DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
+      stageMaxAutoRevisions: 0,
       resolveStageReviewId: options?.resolveStageReviewId ?? null,
       brief,
       briefEditedByUser: false,
@@ -2681,6 +2768,9 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
               ? { focus: implementDraft.stageFocus.trim() }
               : {}),
             followUps: implementDraft.stageFollowUps,
+            ...(supportsDiscussionStageAutoRevise && implementDraft.stageMaxAutoRevisions > 0
+              ? { maxAutoRevisions: implementDraft.stageMaxAutoRevisions }
+              : {}),
           }
         : undefined;
     const resolveStageReviewId = implementDraft.resolveStageReviewId?.trim() || undefined;
@@ -3759,10 +3849,14 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
               </View>
             ) : null}
 
-            {audience === null && activeStageReview && !ended && run?.status !== "paused" ? (
+            {audience === null &&
+            activeStageReview &&
+            activeStageReviewDisplay &&
+            !ended &&
+            run?.status !== "paused" ? (
               <View
                 className={`mx-3.5 mt-2 gap-2 rounded-2xl border px-3.5 py-2.5 ${
-                  activeStageReview.status === "awaiting_confirmation" && activeStageReview.stale
+                  activeStageReviewDisplay.tone === "warning"
                     ? "border-warning-border bg-warning"
                     : "border-border-subtle bg-grouped-card"
                 }`}
@@ -3771,10 +3865,10 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                   <View className="flex-row items-center gap-2">
                     <View
                       className={`size-2 shrink-0 rounded-full ${
-                        activeStageReview.status === "awaiting_confirmation" &&
-                        activeStageReview.stale
+                        activeStageReviewDisplay.tone === "warning"
                           ? "bg-warning-foreground"
-                          : activeStageReview.status === "awaiting_confirmation"
+                          : activeStageReviewDisplay.tone === "success" ||
+                              activeStageReview.status === "awaiting_confirmation"
                             ? "bg-adaptive-emerald-600-400"
                             : "bg-primary"
                       }`}
@@ -3782,27 +3876,52 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                     <Text
                       numberOfLines={1}
                       className={`min-w-0 flex-1 font-t3-semibold text-xs ${
-                        activeStageReview.status === "awaiting_confirmation" &&
-                        activeStageReview.stale
+                        activeStageReviewDisplay.tone === "warning"
                           ? "text-warning-foreground"
                           : "text-foreground"
                       }`}
                     >
-                      {activeStageReview.status === "armed"
-                        ? gt`Auto-review armed · ${{ stage: activeStageReview.stage }}`
-                        : activeStageReview.status === "reviewing"
-                          ? gt`Stage review in progress · ${{ stage: activeStageReview.stage }}`
-                          : gt`Stage review complete · ${{ stage: activeStageReview.stage }}`}
+                      {activeStageReviewDisplay.title}
                     </Text>
                   </View>
-                  {activeStageReview.status === "awaiting_confirmation" &&
-                  activeStageReview.stale ? (
-                    <Text className="text-2xs text-warning-foreground">
-                      <T>
-                        New turns ran on the implementation thread after this snapshot was frozen.
-                        Check the latest changes before sending revisions.
-                      </T>
+                  {activeStageReviewDisplay.description ? (
+                    <Text
+                      className={`text-2xs ${
+                        activeStageReviewDisplay.tone === "warning"
+                          ? "text-warning-foreground"
+                          : "text-foreground-muted"
+                      }`}
+                    >
+                      {activeStageReviewDisplay.description}
                     </Text>
+                  ) : null}
+                  {activeStageReviewDisplay.verdictBlockers.length > 0 ? (
+                    <ScrollView
+                      nestedScrollEnabled
+                      showsVerticalScrollIndicator
+                      style={{ maxHeight: 112 }}
+                      contentContainerClassName="gap-0.5 pt-0.5"
+                    >
+                      {(() => {
+                        const seen = new Map<string, number>();
+                        return activeStageReviewDisplay.verdictBlockers.map((blocker) => {
+                          const count = (seen.get(blocker) ?? 0) + 1;
+                          seen.set(blocker, count);
+                          return (
+                            <Text
+                              key={`blocker:${blocker}:${count}`}
+                              className={`text-2xs ${
+                                activeStageReviewDisplay.tone === "warning"
+                                  ? "text-warning-foreground"
+                                  : "text-foreground"
+                              }`}
+                            >
+                              {`• ${blocker}`}
+                            </Text>
+                          );
+                        });
+                      })()}
+                    </ScrollView>
                   ) : null}
                 </View>
                 {activeStageReview.status === "awaiting_confirmation" ? (
@@ -3852,7 +3971,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                     {canUpdate ? (
                       <Pressable
                         accessibilityRole="button"
-                        accessibilityLabel={gt`End handoff`}
+                        accessibilityLabel={activeStageReviewDisplay.stopActionLabel}
                         disabled={mutatingStageReview}
                         hitSlop={4}
                         onPress={() => {
@@ -3864,7 +3983,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                         }`}
                       >
                         <Text className="font-t3-medium text-xs text-foreground-secondary">
-                          {gt`End handoff`}
+                          {activeStageReviewDisplay.stopActionLabel}
                         </Text>
                       </Pressable>
                     ) : null}
@@ -3888,7 +4007,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                     {canUpdate ? (
                       <Pressable
                         accessibilityRole="button"
-                        accessibilityLabel={gt`Cancel`}
+                        accessibilityLabel={activeStageReviewDisplay.stopActionLabel}
                         disabled={mutatingStageReview}
                         hitSlop={4}
                         onPress={() => {
@@ -3900,7 +4019,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                         }`}
                       >
                         <Text className="font-t3-medium text-xs text-foreground-secondary">
-                          {gt`Cancel`}
+                          {activeStageReviewDisplay.stopActionLabel}
                         </Text>
                       </Pressable>
                     ) : null}
@@ -4159,6 +4278,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 serverConfig={serverConfig}
                 supportsMemberMemoryFork={supportsDiscussionMemberFork}
                 supportsStageReview={supportsDiscussionStageReview}
+                supportsStageAutoRevise={supportsDiscussionStageAutoRevise}
                 hasBlockingStageReview={
                   activeStageReview !== null &&
                   (activeStageReview.status === "armed" || activeStageReview.status === "reviewing")

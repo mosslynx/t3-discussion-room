@@ -65,6 +65,7 @@ import {
 import type * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as DelegateLaunches from "./DelegateLaunches.ts";
 import * as EventSink from "./EventSink.ts";
+import { isUnattendedStageRevisionRun } from "./StageRevisionAuthorization.ts";
 import { withMessageReferences } from "./NotificationMailbox.ts";
 import {
   backgroundCompactionApplyReason,
@@ -597,7 +598,6 @@ export const layer: Layer.Layer<
               }).pipe(Effect.as(0)),
             ),
           ),
-        shouldStartProviderTurn: () => isCurrentAttemptInStatus("running"),
         shouldFinalizeRun: () => isCurrentAttemptIn(["starting", "running"]),
         hasUnpairedRunInterruptRequest: () =>
           projectionStore
@@ -707,6 +707,7 @@ export const layer: Layer.Layer<
         readonly turnItems: ReadonlyArray<OrchestrationV2TurnItem>;
         readonly signal: string;
         readonly status: "completed" | "failed" | "starting";
+        readonly expectedStatus?: OrchestrationV2Run["status"];
         readonly now: DateTime.Utc;
         readonly startedAt?: DateTime.Utc;
         readonly providerInstanceId: OrchestrationV2Run["providerInstanceId"];
@@ -792,7 +793,7 @@ export const layer: Layer.Layer<
           threadId: run.threadId,
           runId,
           activeAttemptId: attempt.id,
-          expectedStatus: "starting",
+          expectedStatus: input.expectedStatus ?? "starting",
           events: [...events, ...(input.additionalEvents ?? [])],
         });
         // A steering restart that cannot start still ends a run whose earlier turns counted.
@@ -1367,13 +1368,158 @@ export const layer: Layer.Layer<
           return;
         }
       }
+      const isUnattendedRequireIdleRun = isUnattendedStageRevisionRun(run);
+      const expectedBinding: EventSink.ExpectedRunBinding | undefined =
+        run.boundWorktreePath === undefined &&
+        run.boundWorkspaceRoot === undefined &&
+        run.expectedRuntimeMode === undefined &&
+        run.expectedInteractionMode === undefined
+          ? undefined
+          : {
+              ...(isUnattendedRequireIdleRun ? { expectedModelSelection: run.modelSelection } : {}),
+              ...(run.boundWorktreePath === undefined
+                ? {}
+                : { boundWorktreePath: run.boundWorktreePath }),
+              ...(run.boundWorkspaceRoot === undefined
+                ? {}
+                : { boundWorkspaceRoot: run.boundWorkspaceRoot }),
+              ...(run.expectedRuntimeMode === undefined
+                ? {}
+                : { expectedRuntimeMode: run.expectedRuntimeMode }),
+              ...(run.expectedInteractionMode === undefined
+                ? {}
+                : { expectedInteractionMode: run.expectedInteractionMode }),
+            };
+      const workspaceBindingDriftMessage = () =>
+        (
+          run.boundWorktreePath !== undefined
+            ? run.boundWorktreePath === null
+            : projection.thread.worktreePath === null
+        )
+          ? "The shared project workspace directory changed after this run was bound; start a new run in the updated workspace."
+          : "The implementation worktree directory changed after this run was bound; start a new run in the updated workspace.";
+      const bindingFailure = (kind: EventSink.RunBindingDriftKind) => {
+        const failed = {
+          workspace: {
+            signal: "workspace-binding-drifted",
+            title: "Workspace directory changed before start",
+            message: workspaceBindingDriftMessage(),
+          },
+          execution_mode: {
+            signal: "execution-mode-binding-drifted",
+            title: "Execution mode changed before start",
+            message:
+              "The thread execution mode changed after this run was accepted; start a new run under the updated mode.",
+          },
+          model: {
+            signal: "model-binding-drifted",
+            title: "Model selection changed before start",
+            message: "The implementation model changed after automatic revision was authorized.",
+          },
+          authorization: {
+            signal: "authorization-binding-drifted",
+            title: "Authorization changed before start",
+            message: "The initiating session no longer authorizes automatic revision.",
+          },
+        }[kind];
+        return { ...failed, error: new Error(failed.message) };
+      };
+      const settleBindingDriftFailure = (kind: EventSink.RunBindingDriftKind) =>
+        settleStartFailure(bindingFailure(kind));
+      const verifyLiveRunBindings = Effect.fn("ProviderTurnStartService.verifyLiveRunBindings")(
+        function* (expectedStatus: "starting" | "running") {
+          if (expectedBinding === undefined) {
+            return { ok: true, thread: projection.thread } as const;
+          }
+          if (isUnattendedRequireIdleRun && run.boundWorktreePath != null) {
+            const worktreePath = run.boundWorktreePath;
+            if (
+              projection.thread.worktreePath !== worktreePath ||
+              Option.isSome(yield* findRemovedWorktree(projection.thread))
+            ) {
+              return { ok: false, kind: "workspace" } as const;
+            }
+            const hasGitMeta = yield* Effect.result(
+              fileSystem.exists(path.join(worktreePath, ".git")),
+            );
+            if (hasGitMeta._tag === "Failure") {
+              return yield* new EventSink.EventSinkWriteError({
+                eventCount: 0,
+                cause: hasGitMeta.failure,
+              });
+            }
+            if (!hasGitMeta.success) {
+              return { ok: false, kind: "workspace" } as const;
+            }
+            const setupReadiness = yield* worktreeRestore.setupState(worktreePath);
+            if (setupReadiness === "read_error") {
+              return yield* new EventSink.EventSinkWriteError({
+                eventCount: 0,
+                cause: new Error("Could not read pending worktree setup state."),
+              });
+            }
+            if (
+              setupReadiness === "pending" ||
+              (yield* worktreeRestore.pendingSetup(projection.thread)) !== undefined
+            ) {
+              return { ok: false, kind: "workspace" } as const;
+            }
+          }
+          return yield* eventSink.verifyRunBinding({
+            threadId,
+            runId,
+            activeAttemptId: attempt.id,
+            expectedStatus,
+            expectedBinding,
+          });
+        },
+      );
+      const enforceLiveRunBindingsBeforeRunning = Effect.fn(
+        "ProviderTurnStartService.enforceLiveRunBindingsBeforeRunning",
+      )(function* () {
+        const checked = yield* Effect.result(verifyLiveRunBindings("starting"));
+        if (checked._tag === "Failure") {
+          if (input.willRetry === true) return yield* checked.failure;
+          yield* settleStartFailure({
+            signal: "runtime-recovery-read-failure",
+            title: "Couldn't read thread state",
+            error: checked.failure,
+          });
+          return null;
+        }
+        if (!checked.success.ok) {
+          if (checked.success.kind !== "stale") {
+            yield* settleBindingDriftFailure(checked.success.kind);
+          }
+          return null;
+        }
+        return checked.success.thread;
+      });
+      const writeStartingIfRunCurrent = Effect.fn(
+        "ProviderTurnStartService.writeStartingIfRunCurrent",
+      )(function* (events: ReadonlyArray<OrchestrationV2DomainEvent>) {
+        const result = yield* eventSink.writeIfRunCurrent({
+          threadId: projection.thread.id,
+          runId: run.id,
+          activeAttemptId: attempt.id,
+          expectedStatus: "starting",
+          ...(expectedBinding === undefined ? {} : { expectedBinding }),
+          events,
+        });
+        if (!result.committed && result.bindingDrifted !== undefined) {
+          yield* settleBindingDriftFailure(result.bindingDrifted);
+        }
+        return result;
+      });
+      const preRestoreThread = yield* enforceLiveRunBindingsBeforeRunning();
+      if (preRestoreThread === null) return;
       // Compacting only rewrites the conversation. A worktree removed after its work landed stays
       // removed; the next message recreates it. Automatic compactions restore it as before, so
       // a finished thread never gets this error without anyone asking to compact.
       if (
         isCompactionCommandMessage(providerMessage) &&
         idleCompactionOf(providerMessage) === undefined &&
-        Option.isSome(yield* findRemovedWorktree(projection.thread))
+        Option.isSome(yield* findRemovedWorktree(preRestoreThread))
       ) {
         const now = yield* DateTime.now;
         yield* writeBeforeStart({
@@ -1409,78 +1555,99 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const recreateResult = yield* Effect.result(restoreMissingWorktree(projection.thread));
-      if (recreateResult._tag === "Failure") {
-        if (input.willRetry === true) return yield* recreateResult.failure;
-        const { worktreePath } = projection.thread;
-        // Git can refuse the checkout, e.g. while the branch is checked out in the project folder.
-        // A folder still missing gets the same recovery as one the provider finds missing.
-        const stillMissing =
-          worktreePath !== null &&
-          !(yield* fileSystem.exists(worktreePath).pipe(Effect.orElseSucceed(() => true)));
-        yield* settleStartFailure({
-          signal: "worktree-recreate-failure",
-          title: "Couldn't recreate thread workspace",
-          error: recreateResult.failure,
-          ...(stillMissing
-            ? { code: WORKSPACE_MISSING_ERROR_CODE, message: missingWorkspaceMessage(worktreePath) }
-            : { message: recreateResult.failure.message }),
-        });
-        return;
-      }
-      if (recreateResult.success !== undefined)
-        yield* worktreeRestore.markSetupPending(recreateResult.success.worktreePath);
-      const recreated =
-        recreateResult.success ?? (yield* worktreeRestore.pendingSetup(projection.thread));
-      if (recreated !== undefined) {
-        const { project, worktreePath } = recreated;
-        // Opening the setup terminal takes its own workspace lease.
-        return {
-          worktreeSetup: Effect.gen(function* () {
-            const setupResult = yield* Effect.result(
-              worktreeRestore.runSetupOnce(
-                worktreePath,
-                Effect.gen(function* () {
-                  const setup = yield* setupScripts.runForThread({
-                    threadId: projection.thread.id,
-                    projectId: project.id,
-                    projectCwd: project.workspaceRoot,
-                    worktreePath,
-                    project,
-                    observeCompletion: {},
-                  });
-                  if (setup.status === "started" && setup.completion) {
-                    if (setup.async) {
-                      yield* setup.completion.pipe(Effect.forkDetach);
-                    } else {
-                      const { exitCode } = yield* setup.completion;
-                      if (Option.isSome(providerRegistry)) {
-                        yield* providerRegistry.value.rescanWorkspace(worktreePath);
+      if (!isUnattendedRequireIdleRun) {
+        const recreateResult = yield* Effect.result(restoreMissingWorktree(preRestoreThread));
+        if (recreateResult._tag === "Failure") {
+          if (input.willRetry === true) return yield* recreateResult.failure;
+          const { worktreePath } = preRestoreThread;
+          // Git can refuse the checkout, e.g. while the branch is checked out in the project folder.
+          // A folder still missing gets the same recovery as one the provider finds missing.
+          const stillMissing =
+            worktreePath !== null &&
+            !(yield* fileSystem.exists(worktreePath).pipe(Effect.orElseSucceed(() => true)));
+          yield* settleStartFailure({
+            signal: "worktree-recreate-failure",
+            title: "Couldn't recreate thread workspace",
+            error: recreateResult.failure,
+            ...(stillMissing
+              ? {
+                  code: WORKSPACE_MISSING_ERROR_CODE,
+                  message: missingWorkspaceMessage(worktreePath),
+                }
+              : { message: recreateResult.failure.message }),
+          });
+          return;
+        }
+        if (
+          recreateResult.success !== undefined &&
+          run.boundWorkspaceRoot !== undefined &&
+          recreateResult.success.project.workspaceRoot !== run.boundWorkspaceRoot
+        ) {
+          yield* settleBindingDriftFailure("workspace");
+          return;
+        }
+        if (recreateResult.success !== undefined)
+          yield* worktreeRestore.markSetupPending(recreateResult.success.worktreePath);
+        const recreated =
+          recreateResult.success ?? (yield* worktreeRestore.pendingSetup(preRestoreThread));
+        if (recreated !== undefined) {
+          if (
+            run.boundWorkspaceRoot !== undefined &&
+            recreated.project.workspaceRoot !== run.boundWorkspaceRoot
+          ) {
+            yield* settleBindingDriftFailure("workspace");
+            return;
+          }
+          const { project, worktreePath } = recreated;
+          // Opening the setup terminal takes its own workspace lease.
+          return {
+            worktreeSetup: Effect.gen(function* () {
+              if ((yield* enforceLiveRunBindingsBeforeRunning()) === null) return false;
+              const setupResult = yield* Effect.result(
+                worktreeRestore.runSetupOnce(
+                  worktreePath,
+                  Effect.gen(function* () {
+                    const setup = yield* setupScripts.runForThread({
+                      threadId: preRestoreThread.id,
+                      projectId: project.id,
+                      projectCwd: project.workspaceRoot,
+                      worktreePath,
+                      project,
+                      observeCompletion: {},
+                    });
+                    if (setup.status === "started" && setup.completion) {
+                      if (setup.async) {
+                        yield* setup.completion.pipe(Effect.forkDetach);
+                      } else {
+                        const { exitCode } = yield* setup.completion;
+                        if (Option.isSome(providerRegistry)) {
+                          yield* providerRegistry.value.rescanWorkspace(worktreePath);
+                        }
+                        if (exitCode !== 0)
+                          return yield* new WorktreeSetupScriptFailedError({
+                            worktreePath,
+                            exitCode,
+                          });
                       }
-                      if (exitCode !== 0)
-                        return yield* new WorktreeSetupScriptFailedError({
-                          worktreePath,
-                          exitCode,
-                        });
                     }
-                  }
-                  yield* worktreeRestore.setupDone(worktreePath);
-                }),
-                { recreated: recreateResult.success !== undefined },
-              ),
-            );
-            if (setupResult._tag === "Failure") {
-              yield* settleStartFailure({
-                signal: "worktree-setup-failure",
-                title: "Couldn't set up restored workspace",
-                error: setupResult.failure,
-                message: setupResult.failure.message,
-              });
-              return false;
-            }
-            return true;
-          }),
-        };
+                    yield* worktreeRestore.setupDone(worktreePath);
+                  }),
+                  { recreated: recreateResult.success !== undefined },
+                ),
+              );
+              if (setupResult._tag === "Failure") {
+                yield* settleStartFailure({
+                  signal: "worktree-setup-failure",
+                  title: "Couldn't set up restored workspace",
+                  error: setupResult.failure,
+                  message: setupResult.failure.message,
+                });
+                return false;
+              }
+              return true;
+            }),
+          };
+        }
       }
       const inheritedBackgroundResult = yield* Effect.result(
         projectionStore.getInheritedBackgroundTurnItems({
@@ -1506,14 +1673,14 @@ export const layer: Layer.Layer<
         attemptId: attempt.id,
         providerThreadId: providerThread.id,
         runOrdinal: run.ordinal,
-        worktreePath: projection.thread.worktreePath,
+        worktreePath: preRestoreThread.worktreePath,
         inheritedBackgroundTurnItems,
       });
       const { isCurrentAttemptInStatus } = runControls;
 
       const resolvedPolicy = yield* runtimePolicy
         .resolve({
-          thread: projection.thread,
+          thread: preRestoreThread,
           modelSelection: run.modelSelection,
         })
         .pipe(Effect.result);
@@ -1529,7 +1696,36 @@ export const layer: Layer.Layer<
         return;
       }
       const resolvedRuntimePolicy = resolvedPolicy.success;
-      if (!(yield* isCurrentAttemptInStatus("starting"))) return;
+      const postPolicyThread = yield* enforceLiveRunBindingsBeforeRunning();
+      if (postPolicyThread === null) return;
+      const expectedBoundCwd =
+        run.boundWorktreePath !== undefined
+          ? run.boundWorktreePath === null
+            ? run.boundWorkspaceRoot
+            : run.boundWorktreePath
+          : postPolicyThread.worktreePath === null
+            ? run.boundWorkspaceRoot
+            : undefined;
+      if (
+        (run.boundWorktreePath !== undefined &&
+          postPolicyThread.worktreePath !== run.boundWorktreePath) ||
+        (expectedBoundCwd !== undefined && resolvedRuntimePolicy.cwd !== expectedBoundCwd)
+      ) {
+        yield* settleBindingDriftFailure("workspace");
+        return;
+      }
+      if (
+        (run.expectedRuntimeMode !== undefined &&
+          (postPolicyThread.runtimeMode !== run.expectedRuntimeMode ||
+            resolvedRuntimePolicy.runtimeMode !== run.expectedRuntimeMode)) ||
+        (run.expectedInteractionMode !== undefined &&
+          (postPolicyThread.interactionMode !== run.expectedInteractionMode ||
+            resolvedRuntimePolicy.interactionMode !== run.expectedInteractionMode))
+      ) {
+        yield* settleBindingDriftFailure("execution_mode");
+        return;
+      }
+      if (expectedBinding === undefined && !(yield* isCurrentAttemptInStatus("starting"))) return;
       const existingSessionProjection = projection.providerSessions.find(
         (candidate) => candidate.id === providerSessionId,
       );
@@ -1541,6 +1737,7 @@ export const layer: Layer.Layer<
       const abandonedTurn = abandonedTurns.at(-1)?.turn;
       let providerTurns = projection.providerTurns;
       if (abandonedTurn !== undefined) {
+        if ((yield* enforceLiveRunBindingsBeforeRunning()) === null) return;
         const liveSession = yield* providerSessions.get(providerSessionId);
         if (Option.isSome(liveSession)) {
           // The run already ended without stopping its provider — a failed start, an
@@ -1578,13 +1775,7 @@ export const layer: Layer.Layer<
             };
           }),
         );
-        const repaired = yield* eventSink.writeIfRunCurrent({
-          threadId: projection.thread.id,
-          runId: run.id,
-          activeAttemptId: attempt.id,
-          expectedStatus: "starting",
-          events: repairEvents,
-        });
+        const repaired = yield* writeStartingIfRunCurrent(repairEvents);
         if (!repaired.committed) return;
         const repairedTurns = new Map(
           repairEvents.map((event) => [event.payload.id, event.payload]),
@@ -1617,6 +1808,8 @@ export const layer: Layer.Layer<
         brokenNativeThread &&
         providerThread.nativeThreadRef !== null &&
         !(yield* providerSessions.isLive(providerSessionId));
+      if (isUnattendedRequireIdleRun && (yield* enforceLiveRunBindingsBeforeRunning()) === null)
+        return;
       const sessionResult = yield* Effect.result(
         providerSessions.open({
           threadId: projection.thread.id,
@@ -1657,7 +1850,8 @@ export const layer: Layer.Layer<
         return;
       }
       const session = sessionResult.success;
-      if (!(yield* isCurrentAttemptInStatus("starting"))) return;
+      if (expectedBinding === undefined && !(yield* isCurrentAttemptInStatus("starting"))) return;
+      if ((yield* enforceLiveRunBindingsBeforeRunning()) === null) return;
       // A compaction carries no inline history, so with a full summary still pending the native
       // session holds none of the conversation: compacting it would summarize nothing.
       if (
@@ -1743,50 +1937,44 @@ export const layer: Layer.Layer<
           projection.attempts.find(
             (candidate) => candidate.id === earliestCutTurn.run.activeAttemptId,
           )?.startedAt ?? earliestCutTurn.run.startedAt;
-        const settled = yield* eventSink.writeIfRunCurrent({
-          threadId: projection.thread.id,
-          runId: run.id,
-          activeAttemptId: attempt.id,
-          expectedStatus: "starting",
-          events: [
-            ...(yield* Effect.forEach(droppedCutTurns, (dropped) =>
-              Effect.map(allocateEventId(), (id) => ({
+        const settled = yield* writeStartingIfRunCurrent([
+          ...(yield* Effect.forEach(droppedCutTurns, (dropped) =>
+            Effect.map(allocateEventId(), (id) => ({
+              id,
+              type: "provider-turn.updated" as const,
+              threadId: projection.thread.id,
+              runId: dropped.run.id,
+              nodeId: dropped.turn.nodeId,
+              providerInstanceId: dropped.run.providerInstanceId,
+              occurredAt,
+              payload: { ...dropped.turn, promptDropped: true as const },
+            })),
+          )),
+          ...(yield* Effect.forEach(
+            projection.contextHandoffs.filter(
+              (handoff) =>
+                handoff.delivery?.status === "inline" &&
+                handoff.delivery.nativeThreadId === providerThread.nativeThreadRef?.nativeId &&
+                (droppedCutTurns.some((dropped) => handoff.targetRunId === dropped.run.id) ||
+                  (cutStartedAt !== null &&
+                    DateTime.isGreaterThanOrEqualTo(handoff.updatedAt, cutStartedAt))),
+            ),
+            ({ delivery: _delivery, ...handoff }) => {
+              const owner =
+                droppedCutTurns.find((dropped) => handoff.targetRunId === dropped.run.id) ??
+                earliestCutTurn;
+              return Effect.map(allocateEventId(), (id) => ({
                 id,
-                type: "provider-turn.updated" as const,
+                type: "context-handoff.updated" as const,
                 threadId: projection.thread.id,
-                runId: dropped.run.id,
-                nodeId: dropped.turn.nodeId,
-                providerInstanceId: dropped.run.providerInstanceId,
+                runId: owner.run.id,
+                providerInstanceId: owner.run.providerInstanceId,
                 occurredAt,
-                payload: { ...dropped.turn, promptDropped: true as const },
-              })),
-            )),
-            ...(yield* Effect.forEach(
-              projection.contextHandoffs.filter(
-                (handoff) =>
-                  handoff.delivery?.status === "inline" &&
-                  handoff.delivery.nativeThreadId === providerThread.nativeThreadRef?.nativeId &&
-                  (droppedCutTurns.some((dropped) => handoff.targetRunId === dropped.run.id) ||
-                    (cutStartedAt !== null &&
-                      DateTime.isGreaterThanOrEqualTo(handoff.updatedAt, cutStartedAt))),
-              ),
-              ({ delivery: _delivery, ...handoff }) => {
-                const owner =
-                  droppedCutTurns.find((dropped) => handoff.targetRunId === dropped.run.id) ??
-                  earliestCutTurn;
-                return Effect.map(allocateEventId(), (id) => ({
-                  id,
-                  type: "context-handoff.updated" as const,
-                  threadId: projection.thread.id,
-                  runId: owner.run.id,
-                  providerInstanceId: owner.run.providerInstanceId,
-                  occurredAt,
-                  payload: { ...handoff, updatedAt: occurredAt },
-                }));
-              },
-            )),
-          ],
-        });
+                payload: { ...handoff, updatedAt: occurredAt },
+              }));
+            },
+          )),
+        ]);
         if (!settled.committed) return;
         // The restarted start captures the same baseline; never let the two write at once.
         yield* baseline;
@@ -1813,6 +2001,7 @@ export const layer: Layer.Layer<
           ? undefined
           : yield* backgroundCompactions.ready(providerThread.id);
       if (preparedCompaction !== undefined) {
+        if ((yield* enforceLiveRunBindingsBeforeRunning()) === null) return;
         const applied = yield* applyPreparedCompaction({
           compaction: preparedCompaction,
           applyPreparedCompaction: session.applyPreparedCompaction!,
@@ -2473,6 +2662,7 @@ export const layer: Layer.Layer<
               ["messages"],
               { messageIds: [sourceRun.userMessageId] },
             )).messages.find((message) => message.id === sourceRun.userMessageId);
+            if ((yield* enforceLiveRunBindingsBeforeRunning()) === null) return undefined;
             const forked = yield* Effect.result(
               session.forkThread({
                 sourceProviderThread,
@@ -2569,6 +2759,7 @@ export const layer: Layer.Layer<
             runs: sourceProjection.runs,
             createdAt,
           });
+          if ((yield* enforceLiveRunBindingsBeforeRunning()) === null) return undefined;
           const loaded = yield* loadFromProvider(
             session.ensureThread({
               threadId: projection.thread.id,
@@ -2657,6 +2848,7 @@ export const layer: Layer.Layer<
           return loaded;
         }
         if (providerThread.nativeThreadRef === null) {
+          if ((yield* enforceLiveRunBindingsBeforeRunning()) === null) return undefined;
           // Pass the stored provider row for adoption; adapter-minted duplicates make activeProviderThreadId flap.
           return yield* loadFromProvider(
             session.ensureThread({
@@ -2774,6 +2966,7 @@ export const layer: Layer.Layer<
             retryRunId: run.id,
           });
         }
+        if ((yield* enforceLiveRunBindingsBeforeRunning()) === null) return undefined;
         const resumed = yield* Effect.result(
           uncertainDelivery ||
             (nativeSessionLacksKeptTurns && !nativeSessionUnprompted) ||
@@ -2808,13 +3001,7 @@ export const layer: Layer.Layer<
             turnItem: handoffTurnItem,
             events: recoveryEventList,
           } = yield* recoveryRecords();
-          const recoveryWrite = yield* eventSink.writeIfRunCurrent({
-            threadId: projection.thread.id,
-            runId: run.id,
-            activeAttemptId: attempt.id,
-            expectedStatus: "starting",
-            events: recoveryEventList,
-          });
+          const recoveryWrite = yield* writeStartingIfRunCurrent(recoveryEventList);
           if (!recoveryWrite.committed) return undefined;
           effectiveHandoffs = withRecoveryHandoff(handoff);
           resumeFellBack = true;
@@ -2856,7 +3043,7 @@ export const layer: Layer.Layer<
         }
         resumedHandoffContext = undefined;
         resumedRetryHandoff = undefined;
-        if (!(yield* isCurrentAttemptInStatus("starting"))) return undefined;
+        if ((yield* enforceLiveRunBindingsBeforeRunning()) === null) return undefined;
         // Another client is still writing to the native thread, or the provider may have
         // resumed it without answering. A fresh session would split the conversation.
         if (
@@ -2886,23 +3073,17 @@ export const layer: Layer.Layer<
         // session, even when opening the replacement fails (an initialize timeout).
         if (providerThread.status !== "error") {
           const abandonedAt = yield* DateTime.now;
-          const abandoned = yield* eventSink.writeIfRunCurrent({
-            threadId: projection.thread.id,
-            runId: run.id,
-            activeAttemptId: attempt.id,
-            expectedStatus: "starting",
-            events: [
-              {
-                id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
-                type: "provider-thread.updated",
-                threadId: projection.thread.id,
-                driver: session.driver,
-                providerInstanceId: providerThread.providerInstanceId,
-                occurredAt: abandonedAt,
-                payload: { ...providerThread, status: "error", updatedAt: abandonedAt },
-              },
-            ],
-          });
+          const abandoned = yield* writeStartingIfRunCurrent([
+            {
+              id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+              type: "provider-thread.updated",
+              threadId: projection.thread.id,
+              driver: session.driver,
+              providerInstanceId: providerThread.providerInstanceId,
+              occurredAt: abandonedAt,
+              payload: { ...providerThread, status: "error", updatedAt: abandonedAt },
+            },
+          ]);
           if (!abandoned.committed) return undefined;
         }
         yield* providerSessions.forgetLoadedProviderThread({
@@ -2912,6 +3093,7 @@ export const layer: Layer.Layer<
           modelSelection: run.modelSelection,
           runtimePolicy: resolvedRuntimePolicy,
         });
+        if ((yield* enforceLiveRunBindingsBeforeRunning()) === null) return undefined;
         const replacement = yield* loadFromProvider(
           session.ensureThread({
             threadId: projection.thread.id,
@@ -2958,13 +3140,7 @@ export const layer: Layer.Layer<
           turnItem: handoffTurnItem,
           events: recoveryEventList,
         } = yield* recoveryRecords();
-        const replacementWrite = yield* eventSink.writeIfRunCurrent({
-          threadId: projection.thread.id,
-          runId: run.id,
-          activeAttemptId: attempt.id,
-          expectedStatus: "starting",
-          events: recoveryEventList,
-        });
+        const replacementWrite = yield* writeStartingIfRunCurrent(recoveryEventList);
         if (!replacementWrite.committed) return undefined;
         effectiveHandoffs = withRecoveryHandoff(handoff);
         resumeFellBack = true;
@@ -3064,8 +3240,8 @@ export const layer: Layer.Layer<
         status: "running",
         startedAt: now,
         startedModes: {
-          runtimeMode: projection.thread.runtimeMode,
-          interactionMode: projection.thread.interactionMode,
+          runtimeMode: postPolicyThread.runtimeMode,
+          interactionMode: postPolicyThread.interactionMode,
         },
       };
       const runningRootNode: OrchestrationV2ExecutionNode = {
@@ -3220,11 +3396,78 @@ export const layer: Layer.Layer<
         runId: run.id,
         activeAttemptId: attempt.id,
         expectedStatus: "starting",
+        ...(expectedBinding === undefined ? {} : { expectedBinding }),
         events,
       });
       if (!runningWrite.committed) {
+        if (runningWrite.bindingDrifted !== undefined) {
+          yield* settleBindingDriftFailure(runningWrite.bindingDrifted);
+        }
         return;
       }
+      const settleRunningBindingFailure = Effect.fn(
+        "ProviderTurnStartService.settleRunningBindingFailure",
+      )(function* (kind: EventSink.RunBindingDriftKind | "read_error", readError?: Error) {
+        const failed =
+          kind === "read_error"
+            ? {
+                signal: "runtime-recovery-read-failure",
+                title: "Couldn't read thread state",
+                error: readError ?? new Error("Failed to verify thread state before turn start."),
+                message: undefined,
+              }
+            : bindingFailure(kind);
+        const failedAt = yield* DateTime.now;
+        const activeThread = deliveryTarget.providerThread;
+        yield* writeBeforeStart({
+          run: runningRun,
+          rootNode: runningRootNode,
+          attempt: runningAttempt,
+          turnItems: projection.turnItems,
+          signal: failed.signal,
+          status: "failed",
+          expectedStatus: "running",
+          now: failedAt,
+          providerInstanceId: run.providerInstanceId,
+          itemProviderThreadId: activeThread.id,
+          providerThreadUpdate: {
+            ...activeThread,
+            status:
+              activeThread.status === "error"
+                ? "error"
+                : activeThread.nativeThreadRef === null
+                  ? "not_loaded"
+                  : "idle",
+            updatedAt: failedAt,
+          },
+          item: {
+            type: "error",
+            title: failed.title,
+            failure: makeProviderFailure({
+              cause: failed.error,
+              message: failed.message ?? startFailureMessage(failed.error),
+              class: "provider_error",
+            }),
+          },
+        });
+      });
+      const enforceLiveRunBindingsWhileRunning = Effect.fn(
+        "ProviderTurnStartService.enforceLiveRunBindingsWhileRunning",
+      )(function* () {
+        if (expectedBinding === undefined) return yield* isCurrentAttemptInStatus("running");
+        const checked = yield* Effect.result(verifyLiveRunBindings("running"));
+        if (checked._tag === "Failure") {
+          yield* settleRunningBindingFailure("read_error", checked.failure);
+          return false;
+        }
+        if (!checked.success.ok) {
+          if (checked.success.kind !== "stale") {
+            yield* settleRunningBindingFailure(checked.success.kind);
+          }
+          return false;
+        }
+        return true;
+      });
       // Delegated (app_owned) children run their own runs; getTurnStartContext selects only routable provider-native routes.
       const { routableSubagents } = projection;
       const persistHandoff = Effect.fn("ProviderTurnStartService.persist")(function* (
@@ -3257,6 +3500,8 @@ export const layer: Layer.Layer<
         deliveredItemIds,
         retryHandoff,
       };
+      // The first provider event reuses shouldStartProviderTurn to check ownership after delivery.
+      let providerStartIssued = false;
       const startWithHandoffs = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
         function* (turnInput: Parameters<typeof session.startTurn>[0], compact = false) {
           const { providerThread: targetThread, retryHandoff } = deliveryTarget;
@@ -3272,8 +3517,18 @@ export const layer: Layer.Layer<
                   (transfer.targetRunId === run.id || transfer.status === "pending"),
               ));
           const deferInline = compact || (slashCommand && !allowInlineAfterLeadingSwarm);
+          if (!(yield* enforceLiveRunBindingsWhileRunning())) {
+            return yield* new ProviderAdapter.ProviderAdapterTurnStartError({
+              driver: session.driver,
+              threadId: projection.thread.id,
+              providerThreadId: targetThread.id,
+              runId: run.id,
+              cause: new Error("Run binding drifted before context handoff delivery."),
+            });
+          }
+          const preDeliveryHandoffs = [...effectiveHandoffs, ...retryHandoff.handoffs];
           const delivery = yield* deliverContextHandoffs({
-            handoffs: [...effectiveHandoffs, ...retryHandoff.handoffs],
+            handoffs: preDeliveryHandoffs,
             deferInline,
             providerThread: targetThread,
             runId: run.id,
@@ -3282,15 +3537,35 @@ export const layer: Layer.Layer<
             ...(session.injectHistory === undefined
               ? {}
               : {
-                  inject: (history: ProviderAdapter.ProviderAdapterHistoricalContext) =>
-                    session.injectHistory!({
+                  inject: Effect.fn("ProviderTurnStartService.injectHistory")(function* (
+                    history: ProviderAdapter.ProviderAdapterHistoricalContext,
+                  ) {
+                    if (!(yield* enforceLiveRunBindingsWhileRunning())) {
+                      yield* Effect.forEach(preDeliveryHandoffs, persistHandoff, {
+                        discard: true,
+                      }).pipe(
+                        Effect.catchCause(() =>
+                          Effect.logWarning("Failed to restore pending context handoffs", {
+                            runId: run.id,
+                          }),
+                        ),
+                      );
+                      return yield* new ProviderAdapter.ProviderAdapterTurnStartError({
+                        driver: session.driver,
+                        threadId: projection.thread.id,
+                        providerThreadId: targetThread.id,
+                        runId: run.id,
+                        cause: new Error("Run binding drifted before native history injection."),
+                      });
+                    }
+                    return yield* session.injectHistory!({
                       providerThread: targetThread,
                       ...history,
-                    }),
+                    });
+                  }),
                 }),
             persist: persistHandoff,
           });
-          if (!(yield* isCurrentAttemptInStatus("running"))) return;
           const start = compact ? session.compactThread! : session.startTurn;
           const activeSideChatHandoff = sideChatHandoffForThread(targetThread);
           const pendingSideChatHandoff =
@@ -3353,6 +3628,23 @@ export const layer: Layer.Layer<
               : allowInlineAfterLeadingSwarm && promptBearingSwarm !== null
                 ? text.length - promptBearingSwarm.body.length
                 : text.length - userText.length;
+          if (!(yield* enforceLiveRunBindingsWhileRunning())) {
+            yield* delivery.unsent.pipe(
+              Effect.catchCause(() =>
+                Effect.logWarning("Failed to restore unsent context handoffs", {
+                  runId: run.id,
+                }),
+              ),
+            );
+            return yield* new ProviderAdapter.ProviderAdapterTurnStartError({
+              driver: session.driver,
+              threadId: projection.thread.id,
+              providerThreadId: targetThread.id,
+              runId: run.id,
+              cause: new Error("Run binding drifted before provider turn start."),
+            });
+          }
+          providerStartIssued = true;
           const operation =
             turnInput.resume && !prompted
               ? (session.resumeTurn?.({ ...resumeInput, messageId: resumeMessage.messageId }) ??
@@ -3466,6 +3758,7 @@ export const layer: Layer.Layer<
             (yield* hasPendingWork(runningProviderThread))
           )
             return undefined;
+          if (!(yield* enforceLiveRunBindingsWhileRunning())) return undefined;
           yield* Effect.logWarning("Recovering provider context in a fresh native session", {
             driver: session.driver,
             providerThreadId: providerThread.id,
@@ -3505,6 +3798,7 @@ export const layer: Layer.Layer<
             runId: run.id,
             activeAttemptId: attempt.id,
             expectedStatus: "running",
+            ...(expectedBinding === undefined ? {} : { expectedBinding }),
             events: [
               ...recoveryEventList,
               ...(yield* Effect.forEach(
@@ -3538,7 +3832,12 @@ export const layer: Layer.Layer<
               )),
             ],
           });
-          if (!recoveryWrite.committed) return undefined;
+          if (!recoveryWrite.committed) {
+            if (recoveryWrite.bindingDrifted !== undefined) {
+              yield* settleRunningBindingFailure(recoveryWrite.bindingDrifted);
+            }
+            return undefined;
+          }
           resumeFellBack = true;
           effectiveHandoffs = withRecoveryHandoff(handoff);
           deliveryTarget = {
@@ -3562,9 +3861,10 @@ export const layer: Layer.Layer<
               }),
         ),
       );
-      const deliverySession = carriesPendingContext
-        ? makeDeliverySession(session, startWithHandoffs)
-        : session;
+      const deliverySession =
+        carriesPendingContext || isUnattendedRequireIdleRun
+          ? makeDeliverySession(session, startWithHandoffs)
+          : session;
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
@@ -3600,7 +3900,18 @@ export const layer: Layer.Layer<
             sameNativeThread &&
             !acceptedAttempts.some((source) => source.nativeThreadId !== undefined)),
         readLatestProviderTurnOrdinal: runControls.readLatestProviderTurnOrdinal,
-        shouldStartProviderTurn: runControls.shouldStartProviderTurn,
+        shouldStartProviderTurn: () =>
+          providerStartIssued
+            ? isCurrentAttemptInStatus("running")
+            : enforceLiveRunBindingsWhileRunning().pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ProjectionStore.ProjectionStoreReadError({
+                      threadId: projection.thread.id,
+                      cause,
+                    }),
+                ),
+              ),
         shouldFinalizeRun: runControls.shouldFinalizeRun,
         hasUnpairedRunInterruptRequest: runControls.hasUnpairedRunInterruptRequest,
         loadRunInterruptReason: runControls.loadRunInterruptReason,

@@ -11,6 +11,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { STAGE_REVISION_RUN_AUTH_PREFIX } from "../orchestration-v2/StageRevisionAuthorization.ts";
 import { checkOptions } from "./options.ts";
 import { type StepReferences, stepReferences } from "./runReferences.ts";
 import type { WorkflowDefinition } from "./workflow.ts";
@@ -26,9 +27,13 @@ import {
 } from "./WorkflowStore.ts";
 
 export const RESERVED_WORKFLOW_STORE_KEY_PREFIXES = [
+  STAGE_REVISION_RUN_AUTH_PREFIX,
   "discussion-impl:idempotency:",
   "discussion-impl:baseline:",
   "discussion-stage-review-intent:",
+  "discussion-stage-review-auth:",
+  "discussion-stage-review-stop:",
+  "discussion-stage-review-autorevise:",
 ] as const;
 
 export const isReservedWorkflowStoreKey = (key: string): boolean =>

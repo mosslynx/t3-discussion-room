@@ -505,7 +505,8 @@ describe("discussion implementation & review workflow contracts", () => {
     expect(interleaved.active).toEqual(review2Armed);
     expect(interleaved.latestByThread.get(t1)).toEqual(review2Armed);
 
-    // V1 followUps must be strictly 0 | 2 | 4, and standalone resolveStageReview only accepts "accepted".
+    // V1 followUps must be strictly 0 | 2 | 4, V2 maxAutoRevisions must be strictly 0 | 1 | 2 | 3,
+    // and standalone resolveStageReview only accepts "accepted".
     const decodeStageReq = Schema.decodeUnknownOption(DiscussionStageReviewRequest);
     expect(Option.isSome(decodeStageReq({ followUps: 0 }))).toBe(true);
     expect(Option.isSome(decodeStageReq({ followUps: 2 }))).toBe(true);
@@ -513,6 +514,32 @@ describe("discussion implementation & review workflow contracts", () => {
     expect(Option.isNone(decodeStageReq({ followUps: 1 }))).toBe(true);
     expect(Option.isNone(decodeStageReq({ followUps: 3 }))).toBe(true);
     expect(Option.isNone(decodeStageReq({ followUps: 50 }))).toBe(true);
+    expect(Option.isSome(decodeStageReq({ maxAutoRevisions: 0 }))).toBe(true);
+    expect(Option.isSome(decodeStageReq({ maxAutoRevisions: 1 }))).toBe(true);
+    expect(Option.isSome(decodeStageReq({ maxAutoRevisions: 2 }))).toBe(true);
+    expect(Option.isSome(decodeStageReq({ maxAutoRevisions: 3 }))).toBe(true);
+    expect(Option.isNone(decodeStageReq({ maxAutoRevisions: 4 }))).toBe(true);
+    expect(Option.isNone(decodeStageReq({ maxAutoRevisions: -1 }))).toBe(true);
+
+    const v2Chained = decodeRecord({
+      ...awaiting,
+      reviewId: "stage-review:child-1",
+      rootReviewId: "stage-review:1",
+      parentReviewId: "stage-review:1",
+      maxAutoRevisions: 2,
+      autoRevisionCount: 1,
+      skippedOutsideRootScreenshotCount: 2,
+      verdict: {
+        decision: "revise",
+        reason: "Two blockers found.",
+        blockers: ["Fix layout collapse", "Guard empty input"],
+      },
+      autoStopReason: "revision_limit_reached",
+    });
+    expect(v2Chained.rootReviewId).toBe("stage-review:1");
+    expect(v2Chained.verdict?.decision).toBe("revise");
+    expect(v2Chained.skippedOutsideRootScreenshotCount).toBe(2);
+    expect(v2Chained.autoStopReason).toBe("revision_limit_reached");
 
     const decodeActionOption = Schema.decodeUnknownOption(DiscussionAction);
     expect(

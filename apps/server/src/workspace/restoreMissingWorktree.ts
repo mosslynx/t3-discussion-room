@@ -436,6 +436,10 @@ export class ThreadWorktreeRestore extends Context.Service<
     readonly pendingSetup: (
       thread: Pick<WorktreeThread, "projectId" | "worktreePath">,
     ) => Effect.Effect<RecreatedWorktree | undefined>;
+    /** Side-effect-free readiness check that distinguishes pending/running setup from read errors. */
+    readonly setupState: (
+      worktreePath: string,
+    ) => Effect.Effect<"clear" | "pending" | "read_error">;
     readonly setupDone: (worktreePath: string) => Effect.Effect<void, PlatformError.PlatformError>;
     /**
      * Runs `setup` only while no other setup for the checkout runs and it is still pending, so
@@ -523,6 +527,21 @@ export const layerThreadWorktreeRestore = Layer.effect(
           Effect.orElseSucceed(() => undefined),
         );
         return project === undefined ? undefined : { project, worktreePath };
+      }),
+      setupState: Effect.fn("ThreadWorktreeRestore.setupState")(function* (worktreePath: string) {
+        const resolved = path.resolve(worktreePath);
+        if (setupRunning.has(resolved) || setupPendingInMemory.has(resolved)) {
+          return "pending" as const;
+        }
+        const markerResult = yield* Effect.result(
+          pendingSetupMarker(worktreePath).pipe(
+            Effect.flatMap((marker) => fileSystem.exists(marker)),
+          ),
+        );
+        if (markerResult._tag === "Failure") {
+          return "read_error" as const;
+        }
+        return markerResult.success ? ("pending" as const) : ("clear" as const);
       }),
       // A marker left behind would rerun setup on the retried start, so this fails instead.
       setupDone: Effect.fn("ThreadWorktreeRestore.setupDone")(function* (worktreePath: string) {

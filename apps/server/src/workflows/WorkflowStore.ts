@@ -326,6 +326,19 @@ export class WorkflowStore extends Context.Service<
       name: string,
       change: Schema.Json,
     ) => Effect.Effect<void>;
+    readonly recordDiscussionBatch: (
+      runId: string,
+      changes: ReadonlyArray<{ readonly name: string; readonly change: Schema.Json }>,
+      kv?: {
+        readonly sets?: ReadonlyArray<{ readonly key: string; readonly valueJson: string }>;
+        readonly deletes?: ReadonlyArray<string>;
+      },
+    ) => Effect.Effect<void>;
+    /** Atomically checks completed message steps, claimed waits, and buffered mail at/after reviewTurn + 1. */
+    readonly hasDiscussionActivityAfterTurn: (
+      runId: string,
+      reviewTurn: number,
+    ) => Effect.Effect<boolean>;
     readonly discussionSummaryConfig: (
       runId: string,
       initial: DiscussionSummaryModel | undefined,
@@ -367,6 +380,16 @@ export class WorkflowStore extends Context.Service<
       readonly deadline: string | null;
     }) => Effect.Effect<void>;
     readonly waitClosed: (runId: string, name: string) => Effect.Effect<void>;
+    /** Atomically closes a wait and records its step completion and result in one transaction. */
+    readonly waitCompleted: (wait: {
+      readonly runId: string;
+      readonly name: string;
+      readonly detail: string | null;
+      readonly result?: {
+        readonly value: Schema.Json;
+        readonly keepFullReply?: boolean;
+      };
+    }) => Effect.Effect<void>;
     /** The wait takes signals again, under a fresh wake: what woke it was not for it. */
     readonly waitReopened: (runId: string, name: string, token: string) => Effect.Effect<void>;
     /** Takes the wait for one signal. False when another signal already has it. */
@@ -1235,6 +1258,96 @@ export const make = Effect.gen(function* () {
         ),
       );
     }, Effect.uninterruptible),
+    recordDiscussionBatch: Effect.fn("WorkflowStore.recordDiscussionBatch")(function* (
+      runId,
+      stepChanges,
+      kv,
+    ) {
+      const at = yield* now;
+      yield* write(
+        runId,
+        withDiscussionChange(
+          runId,
+          Effect.gen(function* () {
+            for (const entry of stepChanges) {
+              yield* sql`
+                INSERT INTO workflow_steps (run_id, name, kind, status, attempts, started_at, ended_at, result_json)
+                VALUES (${runId}, ${entry.name}, 'step', 'completed', 1, ${at}, ${at}, ${jsonText(entry.change)})
+              `;
+            }
+            for (const entry of kv?.sets ?? []) {
+              yield* sql`
+                INSERT INTO workflow_store (key, value_json, updated_at)
+                VALUES (${entry.key}, ${entry.valueJson}, ${at})
+                ON CONFLICT (key) DO UPDATE
+                SET value_json = excluded.value_json, updated_at = excluded.updated_at
+              `;
+            }
+            for (const key of kv?.deletes ?? []) {
+              yield* sql`DELETE FROM workflow_store WHERE key = ${key}`;
+            }
+          }),
+        ),
+      );
+    }, Effect.uninterruptible),
+    hasDiscussionActivityAfterTurn: Effect.fn("WorkflowStore.hasDiscussionActivityAfterTurn")(
+      function* (runId, reviewTurn) {
+        const at = yield* now;
+        const nextTurn = reviewTurn + 1;
+        const mailPrefix = jsonText(["run", runId]).slice(0, -1) + ",";
+        return yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              const stepRows = yield* sql<{ name: string }>`
+                SELECT name FROM workflow_steps
+                WHERE run_id = ${runId}
+                  AND name GLOB 'message-[0-9]*'
+                  AND status = 'completed'
+                  AND result_json IS NOT NULL
+              `;
+              if (
+                stepRows.some((row) => {
+                  const match = /^message-(\d+)$/.exec(row.name);
+                  return match !== null && Number(match[1]) >= nextTurn;
+                })
+              ) {
+                return true;
+              }
+              const waitRows = yield* sql<{ name: string }>`
+                SELECT name FROM workflow_waits
+                WHERE run_id = ${runId}
+                  AND woke_json IS NOT NULL
+                  AND name GLOB 'message-[0-9]*'
+              `;
+              if (
+                waitRows.some((row) => {
+                  const match = /^message-(\d+)$/.exec(row.name);
+                  return match !== null && Number(match[1]) >= nextTurn;
+                })
+              ) {
+                return true;
+              }
+              const mailRows = yield* sql<{ address: string }>`
+                SELECT address FROM workflow_mail
+                WHERE address >= ${mailPrefix}
+                  AND address < ${prefixUpperBound(mailPrefix)}
+                  AND expires_at > ${at}
+              `;
+              return mailRows.some((row) => {
+                const parsed = jsonValue(row.address);
+                if (!Array.isArray(parsed) || parsed[0] !== "run" || parsed[1] !== runId) {
+                  return false;
+                }
+                const waitName = parsed[2];
+                if (typeof waitName !== "string") return false;
+                const match = /^message-(\d+)$/.exec(waitName);
+                return match !== null && Number(match[1]) >= nextTurn;
+              });
+            }),
+          )
+          .pipe(Effect.orDie);
+      },
+    ),
     discussionSummaryConfig: Effect.fn("WorkflowStore.discussionSummaryConfig")(
       function* (runId, initial) {
         const rows = yield* sql<Pick<StepRow, "name" | "status" | "result_json">>`
@@ -1430,6 +1543,53 @@ export const make = Effect.gen(function* () {
         sql`DELETE FROM workflow_waits WHERE run_id = ${runId} AND name = ${name}`,
       );
     }),
+    waitCompleted: Effect.fn("WorkflowStore.waitCompleted")(function* (wait) {
+      const at = yield* now;
+      const keptResult =
+        wait.result === undefined
+          ? undefined
+          : (() => {
+              const full = jsonText(wait.result.value);
+              return wait.result.keepFullReply || full.length <= STEP_RESULT_KEPT
+                ? full
+                : jsonText(stepResultCut(full));
+            })();
+      yield* write(
+        wait.runId,
+        sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`
+              DELETE FROM workflow_waits WHERE run_id = ${wait.runId} AND name = ${wait.name}
+            `;
+            if (keptResult !== undefined) {
+              yield* sql`
+                UPDATE workflow_steps
+                SET status = 'completed',
+                    detail = ${wait.detail === null ? null : detailCut(wait.detail)},
+                    ended_at = ${at},
+                    result_json = ${keptResult},
+                    said = NULL
+                WHERE run_id = ${wait.runId} AND name = ${wait.name}
+              `;
+            } else {
+              yield* sql`
+                UPDATE workflow_steps
+                SET status = 'completed',
+                    detail = ${wait.detail === null ? null : detailCut(wait.detail)},
+                    ended_at = ${at}
+                WHERE run_id = ${wait.runId} AND name = ${wait.name}
+              `;
+            }
+            yield* sql`
+              UPDATE workflow_runs SET
+                pauses = CASE WHEN ended_at IS NULL AND status != 'paused' THEN 0 ELSE pauses END,
+                updated_at = CASE WHEN workflow = ${DISCUSSION_WORKFLOW} THEN ${updatedAt(at)} ELSE updated_at END
+              WHERE run_id = ${wait.runId} AND (workflow = ${DISCUSSION_WORKFLOW} OR (ended_at IS NULL AND status != 'paused'))
+            `;
+          }),
+        ),
+      );
+    }, Effect.uninterruptible),
     waitReopened: Effect.fn("WorkflowStore.waitReopened")(function* (runId, name, token) {
       yield* write(
         runId,

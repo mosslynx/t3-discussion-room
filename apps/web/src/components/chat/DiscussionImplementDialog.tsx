@@ -12,10 +12,12 @@ import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environ
 import {
   DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
   DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS,
+  DISCUSSION_STAGE_REVIEW_MAX_AUTO_REVISIONS_PRESETS,
   clampManagedRuntimeMode,
   resolveActiveDiscussionStageReview,
   type DiscussionInput,
   type DiscussionStageReviewFollowUps,
+  type DiscussionStageReviewMaxAutoRevisions,
   type DiscussionStageReviewRequest,
   type EnvironmentId,
   type ModelSelection,
@@ -106,6 +108,7 @@ interface FrozenDiscussionImplementationRequest {
 }
 
 const STAGE_REVIEW_FOLLOW_UP_PRESETS = DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS;
+const STAGE_REVIEW_MAX_AUTO_REVISIONS_PRESETS = DISCUSSION_STAGE_REVIEW_MAX_AUTO_REVISIONS_PRESETS;
 
 export interface DiscussionImplementDialogRequest {
   readonly turn: number;
@@ -256,6 +259,8 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
   const [stageFollowUps, setStageFollowUps] = useState<DiscussionStageReviewFollowUps>(
     DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
   );
+  const [stageMaxAutoRevisions, setStageMaxAutoRevisions] =
+    useState<DiscussionStageReviewMaxAutoRevisions>(0);
   const [brief, setBrief] = useState(initialBriefState.brief);
   const [briefTouched, setBriefTouched] = useState(false);
   const [summaryPrepopulated, setSummaryPrepopulated] = useState(initialBriefState.includesSummary);
@@ -308,6 +313,8 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
     environment?.serverConfig?.environment.capabilities.discussionMemberFork === true;
   const supportsDiscussionStageReview =
     environment?.serverConfig?.environment.capabilities.discussionStageReview === true;
+  const supportsDiscussionStageAutoRevise =
+    environment?.serverConfig?.environment.capabilities.discussionStageAutoRevise === true;
   const activeStageReview = resolveActiveDiscussionStageReview(props.steps);
   const hasBlockingStageReview =
     activeStageReview !== null &&
@@ -473,6 +480,9 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
           ...(stageName.trim() ? { stage: stageName.trim() } : {}),
           ...(stageFocus.trim() ? { focus: stageFocus.trim() } : {}),
           followUps: stageFollowUps,
+          ...(supportsDiscussionStageAutoRevise && stageMaxAutoRevisions > 0
+            ? { maxAutoRevisions: stageMaxAutoRevisions }
+            : {}),
         }
       : undefined;
     const resolveStageReviewId = props.request.resolveStageReviewId?.trim() || undefined;
@@ -1307,6 +1317,57 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
                         ))}
                       </div>
                     </div>
+
+                    {supportsDiscussionStageAutoRevise ? (
+                      <div className="grid gap-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-2xs font-medium text-muted-foreground">
+                            <T>Max auto-revisions</T>
+                          </span>
+                          <div
+                            role="group"
+                            aria-label={gt`Max auto-revisions`}
+                            className="inline-flex items-center rounded-lg bg-muted/50 p-0.5 text-xs"
+                          >
+                            {STAGE_REVIEW_MAX_AUTO_REVISIONS_PRESETS.map((preset) => (
+                              <button
+                                key={preset}
+                                type="button"
+                                disabled={submitting}
+                                aria-pressed={stageMaxAutoRevisions === preset}
+                                onClick={() => {
+                                  setStageMaxAutoRevisions(preset);
+                                  markPendingLinkRetryDirty();
+                                }}
+                                className={cn(
+                                  "inline-flex h-6 cursor-pointer items-center rounded-md px-2.5 text-xs transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60",
+                                  stageMaxAutoRevisions === preset
+                                    ? "bg-background font-medium text-foreground shadow-xs"
+                                    : "text-muted-foreground hover:text-foreground",
+                                )}
+                              >
+                                {preset === 0 ? (
+                                  <T>Off</T>
+                                ) : preset === 1 ? (
+                                  <T>1 time</T>
+                                ) : (
+                                  gt`${{ count: preset }} times`
+                                )}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                        {stageMaxAutoRevisions > 0 ? (
+                          <p className="text-2xs leading-relaxed text-muted-foreground">
+                            <T>
+                              Automatically sends clear blockers back to the implementation thread
+                              with additional model calls and code edits. Stops on pass,
+                              disagreement, or limit; you still confirm before accepting.
+                            </T>
+                          </p>
+                        ) : null}
+                      </div>
+                    ) : null}
 
                     {targetUsesRootWorkspace ? (
                       <p className="flex items-start gap-1.5 text-2xs leading-relaxed text-warning">

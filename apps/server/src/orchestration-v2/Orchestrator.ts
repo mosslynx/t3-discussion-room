@@ -13,6 +13,7 @@ import type {
   ThreadGroup,
 } from "@t3tools/contracts";
 import {
+  hasIndependentRunOrUserSteerSinceAnchor,
   latestExecutedRun,
   latestRootProviderFailure,
   orchestrationV2WorktreePending,
@@ -116,6 +117,12 @@ import { isPlaceholderThreadTitle } from "./placeholderThreadTitle.ts";
 import { combinePullRequestWatchWakes, type PullRequestWatchWake } from "./pullRequestWatch.ts";
 import { outputRequestProblem } from "./runOutput.ts";
 import { userFacingDispatchErrorMessage } from "./UserFacingErrors.ts";
+import * as ServerConfig from "../config.ts";
+import {
+  isUnattendedStageRevisionRun,
+  stageRevisionSessionRefusal,
+} from "./StageRevisionAuthorization.ts";
+import * as AuthSessions from "../persistence/AuthSessions.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import { withoutParentSpan } from "../serverActivation.ts";
 import { recordThreadOpen } from "@t3tools/shared/paletteSearch";
@@ -224,6 +231,8 @@ import {
   emptyProjection,
   isSnoozed,
   threadShellFromProjection,
+  ProjectionStoreReadError,
+  ProjectionStoreThreadNotFoundError,
   ProjectionStoreV2,
   type ProjectionRecordField,
   type ProjectionTimelinePage,
@@ -246,12 +255,17 @@ import { BackgroundCompactions } from "./BackgroundCompactionService.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { ProviderSwitchServiceV2 } from "./ProviderSwitchService.ts";
 import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
-import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
+import {
+  isRuntimePolicyAboveCeilingError,
+  RuntimePolicyV2,
+  type RuntimePolicyV2Error,
+} from "./RuntimePolicy.ts";
 import {
   endOrphanedNativeSubagent,
   endRunlessRootTurns,
   makeSubagentChildThread,
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
+  subagentHoldsCompletion,
   subagentResultForRun,
   delegatedTaskProgress,
   delegatedTaskReportRuns,
@@ -331,6 +345,17 @@ export class OrchestratorProjectionError extends Schema.TaggedError<Orchestrator
 }
 
 const isOrchestratorProjectionError = Schema.is(OrchestratorProjectionError);
+const isProjectionReadError = Schema.is(ProjectionStoreReadError);
+const isProjectionThreadNotFound = Schema.is(ProjectionStoreThreadNotFoundError);
+
+export function isProjectionThreadNotFoundCause(cause: unknown): boolean {
+  let current = cause;
+  for (let depth = 0; depth < 4 && current !== null && typeof current === "object"; depth += 1) {
+    if (isProjectionThreadNotFound(current)) return true;
+    current = "cause" in current ? current.cause : undefined;
+  }
+  return false;
+}
 
 export class OrchestratorDomainEventStreamError extends Schema.TaggedError<OrchestratorDomainEventStreamError>()(
   "OrchestratorDomainEventStreamError",
@@ -469,6 +494,44 @@ export class OrchestratorCommandIdConflictError extends Schema.TaggedError<Orche
   }
 }
 
+export const REQUIRE_IDLE_AFTER_RUN_MISMATCH_MARKER = "[require_idle_after_run_mismatch]";
+export const REQUIRE_IDLE_AFTER_RUN_AUTH_MISMATCH_MARKER = "[require_idle_after_run_auth_mismatch]";
+
+export class OrchestratorRequireIdleMismatchError extends Schema.TaggedError<OrchestratorRequireIdleMismatchError>()(
+  "OrchestratorRequireIdleMismatchError",
+  {
+    commandId: CommandId,
+    commandType: Schema.String,
+    threadId: ThreadId,
+    reason: Schema.String,
+    authorizationChanged: Schema.optional(Schema.Boolean),
+  },
+) {
+  override get message(): string {
+    const marker =
+      this.authorizationChanged === true
+        ? REQUIRE_IDLE_AFTER_RUN_AUTH_MISMATCH_MARKER
+        : REQUIRE_IDLE_AFTER_RUN_MISMATCH_MARKER;
+    return `${marker} ${this.reason}`;
+  }
+}
+
+export class OrchestratorRequireIdleReadError extends Schema.TaggedError<OrchestratorRequireIdleReadError>()(
+  "OrchestratorRequireIdleReadError",
+  {
+    commandId: CommandId,
+    commandType: Schema.String,
+    threadId: ThreadId,
+    cause: Schema.Defect(),
+  },
+) {
+  override get message(): string {
+    return `Temporary failure while verifying workspace or session authorization for ${this.threadId}.`;
+  }
+}
+
+const isOrchestratorRequireIdleReadError = Schema.is(OrchestratorRequireIdleReadError);
+
 export const OrchestratorV2Error = Schema.Union([
   OrchestratorDispatchError,
   OrchestratorThreadAlreadyExistsError,
@@ -484,6 +547,8 @@ export const OrchestratorV2Error = Schema.Union([
   OrchestratorProviderSelectionBusyError,
   OrchestratorRuntimeModeAboveCeilingError,
   OrchestratorSteerBlockedByQuestionError,
+  OrchestratorRequireIdleMismatchError,
+  OrchestratorRequireIdleReadError,
 ]);
 export type OrchestratorV2Error = typeof OrchestratorV2Error.Type;
 
@@ -1974,6 +2039,88 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const commandReceipts = yield* CommandReceiptStoreV2;
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
   const projects = yield* ProjectStore.ProjectStoreV2;
+  const authSessions = yield* Effect.serviceOption(AuthSessions.AuthSessionRepository);
+  const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const resolveBoundWorkspaceRoot = (projectId: ProjectId) =>
+    projects.get(projectId).pipe(
+      Effect.map((found) => (Option.isSome(found) ? found.value.workspaceRoot : undefined)),
+      Effect.orElseSucceed(() => undefined),
+    );
+  const verifyRequireIdleWorkspaceAndAuth = Effect.fn(
+    "Orchestrator.verifyRequireIdleWorkspaceAndAuth",
+  )(function* (
+    command: Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>,
+    guard: NonNullable<
+      Extract<
+        OrchestrationV2ServerCommand,
+        { readonly type: "message.dispatch" }
+      >["requireIdleAfterRun"]
+    >,
+    thread: OrchestrationV2AppThread | null,
+  ) {
+    if (
+      thread === null ||
+      thread.deletedAt !== null ||
+      thread.archivedAt !== null ||
+      thread.settledOverride === "settled" ||
+      thread.projectId !== guard.expectedProjectId ||
+      thread.worktreePath !== guard.expectedWorktreePath ||
+      thread.runtimeMode !== guard.expectedRuntimeMode ||
+      thread.interactionMode !== guard.expectedInteractionMode ||
+      !modelSelectionsEqual(thread.modelSelection, guard.expectedModelSelection) ||
+      (command.modelSelection !== undefined &&
+        !modelSelectionsEqual(command.modelSelection, guard.expectedModelSelection)) ||
+      guard.expectedWorkspaceRoot === undefined
+    ) {
+      return {
+        ok: false,
+        authorizationChanged: false,
+        reason: "Implementation thread changed before automatic stage revision.",
+      } as const;
+    }
+    const readError = (cause: unknown) =>
+      new OrchestratorRequireIdleReadError({
+        commandId: command.commandId,
+        commandType: command.type,
+        threadId: command.threadId,
+        cause,
+      });
+    const projectRecord = yield* projects.get(thread.projectId).pipe(Effect.mapError(readError));
+    if (
+      Option.isNone(projectRecord) ||
+      projectRecord.value.workspaceRoot !== guard.expectedWorkspaceRoot
+    ) {
+      return {
+        ok: false,
+        authorizationChanged: false,
+        reason: "Project workspace directory changed before automatic stage revision.",
+      } as const;
+    }
+    if (guard.expectedAuthSessionId === undefined || Option.isNone(authSessions)) {
+      return {
+        ok: false,
+        authorizationChanged: true,
+        reason: "Missing initiating session authorization.",
+      } as const;
+    }
+    const session = yield* authSessions.value
+      .getById({ sessionId: guard.expectedAuthSessionId })
+      .pipe(Effect.mapError(readError));
+    const reason = stageRevisionSessionRefusal(
+      Option.getOrUndefined(session),
+      yield* DateTime.now,
+      Option.getOrUndefined(serverConfig),
+    );
+    if (reason !== undefined) return { ok: false, authorizationChanged: true, reason } as const;
+    return {
+      ok: true,
+      stageRevisionAuth: {
+        authSessionId: guard.expectedAuthSessionId,
+        expectedProjectId: guard.expectedProjectId,
+        expectedModelSelection: guard.expectedModelSelection,
+      },
+    } as const;
+  });
   const taskFolderStore = yield* TaskFolderStore.TaskFolderStore;
   const worktreeSetupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
   const projectionStore = yield* ProjectionStoreV2;
@@ -2008,6 +2155,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     runtimePolicy
       .resolve({ thread, modelSelection, includeWorkspace: false })
       .pipe(Effect.map((policy) => policy.cwd));
+  const mapCheckpointCwdError =
+    (command: Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>) =>
+    <A, R>(
+      effect: Effect.Effect<A, RuntimePolicyV2Error, R>,
+    ): Effect.Effect<A, OrchestratorDispatchError | OrchestratorRequireIdleReadError, R> =>
+      effect.pipe(
+        Effect.mapError((cause) =>
+          command.requireIdleAfterRun !== undefined &&
+          cause._tag === "RuntimePolicyResolveError" &&
+          cause.cause !== undefined &&
+          cause.cause !== "Project not found."
+            ? new OrchestratorRequireIdleReadError({
+                commandId: command.commandId,
+                commandType: command.type,
+                threadId: command.threadId,
+                cause,
+              })
+            : new OrchestratorDispatchError({
+                commandId: command.commandId,
+                commandType: command.type,
+                cause,
+              }),
+        ),
+      );
   const threadForkService = yield* ThreadForkServiceV2;
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   // Usage snapshots repeat the running turn. Once the queue is empty, only parking
@@ -3545,11 +3716,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ))
           ? "explicit-queue"
           : "automatic-queue";
+      const boundWorkspaceRoot = yield* resolveBoundWorkspaceRoot(projection.thread.projectId);
       const startingRun: OrchestrationV2Run = {
         ...queuedRun,
         providerThreadId: queuedProviderThread.id,
         ordinal,
         status: "starting",
+        boundWorktreePath: projection.thread.worktreePath,
+        ...(boundWorkspaceRoot === undefined ? {} : { boundWorkspaceRoot }),
         queuePosition: null,
         startedAt: null,
         contextHandoffId: activeHandoff?.id ?? null,
@@ -8261,8 +8435,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }),
         ),
       );
+    const boundWorkspaceRoot = yield* resolveBoundWorkspaceRoot(input.projection.thread.projectId);
+    const {
+      expectedRuntimeMode: _expectedRuntimeMode,
+      expectedInteractionMode: _expectedInteractionMode,
+      boundWorkspaceRoot: _previousWorkspaceRoot,
+      ...restartBaseRun
+    } = targetRun;
     const restartedRun: OrchestrationV2Run = {
-      ...targetRun,
+      ...restartBaseRun,
       providerInstanceId: input.modelSelection.instanceId,
       modelSelection: input.modelSelection,
       providerThreadId: restartProviderThread.id,
@@ -8270,6 +8451,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       activeAttemptId: nextAttemptId,
       userMessageId: input.messageId,
       status: "starting",
+      boundWorktreePath: input.projection.thread.worktreePath,
+      ...(boundWorkspaceRoot === undefined ? {} : { boundWorkspaceRoot }),
       contextHandoffId: restartHandoff?.id ?? targetRun.contextHandoffId,
     };
     const nextAttempt: OrchestrationV2RunAttempt = {
@@ -8559,16 +8742,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.usageLimitContinuationOfRunId,
       command.steerFollowUpOfRunId,
       command.delegatedCompletion?.parentRunId,
+      command.requireIdleAfterRun?.afterRunId,
       ...(command.dispatchMode.type === "steer_active" ||
       command.dispatchMode.type === "restart_active"
         ? [command.dispatchMode.targetRunId]
         : []),
     ].flatMap((runId) => (runId === undefined ? [] : [runId]));
-    // Idle compaction's busy check looks for a delegated result's message under any old run.
+    // Idle compaction and requireIdleAfterRun guards inspect full runs and unattached user messages.
     let projection = yield* getProjectionWithPendingEvents(
       command.threadId,
       events,
-      command.idleCompaction === undefined
+      command.idleCompaction === undefined && command.requireIdleAfterRun === undefined
         ? {
             keepRunIds,
             keepMessageId: command.messageId,
@@ -8657,6 +8841,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const now = yield* DateTime.now;
       if (
         run?.id !== command.usageLimitContinuationOfRunId ||
+        isUnattendedStageRevisionRun(run) ||
         failure?.class !== "usage_limit" ||
         threadShellFromProjection(projection).lastErrorClass !== "usage_limit" ||
         !recovery?.autoResume ||
@@ -8701,6 +8886,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const source = projection.runs.find((run) => run.id === command.restartContinuationOfRunId);
       if (
         !source ||
+        isUnattendedStageRevisionRun(source) ||
         !(
           isRestartContinuationSource(source, projection.providerTurns) ||
           continuationFailedBeforePrompt(source, projection.providerTurns)
@@ -8772,6 +8958,89 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
 
+    if (command.requireIdleAfterRun !== undefined) {
+      const guard = command.requireIdleAfterRun;
+      if (
+        command.createdBy !== "system" ||
+        command.creationSource !== "server" ||
+        command.dispatchMode.type !== "start_immediately"
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "requireIdleAfterRun is reserved for server-initiated immediate dispatches.",
+        });
+      }
+      const anchor = projection.runs.find((run) => run.id === guard.afterRunId);
+      const implementationAnchor =
+        guard.implementationRunId === undefined
+          ? anchor
+          : projection.runs.find((run) => run.id === guard.implementationRunId);
+      const hasBusyOrQueuedRun =
+        projection.runs.some(
+          (run) =>
+            isActiveRun(run) ||
+            run.status === "queued" ||
+            run.delegatedCompletion?.delivery != null,
+        ) ||
+        projection.subagents.some(subagentHoldsCompletion) ||
+        projection.providerThreads.some((thread) =>
+          backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []),
+        );
+      const hasInterferenceSinceAnchor =
+        anchor !== undefined &&
+        hasIndependentRunOrUserSteerSinceAnchor({
+          runs: projection.runs,
+          messages: projection.messages,
+          turnItems: projection.turnItems,
+          implementationRunId: guard.implementationRunId ?? guard.afterRunId,
+          settledRunId: guard.afterRunId,
+        });
+      const hasPendingUserMessage = projection.messages.some(
+        (message) =>
+          message.role === "user" && message.runId === null && message.id !== command.messageId,
+      );
+      const hasPendingRequest = projection.runtimeRequests.some(
+        (request) => request.status === "pending",
+      );
+      const workspaceHeld = yield* worktreeSetupTracker.workspaceIsHeld(command.threadId);
+      if (
+        anchor === undefined ||
+        anchor.status !== "completed" ||
+        implementationAnchor === undefined ||
+        implementationAnchor.status !== "completed" ||
+        hasBusyOrQueuedRun ||
+        hasInterferenceSinceAnchor ||
+        hasPendingUserMessage ||
+        hasPendingRequest ||
+        workspaceHeld ||
+        worktreeSetupPending(projection)
+      ) {
+        return yield* new OrchestratorRequireIdleMismatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          threadId: command.threadId,
+          reason: "Thread is no longer idle at the expected run for automatic stage revision.",
+        });
+      }
+      // Verify live project root & initiating session before planning; EventSink.commitCommand
+      // repeats this exact check atomically inside the SQLite commit transaction.
+      const workspaceAndAuthCheck = yield* verifyRequireIdleWorkspaceAndAuth(
+        command,
+        guard,
+        projection.thread,
+      );
+      if (!workspaceAndAuthCheck.ok) {
+        return yield* new OrchestratorRequireIdleMismatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          threadId: command.threadId,
+          ...(workspaceAndAuthCheck.authorizationChanged ? { authorizationChanged: true } : {}),
+          reason: workspaceAndAuthCheck.reason,
+        });
+      }
+    }
+
     if (projection.thread.lastVisitedAt === null && !isNativeMaintenanceCommand(command)) {
       const now = yield* DateTime.now;
       // Null keeps imported history read. The first fresh dispatch establishes
@@ -8828,12 +9097,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
       projection = applyToProjection(projection, event);
     }
-    // Background wakes, delegated completions and scheduled-task runs continue work the user
-    // already snoozed, so only a message someone actually sent ends the snooze.
+    // Background wakes, delegated completions, scheduled tasks, and automatic stage revisions
+    // continue work the user already snoozed, so only a message someone actually sent ends the snooze.
     const automaticWake =
       command.notification !== undefined ||
       command.delegatedCompletion !== undefined ||
-      command.scheduledTaskId !== undefined;
+      command.scheduledTaskId !== undefined ||
+      command.requireIdleAfterRun !== undefined;
     if (projection.thread.snoozedUntil != null && !automaticWake) {
       const now = yield* DateTime.now;
       const thread: OrchestrationV2AppThread = {
@@ -9445,6 +9715,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       dispatchMode.type === "start_immediately" ||
       dispatchMode.type === "queue_after_active";
     const shouldQueue = queueBehindRun !== undefined && startsOrQueuesRun;
+    if (
+      command.requireIdleAfterRun !== undefined &&
+      (dispatchMode.type !== "start_immediately" || shouldQueue)
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Automatic stage revision cannot queue behind active thread work.",
+      });
+    }
+    const expectedModes =
+      command.requireIdleAfterRun === undefined
+        ? {}
+        : {
+            expectedRuntimeMode: command.requireIdleAfterRun.expectedRuntimeMode,
+            expectedInteractionMode: command.requireIdleAfterRun.expectedInteractionMode,
+          };
     // An explicit pick queued ahead reaches the thread only when its run starts. A goal or
     // restart command that stops the active run goes first, so nothing queued applies before it.
     // Buffered provider wakes drain output their own provider already produced.
@@ -10081,23 +10368,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ),
               updatedAt: now,
             };
-      const checkpointScope =
+      const checkpointCwd =
         dispatchMode.type === "defer_start"
           ? null
           : yield* resolveCheckpointCwd(projection.thread, modelSelection).pipe(
-              mapDispatchError(command),
-              Effect.flatMap((cwd) =>
-                checkpointService.prepareRootRunScope({
-                  threadId: command.threadId,
-                  runId,
-                  rootNodeId,
-                  providerThreadId,
-                  cwd: cwd ?? projection.thread.worktreePath ?? process.cwd(),
-                  createdAt: now,
-                }),
-              ),
-              mapDispatchError(command),
+              mapCheckpointCwdError(command),
             );
+      const checkpointScope =
+        dispatchMode.type === "defer_start"
+          ? null
+          : yield* checkpointService
+              .prepareRootRunScope({
+                threadId: command.threadId,
+                runId,
+                rootNodeId,
+                providerThreadId,
+                cwd: checkpointCwd ?? projection.thread.worktreePath ?? process.cwd(),
+                createdAt: now,
+              })
+              .pipe(mapDispatchError(command));
+      const boundWorkspaceRoot =
+        dispatchMode.type === "defer_start" && dispatchMode.workspaceStrategy !== undefined
+          ? undefined
+          : command.requireIdleAfterRun === undefined
+            ? yield* resolveBoundWorkspaceRoot(projection.thread.projectId)
+            : command.requireIdleAfterRun.expectedWorkspaceRoot;
       const run: OrchestrationV2Run = {
         id: runId,
         threadId: command.threadId,
@@ -10127,7 +10422,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
         ...(dispatchMode.type === "defer_start" && dispatchMode.workspaceStrategy !== undefined
           ? { workspacePreparation: dispatchMode.workspaceStrategy }
-          : {}),
+          : {
+              boundWorktreePath: projection.thread.worktreePath,
+              ...(boundWorkspaceRoot === undefined ? {} : { boundWorkspaceRoot }),
+            }),
+        ...expectedModes,
         ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
         ...wakeWorkStartedAt(projection, command),
         ...(freshContext ? { freshContext: true } : {}),
@@ -10480,7 +10779,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       dispatchMode.type === "defer_start"
         ? null
         : yield* resolveCheckpointCwd(projection.thread, modelSelection).pipe(
-            mapDispatchError(command),
+            mapCheckpointCwdError(command),
           );
 
     const capabilities = yield* adapter.getCapabilities().pipe(
@@ -10980,6 +11279,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   }),
               ),
             );
+    const boundWorkspaceRoot =
+      dispatchMode.type === "defer_start" && dispatchMode.workspaceStrategy !== undefined
+        ? undefined
+        : command.requireIdleAfterRun === undefined
+          ? yield* resolveBoundWorkspaceRoot(projection.thread.projectId)
+          : command.requireIdleAfterRun.expectedWorkspaceRoot;
     const run: OrchestrationV2Run = {
       id: runId,
       threadId: command.threadId,
@@ -11014,7 +11319,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
       ...(dispatchMode.type === "defer_start" && dispatchMode.workspaceStrategy !== undefined
         ? { workspacePreparation: dispatchMode.workspaceStrategy }
-        : {}),
+        : {
+            boundWorktreePath: projection.thread.worktreePath,
+            ...(boundWorkspaceRoot === undefined ? {} : { boundWorkspaceRoot }),
+          }),
+      ...expectedModes,
       ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
       ...wakeWorkStartedAt(projection, command),
       ...output,
@@ -14966,6 +15275,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           updatedAt: now,
         },
       });
+      const boundWorkspaceRoot = yield* resolveBoundWorkspaceRoot(projection.thread.projectId);
       yield* emitEvent({
         type: "run.updated",
         threadId: command.threadId,
@@ -14973,7 +15283,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         nodeId: state.rootNode.id,
         providerInstanceId: state.run.providerInstanceId,
         occurredAt: now,
-        payload: { ...state.run, status: "starting" },
+        payload: {
+          ...state.run,
+          status: "starting",
+          boundWorktreePath: projection.thread.worktreePath,
+          ...(boundWorkspaceRoot === undefined ? {} : { boundWorkspaceRoot }),
+        },
       });
       yield* Ref.update(effects, (existing) => [
         ...existing,
@@ -19369,14 +19684,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       "orchestration_v2.thread_id": commandThreadId(command),
     });
 
+    const guardedDispatch =
+      command.type === "message.dispatch" && command.requireIdleAfterRun !== undefined;
     const existingReceipt = yield* commandReceipts.getByCommandId(command.commandId).pipe(
-      Effect.mapError(
-        (cause) =>
-          new OrchestratorDispatchError({
-            commandId: command.commandId,
-            commandType: command.type,
-            cause,
-          }),
+      Effect.mapError((cause) =>
+        guardedDispatch
+          ? new OrchestratorRequireIdleReadError({
+              commandId: command.commandId,
+              commandType: command.type,
+              threadId: command.threadId,
+              cause,
+            })
+          : new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause,
+            }),
       ),
     );
 
@@ -19407,10 +19730,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command.dispatchMode.type === "queue_after_active" ||
         command.dispatchMode.type === "defer_start")
     ) {
-      yield* mapDispatchError(command)(
-        requeueUnreadSteers(command.threadId).pipe(
-          Effect.andThen(startNextQueuedRun(command.threadId, { latestRunEnded: true })),
-        ),
+      yield* requeueUnreadSteers(command.threadId).pipe(
+        Effect.andThen(startNextQueuedRun(command.threadId, { latestRunEnded: true })),
+        Effect.mapError((cause) => {
+          if (guardedDispatch && isOrchestratorProjectionError(cause)) return cause;
+          if (
+            guardedDispatch &&
+            (isProjectionReadError(cause) || isProjectionThreadNotFound(cause))
+          ) {
+            return new OrchestratorProjectionError({ threadId: command.threadId, cause });
+          }
+          return new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause,
+          });
+        }),
       );
     }
 
@@ -19446,12 +19781,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
       Effect.catch((cause) =>
         Effect.gen(function* () {
+          if (
+            guardedDispatch &&
+            cause._tag === "OrchestratorDispatchError" &&
+            isProjectionReadError(cause.cause) &&
+            !isProjectionThreadNotFoundCause(cause.cause)
+          ) {
+            return yield* new OrchestratorProjectionError({
+              threadId: command.threadId,
+              cause: cause.cause,
+            });
+          }
           // Refusals depend on modes or an open question the user can change; a recorded rejection
           // would block the retry.
           if (
             cause._tag === "OrchestratorThreadAboveModeLimitError" ||
             cause._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
-            cause._tag === "OrchestratorSteerBlockedByQuestionError"
+            cause._tag === "OrchestratorSteerBlockedByQuestionError" ||
+            cause._tag === "OrchestratorRequireIdleReadError" ||
+            (guardedDispatch &&
+              cause._tag === "OrchestratorProjectionError" &&
+              !isProjectionThreadNotFoundCause(cause.cause))
           ) {
             return yield* cause;
           }
@@ -19481,8 +19831,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               commandType: command.type,
               rejectedAt,
               error:
-                userFacingDispatchErrorMessage(cause) ??
-                (cause instanceof Error ? cause.message : String(cause)),
+                guardedDispatch && isProjectionThreadNotFoundCause(cause)
+                  ? `${REQUIRE_IDLE_AFTER_RUN_MISMATCH_MARKER} Implementation thread no longer exists.`
+                  : (userFacingDispatchErrorMessage(cause) ??
+                    (cause instanceof Error ? cause.message : String(cause))),
             })
             .pipe(
               Effect.mapError(
@@ -19563,6 +19915,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       } satisfies OrchestratorV2DispatchResult;
     }
     const acceptedAt = plan.events.at(-1)?.occurredAt ?? (yield* DateTime.now);
+    const guard = command.type === "message.dispatch" ? command.requireIdleAfterRun : undefined;
+    const requireIdleBeforeCommit =
+      command.type === "message.dispatch" && guard !== undefined
+        ? Effect.gen(function* () {
+            const thread = yield* projectionStore.findThread(command.threadId).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new OrchestratorRequireIdleReadError({
+                    commandId: command.commandId,
+                    commandType: command.type,
+                    threadId: command.threadId,
+                    cause,
+                  }),
+              ),
+            );
+            const check = yield* verifyRequireIdleWorkspaceAndAuth(command, guard, thread);
+            return check.ok
+              ? check
+              : {
+                  ok: false as const,
+                  rejectionError: `${check.authorizationChanged ? REQUIRE_IDLE_AFTER_RUN_AUTH_MISMATCH_MARKER : REQUIRE_IDLE_AFTER_RUN_MISMATCH_MARKER} ${check.reason}`,
+                };
+          })
+        : undefined;
     const committed = yield* eventSink
       .commitCommand({
         commandId: command.commandId,
@@ -19589,15 +19965,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(plan.updateDelegatedCompletionOnlyRunId === undefined
           ? {}
           : { updateDelegatedCompletionOnlyRunId: plan.updateDelegatedCompletionOnlyRunId }),
+        ...(requireIdleBeforeCommit === undefined ? {} : { beforeCommit: requireIdleBeforeCommit }),
       })
       .pipe(
-        Effect.mapError(
-          (cause) =>
-            new OrchestratorDispatchError({
-              commandId: command.commandId,
-              commandType: command.type,
-              cause,
-            }),
+        Effect.mapError((cause) =>
+          isOrchestratorRequireIdleReadError(cause.cause)
+            ? cause.cause
+            : new OrchestratorDispatchError({
+                commandId: command.commandId,
+                commandType: command.type,
+                cause,
+              }),
         ),
       );
 
@@ -20582,8 +20960,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 .pipe(mapDispatchError(command)),
             };
           }
-          // A Stop that reached the run before its limit failure landed had nothing to disarm.
-          const stopped = yield* stopReachedRun(command, input.threadId, input.limitRecovery.runId);
+          // A Stop or unattended stage-revision run cannot arm automatic usage-limit recovery.
+          const targetRun = yield* projectionStore
+            .getRun(input.threadId, input.limitRecovery.runId)
+            .pipe(
+              Effect.mapError(
+                (cause) => new OrchestratorProjectionError({ threadId: input.threadId, cause }),
+              ),
+            );
+          const stopped =
+            (targetRun != null && isUnattendedStageRevisionRun(targetRun)) ||
+            (yield* stopReachedRun(command, input.threadId, input.limitRecovery.runId));
           yield* dispatchWithReceiptEffect(
             stopped
               ? {

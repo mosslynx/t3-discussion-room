@@ -6,7 +6,9 @@ import {
 } from "@t3tools/client-runtime/discussion";
 import {
   DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS,
+  DISCUSSION_STAGE_REVIEW_MAX_AUTO_REVISIONS_PRESETS,
   type DiscussionStageReviewFollowUps,
+  type DiscussionStageReviewMaxAutoRevisions,
   type DiscussionInput,
   type ModelSelection,
   type ServerConfig,
@@ -50,6 +52,7 @@ export interface DiscussionImplementDraft {
   readonly stageName: string;
   readonly stageFocus: string;
   readonly stageFollowUps: DiscussionStageReviewFollowUps;
+  readonly stageMaxAutoRevisions: DiscussionStageReviewMaxAutoRevisions;
   readonly resolveStageReviewId: string | null;
   readonly brief: string;
   readonly briefEditedByUser: boolean;
@@ -57,6 +60,7 @@ export interface DiscussionImplementDraft {
 }
 
 const STAGE_REVIEW_FOLLOW_UP_PRESETS = DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS;
+const STAGE_REVIEW_MAX_AUTO_REVISIONS_PRESETS = DISCUSSION_STAGE_REVIEW_MAX_AUTO_REVISIONS_PRESETS;
 
 export interface DiscussionImplementSheetProps {
   readonly draft: DiscussionImplementDraft;
@@ -66,6 +70,7 @@ export interface DiscussionImplementSheetProps {
   readonly serverConfig: ServerConfig | null;
   readonly supportsMemberMemoryFork: boolean;
   readonly supportsStageReview?: boolean;
+  readonly supportsStageAutoRevise?: boolean;
   readonly hasBlockingStageReview?: boolean;
   readonly memberMemoryEligibility: ReadonlyMap<number, DiscussionMemberMemoryEligibility>;
   readonly continueCandidates: ReadonlyArray<DiscussionLinkableImplementation>;
@@ -94,6 +99,10 @@ export function DiscussionImplementSheet(props: DiscussionImplementSheetProps) {
       ? (continueCandidates.find((item) => item.link.threadId === draft.targetThreadId) ?? null)
       : null;
   const continueTargetStale = effectiveMode === "continue" && selectedContinueTarget === null;
+  const targetUsesRootWorkspace =
+    effectiveMode === "new"
+      ? draft.workspaceMode === "local"
+      : selectedContinueTarget?.thread?.worktreePath === null;
 
   const activeMemberSelection =
     draft.customModelSelection === null && draft.selectedMemberIndex !== null
@@ -691,6 +700,68 @@ export function DiscussionImplementSheet(props: DiscussionImplementSheetProps) {
                     })}
                   </View>
                 </View>
+
+                {props.supportsStageAutoRevise === true ? (
+                  <View className="gap-1.5">
+                    <View className="flex-row items-center justify-between gap-2">
+                      <Text className="text-2xs text-foreground-muted">
+                        {gt`Max auto-revisions`}
+                      </Text>
+                      <View className="flex-row items-center gap-1">
+                        {STAGE_REVIEW_MAX_AUTO_REVISIONS_PRESETS.map((preset) => {
+                          const selected = draft.stageMaxAutoRevisions === preset;
+                          return (
+                            <Pressable
+                              key={preset}
+                              accessibilityRole="button"
+                              accessibilityState={{ selected }}
+                              disabled={disabled}
+                              onPress={() => {
+                                void Haptics.selectionAsync();
+                                props.onChangeDraft((current) => ({
+                                  ...current,
+                                  stageMaxAutoRevisions: preset,
+                                }));
+                              }}
+                              className={cn(
+                                "rounded-full border px-2.5 py-1 active:opacity-75",
+                                selected
+                                  ? "border-primary bg-primary"
+                                  : "border-border-subtle bg-input",
+                              )}
+                            >
+                              <Text
+                                className={cn(
+                                  "font-t3-medium text-2xs",
+                                  selected
+                                    ? "text-primary-foreground"
+                                    : "text-foreground-secondary",
+                                )}
+                              >
+                                {preset === 0
+                                  ? gt`Off`
+                                  : preset === 1
+                                    ? gt`1 time`
+                                    : gt`${{ count: preset }} times`}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    </View>
+                    {draft.stageMaxAutoRevisions > 0 ? (
+                      <Text className="text-2xs leading-relaxed text-foreground-muted">
+                        {gt`Automatically sends clear blockers back with additional model calls and code edits. Stops on pass, disagreement, or limit; you still confirm before accepting.`}
+                      </Text>
+                    ) : null}
+                  </View>
+                ) : null}
+
+                {targetUsesRootWorkspace ? (
+                  <Text className="text-2xs leading-relaxed text-warning-foreground">
+                    {gt`Current workspace requires a clean commit before auto-review. Uncommitted local edits will fall back to manual review.`}
+                  </Text>
+                ) : null}
               </View>
             ) : null}
           </View>

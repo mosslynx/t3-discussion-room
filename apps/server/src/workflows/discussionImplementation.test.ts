@@ -6,6 +6,9 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
+  AuthOrchestrationOperateScope,
+  AuthSessionId,
+  CommandId,
   type CheckpointRef,
   DEFAULT_SERVER_SETTINGS,
   DISCUSSION_PASS,
@@ -20,8 +23,10 @@ import {
   RunId,
   ThreadId,
   discussionImplStep,
+  discussionMessageStep,
   discussionReviewStep,
   discussionStageReviewStep,
+  discussionSummaryStep,
   nextDiscussionStageReviewSeq,
   resolveActiveDiscussionStageReview,
   resolveDiscussionImplementations,
@@ -30,6 +35,7 @@ import {
   resolveDiscussionStageReviews,
   type ChatAttachment,
   type DiscussionMessage,
+  type DiscussionRoundSummary,
   type DiscussionStageReport,
   DiscussionStageReviewRecord,
   type OrchestrationV2ConversationMessage,
@@ -62,11 +68,17 @@ import { expect } from "vite-plus/test";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-import { DiscussionPublicPortableContext } from "../orchestration-v2/Orchestrator.ts";
+import {
+  DiscussionPublicPortableContext,
+  OrchestratorProjectionError,
+  OrchestratorRequireIdleMismatchError,
+} from "../orchestration-v2/Orchestrator.ts";
+import { ProjectionStoreThreadNotFoundError } from "../orchestration-v2/ProjectionStore.ts";
 import { checkOutput } from "../orchestration-v2/runOutput.ts";
 import * as ThreadIssueService from "../orchestration-v2/ThreadIssueService.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as AuthSessions from "../persistence/AuthSessions.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -82,6 +94,7 @@ import WorkflowRunTagsMigration from "../persistence/Migrations/115_WorkflowRunT
 import WorkflowSkippedRunsMigration from "../persistence/Migrations/113_WorkflowSkippedRuns.ts";
 import WorkflowsMigration from "../persistence/Migrations/110_Workflows.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
@@ -97,20 +110,27 @@ import {
   discussionMemberBranchName,
   discussionReviewRef,
   discussionReviewRefPrefix,
+  discussionStageReviewAutoReviseDerivedIds,
+  discussionStageReviewAutoReviseIdempotencyKey,
   inferInheritanceModeFromProjection,
   launchDiscussionImplementation,
   matchesDiscussionImplementationFingerprint,
   prepareDiscussionReview,
   rebuildDiscussionReviewFromSnapshot,
   resolveDiscussionPublicTitle,
+  sendStageReviewAutoRevisionMessage,
   validateDiscussionImplementationThread,
+  verifyStageReviewAutoRevisionWorkspace,
 } from "./discussionImplementation.ts";
 import {
   detectNewerRunInRecords,
+  evaluateStageReviewVerdict,
   freezeDiscussionStageReviewSnapshot,
   hasNewerImplementationRun,
   ingestStageReviewScreenshots,
+  sanitizeStageReportForPublicDisplay,
 } from "./discussionStageReview.ts";
+import { parseStageReviewSummaryResult } from "./discussionSummary.ts";
 import { type AgentResult, WorkflowAgentError, WorkflowAgents } from "./WorkflowAgents.ts";
 import * as WorkflowAgentThreads from "./WorkflowAgentThreads.ts";
 import { unavailable as unavailableForge, WorkflowForge } from "./WorkflowForge.ts";
@@ -4212,13 +4232,14 @@ it.live(
       // Only the genuine PNG inside implDir is ingested; spoofed header & outside repo PNG are skipped!
       expect(frozenWt.attachments.map((item) => item.name)).toEqual(["phase1-proof.png"]);
       expect(frozenWt.attachments[0]?.id.startsWith("pending-")).toBe(true);
+      expect(frozenWt.skippedOutsideRootScreenshotCount).toBe(1);
 
       // Verify screenshot ingestion directly rejects non-allowlisted root even for valid PNG.
       const rejectedOutside = yield* ingestStageReviewScreenshots({
         screenshotPaths: [outsidePngPath, mainRepoPngPath],
         implCwd: implDir,
       }).pipe(Effect.provide(services));
-      expect(rejectedOutside).toEqual([]);
+      expect(rejectedOutside).toEqual({ attachments: [], skippedOutsideRootCount: 1 });
 
       // Mutate implDir AFTER freeze; prepareDiscussionReview with frozen fields MUST review the frozen OID!
       yield* fs.writeFileString(
@@ -5239,19 +5260,25 @@ it.live(
           const guardedKv = guardedCtx.mapUnsafe.get(
             StepServices.KeyValues.key,
           ) as StepServices.KeyValues["Service"];
-          const reservedKey = `discussion-stage-review-intent:${runId}:guard-test`;
-          yield* rawKv.set(reservedKey, JSON.stringify({ internal: true }));
-          expect(yield* guardedKv.get(reservedKey)).toBeUndefined();
-          expect(
-            (yield* guardedKv.list("discussion-stage-review-intent:")).some(
-              (row) => row.key === reservedKey,
-            ),
-          ).toBe(false);
-          const guardedSetExit = yield* Effect.exit(guardedKv.set(reservedKey, "{}"));
-          expect(guardedSetExit._tag).toBe("Failure");
-          const guardedDelExit = yield* Effect.exit(guardedKv.delete(reservedKey));
-          expect(guardedDelExit._tag).toBe("Failure");
-          yield* rawKv.delete(reservedKey);
+          for (const prefix of [
+            "discussion-stage-review-intent:",
+            "discussion-stage-revision-run-auth:",
+          ]) {
+            const reservedKey = `${prefix}${runId}:guard-test`;
+            yield* rawKv.set(reservedKey, JSON.stringify({ internal: true }));
+            expect(yield* guardedKv.get(reservedKey)).toBeUndefined();
+            expect((yield* guardedKv.list(prefix)).some((row) => row.key === reservedKey)).toBe(
+              false,
+            );
+            const guardedSetExit = yield* Effect.exit(guardedKv.set(reservedKey, "{}"));
+            expect(guardedSetExit._tag).toBe("Failure");
+            const guardedDelExit = yield* Effect.exit(guardedKv.delete(reservedKey));
+            expect(guardedDelExit._tag).toBe("Failure");
+            expect(yield* workflows.stored(prefix)).toEqual([]);
+            expect((yield* Effect.exit(workflows.storeSet(reservedKey, {})))._tag).toBe("Failure");
+            expect((yield* Effect.exit(workflows.storeDelete(reservedKey)))._tag).toBe("Failure");
+            yield* rawKv.delete(reservedKey);
+          }
 
           // Regression P1-R3 (conflict before intent write): reusing an existing idempotency key
           // with different parameters MUST fail before creating any durable intent row.
@@ -7579,4 +7606,4333 @@ it.effect(
         );
       }),
     ),
+);
+
+it.live(
+  "stageReview V2: parses stage-verdict summaries, evaluates report x verdict matrix, and runs bounded auto-revise with auth, cancel, limit, and recovery",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        // 1. Unit checks for parseStageReviewSummaryResult & evaluateStageReviewVerdict.
+        const summaryBy = {
+          member: 0,
+          instanceId: PROVIDER_A,
+          author: "Codex",
+          model: "gpt-5.4",
+        };
+        const parsedRevise = parseStageReviewSummaryResult(
+          [
+            "### Summary",
+            "- Missing null check in `handler.ts`.",
+            "",
+            "```stage-verdict",
+            JSON.stringify({
+              decision: "revise",
+              reason: "Two concrete defects remain.",
+              blockers: ["Add null check in handler.ts", "Fix mobile header collapse"],
+            }),
+            "```",
+          ].join("\n"),
+          summaryBy,
+        );
+        expect(parsedRevise).not.toBeNull();
+        expect(parsedRevise?.markdown).toBe("### Summary\n- Missing null check in `handler.ts`.");
+        expect(parsedRevise?.stageVerdict).toEqual({
+          decision: "revise",
+          reason: "Two concrete defects remain.",
+          blockers: ["Add null check in handler.ts", "Fix mobile header collapse"],
+        });
+
+        // Contradictory verdict (`pass` with blockers) strips tag but yields undefined verdict while keeping Markdown.
+        const parsedContradictory = parseStageReviewSummaryResult(
+          [
+            "Looks mostly good.",
+            "",
+            "```stage-verdict",
+            JSON.stringify({ decision: "pass", reason: "Pass", blockers: ["Still broken"] }),
+            "```",
+          ].join("\n"),
+          summaryBy,
+        );
+        expect(parsedContradictory?.markdown).toBe("Looks mostly good.");
+        expect(parsedContradictory?.stageVerdict).toBeUndefined();
+
+        // Fallback trailing ```json block with valid verdict parses cleanly; normal code example does not.
+        const parsedJsonFallback = parseStageReviewSummaryResult(
+          [
+            "All checks passed.",
+            "",
+            "```json",
+            JSON.stringify({ decision: "pass", reason: "All blockers resolved.", blockers: [] }),
+            "```",
+          ].join("\n"),
+          summaryBy,
+        );
+        expect(parsedJsonFallback?.markdown).toBe("All checks passed.");
+        expect(parsedJsonFallback?.stageVerdict?.decision).toBe("pass");
+
+        const normalJsonExample = parseStageReviewSummaryResult(
+          ["Example config:", "", "```json", '{"port": 3774}', "```"].join("\n"),
+          summaryBy,
+        );
+        expect(normalJsonExample?.markdown).toContain('{"port": 3774}');
+        expect(normalJsonExample?.stageVerdict).toBeUndefined();
+
+        // P1-6: untagged code fences and multiple conflicting verdict blocks MUST NOT produce an actionable verdict.
+        const untaggedFence = parseStageReviewSummaryResult(
+          [
+            "Format example:",
+            "",
+            "```",
+            JSON.stringify({ decision: "revise", reason: "Example", blockers: ["X"] }),
+            "```",
+          ].join("\n"),
+          summaryBy,
+        );
+        expect(untaggedFence?.stageVerdict).toBeUndefined();
+        expect(untaggedFence?.markdown).toContain('"decision":"revise"');
+
+        const conflictingDoubleVerdict = parseStageReviewSummaryResult(
+          [
+            "Summary body.",
+            "",
+            "```stage-verdict",
+            JSON.stringify({ decision: "pass", reason: "Pass", blockers: [] }),
+            "```",
+            "",
+            "```json",
+            JSON.stringify({ decision: "revise", reason: "Override attempt", blockers: ["Y"] }),
+            "```",
+          ].join("\n"),
+          summaryBy,
+        );
+        expect(conflictingDoubleVerdict?.stageVerdict).toBeUndefined();
+
+        // P1-B: reverse order (```json verdict before ```stage-verdict) MUST also fail closed.
+        const reverseMixedVerdict = parseStageReviewSummaryResult(
+          [
+            "Summary body.",
+            "",
+            "```json",
+            JSON.stringify({
+              decision: "needs_human",
+              reason: "Needs decision",
+              blockers: [],
+            }),
+            "```",
+            "",
+            "```stage-verdict",
+            JSON.stringify({ decision: "revise", reason: "Conflicting revise", blockers: ["W"] }),
+            "```",
+          ].join("\n"),
+          summaryBy,
+        );
+        expect(reverseMixedVerdict?.stageVerdict).toBeUndefined();
+
+        const duplicateStageVerdict = parseStageReviewSummaryResult(
+          [
+            "Summary body.",
+            "",
+            "```stage-verdict",
+            JSON.stringify({ decision: "pass", reason: "First", blockers: [] }),
+            "```",
+            "",
+            "```stage-verdict",
+            JSON.stringify({ decision: "revise", reason: "Second", blockers: ["Z"] }),
+            "```",
+          ].join("\n"),
+          summaryBy,
+        );
+        expect(duplicateStageVerdict?.stageVerdict).toBeUndefined();
+
+        // Matrix checks: partial + revise => auto_revise; partial + pass => partial_passed; blocked => report_blocked.
+        const partialReport: DiscussionStageReport = {
+          stage: "Phase 1",
+          status: "partial",
+          completed: ["Core API"],
+          verification: ["Unit tests"],
+          screenshots: ["/outside/leak.png"],
+        };
+        expect(sanitizeStageReportForPublicDisplay(partialReport).screenshots).toBeUndefined();
+        const reviseVerdict = {
+          decision: "revise" as const,
+          reason: "Need remaining item.",
+          blockers: ["Finish mobile banner"],
+        };
+        const passVerdict = {
+          decision: "pass" as const,
+          reason: "Looks good.",
+          blockers: [],
+        };
+        expect(
+          evaluateStageReviewVerdict({
+            report: partialReport,
+            verdict: reviseVerdict,
+            singleSelfReview: false,
+            autoRevisionCount: 0,
+            maxAutoRevisions: 2,
+            stale: false,
+          }),
+        ).toEqual({ outcome: "auto_revise" });
+        expect(
+          evaluateStageReviewVerdict({
+            report: partialReport,
+            verdict: passVerdict,
+            singleSelfReview: false,
+            autoRevisionCount: 0,
+            maxAutoRevisions: 2,
+            stale: false,
+          }),
+        ).toEqual({ outcome: "await_human", autoStopReason: "partial_passed" });
+        expect(
+          evaluateStageReviewVerdict({
+            report: { ...partialReport, status: "blocked" },
+            verdict: reviseVerdict,
+            singleSelfReview: false,
+            autoRevisionCount: 0,
+            maxAutoRevisions: 2,
+            stale: false,
+          }),
+        ).toEqual({ outcome: "await_human", autoStopReason: "report_blocked" });
+        expect(
+          evaluateStageReviewVerdict({
+            report: { ...partialReport, status: "ready_for_review" },
+            verdict: reviseVerdict,
+            singleSelfReview: true,
+            autoRevisionCount: 0,
+            maxAutoRevisions: 2,
+            stale: false,
+          }),
+        ).toEqual({ outcome: "await_human", autoStopReason: "single_self_review" });
+        expect(
+          evaluateStageReviewVerdict({
+            report: { ...partialReport, status: "ready_for_review" },
+            verdict: reviseVerdict,
+            singleSelfReview: false,
+            autoRevisionCount: 2,
+            maxAutoRevisions: 2,
+            stale: false,
+          }),
+        ).toEqual({ outcome: "await_human", autoStopReason: "revision_limit_reached" });
+
+        // 2. End-to-end V2 workflow engine loop: single-pass auto-summary verdict, auto-revise,
+        // outside-root screenshot reporting, chain-wide cancel, auth revocation, and non-idle refusal.
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-stage-v2-e2e-" });
+        const repoDir = NodePath.join(root, "repo");
+        const implDir = NodePath.join(root, "impl-wt");
+        const movedImplDir = NodePath.join(root, "impl-wt-moved");
+        const outsidePngPath = NodePath.join(root, "outside-proof.png");
+        yield* fs.makeDirectory(repoDir, { recursive: true });
+        NodeFS.writeFileSync(outsidePngPath, ONE_PIXEL_PNG);
+        yield* runGit(repoDir, ["init"]);
+        yield* runGit(repoDir, ["config", "user.email", "test@test.com"]);
+        yield* runGit(repoDir, ["config", "user.name", "Test"]);
+        yield* fs.makeDirectory(NodePath.join(repoDir, "src"), { recursive: true });
+        yield* fs.writeFileString(NodePath.join(repoDir, "src", "app.ts"), "export const v = 0;\n");
+        yield* runGit(repoDir, ["add", "."]);
+        yield* runGit(repoDir, ["commit", "-m", "base commit"]);
+        const baseSha = yield* runGit(repoDir, ["rev-parse", "HEAD"]);
+        yield* runGit(repoDir, ["worktree", "add", "-b", "feat/v2-impl", implDir, baseSha]);
+        yield* runGit(repoDir, ["worktree", "add", "-b", "feat/v2-moved", movedImplDir, baseSha]);
+        yield* fs.writeFileString(NodePath.join(implDir, "src", "app.ts"), "export const v = 1;\n");
+
+        const threads = new Map<ThreadId, OrchestrationV2ThreadShell>();
+        const runsByThread = new Map<ThreadId, Array<OrchestrationV2Run>>();
+        const messagesByThread = new Map<ThreadId, Array<OrchestrationV2ConversationMessage>>();
+        const waitDeferredByRunId = new Map<RunId, Deferred.Deferred<OrchestrationV2Run>>();
+        const capturedSends: Array<{
+          readonly threadId: ThreadId;
+          readonly messageId: MessageId;
+          readonly text: string;
+          readonly createdBy: string;
+          readonly creationSource: string;
+          readonly runtimeMode?: string;
+          readonly requireIdleAfterRun?: unknown;
+        }> = [];
+        let rejectNextAutoDispatchAsBusy = false;
+        let nextLaunchAsyncWorktree = false;
+        let nextRunSeq = 1;
+
+        const makeMockRun = (
+          threadId: ThreadId,
+          userMessageId: MessageId,
+          outputSchema?: Readonly<Record<string, unknown>>,
+        ): OrchestrationV2Run => {
+          const ordinal = (runsByThread.get(threadId)?.length ?? 0) + 1;
+          const seq = nextRunSeq++;
+          const minute = String(seq).padStart(2, "0");
+          const boundWorktreePath = threads.get(threadId)?.worktreePath ?? null;
+          return {
+            id: RunId.make(`v2-impl-run-${seq}`),
+            ordinal,
+            userMessageId,
+            status: "running",
+            boundWorktreePath,
+            activeAttemptId: null,
+            contextHandoffId: null,
+            createdAt: DateTime.makeUnsafe(`2026-06-01T10:${minute}:00.000Z`),
+            startedAt: DateTime.makeUnsafe(`2026-06-01T10:${minute}:01.000Z`),
+            completedAt: null,
+            ...(outputSchema !== undefined ? { outputSchema: outputSchema as never } : {}),
+          } as unknown as OrchestrationV2Run;
+        };
+
+        let sessionRevokedAt: DateTime.Utc | null = null;
+        const callerSessionId = AuthSessionId.make("session-v2-caller");
+        const mockAuthSessions = Layer.succeed(AuthSessions.AuthSessionRepository, {
+          getById: ({ sessionId }: { readonly sessionId: AuthSessionId }) =>
+            Effect.succeed(
+              sessionId === callerSessionId
+                ? Option.some({
+                    sessionId,
+                    subject: "desktop-user",
+                    scopes: [AuthOrchestrationOperateScope],
+                    method: "browser-session-cookie",
+                    client: {
+                      label: "Desktop",
+                      ipAddress: null,
+                      userAgent: null,
+                      deviceType: "desktop",
+                      os: "windows",
+                      browser: null,
+                    },
+                    issuedAt: DateTime.makeUnsafe("2026-06-01T00:00:00.000Z"),
+                    expiresAt: DateTime.makeUnsafe("2099-01-01T00:00:00.000Z"),
+                    lastConnectedAt: null,
+                    revokedAt: sessionRevokedAt,
+                  })
+                : Option.none(),
+            ),
+        } as unknown as AuthSessions.AuthSessionRepository["Service"]);
+
+        let currentProjectRoot = repoDir;
+        let migrateAfterSnapshot = false;
+        const mockProjects = Layer.succeed(ProjectService.ProjectService, {
+          listProjects: Effect.sync(() => [makeProject(PROJ_A, currentProjectRoot)]),
+          getById: (id: ProjectId) =>
+            Effect.sync(() =>
+              id === PROJ_A ? Option.some(makeProject(PROJ_A, currentProjectRoot)) : Option.none(),
+            ),
+        } as unknown as ProjectService.ProjectService["Service"]);
+
+        const mockThreads = Layer.succeed(ThreadManagement.ThreadManagementService, {
+          getThreadShell: (id: ThreadId) => Effect.succeed(threads.get(id) ?? null),
+          getThreadRecords: (id: ThreadId, fields: ReadonlyArray<string>) =>
+            Effect.sync(() => {
+              if (
+                migrateAfterSnapshot &&
+                fields.includes("checkpoints") &&
+                id === ThreadId.make("thread-worktree-root-moved")
+              ) {
+                migrateAfterSnapshot = false;
+                currentProjectRoot = movedImplDir;
+              }
+              return {
+                thread: threads.get(id)!,
+                runs: runsByThread.get(id) ?? [],
+                checkpoints: [],
+                messages: messagesByThread.get(id) ?? [],
+                turnItems: [],
+                contextTransfers: [],
+                contextHandoffs: [],
+              };
+            }),
+          sendToThread: (input: {
+            readonly threadId: ThreadId;
+            readonly messageId: MessageId;
+            readonly text: string;
+            readonly createdBy: string;
+            readonly creationSource: string;
+            readonly runtimeMode?: string;
+            readonly outputSchema?: Readonly<Record<string, unknown>>;
+            readonly requireIdleAfterRun?: unknown;
+          }) =>
+            Effect.gen(function* () {
+              capturedSends.push({
+                threadId: input.threadId,
+                messageId: input.messageId,
+                text: input.text,
+                createdBy: input.createdBy,
+                creationSource: input.creationSource,
+                ...(input.runtimeMode === undefined ? {} : { runtimeMode: input.runtimeMode }),
+                ...(input.requireIdleAfterRun === undefined
+                  ? {}
+                  : { requireIdleAfterRun: input.requireIdleAfterRun }),
+              });
+              if (rejectNextAutoDispatchAsBusy && input.requireIdleAfterRun !== undefined) {
+                rejectNextAutoDispatchAsBusy = false;
+                return yield* new OrchestratorRequireIdleMismatchError({
+                  commandId: CommandId.make("cmd-busy-mismatch"),
+                  commandType: "message.dispatch",
+                  threadId: input.threadId,
+                  reason:
+                    "Thread is no longer idle at the expected run for automatic stage revision.",
+                });
+              }
+              const run = makeMockRun(input.threadId, input.messageId, input.outputSchema);
+              const existing = runsByThread.get(input.threadId) ?? [];
+              runsByThread.set(input.threadId, [...existing, run]);
+              waitDeferredByRunId.set(run.id, yield* Deferred.make<OrchestrationV2Run>());
+              return { run, delivery: "started" as const };
+            }),
+          waitForThread: (input: { readonly threadId: ThreadId; readonly runId?: RunId }) =>
+            Effect.gen(function* () {
+              const targetRunId = input.runId;
+              const deferred = targetRunId ? waitDeferredByRunId.get(targetRunId) : undefined;
+              if (!deferred) {
+                const current = (runsByThread.get(input.threadId) ?? []).find(
+                  (r) => r.id === targetRunId,
+                );
+                return { threadId: input.threadId, run: current ?? null, timedOut: false };
+              }
+              const settled = yield* Deferred.await(deferred);
+              return {
+                threadId: input.threadId,
+                run: settled,
+                resultRun: settled,
+                timedOut: false,
+              };
+            }),
+        } as unknown as ThreadManagement.ThreadManagementService["Service"]);
+
+        const mockLaunches = Layer.succeed(ThreadLaunch.ThreadLaunchService, {
+          checkWorktreeBase: () => Effect.void,
+          launch: (input: {
+            readonly threadId: ThreadId;
+            readonly projectId: ProjectId;
+            readonly title: string;
+            readonly initialMessage: {
+              readonly messageId: MessageId;
+              readonly outputSchema?: Readonly<Record<string, unknown>>;
+            };
+          }) =>
+            Effect.gen(function* () {
+              const asyncWorktree = nextLaunchAsyncWorktree;
+              nextLaunchAsyncWorktree = false;
+              const shell = makeThreadShell({
+                id: input.threadId,
+                projectId: input.projectId,
+                title: input.title,
+                branch: asyncWorktree ? null : "feat/v2-impl",
+                worktreePath: asyncWorktree ? null : implDir,
+              });
+              threads.set(input.threadId, shell);
+              const baseRun = makeMockRun(
+                input.threadId,
+                input.initialMessage.messageId,
+                input.initialMessage.outputSchema,
+              );
+              const run = asyncWorktree
+                ? ({ ...baseRun, boundWorktreePath: undefined } as unknown as OrchestrationV2Run)
+                : baseRun;
+              runsByThread.set(input.threadId, [run]);
+              waitDeferredByRunId.set(run.id, yield* Deferred.make<OrchestrationV2Run>());
+              return {
+                threadId: input.threadId,
+                projection: {
+                  thread: shell,
+                  runs: [run],
+                  contextTransfers: [],
+                  contextHandoffs: [],
+                },
+              };
+            }),
+        } as unknown as ThreadLaunch.ThreadLaunchService["Service"]);
+
+        const database = NodeSqliteClient.layer({
+          filename: NodePath.join(root, "stage-v2-e2e.sqlite"),
+        });
+        yield* Effect.provide(
+          WorkflowsMigration.pipe(
+            Effect.andThen(WorkflowSkippedRunsMigration),
+            Effect.andThen(WorkflowRunTagsMigration),
+            Effect.andThen(WorkflowMailSenderMigration),
+            Effect.andThen(WorkflowPoolsMigration),
+            Effect.andThen(WorkflowRunSubjectMigration),
+            Effect.andThen(WorkflowOpenedRunReceiptsMigration),
+            Effect.andThen(WorkflowRunTagIndexMigration),
+            Effect.andThen(WorkflowRunResultPreviewsMigration),
+          ),
+          database,
+        );
+
+        type Started = Parameters<WorkflowAgents["Service"]["start"]>[0];
+        const starts = yield* Queue.unbounded<Started>();
+        const turns = new Map<string, Deferred.Deferred<AgentResult>>();
+        const agentsLayer = Layer.succeed(
+          WorkflowAgents,
+          WorkflowAgents.of({
+            start: (input) =>
+              Effect.gen(function* () {
+                const deferred = yield* Deferred.make<AgentResult>();
+                turns.set(input.key, deferred);
+                yield* Queue.offer(starts, input);
+                return { threadId: input.thread ?? input.origin.step, turnId: input.key };
+              }),
+            result: ({ turnId }) => Deferred.await(turns.get(turnId)!),
+            interrupt: () => Effect.succeed("stopped" as const),
+          }),
+        );
+        const mockTaskFolders = Layer.succeed(TaskFolders.TaskFolders, {
+          plan: () => Effect.succeed(null),
+        } as unknown as TaskFolders.TaskFolders["Service"]);
+
+        const engineLayer = WorkflowEngine.layer([discussion]).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              database,
+              agentsLayer,
+              layerGitEnv,
+              mockProjects,
+              mockThreads,
+              mockLaunches,
+              mockTaskFolders,
+              mockAuthSessions,
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          const callerAuth = {
+            sessionId: callerSessionId,
+            subject: "desktop-user",
+            scopes: [AuthOrchestrationOperateScope],
+          };
+
+          const { runId } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: baseSha,
+              question: "Design V2 auto-revise stage review",
+              mode: "chat",
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+              participants: [
+                { name: "Codex", instanceId: PROVIDER_A, model: "gpt-5.4" },
+                { name: "Neon", instanceId: PROVIDER_B, model: "gemini-4-neon" },
+              ],
+            },
+            { idempotencyKey: "disc-stage-v2-e2e" },
+          );
+
+          const t0a = yield* Queue.take(starts);
+          const t0b = yield* Queue.take(starts);
+          yield* Deferred.succeed(turns.get(t0a.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Codex ready.",
+          });
+          yield* Deferred.succeed(turns.get(t0b.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Neon ready.",
+          });
+          yield* workflows.waitFor(
+            runId,
+            (run) => run.status === "waiting" && run.detail === "message-1",
+          );
+
+          // Unauthenticated V2 launch must be rejected when AuthSessionRepository is present.
+          const unauthExit = yield* Effect.exit(
+            workflows.startDiscussionImplementation({
+              idempotencyKey: "v2-unauth",
+              runId,
+              turn: 0,
+              titleSeed: "Unauth V2",
+              text: "Implement Phase 1",
+              modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+              runtimeMode: "full-access",
+              workspace: "worktree",
+              stageReview: { stage: "Phase 1", followUps: 0, maxAutoRevisions: 2 },
+            }),
+          );
+          expect(unauthExit._tag).toBe("Failure");
+
+          // Launch V2 with followUps: 0 and maxAutoRevisions: 2!
+          const launched = yield* workflows.startDiscussionImplementation(
+            {
+              idempotencyKey: "v2-phase-1",
+              runId,
+              turn: 0,
+              titleSeed: "Phase 1 V2",
+              text: "Implement Phase 1",
+              modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+              runtimeMode: "full-access",
+              workspace: "worktree",
+              label: "Codex",
+              member: 0,
+              stageReview: {
+                stage: "Phase 1",
+                focus: "Correctness",
+                followUps: 0,
+                maxAutoRevisions: 2,
+              },
+            },
+            callerAuth,
+          );
+          const rootReviewId = launched.stageReviewId!;
+          expect(rootReviewId).toBeDefined();
+          const rawKv = yield* StepServices.KeyValues;
+          const storedAuth = (reviewId: string) =>
+            rawKv
+              .get(`discussion-stage-review-auth:${runId}:${reviewId}`)
+              .pipe(Effect.map((raw) => JSON.parse(raw!)));
+          expect(yield* storedAuth(rootReviewId)).toMatchObject({ expectedWorkspaceRoot: repoDir });
+
+          // Complete Run 1 with status: "partial" and 1 outside-root screenshot.
+          const run1Id = launched.implementationRunId!;
+          const run1 = (runsByThread.get(launched.threadId) ?? []).find((r) => r.id === run1Id)!;
+          const completedRun1: OrchestrationV2Run = {
+            ...run1,
+            status: "completed",
+            completedAt: DateTime.makeUnsafe("2026-06-01T10:02:00.000Z"),
+            output: {
+              value: {
+                stage: "Phase 1",
+                status: "partial",
+                completed: ["Built core"],
+                verification: ["Pending edge fix"],
+                screenshots: [outsidePngPath],
+              },
+              submittedAt: "2026-06-01T10:01:55.000Z",
+            },
+          } as unknown as OrchestrationV2Run;
+          runsByThread.set(launched.threadId, [completedRun1]);
+          yield* Deferred.succeed(waitDeferredByRunId.get(run1Id)!, completedRun1);
+
+          // Turn 1 review replies (even with followUps: 0, V2 must run summary-1!).
+          const r1a = yield* Queue.take(starts);
+          const r1b = yield* Queue.take(starts);
+          expect(r1a.origin.step.startsWith("reply-1-0-")).toBe(true);
+          expect(r1b.origin.step.startsWith("reply-1-0-")).toBe(true);
+          yield* Deferred.succeed(turns.get(r1a.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Found blocker: missing edge guard.",
+          });
+          yield* Deferred.succeed(turns.get(r1b.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Agree: add edge guard.",
+          });
+
+          // Summary step `summary-1` MUST launch even though followUps === 0!
+          const s1 = yield* Queue.take(starts);
+          expect(s1.origin.step).toBe(discussionSummaryStep(1));
+          expect(s1.prompt).toContain("```stage-verdict");
+          yield* Deferred.succeed(turns.get(s1.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: [
+              "Reviewers agree one blocker needs fixing.",
+              "",
+              "```stage-verdict",
+              JSON.stringify({
+                decision: "revise",
+                reason: "Missing edge guard.",
+                blockers: ["Add edge guard in src/app.ts"],
+              }),
+              "```",
+            ].join("\n"),
+          });
+
+          // Wait reactively until parent R0 transitions to completed/continued and child R1 is armed!
+          const childArmed = Option.getOrNull(
+            yield* Stream.concat(Stream.succeed(undefined), workflows.watch).pipe(
+              Stream.mapEffect(() => workflows.get(runId)),
+              Stream.map((detail) => {
+                const reviews = resolveDiscussionStageReviews(detail.steps);
+                const r0 = reviews.find((item) => item.reviewId === rootReviewId);
+                const r1 = reviews.find((item) => item.parentReviewId === rootReviewId);
+                return r0?.status === "completed" && r1?.status === "armed"
+                  ? { detail, r0, r1 }
+                  : null;
+              }),
+              Stream.filter((found) => found !== null),
+              Stream.runHead,
+            ),
+          );
+          expect(childArmed).not.toBeNull();
+          expect(childArmed!.r0.resolution).toBe("continued");
+          expect(childArmed!.r0.skippedOutsideRootScreenshotCount).toBe(1);
+          expect(childArmed!.r0.report?.screenshots).toBeUndefined();
+          expect(childArmed!.r0.verdict?.decision).toBe("revise");
+          expect(childArmed!.r1.rootReviewId).toBe(rootReviewId);
+          expect(childArmed!.r1.autoRevisionCount).toBe(1);
+          expect(childArmed!.r1.maxAutoRevisions).toBe(2);
+
+          // Verify message-1 carried skippedOutsideRootScreenshotCount and stripped raw screenshot paths!
+          const msg1Step = childArmed!.detail.steps.find(
+            (step) => step.name === discussionMessageStep(1),
+          );
+          const msg1 = msg1Step?.result as DiscussionMessage;
+          expect(msg1.reviewTarget?.skippedOutsideRootScreenshotCount).toBe(1);
+          expect(msg1.reviewTarget?.report?.screenshots).toBeUndefined();
+
+          // Verify summary-1 stripped the stage-verdict block from markdown and persisted stageVerdict!
+          const sum1Step = childArmed!.detail.steps.find(
+            (step) => step.name === discussionSummaryStep(1),
+          );
+          const sum1 = sum1Step?.result as DiscussionRoundSummary;
+          expect(sum1.markdown).toBe("Reviewers agree one blocker needs fixing.");
+          expect(sum1.stageVerdict?.decision).toBe("revise");
+
+          // Verify auto-revise dispatch used system/server, requireIdleAfterRun, no runtimeMode override,
+          // and non-constraining independent-verification prompt!
+          const autoSend = capturedSends.at(-1)!;
+          expect(autoSend.createdBy).toBe("system");
+          expect(autoSend.creationSource).toBe("server");
+          expect(autoSend.runtimeMode).toBeUndefined();
+          expect(autoSend.requireIdleAfterRun).toMatchObject({
+            expectedWorkspaceRoot: repoDir,
+            expectedWorktreePath: implDir,
+            expectedAuthSessionId: callerSessionId,
+          });
+          expect(autoSend.text).toContain("t3_discussion_read");
+          expect(autoSend.text).toContain("technical judgments to verify");
+          expect(autoSend.text).toContain("Add edge guard in src/app.ts");
+
+          // Complete Revision 1/2 -> Turn 2 review -> verdict PASS -> stops at awaiting_confirmation!
+          const run2Id = childArmed!.r1.implementationRunId!;
+          const run2 = (runsByThread.get(launched.threadId) ?? []).find((r) => r.id === run2Id)!;
+          const completedRun2: OrchestrationV2Run = {
+            ...run2,
+            status: "completed",
+            completedAt: DateTime.makeUnsafe("2026-06-01T10:05:00.000Z"),
+            output: {
+              value: {
+                stage: "Phase 1",
+                status: "ready_for_review",
+                completed: ["Added edge guard"],
+                verification: ["All tests green"],
+              },
+              submittedAt: "2026-06-01T10:04:55.000Z",
+            },
+          } as unknown as OrchestrationV2Run;
+          runsByThread.set(
+            launched.threadId,
+            (runsByThread.get(launched.threadId) ?? []).map((r) =>
+              r.id === run2Id ? completedRun2 : r,
+            ),
+          );
+          yield* Deferred.succeed(waitDeferredByRunId.get(run2Id)!, completedRun2);
+
+          const r2a = yield* Queue.take(starts);
+          const r2b = yield* Queue.take(starts);
+          yield* Deferred.succeed(turns.get(r2a.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Verified edge guard, LGTM.",
+          });
+          yield* Deferred.succeed(turns.get(r2b.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Looks solid now, ready to accept.",
+          });
+          const s2 = yield* Queue.take(starts);
+          expect(s2.origin.step).toBe(discussionSummaryStep(2));
+          yield* Deferred.succeed(turns.get(s2.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: [
+              "All reviewers confirm Phase 1 passes.",
+              "",
+              "```stage-verdict",
+              JSON.stringify({
+                decision: "pass",
+                reason: "Edge guard added and verified by all reviewers.",
+                blockers: [],
+              }),
+              "```",
+            ].join("\n"),
+          });
+
+          const passedR1 = Option.getOrNull(
+            yield* Stream.concat(Stream.succeed(undefined), workflows.watch).pipe(
+              Stream.mapEffect(() => workflows.get(runId)),
+              Stream.map((detail) => resolveDiscussionStageReviewByTurn(detail.steps, 2)),
+              Stream.filter((found) => found?.status === "awaiting_confirmation"),
+              Stream.runHead,
+            ),
+          );
+          expect(passedR1?.reviewId).toBe(childArmed!.r1.reviewId);
+          expect(passedR1?.verdict?.decision).toBe("pass");
+          expect(passedR1?.autoStopReason).toBeUndefined();
+          // PASS must NOT trigger another auto-revise send.
+          expect(capturedSends.length).toBe(1);
+
+          // Accept Phase 1 cleanly.
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 2,
+            action: {
+              _tag: "resolveStageReview",
+              reviewId: passedR1!.reviewId,
+              resolution: "accepted",
+            },
+          });
+
+          // 3. Verify live session revocation stops auto-revise with `authorization_changed`.
+          const phase2 = yield* workflows.startDiscussionImplementation(
+            {
+              idempotencyKey: "v2-phase-2-auth-revoke",
+              runId,
+              turn: 2,
+              titleSeed: "Phase 2 Auth",
+              text: "Implement Phase 2",
+              modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+              runtimeMode: "full-access",
+              workspace: "worktree",
+              continueThreadId: launched.threadId,
+              stageReview: { stage: "Phase 2", followUps: 0, maxAutoRevisions: 1 },
+            },
+            callerAuth,
+          );
+          expect(yield* storedAuth(phase2.stageReviewId!)).toMatchObject({
+            expectedWorkspaceRoot: repoDir,
+            expectedWorktreePath: implDir,
+          });
+          // Revoke session while Phase 2 is in flight!
+          sessionRevokedAt = DateTime.makeUnsafe("2026-06-01T10:06:00.000Z");
+          const run3Id = phase2.implementationRunId!;
+          const run3 = (runsByThread.get(launched.threadId) ?? []).find((r) => r.id === run3Id)!;
+          const completedRun3: OrchestrationV2Run = {
+            ...run3,
+            status: "completed",
+            completedAt: DateTime.makeUnsafe("2026-06-01T10:07:00.000Z"),
+            output: {
+              value: {
+                stage: "Phase 2",
+                status: "ready_for_review",
+                completed: ["Built Phase 2"],
+                verification: ["Ran checks"],
+              },
+              submittedAt: "2026-06-01T10:06:55.000Z",
+            },
+          } as unknown as OrchestrationV2Run;
+          runsByThread.set(
+            launched.threadId,
+            (runsByThread.get(launched.threadId) ?? []).map((r) =>
+              r.id === run3Id ? completedRun3 : r,
+            ),
+          );
+          yield* Deferred.succeed(waitDeferredByRunId.get(run3Id)!, completedRun3);
+
+          const r3a = yield* Queue.take(starts);
+          const r3b = yield* Queue.take(starts);
+          yield* Deferred.succeed(turns.get(r3a.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Found issue in Phase 2.",
+          });
+          yield* Deferred.succeed(turns.get(r3b.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Confirmed issue in Phase 2.",
+          });
+          const s3 = yield* Queue.take(starts);
+          yield* Deferred.succeed(turns.get(s3.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: [
+              "Blocker found.",
+              "",
+              "```stage-verdict",
+              JSON.stringify({
+                decision: "revise",
+                reason: "Phase 2 blocker.",
+                blockers: ["Fix Phase 2 bug"],
+              }),
+              "```",
+            ].join("\n"),
+          });
+
+          const authStopped = Option.getOrNull(
+            yield* Stream.concat(Stream.succeed(undefined), workflows.watch).pipe(
+              Stream.mapEffect(() => workflows.get(runId)),
+              Stream.map((detail) => resolveDiscussionStageReviewByTurn(detail.steps, 3)),
+              Stream.filter((found) => found?.status === "awaiting_confirmation"),
+              Stream.runHead,
+            ),
+          );
+          expect(authStopped?.autoStopReason).toBe("authorization_changed");
+          expect(authStopped?.verdict?.decision).toBe("revise");
+
+          // Cancel Phase 2 cleanly, then restore session and verify non-idle refusal -> implementation_changed.
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 3,
+            action: { _tag: "cancelStageReview", reviewId: authStopped!.reviewId },
+          });
+          sessionRevokedAt = null;
+          rejectNextAutoDispatchAsBusy = true;
+
+          const phase3 = yield* workflows.startDiscussionImplementation(
+            {
+              idempotencyKey: "v2-phase-3-busy",
+              runId,
+              turn: 3,
+              titleSeed: "Phase 3 Busy",
+              text: "Implement Phase 3",
+              modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+              runtimeMode: "full-access",
+              workspace: "worktree",
+              continueThreadId: launched.threadId,
+              stageReview: { stage: "Phase 3", followUps: 0, maxAutoRevisions: 1 },
+            },
+            callerAuth,
+          );
+          const run4Id = phase3.implementationRunId!;
+          const run4 = (runsByThread.get(launched.threadId) ?? []).find((r) => r.id === run4Id)!;
+          const completedRun4: OrchestrationV2Run = {
+            ...run4,
+            status: "completed",
+            completedAt: DateTime.makeUnsafe("2026-06-01T10:09:00.000Z"),
+            output: {
+              value: {
+                stage: "Phase 3",
+                status: "ready_for_review",
+                completed: ["Built Phase 3"],
+                verification: ["Ran checks"],
+              },
+              submittedAt: "2026-06-01T10:08:55.000Z",
+            },
+          } as unknown as OrchestrationV2Run;
+          runsByThread.set(
+            launched.threadId,
+            (runsByThread.get(launched.threadId) ?? []).map((r) =>
+              r.id === run4Id ? completedRun4 : r,
+            ),
+          );
+          yield* Deferred.succeed(waitDeferredByRunId.get(run4Id)!, completedRun4);
+
+          const r4a = yield* Queue.take(starts);
+          const r4b = yield* Queue.take(starts);
+          yield* Deferred.succeed(turns.get(r4a.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Found issue in Phase 3.",
+          });
+          yield* Deferred.succeed(turns.get(r4b.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Confirmed issue in Phase 3.",
+          });
+          const s4 = yield* Queue.take(starts);
+          yield* Deferred.succeed(turns.get(s4.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: [
+              "Blocker in Phase 3.",
+              "",
+              "```stage-verdict",
+              JSON.stringify({
+                decision: "revise",
+                reason: "Phase 3 blocker.",
+                blockers: ["Fix Phase 3 bug"],
+              }),
+              "```",
+            ].join("\n"),
+          });
+
+          const busyStopped = Option.getOrNull(
+            yield* Stream.concat(Stream.succeed(undefined), workflows.watch).pipe(
+              Stream.mapEffect(() => workflows.get(runId)),
+              Stream.map((detail) => resolveDiscussionStageReviewByTurn(detail.steps, 4)),
+              Stream.filter((found) => found?.status === "awaiting_confirmation"),
+              Stream.runHead,
+            ),
+          );
+          expect(busyStopped?.autoStopReason).toBe("implementation_changed");
+
+          // 4. Chain-wide cancel writes durable stop marker for rootReviewId and cancels the active review.
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 4,
+            action: { _tag: "cancelStageReview", reviewId: busyStopped!.reviewId },
+          });
+          const stopMarkerRaw = yield* rawKv.get(
+            `discussion-stage-review-stop:${runId}:${busyStopped!.rootReviewId ?? busyStopped!.reviewId}`,
+          );
+          expect(stopMarkerRaw).toBeDefined();
+
+          // P2-9: a stopped stage review cannot be resolved even if a stop marker existed prior to cancellation.
+          const resolveStoppedExit = yield* Effect.exit(
+            workflows.updateDiscussion({
+              runId,
+              turn: 4,
+              action: {
+                _tag: "resolveStageReview",
+                reviewId: busyStopped!.reviewId,
+                resolution: "accepted",
+              },
+            }),
+          );
+          expect(resolveStoppedExit._tag).toBe("Failure");
+
+          // P2-10: historical pre-upgrade stage-review steps with raw screenshots are scrubbed on read.
+          const workflowStore = yield* WorkflowStore.WorkflowStore;
+          const legacyStepSeq = nextDiscussionStageReviewSeq(
+            (yield* workflowStore.steps(runId)).map((s) => ({ name: s.name })),
+          );
+          yield* workflowStore.recordDiscussionChange(
+            runId,
+            discussionStageReviewStep(legacyStepSeq),
+            {
+              reviewId: "legacy-v1-review",
+              threadId: launched.threadId,
+              stage: "Legacy V1",
+              followUps: 0,
+              status: "completed",
+              resolution: "accepted",
+              report: {
+                stage: "Legacy V1",
+                status: "ready_for_review",
+                completed: ["Old work"],
+                verification: ["Old check"],
+                screenshots: ["/secret/legacy/host/path.png"],
+              },
+              createdAt: "2026-06-01T10:10:00.000Z",
+              updatedAt: "2026-06-01T10:10:05.000Z",
+            },
+          );
+          const projectedWithLegacy = yield* workflows.get(runId);
+          const projectedLegacyReview = resolveDiscussionStageReviews(
+            projectedWithLegacy.steps,
+          ).find((item) => item.reviewId === "legacy-v1-review");
+          expect(projectedLegacyReview?.report?.screenshots).toBeUndefined();
+
+          // 5. Orphaned auto-revise intent crash recovery + conflict guard + member preservation:
+          // Launch Phase 4 continuing `launched.threadId` WITHOUT specifying `member` -> must
+          // preserve confirmed member 0 on both link and auth record (P1-5).
+          const phase4 = yield* workflows.startDiscussionImplementation(
+            {
+              idempotencyKey: "v2-phase-4-recovery",
+              runId,
+              turn: 4,
+              titleSeed: "Phase 4 Recovery",
+              text: "Implement Phase 4",
+              modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+              runtimeMode: "full-access",
+              workspace: "worktree",
+              continueThreadId: launched.threadId,
+              stageReview: { stage: "Phase 4", followUps: 0, maxAutoRevisions: 1 },
+            },
+            callerAuth,
+          );
+          const phase4RootId = phase4.stageReviewId!;
+          const phase4AuthRaw = yield* rawKv.get(
+            `discussion-stage-review-auth:${runId}:${phase4RootId}`,
+          );
+          expect(phase4AuthRaw).toBeDefined();
+          expect(JSON.parse(phase4AuthRaw!).member).toBe(0);
+          const run5Id = phase4.implementationRunId!;
+          const run5 = (runsByThread.get(launched.threadId) ?? []).find((r) => r.id === run5Id)!;
+          const completedRun5: OrchestrationV2Run = {
+            ...run5,
+            status: "completed",
+            completedAt: DateTime.makeUnsafe("2026-06-01T10:12:00.000Z"),
+            output: {
+              value: {
+                stage: "Phase 4",
+                status: "ready_for_review",
+                completed: ["Built Phase 4"],
+                verification: ["Ran checks"],
+              },
+              submittedAt: "2026-06-01T10:11:55.000Z",
+            },
+          } as unknown as OrchestrationV2Run;
+          runsByThread.set(
+            launched.threadId,
+            (runsByThread.get(launched.threadId) ?? []).map((r) =>
+              r.id === run5Id ? completedRun5 : r,
+            ),
+          );
+          yield* Deferred.succeed(waitDeferredByRunId.get(run5Id)!, completedRun5);
+
+          const r5a = yield* Queue.take(starts);
+          const r5b = yield* Queue.take(starts);
+          yield* Deferred.succeed(turns.get(r5a.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Phase 4 looks almost done.",
+          });
+          yield* Deferred.succeed(turns.get(r5b.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "One fix needed.",
+          });
+          // Simulate a crash right after creating the auto-revise intent & landing the child run
+          // on the implementation thread, BEFORE parent/child stage-review steps were updated:
+          // hold summary-5, seed the landed child run + orphaned intent, then run sweep!
+          const s5 = yield* Queue.take(starts);
+          const orphanMsgId = MessageId.make("msg-orphan-auto-revise-1");
+          const orphanChildReviewId = `${phase4RootId}:r1`;
+          const orphanRun = makeMockRun(launched.threadId, orphanMsgId);
+          runsByThread.set(launched.threadId, [
+            ...(runsByThread.get(launched.threadId) ?? []),
+            orphanRun,
+          ]);
+          waitDeferredByRunId.set(orphanRun.id, yield* Deferred.make<OrchestrationV2Run>());
+          const detailBeforeSweepExecId =
+            yield* (yield* WorkflowStore.WorkflowStore).discussionExecutionId(runId);
+          const orphanIntentKey = `discussion-stage-review-autorevise:${runId}:${phase4RootId}`;
+          yield* rawKv.set(
+            orphanIntentKey,
+            JSON.stringify({
+              runId,
+              rootReviewId: phase4RootId,
+              parentReviewId: phase4RootId,
+              childReviewId: orphanChildReviewId,
+              discussionExecutionId: detailBeforeSweepExecId,
+              threadId: launched.threadId,
+              afterRunId: run5Id,
+              reviewTurn: 5,
+              autoRevisionIndex: 1,
+              maxAutoRevisions: 1,
+              stage: "Phase 4",
+              followUps: 0,
+              snapshotOid: null,
+              verdict: {
+                decision: "revise",
+                reason: "Recovered blocker.",
+                blockers: ["Fix recovered blocker"],
+              },
+              idempotencyKey: "orphan-idem-key",
+              commandId: "cmd-orphan-auto-revise-1",
+              messageId: orphanMsgId,
+              promptText: "Recovered prompt",
+              createdAt: "2026-06-01T10:12:30.000Z",
+            }),
+          );
+          const sendsBeforeSweep = capturedSends.length;
+          // P1-4: while an auto-revise intent is pending in KV, starting another conflicting stage
+          // review MUST be rejected even if the parent were no longer active.
+          const conflictDuringIntentExit = yield* Effect.exit(
+            workflows.startDiscussionImplementation(
+              {
+                idempotencyKey: "v2-conflict-during-autorevise-intent",
+                runId,
+                turn: 4,
+                titleSeed: "Conflict",
+                text: "Conflicting stage review",
+                modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+                runtimeMode: "full-access",
+                workspace: "worktree",
+                continueThreadId: launched.threadId,
+                stageReview: { stage: "Conflict", followUps: 0, maxAutoRevisions: 1 },
+              },
+              callerAuth,
+            ),
+          );
+          expect(conflictDuringIntentExit._tag).toBe("Failure");
+          yield* workflows.sweep;
+          // Must adopt the already-landed run WITHOUT calling sendToThread again!
+          expect(capturedSends.length).toBe(sendsBeforeSweep);
+          expect(yield* rawKv.get(orphanIntentKey)).toBeUndefined();
+          const detailAfterSweep = yield* workflows.get(runId);
+          const phase4Reviews = resolveDiscussionStageReviews(detailAfterSweep.steps);
+          const recoveredParent = phase4Reviews.find((r) => r.reviewId === phase4RootId);
+          const recoveredChild = phase4Reviews.find((r) => r.reviewId === orphanChildReviewId);
+          expect(recoveredParent?.status).toBe("completed");
+          expect(recoveredParent?.resolution).toBe("continued");
+          expect(recoveredChild?.status).toBe("armed");
+          expect(recoveredChild?.implementationRunId).toBe(orphanRun.id);
+          // Finish summary-5 and clean up child review cleanly.
+          yield* Deferred.succeed(turns.get(s5.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Done.",
+          });
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 5,
+            action: { _tag: "cancelStageReview", reviewId: orphanChildReviewId },
+          });
+
+          // 6. P1-A + R3: async worktree launch (worktreePath: null at launch) whose run bound to
+          // `implDir`, then moved to `movedImplDir` before freeze MUST fail closed without
+          // publishing wrong-worktree snapshot/screenshots or pinning `movedImplDir`!
+          nextLaunchAsyncWorktree = true;
+          const phase5Moved = yield* workflows.startDiscussionImplementation(
+            {
+              idempotencyKey: "v2-phase-5-async-moved-wt",
+              runId,
+              turn: 5,
+              titleSeed: "Phase 5 Async Moved",
+              text: "Implement Phase 5",
+              modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+              runtimeMode: "full-access",
+              workspace: "worktree",
+              stageReview: { stage: "Phase 5", followUps: 0, maxAutoRevisions: 1 },
+            },
+            callerAuth,
+          );
+          const phase5RootId = phase5Moved.stageReviewId!;
+          const movedRunId = phase5Moved.implementationRunId!;
+          const movedRun = (runsByThread.get(phase5Moved.threadId) ?? []).find(
+            (r) => r.id === movedRunId,
+          )!;
+          // Run executed in `implDir`, then thread was moved to `movedImplDir` before freeze!
+          threads.set(phase5Moved.threadId, {
+            ...threads.get(phase5Moved.threadId)!,
+            branch: "feat/v2-moved",
+            worktreePath: movedImplDir,
+          });
+          const completedMovedRun: OrchestrationV2Run = {
+            ...movedRun,
+            status: "completed",
+            boundWorktreePath: implDir,
+            completedAt: DateTime.makeUnsafe("2026-06-01T10:15:00.000Z"),
+            output: {
+              value: {
+                stage: "Phase 5",
+                status: "ready_for_review",
+                completed: ["Built Phase 5 in original worktree"],
+                verification: ["Ran checks"],
+              },
+              submittedAt: "2026-06-01T10:14:55.000Z",
+            },
+          } as unknown as OrchestrationV2Run;
+          runsByThread.set(phase5Moved.threadId, [completedMovedRun]);
+          const sendsBeforeMoved = capturedSends.length;
+          yield* Deferred.succeed(waitDeferredByRunId.get(movedRunId)!, completedMovedRun);
+
+          // R3 P1: Moving to a different worktree before freeze (with no provable bound checkpoint)
+          // MUST fail closed WITHOUT publishing a wrong-worktree snapshot or screenshots, and MUST
+          // record settledRunId so Web/Mobile banners match the failed run.
+          const movedFailed = Option.getOrNull(
+            yield* Stream.concat(Stream.succeed(undefined), workflows.watch).pipe(
+              Stream.mapEffect(() => workflows.get(runId)),
+              Stream.map((detail) =>
+                resolveDiscussionStageReviews(detail.steps).find(
+                  (item) => item.reviewId === phase5RootId,
+                ),
+              ),
+              Stream.filter((found) => found?.status === "failed"),
+              Stream.runHead,
+            ),
+          );
+          expect(movedFailed?.reasonCode).toBe("workspace_unavailable");
+          expect(movedFailed?.settledRunId).toBe(movedRunId);
+          expect(movedFailed?.reviewTurn).toBeUndefined();
+          // Must NOT send auto-revise to `movedImplDir`, and auth record must NOT pin `movedImplDir`!
+          expect(capturedSends.length).toBe(sendsBeforeMoved);
+          const phase5AuthRaw = yield* rawKv.get(
+            `discussion-stage-review-auth:${runId}:${phase5RootId}`,
+          );
+          expect(JSON.parse(phase5AuthRaw!).expectedWorktreePath).toBeUndefined();
+
+          // R3 P1: Same-key retry after linkError (when temporary intent was cleared) MUST reuse
+          // the original immutable baseline & initiating session from DiscussionImplLaunchBaseline
+          // even after thread modelSelection mutates and a different caller session retries.
+          const digest = yield* Digest.Digest;
+          const retryInput = {
+            idempotencyKey: "v2-phase-6-durable-baseline-retry",
+            runId,
+            turn: 5,
+            titleSeed: "Phase 6 Retry",
+            text: "Implement Phase 6",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access" as const,
+            workspace: "worktree" as const,
+            continueThreadId: launched.threadId,
+            stageReview: { stage: "Phase 6", followUps: 0 as const, maxAutoRevisions: 1 as const },
+          };
+          const retryKeyHash = yield* digest.digestHex(
+            Digest.sha256,
+            new TextEncoder().encode(`${runId}\0${retryInput.idempotencyKey}`),
+          );
+          const retryDerived = discussionImplementationDerivedIds(retryKeyHash);
+          const retryFingerprint = discussionImplementationRequestFingerprint(retryInput);
+          const originalRetryModel = { instanceId: PROVIDER_A, model: "gpt-5.4-original" };
+          const originalCallerSession = AuthSessionId.make("session-original-launcher");
+          const retryingCallerAuth = {
+            sessionId: AuthSessionId.make("session-retrying-caller"),
+            subject: "other-user",
+            scopes: [AuthOrchestrationOperateScope],
+          };
+          // Seed durable baseline + idempotency fingerprint + already-dispatched run (simulating
+          // Attempt 1 dispatched then failed on linkError, which deleted the temp intentKey).
+          yield* rawKv.set(
+            `${DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX}${runId}:${retryKeyHash}`,
+            JSON.stringify(retryFingerprint),
+          );
+          yield* rawKv.set(
+            `${DISCUSSION_IMPL_BASELINE_KEY_PREFIX}${runId}:${retryKeyHash}`,
+            JSON.stringify({
+              discussionExecutionId: runId,
+              initialImplStepSeq: 0,
+              continueWasLinked: true,
+              requestFingerprint: retryFingerprint,
+              autoAuthBaseline: {
+                project: PROJ_A,
+                workspace: "worktree",
+                expectedWorktreePath: implDir,
+                expectedWorkspaceRoot: repoDir,
+                modelSelection: originalRetryModel,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                authSessionId: originalCallerSession,
+                authSubject: "original-user",
+              },
+            }),
+          );
+          const preexistingRunId = RunId.make("run-phase6-already-dispatched");
+          runsByThread.set(launched.threadId, [
+            ...(runsByThread.get(launched.threadId) ?? []),
+            {
+              id: preexistingRunId,
+              threadId: launched.threadId,
+              projectId: PROJ_A,
+              userMessageId: retryDerived.messageId as MessageId,
+              status: "running",
+              startedAt: DateTime.makeUnsafe("2026-06-01T10:16:00.000Z"),
+              completedAt: null,
+              boundWorktreePath: implDir,
+            } as unknown as OrchestrationV2Run,
+          ]);
+          waitDeferredByRunId.set(preexistingRunId, yield* Deferred.make<OrchestrationV2Run>());
+          // Mutate thread model BEFORE the same-key retry arrives!
+          threads.set(launched.threadId, {
+            ...threads.get(launched.threadId)!,
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4-mutated" },
+          });
+          const retriedPhase6 = yield* workflows.startDiscussionImplementation(
+            retryInput,
+            retryingCallerAuth,
+          );
+          expect(retriedPhase6.implementationRunId).toBe(preexistingRunId);
+          expect(retriedPhase6.stageReviewId).toBe(retryDerived.stageReviewId);
+          const phase6AuthRaw = yield* rawKv.get(
+            `discussion-stage-review-auth:${runId}:${retryDerived.stageReviewId}`,
+          );
+          const phase6Auth = JSON.parse(phase6AuthRaw!);
+          expect(phase6Auth.modelSelection).toEqual(originalRetryModel);
+          expect(phase6Auth.authSessionId).toBe(originalCallerSession);
+          expect(phase6Auth.authSubject).toBe("original-user");
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 5,
+            action: { _tag: "cancelStageReview", reviewId: retryDerived.stageReviewId },
+          });
+
+          // R3 P1: Legacy fingerprintless same-key intent retry MUST fail closed (maxAutoRevisions=0)
+          // rather than re-reading mutable thread state.
+          const legacyInput = {
+            idempotencyKey: "v2-phase-7-legacy-intent-retry",
+            runId,
+            turn: 5,
+            titleSeed: "Phase 7 Legacy",
+            text: "Implement Phase 7",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access" as const,
+            workspace: "worktree" as const,
+            continueThreadId: launched.threadId,
+            stageReview: { stage: "Phase 7", followUps: 0 as const, maxAutoRevisions: 2 as const },
+          };
+          const legacyKeyHash = yield* digest.digestHex(
+            Digest.sha256,
+            new TextEncoder().encode(`${runId}\0${legacyInput.idempotencyKey}`),
+          );
+          const legacyDerived = discussionImplementationDerivedIds(legacyKeyHash);
+          yield* rawKv.set(
+            `discussion-stage-review-intent:${runId}:${legacyKeyHash}`,
+            JSON.stringify({
+              runId,
+              idempotencyKey: legacyInput.idempotencyKey,
+              discussionExecutionId: runId,
+              expectedThreadId: legacyDerived.threadId,
+              continueThreadId: launched.threadId,
+              messageId: legacyDerived.messageId,
+              turn: 5,
+              stageReviewId: legacyDerived.stageReviewId,
+              stageReview: legacyInput.stageReview,
+              createdAt: "2026-06-01T10:17:00.000Z",
+            }),
+          );
+          const legacyRunId = RunId.make("run-phase7-legacy-dispatched");
+          runsByThread.set(launched.threadId, [
+            ...(runsByThread.get(launched.threadId) ?? []),
+            {
+              id: legacyRunId,
+              threadId: launched.threadId,
+              projectId: PROJ_A,
+              userMessageId: legacyDerived.messageId as MessageId,
+              status: "running",
+              startedAt: DateTime.makeUnsafe("2026-06-01T10:17:01.000Z"),
+              completedAt: null,
+              boundWorktreePath: implDir,
+            } as unknown as OrchestrationV2Run,
+          ]);
+          waitDeferredByRunId.set(legacyRunId, yield* Deferred.make<OrchestrationV2Run>());
+          const legacyRetried = yield* workflows.startDiscussionImplementation(
+            legacyInput,
+            callerAuth,
+          );
+          const legacyDetail = yield* workflows.get(runId);
+          const legacyReview = resolveDiscussionStageReviews(legacyDetail.steps).find(
+            (item) => item.reviewId === legacyRetried.stageReviewId,
+          );
+          expect(legacyReview?.maxAutoRevisions).toBeUndefined();
+          expect(
+            yield* rawKv.get(
+              `discussion-stage-review-auth:${runId}:${legacyDerived.stageReviewId}`,
+            ),
+          ).toBeUndefined();
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 5,
+            action: { _tag: "cancelStageReview", reviewId: legacyDerived.stageReviewId },
+          });
+
+          // R4 P1-1: Legacy fingerprintless intent deleted by sweep FIRST, followed by thread model
+          // mutation and retry from a different caller session MUST still fail closed (never rebuild
+          // a fresh auto-revise baseline for the historical run).
+          const sweptLegacyInput = {
+            idempotencyKey: "v2-phase-7b-legacy-swept-retry",
+            runId,
+            turn: 5,
+            titleSeed: "Phase 7b Legacy Swept",
+            text: "Implement Phase 7b",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access" as const,
+            workspace: "worktree" as const,
+            continueThreadId: launched.threadId,
+            stageReview: { stage: "Phase 7b", followUps: 0 as const, maxAutoRevisions: 2 as const },
+          };
+          const sweptLegacyKeyHash = yield* digest.digestHex(
+            Digest.sha256,
+            new TextEncoder().encode(`${runId}\0${sweptLegacyInput.idempotencyKey}`),
+          );
+          const sweptLegacyDerived = discussionImplementationDerivedIds(sweptLegacyKeyHash);
+          yield* rawKv.set(
+            `discussion-stage-review-intent:${runId}:${sweptLegacyKeyHash}`,
+            JSON.stringify({
+              runId,
+              idempotencyKey: sweptLegacyInput.idempotencyKey,
+              discussionExecutionId: runId,
+              expectedThreadId: sweptLegacyDerived.threadId,
+              continueThreadId: launched.threadId,
+              messageId: sweptLegacyDerived.messageId,
+              turn: 5,
+              stageReviewId: sweptLegacyDerived.stageReviewId,
+              stageReview: sweptLegacyInput.stageReview,
+              createdAt: "2026-06-01T10:17:30.000Z",
+            }),
+          );
+          const sweptLegacyRunId = RunId.make("run-phase7b-legacy-swept");
+          runsByThread.set(launched.threadId, [
+            ...(runsByThread.get(launched.threadId) ?? []),
+            {
+              id: sweptLegacyRunId,
+              threadId: launched.threadId,
+              projectId: PROJ_A,
+              userMessageId: sweptLegacyDerived.messageId as MessageId,
+              status: "running",
+              startedAt: DateTime.makeUnsafe("2026-06-01T10:17:31.000Z"),
+              completedAt: null,
+              boundWorktreePath: implDir,
+            } as unknown as OrchestrationV2Run,
+          ]);
+          waitDeferredByRunId.set(sweptLegacyRunId, yield* Deferred.make<OrchestrationV2Run>());
+          // Step 1: sweep deletes the legacy fingerprintless intent first.
+          yield* workflows.sweep;
+          expect(
+            yield* rawKv.get(`discussion-stage-review-intent:${runId}:${sweptLegacyKeyHash}`),
+          ).toBeUndefined();
+          // Step 2: mutate thread model and retry with a different caller session.
+          threads.set(launched.threadId, {
+            ...threads.get(launched.threadId)!,
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4-post-sweep-mutated" },
+          });
+          const sweptLegacyRetried = yield* workflows.startDiscussionImplementation(
+            sweptLegacyInput,
+            retryingCallerAuth,
+          );
+          expect(sweptLegacyRetried.implementationRunId).toBe(sweptLegacyRunId);
+          const sweptLegacyDetail = yield* workflows.get(runId);
+          const sweptLegacyReview = resolveDiscussionStageReviews(sweptLegacyDetail.steps).find(
+            (item) => item.reviewId === sweptLegacyRetried.stageReviewId,
+          );
+          expect(sweptLegacyReview?.maxAutoRevisions).toBeUndefined();
+          expect(
+            yield* rawKv.get(
+              `discussion-stage-review-auth:${runId}:${sweptLegacyDerived.stageReviewId}`,
+            ),
+          ).toBeUndefined();
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 5,
+            action: { _tag: "cancelStageReview", reviewId: sweptLegacyDerived.stageReviewId },
+          });
+
+          // R4 P1-3: Late named `dequeue` on a reviewing parent (claimed-mail path at line 5427)
+          // with an already-landed orphan auto-revise run MUST atomically write the root chain stop
+          // marker, and subsequent sweep MUST NOT arm a child review.
+          const phase8ParentId = "stage-review:phase8-late-dequeue";
+          const phase8ChildId = "stage-review:phase8-child";
+          const nextWait = Option.getOrNull(
+            yield* Stream.concat(Stream.succeed(undefined), workflows.watch).pipe(
+              Stream.mapEffect(() =>
+                workflowStore.waitAt({
+                  runId,
+                  wait: discussionMessageStep(6),
+                }),
+              ),
+              Stream.filter((found) => found !== undefined),
+              Stream.runHead,
+            ),
+          );
+          expect(nextWait).toBeDefined();
+          // R3 P1-C: hasDiscussionActivityAfterTurn MUST detect a claimed wait (woke_json IS NOT NULL)
+          // AND remain continuously true across atomic waitCompleted (zero gap between wait delete
+          // and completed step result_json).
+          expect(yield* workflowStore.hasDiscussionActivityAfterTurn(runId, 5)).toBe(false);
+          yield* workflowStore.waitSignalled(
+            runId,
+            discussionMessageStep(6),
+            { expired: false, value: null },
+            `stage-review:${phase8ParentId}:t6`,
+          );
+          expect(yield* workflowStore.hasDiscussionActivityAfterTurn(runId, 5)).toBe(true);
+          yield* workflowStore.waitCompleted({
+            runId,
+            name: discussionMessageStep(6),
+            detail: "signalled",
+            result: {
+              value: {
+                question: "User follow-up right before auto-revise",
+                visibility: "public",
+                recipients: [0, 1],
+              },
+              keepFullReply: true,
+            },
+          });
+          expect(yield* workflowStore.hasDiscussionActivityAfterTurn(runId, 5)).toBe(true);
+
+          const phase8DetailBefore = yield* workflows.get(runId);
+          const phase8Seq = nextDiscussionStageReviewSeq(phase8DetailBefore.steps);
+          yield* workflowStore.recordDiscussionChange(
+            runId,
+            discussionStageReviewStep(phase8Seq),
+            yield* encodeStageReviewRecord({
+              reviewId: phase8ParentId,
+              rootReviewId: phase8ParentId,
+              threadId: launched.threadId,
+              implementationRunId: sweptLegacyRunId,
+              settledRunId: sweptLegacyRunId,
+              stage: "Phase 8",
+              followUps: 0,
+              maxAutoRevisions: 2,
+              autoRevisionCount: 0,
+              discussionExecutionId: runId,
+              status: "reviewing",
+              reviewTurn: 6,
+              createdAt: "2026-06-01T10:18:00.000Z",
+              updatedAt: "2026-06-01T10:18:00.000Z",
+            }),
+          );
+          const phase8LandedMsgId = MessageId.make("msg-phase8-landed");
+          const phase8LandedRunId = RunId.make("run-phase8-landed");
+          runsByThread.set(launched.threadId, [
+            ...(runsByThread.get(launched.threadId) ?? []),
+            {
+              id: phase8LandedRunId,
+              threadId: launched.threadId,
+              projectId: PROJ_A,
+              userMessageId: phase8LandedMsgId,
+              status: "running",
+              startedAt: DateTime.makeUnsafe("2026-06-01T10:18:05.000Z"),
+              completedAt: null,
+              boundWorktreePath: implDir,
+            } as unknown as OrchestrationV2Run,
+          ]);
+          yield* rawKv.set(
+            `discussion-stage-review-auth:${runId}:${phase8ParentId}`,
+            JSON.stringify({
+              runId,
+              rootReviewId: phase8ParentId,
+              discussionExecutionId: runId,
+              project: PROJ_A,
+              threadId: launched.threadId,
+              workspace: "worktree",
+              expectedWorktreePath: implDir,
+              modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              maxAutoRevisions: 2,
+              authSessionId: callerSessionId,
+              authSubject: "desktop-user",
+              createdAt: "2026-06-01T10:18:00.000Z",
+            }),
+          );
+          const phase8IntentKey = `discussion-stage-review-autorevise:${runId}:${phase8ParentId}`;
+          yield* rawKv.set(
+            phase8IntentKey,
+            JSON.stringify({
+              runId,
+              rootReviewId: phase8ParentId,
+              parentReviewId: phase8ParentId,
+              childReviewId: phase8ChildId,
+              discussionExecutionId: runId,
+              threadId: launched.threadId,
+              afterRunId: sweptLegacyRunId,
+              reviewTurn: 6,
+              autoRevisionIndex: 1,
+              maxAutoRevisions: 2,
+              stage: "Phase 8",
+              followUps: 0,
+              verdict: { decision: "revise", reason: "Fix blocker", blockers: ["Fix blocker"] },
+              idempotencyKey: "phase8-auto-revise-key",
+              commandId: CommandId.make("cmd-phase8-auto-revise"),
+              messageId: phase8LandedMsgId,
+              promptText: "Revise Phase 8",
+              createdAt: "2026-06-01T10:18:02.000Z",
+            }),
+          );
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 6,
+            action: { _tag: "dequeue", stageReviewId: phase8ParentId },
+          });
+          expect(
+            yield* rawKv.get(`discussion-stage-review-stop:${runId}:${phase8ParentId}`),
+          ).toBeDefined();
+          yield* workflows.sweep;
+          expect(yield* rawKv.get(phase8IntentKey)).toBeUndefined();
+          const phase8ReviewsAfter = resolveDiscussionStageReviews(
+            (yield* workflows.get(runId)).steps,
+          );
+          expect(phase8ReviewsAfter.find((r) => r.reviewId === phase8ParentId)?.status).toBe(
+            "cancelled",
+          );
+          expect(phase8ReviewsAfter.find((r) => r.reviewId === phase8ChildId)).toBeUndefined();
+
+          // R4 P1-2: Shared project root moved from repoDir to another clean checkout (movedImplDir)
+          // before freeze MUST fail closed without reading or publishing movedImplDir!
+          const sharedRootThreadId = ThreadId.make("thread-shared-root-moved");
+          const sharedRootRunId = RunId.make("run-shared-root-moved");
+          threads.set(
+            sharedRootThreadId,
+            makeThreadShell({
+              id: sharedRootThreadId,
+              projectId: PROJ_A,
+              title: "Shared Root Thread",
+              branch: "main",
+              worktreePath: null,
+            }),
+          );
+          runsByThread.set(sharedRootThreadId, [
+            {
+              id: sharedRootRunId,
+              threadId: sharedRootThreadId,
+              projectId: PROJ_A,
+              userMessageId: MessageId.make("msg-shared-root-moved"),
+              status: "completed",
+              startedAt: DateTime.makeUnsafe("2026-06-01T10:19:00.000Z"),
+              completedAt: DateTime.makeUnsafe("2026-06-01T10:19:10.000Z"),
+              boundWorktreePath: null,
+              boundWorkspaceRoot: repoDir,
+            } as unknown as OrchestrationV2Run,
+          ]);
+          currentProjectRoot = movedImplDir;
+          const movedRootFreeze = yield* freezeDiscussionStageReviewSnapshot({
+            runId,
+            reviewId: "stage-review:shared-root-moved",
+            discussionProject: PROJ_A,
+            threadId: sharedRootThreadId,
+            implementationRunId: sharedRootRunId,
+            settledRunId: sharedRootRunId,
+            expectedWorktreePath: null,
+            expectedWorkspaceRoot: repoDir,
+            report: {
+              stage: "Shared root",
+              status: "ready_for_review",
+              completed: ["Edited repoDir"],
+              verification: ["Checked"],
+            },
+          });
+          const worktreeThreadId = ThreadId.make("thread-worktree-root-moved");
+          const worktreeAnchor = {
+            ...runsByThread.get(sharedRootThreadId)![0]!,
+            threadId: worktreeThreadId,
+            boundWorktreePath: implDir,
+          };
+          runsByThread.set(worktreeThreadId, [worktreeAnchor]);
+          const bindWorktree = (worktreePath: string) =>
+            threads.set(
+              worktreeThreadId,
+              makeThreadShell({
+                id: worktreeThreadId,
+                projectId: PROJ_A,
+                branch: "feat/v2-impl",
+                worktreePath,
+              }),
+            );
+          bindWorktree(implDir);
+          const verifyWorktree = (expectedWorktreePath: string) =>
+            verifyStageReviewAutoRevisionWorkspace({
+              discussionProject: PROJ_A,
+              threadId: worktreeThreadId,
+              commandId: CommandId.make("cmd-worktree-root"),
+              messageId: MessageId.make("msg-worktree-root"),
+              expectedProjectId: PROJ_A,
+              expectedRuntimeMode: "full-access",
+              expectedInteractionMode: "default",
+              expectedWorktreePath,
+              expectedWorkspaceRoot: repoDir,
+              expectedSnapshotOid: baseSha,
+              expectedModelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            });
+          const freezeWorktree = () =>
+            freezeDiscussionStageReviewSnapshot({
+              runId,
+              reviewId: "stage-review:worktree-root-moved",
+              discussionProject: PROJ_A,
+              threadId: worktreeThreadId,
+              implementationRunId: worktreeAnchor.id,
+              settledRunId: worktreeAnchor.id,
+              expectedWorktreePath: implDir,
+              expectedWorkspaceRoot: repoDir,
+              report: {
+                stage: "Worktree",
+                status: "ready_for_review",
+                completed: ["Edited worktree"],
+                verification: ["Checked"],
+              },
+            });
+          expect(yield* freezeWorktree()).toMatchObject({
+            ok: false,
+            reasonCode: "workspace_unavailable",
+          });
+          const changed = { ok: false, retryable: false, autoStopReason: "implementation_changed" };
+          expect(yield* verifyWorktree(implDir)).toMatchObject(changed);
+          currentProjectRoot = repoDir;
+          expect(movedRootFreeze.ok).toBe(false);
+          if (!movedRootFreeze.ok) {
+            expect(movedRootFreeze.reasonCode).toBe("workspace_unavailable");
+          }
+          expect(yield* verifyWorktree(implDir)).toMatchObject({ ok: true });
+          migrateAfterSnapshot = true;
+          expect(yield* freezeWorktree()).toMatchObject({
+            ok: false,
+            reasonCode: "workspace_unavailable",
+            reason: expect.stringContaining("while freezing the snapshot"),
+          });
+          expect(currentProjectRoot).toBe(movedImplDir);
+          currentProjectRoot = repoDir;
+          const leftover = NodePath.join(root, "leftover");
+          yield* fs.makeDirectory(leftover);
+          bindWorktree(leftover);
+          expect(yield* verifyWorktree(leftover)).toMatchObject(changed);
+          yield* fs.makeDirectory(NodePath.join(leftover, "node_modules"));
+          expect(yield* verifyWorktree(leftover)).toMatchObject(changed);
+
+          // R4 P2-3: Explicit frozenBranch: null on a stage review target MUST NOT fall back to
+          // implThread.branch (which may belong to a moved worktree).
+          const headOid = yield* runGit(implDir, ["rev-parse", "HEAD"]);
+          const preparedMovedBranch = yield* prepareDiscussionReview({
+            runId,
+            turn: 5,
+            discussionProject: PROJ_A,
+            baseRef: "main",
+            previousReviewOid: null,
+            reviewTarget: {
+              threadId: phase5Moved.threadId,
+              stageReviewId: "stage-review:null-branch-check",
+              stage: "Phase 5",
+              frozenTargetOid: headOid,
+              frozenSnapshotRef: null,
+              frozenBranch: null,
+              frozenDirty: false,
+            },
+            recipients: [],
+          });
+          expect(preparedMovedBranch.snapshot.branch).toBeNull();
+
+          // R5 P1-1: All 3 legacy KV entries absent, historical run experienced restart_active
+          // (overwriting run.userMessageId with a steer message while the original message row
+          // still links derivedIds.messageId -> run.id). Retry from a different caller session
+          // MUST still detect the historical dispatch and fail closed to manual confirmation!
+          const restartedLegacyInput = {
+            idempotencyKey: "v2-phase-9-legacy-restarted-retry",
+            runId,
+            turn: 5,
+            titleSeed: "Phase 9 Restarted Legacy",
+            text: "Implement Phase 9",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access" as const,
+            workspace: "worktree" as const,
+            continueThreadId: launched.threadId,
+            stageReview: { stage: "Phase 9", followUps: 0 as const, maxAutoRevisions: 2 as const },
+          };
+          const restartedKeyHash = yield* digest.digestHex(
+            Digest.sha256,
+            new TextEncoder().encode(`${runId}\0${restartedLegacyInput.idempotencyKey}`),
+          );
+          const restartedDerived = discussionImplementationDerivedIds(restartedKeyHash);
+          const restartedRunId = RunId.make("run-phase9-restarted-active");
+          runsByThread.set(launched.threadId, [
+            ...(runsByThread.get(launched.threadId) ?? []),
+            {
+              id: restartedRunId,
+              threadId: launched.threadId,
+              projectId: PROJ_A,
+              // Overwritten by restart_active!
+              userMessageId: MessageId.make("msg-phase9-steering-restart-overwrite"),
+              status: "running",
+              startedAt: DateTime.makeUnsafe("2026-06-01T10:20:00.000Z"),
+              completedAt: null,
+              boundWorktreePath: implDir,
+            } as unknown as OrchestrationV2Run,
+          ]);
+          messagesByThread.set(launched.threadId, [
+            ...(messagesByThread.get(launched.threadId) ?? []),
+            {
+              id: restartedDerived.messageId as MessageId,
+              threadId: launched.threadId,
+              runId: restartedRunId,
+              nodeId: null,
+              role: "user",
+              createdBy: "user",
+              creationSource: "web",
+              text: "Original Phase 9 launch message before restart_active",
+              attachments: [],
+              streaming: false,
+              createdAt: DateTime.makeUnsafe("2026-06-01T10:19:59.000Z"),
+              updatedAt: DateTime.makeUnsafe("2026-06-01T10:19:59.000Z"),
+            } as unknown as OrchestrationV2ConversationMessage,
+          ]);
+          waitDeferredByRunId.set(restartedRunId, yield* Deferred.make<OrchestrationV2Run>());
+          const restartedRetried = yield* workflows.startDiscussionImplementation(
+            restartedLegacyInput,
+            retryingCallerAuth,
+          );
+          expect(restartedRetried.implementationRunId).toBe(restartedRunId);
+          const restartedReview = resolveDiscussionStageReviews(
+            (yield* workflows.get(runId)).steps,
+          ).find((item) => item.reviewId === restartedRetried.stageReviewId);
+          expect(restartedReview?.maxAutoRevisions).toBeUndefined();
+          expect(
+            yield* rawKv.get(
+              `discussion-stage-review-auth:${runId}:${restartedDerived.stageReviewId}`,
+            ),
+          ).toBeUndefined();
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 5,
+            action: { _tag: "cancelStageReview", reviewId: restartedDerived.stageReviewId },
+          });
+
+          // R5 P1-2: detectNewerRunInRecords MUST catch both user steer into run A and an
+          // independent user run U interleaved between A and A's delegated wake W, while allowing
+          // a clean A -> W cohort!
+          const runA = {
+            id: RunId.make("r5-run-a"),
+            ordinal: 1,
+            status: "completed",
+            startedAt: DateTime.makeUnsafe("2026-06-01T10:21:00.000Z"),
+            completedAt: DateTime.makeUnsafe("2026-06-01T10:21:10.000Z"),
+          } as unknown as OrchestrationV2Run;
+          const runU = {
+            id: RunId.make("r5-run-u"),
+            ordinal: 2,
+            status: "completed",
+            startedAt: DateTime.makeUnsafe("2026-06-01T10:21:15.000Z"),
+            completedAt: DateTime.makeUnsafe("2026-06-01T10:21:20.000Z"),
+          } as unknown as OrchestrationV2Run;
+          const runW = {
+            id: RunId.make("r5-run-w"),
+            ordinal: 3,
+            status: "completed",
+            startedAt: DateTime.makeUnsafe("2026-06-01T10:21:25.000Z"),
+            completedAt: DateTime.makeUnsafe("2026-06-01T10:21:30.000Z"),
+          } as unknown as OrchestrationV2Run;
+          const wakeMsgW = {
+            id: MessageId.make("r5-msg-w"),
+            role: "user",
+            runId: runW.id,
+            createdBy: "system",
+            delegatedCompletion: { parentRunId: runA.id, generation: 1, taskIds: [] },
+          } as unknown as OrchestrationV2ConversationMessage;
+          expect(
+            detectNewerRunInRecords(
+              [runA, runW],
+              { implementationRunId: runA.id, settledRunId: runW.id },
+              { messages: [wakeMsgW] },
+            ),
+          ).toBe(false);
+          expect(
+            detectNewerRunInRecords(
+              [runA, runU, runW],
+              { implementationRunId: runA.id, settledRunId: runW.id },
+              { messages: [wakeMsgW] },
+            ),
+          ).toBe(true);
+          expect(
+            detectNewerRunInRecords(
+              [runA],
+              { implementationRunId: runA.id, settledRunId: runA.id },
+              {
+                messages: [
+                  {
+                    id: MessageId.make("r5-msg-a-init"),
+                    role: "user",
+                    runId: runA.id,
+                    createdBy: "user",
+                  } as unknown as OrchestrationV2ConversationMessage,
+                  {
+                    id: MessageId.make("r5-msg-a-steer"),
+                    role: "user",
+                    runId: runA.id,
+                    createdBy: "user",
+                  } as unknown as OrchestrationV2ConversationMessage,
+                ],
+              },
+            ),
+          ).toBe(true);
+
+          // R5 P1-3: Archiving while a pre-armed StageReviewLaunchIntent is pending MUST persist
+          // its root chain stop marker so unarchiving + sweep never arms the review!
+          const phase10Input = {
+            idempotencyKey: "v2-phase-10-pre-armed-archive-intent",
+            runId,
+            turn: 5,
+            titleSeed: "Phase 10 Archive Pre-Armed",
+            text: "Implement Phase 10",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access" as const,
+            workspace: "worktree" as const,
+            continueThreadId: launched.threadId,
+            stageReview: { stage: "Phase 10", followUps: 0 as const, maxAutoRevisions: 2 as const },
+          };
+          const phase10KeyHash = yield* digest.digestHex(
+            Digest.sha256,
+            new TextEncoder().encode(`${runId}\0${phase10Input.idempotencyKey}`),
+          );
+          const phase10Derived = discussionImplementationDerivedIds(phase10KeyHash);
+          const phase10Fp = discussionImplementationRequestFingerprint(phase10Input);
+          const phase10RunId = RunId.make("run-phase10-pre-armed");
+          runsByThread.set(launched.threadId, [
+            ...(runsByThread.get(launched.threadId) ?? []),
+            {
+              id: phase10RunId,
+              threadId: launched.threadId,
+              projectId: PROJ_A,
+              userMessageId: phase10Derived.messageId as MessageId,
+              status: "running",
+              startedAt: DateTime.makeUnsafe("2026-06-01T10:22:00.000Z"),
+              completedAt: null,
+              boundWorktreePath: implDir,
+            } as unknown as OrchestrationV2Run,
+          ]);
+          yield* rawKv.set(
+            `${DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX}${runId}:${phase10KeyHash}`,
+            JSON.stringify(phase10Fp),
+          );
+          yield* rawKv.set(
+            `discussion-stage-review-intent:${runId}:${phase10KeyHash}`,
+            JSON.stringify({
+              runId,
+              idempotencyKey: phase10Input.idempotencyKey,
+              requestFingerprint: phase10Fp,
+              discussionExecutionId: runId,
+              expectedThreadId: phase10Derived.threadId,
+              continueThreadId: launched.threadId,
+              continueWasLinked: true,
+              initialImplStepSeq: 0,
+              messageId: phase10Derived.messageId,
+              turn: 5,
+              stageReviewId: phase10Derived.stageReviewId,
+              stageReview: phase10Input.stageReview,
+              authSessionId: callerSessionId,
+              authSubject: "desktop-user",
+              workspace: "worktree",
+              project: PROJ_A,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+              expectedWorktreePath: implDir,
+              createdAt: "2026-06-01T10:22:00.000Z",
+            }),
+          );
+          yield* workflows.updateDiscussion({ runId, turn: 5, action: { _tag: "archive" } });
+          expect(
+            yield* rawKv.get(
+              `discussion-stage-review-stop:${runId}:${phase10Derived.stageReviewId}`,
+            ),
+          ).toBeDefined();
+          yield* workflows.updateDiscussion({ runId, turn: 5, action: { _tag: "unarchive" } });
+          yield* workflows.sweep;
+          expect(
+            resolveDiscussionStageReviews((yield* workflows.get(runId)).steps).find(
+              (item) => item.reviewId === phase10Derived.stageReviewId,
+            ),
+          ).toBeUndefined();
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              engineLayer,
+              mockProjects,
+              mockThreads,
+              mockTaskFolders,
+              WorkflowStore.layer.pipe(Layer.provide(database)),
+              StepServices.layerKeyValues.pipe(Layer.provide(database)),
+            ),
+          ),
+        );
+      }),
+    ).pipe(Effect.provide(layerGitEnv)),
+);
+
+it.live(
+  "stageReview R6: deterministic run binding on new-thread retry, transient project read retry, and pre-armed cancelStageReview",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-stage-r6-" });
+        const repoDir = NodePath.join(root, "repo");
+        const implDir = NodePath.join(root, "impl-wt");
+        yield* fs.makeDirectory(repoDir, { recursive: true });
+        yield* runGit(repoDir, ["init"]);
+        yield* runGit(repoDir, ["config", "user.email", "test@test.com"]);
+        yield* runGit(repoDir, ["config", "user.name", "Test"]);
+        yield* fs.makeDirectory(NodePath.join(repoDir, "src"), { recursive: true });
+        yield* fs.writeFileString(NodePath.join(repoDir, "src", "app.ts"), "export const v = 0;\n");
+        yield* runGit(repoDir, ["add", "."]);
+        yield* runGit(repoDir, ["commit", "-m", "base commit"]);
+        const baseSha = yield* runGit(repoDir, ["rev-parse", "HEAD"]);
+        yield* runGit(repoDir, ["worktree", "add", "-b", "feat/r6-impl", implDir, baseSha]);
+        yield* fs.writeFileString(NodePath.join(implDir, "src", "app.ts"), "export const v = 1;\n");
+
+        const threads = new Map<ThreadId, OrchestrationV2ThreadShell>();
+        const runsByThread = new Map<ThreadId, Array<OrchestrationV2Run>>();
+        const messagesByThread = new Map<ThreadId, Array<OrchestrationV2ConversationMessage>>();
+        const waitDeferredByRunId = new Map<RunId, Deferred.Deferred<OrchestrationV2Run>>();
+        const capturedSends: Array<{
+          readonly threadId: ThreadId;
+          readonly messageId: MessageId;
+        }> = [];
+        const prepareRunCalls: Array<{
+          readonly threadId: ThreadId;
+          readonly runId: RunId;
+        }> = [];
+        const retryPreparationCalls: Array<{
+          readonly threadId: ThreadId;
+          readonly runId: RunId;
+        }> = [];
+        let projectGetByIdMode: "ok" | "missing" | "transient_error" = "ok";
+        let onTransientProjectRead: Deferred.Deferred<void> | null = null;
+        let onNextLaunch: (() => Effect.Effect<void>) | null = null;
+        let nextRunSeq = 1;
+
+        const makeMockRun = (
+          threadId: ThreadId,
+          userMessageId: MessageId,
+          outputSchema?: Readonly<Record<string, unknown>>,
+        ): OrchestrationV2Run => {
+          const ordinal = (runsByThread.get(threadId)?.length ?? 0) + 1;
+          const seq = nextRunSeq++;
+          const minute = String(seq).padStart(2, "0");
+          const shell = threads.get(threadId);
+          const boundWorktreePath = shell?.worktreePath ?? null;
+          return {
+            id: RunId.make(`r6-impl-run-${seq}`),
+            ordinal,
+            userMessageId,
+            status: "running",
+            boundWorktreePath,
+            ...(boundWorktreePath === null ? { boundWorkspaceRoot: repoDir } : {}),
+            activeAttemptId: null,
+            contextHandoffId: null,
+            createdAt: DateTime.makeUnsafe(`2026-06-01T11:${minute}:00.000Z`),
+            startedAt: DateTime.makeUnsafe(`2026-06-01T11:${minute}:01.000Z`),
+            completedAt: null,
+            ...(outputSchema !== undefined ? { outputSchema: outputSchema as never } : {}),
+          } as unknown as OrchestrationV2Run;
+        };
+
+        const callerSessionId = AuthSessionId.make("session-r6-caller");
+        const callerAuth = {
+          sessionId: callerSessionId,
+          subject: "desktop-user",
+          scopes: [AuthOrchestrationOperateScope],
+        };
+        const mockAuthSessions = Layer.succeed(AuthSessions.AuthSessionRepository, {
+          getById: ({ sessionId }: { readonly sessionId: AuthSessionId }) =>
+            Effect.succeed(
+              sessionId === callerSessionId
+                ? Option.some({
+                    sessionId,
+                    subject: "desktop-user",
+                    scopes: [AuthOrchestrationOperateScope],
+                    method: "browser-session-cookie",
+                    client: {
+                      label: "Desktop",
+                      ipAddress: null,
+                      userAgent: null,
+                      deviceType: "desktop",
+                      os: "windows",
+                      browser: null,
+                    },
+                    issuedAt: DateTime.makeUnsafe("2026-06-01T00:00:00.000Z"),
+                    expiresAt: DateTime.makeUnsafe("2099-01-01T00:00:00.000Z"),
+                    lastConnectedAt: null,
+                    revokedAt: null,
+                  })
+                : Option.none(),
+            ),
+        } as unknown as AuthSessions.AuthSessionRepository["Service"]);
+
+        const mockProjects = Layer.succeed(ProjectService.ProjectService, {
+          listProjects: Effect.succeed([makeProject(PROJ_A, repoDir)]),
+          getById: (id: ProjectId) =>
+            Effect.gen(function* () {
+              if (projectGetByIdMode === "transient_error") {
+                if (onTransientProjectRead !== null) {
+                  yield* Deferred.succeed(onTransientProjectRead, undefined);
+                }
+                return yield* new ProjectService.ProjectOperationError({
+                  operation: "read-project",
+                  projectId: id,
+                  cause: new Error("SQLITE_BUSY"),
+                });
+              }
+              if (projectGetByIdMode === "missing") {
+                return Option.none();
+              }
+              return id === PROJ_A ? Option.some(makeProject(PROJ_A, repoDir)) : Option.none();
+            }),
+        } as unknown as ProjectService.ProjectService["Service"]);
+
+        const mockThreads = Layer.succeed(ThreadManagement.ThreadManagementService, {
+          getThreadShell: (id: ThreadId) => Effect.succeed(threads.get(id) ?? null),
+          getThreadRecords: (
+            id: ThreadId,
+            fields?: ReadonlyArray<string>,
+            filter?: { readonly messageIds?: ReadonlyArray<MessageId> },
+          ) =>
+            Effect.sync(() => {
+              const includeMessages = fields === undefined || fields.includes("messages");
+              const allMessages = messagesByThread.get(id) ?? [];
+              const filteredMessages =
+                filter?.messageIds !== undefined
+                  ? allMessages.filter((message) => filter.messageIds!.includes(message.id))
+                  : allMessages;
+              return {
+                thread: threads.get(id)!,
+                runs: runsByThread.get(id) ?? [],
+                checkpoints: [],
+                ...(includeMessages ? { messages: filteredMessages } : {}),
+                turnItems: [],
+                contextTransfers: [],
+                contextHandoffs: [],
+              };
+            }),
+          sendToThread: (input: {
+            readonly threadId: ThreadId;
+            readonly messageId: MessageId;
+            readonly outputSchema?: Readonly<Record<string, unknown>>;
+          }) =>
+            Effect.gen(function* () {
+              capturedSends.push({ threadId: input.threadId, messageId: input.messageId });
+              const run = makeMockRun(input.threadId, input.messageId, input.outputSchema);
+              runsByThread.set(input.threadId, [...(runsByThread.get(input.threadId) ?? []), run]);
+              messagesByThread.set(input.threadId, [
+                ...(messagesByThread.get(input.threadId) ?? []),
+                {
+                  id: input.messageId,
+                  threadId: input.threadId,
+                  runId: run.id,
+                  nodeId: null,
+                  role: "user",
+                  createdBy: "system",
+                  creationSource: "server",
+                  text: "auto revision",
+                  attachments: [],
+                  streaming: false,
+                  createdAt: NOW,
+                  updatedAt: NOW,
+                } as unknown as OrchestrationV2ConversationMessage,
+              ]);
+              waitDeferredByRunId.set(run.id, yield* Deferred.make<OrchestrationV2Run>());
+              return { run, delivery: "started" as const };
+            }),
+          waitForThread: (input: { readonly threadId: ThreadId; readonly runId?: RunId }) =>
+            Effect.gen(function* () {
+              const targetRunId = input.runId;
+              const deferred = targetRunId ? waitDeferredByRunId.get(targetRunId) : undefined;
+              if (!deferred) {
+                const current = (runsByThread.get(input.threadId) ?? []).find(
+                  (r) => r.id === targetRunId,
+                );
+                return { threadId: input.threadId, run: current ?? null, timedOut: false };
+              }
+              const settled = yield* Deferred.await(deferred);
+              return {
+                threadId: input.threadId,
+                run: settled,
+                resultRun: settled,
+                timedOut: false,
+              };
+            }),
+        } as unknown as ThreadManagement.ThreadManagementService["Service"]);
+
+        const mockLaunches = Layer.succeed(ThreadLaunch.ThreadLaunchService, {
+          checkWorktreeBase: () => Effect.void,
+          prepareRun: (input: { readonly threadId: ThreadId; readonly runId: RunId }) =>
+            Effect.sync(() => {
+              prepareRunCalls.push({ threadId: input.threadId, runId: input.runId });
+            }),
+          retryPreparation: (input: { readonly threadId: ThreadId; readonly runId: RunId }) =>
+            Effect.sync(() => {
+              retryPreparationCalls.push({ threadId: input.threadId, runId: input.runId });
+              return { sequence: 1, storedEvents: [] };
+            }),
+          launch: (input: {
+            readonly threadId: ThreadId;
+            readonly projectId: ProjectId;
+            readonly title: string;
+            readonly workspaceStrategy: ThreadLaunch.ThreadLaunchWorkspaceStrategy;
+            readonly initialMessage: {
+              readonly messageId: MessageId;
+              readonly outputSchema?: Readonly<Record<string, unknown>>;
+            };
+          }) =>
+            Effect.gen(function* () {
+              if (onNextLaunch !== null) {
+                const hook = onNextLaunch;
+                onNextLaunch = null;
+                yield* hook();
+              }
+              const isRoot = input.workspaceStrategy.type === "root";
+              const shell = makeThreadShell({
+                id: input.threadId,
+                projectId: input.projectId,
+                title: input.title,
+                branch: isRoot ? "main" : "feat/r6-impl",
+                worktreePath: isRoot ? null : implDir,
+              });
+              threads.set(input.threadId, shell);
+              const run = makeMockRun(
+                input.threadId,
+                input.initialMessage.messageId,
+                input.initialMessage.outputSchema,
+              );
+              const initialMsg = {
+                id: input.initialMessage.messageId,
+                threadId: input.threadId,
+                runId: run.id,
+                nodeId: null,
+                role: "user",
+                createdBy: "user",
+                creationSource: "web",
+                text: "Initial launch prompt",
+                attachments: [],
+                streaming: false,
+                createdAt: NOW,
+                updatedAt: NOW,
+              } as unknown as OrchestrationV2ConversationMessage;
+              runsByThread.set(input.threadId, [run]);
+              messagesByThread.set(input.threadId, [initialMsg]);
+              waitDeferredByRunId.set(run.id, yield* Deferred.make<OrchestrationV2Run>());
+              return {
+                threadId: input.threadId,
+                projection: {
+                  thread: shell,
+                  runs: [run],
+                  messages: [initialMsg],
+                  contextTransfers: [],
+                  contextHandoffs: [],
+                },
+              };
+            }),
+        } as unknown as ThreadLaunch.ThreadLaunchService["Service"]);
+
+        const database = NodeSqliteClient.layer({
+          filename: NodePath.join(root, "stage-r6.sqlite"),
+        });
+        yield* Effect.provide(
+          WorkflowsMigration.pipe(
+            Effect.andThen(WorkflowSkippedRunsMigration),
+            Effect.andThen(WorkflowRunTagsMigration),
+            Effect.andThen(WorkflowMailSenderMigration),
+            Effect.andThen(WorkflowPoolsMigration),
+            Effect.andThen(WorkflowRunSubjectMigration),
+            Effect.andThen(WorkflowOpenedRunReceiptsMigration),
+            Effect.andThen(WorkflowRunTagIndexMigration),
+            Effect.andThen(WorkflowRunResultPreviewsMigration),
+          ),
+          database,
+        );
+
+        type Started = Parameters<WorkflowAgents["Service"]["start"]>[0];
+        const starts = yield* Queue.unbounded<Started>();
+        const turns = new Map<string, Deferred.Deferred<AgentResult>>();
+        const agentsLayer = Layer.succeed(
+          WorkflowAgents,
+          WorkflowAgents.of({
+            start: (input) =>
+              Effect.gen(function* () {
+                const deferred = yield* Deferred.make<AgentResult>();
+                turns.set(input.key, deferred);
+                yield* Queue.offer(starts, input);
+                return { threadId: input.thread ?? input.origin.step, turnId: input.key };
+              }),
+            result: ({ turnId }) => Deferred.await(turns.get(turnId)!),
+            interrupt: () => Effect.succeed("stopped" as const),
+          }),
+        );
+        const mockTaskFolders = Layer.succeed(TaskFolders.TaskFolders, {
+          plan: () => Effect.succeed(null),
+        } as unknown as TaskFolders.TaskFolders["Service"]);
+
+        const engineLayer = WorkflowEngine.layer([discussion]).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              database,
+              agentsLayer,
+              layerGitEnv,
+              mockProjects,
+              mockThreads,
+              mockLaunches,
+              mockTaskFolders,
+              mockAuthSessions,
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          const rawKv = yield* StepServices.KeyValues;
+          const sql = yield* SqlClient.SqlClient;
+          const digest = yield* Digest.Digest;
+
+          const { runId } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: baseSha,
+              question: "Verify R6 discussion implementation regressions",
+              mode: "chat",
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+              participants: [
+                { name: "Codex", instanceId: PROVIDER_A, model: "gpt-5.4" },
+                { name: "Neon", instanceId: PROVIDER_B, model: "gemini-4-neon" },
+              ],
+            },
+            { idempotencyKey: "disc-stage-r6" },
+          );
+          const t0a = yield* Queue.take(starts);
+          const t0b = yield* Queue.take(starts);
+          yield* Deferred.succeed(turns.get(t0a.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Codex ready.",
+          });
+          yield* Deferred.succeed(turns.get(t0b.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Neon ready.",
+          });
+          yield* workflows.waitFor(
+            runId,
+            (run) => run.status === "waiting" && run.detail === "message-1",
+          );
+
+          // R6 P1-2a: Same-key new-thread retry after linkError + restart_active + user run U
+          // MUST resolve run A via messages.runId (never bind U) and fail closed on newer run U.
+          const p12aInput = {
+            idempotencyKey: "r6-p12a-new-thread-retry",
+            runId,
+            turn: 0,
+            titleSeed: "Phase R6 P1-2a",
+            text: "Implement R6 P1-2a",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access" as const,
+            workspace: "worktree" as const,
+            stageReview: {
+              stage: "Phase R6 P1-2a",
+              followUps: 0 as const,
+              maxAutoRevisions: 2 as const,
+            },
+          };
+          const p12aKeyHash = yield* digest.digestHex(
+            Digest.sha256,
+            new TextEncoder().encode(`${runId}\0${p12aInput.idempotencyKey}`),
+          );
+          const p12aDerived = discussionImplementationDerivedIds(p12aKeyHash);
+
+          yield* sql`
+            CREATE TRIGGER fail_r6_impl_link
+            BEFORE INSERT ON workflow_steps
+            WHEN NEW.name LIKE 'impl-%'
+            BEGIN
+              SELECT RAISE(ABORT, 'simulated link write failure');
+            END
+          `;
+          const p12aAttempt1 = yield* workflows.startDiscussionImplementation(
+            p12aInput,
+            callerAuth,
+          );
+          yield* sql`DROP TRIGGER fail_r6_impl_link`;
+          expect(p12aAttempt1.threadId).toBe(p12aDerived.threadId);
+          expect(p12aAttempt1.linkError).toBeDefined();
+          expect(p12aAttempt1.stageReviewId).toBeUndefined();
+          expect(
+            resolveDiscussionImplementations((yield* workflows.get(runId)).steps).some(
+              (item) => item.threadId === p12aDerived.threadId,
+            ),
+          ).toBe(false);
+          const runAId = p12aAttempt1.implementationRunId!;
+          expect(runAId).toBeDefined();
+          const p12aBaselineRaw = yield* rawKv.get(
+            `${DISCUSSION_IMPL_BASELINE_KEY_PREFIX}${runId}:${p12aKeyHash}`,
+          );
+          expect(p12aBaselineRaw).toBeDefined();
+          expect(JSON.parse(p12aBaselineRaw!).autoAuthBaseline).toBeDefined();
+
+          // User runs restart_active on run A (overwriting userMessageId) then starts independent run U.
+          const originalRunA = runsByThread.get(p12aAttempt1.threadId)![0]!;
+          const restartedRunA: OrchestrationV2Run = {
+            ...originalRunA,
+            userMessageId: MessageId.make("msg-r6-p12a-restart-active-overwrite"),
+          } as unknown as OrchestrationV2Run;
+          const runUId = RunId.make("r6-p12a-independent-user-run-u");
+          const runU: OrchestrationV2Run = {
+            id: runUId,
+            ordinal: 2,
+            userMessageId: MessageId.make("msg-r6-p12a-independent-user-u"),
+            status: "completed",
+            boundWorktreePath: implDir,
+            activeAttemptId: null,
+            contextHandoffId: null,
+            outputSchema: DISCUSSION_STAGE_REPORT_OUTPUT_SCHEMA as never,
+            createdAt: DateTime.makeUnsafe("2026-06-01T11:20:00.000Z"),
+            startedAt: DateTime.makeUnsafe("2026-06-01T11:20:01.000Z"),
+            completedAt: DateTime.makeUnsafe("2026-06-01T11:20:10.000Z"),
+            output: {
+              value: {
+                stage: "Independent user work",
+                status: "ready_for_review",
+                completed: ["User task U"],
+                verification: ["Manual check"],
+              },
+              submittedAt: "2026-06-01T11:20:09.000Z",
+            },
+          } as unknown as OrchestrationV2Run;
+          runsByThread.set(p12aAttempt1.threadId, [restartedRunA, runU]);
+
+          const p12aAttempt2 = yield* workflows.startDiscussionImplementation(
+            p12aInput,
+            callerAuth,
+          );
+          expect(p12aAttempt2.linkError).toBeUndefined();
+          expect(p12aAttempt2.threadId).toBe(p12aAttempt1.threadId);
+          expect(p12aAttempt2.implementationRunId).toBe(runAId);
+          expect(p12aAttempt2.implementationRunId).not.toBe(runUId);
+          expect(p12aAttempt2.stageReviewId).toBe(p12aDerived.stageReviewId);
+          const p12aArmed = resolveDiscussionStageReviews((yield* workflows.get(runId)).steps).find(
+            (item) => item.reviewId === p12aDerived.stageReviewId,
+          );
+          expect(p12aArmed?.implementationRunId).toBe(runAId);
+
+          // Completing run A with newer user run U present fails closed with newer_run_started and blocks auto-revise on U.
+          const completedRunA: OrchestrationV2Run = {
+            ...restartedRunA,
+            status: "completed",
+            completedAt: DateTime.makeUnsafe("2026-06-01T11:19:00.000Z"),
+            output: {
+              value: {
+                stage: "Phase R6 P1-2a",
+                status: "ready_for_review",
+                completed: ["Finished A"],
+                verification: ["Checked"],
+              },
+              submittedAt: "2026-06-01T11:18:55.000Z",
+            },
+          } as unknown as OrchestrationV2Run;
+          runsByThread.set(p12aAttempt1.threadId, [completedRunA, runU]);
+          const sendsBeforeP12a = capturedSends.length;
+          yield* Deferred.succeed(waitDeferredByRunId.get(runAId)!, completedRunA);
+          const p12aFailed = Option.getOrNull(
+            yield* Stream.concat(Stream.succeed(undefined), workflows.watch).pipe(
+              Stream.mapEffect(() => workflows.get(runId)),
+              Stream.map((detail) =>
+                resolveDiscussionStageReviews(detail.steps).find(
+                  (item) => item.reviewId === p12aDerived.stageReviewId,
+                ),
+              ),
+              Stream.filter((review) => review?.status === "failed"),
+              Stream.runHead,
+            ),
+          );
+          expect(p12aFailed?.status).toBe("failed");
+          expect(p12aFailed?.reasonCode).toBe("newer_run_started");
+          expect(p12aFailed?.implementationRunId).toBe(runAId);
+          expect(p12aFailed?.settledRunId).toBe(runAId);
+          expect(p12aFailed?.reviewTurn).toBeUndefined();
+          expect(capturedSends.length).toBe(sendsBeforeP12a);
+
+          // R6 P1-2b: Existing deterministic thread with only unrelated runs MUST return
+          // implementationRunId: undefined, never prepare/retry them, and never arm auto-revise.
+          const p12bPrepInput = {
+            idempotencyKey: "r6-p12b-unrelated-preparing-only",
+            runId,
+            turn: 0,
+            titleSeed: "Phase R6 P1-2b Prep",
+            text: "Implement R6 P1-2b prep",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access" as const,
+            workspace: "worktree" as const,
+            stageReview: {
+              stage: "Phase R6 P1-2b",
+              followUps: 0 as const,
+              maxAutoRevisions: 2 as const,
+            },
+          };
+          const p12bPrepHash = yield* digest.digestHex(
+            Digest.sha256,
+            new TextEncoder().encode(`${runId}\0${p12bPrepInput.idempotencyKey}`),
+          );
+          const p12bPrepDerived = discussionImplementationDerivedIds(p12bPrepHash);
+          threads.set(
+            p12bPrepDerived.threadId,
+            makeThreadShell({
+              id: p12bPrepDerived.threadId,
+              projectId: PROJ_A,
+              title: "Unrelated Preparing Thread",
+              branch: "feat/r6-impl",
+              worktreePath: implDir,
+            }),
+          );
+          runsByThread.set(p12bPrepDerived.threadId, [
+            {
+              id: RunId.make("r6-p12b-unrelated-preparing-run"),
+              ordinal: 1,
+              userMessageId: MessageId.make("msg-r6-p12b-unrelated-prep"),
+              status: "preparing",
+              startedAt: null,
+              completedAt: null,
+              workspacePreparation: { type: "worktree", baseRef: baseSha },
+            } as unknown as OrchestrationV2Run,
+          ]);
+          messagesByThread.set(p12bPrepDerived.threadId, []);
+          const p12bPrepRes = yield* workflows.startDiscussionImplementation(
+            p12bPrepInput,
+            callerAuth,
+          );
+          expect(p12bPrepRes.threadId).toBe(p12bPrepDerived.threadId);
+          expect(p12bPrepRes.implementationRunId).toBeUndefined();
+          expect(p12bPrepRes.stageReviewId).toBeUndefined();
+          expect(prepareRunCalls).toEqual([]);
+          expect(
+            resolveDiscussionStageReviews((yield* workflows.get(runId)).steps).find(
+              (item) => item.reviewId === p12bPrepDerived.stageReviewId,
+            ),
+          ).toBeUndefined();
+
+          const p12bRetryInput = {
+            idempotencyKey: "r6-p12b-unrelated-failed-only",
+            runId,
+            turn: 0,
+            titleSeed: "Phase R6 P1-2b Failed",
+            text: "Implement R6 P1-2b failed",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access" as const,
+            workspace: "worktree" as const,
+            stageReview: {
+              stage: "Phase R6 P1-2b Failed",
+              followUps: 0 as const,
+              maxAutoRevisions: 2 as const,
+            },
+          };
+          const p12bRetryHash = yield* digest.digestHex(
+            Digest.sha256,
+            new TextEncoder().encode(`${runId}\0${p12bRetryInput.idempotencyKey}`),
+          );
+          const p12bRetryDerived = discussionImplementationDerivedIds(p12bRetryHash);
+          threads.set(
+            p12bRetryDerived.threadId,
+            makeThreadShell({
+              id: p12bRetryDerived.threadId,
+              projectId: PROJ_A,
+              title: "Unrelated Failed Thread",
+              branch: "feat/r6-impl",
+              worktreePath: implDir,
+            }),
+          );
+          runsByThread.set(p12bRetryDerived.threadId, [
+            {
+              id: RunId.make("r6-p12b-unrelated-failed-run"),
+              ordinal: 1,
+              userMessageId: MessageId.make("msg-r6-p12b-unrelated-failed"),
+              status: "failed",
+              startedAt: null,
+              completedAt: NOW,
+              workspacePreparation: { type: "worktree", baseRef: baseSha },
+            } as unknown as OrchestrationV2Run,
+          ]);
+          messagesByThread.set(p12bRetryDerived.threadId, []);
+          const p12bRetryRes = yield* workflows.startDiscussionImplementation(
+            p12bRetryInput,
+            callerAuth,
+          );
+          expect(p12bRetryRes.implementationRunId).toBeUndefined();
+          expect(p12bRetryRes.stageReviewId).toBeUndefined();
+          expect(retryPreparationCalls).toEqual([]);
+
+          // Orphan sweep with only an unrelated run on target thread MUST delete intent and not arm.
+          const p12bSweepFp = discussionImplementationRequestFingerprint(p12bRetryInput);
+          const p12bSweepIntentKey = `discussion-stage-review-intent:${runId}:${p12bRetryHash}`;
+          yield* rawKv.set(
+            `${DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX}${runId}:${p12bRetryHash}`,
+            JSON.stringify(p12bSweepFp),
+          );
+          yield* rawKv.set(
+            p12bSweepIntentKey,
+            JSON.stringify({
+              runId,
+              idempotencyKey: p12bRetryInput.idempotencyKey,
+              requestFingerprint: p12bSweepFp,
+              discussionExecutionId: runId,
+              expectedThreadId: p12bRetryDerived.threadId,
+              continueWasLinked: false,
+              initialImplStepSeq: 0,
+              messageId: p12bRetryDerived.messageId,
+              turn: 0,
+              stageReviewId: p12bRetryDerived.stageReviewId,
+              stageReview: p12bRetryInput.stageReview,
+              authSessionId: callerSessionId,
+              authSubject: "desktop-user",
+              workspace: "worktree",
+              project: PROJ_A,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+              expectedWorktreePath: implDir,
+              createdAt: NOW_ISO,
+            }),
+          );
+          yield* workflows.sweep;
+          expect(yield* rawKv.get(p12bSweepIntentKey)).toBeUndefined();
+          expect(
+            resolveDiscussionStageReviews((yield* workflows.get(runId)).steps).find(
+              (item) => item.reviewId === p12bRetryDerived.stageReviewId,
+            ),
+          ).toBeUndefined();
+
+          // R6 P2-1: Transient projects.getById error during auto-revise workspace verification
+          // MUST return { ok: false, retryable: true } and keep the auto-revise intent.
+          const p21Launched = yield* workflows.startDiscussionImplementation(
+            {
+              idempotencyKey: "r6-p21-shared-root-transient",
+              runId,
+              turn: 0,
+              titleSeed: "Phase R6 P2-1",
+              text: "Implement R6 P2-1 on root",
+              modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+              runtimeMode: "full-access",
+              workspace: "root",
+              stageReview: { stage: "Phase R6 P2-1", followUps: 0, maxAutoRevisions: 2 },
+            },
+            callerAuth,
+          );
+          const p21ReviewId = p21Launched.stageReviewId!;
+          expect(p21ReviewId).toBeDefined();
+
+          // Direct verification: transient project read error -> retryable: true; missing project -> implementation_changed.
+          projectGetByIdMode = "transient_error";
+          const transientVerify = yield* verifyStageReviewAutoRevisionWorkspace({
+            discussionProject: PROJ_A,
+            threadId: p21Launched.threadId,
+            commandId: CommandId.make("cmd-r6-p21-direct-transient"),
+            messageId: MessageId.make("msg-r6-p21-direct-transient"),
+            expectedProjectId: PROJ_A,
+            expectedRuntimeMode: "full-access",
+            expectedInteractionMode: "default",
+            expectedWorktreePath: null,
+            expectedWorkspaceRoot: repoDir,
+            expectedModelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            expectedSnapshotOid: baseSha,
+          });
+          expect(transientVerify).toMatchObject({ ok: false, retryable: true });
+
+          projectGetByIdMode = "missing";
+          const missingVerify = yield* verifyStageReviewAutoRevisionWorkspace({
+            discussionProject: PROJ_A,
+            threadId: p21Launched.threadId,
+            commandId: CommandId.make("cmd-r6-p21-direct-missing"),
+            messageId: MessageId.make("msg-r6-p21-direct-missing"),
+            expectedProjectId: PROJ_A,
+            expectedRuntimeMode: "full-access",
+            expectedInteractionMode: "default",
+            expectedWorktreePath: null,
+            expectedWorkspaceRoot: repoDir,
+            expectedModelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            expectedSnapshotOid: baseSha,
+          });
+          expect(missingVerify).toMatchObject({
+            ok: false,
+            retryable: false,
+            autoStopReason: "implementation_changed",
+          });
+          projectGetByIdMode = "ok";
+
+          // End-to-end: complete run -> Turn 1 review -> revise verdict -> transient project read error keeps intent.
+          const p21Run1Id = p21Launched.implementationRunId!;
+          const p21Run1 = runsByThread.get(p21Launched.threadId)![0]!;
+          const p21CompletedRun1: OrchestrationV2Run = {
+            ...p21Run1,
+            status: "completed",
+            completedAt: DateTime.makeUnsafe("2026-06-01T11:25:00.000Z"),
+            output: {
+              value: {
+                stage: "Phase R6 P2-1",
+                status: "ready_for_review",
+                completed: ["Root update"],
+                verification: ["Clean HEAD"],
+              },
+              submittedAt: "2026-06-01T11:24:55.000Z",
+            },
+          } as unknown as OrchestrationV2Run;
+          runsByThread.set(p21Launched.threadId, [p21CompletedRun1]);
+          yield* Deferred.succeed(waitDeferredByRunId.get(p21Run1Id)!, p21CompletedRun1);
+
+          const r1a = yield* Queue.take(starts);
+          const r1b = yield* Queue.take(starts);
+          yield* Deferred.succeed(turns.get(r1a.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Needs edge fix.",
+          });
+          yield* Deferred.succeed(turns.get(r1b.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Agree, fix edge.",
+          });
+          const s1 = yield* Queue.take(starts);
+          expect(s1.origin.step).toBe(discussionSummaryStep(1));
+
+          onTransientProjectRead = yield* Deferred.make<void>();
+          projectGetByIdMode = "transient_error";
+          yield* Deferred.succeed(turns.get(s1.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: [
+              "One blocker.",
+              "",
+              "```stage-verdict",
+              JSON.stringify({
+                decision: "revise",
+                reason: "Fix edge case",
+                blockers: ["Fix edge case"],
+              }),
+              "```",
+            ].join("\n"),
+          });
+          yield* workflows.waitFor(
+            runId,
+            (run) => run.status === "waiting" && run.detail === "message-2",
+          );
+          yield* Deferred.await(onTransientProjectRead);
+          onTransientProjectRead = null;
+
+          const p21IntentKey = `discussion-stage-review-autorevise:${runId}:${p21ReviewId}`;
+          yield* workflows.sweep;
+          expect(yield* rawKv.get(p21IntentKey)).toBeDefined();
+          expect(
+            resolveDiscussionStageReviews((yield* workflows.get(runId)).steps).find(
+              (item) => item.reviewId === p21ReviewId,
+            )?.status,
+          ).toBe("reviewing");
+
+          // Once project reads recover, sweep/watcher dispatches auto-revision and arms child review.
+          const sendsBeforeP21Recovery = capturedSends.length;
+          projectGetByIdMode = "ok";
+          yield* workflows.sweep;
+          const p21Completed = Option.getOrNull(
+            yield* Stream.concat(Stream.succeed(undefined), workflows.watch).pipe(
+              Stream.mapEffect(() => workflows.get(runId)),
+              Stream.map((detail) =>
+                resolveDiscussionStageReviews(detail.steps).find(
+                  (item) => item.reviewId === p21ReviewId,
+                ),
+              ),
+              Stream.filter((review) => review?.status === "completed"),
+              Stream.runHead,
+            ),
+          );
+          expect(p21Completed?.status).toBe("completed");
+          expect(yield* rawKv.get(p21IntentKey)).toBeUndefined();
+          expect(capturedSends.length).toBe(sendsBeforeP21Recovery + 1);
+          const p21ReviewsAfterRecovery = resolveDiscussionStageReviews(
+            (yield* workflows.get(runId)).steps,
+          );
+          expect(
+            p21ReviewsAfterRecovery.some(
+              (item) => item.parentReviewId === p21ReviewId && item.status === "armed",
+            ),
+          ).toBe(true);
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 1,
+            action: { _tag: "cancelStageReview", reviewId: p21ReviewId },
+          });
+
+          // R6 P2-2: cancelStageReview while only a pre-armed StageReviewLaunchIntent exists
+          // MUST succeed, persist the stop marker, and block arming in both finalization and sweep.
+          const p22InFlightInput = {
+            idempotencyKey: "r6-p22-cancel-inflight",
+            runId,
+            turn: 1,
+            titleSeed: "Phase R6 P2-2 In-Flight",
+            text: "Implement R6 P2-2 in-flight",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access" as const,
+            workspace: "worktree" as const,
+            stageReview: {
+              stage: "Phase R6 P2-2 In-Flight",
+              followUps: 0 as const,
+              maxAutoRevisions: 2 as const,
+            },
+          };
+          const p22InFlightHash = yield* digest.digestHex(
+            Digest.sha256,
+            new TextEncoder().encode(`${runId}\0${p22InFlightInput.idempotencyKey}`),
+          );
+          const p22InFlightDerived = discussionImplementationDerivedIds(p22InFlightHash);
+          const p22InFlightIntentKey = `discussion-stage-review-intent:${runId}:${p22InFlightHash}`;
+
+          const launchEntered = yield* Deferred.make<void>();
+          const launchRelease = yield* Deferred.make<void>();
+          onNextLaunch = () =>
+            Deferred.succeed(launchEntered, undefined).pipe(
+              Effect.andThen(Deferred.await(launchRelease)),
+            );
+
+          const inFlightFiber = yield* Effect.forkScoped(
+            workflows.startDiscussionImplementation(p22InFlightInput, callerAuth),
+          );
+          yield* Deferred.await(launchEntered);
+          expect(yield* rawKv.get(p22InFlightIntentKey)).toBeDefined();
+          expect(
+            resolveDiscussionStageReviews((yield* workflows.get(runId)).steps).find(
+              (item) => item.reviewId === p22InFlightDerived.stageReviewId,
+            ),
+          ).toBeUndefined();
+
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 1,
+            action: { _tag: "cancelStageReview", reviewId: p22InFlightDerived.stageReviewId },
+          });
+          const inFlightStopRaw = yield* rawKv.get(
+            `discussion-stage-review-stop:${runId}:${p22InFlightDerived.stageReviewId}`,
+          );
+          expect(inFlightStopRaw).toBeDefined();
+          expect(JSON.parse(inFlightStopRaw!)).toMatchObject({
+            runId,
+            rootReviewId: p22InFlightDerived.stageReviewId,
+            reasonCode: "cancelled_by_user",
+            reason: "Cancelled by user.",
+          });
+
+          yield* Deferred.succeed(launchRelease, undefined);
+          const p22InFlightResult = yield* Fiber.join(inFlightFiber);
+          expect(p22InFlightResult.stageReviewId).toBeUndefined();
+          expect(yield* rawKv.get(p22InFlightIntentKey)).toBeUndefined();
+          expect(
+            yield* rawKv.get(
+              `discussion-stage-review-auth:${runId}:${p22InFlightDerived.stageReviewId}`,
+            ),
+          ).toBeUndefined();
+          expect(
+            resolveDiscussionStageReviews((yield* workflows.get(runId)).steps).find(
+              (item) => item.reviewId === p22InFlightDerived.stageReviewId,
+            ),
+          ).toBeUndefined();
+
+          // P2-2 sweep path: pre-armed orphaned launch intent cancelled before sweep.
+          const p22SweepInput = {
+            idempotencyKey: "r6-p22-cancel-sweep",
+            runId,
+            turn: 1,
+            titleSeed: "Phase R6 P2-2 Sweep",
+            text: "Implement R6 P2-2 sweep",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            runtimeMode: "full-access" as const,
+            workspace: "worktree" as const,
+            stageReview: {
+              stage: "Phase R6 P2-2 Sweep",
+              followUps: 0 as const,
+              maxAutoRevisions: 2 as const,
+            },
+          };
+          const p22SweepHash = yield* digest.digestHex(
+            Digest.sha256,
+            new TextEncoder().encode(`${runId}\0${p22SweepInput.idempotencyKey}`),
+          );
+          const p22SweepDerived = discussionImplementationDerivedIds(p22SweepHash);
+          const p22SweepFp = discussionImplementationRequestFingerprint(p22SweepInput);
+          const p22SweepIntentKey = `discussion-stage-review-intent:${runId}:${p22SweepHash}`;
+          threads.set(
+            p22SweepDerived.threadId,
+            makeThreadShell({
+              id: p22SweepDerived.threadId,
+              projectId: PROJ_A,
+              title: "Phase R6 P2-2 Sweep",
+              branch: "feat/r6-impl",
+              worktreePath: implDir,
+            }),
+          );
+          const p22SweepRun = makeMockRun(
+            p22SweepDerived.threadId,
+            p22SweepDerived.messageId as MessageId,
+            DISCUSSION_STAGE_REPORT_OUTPUT_SCHEMA,
+          );
+          runsByThread.set(p22SweepDerived.threadId, [p22SweepRun]);
+          yield* rawKv.set(
+            `${DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX}${runId}:${p22SweepHash}`,
+            JSON.stringify(p22SweepFp),
+          );
+          yield* rawKv.set(
+            p22SweepIntentKey,
+            JSON.stringify({
+              runId,
+              idempotencyKey: p22SweepInput.idempotencyKey,
+              requestFingerprint: p22SweepFp,
+              discussionExecutionId: runId,
+              expectedThreadId: p22SweepDerived.threadId,
+              continueWasLinked: false,
+              initialImplStepSeq: 0,
+              messageId: p22SweepDerived.messageId,
+              turn: 1,
+              stageReviewId: p22SweepDerived.stageReviewId,
+              stageReview: p22SweepInput.stageReview,
+              authSessionId: callerSessionId,
+              authSubject: "desktop-user",
+              workspace: "worktree",
+              project: PROJ_A,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+              expectedWorktreePath: implDir,
+              createdAt: NOW_ISO,
+            }),
+          );
+
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 1,
+            action: { _tag: "cancelStageReview", reviewId: p22SweepDerived.stageReviewId },
+          });
+          const sweepStopRaw = yield* rawKv.get(
+            `discussion-stage-review-stop:${runId}:${p22SweepDerived.stageReviewId}`,
+          );
+          expect(sweepStopRaw).toBeDefined();
+          expect(JSON.parse(sweepStopRaw!)).toMatchObject({
+            runId,
+            rootReviewId: p22SweepDerived.stageReviewId,
+            reasonCode: "cancelled_by_user",
+            reason: "Cancelled by user.",
+          });
+
+          yield* workflows.sweep;
+          expect(yield* rawKv.get(p22SweepIntentKey)).toBeUndefined();
+          expect(
+            yield* rawKv.get(
+              `discussion-stage-review-auth:${runId}:${p22SweepDerived.stageReviewId}`,
+            ),
+          ).toBeUndefined();
+          expect(
+            resolveDiscussionStageReviews((yield* workflows.get(runId)).steps).find(
+              (item) => item.reviewId === p22SweepDerived.stageReviewId,
+            ),
+          ).toBeUndefined();
+
+          // Cancelling an unknown reviewId with neither review step nor launch intent still fails.
+          const missingCancelError = yield* workflows
+            .updateDiscussion({
+              runId,
+              turn: 1,
+              action: { _tag: "cancelStageReview", reviewId: "stage-review:nonexistent-r6" },
+            })
+            .pipe(Effect.flip);
+          expect(missingCancelError.message).toContain("Stage review not found.");
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              engineLayer,
+              database,
+              mockProjects,
+              mockThreads,
+              mockLaunches,
+              WorkflowStore.layer.pipe(Layer.provide(database)),
+              StepServices.layerKeyValues.pipe(Layer.provide(database)),
+            ),
+          ),
+        );
+      }),
+    ).pipe(Effect.provide(layerGitEnv)),
+);
+
+it.live(
+  "stageReview R7: retryable ThreadManagementProjectionLoadError, cancelStageReview by pending childReviewId, and isolated auto-revise IDs",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-stage-r7-" });
+        const repoDir = NodePath.join(root, "repo");
+        const implDir = NodePath.join(root, "impl-wt");
+        yield* fs.makeDirectory(repoDir, { recursive: true });
+        yield* runGit(repoDir, ["init"]);
+        yield* runGit(repoDir, ["config", "user.email", "test@test.com"]);
+        yield* runGit(repoDir, ["config", "user.name", "Test"]);
+        yield* fs.makeDirectory(NodePath.join(repoDir, "src"), { recursive: true });
+        yield* fs.writeFileString(NodePath.join(repoDir, "src", "app.ts"), "export const v = 0;\n");
+        yield* runGit(repoDir, ["add", "."]);
+        yield* runGit(repoDir, ["commit", "-m", "base commit"]);
+        const baseSha = yield* runGit(repoDir, ["rev-parse", "HEAD"]);
+        yield* runGit(repoDir, ["worktree", "add", "-b", "feat/r7-impl", implDir, baseSha]);
+        yield* fs.writeFileString(NodePath.join(implDir, "src", "app.ts"), "export const v = 1;\n");
+
+        const threads = new Map<ThreadId, OrchestrationV2ThreadShell>();
+        const runsByThread = new Map<ThreadId, Array<OrchestrationV2Run>>();
+        const messagesByThread = new Map<ThreadId, Array<OrchestrationV2ConversationMessage>>();
+        const waitDeferredByRunId = new Map<RunId, Deferred.Deferred<OrchestrationV2Run>>();
+        const capturedSends: Array<{
+          readonly threadId: ThreadId;
+          readonly commandId: CommandId;
+          readonly messageId: MessageId;
+          readonly hasRequireIdle: boolean;
+        }> = [];
+        let failAutoReviseSendWithProjectionLoadError = false;
+        let onAutoReviseSendFailed: Deferred.Deferred<void> | null = null;
+        let projectionFailure: "transient" | "missing" | undefined;
+        let projectionFailures = 0;
+        let nextRunSeq = 1;
+
+        const makeMockRun = (
+          threadId: ThreadId,
+          userMessageId: MessageId,
+          outputSchema?: Readonly<Record<string, unknown>>,
+        ): OrchestrationV2Run => {
+          const ordinal = (runsByThread.get(threadId)?.length ?? 0) + 1;
+          const seq = nextRunSeq++;
+          const minute = String(seq).padStart(2, "0");
+          const shell = threads.get(threadId);
+          const boundWorktreePath = shell?.worktreePath ?? null;
+          return {
+            id: RunId.make(`r7-impl-run-${seq}`),
+            ordinal,
+            userMessageId,
+            status: "running",
+            boundWorktreePath,
+            ...(boundWorktreePath === null ? { boundWorkspaceRoot: repoDir } : {}),
+            activeAttemptId: null,
+            contextHandoffId: null,
+            createdAt: DateTime.makeUnsafe(`2026-06-01T12:${minute}:00.000Z`),
+            startedAt: DateTime.makeUnsafe(`2026-06-01T12:${minute}:01.000Z`),
+            completedAt: null,
+            ...(outputSchema !== undefined ? { outputSchema: outputSchema as never } : {}),
+          } as unknown as OrchestrationV2Run;
+        };
+
+        const callerSessionId = AuthSessionId.make("session-r7-caller");
+        const callerAuth = {
+          sessionId: callerSessionId,
+          subject: "desktop-user",
+          scopes: [AuthOrchestrationOperateScope],
+        };
+        const mockAuthSessions = Layer.succeed(AuthSessions.AuthSessionRepository, {
+          getById: ({ sessionId }: { readonly sessionId: AuthSessionId }) =>
+            Effect.succeed(
+              sessionId === callerSessionId
+                ? Option.some({
+                    sessionId,
+                    subject: "desktop-user",
+                    scopes: [AuthOrchestrationOperateScope],
+                    method: "browser-session-cookie",
+                    client: {
+                      label: "Desktop",
+                      ipAddress: null,
+                      userAgent: null,
+                      deviceType: "desktop",
+                      os: "windows",
+                      browser: null,
+                    },
+                    issuedAt: DateTime.makeUnsafe("2026-06-01T00:00:00.000Z"),
+                    expiresAt: DateTime.makeUnsafe("2099-01-01T00:00:00.000Z"),
+                    lastConnectedAt: null,
+                    revokedAt: null,
+                  })
+                : Option.none(),
+            ),
+        } as unknown as AuthSessions.AuthSessionRepository["Service"]);
+
+        const mockProjects = Layer.succeed(ProjectService.ProjectService, {
+          listProjects: Effect.succeed([makeProject(PROJ_A, repoDir)]),
+          getById: (id: ProjectId) =>
+            Effect.succeed(
+              id === PROJ_A ? Option.some(makeProject(PROJ_A, repoDir)) : Option.none(),
+            ),
+        } as unknown as ProjectService.ProjectService["Service"]);
+
+        const mockThreads = Layer.succeed(ThreadManagement.ThreadManagementService, {
+          getThreadShell: (id: ThreadId) => Effect.succeed(threads.get(id) ?? null),
+          getThreadRecords: (
+            id: ThreadId,
+            fields?: ReadonlyArray<string>,
+            filter?: { readonly messageIds?: ReadonlyArray<MessageId> },
+          ) =>
+            Effect.sync(() => {
+              const includeMessages = fields === undefined || fields.includes("messages");
+              const allMessages = messagesByThread.get(id) ?? [];
+              const filteredMessages =
+                filter?.messageIds !== undefined
+                  ? allMessages.filter((message) => filter.messageIds!.includes(message.id))
+                  : allMessages;
+              return {
+                thread: threads.get(id)!,
+                runs: runsByThread.get(id) ?? [],
+                checkpoints: [],
+                ...(includeMessages ? { messages: filteredMessages } : {}),
+                turnItems: [],
+                contextTransfers: [],
+                contextHandoffs: [],
+              };
+            }),
+          sendToThread: (input: {
+            readonly projectId: ProjectId;
+            readonly commandId: CommandId;
+            readonly threadId: ThreadId;
+            readonly messageId: MessageId;
+            readonly outputSchema?: Readonly<Record<string, unknown>>;
+            readonly requireIdleAfterRun?: { readonly afterRunId: RunId };
+          }) =>
+            Effect.gen(function* () {
+              if (projectionFailure !== undefined && input.requireIdleAfterRun !== undefined) {
+                projectionFailures += 1;
+                if (onAutoReviseSendFailed !== null) {
+                  yield* Deferred.succeed(onAutoReviseSendFailed, undefined);
+                }
+                return yield* new OrchestratorProjectionError({
+                  threadId: input.threadId,
+                  cause:
+                    projectionFailure === "missing"
+                      ? new ProjectionStoreThreadNotFoundError({ threadId: input.threadId })
+                      : new Error("SQLITE_BUSY"),
+                });
+              }
+              if (
+                failAutoReviseSendWithProjectionLoadError &&
+                input.requireIdleAfterRun !== undefined
+              ) {
+                if (onAutoReviseSendFailed !== null) {
+                  yield* Deferred.succeed(onAutoReviseSendFailed, undefined);
+                }
+                return yield* new ThreadManagement.ThreadManagementProjectionLoadError({
+                  projectId: input.projectId,
+                  threadId: input.threadId,
+                  cause: new Error("SQLITE_BUSY"),
+                });
+              }
+              const existingRuns = runsByThread.get(input.threadId) ?? [];
+              if (
+                input.requireIdleAfterRun !== undefined &&
+                existingRuns.at(-1)?.id !== input.requireIdleAfterRun.afterRunId
+              ) {
+                return yield* new OrchestratorRequireIdleMismatchError({
+                  commandId: input.commandId,
+                  commandType: "message.dispatch",
+                  threadId: input.threadId,
+                  reason: "Thread is no longer idle at the expected run.",
+                });
+              }
+              capturedSends.push({
+                threadId: input.threadId,
+                commandId: input.commandId,
+                messageId: input.messageId,
+                hasRequireIdle: input.requireIdleAfterRun !== undefined,
+              });
+              const run = makeMockRun(input.threadId, input.messageId, input.outputSchema);
+              runsByThread.set(input.threadId, [...existingRuns, run]);
+              messagesByThread.set(input.threadId, [
+                ...(messagesByThread.get(input.threadId) ?? []),
+                {
+                  id: input.messageId,
+                  threadId: input.threadId,
+                  runId: run.id,
+                  nodeId: null,
+                  role: "user",
+                  createdBy: input.requireIdleAfterRun !== undefined ? "system" : "user",
+                  creationSource: input.requireIdleAfterRun !== undefined ? "server" : "web",
+                  text: "continuation",
+                  attachments: [],
+                  streaming: false,
+                  createdAt: NOW,
+                  updatedAt: NOW,
+                } as unknown as OrchestrationV2ConversationMessage,
+              ]);
+              waitDeferredByRunId.set(run.id, yield* Deferred.make<OrchestrationV2Run>());
+              return { run, delivery: "started" as const };
+            }),
+          waitForThread: (input: { readonly threadId: ThreadId; readonly runId?: RunId }) =>
+            Effect.gen(function* () {
+              const targetRunId = input.runId;
+              const deferred = targetRunId ? waitDeferredByRunId.get(targetRunId) : undefined;
+              if (!deferred) {
+                const current = (runsByThread.get(input.threadId) ?? []).find(
+                  (r) => r.id === targetRunId,
+                );
+                return { threadId: input.threadId, run: current ?? null, timedOut: false };
+              }
+              const settled = yield* Deferred.await(deferred);
+              return {
+                threadId: input.threadId,
+                run: settled,
+                resultRun: settled,
+                timedOut: false,
+              };
+            }),
+        } as unknown as ThreadManagement.ThreadManagementService["Service"]);
+
+        const mockLaunches = Layer.succeed(ThreadLaunch.ThreadLaunchService, {
+          checkWorktreeBase: () => Effect.void,
+          prepareRun: () => Effect.void,
+          retryPreparation: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
+          launch: (input: {
+            readonly threadId: ThreadId;
+            readonly projectId: ProjectId;
+            readonly title: string;
+            readonly initialMessage: {
+              readonly messageId: MessageId;
+              readonly outputSchema?: Readonly<Record<string, unknown>>;
+            };
+          }) =>
+            Effect.gen(function* () {
+              const shell = makeThreadShell({
+                id: input.threadId,
+                projectId: input.projectId,
+                title: input.title,
+                branch: "feat/r7-impl",
+                worktreePath: implDir,
+              });
+              threads.set(input.threadId, shell);
+              const run = makeMockRun(
+                input.threadId,
+                input.initialMessage.messageId,
+                input.initialMessage.outputSchema,
+              );
+              const initialMsg = {
+                id: input.initialMessage.messageId,
+                threadId: input.threadId,
+                runId: run.id,
+                nodeId: null,
+                role: "user",
+                createdBy: "user",
+                creationSource: "web",
+                text: "Initial launch prompt",
+                attachments: [],
+                streaming: false,
+                createdAt: NOW,
+                updatedAt: NOW,
+              } as unknown as OrchestrationV2ConversationMessage;
+              runsByThread.set(input.threadId, [run]);
+              messagesByThread.set(input.threadId, [initialMsg]);
+              waitDeferredByRunId.set(run.id, yield* Deferred.make<OrchestrationV2Run>());
+              return {
+                threadId: input.threadId,
+                projection: {
+                  thread: shell,
+                  runs: [run],
+                  messages: [initialMsg],
+                  contextTransfers: [],
+                  contextHandoffs: [],
+                },
+              };
+            }),
+        } as unknown as ThreadLaunch.ThreadLaunchService["Service"]);
+
+        const database = NodeSqliteClient.layer({
+          filename: NodePath.join(root, "stage-r7.sqlite"),
+        });
+        yield* Effect.provide(
+          WorkflowsMigration.pipe(
+            Effect.andThen(WorkflowSkippedRunsMigration),
+            Effect.andThen(WorkflowRunTagsMigration),
+            Effect.andThen(WorkflowMailSenderMigration),
+            Effect.andThen(WorkflowPoolsMigration),
+            Effect.andThen(WorkflowRunSubjectMigration),
+            Effect.andThen(WorkflowOpenedRunReceiptsMigration),
+            Effect.andThen(WorkflowRunTagIndexMigration),
+            Effect.andThen(WorkflowRunResultPreviewsMigration),
+          ),
+          database,
+        );
+
+        type Started = Parameters<WorkflowAgents["Service"]["start"]>[0];
+        const starts = yield* Queue.unbounded<Started>();
+        const turns = new Map<string, Deferred.Deferred<AgentResult>>();
+        const agentsLayer = Layer.succeed(
+          WorkflowAgents,
+          WorkflowAgents.of({
+            start: (input) =>
+              Effect.gen(function* () {
+                const deferred = yield* Deferred.make<AgentResult>();
+                turns.set(input.key, deferred);
+                yield* Queue.offer(starts, input);
+                return { threadId: input.thread ?? input.origin.step, turnId: input.key };
+              }),
+            result: ({ turnId }) => Deferred.await(turns.get(turnId)!),
+            interrupt: () => Effect.succeed("stopped" as const),
+          }),
+        );
+        const mockTaskFolders = Layer.succeed(TaskFolders.TaskFolders, {
+          plan: () => Effect.succeed(null),
+        } as unknown as TaskFolders.TaskFolders["Service"]);
+
+        const engineLayer = WorkflowEngine.layer([discussion]).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              database,
+              agentsLayer,
+              layerGitEnv,
+              mockProjects,
+              mockThreads,
+              mockLaunches,
+              mockTaskFolders,
+              mockAuthSessions,
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          const rawKv = yield* StepServices.KeyValues;
+          const digest = yield* Digest.Digest;
+
+          const { runId } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: baseSha,
+              question: "Verify R7 stage review P2 regressions",
+              mode: "chat",
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+              participants: [
+                { name: "Codex", instanceId: PROVIDER_A, model: "gpt-5.4" },
+                { name: "Neon", instanceId: PROVIDER_B, model: "gemini-4-neon" },
+              ],
+            },
+            { idempotencyKey: "disc-stage-r7" },
+          );
+          const t0a = yield* Queue.take(starts);
+          const t0b = yield* Queue.take(starts);
+          yield* Deferred.succeed(turns.get(t0a.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Codex ready.",
+          });
+          yield* Deferred.succeed(turns.get(t0b.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Neon ready.",
+          });
+          yield* workflows.waitFor(
+            runId,
+            (run) => run.status === "waiting" && run.detail === "message-1",
+          );
+
+          // R7 P2-1: Transient ThreadManagementProjectionLoadError in sendToThread MUST keep
+          // the auto-revise intent & reviewing parent intact, then dispatch once on recovery.
+          const p21Launched = yield* workflows.startDiscussionImplementation(
+            {
+              idempotencyKey: "r7-p21-projection-load-error",
+              runId,
+              turn: 0,
+              titleSeed: "Phase R7 P2-1",
+              text: "Implement R7 P2-1",
+              modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+              runtimeMode: "full-access",
+              workspace: "worktree",
+              stageReview: { stage: "Phase R7 P2-1", followUps: 0, maxAutoRevisions: 2 },
+            },
+            callerAuth,
+          );
+          const p21RootId = p21Launched.stageReviewId!;
+          const p21Run1Id = p21Launched.implementationRunId!;
+          const p21CompletedRun1: OrchestrationV2Run = {
+            ...runsByThread.get(p21Launched.threadId)![0]!,
+            status: "completed",
+            completedAt: DateTime.makeUnsafe("2026-06-01T12:10:00.000Z"),
+            output: {
+              value: {
+                stage: "Phase R7 P2-1",
+                status: "ready_for_review",
+                completed: ["Implemented P2-1"],
+                verification: ["Checked"],
+              },
+              submittedAt: "2026-06-01T12:09:55.000Z",
+            },
+          } as unknown as OrchestrationV2Run;
+          runsByThread.set(p21Launched.threadId, [p21CompletedRun1]);
+          yield* Deferred.succeed(waitDeferredByRunId.get(p21Run1Id)!, p21CompletedRun1);
+
+          const r1a = yield* Queue.take(starts);
+          const r1b = yield* Queue.take(starts);
+          yield* Deferred.succeed(turns.get(r1a.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Needs fix.",
+          });
+          yield* Deferred.succeed(turns.get(r1b.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Agree.",
+          });
+          const s1 = yield* Queue.take(starts);
+          expect(s1.origin.step).toBe(discussionSummaryStep(1));
+
+          onAutoReviseSendFailed = yield* Deferred.make<void>();
+          projectionFailure = "transient";
+          yield* Deferred.succeed(turns.get(s1.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: [
+              "One blocker.",
+              "",
+              "```stage-verdict",
+              JSON.stringify({
+                decision: "revise",
+                reason: "Fix blocker 1",
+                blockers: ["Fix blocker 1"],
+              }),
+              "```",
+            ].join("\n"),
+          });
+          yield* workflows.waitFor(
+            runId,
+            (run) => run.status === "waiting" && run.detail === "message-2",
+          );
+          yield* Deferred.await(onAutoReviseSendFailed);
+          onAutoReviseSendFailed = null;
+
+          const p21IntentKey = `discussion-stage-review-autorevise:${runId}:${p21RootId}`;
+          expect(projectionFailures).toBeGreaterThan(0);
+          projectionFailure = undefined;
+          failAutoReviseSendWithProjectionLoadError = true;
+          yield* workflows.sweep;
+          expect(yield* rawKv.get(p21IntentKey)).toBeDefined();
+          expect(capturedSends.length).toBe(0);
+          expect(
+            resolveDiscussionStageReviews((yield* workflows.get(runId)).steps).find(
+              (item) => item.reviewId === p21RootId,
+            )?.status,
+          ).toBe("reviewing");
+
+          failAutoReviseSendWithProjectionLoadError = false;
+          yield* workflows.sweep;
+          const p21ParentCompleted = Option.getOrNull(
+            yield* Stream.concat(Stream.succeed(undefined), workflows.watch).pipe(
+              Stream.mapEffect(() => workflows.get(runId)),
+              Stream.map((detail) =>
+                resolveDiscussionStageReviews(detail.steps).find(
+                  (item) => item.reviewId === p21RootId,
+                ),
+              ),
+              Stream.filter((review) => review?.status === "completed"),
+              Stream.runHead,
+            ),
+          );
+          expect(p21ParentCompleted?.status).toBe("completed");
+          expect(yield* rawKv.get(p21IntentKey)).toBeUndefined();
+          expect(capturedSends.length).toBe(1);
+          expect(capturedSends[0]!.commandId).toMatch(/^command:discussion-stage-auto-revise:/);
+          expect(capturedSends[0]!.messageId).toMatch(/^message:discussion-stage-auto-revise:/);
+          const internalKey = p21ParentCompleted!.continuedByIdempotencyKey!;
+          expect(internalKey).toBe(`internal:${capturedSends[0]!.commandId}`);
+          const tryManualResolution = (idempotencyKey: string, turn: number) =>
+            workflows
+              .startDiscussionImplementation(
+                {
+                  idempotencyKey,
+                  runId,
+                  turn,
+                  titleSeed: "Resolve parent",
+                  text: "Continue manually",
+                  modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+                  runtimeMode: "full-access",
+                  workspace: "worktree",
+                  continueThreadId: p21Launched.threadId,
+                  resolveStageReviewId: p21RootId,
+                },
+                callerAuth,
+              )
+              .pipe(Effect.flip);
+          for (const key of [
+            discussionStageReviewAutoReviseIdempotencyKey(runId, p21RootId),
+            internalKey,
+          ]) {
+            expect((yield* tryManualResolution(key, 1)).message).toBe(
+              "Only a stage review awaiting confirmation can be resolved.",
+            );
+          }
+          expect(capturedSends).toHaveLength(1);
+          projectionFailure = "missing";
+          expect(
+            yield* sendStageReviewAutoRevisionMessage({
+              runId,
+              discussionTitle: "Missing thread",
+              projectId: PROJ_A,
+              threadId: p21Launched.threadId,
+              commandId: CommandId.make("cmd-missing"),
+              messageId: MessageId.make("msg-missing"),
+              promptText: "Revise",
+              afterRunId: p21Run1Id,
+              expectedProjectId: PROJ_A,
+              expectedRuntimeMode: "full-access",
+              expectedInteractionMode: "default",
+              expectedWorktreePath: implDir,
+              expectedWorkspaceRoot: repoDir,
+              expectedAuthSessionId: callerSessionId,
+              expectedModelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            }),
+          ).toMatchObject({
+            ok: false,
+            retryable: false,
+            autoStopReason: "implementation_changed",
+          });
+          projectionFailure = undefined;
+
+          const p21Child = resolveDiscussionStageReviews((yield* workflows.get(runId)).steps).find(
+            (item) => item.parentReviewId === p21RootId && item.status === "armed",
+          );
+          expect(p21Child).toBeDefined();
+          expect(p21Child!.reviewId).toMatch(/^stage-review:auto:/);
+
+          // R7 P2-2: cancelStageReview by deterministic pending childReviewId while only
+          // StageReviewAutoReviseIntent exists MUST cancel the chain and stop sweep from arming it.
+          const p21ChildRunId = p21Child!.implementationRunId!;
+          const p21ChildCompletedRun: OrchestrationV2Run = {
+            ...(runsByThread.get(p21Launched.threadId) ?? []).find((r) => r.id === p21ChildRunId)!,
+            status: "completed",
+            completedAt: DateTime.makeUnsafe("2026-06-01T12:15:00.000Z"),
+            output: {
+              value: {
+                stage: "Phase R7 P2-1",
+                status: "ready_for_review",
+                completed: ["Revision 1"],
+                verification: ["Checked"],
+              },
+              submittedAt: "2026-06-01T12:14:55.000Z",
+            },
+          } as unknown as OrchestrationV2Run;
+          runsByThread.set(
+            p21Launched.threadId,
+            (runsByThread.get(p21Launched.threadId) ?? []).map((r) =>
+              r.id === p21ChildRunId ? p21ChildCompletedRun : r,
+            ),
+          );
+          yield* Deferred.succeed(waitDeferredByRunId.get(p21ChildRunId)!, p21ChildCompletedRun);
+
+          const r2a = yield* Queue.take(starts);
+          const r2b = yield* Queue.take(starts);
+          yield* Deferred.succeed(turns.get(r2a.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Needs second revision.",
+          });
+          yield* Deferred.succeed(turns.get(r2b.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Agree.",
+          });
+          const s2 = yield* Queue.take(starts);
+          expect(s2.origin.step).toBe(discussionSummaryStep(2));
+
+          onAutoReviseSendFailed = yield* Deferred.make<void>();
+          failAutoReviseSendWithProjectionLoadError = true;
+          yield* Deferred.succeed(turns.get(s2.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: [
+              "One more blocker.",
+              "",
+              "```stage-verdict",
+              JSON.stringify({
+                decision: "revise",
+                reason: "Fix blocker 2",
+                blockers: ["Fix blocker 2"],
+              }),
+              "```",
+            ].join("\n"),
+          });
+          yield* workflows.waitFor(
+            runId,
+            (run) => run.status === "waiting" && run.detail === "message-3",
+          );
+          yield* Deferred.await(onAutoReviseSendFailed);
+          onAutoReviseSendFailed = null;
+
+          const p22IntentKey = `discussion-stage-review-autorevise:${runId}:${p21Child!.reviewId}`;
+          const p22IntentRaw = yield* rawKv.get(p22IntentKey);
+          expect(p22IntentRaw).toBeDefined();
+          const p22Intent = JSON.parse(p22IntentRaw!) as {
+            readonly rootReviewId: string;
+            readonly childReviewId: string;
+          };
+          expect(p22Intent.rootReviewId).toBe(p21RootId);
+          expect(p22Intent.childReviewId).toMatch(/^stage-review:auto:/);
+          expect(
+            resolveDiscussionStageReviews((yield* workflows.get(runId)).steps).find(
+              (item) => item.reviewId === p22Intent.childReviewId,
+            ),
+          ).toBeUndefined();
+
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 2,
+            action: { _tag: "cancelStageReview", reviewId: p22Intent.childReviewId },
+          });
+          const p22StopRaw = yield* rawKv.get(`discussion-stage-review-stop:${runId}:${p21RootId}`);
+          expect(p22StopRaw).toBeDefined();
+          expect(JSON.parse(p22StopRaw!)).toMatchObject({
+            runId,
+            rootReviewId: p21RootId,
+            reasonCode: "cancelled_by_user",
+          });
+          expect(
+            resolveDiscussionStageReviews((yield* workflows.get(runId)).steps).find(
+              (item) => item.reviewId === p21Child!.reviewId,
+            )?.status,
+          ).toBe("cancelled");
+
+          expect((yield* tryManualResolution(internalKey, 2)).message).toBe(
+            "Stage review was cancelled and can no longer be resolved.",
+          );
+          expect(capturedSends).toHaveLength(1);
+          const sendsBeforeP22Sweep = capturedSends.length;
+          failAutoReviseSendWithProjectionLoadError = false;
+          yield* workflows.sweep;
+          expect(yield* rawKv.get(p22IntentKey)).toBeUndefined();
+          expect(capturedSends.length).toBe(sendsBeforeP22Sweep);
+          expect(
+            resolveDiscussionStageReviews((yield* workflows.get(runId)).steps).find(
+              (item) => item.reviewId === p22Intent.childReviewId,
+            ),
+          ).toBeUndefined();
+
+          // R7 P2-3: Passing the exact auto-revise idempotency key to normal continuation MUST
+          // derive disjoint IDs and never be claimed by auto-revise recovery.
+          const p23Launched = yield* workflows.startDiscussionImplementation(
+            {
+              idempotencyKey: "r7-p23-namespace-isolation",
+              runId,
+              turn: 2,
+              titleSeed: "Phase R7 P2-3",
+              text: "Implement R7 P2-3",
+              modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+              runtimeMode: "full-access",
+              workspace: "worktree",
+              stageReview: { stage: "Phase R7 P2-3", followUps: 0, maxAutoRevisions: 2 },
+            },
+            callerAuth,
+          );
+          const p23RootId = p23Launched.stageReviewId!;
+          const p23Run1Id = p23Launched.implementationRunId!;
+          const p23CompletedRun1: OrchestrationV2Run = {
+            ...runsByThread.get(p23Launched.threadId)![0]!,
+            status: "completed",
+            completedAt: DateTime.makeUnsafe("2026-06-01T12:20:00.000Z"),
+            output: {
+              value: {
+                stage: "Phase R7 P2-3",
+                status: "ready_for_review",
+                completed: ["Built P2-3"],
+                verification: ["Checked"],
+              },
+              submittedAt: "2026-06-01T12:19:55.000Z",
+            },
+          } as unknown as OrchestrationV2Run;
+          runsByThread.set(p23Launched.threadId, [p23CompletedRun1]);
+          yield* Deferred.succeed(waitDeferredByRunId.get(p23Run1Id)!, p23CompletedRun1);
+
+          const r3a = yield* Queue.take(starts);
+          const r3b = yield* Queue.take(starts);
+          yield* Deferred.succeed(turns.get(r3a.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Needs fix.",
+          });
+          yield* Deferred.succeed(turns.get(r3b.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Agree.",
+          });
+          const s3 = yield* Queue.take(starts);
+          expect(s3.origin.step).toBe(discussionSummaryStep(3));
+
+          onAutoReviseSendFailed = yield* Deferred.make<void>();
+          failAutoReviseSendWithProjectionLoadError = true;
+          yield* Deferred.succeed(turns.get(s3.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: [
+              "Blocker.",
+              "",
+              "```stage-verdict",
+              JSON.stringify({
+                decision: "revise",
+                reason: "Fix blocker 3",
+                blockers: ["Fix blocker 3"],
+              }),
+              "```",
+            ].join("\n"),
+          });
+          yield* workflows.waitFor(
+            runId,
+            (run) => run.status === "waiting" && run.detail === "message-4",
+          );
+          yield* Deferred.await(onAutoReviseSendFailed);
+          onAutoReviseSendFailed = null;
+
+          const p23IntentKey = `discussion-stage-review-autorevise:${runId}:${p23RootId}`;
+          const p23IntentRaw = yield* rawKv.get(p23IntentKey);
+          expect(p23IntentRaw).toBeDefined();
+          const p23Intent = JSON.parse(p23IntentRaw!) as {
+            readonly idempotencyKey: string;
+            readonly commandId: CommandId;
+            readonly messageId: MessageId;
+            readonly childReviewId: string;
+          };
+          const autoKey = discussionStageReviewAutoReviseIdempotencyKey(runId, p23RootId);
+          expect(p23Intent.idempotencyKey).toBe(autoKey);
+
+          const normalHash = yield* digest.digestHex(
+            Digest.sha256,
+            new TextEncoder().encode(`${runId}\0${autoKey}`),
+          );
+          const normalDerived = discussionImplementationDerivedIds(normalHash);
+          const autoHash = yield* digest.digestHex(
+            Digest.sha256,
+            new TextEncoder().encode(`${runId}\0auto-revise\0${autoKey}`),
+          );
+          const autoDerived = discussionStageReviewAutoReviseDerivedIds(autoHash);
+          expect(p23Intent.commandId).toBe(autoDerived.commandId);
+          expect(p23Intent.messageId).toBe(autoDerived.messageId);
+          expect(p23Intent.childReviewId).toBe(autoDerived.stageReviewId);
+          expect(normalDerived.commandId).not.toBe(p23Intent.commandId);
+          expect(normalDerived.messageId).not.toBe(p23Intent.messageId);
+          expect(normalDerived.stageReviewId).not.toBe(p23Intent.childReviewId);
+
+          // Normal stageReview launch using autoKey MUST still be blocked while auto-revise is pending.
+          const collidingStageReviewExit = yield* Effect.exit(
+            workflows.startDiscussionImplementation(
+              {
+                idempotencyKey: autoKey,
+                runId,
+                turn: 3,
+                titleSeed: "Colliding stage review",
+                text: "Should be rejected",
+                modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+                runtimeMode: "full-access",
+                workspace: "worktree",
+                continueThreadId: p23Launched.threadId,
+                stageReview: { stage: "Collision", followUps: 0, maxAutoRevisions: 1 },
+              },
+              callerAuth,
+            ),
+          );
+          expect(collidingStageReviewExit._tag).toBe("Failure");
+
+          // Normal continuation with autoKey lands its own run under the normal ID namespace.
+          const normalContinue = yield* workflows.startDiscussionImplementation(
+            {
+              idempotencyKey: autoKey,
+              runId,
+              turn: 3,
+              titleSeed: "Normal continuation with autoKey",
+              text: "Manual user continuation",
+              modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+              runtimeMode: "full-access",
+              workspace: "worktree",
+              continueThreadId: p23Launched.threadId,
+            },
+            callerAuth,
+          );
+          const normalRunId = normalContinue.implementationRunId!;
+          expect(normalRunId).toBeDefined();
+          expect(capturedSends.at(-1)?.commandId).toBe(normalDerived.commandId);
+          expect(capturedSends.at(-1)?.messageId).toBe(normalDerived.messageId);
+
+          // Recovery sweep MUST NOT adopt normalContinue's run as alreadyLanded for auto-revise.
+          failAutoReviseSendWithProjectionLoadError = false;
+          yield* workflows.sweep;
+          const p23Settled = Option.getOrNull(
+            yield* Stream.concat(Stream.succeed(undefined), workflows.watch).pipe(
+              Stream.mapEffect(() => workflows.get(runId)),
+              Stream.map((detail) =>
+                resolveDiscussionStageReviews(detail.steps).find(
+                  (item) => item.reviewId === p23RootId,
+                ),
+              ),
+              Stream.filter((review) => review?.status === "awaiting_confirmation"),
+              Stream.runHead,
+            ),
+          );
+          expect(p23Settled?.autoStopReason).toBe("implementation_changed");
+          expect(yield* rawKv.get(p23IntentKey)).toBeUndefined();
+          expect(
+            resolveDiscussionStageReviews((yield* workflows.get(runId)).steps).find(
+              (item) => item.reviewId === p23Intent.childReviewId,
+            ),
+          ).toBeUndefined();
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              engineLayer,
+              database,
+              mockProjects,
+              mockThreads,
+              mockLaunches,
+              WorkflowStore.layer.pipe(Layer.provide(database)),
+              StepServices.layerKeyValues.pipe(Layer.provide(database)),
+            ),
+          ),
+        );
+      }),
+    ).pipe(Effect.provide(layerGitEnv)),
+);
+
+it.live(
+  "stageReview R9: freeze-time full auth persists disable across revert, transient freeze/Phase A reads stay retryable, and Phase A honors setupState",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-stage-r9-" });
+        const repoDir = NodePath.join(root, "repo");
+        const implDir = NodePath.join(root, "wt-impl");
+        yield* fs.makeDirectory(repoDir, { recursive: true });
+        yield* runGit(repoDir, ["init", "-b", "main"]);
+        yield* runGit(repoDir, ["config", "user.name", "Test User"]);
+        yield* runGit(repoDir, ["config", "user.email", "test@example.com"]);
+        yield* fs.writeFileString(NodePath.join(repoDir, "app.ts"), "export const v = 1;\n");
+        yield* runGit(repoDir, ["add", "."]);
+        yield* runGit(repoDir, ["commit", "-m", "initial"]);
+        const baseSha = (yield* runGit(repoDir, ["rev-parse", "HEAD"])).trim();
+        yield* runGit(repoDir, ["worktree", "add", "-b", "feat/r9-impl", implDir, "HEAD"]);
+        yield* fs.writeFileString(NodePath.join(implDir, "app.ts"), "export const v = 2;\n");
+        yield* runGit(implDir, ["add", "."]);
+        yield* runGit(implDir, ["commit", "-m", "r9 change"]);
+
+        const threads = new Map<ThreadId, OrchestrationV2ThreadShell>();
+        const runsByThread = new Map<ThreadId, Array<OrchestrationV2Run>>();
+        const messagesByThread = new Map<ThreadId, Array<OrchestrationV2ConversationMessage>>();
+        const waitDeferredByRunId = new Map<
+          ThreadId | RunId,
+          Deferred.Deferred<OrchestrationV2Run>
+        >();
+        let runSeq = 0;
+        const capturedSends: Array<{ readonly threadId: ThreadId; readonly commandId: CommandId }> =
+          [];
+        const makeMockRun = (
+          threadId: ThreadId,
+          messageId: MessageId,
+          outputSchema?: Readonly<Record<string, unknown>>,
+        ): OrchestrationV2Run => {
+          runSeq += 1;
+          const id = RunId.make(`run:r9:${runSeq}`);
+          return {
+            id,
+            threadId,
+            ordinal: runSeq,
+            providerInstanceId: PROVIDER_A,
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            providerThreadId: ProviderThreadId.make(`pt:${id}`),
+            userMessageId: messageId,
+            rootNodeId: NodeId.make(`node:${id}`),
+            activeAttemptId: null,
+            status: "running",
+            queuePosition: null,
+            requestedAt: NOW,
+            startedAt: NOW,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+            boundWorktreePath: implDir,
+            boundWorkspaceRoot: repoDir,
+            ...(outputSchema === undefined ? {} : { outputSchema }),
+          } as unknown as OrchestrationV2Run;
+        };
+
+        const sessionId = AuthSessionId.make("session-r9-user");
+        let sessionRevokedAt: DateTime.Utc | null = null;
+        let failFreezeRecordsOnce = false;
+        let onFreezeTransientHit: Deferred.Deferred<void> | null = null;
+        let currentSetupState: "clear" | "pending" | "read_error" = "clear";
+        let failResolveCleanHead = false;
+
+        const callerAuth = {
+          sessionId,
+          subject: "user-r9",
+          scopes: [AuthOrchestrationOperateScope],
+        } as const;
+
+        const mockAuthSessions = Layer.succeed(AuthSessions.AuthSessionRepository, {
+          getById: ({ sessionId: requestedId }: { readonly sessionId: AuthSessionId }) =>
+            Effect.succeed(
+              requestedId === sessionId
+                ? Option.some({
+                    sessionId,
+                    subject: "user-r9",
+                    scopes: [AuthOrchestrationOperateScope],
+                    method: "browser-session-cookie",
+                    client: {
+                      label: null,
+                      ipAddress: null,
+                      userAgent: null,
+                      deviceType: "desktop",
+                      os: "windows",
+                      browser: null,
+                    },
+                    issuedAt: DateTime.makeUnsafe("2026-06-01T00:00:00.000Z"),
+                    expiresAt: DateTime.makeUnsafe("2099-01-01T00:00:00.000Z"),
+                    lastConnectedAt: null,
+                    revokedAt: sessionRevokedAt,
+                  })
+                : Option.none(),
+            ),
+        } as unknown as AuthSessions.AuthSessionRepository["Service"]);
+
+        const mockProjects = Layer.succeed(ProjectService.ProjectService, {
+          listProjects: Effect.succeed([makeProject(PROJ_A, repoDir)]),
+          getById: (id: ProjectId) =>
+            Effect.succeed(
+              id === PROJ_A ? Option.some(makeProject(PROJ_A, repoDir)) : Option.none(),
+            ),
+        } as unknown as ProjectService.ProjectService["Service"]);
+
+        const mockWorktreeRestore = Layer.succeed(ThreadWorktreeRestore, {
+          restore: () => Effect.void,
+          restoreLeased: () => Effect.void,
+          markSetupPending: () => Effect.void,
+          pendingSetup: () => Effect.undefined,
+          setupState: () => Effect.sync(() => currentSetupState),
+          setupDone: () => Effect.void,
+          runSetupOnce: (_wt, setup) => setup,
+        });
+
+        const mockThreads = Layer.succeed(ThreadManagement.ThreadManagementService, {
+          getThreadShell: (id: ThreadId) => Effect.succeed(threads.get(id) ?? null),
+          getThreadRecords: (
+            id: ThreadId,
+            fields?: ReadonlyArray<string>,
+            filter?: { readonly messageIds?: ReadonlyArray<MessageId> },
+          ) =>
+            Effect.gen(function* () {
+              if (failFreezeRecordsOnce && fields?.includes("checkpoints")) {
+                failFreezeRecordsOnce = false;
+                if (onFreezeTransientHit !== null) {
+                  yield* Deferred.succeed(onFreezeTransientHit, undefined);
+                }
+                return yield* new ThreadManagement.ThreadManagementProjectionLoadError({
+                  projectId: PROJ_A,
+                  threadId: id,
+                  cause: new Error("SQLITE_BUSY"),
+                });
+              }
+              const includeMessages = fields === undefined || fields.includes("messages");
+              const allMessages = messagesByThread.get(id) ?? [];
+              const filteredMessages =
+                filter?.messageIds !== undefined
+                  ? allMessages.filter((message) => filter.messageIds!.includes(message.id))
+                  : allMessages;
+              return {
+                thread: threads.get(id)!,
+                runs: runsByThread.get(id) ?? [],
+                attempts: [],
+                checkpoints: [],
+                ...(includeMessages ? { messages: filteredMessages } : {}),
+                turnItems: [],
+                contextTransfers: [],
+                contextHandoffs: [],
+              };
+            }),
+          sendToThread: (input: {
+            readonly projectId: ProjectId;
+            readonly commandId: CommandId;
+            readonly threadId: ThreadId;
+            readonly messageId: MessageId;
+            readonly outputSchema?: Readonly<Record<string, unknown>>;
+          }) =>
+            Effect.gen(function* () {
+              capturedSends.push({ threadId: input.threadId, commandId: input.commandId });
+              const run = makeMockRun(input.threadId, input.messageId, input.outputSchema);
+              runsByThread.set(input.threadId, [...(runsByThread.get(input.threadId) ?? []), run]);
+              waitDeferredByRunId.set(run.id, yield* Deferred.make<OrchestrationV2Run>());
+              return { run, delivery: "started" as const };
+            }),
+          waitForThread: (input: { readonly threadId: ThreadId; readonly runId?: RunId }) =>
+            Effect.gen(function* () {
+              const targetRunId = input.runId;
+              const deferred = targetRunId ? waitDeferredByRunId.get(targetRunId) : undefined;
+              if (!deferred) {
+                const current = (runsByThread.get(input.threadId) ?? []).find(
+                  (r) => r.id === targetRunId,
+                );
+                return { threadId: input.threadId, run: current ?? null, timedOut: false };
+              }
+              const settled = yield* Deferred.await(deferred);
+              return {
+                threadId: input.threadId,
+                run: settled,
+                resultRun: settled,
+                timedOut: false,
+              };
+            }),
+        } as unknown as ThreadManagement.ThreadManagementService["Service"]);
+
+        const mockLaunches = Layer.succeed(ThreadLaunch.ThreadLaunchService, {
+          checkWorktreeBase: () => Effect.void,
+          prepareRun: () => Effect.void,
+          retryPreparation: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
+          launch: (input: {
+            readonly threadId: ThreadId;
+            readonly projectId: ProjectId;
+            readonly title: string;
+            readonly initialMessage: {
+              readonly messageId: MessageId;
+              readonly outputSchema?: Readonly<Record<string, unknown>>;
+            };
+          }) =>
+            Effect.gen(function* () {
+              const shell = makeThreadShell({
+                id: input.threadId,
+                projectId: input.projectId,
+                title: input.title,
+                branch: "feat/r9-impl",
+                worktreePath: implDir,
+              });
+              threads.set(input.threadId, shell);
+              const run = makeMockRun(
+                input.threadId,
+                input.initialMessage.messageId,
+                input.initialMessage.outputSchema,
+              );
+              const initialMsg = {
+                id: input.initialMessage.messageId,
+                threadId: input.threadId,
+                runId: run.id,
+                nodeId: null,
+                role: "user",
+                createdBy: "user",
+                creationSource: "web",
+                text: "Initial launch prompt",
+                attachments: [],
+                streaming: false,
+                createdAt: NOW,
+                updatedAt: NOW,
+              } as unknown as OrchestrationV2ConversationMessage;
+              runsByThread.set(input.threadId, [run]);
+              messagesByThread.set(input.threadId, [initialMsg]);
+              waitDeferredByRunId.set(run.id, yield* Deferred.make<OrchestrationV2Run>());
+              return {
+                threadId: input.threadId,
+                projection: {
+                  thread: shell,
+                  runs: [run],
+                  messages: [initialMsg],
+                  contextTransfers: [],
+                  contextHandoffs: [],
+                },
+              };
+            }),
+        } as unknown as ThreadLaunch.ThreadLaunchService["Service"]);
+
+        const database = NodeSqliteClient.layer({
+          filename: NodePath.join(root, "stage-r9.sqlite"),
+        });
+        yield* Effect.provide(
+          WorkflowsMigration.pipe(
+            Effect.andThen(WorkflowSkippedRunsMigration),
+            Effect.andThen(WorkflowRunTagsMigration),
+            Effect.andThen(WorkflowMailSenderMigration),
+            Effect.andThen(WorkflowPoolsMigration),
+            Effect.andThen(WorkflowRunSubjectMigration),
+            Effect.andThen(WorkflowOpenedRunReceiptsMigration),
+            Effect.andThen(WorkflowRunTagIndexMigration),
+            Effect.andThen(WorkflowRunResultPreviewsMigration),
+          ),
+          database,
+        );
+
+        type Started = Parameters<WorkflowAgents["Service"]["start"]>[0];
+        const starts = yield* Queue.unbounded<Started>();
+        const turns = new Map<string, Deferred.Deferred<AgentResult>>();
+        const agentsLayer = Layer.succeed(
+          WorkflowAgents,
+          WorkflowAgents.of({
+            start: (input) =>
+              Effect.gen(function* () {
+                const deferred = yield* Deferred.make<AgentResult>();
+                turns.set(input.key, deferred);
+                yield* Queue.offer(starts, input);
+                return { threadId: input.thread ?? input.origin.step, turnId: input.key };
+              }),
+            result: ({ turnId }) => Deferred.await(turns.get(turnId)!),
+            interrupt: () => Effect.succeed("stopped" as const),
+          }),
+        );
+        const mockTaskFolders = Layer.succeed(TaskFolders.TaskFolders, {
+          plan: () => Effect.succeed(null),
+        } as unknown as TaskFolders.TaskFolders["Service"]);
+
+        const realCheckpoints = yield* CheckpointStore.CheckpointStore;
+        const wrappedCheckpoints = Layer.succeed(CheckpointStore.CheckpointStore, {
+          ...realCheckpoints,
+          resolveCleanHead: (cwd: string) =>
+            failResolveCleanHead
+              ? Effect.fail(new Error("git process transient failure") as never)
+              : realCheckpoints.resolveCleanHead(cwd),
+        });
+
+        const engineLayer = WorkflowEngine.layer([discussion]).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              database,
+              agentsLayer,
+              layerGitEnv,
+              mockProjects,
+              mockThreads,
+              mockLaunches,
+              mockTaskFolders,
+              mockAuthSessions,
+              mockWorktreeRestore,
+              wrappedCheckpoints,
+            ),
+          ),
+        );
+
+        return yield* Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          const { runId } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: baseSha,
+              question: "R9 Stage Review Test",
+              mode: "chat",
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+              participants: [
+                { name: "Alice", instanceId: PROVIDER_A, model: "gpt-5.4" },
+                { name: "Bob", instanceId: PROVIDER_B, model: "gemini-4-neon" },
+              ],
+            },
+            { idempotencyKey: "disc-stage-r9" },
+          );
+          const t0a = yield* Queue.take(starts);
+          const t0b = yield* Queue.take(starts);
+          yield* Deferred.succeed(turns.get(t0a.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Alice ready.",
+          });
+          yield* Deferred.succeed(turns.get(t0b.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Bob ready.",
+          });
+          yield* workflows.waitFor(
+            runId,
+            (run) => run.status === "waiting" && run.detail === "message-1",
+          );
+
+          // 1. P1-3 + P2-1 (freeze transient error): transient freeze error keeps review armed,
+          // then mode drift at freeze persists disable even when reverted before verdict.
+          const launched = yield* workflows.startDiscussionImplementation(
+            {
+              idempotencyKey: "r9-p13-launch",
+              runId,
+              turn: 0,
+              titleSeed: "R9 P1-3 Impl",
+              text: "Implement feature",
+              modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+              runtimeMode: "full-access",
+              workspace: "worktree",
+              stageReview: { stage: "R9 Freeze", followUps: 0, maxAutoRevisions: 2 },
+            },
+            callerAuth,
+          );
+          const r1Id = launched.implementationRunId!;
+          const reviewId = launched.stageReviewId!;
+
+          // Mutate runtimeMode BEFORE freeze and inject one transient freeze read error.
+          const originalShell = threads.get(launched.threadId)!;
+          threads.set(launched.threadId, { ...originalShell, runtimeMode: "approval-required" });
+          failFreezeRecordsOnce = true;
+          onFreezeTransientHit = yield* Deferred.make<void>();
+          const r1 = (runsByThread.get(launched.threadId) ?? []).find((r) => r.id === r1Id)!;
+          const completedR1: OrchestrationV2Run = {
+            ...r1,
+            status: "completed",
+            completedAt: DateTime.makeUnsafe("2026-06-01T14:01:00.000Z"),
+            output: {
+              value: {
+                stage: "R9 Freeze",
+                status: "ready_for_review",
+                completed: ["Built R9"],
+                verification: ["Tested"],
+              },
+              submittedAt: "2026-06-01T14:00:55.000Z",
+            },
+          } as unknown as OrchestrationV2Run;
+          runsByThread.set(launched.threadId, [completedR1]);
+          yield* Deferred.succeed(waitDeferredByRunId.get(r1Id)!, completedR1);
+
+          // Transient freeze failure MUST keep review armed (not failed!), then retry automatically.
+          yield* Deferred.await(onFreezeTransientHit);
+          onFreezeTransientHit = null;
+          const afterTransient = resolveDiscussionStageReviews(
+            (yield* workflows.get(runId)).steps,
+          ).find((item) => item.reviewId === reviewId);
+          expect(afterTransient?.status).toBe("armed");
+
+          // Retry freezes cleanly, detects runtimeMode drift, and persists authorization_changed.
+          const r1a = yield* Queue.take(starts);
+          const r1b = yield* Queue.take(starts);
+
+          // Revert runtimeMode back to full-access BEFORE verdict arrives!
+          threads.set(launched.threadId, originalShell);
+          yield* Deferred.succeed(turns.get(r1a.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Found issue.",
+          });
+          yield* Deferred.succeed(turns.get(r1b.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Confirmed.",
+          });
+          const s1 = yield* Queue.take(starts);
+          expect(s1.origin.step).toBe(discussionSummaryStep(1));
+          yield* Deferred.succeed(turns.get(s1.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: [
+              "Needs revision.",
+              "",
+              "```stage-verdict",
+              JSON.stringify({
+                decision: "revise",
+                reason: "Fix issue",
+                blockers: ["Fix issue"],
+              }),
+              "```",
+            ].join("\n"),
+          });
+
+          const settled = Option.getOrNull(
+            yield* Stream.concat(Stream.succeed(undefined), workflows.watch).pipe(
+              Stream.mapEffect(() => workflows.get(runId)),
+              Stream.map((detail) =>
+                resolveDiscussionStageReviews(detail.steps).find(
+                  (item) => item.reviewId === reviewId,
+                ),
+              ),
+              Stream.filter((review) => review?.status === "awaiting_confirmation"),
+              Stream.runHead,
+            ),
+          );
+          expect(settled?.autoStopReason).toBe("authorization_changed");
+          expect(capturedSends).toHaveLength(0);
+
+          // 2. P2-2: Phase A honors ThreadWorktreeRestore.setupState ("pending" and "read_error").
+          currentSetupState = "pending";
+          const pendingCheck = yield* verifyStageReviewAutoRevisionWorkspace({
+            discussionProject: PROJ_A,
+            threadId: launched.threadId,
+            commandId: CommandId.make("command:r9:phase-a-pending"),
+            messageId: MessageId.make("message:r9:phase-a-pending"),
+            expectedProjectId: PROJ_A,
+            expectedWorktreePath: implDir,
+            expectedWorkspaceRoot: repoDir,
+            expectedModelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            expectedRuntimeMode: "full-access",
+            expectedInteractionMode: "default",
+          });
+          expect(pendingCheck).toMatchObject({
+            ok: false,
+            retryable: false,
+            autoStopReason: "implementation_changed",
+          });
+
+          currentSetupState = "read_error";
+          const readErrCheck = yield* verifyStageReviewAutoRevisionWorkspace({
+            discussionProject: PROJ_A,
+            threadId: launched.threadId,
+            commandId: CommandId.make("command:r9:phase-a-read-err"),
+            messageId: MessageId.make("message:r9:phase-a-read-err"),
+            expectedProjectId: PROJ_A,
+            expectedWorktreePath: implDir,
+            expectedWorkspaceRoot: repoDir,
+            expectedModelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            expectedRuntimeMode: "full-access",
+            expectedInteractionMode: "default",
+          });
+          expect(readErrCheck).toEqual({ ok: false, retryable: true });
+          currentSetupState = "clear";
+
+          // 3. P2-1 (Phase A git read error): transient resolveCleanHead failure returns retryable: true.
+          const rootThreadId = ThreadId.make("thread:r9-root");
+          threads.set(
+            rootThreadId,
+            makeThreadShell({
+              id: rootThreadId,
+              projectId: PROJ_A,
+              title: "R9 Root Thread",
+              branch: "main",
+              worktreePath: null,
+            }),
+          );
+          failResolveCleanHead = true;
+          const gitErrCheck = yield* verifyStageReviewAutoRevisionWorkspace({
+            discussionProject: PROJ_A,
+            threadId: rootThreadId,
+            commandId: CommandId.make("command:r9:phase-a-git-err"),
+            messageId: MessageId.make("message:r9:phase-a-git-err"),
+            expectedProjectId: PROJ_A,
+            expectedWorktreePath: null,
+            expectedWorkspaceRoot: repoDir,
+            expectedModelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            expectedRuntimeMode: "full-access",
+            expectedInteractionMode: "default",
+          });
+          expect(gitErrCheck).toEqual({ ok: false, retryable: true });
+          failResolveCleanHead = false;
+          sessionRevokedAt = null;
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              engineLayer,
+              database,
+              mockProjects,
+              mockThreads,
+              mockLaunches,
+              mockWorktreeRestore,
+              wrappedCheckpoints,
+              WorkflowStore.layer.pipe(Layer.provide(database)),
+              StepServices.layerKeyValues.pipe(Layer.provide(database)),
+            ),
+          ),
+        );
+      }),
+    ).pipe(Effect.provide(layerGitEnv)),
 );

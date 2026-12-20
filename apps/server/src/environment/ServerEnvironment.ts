@@ -242,6 +242,7 @@ export const make = Effect.gen(function* () {
       sideChats: true,
       discussionMemberFork: true,
       discussionStageReview: true,
+      discussionStageAutoRevise: true,
       vcsBranchStatus: true,
       inlineMessageContext: true,
       requiredWorktreeBootstrap: true,

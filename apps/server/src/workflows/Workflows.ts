@@ -1,4 +1,6 @@
 import {
+  type AuthEnvironmentScope,
+  type AuthSessionId,
   type DiscussionAction,
   type WorkflowCounts,
   type WorkflowHook,
@@ -77,6 +79,12 @@ export type WorkflowError =
   | WorkflowInputError
   | WorkflowHookBusyError;
 
+export interface StageReviewCallerAuthorization {
+  readonly sessionId: AuthSessionId;
+  readonly subject: string;
+  readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
+}
+
 export class Workflows extends Context.Service<
   Workflows,
   {
@@ -125,6 +133,7 @@ export class Workflows extends Context.Service<
     readonly updateDiscussion: (input: DiscussionAction) => Effect.Effect<void, WorkflowError>;
     readonly startDiscussionImplementation: (
       input: WorkflowStartDiscussionImplementationInput,
+      callerAuth?: StageReviewCallerAuthorization,
     ) => Effect.Effect<WorkflowStartDiscussionImplementationResult, WorkflowError>;
     /** Run a paused run's failed step again. */
     readonly resume: (runId: string) => Effect.Effect<void, WorkflowError>;

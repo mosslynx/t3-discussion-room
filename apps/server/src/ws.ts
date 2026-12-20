@@ -3918,7 +3918,11 @@ const layerWsRpc = (
               .pipe(Effect.mapError(toWorkflowRequestError)),
           [WS_METHODS.workflowsStartDiscussionImplementation]: (input) =>
             workflows
-              .startDiscussionImplementation(input)
+              .startDiscussionImplementation(input, {
+                sessionId: currentSession.sessionId,
+                subject: currentSession.subject,
+                scopes: currentSession.scopes,
+              })
               .pipe(Effect.mapError(toWorkflowRequestError)),
           [WS_METHODS.workflowsUpdateDiscussion]: (input) =>
             workflows.updateDiscussion(input).pipe(Effect.mapError(toWorkflowRequestError)),

@@ -19,15 +19,19 @@ import {
   isTypingLeadingDiscussionMention,
   MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS,
   resolveDiscussionPublicTitle,
+  resolveDiscussionStageReviewForThread,
+  resolveStageReviewReplyProgress,
   setDiscussionProcessOverrides,
   stripLeadingDiscussionSwarmCommand,
   type DiscussionImplementationMode,
   type DiscussionLinkableImplementation,
   type DiscussionMemberMemoryEligibility,
   type DiscussionSourceFromMessages,
+  type DiscussionStageReviewRecord,
   type DiscussionTimeline,
   type DiscussionTurnSummaryState,
   type ResolvedDiscussionLinkableImplementations,
+  type StageReviewReplyProgress,
 } from "@t3tools/client-runtime/discussion";
 import {
   buildHomeProjectScopes,
@@ -69,6 +73,7 @@ import {
   type DiscussionImplementationInheritanceMode,
   type DiscussionImplementationInheritedFrom,
   type DiscussionInput,
+  type RunId,
   type DiscussionMemberSyncStatus,
   type DiscussionMessage,
   type DiscussionReviewSnapshot,
@@ -3022,6 +3027,8 @@ export interface VerifiedDiscussionImplementationSource {
   readonly canReopen: boolean;
   readonly implementerLabel: string | null;
   readonly verifiedFromDetail: boolean;
+  readonly stageReview?: DiscussionStageReviewRecord | null | undefined;
+  readonly stageReviewProgress?: StageReviewReplyProgress | null | undefined;
 }
 
 export function selectDiscussionSourceCandidates(input: {
@@ -3075,6 +3082,7 @@ export function verifyDiscussionImplementationSource(input: {
   readonly threadId: ThreadId;
   readonly threadEnvironmentId: EnvironmentId;
   readonly threadProjectId: ProjectId;
+  readonly threadLatestRunId?: RunId | null | undefined;
   readonly detail: WorkflowRunDetail | null;
   readonly detailPending: boolean;
   readonly fallbackTitle: string;
@@ -3134,6 +3142,21 @@ export function verifyDiscussionImplementationSource(input: {
         : undefined) ||
       null;
 
+    const stageReview = resolveDiscussionStageReviewForThread(
+      input.detail.steps,
+      input.threadId,
+      input.threadLatestRunId,
+    );
+    const stageReviewProgress =
+      stageReview?.status === "reviewing" && stageReview.reviewTurn !== undefined
+        ? resolveStageReviewReplyProgress(
+            input.detail.steps,
+            stageReview.reviewTurn,
+            roster?.activeMembers.length ?? 0,
+            stageReview.reviewId,
+          )
+        : null;
+
     return {
       environmentId: candidate.environmentId,
       runId: candidate.runId,
@@ -3142,6 +3165,8 @@ export function verifyDiscussionImplementationSource(input: {
       canReopen: canReopenDiscussion(input.detail.discussion, input.detail.run),
       implementerLabel,
       verifiedFromDetail: true,
+      ...(stageReview !== null ? { stageReview } : {}),
+      ...(stageReviewProgress !== null ? { stageReviewProgress } : {}),
     };
   }
 

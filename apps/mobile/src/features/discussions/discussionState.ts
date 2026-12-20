@@ -311,6 +311,59 @@ export function useStagedDiscussionReview(
   );
 }
 
+export interface RequestedDiscussionPublicFocus {
+  readonly turn?: number | undefined;
+  readonly token: number;
+}
+
+let nextDiscussionPublicFocusToken = 1;
+
+const requestedDiscussionPublicFocusByRunAtom = Atom.make<
+  ReadonlyMap<string, RequestedDiscussionPublicFocus>
+>(new Map()).pipe(Atom.keepAlive, Atom.withLabel("mobile:discussion-public-focus-by-run"));
+
+const requestedDiscussionPublicFocusForRunAtom = Atom.family((key: string) =>
+  Atom.make((get) => get(requestedDiscussionPublicFocusByRunAtom).get(key) ?? null).pipe(
+    Atom.withLabel(`mobile:discussion-public-focus:${key}`),
+  ),
+);
+
+export function requestDiscussionPublicFocus(
+  environmentId: EnvironmentId,
+  runId: string,
+  turn?: number,
+): void {
+  const key = discussionRunStoreKey(environmentId, runId);
+  const current = appAtomRegistry.get(requestedDiscussionPublicFocusByRunAtom);
+  const next = new Map(current);
+  next.set(key, {
+    ...(turn === undefined ? {} : { turn }),
+    token: nextDiscussionPublicFocusToken++,
+  });
+  appAtomRegistry.set(requestedDiscussionPublicFocusByRunAtom, next);
+}
+
+export function clearRequestedDiscussionPublicFocus(
+  environmentId: EnvironmentId,
+  runId: string,
+): void {
+  const key = discussionRunStoreKey(environmentId, runId);
+  const current = appAtomRegistry.get(requestedDiscussionPublicFocusByRunAtom);
+  if (!current.has(key)) return;
+  const next = new Map(current);
+  next.delete(key);
+  appAtomRegistry.set(requestedDiscussionPublicFocusByRunAtom, next);
+}
+
+export function useRequestedDiscussionPublicFocus(
+  environmentId: EnvironmentId,
+  runId: string,
+): RequestedDiscussionPublicFocus | null {
+  return useAtomValue(
+    requestedDiscussionPublicFocusForRunAtom(discussionRunStoreKey(environmentId, runId)),
+  );
+}
+
 export interface RememberedDiscussionImplementationSource {
   readonly environmentId: EnvironmentId;
   readonly runId: string;
@@ -406,7 +459,11 @@ const discussionSourceCandidatesAtom = Atom.family((key: string) => {
  * and a real `impl-*` step in `workflowRun` detail (eliminating pasted-link false positives).
  */
 export function useVerifiedDiscussionImplementationSource(
-  thread: Pick<EnvironmentThreadShell, "id" | "environmentId" | "projectId"> | null,
+  thread:
+    | (Pick<EnvironmentThreadShell, "id" | "environmentId" | "projectId"> & {
+        readonly latestRun?: EnvironmentThreadShell["latestRun"];
+      })
+    | null,
   messages:
     | ReadonlyArray<{
         readonly role: string;
@@ -458,6 +515,7 @@ export function useVerifiedDiscussionImplementationSource(
       threadId: thread.id,
       threadEnvironmentId: thread.environmentId,
       threadProjectId: thread.projectId,
+      threadLatestRunId: thread.latestRun?.runId ?? null,
       detail: queryResult?.detail ?? null,
       detailPending: queryResult?.pending ?? true,
       fallbackTitle,
@@ -551,7 +609,14 @@ export function openSourceDiscussionRoute(
   navigation: StackLikeNavigation,
   environmentId: EnvironmentId,
   runId: string,
+  options?: {
+    readonly focusPublic?: boolean;
+    readonly reviewTurn?: number;
+  },
 ): void {
+  if (options?.focusPublic) {
+    requestDiscussionPublicFocus(environmentId, runId, options.reviewTurn);
+  }
   const state = navigation.getState?.();
   const previous = state && state.index > 0 ? state.routes[state.index - 1] : undefined;
   const prevParams = previous?.params as Readonly<Record<string, unknown>> | undefined;

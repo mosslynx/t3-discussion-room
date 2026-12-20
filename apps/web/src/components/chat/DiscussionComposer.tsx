@@ -25,7 +25,10 @@ import {
   type RuntimeMode,
   type WorkflowRunDetail,
 } from "@t3tools/contracts";
-import { resolveStageReviewReplyProgress } from "@t3tools/client-runtime/discussion";
+import {
+  deriveDiscussionStageReviewDisplay,
+  resolveStageReviewReplyProgress,
+} from "@t3tools/client-runtime/discussion";
 import { useRouter } from "@tanstack/react-router";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react";
 import {
@@ -2486,29 +2489,24 @@ export function DiscussionComposer({
       resolveStageReviewId: review.reviewId,
     });
   };
-  const stageReviewBannerItems: readonly ComposerBannerStackItem[] =
-    run &&
+  const activeStageReviewDisplay =
     activeStageReview &&
-    !ended &&
-    run.status !== "paused" &&
     (activeStageReview.status === "armed" || activeStageReview.status === "reviewing")
+      ? deriveDiscussionStageReviewDisplay({
+          record: activeStageReview,
+          progress: activeStageReviewProgress,
+          resolve: m,
+        })
+      : null;
+  const stageReviewBannerItems: readonly ComposerBannerStackItem[] =
+    run && activeStageReview && activeStageReviewDisplay && !ended && run.status !== "paused"
       ? [
           {
-            id: `discussion-stage-review:${run.runId}:${activeStageReview.reviewId}:${activeStageReview.status}`,
+            id: `discussion-stage-review:${run.runId}:${activeStageReview.reviewId}:${activeStageReview.status}:${activeStageReview.verdict?.decision ?? ""}`,
             variant: "info",
             icon: <GitBranchIcon />,
-            title:
-              activeStageReview.status === "armed"
-                ? gt`Waiting for implementation · ${{ stage: activeStageReview.stage }}`
-                : activeStageReviewProgress && activeStageReviewProgress.total > 0
-                  ? gt`Stage review in progress · ${{ stage: activeStageReview.stage }} (${{
-                      replied: activeStageReviewProgress.replied,
-                    }}/${{ total: activeStageReviewProgress.total }})`
-                  : gt`Stage review in progress · ${{ stage: activeStageReview.stage }}`,
-            description:
-              activeStageReview.status === "armed"
-                ? gt`Will automatically bring the frozen snapshot back to this discussion once finished.`
-                : undefined,
+            title: activeStageReviewDisplay.title,
+            description: activeStageReviewDisplay.description,
             actions: (
               <>
                 <Button
@@ -2525,7 +2523,7 @@ export function DiscussionComposer({
                     disabled={mutatingStageReviewId === activeStageReview.reviewId}
                     onClick={() => void handleCancelStageReview(activeStageReview)}
                   >
-                    <T>Cancel</T>
+                    {activeStageReviewDisplay.stopActionLabel}
                   </Button>
                 ) : null}
               </>

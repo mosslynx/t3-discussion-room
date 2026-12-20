@@ -20,6 +20,7 @@ import type {
 
 import * as ServerSettings from "../serverSettings.ts";
 import { isNativeMaintenanceCommand } from "./CommandPolicy.ts";
+import { isUnattendedStageRevisionRun } from "./StageRevisionAuthorization.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import {
   type BackgroundWorkLossCause,
@@ -196,7 +197,7 @@ export function restartContinuationRun(
         : latest,
     undefined,
   );
-  if (!run) return;
+  if (!run || isUnattendedStageRevisionRun(run)) return;
   const preparedContinuation =
     run.status === "starting" && run.restartContinuationOfRunId !== undefined;
   const settled = run.status === "completed" || run.status === "waiting";
@@ -321,6 +322,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         reason: "restart-limit",
       });
     }
+    if (isUnattendedStageRevisionRun(source)) return yield* skip("stage-revision-unattended");
     if (yield* restartStopRequested(threads.getThreadRecords, projection.thread, source))
       return yield* skip("stop-requested");
     const sourceMessage = (yield* threads.getThreadRecords(input.threadId, ["messages"], {

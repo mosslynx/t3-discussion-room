@@ -116,6 +116,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   discussionMemberFork: Schema.optionalKey(Schema.Boolean),
   /** Serves explicit stage review handoffs between implementation threads and discussions. */
   discussionStageReview: Schema.optionalKey(Schema.Boolean),
+  /** Serves bounded auto-revise loops on top of stage review handoffs. */
+  discussionStageAutoRevise: Schema.optionalKey(Schema.Boolean),
   vcsBranchStatus: Schema.optionalKey(Schema.Boolean),
   /** Every protocol-2 server sends this; older mobile builds still read it. */
   inlineMessageContext: Schema.optionalKey(Schema.Boolean),

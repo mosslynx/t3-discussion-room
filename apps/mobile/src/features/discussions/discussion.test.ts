@@ -1,11 +1,17 @@
 import {
+  appendMissingStageVerdictBlockers,
+  deriveDiscussionStageReviewDisplay,
   discussionMemberAccent,
   discussionMembers,
+  formatDiscussionStageReviewAutoStopReason,
+  formatDiscussionStageReviewSkippedScreenshots,
   MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS,
   resolveDiscussionLinkableImplementations,
   resolveDiscussionMemberMemoryEligibility,
   resolveDiscussionPublicTitle,
+  resolveDiscussionStageReviewForThread,
   type DiscussionImplementationThreadShell,
+  type DiscussionStageReviewRecord,
   type DiscussionTimeline,
 } from "@t3tools/client-runtime/discussion";
 import { buildHomeProjectScopes } from "@t3tools/client-runtime/state/home-project-scopes";
@@ -3998,5 +4004,189 @@ describe("discussion member memory inheritance UI & dispatch", () => {
     expect(nextCustomFollowUpsDraft("+10")).toBeNull();
     expect(nextCustomFollowUpsDraft("abc")).toBeNull();
     expect(nextCustomFollowUpsDraft("   ")).toBeNull();
+  });
+
+  it("derives shared V2 stage review display states and skipped-screenshot notices", () => {
+    const baseRecord: DiscussionStageReviewRecord = {
+      reviewId: "stage-review:r0",
+      rootReviewId: "stage-review:r0",
+      threadId: ThreadId.make("t-impl"),
+      stage: "Phase 1",
+      followUps: 2,
+      maxAutoRevisions: 2,
+      autoRevisionCount: 0,
+      status: "armed",
+      createdAt: "2026-06-01T10:00:00.000Z",
+      updatedAt: "2026-06-01T10:00:00.000Z",
+    };
+
+    const initialArmed = deriveDiscussionStageReviewDisplay({ record: baseRecord });
+    expect(initialArmed.title).toContain("up to 2 auto-revisions");
+    expect(initialArmed.stopActionLabel).toBe("Stop auto-review");
+
+    const dispatching = deriveDiscussionStageReviewDisplay({
+      record: {
+        ...baseRecord,
+        status: "reviewing",
+        verdict: {
+          decision: "revise",
+          reason: "Fix layout and empty state.",
+          blockers: ["Fix layout", "Guard empty state"],
+        },
+      },
+    });
+    expect(dispatching.isDispatchingAutoRevision).toBe(true);
+    expect(dispatching.title).toContain("2 blockers found");
+
+    const childRevising = deriveDiscussionStageReviewDisplay({
+      record: {
+        ...baseRecord,
+        reviewId: "stage-review:r1",
+        parentReviewId: "stage-review:r0",
+        autoRevisionCount: 1,
+        status: "armed",
+      },
+    });
+    expect(childRevising.title).toContain("1/2");
+
+    const passed = deriveDiscussionStageReviewDisplay({
+      record: {
+        ...baseRecord,
+        status: "awaiting_confirmation",
+        verdict: { decision: "pass", reason: "All blockers fixed.", blockers: [] },
+      },
+    });
+    expect(passed.tone).toBe("success");
+    expect(passed.title).toContain("Review passed");
+
+    const limitReached = deriveDiscussionStageReviewDisplay({
+      record: {
+        ...baseRecord,
+        autoRevisionCount: 2,
+        status: "awaiting_confirmation",
+        autoStopReason: "revision_limit_reached",
+        verdict: { decision: "revise", reason: "One blocker left.", blockers: ["Fix crash"] },
+      },
+    });
+    expect(limitReached.tone).toBe("warning");
+    expect(limitReached.title).toContain("2/2");
+    expect(limitReached.title).toContain("1 blocker remains");
+    expect(limitReached.verdictBlockers).toEqual(["Fix crash"]);
+
+    expect(
+      appendMissingStageVerdictBlockers("Summary notes.", ["Fix crash", "Guard empty state"]),
+    ).toBe("Summary notes.\n\n### Remaining blockers\n- Fix crash\n- Guard empty state");
+    expect(
+      appendMissingStageVerdictBlockers("Summary already mentions Fix crash.", [
+        "Fix crash",
+        "Guard empty state",
+      ]),
+    ).toBe("Summary already mentions Fix crash.\n\n### Remaining blockers\n- Guard empty state");
+    expect(
+      appendMissingStageVerdictBlockers("Summary already mentions Fix crash.", ["Fix crash"]),
+    ).toBe("Summary already mentions Fix crash.");
+
+    // P2-13: long summaries MUST retain every blocker after mobile brief truncation, including
+    // blockers that originally appeared near the tail of the prose before truncation.
+    const longSummary = "A".repeat(6_500);
+    const withLongBlockers = appendMissingStageVerdictBlockers(longSummary, [
+      "Fix null deref in parser.ts",
+      "Guard empty fallback",
+    ]);
+    expect(withLongBlockers).not.toBeNull();
+    expect(withLongBlockers!.length).toBeLessThanOrEqual(
+      MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS,
+    );
+    const mobileBrief = buildDiscussionImplementDefaultBrief({
+      mode: "continue",
+      summaryMarkdown: withLongBlockers,
+      newInstruction: "Implement.",
+      continueInstruction: "Revise.",
+      includeSummaryInContinue: true,
+    });
+    expect(mobileBrief).toContain("Fix null deref in parser.ts");
+    expect(mobileBrief).toContain("Guard empty fallback");
+
+    const tailOnlySummary = `${"A".repeat(6_500)} Fix crash`;
+    const tailOnlyResult = appendMissingStageVerdictBlockers(tailOnlySummary, ["Fix crash"]);
+    expect(tailOnlyResult!.length).toBeLessThanOrEqual(MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS);
+    const tailOnlyMobileBrief = buildDiscussionImplementDefaultBrief({
+      mode: "continue",
+      summaryMarkdown: tailOnlyResult,
+      newInstruction: "Implement.",
+      continueInstruction: "Revise.",
+      includeSummaryInContinue: true,
+    });
+    expect(tailOnlyMobileBrief).toContain("Fix crash");
+
+    const boundarySummary = `${"A".repeat(5_980)} Fix crash`;
+    const boundaryResult = appendMissingStageVerdictBlockers(boundarySummary, [
+      "Fix crash",
+      "Add missing regression guard",
+    ]);
+    expect(boundaryResult!.length).toBeLessThanOrEqual(MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS);
+    const boundaryMobileBrief = buildDiscussionImplementDefaultBrief({
+      mode: "continue",
+      summaryMarkdown: boundaryResult,
+      newInstruction: "Implement.",
+      continueInstruction: "Revise.",
+      includeSummaryInContinue: true,
+    });
+    expect(boundaryMobileBrief).toContain("Fix crash");
+    expect(boundaryMobileBrief).toContain("Add missing regression guard");
+
+    // R4 P2-2: 20 valid 400-char blockers MUST all remain represented within 6,000 chars.
+    const twentyBlockers = Array.from(
+      { length: 20 },
+      (_, idx) => `M${String(idx + 1).padStart(2, "0")}: ${"y".repeat(390)}`,
+    );
+    const twentyMobileResult = appendMissingStageVerdictBlockers("Summary.", twentyBlockers);
+    expect(twentyMobileResult).not.toBeNull();
+    expect(twentyMobileResult!.length).toBeLessThanOrEqual(
+      MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS,
+    );
+    const twentyMobileBrief = buildDiscussionImplementDefaultBrief({
+      mode: "continue",
+      summaryMarkdown: twentyMobileResult,
+      newInstruction: "Implement.",
+      continueInstruction: "Revise.",
+      includeSummaryInContinue: true,
+    });
+    for (let idx = 1; idx <= 20; idx += 1) {
+      expect(twentyMobileBrief).toContain(`M${String(idx).padStart(2, "0")}:`);
+    }
+    expect(
+      appendMissingStageVerdictBlockers(`   ${"Z".repeat(6_000)}   `, ["   "])!.length,
+    ).toBeLessThanOrEqual(MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS);
+
+    // P2-12: a newer failed review for latestRunId MUST NOT be masked by an older awaiting_confirmation.
+    const olderAwaiting: DiscussionStageReviewRecord = {
+      ...baseRecord,
+      reviewId: "stage-review:old-await",
+      implementationRunId: RunId.make("run-old"),
+      status: "awaiting_confirmation",
+    };
+    const newerFailed: DiscussionStageReviewRecord = {
+      ...baseRecord,
+      reviewId: "stage-review:new-failed",
+      implementationRunId: RunId.make("run-latest"),
+      status: "failed",
+      reasonCode: "shared_root_dirty",
+    };
+    const resolvedForLatest = resolveDiscussionStageReviewForThread(
+      [
+        { name: "stage-review-0", status: "completed", result: olderAwaiting },
+        { name: "stage-review-1", status: "completed", result: newerFailed },
+      ],
+      baseRecord.threadId,
+      RunId.make("run-latest"),
+    );
+    expect(resolvedForLatest?.reviewId).toBe("stage-review:new-failed");
+
+    expect(formatDiscussionStageReviewAutoStopReason("authorization_changed")).toContain(
+      "authorization",
+    );
+    expect(formatDiscussionStageReviewSkippedScreenshots(1)).toContain("1 screenshot");
+    expect(formatDiscussionStageReviewSkippedScreenshots(3)).toContain("3 screenshots");
   });
 });

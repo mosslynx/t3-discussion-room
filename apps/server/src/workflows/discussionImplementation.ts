@@ -2,6 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 
 import {
+  AuthSessionId,
   CheckpointRef,
   CommandId,
   DISCUSSION_PASS,
@@ -27,18 +28,21 @@ import {
   type DiscussionParticipant,
   type DiscussionReviewTarget,
   type DiscussionStageReport,
+  type DiscussionStageReviewAutoStopReason,
   type DiscussionStageReviewRequest,
   type EnvironmentId,
+  type ModelSelection,
   type OrchestrationMessageContext,
   type OrchestrationV2HistoricalMessage,
   type OrchestrationV2ThreadShell,
   type Project,
+  type ProviderInteractionMode,
+  type RuntimeMode,
   type WorkflowStartDiscussionImplementationInput,
   type WorkflowStartDiscussionImplementationResult,
 } from "@t3tools/contracts";
 import { discussionContextRecord } from "@t3tools/shared/composerContextReferences";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
-import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import * as Cause from "effect/Cause";
@@ -56,12 +60,19 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-import { DiscussionPublicPortableContext } from "../orchestration-v2/Orchestrator.ts";
+import { DispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
+import {
+  DiscussionPublicPortableContext,
+  isProjectionThreadNotFoundCause,
+  REQUIRE_IDLE_AFTER_RUN_AUTH_MISMATCH_MARKER,
+  REQUIRE_IDLE_AFTER_RUN_MISMATCH_MARKER,
+} from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { branchNameFromHeadRef } from "../vcs/gitRefs.ts";
+import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import { withGitCheckoutLease } from "../workspace/workspaceLease.ts";
 import { discussionTitle } from "./discussionMessage.ts";
@@ -83,11 +94,32 @@ const GIT_DIFF_MAX_OUTPUT_BYTES = 16_384;
 
 export class DiscussionImplementationError extends Schema.TaggedError<DiscussionImplementationError>()(
   "DiscussionImplementationError",
-  { reason: Schema.String, cause: Schema.optional(Schema.Defect()) },
+  {
+    reason: Schema.String,
+    retryable: Schema.optional(Schema.Boolean),
+    cause: Schema.optional(Schema.Defect()),
+  },
 ) {
   override get message(): string {
     return this.reason;
   }
+}
+
+export function resolveRunByMessageId<
+  TRun extends { readonly id: RunId; readonly userMessageId?: MessageId | null | undefined },
+>(
+  records: {
+    readonly runs: ReadonlyArray<TRun>;
+    readonly messages?:
+      | ReadonlyArray<{ readonly id: MessageId; readonly runId?: RunId | null | undefined }>
+      | undefined;
+  },
+  messageId: MessageId,
+): TRun | undefined {
+  const direct = records.runs.findLast((run) => run.userMessageId === messageId);
+  if (direct !== undefined) return direct;
+  const msg = records.messages?.find((candidate) => candidate.id === messageId);
+  return msg?.runId != null ? records.runs.find((run) => run.id === msg.runId) : undefined;
 }
 
 export const PreparedDiscussionReviewPayload = Schema.Struct({
@@ -275,6 +307,7 @@ export const validateDiscussionImplementationThread = Effect.fn(
         (cause) =>
           new DiscussionImplementationError({
             reason: `Could not read implementation thread ${input.threadId}.`,
+            retryable: !isProjectionThreadNotFoundCause(cause),
             cause,
           }),
       ),
@@ -304,6 +337,7 @@ export const validateDiscussionImplementationThread = Effect.fn(
           (cause) =>
             new DiscussionImplementationError({
               reason: "Could not resolve the discussion project.",
+              retryable: true,
               cause,
             }),
         ),
@@ -318,9 +352,16 @@ export const validateDiscussionImplementationThread = Effect.fn(
     } else {
       discussionProjectId = ProjectId.make(input.discussionProject);
       if (Option.isSome(projectsOption)) {
-        const found = yield* projectsOption.value
-          .getById(discussionProjectId)
-          .pipe(Effect.orElseSucceed(() => Option.none<Project>()));
+        const found = yield* projectsOption.value.getById(discussionProjectId).pipe(
+          Effect.mapError(
+            (cause) =>
+              new DiscussionImplementationError({
+                reason: "Could not resolve the discussion project.",
+                retryable: true,
+                cause,
+              }),
+          ),
+        );
         project = Option.getOrNull(found);
       }
     }
@@ -655,8 +696,8 @@ export function formatStageReviewPromptNote(request: DiscussionStageReviewReques
   const lines = [
     `[Stage review enabled: ${stage}]`,
     ...(request.focus?.trim() ? [`Review focus: ${request.focus.trim()}`] : []),
-    "When this stage is complete, stop before starting subsequent stages and submit your structured stage report via `t3_submit_output`.",
-    "Include up to 4 absolute local screenshot paths in `screenshots` if you captured visual verification images.",
+    "When you finish this stage, reach partial progress, or hit a blocker, stop before starting subsequent stages and submit your structured stage report via `t3_submit_output` with the honest status (`ready_for_review`, `partial`, or `blocked`).",
+    "If you captured visual verification screenshots (.png/.jpg/.webp), save them inside this implementation worktree/workspace directory (prefer an ignored directory inside it) and include up to 4 absolute paths in `screenshots` (paths outside the workspace are skipped for security).",
   ];
   return lines.join("\n");
 }
@@ -993,9 +1034,10 @@ export const prepareDiscussionReview = Effect.fn("DiscussionImplementation.prepa
     const multiRepo = yield* isMultiRepoTaskFolderProject(implThread.projectId);
 
     let branch: string | null =
-      (input.reviewTarget.stageReviewId !== undefined ? input.reviewTarget.frozenBranch : null) ??
-      implThread.branch ??
-      null;
+      input.reviewTarget.stageReviewId !== undefined &&
+      input.reviewTarget.frozenBranch !== undefined
+        ? input.reviewTarget.frozenBranch
+        : (implThread.branch ?? null);
     let targetOid: string | null = null;
     let snapshotRef: string | null = null;
     let dirty = false;
@@ -1682,51 +1724,61 @@ const verifyPurePublicMemberLineage = Effect.fn(
   }
 });
 
-const resolveDiscussionProjectId = Effect.fn("DiscussionImplementation.resolveProjectId")(
+export const resolveDiscussionProjectWorkspace = Effect.fn(
+  "DiscussionImplementation.resolveProjectWorkspace",
+)(function* (discussionProject: string) {
+  const projectsOption = yield* Effect.serviceOption(ProjectService.ProjectService);
+  if (isProjectPath(discussionProject)) {
+    if (Option.isNone(projectsOption)) {
+      return yield* new DiscussionImplementationError({
+        reason: "Project service is unavailable.",
+      });
+    }
+    const found = yield* projectsOption.value.getByWorkspaceRoot(discussionProject).pipe(
+      Effect.provideService(SqlClient.SafeIntegers, false),
+      Effect.mapError(
+        (cause) =>
+          new DiscussionImplementationError({
+            reason: "Could not resolve the discussion project.",
+            retryable: true,
+            cause,
+          }),
+      ),
+    );
+    if (Option.isNone(found)) {
+      return yield* new DiscussionImplementationError({
+        reason: "Discussion project was not found.",
+      });
+    }
+    return { projectId: found.value.id, workspaceRoot: found.value.workspaceRoot };
+  }
+  const projectId = ProjectId.make(discussionProject);
+  if (Option.isSome(projectsOption)) {
+    const found = yield* projectsOption.value.getById(projectId).pipe(
+      Effect.provideService(SqlClient.SafeIntegers, false),
+      Effect.mapError(
+        (cause) =>
+          new DiscussionImplementationError({
+            reason: "Could not resolve the discussion project.",
+            retryable: true,
+            cause,
+          }),
+      ),
+    );
+    if (Option.isNone(found)) {
+      return yield* new DiscussionImplementationError({
+        reason: "Discussion project was not found.",
+      });
+    }
+    return { projectId, workspaceRoot: found.value.workspaceRoot };
+  }
+  return { projectId, workspaceRoot: undefined };
+});
+
+export const resolveDiscussionProjectId = Effect.fn("DiscussionImplementation.resolveProjectId")(
   function* (discussionProject: string) {
-    const projectsOption = yield* Effect.serviceOption(ProjectService.ProjectService);
-    if (isProjectPath(discussionProject)) {
-      if (Option.isNone(projectsOption)) {
-        return yield* new DiscussionImplementationError({
-          reason: "Project service is unavailable.",
-        });
-      }
-      const found = yield* projectsOption.value.getByWorkspaceRoot(discussionProject).pipe(
-        Effect.provideService(SqlClient.SafeIntegers, false),
-        Effect.mapError(
-          (cause) =>
-            new DiscussionImplementationError({
-              reason: "Could not resolve the discussion project.",
-              cause,
-            }),
-        ),
-      );
-      if (Option.isNone(found)) {
-        return yield* new DiscussionImplementationError({
-          reason: "Discussion project was not found.",
-        });
-      }
-      return found.value.id;
-    }
-    const projectId = ProjectId.make(discussionProject);
-    if (Option.isSome(projectsOption)) {
-      const found = yield* projectsOption.value.getById(projectId).pipe(
-        Effect.provideService(SqlClient.SafeIntegers, false),
-        Effect.mapError(
-          (cause) =>
-            new DiscussionImplementationError({
-              reason: "Could not resolve the discussion project.",
-              cause,
-            }),
-        ),
-      );
-      if (Option.isNone(found)) {
-        return yield* new DiscussionImplementationError({
-          reason: "Discussion project was not found.",
-        });
-      }
-    }
-    return projectId;
+    const resolved = yield* resolveDiscussionProjectWorkspace(discussionProject);
+    return resolved.projectId;
   },
 );
 
@@ -2008,6 +2060,472 @@ export function discussionImplementationDerivedIds(keyHash: string): {
   };
 }
 
+export function discussionStageReviewAutoReviseIdempotencyKey(
+  discussionExecutionId: string,
+  parentReviewId: string,
+): string {
+  return `auto-revise:${discussionExecutionId}:${parentReviewId}`;
+}
+
+export function discussionStageReviewAutoReviseDerivedIds(keyHash: string): {
+  readonly commandId: CommandId;
+  readonly messageId: MessageId;
+  readonly stageReviewId: string;
+} {
+  const suffix = keyHash.slice(0, 32);
+  return {
+    commandId: CommandId.make(`command:discussion-stage-auto-revise:${suffix}`),
+    messageId: MessageId.make(`message:discussion-stage-auto-revise:${suffix}`),
+    stageReviewId: `stage-review:auto:${keyHash.slice(0, 24)}`,
+  };
+}
+
+export type DispatchStageReviewAutoRevisionResult =
+  | {
+      readonly ok: true;
+      readonly runId: RunId;
+      readonly alreadyExisted: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly retryable: true;
+    }
+  | {
+      readonly ok: false;
+      readonly retryable: false;
+      readonly autoStopReason: DiscussionStageReviewAutoStopReason;
+      readonly reason: string;
+    };
+
+export type VerifyStageReviewAutoRevisionWorkspaceResult =
+  | {
+      readonly ok: true;
+      readonly projectId: ProjectId;
+      readonly alreadyLandedRunId?: RunId;
+    }
+  | {
+      readonly ok: false;
+      readonly retryable: true;
+      readonly reason?: string;
+    }
+  | {
+      readonly ok: false;
+      readonly retryable: false;
+      readonly autoStopReason: DiscussionStageReviewAutoStopReason;
+      readonly reason: string;
+    };
+
+export const verifyStageReviewAutoRevisionWorkspace = Effect.fn(
+  "DiscussionImplementation.verifyStageReviewAutoRevisionWorkspace",
+)(function* (params: {
+  readonly discussionProject: string;
+  readonly threadId: ThreadId;
+  readonly commandId: CommandId;
+  readonly messageId: MessageId;
+  readonly expectedProjectId: ProjectId;
+  readonly expectedRuntimeMode: RuntimeMode;
+  readonly expectedInteractionMode: ProviderInteractionMode;
+  readonly expectedWorktreePath: string | null;
+  readonly expectedWorkspaceRoot: string;
+  readonly expectedModelSelection: ModelSelection;
+  readonly expectedSnapshotOid?: string | null | undefined;
+}): Effect.fn.Return<VerifyStageReviewAutoRevisionWorkspaceResult> {
+  const threadsOption = yield* Effect.serviceOption(ThreadManagement.ThreadManagementService);
+  const launchesOption = yield* Effect.serviceOption(ThreadLaunch.ThreadLaunchService);
+  if (Option.isNone(threadsOption)) {
+    return {
+      ok: false,
+      retryable: false,
+      autoStopReason: "revision_dispatch_failed",
+      reason: "Thread management service is unavailable.",
+    };
+  }
+  const threads = threadsOption.value;
+
+  const validated = yield* Effect.result(
+    validateDiscussionImplementationThread({
+      discussionProject: params.discussionProject,
+      threadId: params.threadId,
+    }),
+  );
+  if (Result.isFailure(validated)) {
+    if (validated.failure.retryable === true) {
+      return {
+        ok: false,
+        retryable: true,
+        reason: validated.failure.reason,
+      };
+    }
+    return {
+      ok: false,
+      retryable: false,
+      autoStopReason: "implementation_changed",
+      reason: validated.failure.reason,
+    };
+  }
+  const { thread: implThread, project: implProject, cwd: implCwd } = validated.success;
+  if (implThread.archivedAt !== null || implThread.deletedAt !== null) {
+    return {
+      ok: false,
+      retryable: false,
+      autoStopReason: "implementation_changed",
+      reason: "Implementation thread was archived or deleted.",
+    };
+  }
+  if (implThread.settledOverride === "settled") {
+    return {
+      ok: false,
+      retryable: false,
+      autoStopReason: "implementation_changed",
+      reason: "Implementation thread was settled by the user.",
+    };
+  }
+
+  const recordsResult = yield* Effect.result(
+    threads
+      .getThreadRecords(params.threadId, ["runs", "messages"], { messageIds: [params.messageId] })
+      .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+  );
+  if (Result.isFailure(recordsResult)) {
+    if (isProjectionThreadNotFoundCause(recordsResult.failure)) {
+      return {
+        ok: false,
+        retryable: false,
+        autoStopReason: "implementation_changed",
+        reason: "Implementation thread no longer exists.",
+      };
+    }
+    return {
+      ok: false,
+      retryable: true,
+      reason: `Could not read implementation thread ${params.threadId}.`,
+    };
+  }
+  const existingRun = resolveRunByMessageId(recordsResult.success, params.messageId);
+  if (existingRun !== undefined) {
+    if (
+      existingRun.status === "preparing" &&
+      existingRun.workspacePreparation !== undefined &&
+      Option.isSome(launchesOption)
+    ) {
+      yield* launchesOption.value
+        .prepareRun({
+          commandId: CommandId.make(`${params.commandId}:prepare:${yield* randomUuidV4}`),
+          threadId: params.threadId,
+          runId: existingRun.id,
+        })
+        .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+    }
+    return { ok: true, projectId: implThread.projectId, alreadyLandedRunId: existingRun.id };
+  }
+
+  if (
+    implThread.projectId !== params.expectedProjectId ||
+    implThread.worktreePath !== params.expectedWorktreePath ||
+    implProject?.workspaceRoot !== params.expectedWorkspaceRoot ||
+    !modelSelectionsEqual(implThread.modelSelection, params.expectedModelSelection)
+  ) {
+    return {
+      ok: false,
+      retryable: false,
+      autoStopReason: "implementation_changed",
+      reason: "Implementation thread workspace or model selection changed.",
+    };
+  }
+  if (
+    implThread.runtimeMode !== params.expectedRuntimeMode ||
+    implThread.interactionMode !== params.expectedInteractionMode
+  ) {
+    return {
+      ok: false,
+      retryable: false,
+      autoStopReason: "authorization_changed",
+      reason: "Implementation thread execution mode changed.",
+    };
+  }
+
+  // Verify the workspace directory exists on disk in unlocked Phase A so Phase B never triggers
+  // slow worktree recreation while holding the discussion lock.
+  if (implCwd === null) {
+    return {
+      ok: false,
+      retryable: false,
+      autoStopReason: "implementation_changed",
+      reason: "Implementation workspace directory is unavailable.",
+    };
+  }
+  const fs = Option.getOrNull(yield* Effect.serviceOption(FileSystem.FileSystem));
+  const path = Option.getOrNull(yield* Effect.serviceOption(Path.Path));
+  if (fs === null) {
+    return {
+      ok: false,
+      retryable: false,
+      autoStopReason: "implementation_changed",
+      reason: "The implementation workspace or its Git metadata is missing.",
+    };
+  }
+  const cwdExists = yield* Effect.result(fs.exists(implCwd));
+  if (Result.isFailure(cwdExists)) {
+    return { ok: false, retryable: true };
+  }
+  if (!cwdExists.success) {
+    return {
+      ok: false,
+      retryable: false,
+      autoStopReason: "implementation_changed",
+      reason: "The implementation workspace or its Git metadata is missing.",
+    };
+  }
+  if (params.expectedWorktreePath !== null) {
+    if (path === null) {
+      return {
+        ok: false,
+        retryable: false,
+        autoStopReason: "implementation_changed",
+        reason: "The implementation workspace or its Git metadata is missing.",
+      };
+    }
+    const gitMetaExists = yield* Effect.result(fs.exists(path.join(implCwd, ".git")));
+    if (Result.isFailure(gitMetaExists)) {
+      return { ok: false, retryable: true };
+    }
+    if (!gitMetaExists.success) {
+      return {
+        ok: false,
+        retryable: false,
+        autoStopReason: "implementation_changed",
+        reason: "The implementation workspace or its Git metadata is missing.",
+      };
+    }
+    const worktreeRestore = Option.getOrNull(yield* Effect.serviceOption(ThreadWorktreeRestore));
+    if (worktreeRestore !== null) {
+      const setupReadiness = yield* worktreeRestore.setupState(implCwd);
+      if (setupReadiness === "read_error") {
+        return { ok: false, retryable: true };
+      }
+      if (
+        setupReadiness === "pending" ||
+        (yield* worktreeRestore.pendingSetup({
+          projectId: implThread.projectId,
+          worktreePath: implCwd,
+        })) !== undefined
+      ) {
+        return {
+          ok: false,
+          retryable: false,
+          autoStopReason: "implementation_changed",
+          reason: "Implementation worktree setup is still pending.",
+        };
+      }
+    }
+  }
+
+  // On a shared project root, verify HEAD is still clean at the reviewed snapshot before sending
+  // an unattended revision so local user edits since the review snapshot are never touched.
+  if (params.expectedWorktreePath === null) {
+    const checkpoints = Option.getOrNull(
+      yield* Effect.serviceOption(CheckpointStore.CheckpointStore),
+    );
+    if (checkpoints === null || implCwd === null) {
+      return {
+        ok: false,
+        retryable: false,
+        autoStopReason: "implementation_changed",
+        reason: "Could not verify clean shared workspace before sending automatic revision.",
+      };
+    }
+    const cleanHead = yield* Effect.result(checkpoints.resolveCleanHead(implCwd));
+    if (Result.isFailure(cleanHead)) {
+      return { ok: false, retryable: true };
+    }
+    if (
+      cleanHead.success === null ||
+      (params.expectedSnapshotOid != null && cleanHead.success !== params.expectedSnapshotOid)
+    ) {
+      return {
+        ok: false,
+        retryable: false,
+        autoStopReason: "implementation_changed",
+        reason:
+          "Shared workspace changed since the reviewed snapshot; review and continue manually.",
+      };
+    }
+  }
+
+  return { ok: true, projectId: implThread.projectId };
+});
+
+export const sendStageReviewAutoRevisionMessage = Effect.fn(
+  "DiscussionImplementation.sendStageReviewAutoRevisionMessage",
+)(function* (params: {
+  readonly runId: string;
+  readonly discussionTitle: string;
+  readonly projectId: ProjectId;
+  readonly threadId: ThreadId;
+  readonly commandId: CommandId;
+  readonly messageId: MessageId;
+  readonly promptText: string;
+  readonly afterRunId: RunId;
+  readonly implementationRunId?: RunId | undefined;
+  readonly expectedProjectId: ProjectId;
+  readonly expectedRuntimeMode: RuntimeMode;
+  readonly expectedInteractionMode: ProviderInteractionMode;
+  readonly expectedWorktreePath: string | null;
+  readonly expectedWorkspaceRoot: string;
+  readonly expectedModelSelection: ModelSelection;
+  readonly expectedAuthSessionId?: AuthSessionId | undefined;
+}): Effect.fn.Return<DispatchStageReviewAutoRevisionResult> {
+  const threadsOption = yield* Effect.serviceOption(ThreadManagement.ThreadManagementService);
+  if (Option.isNone(threadsOption)) {
+    return {
+      ok: false,
+      retryable: false,
+      autoStopReason: "revision_dispatch_failed",
+      reason: "Thread management service is unavailable.",
+    };
+  }
+  const threads = threadsOption.value;
+  const environmentOption = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+  const environmentId = Option.isSome(environmentOption)
+    ? yield* environmentOption.value.getEnvironmentId
+    : null;
+
+  const messageContext = withDiscussionContextRecord({
+    context: undefined,
+    environmentId,
+    runId: params.runId,
+    discussionTitle: params.discussionTitle,
+  });
+
+  const sent = yield* Effect.result(
+    threads
+      .sendToThread({
+        projectId: params.projectId,
+        commandId: params.commandId,
+        threadId: params.threadId,
+        messageId: params.messageId,
+        text: params.promptText,
+        attachments: [],
+        ...(messageContext === undefined ? {} : { context: messageContext }),
+        mode: "auto",
+        outputSchema: DISCUSSION_STAGE_REPORT_OUTPUT_SCHEMA,
+        requireIdleAfterRun: {
+          afterRunId: params.afterRunId,
+          ...(params.implementationRunId === undefined
+            ? {}
+            : { implementationRunId: params.implementationRunId }),
+          expectedProjectId: params.expectedProjectId,
+          expectedRuntimeMode: params.expectedRuntimeMode,
+          expectedInteractionMode: params.expectedInteractionMode,
+          expectedWorktreePath: params.expectedWorktreePath,
+          expectedWorkspaceRoot: params.expectedWorkspaceRoot,
+          expectedModelSelection: params.expectedModelSelection,
+          ...(params.expectedAuthSessionId === undefined
+            ? {}
+            : { expectedAuthSessionId: params.expectedAuthSessionId }),
+        },
+        createdBy: "system",
+        creationSource: "server",
+      })
+      .pipe(
+        Effect.provideService(DispatchModeLimit, {
+          runtimeMode: params.expectedRuntimeMode,
+          interactionMode: params.expectedInteractionMode,
+        }),
+        Effect.provideService(SqlClient.SafeIntegers, false),
+      ),
+  );
+
+  if (Result.isSuccess(sent)) {
+    return { ok: true, runId: sent.success.run.id, alreadyExisted: false };
+  }
+
+  const failure = sent.failure;
+  if (
+    failure._tag === "ThreadManagementDurableRunProjectionError" ||
+    failure._tag === "OrchestratorRequireIdleReadError" ||
+    ((failure._tag === "ThreadManagementProjectionLoadError" ||
+      failure._tag === "OrchestratorProjectionError") &&
+      !isProjectionThreadNotFoundCause(failure.cause))
+  ) {
+    return { ok: false, retryable: true };
+  }
+  if (
+    failure._tag === "OrchestratorThreadAboveModeLimitError" ||
+    failure._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
+    (failure._tag === "OrchestratorRequireIdleMismatchError" &&
+      failure.authorizationChanged === true) ||
+    (failure._tag === "OrchestratorCommandPreviouslyRejectedError" &&
+      failure.detail.includes(REQUIRE_IDLE_AFTER_RUN_AUTH_MISMATCH_MARKER))
+  ) {
+    return {
+      ok: false,
+      retryable: false,
+      autoStopReason: "authorization_changed",
+      reason: failure.message,
+    };
+  }
+  if (
+    failure._tag === "OrchestratorRequireIdleMismatchError" ||
+    (failure._tag === "OrchestratorCommandPreviouslyRejectedError" &&
+      failure.detail.includes(REQUIRE_IDLE_AFTER_RUN_MISMATCH_MARKER)) ||
+    failure._tag === "ThreadManagementThreadArchivedError" ||
+    failure._tag === "ThreadManagementThreadNotFoundError" ||
+    failure._tag === "ThreadManagementProjectionLoadError" ||
+    failure._tag === "OrchestratorProjectionError"
+  ) {
+    return {
+      ok: false,
+      retryable: false,
+      autoStopReason: "implementation_changed",
+      reason: failure.message,
+    };
+  }
+
+  // Re-check whether the message actually landed before declaring failure so crash/projection
+  // races never misclassify an accepted dispatch as failed.
+  const verifyResult = yield* Effect.result(
+    threads
+      .getThreadRecords(params.threadId, ["runs", "messages"], { messageIds: [params.messageId] })
+      .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+  );
+  if (Result.isFailure(verifyResult)) {
+    if (isProjectionThreadNotFoundCause(verifyResult.failure)) {
+      return {
+        ok: false,
+        retryable: false,
+        autoStopReason: "implementation_changed",
+        reason: "Implementation thread no longer exists.",
+      };
+    }
+    return { ok: false, retryable: true };
+  }
+  const landedRun = resolveRunByMessageId(verifyResult.success, params.messageId);
+  if (landedRun !== undefined) {
+    return { ok: true, runId: landedRun.id, alreadyExisted: true };
+  }
+
+  return {
+    ok: false,
+    retryable: false,
+    autoStopReason: "revision_dispatch_failed",
+    reason: failure.message,
+  };
+});
+
+export function resolveConfirmedDiscussionImplementerMember(
+  links: ReadonlyArray<DiscussionImplementationLink>,
+  threadId: ThreadId,
+): number | undefined {
+  for (let index = links.length - 1; index >= 0; index -= 1) {
+    const link = links[index]!;
+    if (link.threadId !== threadId) continue;
+    if (link.member !== undefined) return link.member;
+    if (link.inheritedFrom?.member !== undefined) return link.inheritedFrom.member;
+  }
+  return undefined;
+}
+
 export const launchDiscussionImplementation = Effect.fn("DiscussionImplementation.launch")(
   function* (params: {
     readonly input: WorkflowStartDiscussionImplementationInput;
@@ -2115,19 +2633,25 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
     const recordLinkForThread = Effect.fnUntraced(function* (
       targetThreadId: ThreadId,
       inheritanceMode: DiscussionImplementationInheritanceMode,
-      preservedInheritedFrom?: DiscussionImplementationLink["inheritedFrom"],
+      preserved?: {
+        readonly inheritedFrom?: DiscussionImplementationLink["inheritedFrom"];
+        readonly member?: number | undefined;
+        readonly label?: string | undefined;
+      },
     ) {
       const linkedAt = DateTime.formatIso(yield* DateTime.now);
+      const effectiveMember = input.member ?? preserved?.member;
+      const effectiveLabel = input.label ?? preserved?.label;
       const inheritedFrom =
-        preservedInheritedFrom ??
-        (input.member !== undefined && inheritanceMode !== "fresh"
-          ? { member: input.member, mode: inheritanceMode }
+        preserved?.inheritedFrom ??
+        (effectiveMember !== undefined && inheritanceMode !== "fresh"
+          ? { member: effectiveMember, mode: inheritanceMode }
           : undefined);
       const link: DiscussionImplementationLink = {
         threadId: targetThreadId,
         turn: input.turn,
-        ...(input.label === undefined ? {} : { label: input.label }),
-        ...(input.member === undefined ? {} : { member: input.member }),
+        ...(effectiveLabel === undefined ? {} : { label: effectiveLabel }),
+        ...(effectiveMember === undefined ? {} : { member: effectiveMember }),
         ...(inheritedFrom === undefined ? {} : { inheritedFrom }),
         linkedAt,
       };
@@ -2162,7 +2686,11 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
         });
       }
       const targetRecords = yield* threads
-        .getThreadRecords(continueThreadId, ["runs", "contextTransfers", "contextHandoffs"])
+        .getThreadRecords(
+          continueThreadId,
+          ["runs", "messages", "contextTransfers", "contextHandoffs"],
+          { messageIds: [messageId] },
+        )
         .pipe(
           Effect.provideService(SqlClient.SafeIntegers, false),
           Effect.mapError(
@@ -2173,9 +2701,7 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
               }),
           ),
         );
-      const existingContinuedRun = targetRecords.runs.find(
-        (run) => run.userMessageId === messageId,
-      );
+      const existingContinuedRun = resolveRunByMessageId(targetRecords, messageId);
       let implementationRunId: RunId;
       if (existingContinuedRun !== undefined) {
         if (
@@ -2222,8 +2748,11 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
           );
         implementationRunId = sent.run.id;
       }
-      const existingLink = resolveDiscussionImplementations(decodedSteps).findLast(
-        (item) => item.threadId === continueThreadId,
+      const allLinks = resolveDiscussionImplementations(decodedSteps);
+      const existingLink = allLinks.findLast((item) => item.threadId === continueThreadId);
+      const preservedMember = resolveConfirmedDiscussionImplementerMember(
+        allLinks,
+        continueThreadId,
       );
       const inheritanceMode = inferInheritanceModeFromProjection(targetRecords);
       const preservedInheritedFrom =
@@ -2233,11 +2762,11 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
             ? { ...existingLink.inheritedFrom, mode: "portable_context" as const }
             : existingLink.inheritedFrom
           : undefined;
-      const linkError = yield* recordLinkForThread(
-        continueThreadId,
-        inheritanceMode,
-        preservedInheritedFrom,
-      );
+      const linkError = yield* recordLinkForThread(continueThreadId, inheritanceMode, {
+        inheritedFrom: preservedInheritedFrom,
+        member: preservedMember,
+        label: existingLink?.label,
+      });
       return {
         threadId: continueThreadId,
         inheritanceMode,
@@ -2264,7 +2793,11 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
         });
       }
       const existingRecords = yield* threads
-        .getThreadRecords(implThreadId, ["runs", "contextTransfers", "contextHandoffs"])
+        .getThreadRecords(
+          implThreadId,
+          ["runs", "messages", "contextTransfers", "contextHandoffs"],
+          { messageIds: [messageId] },
+        )
         .pipe(
           Effect.provideService(SqlClient.SafeIntegers, false),
           Effect.mapError(
@@ -2350,14 +2883,11 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
           );
         projection = resumed.projection;
       } else {
-        const matchedRun = existingRecords.runs.findLast((run) => run.userMessageId === messageId);
-        const latestRun = latestExecutedRun(existingRecords.runs);
+        const matchedRun = resolveRunByMessageId(existingRecords, messageId);
         const preparingRun =
           matchedRun?.status === "preparing" && matchedRun.workspacePreparation !== undefined
             ? matchedRun
-            : latestRun?.status === "preparing" && latestRun.workspacePreparation !== undefined
-              ? latestRun
-              : null;
+            : null;
         if (preparingRun !== null) {
           yield* launches
             .prepareRun({
@@ -2368,18 +2898,14 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
             .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
         } else if (workspaceStrategy.type === "worktree") {
           const retryableWorktreeRun =
-            latestRun !== null
-              ? (latestRun.status === "failed" || latestRun.status === "interrupted") &&
-                latestRun.startedAt === null &&
-                latestRun.workspacePreparation?.type === "worktree"
-                ? latestRun
-                : null
-              : (existingRecords.runs.findLast(
-                  (run) =>
-                    run.status === "cancelled" &&
-                    run.startedAt === null &&
-                    run.workspacePreparation?.type === "worktree",
-                ) ?? null);
+            matchedRun !== undefined &&
+            (matchedRun.status === "failed" ||
+              matchedRun.status === "interrupted" ||
+              matchedRun.status === "cancelled") &&
+            matchedRun.startedAt === null &&
+            matchedRun.workspacePreparation?.type === "worktree"
+              ? matchedRun
+              : null;
           if (retryableWorktreeRun !== null) {
             yield* launches
               .checkWorktreeBase({
@@ -2414,7 +2940,11 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
                 ),
               );
             projection = yield* threads
-              .getThreadRecords(implThreadId, ["runs", "contextTransfers", "contextHandoffs"])
+              .getThreadRecords(
+                implThreadId,
+                ["runs", "messages", "contextTransfers", "contextHandoffs"],
+                { messageIds: [messageId] },
+              )
               .pipe(
                 Effect.provideService(SqlClient.SafeIntegers, false),
                 Effect.mapError(
@@ -2429,9 +2959,7 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
         }
       }
       const inheritanceMode = inferInheritanceModeFromProjection(projection);
-      const implementationRunId =
-        projection.runs.findLast((run) => run.userMessageId === messageId)?.id ??
-        projection.runs.at(-1)?.id;
+      const implementationRunId = resolveRunByMessageId(projection, messageId)?.id;
       const linkError = yield* recordLink(inheritanceMode);
       return {
         threadId: implThreadId,
@@ -2534,6 +3062,12 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
         readonly id: RunId;
         readonly userMessageId?: MessageId | null | undefined;
       }>;
+      readonly messages?:
+        | ReadonlyArray<{
+            readonly id: MessageId;
+            readonly runId?: RunId | null | undefined;
+          }>
+        | undefined;
     } | null = null;
 
     if (input.inheritMemberMemory !== true) {
@@ -2646,8 +3180,9 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
     }
 
     const implementationRunId =
-      launchedProjection?.runs.findLast((run) => run.userMessageId === messageId)?.id ??
-      launchedProjection?.runs.at(-1)?.id;
+      launchedProjection === null
+        ? undefined
+        : resolveRunByMessageId(launchedProjection, messageId)?.id;
     const linkError = yield* recordLink(inheritanceMode);
     return {
       threadId: implThreadId,

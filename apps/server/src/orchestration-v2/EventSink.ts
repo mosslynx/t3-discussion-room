@@ -1,21 +1,28 @@
 import {
+  AuthSessionId,
   CommandId,
+  ModelSelection,
+  type OrchestrationV2AppThread,
+  OrchestrationV2AppThreadJson,
   type OrchestrationV2Run,
   OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
   OrchestrationV2StoredEvent,
+  type ProviderInteractionMode,
   ProviderThreadId,
   RunAttemptId,
   RunId,
+  type RuntimeMode,
   RuntimeRequestId,
   NodeId,
-  type ProjectId,
+  ProjectId,
   ProviderUserInputAnswers,
   ThreadId,
   ThreadTokenUsageSnapshot,
 } from "@t3tools/contracts";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as ProviderCommitBatch from "./ProviderCommitBatch.ts";
 import * as ThreadViewers from "./ThreadViewers.ts";
 import * as Context from "effect/Context";
@@ -34,6 +41,12 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
+import * as ServerConfig from "../config.ts";
+import * as AuthSessions from "../persistence/AuthSessions.ts";
+import {
+  stageRevisionSessionRefusal,
+  STAGE_REVISION_RUN_AUTH_PREFIX,
+} from "./StageRevisionAuthorization.ts";
 import { replayAndBufferProjectedLiveEvents } from "./LiveStreamBudget.ts";
 import type { UnsequencedProjectEvent } from "../persistence/OrchestrationEventStore.ts";
 import { projectStoredEventForWire } from "./WireProjection.ts";
@@ -99,6 +112,40 @@ type EffectCancellation = Omit<
   "threadId"
 >;
 
+const StageRevisionRunAuth = Schema.Struct({
+  authSessionId: AuthSessionId,
+  expectedProjectId: ProjectId,
+  expectedModelSelection: ModelSelection,
+});
+const stageRevisionRunAuthJson = Schema.fromJsonString(StageRevisionRunAuth);
+const decodeStageRevisionRunAuth = Schema.decodeUnknownOption(stageRevisionRunAuthJson);
+const encodeStageRevisionRunAuth = Schema.encodeEffect(stageRevisionRunAuthJson);
+const decodeBoundThread = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(OrchestrationV2AppThreadJson),
+);
+const runAuthKey = (runId: RunId) => STAGE_REVISION_RUN_AUTH_PREFIX + runId;
+
+export interface ExpectedRunBinding {
+  readonly expectedModelSelection?: ModelSelection;
+  readonly boundWorktreePath?: string | null;
+  readonly boundWorkspaceRoot?: string;
+  readonly expectedRuntimeMode?: RuntimeMode;
+  readonly expectedInteractionMode?: ProviderInteractionMode;
+}
+
+export type RunBindingDriftKind = "workspace" | "execution_mode" | "model" | "authorization";
+
+interface RunOwnership {
+  readonly threadId: ThreadId;
+  readonly runId: RunId;
+  readonly activeAttemptId: RunAttemptId;
+  readonly expectedStatus: OrchestrationV2Run["status"];
+}
+
+type RunBindingCheck =
+  | { readonly ok: true; readonly thread: OrchestrationV2AppThread }
+  | { readonly ok: false; readonly kind: RunBindingDriftKind | "stale" };
+
 export interface EventSinkV2Shape {
   /** Items that are not provider snapshots, such as a consumer's own control items, never batch. */
   readonly consumeProviderEvents: <A extends { readonly type: string }, E, R, E2, R2>(
@@ -150,26 +197,32 @@ export interface EventSinkV2Shape {
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
   }) => Effect.Effect<ReadonlyArray<OrchestrationV2StoredEvent>, EventSinkV2Error>;
-  readonly writeIfRunCurrent: (input: {
-    readonly guardPendingRequestCancellations?: boolean;
-    readonly commandId?: CommandId;
-    readonly threadId: ThreadId;
-    readonly runId: RunId;
-    readonly activeAttemptId: RunAttemptId;
-    readonly expectedStatus: OrchestrationV2Run["status"];
-    /** Also refuse while this run interrupt request is stored without its result. */
-    readonly unlessInterruptRequested?: {
-      readonly requestId: OrchestrationV2TurnItem["id"];
-      readonly resultId: OrchestrationV2TurnItem["id"];
-    };
-    readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
-    readonly effects?: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
-    readonly cancelUnsettledEffects?: EffectCancellation;
-    /** Like writeWithEffects' keepStoredContextUsage. */
-    readonly keepStoredContextUsage?: boolean;
-  }) => Effect.Effect<
+  readonly verifyRunBinding: (
+    input: RunOwnership & {
+      readonly expectedBinding: ExpectedRunBinding;
+    },
+  ) => Effect.Effect<RunBindingCheck, EventSinkWriteError>;
+  readonly writeIfRunCurrent: (
+    input: RunOwnership & {
+      readonly guardPendingRequestCancellations?: boolean;
+      readonly commandId?: CommandId;
+      /** Also refuse while this run interrupt request is stored without its result. */
+      readonly unlessInterruptRequested?: {
+        readonly requestId: OrchestrationV2TurnItem["id"];
+        readonly resultId: OrchestrationV2TurnItem["id"];
+      };
+      /** Also refuse if the live thread workspace or execution mode drifted from the run's binding. */
+      readonly expectedBinding?: ExpectedRunBinding;
+      readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
+      readonly effects?: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
+      readonly cancelUnsettledEffects?: EffectCancellation;
+      /** Like writeWithEffects' keepStoredContextUsage. */
+      readonly keepStoredContextUsage?: boolean;
+    },
+  ) => Effect.Effect<
     {
       readonly committed: boolean;
+      readonly bindingDrifted?: RunBindingDriftKind;
       readonly storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>;
     },
     EventSinkV2Error
@@ -233,6 +286,12 @@ export interface EventSinkV2Shape {
     readonly cancelUnsettledEffects?: EffectCancellation;
     /** Like writeWithEffects' updateDelegatedCompletionOnly, for this run's run.updated only. */
     readonly updateDelegatedCompletionOnlyRunId?: RunId;
+    /** Runs inside the commit transaction after receipt reservation; rejection commits a rejected receipt, error rolls back without a receipt. */
+    readonly beforeCommit?: Effect.Effect<
+      | { readonly ok: true; readonly stageRevisionAuth: typeof StageRevisionRunAuth.Type }
+      | { readonly ok: false; readonly rejectionError: string },
+      unknown
+    >;
   }) => Effect.Effect<
     {
       readonly receipt: CommandReceiptStore.CommandReceiptV2;
@@ -304,6 +363,8 @@ const layerBase: Layer.Layer<
   EventSinkV2,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    const authSessions = yield* Effect.serviceOption(AuthSessions.AuthSessionRepository);
+    const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
     const threadViewers = yield* ThreadViewers.ThreadViewers;
     const commandReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
     const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
@@ -586,6 +647,16 @@ const layerBase: Layer.Layer<
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
       Effect.fnUntraced(function* (storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>) {
         yield* projectionStore.applyStoredEvents(storedEvents);
+        for (const { event } of storedEvents) {
+          if (
+            (event.type === "run.updated" &&
+              event.payload.expectedRuntimeMode !== undefined &&
+              event.payload.completedAt !== null) ||
+            (event.type === "run-attempt.created" && event.payload.reason === "steering_restart")
+          ) {
+            yield* sql`DELETE FROM workflow_store WHERE key = ${runAuthKey(event.type === "run.updated" ? event.payload.id : event.payload.runId)}`;
+          }
+        }
         // Read lineage here, on the connection this transaction holds; see makeRunOutcomeRecorder.
         return yield* runOutcomes.prepare(storedEvents);
       });
@@ -843,6 +914,106 @@ const layerBase: Layer.Layer<
         ? Effect.succeed([])
         : effectOutbox.cancelUnsettled({ threadId, ...cancellation });
 
+    const ownsRun = Effect.fn("orchestrationV2.EventSink.ownsRun")(function* (input: RunOwnership) {
+      const rows = yield* sql`
+        SELECT 1 FROM orchestration_v2_projection_runs
+        WHERE run_id = ${input.runId} AND thread_id = ${input.threadId}
+          AND status = ${input.expectedStatus}
+          AND json_extract(payload_json, '$.activeAttemptId') = ${input.activeAttemptId}
+      `;
+      return rows.length !== 0;
+    });
+
+    // Called on the transaction that checked ownership, including the starting-to-running write.
+    const checkBinding = Effect.fn("orchestrationV2.EventSink.checkBinding")(function* (
+      input: RunOwnership,
+      binding: ExpectedRunBinding,
+    ) {
+      const rows = yield* sql<{
+        payload_json: string;
+        workspace_root: string | null;
+        project_id: string;
+        runtime_mode: string;
+        interaction_mode: string;
+      }>`
+        SELECT t.payload_json, p.workspace_root, t.project_id, t.runtime_mode, t.interaction_mode
+        FROM orchestration_v2_projection_threads t
+        LEFT JOIN projection_projects p ON p.project_id = t.project_id AND p.deleted_at IS NULL
+        WHERE t.thread_id = ${input.threadId} AND t.deleted_at IS NULL
+      `;
+      const row = rows[0];
+      if (row === undefined) return { ok: false, kind: "stale" } as const;
+      const thread = yield* decodeBoundThread(row.payload_json);
+      if (thread.deletedAt !== null) return { ok: false, kind: "stale" } as const;
+      if (
+        (binding.boundWorktreePath !== undefined &&
+          thread.worktreePath !== binding.boundWorktreePath) ||
+        (binding.boundWorkspaceRoot !== undefined &&
+          row.workspace_root !== binding.boundWorkspaceRoot)
+      )
+        return { ok: false, kind: "workspace" } as const;
+      if (
+        (binding.expectedRuntimeMode !== undefined &&
+          (thread.runtimeMode !== binding.expectedRuntimeMode ||
+            row.runtime_mode !== binding.expectedRuntimeMode)) ||
+        (binding.expectedInteractionMode !== undefined &&
+          (thread.interactionMode !== binding.expectedInteractionMode ||
+            row.interaction_mode !== binding.expectedInteractionMode))
+      )
+        return { ok: false, kind: "execution_mode" } as const;
+      if (
+        binding.expectedRuntimeMode !== undefined ||
+        binding.expectedInteractionMode !== undefined
+      ) {
+        const records = yield* sql<{ value_json: string }>`
+          SELECT value_json FROM workflow_store WHERE key = ${runAuthKey(input.runId)}
+        `;
+        const auth = Option.getOrUndefined(decodeStageRevisionRunAuth(records[0]?.value_json));
+        if (auth === undefined || Option.isNone(authSessions))
+          return { ok: false, kind: "authorization" } as const;
+        if (
+          thread.projectId !== auth.expectedProjectId ||
+          row.project_id !== auth.expectedProjectId ||
+          thread.archivedAt !== null ||
+          thread.settledOverride === "settled" ||
+          binding.boundWorktreePath === undefined ||
+          binding.boundWorkspaceRoot === undefined
+        ) {
+          return { ok: false, kind: "workspace" } as const;
+        }
+        if (
+          binding.expectedModelSelection === undefined ||
+          !modelSelectionsEqual(binding.expectedModelSelection, auth.expectedModelSelection) ||
+          !modelSelectionsEqual(thread.modelSelection, auth.expectedModelSelection)
+        )
+          return { ok: false, kind: "model" } as const;
+        const session = yield* authSessions.value.getById({ sessionId: auth.authSessionId });
+        if (
+          stageRevisionSessionRefusal(
+            Option.getOrUndefined(session),
+            yield* DateTime.now,
+            Option.getOrUndefined(serverConfig),
+          ) !== undefined
+        ) {
+          return { ok: false, kind: "authorization" } as const;
+        }
+      }
+      return { ok: true, thread } as const;
+    });
+
+    const verifyRunBinding: EventSinkV2Shape["verifyRunBinding"] = Effect.fn(
+      "orchestrationV2.EventSink.verifyRunBinding",
+    )(function* (input) {
+      return yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            if (!(yield* ownsRun(input))) return { ok: false, kind: "stale" } as const;
+            return yield* checkBinding(input, input.expectedBinding);
+          }),
+        )
+        .pipe(Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })));
+    });
+
     const writeIfRunCurrentEffect = Effect.fn("orchestrationV2.EventSink.writeIfRunCurrent")(
       function* (input: Parameters<EventSinkV2Shape["writeIfRunCurrent"]>[0]) {
         yield* Effect.annotateCurrentSpan({
@@ -855,24 +1026,7 @@ const layerBase: Layer.Layer<
         return yield* commitThenPublish(
           [input.threadId, ...projectedThreadIds(input.events)],
           Effect.gen(function* () {
-            const rows = yield* sql<{
-              readonly status: string;
-              readonly active_attempt_id: string | null;
-            }>`
-            SELECT
-              status,
-              json_extract(payload_json, '$.activeAttemptId') AS active_attempt_id
-            FROM orchestration_v2_projection_runs
-            WHERE run_id = ${input.runId}
-              AND thread_id = ${input.threadId}
-            LIMIT 1
-          `;
-            const current = rows[0];
-            if (
-              current === undefined ||
-              current.status !== input.expectedStatus ||
-              current.active_attempt_id !== input.activeAttemptId
-            ) {
+            if (!(yield* ownsRun(input))) {
               return {
                 committed: false as const,
                 storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
@@ -892,6 +1046,16 @@ const layerBase: Layer.Layer<
               if (pending[0]?.pending === 1) {
                 return {
                   committed: false as const,
+                  storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
+                };
+              }
+            }
+            if (input.expectedBinding !== undefined) {
+              const check = yield* checkBinding(input, input.expectedBinding);
+              if (!check.ok) {
+                return {
+                  committed: false as const,
+                  ...(check.kind === "stale" ? {} : { bindingDrifted: check.kind }),
                   storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
                 };
               }
@@ -1154,6 +1318,38 @@ const layerBase: Layer.Layer<
                 };
               }
             }
+          }
+
+          if (input.beforeCommit !== undefined) {
+            const check = yield* input.beforeCommit;
+            if (!check.ok) {
+              const receipt: CommandReceiptStore.CommandReceiptV2 = {
+                commandId: input.commandId,
+                threadId: input.threadId,
+                commandType: input.commandType,
+                acceptedAt: input.acceptedAt,
+                resultSequence: yield* eventStore.latestSequence({ threadId: input.threadId }),
+                status: "rejected",
+                error: check.rejectionError,
+              };
+              yield* commandReceipts.upsert(receipt);
+              return {
+                receipt,
+                storedEvents: [],
+                committed: false as const,
+                cancelledEffectIds: [],
+              };
+            }
+            const created = input.events.find((event) => event.type === "run.created");
+            if (created === undefined || created.payload.expectedRuntimeMode === undefined) {
+              return yield* Effect.die(
+                new Error("Automatic stage revision requires a new bound run."),
+              );
+            }
+            yield* sql`
+              INSERT INTO workflow_store (key, value_json, updated_at)
+              VALUES (${runAuthKey(created.payload.id)}, ${yield* encodeStageRevisionRunAuth(check.stageRevisionAuth)}, ${DateTime.formatIso(input.acceptedAt)})
+            `;
           }
 
           const runId = input.updateDelegatedCompletionOnlyRunId;
@@ -1559,6 +1755,7 @@ const layerBase: Layer.Layer<
               }),
           ),
         ),
+      verifyRunBinding,
       writeIfRunCurrent: (input) =>
         writeIfRunCurrentEffect(input).pipe(
           Effect.mapError(

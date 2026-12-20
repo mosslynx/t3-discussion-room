@@ -20,7 +20,12 @@ import {
   type WorkflowStep,
   type WorkflowRunDetail,
 } from "@t3tools/contracts";
-import { formatDiscussionStageReviewReason } from "@t3tools/client-runtime/discussion";
+import {
+  appendMissingStageVerdictBlockers,
+  deriveDiscussionStageReviewDisplay,
+  formatDiscussionStageReviewReason,
+  formatDiscussionStageReviewSkippedScreenshots,
+} from "@t3tools/client-runtime/discussion";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { part, plural, T, useGT, useMessages } from "gt-react";
@@ -445,6 +450,7 @@ function DiscussionStageHandoffCard({
   readonly onExpandImage: (preview: ExpandedImagePreview) => void;
 }) {
   const gt = useGT();
+  const m = useMessages();
   const reviewTarget = message.reviewTarget;
   if (!reviewTarget?.stageReviewId) return null;
   const report = reviewTarget.report;
@@ -457,6 +463,7 @@ function DiscussionStageHandoffCard({
     (attachment): attachment is Extract<ChatAttachment, { readonly type: "image" }> =>
       attachment.type === "image",
   );
+  const skippedOutsideRootScreenshots = reviewTarget.skippedOutsideRootScreenshotCount ?? 0;
   const reportStatusBadge =
     report?.status === "ready_for_review"
       ? { label: gt`Ready for review`, variant: "success" as const }
@@ -626,6 +633,18 @@ function DiscussionStageHandoffCard({
             </div>
           </div>
         ) : null}
+
+        {skippedOutsideRootScreenshots > 0 ? (
+          <p
+            data-discussion-stage-skipped-screenshots={skippedOutsideRootScreenshots}
+            className="flex items-start gap-1.5 rounded-lg border border-warning/35 bg-warning/8 px-2.5 py-1.5 text-2xs leading-relaxed text-warning"
+          >
+            <AlertTriangleIcon className="mt-0.5 size-3 shrink-0" aria-hidden />
+            <span>
+              {formatDiscussionStageReviewSkippedScreenshots(skippedOutsideRootScreenshots, m)}
+            </span>
+          </p>
+        ) : null}
       </div>
 
       <div className="flex items-center justify-between gap-2 border-t border-border/40 bg-muted/15 px-3.5 py-1.5 text-2xs text-muted-foreground">
@@ -660,45 +679,53 @@ function DiscussionStageReviewConfirmationBar({
   readonly onAccept?: ((review: DiscussionStageReviewRecord) => void) | undefined;
   readonly onCancel?: ((review: DiscussionStageReviewRecord) => void) | undefined;
 }) {
-  const gt = useGT();
   const m = useMessages();
   if (stageReview.status === "awaiting_confirmation") {
+    const display = deriveDiscussionStageReviewDisplay({
+      record: stageReview,
+      hasSummary,
+      resolve: m,
+    });
+    const isWarning = display.tone === "warning";
     return (
       <div
         data-discussion-stage-review-confirmation={stageReview.reviewId}
         className={cn(
           "flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 shadow-xs",
-          stageReview.stale ? "border-warning/45 bg-warning/8" : "border-border/75 bg-card/90",
+          isWarning ? "border-warning/45 bg-warning/8" : "border-border/75 bg-card/90",
         )}
       >
         <div className="flex min-w-0 flex-1 items-start gap-2.5">
-          {stageReview.stale ? (
+          {isWarning ? (
             <AlertTriangleIcon className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden />
           ) : (
             <CheckCircle2Icon className="mt-0.5 size-4 shrink-0 text-success" aria-hidden />
           )}
-          <div className="min-w-0 space-y-0.5">
-            <p className="text-xs font-medium text-foreground">
-              {gt`Stage review complete · ${{ stage: stageReview.stage }}`}
-            </p>
-            <p className="text-2xs leading-relaxed text-muted-foreground">
-              {stageReview.stale ? (
-                <T>
-                  New turns ran on the implementation thread after this snapshot was frozen. Check
-                  the latest changes before sending revisions.
-                </T>
-              ) : hasSummary ? (
-                <T>
-                  Review the summary above, then edit and send revisions back to implementation or
-                  accept this stage.
-                </T>
-              ) : (
-                <T>
-                  Review the replies above, then edit and send revisions back to implementation or
-                  accept this stage.
-                </T>
-              )}
-            </p>
+          <div className="min-w-0 space-y-1">
+            <p className="text-xs font-medium text-foreground">{display.title}</p>
+            {display.description ? (
+              <p className="text-2xs leading-relaxed text-muted-foreground">
+                {display.description}
+              </p>
+            ) : null}
+            {display.verdictBlockers.length > 0 ? (
+              <ul
+                data-discussion-stage-review-blockers={display.verdictBlockers.length}
+                className="space-y-0.5 pt-0.5 text-2xs leading-relaxed text-foreground/90"
+              >
+                {toKeyedStageReportLines("verdictBlockers", display.verdictBlockers).map(
+                  (entry) => (
+                    <li key={entry.key} className="flex items-start gap-1.5">
+                      <span
+                        className="mt-1.5 size-1 shrink-0 rounded-full bg-warning"
+                        aria-hidden
+                      />
+                      <span className="min-w-0 wrap-anywhere">{entry.text}</span>
+                    </li>
+                  ),
+                )}
+              </ul>
+            ) : null}
           </div>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-1.5">
@@ -707,7 +734,16 @@ function DiscussionStageReviewConfirmationBar({
               size="xs"
               variant="default"
               disabled={busy}
-              onClick={() => onEditRevisions(stageReview, revisionDraftMarkdown)}
+              onClick={() =>
+                onEditRevisions(
+                  stageReview,
+                  appendMissingStageVerdictBlockers(
+                    revisionDraftMarkdown,
+                    stageReview.verdict?.blockers,
+                    m,
+                  ),
+                )
+              }
             >
               <PlayIcon aria-hidden />
               <T>Edit & send revisions…</T>
@@ -731,7 +767,7 @@ function DiscussionStageReviewConfirmationBar({
               disabled={busy}
               onClick={() => onCancel(stageReview)}
             >
-              <T>End handoff</T>
+              {display.stopActionLabel}
             </Button>
           ) : null}
         </div>
@@ -739,6 +775,9 @@ function DiscussionStageReviewConfirmationBar({
     );
   }
   if (stageReview.status === "completed") {
+    const autoContinued =
+      stageReview.resolution === "continued" &&
+      stageReview.continuedByIdempotencyKey?.startsWith("auto-revise:") === true;
     return (
       <div
         data-discussion-stage-review-settled={stageReview.reviewId}
@@ -746,7 +785,9 @@ function DiscussionStageReviewConfirmationBar({
       >
         <CheckIcon className="size-3.5 shrink-0 text-success" aria-hidden />
         <span>
-          {stageReview.resolution === "continued" ? (
+          {autoContinued ? (
+            <T>Automatically sent blockers back for revision.</T>
+          ) : stageReview.resolution === "continued" ? (
             <T>Revisions sent back to implementation.</T>
           ) : (
             <T>Stage result accepted.</T>

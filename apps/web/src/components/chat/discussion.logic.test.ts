@@ -26,6 +26,7 @@ import {
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 import { formatInlineContextReference } from "@t3tools/client-runtime/composer-editor/inline-context-references";
+import { appendMissingStageVerdictBlockers } from "@t3tools/client-runtime/discussion";
 import { deriveProviderInstanceEntries } from "../../providerInstances";
 import {
   DISCUSSION_NEW_PARAM,
@@ -4270,5 +4271,62 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
         liveRunIds: new Set(["run-live"]),
       }),
     ).toBe("run-live");
+
+    // P2-13: long summaries MUST retain every structured blocker in Web revision drafts —
+    // including blockers that originally appeared near the tail of the prose before truncation.
+    const longSummary = "B".repeat(6_500);
+    const enriched = appendMissingStageVerdictBlockers(longSummary, [
+      "Prevent worktree drift during async launch",
+      "Guard empty fallback",
+    ]);
+    const webBrief = formatDiscussionImplementationInitialBrief({
+      mode: "continue",
+      defaultNewInstruction: "Implement.",
+      defaultContinueInstruction: "Revise.",
+      summaryMarkdown: enriched,
+      includeSummaryInContinue: true,
+    });
+    expect(webBrief.includesSummary).toBe(true);
+    expect(webBrief.brief).toContain("Prevent worktree drift during async launch");
+    expect(webBrief.brief).toContain("Guard empty fallback");
+
+    const tailOnlySummary = `${"B".repeat(6_500)} Fix crash`;
+    const tailOnlyBrief = formatDiscussionImplementationInitialBrief({
+      mode: "continue",
+      defaultNewInstruction: "Implement.",
+      defaultContinueInstruction: "Revise.",
+      summaryMarkdown: appendMissingStageVerdictBlockers(tailOnlySummary, ["Fix crash"]),
+      includeSummaryInContinue: true,
+    });
+    expect(tailOnlyBrief.brief).toContain("Fix crash");
+
+    const boundarySummary = `${"B".repeat(5_980)} Fix crash`;
+    const boundaryBrief = formatDiscussionImplementationInitialBrief({
+      mode: "continue",
+      defaultNewInstruction: "Implement.",
+      defaultContinueInstruction: "Revise.",
+      summaryMarkdown: appendMissingStageVerdictBlockers(boundarySummary, [
+        "Fix crash",
+        "Add missing regression guard",
+      ]),
+      includeSummaryInContinue: true,
+    });
+    expect(boundaryBrief.brief).toContain("Fix crash");
+    expect(boundaryBrief.brief).toContain("Add missing regression guard");
+
+    // R4 P2-2: 20 valid max-length (400-char) blockers MUST all remain represented within 6,000 chars,
+    // and whitespace-padded summaries with empty blockers MUST never exceed MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS.
+    const twentyBlockers = Array.from(
+      { length: 20 },
+      (_, idx) => `B${String(idx + 1).padStart(2, "0")}: ${"x".repeat(390)}`,
+    );
+    const twentyResult = appendMissingStageVerdictBlockers("Short prose.", twentyBlockers);
+    expect(twentyResult).not.toBeNull();
+    expect(twentyResult!.length).toBeLessThanOrEqual(6_000);
+    for (let idx = 1; idx <= 20; idx += 1) {
+      expect(twentyResult).toContain(`B${String(idx).padStart(2, "0")}:`);
+    }
+    const paddedEmpty = appendMissingStageVerdictBlockers(`  ${"P".repeat(6_000)}  `, []);
+    expect(paddedEmpty!.length).toBeLessThanOrEqual(6_000);
   });
 });

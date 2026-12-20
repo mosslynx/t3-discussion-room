@@ -1,3 +1,7 @@
+import {
+  deriveDiscussionStageReviewDisplay,
+  isDiscussionStageReviewActive,
+} from "@t3tools/client-runtime/discussion";
 import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/models";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
@@ -14,7 +18,10 @@ import * as Dialog from "../../components/ui/Dialog";
 import { useBarOverlap } from "../../components/ui/useBarInset";
 import { useEnvironmentScope } from "../../state/session";
 import type { VerifiedDiscussionImplementationSource } from "./discussionHelpers";
-import { reopenAndStageDiscussionReview } from "./discussionImplementationActions";
+import {
+  cancelDiscussionStageReview,
+  reopenAndStageDiscussionReview,
+} from "./discussionImplementationActions";
 import { openSourceDiscussionRoute } from "./discussionState";
 
 export interface DiscussionSourceThreadStripProps {
@@ -30,16 +37,71 @@ export function DiscussionSourceThreadStrip(props: DiscussionSourceThreadStripPr
   const navigation = useNavigation();
   const barOverlap = useBarOverlap();
   const [staging, setStaging] = useState(false);
+  const [cancellingStageReview, setCancellingStageReview] = useState(false);
 
   const canOperate = useEnvironmentScope(props.source.environmentId, AuthOrchestrationOperateScope);
   const discussionEnded = props.source.discussionEnded;
   const canStageOrReopen = !discussionEnded || props.source.canReopen;
   const displayTitle = props.source.title.trim() || gt`Discussion`;
   const isRunning = props.isBusy || threadRuntimeIsActive(props.thread.runtime);
+  const activeStageReview =
+    props.source.stageReview && isDiscussionStageReviewActive(props.source.stageReview)
+      ? props.source.stageReview
+      : null;
+  const latestRunId = props.thread.latestRun?.runId ?? null;
+  const failedStageReview =
+    !activeStageReview &&
+    !isRunning &&
+    props.source.stageReview?.status === "failed" &&
+    (props.source.stageReview.implementationRunId === undefined ||
+      latestRunId === null ||
+      latestRunId === props.source.stageReview.implementationRunId ||
+      latestRunId === props.source.stageReview.settledRunId)
+      ? props.source.stageReview
+      : null;
+  const activeStageReviewDisplay = activeStageReview
+    ? deriveDiscussionStageReviewDisplay({
+        record: activeStageReview,
+        progress: props.source.stageReviewProgress,
+        resolve: m,
+      })
+    : null;
+  const failedStageReviewDisplay = failedStageReview
+    ? deriveDiscussionStageReviewDisplay({
+        record: failedStageReview,
+        resolve: m,
+      })
+    : null;
 
   const handleOpenDiscussion = () => {
     void Haptics.selectionAsync();
     openSourceDiscussionRoute(navigation, props.source.environmentId, props.source.runId);
+  };
+
+  const handleOpenStageReview = () => {
+    void Haptics.selectionAsync();
+    openSourceDiscussionRoute(navigation, props.source.environmentId, props.source.runId, {
+      focusPublic: true,
+      ...(activeStageReview?.reviewTurn !== undefined
+        ? { reviewTurn: activeStageReview.reviewTurn }
+        : {}),
+    });
+  };
+
+  const handleCancelStageReview = async () => {
+    if (!activeStageReview || cancellingStageReview) return;
+    void Haptics.selectionAsync();
+    setCancellingStageReview(true);
+    const result = await cancelDiscussionStageReview({
+      environmentId: props.source.environmentId,
+      runId: props.source.runId,
+      reviewId: activeStageReview.reviewId,
+      resolve: m,
+    });
+    setCancellingStageReview(false);
+    if (!result.ok) {
+      Dialog.alert(gt`Could not cancel stage review`, result.error);
+    }
   };
 
   const handleReviewPress = async () => {
@@ -69,29 +131,80 @@ export function DiscussionSourceThreadStrip(props: DiscussionSourceThreadStripPr
     openSourceDiscussionRoute(navigation, props.source.environmentId, props.source.runId);
   };
 
+  const stripDisplay = activeStageReviewDisplay ?? failedStageReviewDisplay;
+  const stripSummaryText =
+    activeStageReviewDisplay?.title ??
+    failedStageReviewDisplay?.description ??
+    failedStageReviewDisplay?.title ??
+    displayTitle;
+
   return (
     <View
       style={barOverlap > 0 ? { marginTop: barOverlap } : undefined}
-      className="h-8 flex-row items-center justify-between gap-2 border-b border-border-subtle bg-subtle/40 px-3.5"
+      className={`min-h-8 flex-row items-center justify-between gap-2 border-b px-3.5 py-1 ${
+        stripDisplay?.tone === "warning"
+          ? "border-warning-border bg-warning/60"
+          : "border-border-subtle bg-subtle/40"
+      }`}
     >
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={gt`Open source discussion: ${{ title: displayTitle }}`}
         hitSlop={6}
-        onPress={handleOpenDiscussion}
+        onPress={activeStageReview ? handleOpenStageReview : handleOpenDiscussion}
         className="min-w-0 flex-1 flex-row items-center gap-1.5 active:opacity-70"
       >
         <SymbolView
-          name="bubble.left.and.bubble.right"
+          name={
+            stripDisplay?.tone === "warning"
+              ? "exclamationmark.triangle"
+              : "bubble.left.and.bubble.right"
+          }
           size={13}
-          tintColorClassName="accent-primary"
+          tintColorClassName={
+            stripDisplay?.tone === "warning" ? "accent-warning-foreground" : "accent-primary"
+          }
         />
-        <Text numberOfLines={1} className="min-w-0 shrink font-t3-medium text-xs text-foreground">
-          {displayTitle}
+        <Text
+          numberOfLines={failedStageReviewDisplay ? 2 : 1}
+          className={`min-w-0 shrink font-t3-medium text-xs ${
+            stripDisplay?.tone === "warning" ? "text-warning-foreground" : "text-foreground"
+          }`}
+        >
+          {stripSummaryText}
         </Text>
       </Pressable>
 
-      {canOperate && canStageOrReopen ? (
+      {activeStageReview && activeStageReviewDisplay ? (
+        <View className="flex-row items-center gap-1.5">
+          {activeStageReview.status === "awaiting_confirmation" ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={gt`View review`}
+              hitSlop={6}
+              onPress={handleOpenStageReview}
+              className="h-6 shrink-0 flex-row items-center justify-center rounded-full bg-primary px-2.5 py-0 active:opacity-75"
+            >
+              <Text className="font-t3-semibold text-2xs leading-none text-primary-foreground">
+                {gt`View review`}
+              </Text>
+            </Pressable>
+          ) : canOperate ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={activeStageReviewDisplay.stopActionLabel}
+              disabled={cancellingStageReview}
+              hitSlop={6}
+              onPress={() => void handleCancelStageReview()}
+              className="h-6 shrink-0 flex-row items-center justify-center rounded-full border border-border bg-card px-2.5 py-0 active:opacity-75"
+            >
+              <Text className="font-t3-medium text-2xs leading-none text-foreground-secondary">
+                {activeStageReviewDisplay.stopActionLabel}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : canOperate && canStageOrReopen ? (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={discussionEnded ? gt`Reopen and review` : gt`Review in discussion`}

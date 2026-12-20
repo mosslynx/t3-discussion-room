@@ -1,6 +1,7 @@
 import { useOwnerWindow } from "../../lib/ownerWindow";
 import { T, msg, useGT, useMessages } from "gt-react";
 import {
+  deriveDiscussionStageReviewDisplay,
   discussionDisplayTitle,
   discussionRunProjectId,
   discussionTimeline,
@@ -229,6 +230,7 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
       ? resolveDiscussionStageReviewForThread(
           resolvedDiscussionBackLink.detail.steps,
           discussionBackLink.thread.id,
+          discussionBackLink.thread.latestRun?.runId,
         )
       : null;
   const threadStageReviewMemberCount =
@@ -570,20 +572,28 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
     ) {
       const canReviewNow = !discussionIsEnded || canUpdateSourceDiscussion;
       const stageStatus = threadStageReview?.status ?? null;
+      const latestRunId = discussionBackLink.thread.latestRun?.runId ?? null;
       const showFailedStageReview =
         stageStatus === "failed" &&
         !discussionBackLink.isWorking &&
         (threadStageReview?.implementationRunId === undefined ||
-          discussionBackLink.thread.latestRun?.runId === threadStageReview.implementationRunId);
+          latestRunId === null ||
+          latestRunId === threadStageReview.implementationRunId ||
+          (threadStageReview.settledRunId !== undefined &&
+            latestRunId === threadStageReview.settledRunId));
 
       if (threadStageReview && stageStatus === "armed") {
+        const display = deriveDiscussionStageReviewDisplay({
+          record: threadStageReview,
+          resolve: messages,
+        });
         items.push({
           id: `discussion-source:${resolvedDiscussionBackLink.environmentId}:${resolvedDiscussionBackLink.runId}:${discussionBackLink.thread.id}`,
           variant: "info",
           group: "attention",
           icon: <MessagesSquareIcon />,
-          title: gt`Auto-review armed · ${{ stage: threadStageReview.stage }}`,
-          description: gt`Will send a frozen snapshot to ${{ title: sourceDiscussionTitle }} when this run finishes.`,
+          title: display.title,
+          description: sourceDiscussionTitle,
           actions: (
             <>
               {canUpdateSourceDiscussion ? (
@@ -593,7 +603,7 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
                   disabled={cancellingStageReview}
                   onClick={() => void handleCancelStageReviewStable()}
                 >
-                  <T>Cancel auto-review</T>
+                  {display.stopActionLabel}
                 </Button>
               ) : null}
               <Button
@@ -607,18 +617,17 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
           ),
         });
       } else if (threadStageReview && stageStatus === "reviewing") {
-        const progressLabel =
-          threadStageReviewProgress && threadStageReviewProgress.total > 0
-            ? gt`Discussion reviewing · ${{ stage: threadStageReview.stage }} (${{
-                replied: threadStageReviewProgress.replied,
-              }}/${{ total: threadStageReviewProgress.total }})`
-            : gt`Discussion reviewing · ${{ stage: threadStageReview.stage }}`;
+        const display = deriveDiscussionStageReviewDisplay({
+          record: threadStageReview,
+          progress: threadStageReviewProgress,
+          resolve: messages,
+        });
         items.push({
           id: `discussion-source:${resolvedDiscussionBackLink.environmentId}:${resolvedDiscussionBackLink.runId}:${discussionBackLink.thread.id}`,
           variant: "info",
           group: "attention",
           icon: <MessagesSquareIcon />,
-          title: progressLabel,
+          title: display.title,
           description: sourceDiscussionTitle,
           actions: (
             <>
@@ -636,22 +645,24 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
                   disabled={cancellingStageReview}
                   onClick={() => void handleCancelStageReviewStable()}
                 >
-                  <T>Cancel</T>
+                  {display.stopActionLabel}
                 </Button>
               ) : null}
             </>
           ),
         });
       } else if (threadStageReview && stageStatus === "awaiting_confirmation") {
+        const display = deriveDiscussionStageReviewDisplay({
+          record: threadStageReview,
+          resolve: messages,
+        });
         items.push({
           id: `discussion-source:${resolvedDiscussionBackLink.environmentId}:${resolvedDiscussionBackLink.runId}:${discussionBackLink.thread.id}`,
-          variant: threadStageReview.stale ? "warning" : "default",
+          variant: display.tone === "warning" ? "warning" : "default",
           group: "attention",
-          icon: threadStageReview.stale ? <AlertTriangleIcon /> : <MessagesSquareIcon />,
-          title: gt`Stage review ready · ${{ stage: threadStageReview.stage }}`,
-          description: threadStageReview.stale
-            ? gt`New turns ran after this review snapshot was captured · ${{ title: sourceDiscussionTitle }}`
-            : sourceDiscussionTitle,
+          icon: display.tone === "warning" ? <AlertTriangleIcon /> : <MessagesSquareIcon />,
+          title: display.title,
+          description: display.description ?? sourceDiscussionTitle,
           actions: (
             <Button
               size="xs"

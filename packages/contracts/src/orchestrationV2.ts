@@ -14,6 +14,7 @@ import {
   AgentFeedbackTrace,
 } from "./agentFeedback.ts";
 import {
+  AuthSessionId,
   GitRefName,
   CheckpointId,
   CheckpointRef,
@@ -991,6 +992,14 @@ export const OrchestrationV2Run = Schema.Struct({
   ),
   delegatedCompletion: Schema.optional(OrchestrationV2DelegatedCompletionCohort),
   workspacePreparation: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
+  /** Worktree path bound when this run was released to execute (null for shared project root). */
+  boundWorktreePath: Schema.optional(Schema.NullOr(Schema.String)),
+  /** Project workspace root bound when this run was released to execute. */
+  boundWorkspaceRoot: Schema.optional(Schema.String),
+  /** Runtime mode bound at command acceptance that must still hold when the turn starts. */
+  expectedRuntimeMode: Schema.optional(RuntimeMode),
+  /** Interaction mode bound at command acceptance that must still hold when the turn starts. */
+  expectedInteractionMode: Schema.optional(ProviderInteractionMode),
   /** Starts a new provider conversation; earlier runs stay visible but never reach the provider. */
   freshContext: Schema.optional(Schema.Boolean),
   /** The JSON Schema of the result this run was asked to return as data. */
@@ -3907,6 +3916,19 @@ export const OrchestrationV2Command = Schema.Union([
     usageLimitRecoveryRequestId: Schema.optional(CommandId),
     deliveryIntent: Schema.optional(Schema.Literals(["auto", "steer", "restart"])),
     explicitQueue: Schema.optional(Schema.Literal(true)),
+    requireIdleAfterRun: Schema.optional(
+      Schema.Struct({
+        afterRunId: RunId,
+        implementationRunId: Schema.optional(RunId),
+        expectedProjectId: ProjectId,
+        expectedRuntimeMode: RuntimeMode,
+        expectedInteractionMode: ProviderInteractionMode,
+        expectedWorktreePath: Schema.NullOr(Schema.String),
+        expectedWorkspaceRoot: Schema.optional(Schema.String),
+        expectedModelSelection: ModelSelection,
+        expectedAuthSessionId: Schema.optional(AuthSessionId),
+      }),
+    ),
     delegatedCompletion: Schema.optional(
       Schema.Struct({
         parentRunId: RunId,
