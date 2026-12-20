@@ -27,6 +27,7 @@ import type { MenuAction } from "@react-native-menu/menu";
 import * as Haptics from "expo-haptics";
 import { Image } from "expo-image";
 import { part, plural, T, useGT } from "gt-react-native";
+import { useState } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 
 import { ProviderIcon } from "../../components/ProviderIcon";
@@ -34,11 +35,16 @@ import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Chip } from "../../components/ui/Chip";
+import {
+  FilePreviewModal,
+  type FilePreviewItem,
+  type FilePreviewSource,
+} from "../../components/ui/FilePreviewModal";
 import { Menu } from "../../components/ui/Menu";
 import { assetImageSource } from "../../lib/assetImageSource";
 import { cn } from "../../lib/cn";
 import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
-import { tryOpenExternalUrl, tryOpenWebLink } from "../../lib/openExternalUrl";
+import { tryOpenWebLink } from "../../lib/openExternalUrl";
 import { SelectableMarkdownText } from "../../native/SelectableMarkdownText";
 import { useAssetUrl } from "../../state/assets";
 import { useMarkdownPreviewStyles } from "../files/FileMarkdownPreview";
@@ -127,16 +133,19 @@ function RoundMemberStatusGlyph(props: {
 function StageReviewScreenshotThumbnail(props: {
   readonly environmentId: EnvironmentId;
   readonly attachment: ChatAttachment;
+  readonly onPreview: () => void;
 }) {
   const resource = { _tag: "attachment", attachmentId: props.attachment.id } as const;
   const url = useAssetUrl(props.environmentId, resource);
   return (
     <Pressable
-      accessibilityRole="link"
+      accessibilityRole="button"
       accessibilityLabel={props.attachment.name}
       disabled={!url}
       onPress={() => {
-        if (url) void tryOpenExternalUrl(url);
+        if (!url) return;
+        void Haptics.selectionAsync();
+        props.onPreview();
       }}
       className="gap-1 overflow-hidden rounded-xl border border-border-subtle bg-screen p-1 active:opacity-75"
     >
@@ -156,6 +165,59 @@ function StageReviewScreenshotThumbnail(props: {
         {props.attachment.name}
       </Text>
     </Pressable>
+  );
+}
+
+function StageReviewScreenshotGallery(props: {
+  readonly environmentId: EnvironmentId;
+  readonly attachments: ReadonlyArray<ChatAttachment>;
+}) {
+  const [previewSource, setPreviewSource] = useState<FilePreviewSource | null>(null);
+  if (props.attachments.length === 0) return null;
+
+  const buildPreviewItem = (attachment: ChatAttachment): FilePreviewItem => {
+    const resource = { _tag: "attachment", attachmentId: attachment.id } as const;
+    return {
+      kind: "image",
+      environmentId: props.environmentId,
+      resource,
+      name: attachment.name,
+      mimeType: attachment.mimeType,
+      actionsSource: {
+        environmentId: props.environmentId,
+        resource,
+        name: attachment.name,
+        mimeType: attachment.mimeType,
+      },
+    };
+  };
+
+  const gallery = props.attachments.map(buildPreviewItem);
+
+  return (
+    <>
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerClassName="flex-row items-start gap-2 pt-0.5"
+      >
+        {props.attachments.map((attachment, index) => (
+          <StageReviewScreenshotThumbnail
+            key={attachment.id}
+            environmentId={props.environmentId}
+            attachment={attachment}
+            onPreview={() => {
+              const selected = gallery[index];
+              if (!selected) return;
+              setPreviewSource({ ...selected, gallery });
+            }}
+          />
+        ))}
+      </ScrollView>
+      {previewSource ? (
+        <FilePreviewModal source={previewSource} onRequestClose={() => setPreviewSource(null)} />
+      ) : null}
+    </>
   );
 }
 
@@ -415,27 +477,12 @@ export function DiscussionTurnPromptRow(props: DiscussionTurnPromptRowProps) {
               onLinkPress={handlePromptLinkPress}
             />
           )}
-          {(() => {
-            const imageAttachments = (message.materials?.attachments ?? []).filter(
+          <StageReviewScreenshotGallery
+            environmentId={props.environmentId}
+            attachments={(message.materials?.attachments ?? []).filter(
               (attachment) => attachment.type === "image",
-            );
-            if (imageAttachments.length === 0) return null;
-            return (
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerClassName="flex-row items-start gap-2 pt-0.5"
-              >
-                {imageAttachments.map((attachment) => (
-                  <StageReviewScreenshotThumbnail
-                    key={attachment.id}
-                    environmentId={props.environmentId}
-                    attachment={attachment}
-                  />
-                ))}
-              </ScrollView>
-            );
-          })()}
+            )}
+          />
           <Text className="text-3xs text-foreground-tertiary">
             {message.reviewTarget.frozenTargetOid != null ? (
               <T>Untrusted implementation report · Frozen snapshot</T>

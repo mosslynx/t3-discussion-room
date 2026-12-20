@@ -3767,22 +3767,34 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                     : "border-border-subtle bg-grouped-card"
                 }`}
               >
-                <View className="gap-0.5">
-                  <Text
-                    numberOfLines={1}
-                    className={`min-w-0 flex-1 font-t3-semibold text-xs ${
-                      activeStageReview.status === "awaiting_confirmation" &&
-                      activeStageReview.stale
-                        ? "text-warning-foreground"
-                        : "text-foreground"
-                    }`}
-                  >
-                    {activeStageReview.status === "armed"
-                      ? gt`Auto-review armed · ${{ stage: activeStageReview.stage }}`
-                      : activeStageReview.status === "reviewing"
-                        ? gt`Stage review in progress · ${{ stage: activeStageReview.stage }}`
-                        : gt`Stage review complete · ${{ stage: activeStageReview.stage }}`}
-                  </Text>
+                <View className="gap-1">
+                  <View className="flex-row items-center gap-2">
+                    <View
+                      className={`size-2 shrink-0 rounded-full ${
+                        activeStageReview.status === "awaiting_confirmation" &&
+                        activeStageReview.stale
+                          ? "bg-warning-foreground"
+                          : activeStageReview.status === "awaiting_confirmation"
+                            ? "bg-adaptive-emerald-600-400"
+                            : "bg-primary"
+                      }`}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      className={`min-w-0 flex-1 font-t3-semibold text-xs ${
+                        activeStageReview.status === "awaiting_confirmation" &&
+                        activeStageReview.stale
+                          ? "text-warning-foreground"
+                          : "text-foreground"
+                      }`}
+                    >
+                      {activeStageReview.status === "armed"
+                        ? gt`Auto-review armed · ${{ stage: activeStageReview.stage }}`
+                        : activeStageReview.status === "reviewing"
+                          ? gt`Stage review in progress · ${{ stage: activeStageReview.stage }}`
+                          : gt`Stage review complete · ${{ stage: activeStageReview.stage }}`}
+                    </Text>
+                  </View>
                   {activeStageReview.status === "awaiting_confirmation" &&
                   activeStageReview.stale ? (
                     <Text className="text-2xs text-warning-foreground">
@@ -3794,59 +3806,103 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                   ) : null}
                 </View>
                 {activeStageReview.status === "awaiting_confirmation" ? (
-                  <View className="flex-row flex-wrap items-center gap-2">
+                  <View className="flex-row flex-wrap items-center gap-1.5">
                     {canImplement ? (
-                      <Button
-                        tone="primary"
-                        size="compact"
-                        label={gt`Edit & send revisions…`}
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={gt`Edit & send revisions…`}
                         disabled={mutatingStageReview}
-                        onPress={() =>
+                        hitSlop={4}
+                        onPress={() => {
+                          void Haptics.selectionAsync();
                           openImplementSheet({
                             ...(activeStageReview.reviewTurn !== undefined
                               ? { turn: activeStageReview.reviewTurn }
                               : {}),
                             targetThreadId: activeStageReview.threadId,
                             resolveStageReviewId: activeStageReview.reviewId,
-                          })
-                        }
-                      />
+                          });
+                        }}
+                        className={`h-8 items-center justify-center rounded-full bg-primary px-3 active:opacity-75 ${
+                          mutatingStageReview ? "opacity-50" : ""
+                        }`}
+                      >
+                        <Text className="font-t3-semibold text-xs text-primary-foreground">
+                          {gt`Edit & send revisions…`}
+                        </Text>
+                      </Pressable>
                     ) : null}
                     {canUpdate ? (
-                      <Button
-                        tone="secondary"
-                        size="compact"
-                        label={gt`Accept`}
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={gt`Accept`}
                         disabled={mutatingStageReview}
-                        onPress={() => void handleAcceptStageReview(activeStageReview)}
-                      />
+                        hitSlop={4}
+                        onPress={() => {
+                          void Haptics.selectionAsync();
+                          void handleAcceptStageReview(activeStageReview);
+                        }}
+                        className={`h-8 items-center justify-center rounded-full border border-border bg-card px-3 active:opacity-75 ${
+                          mutatingStageReview ? "opacity-50" : ""
+                        }`}
+                      >
+                        <Text className="font-t3-medium text-xs text-foreground">{gt`Accept`}</Text>
+                      </Pressable>
                     ) : null}
                     {canUpdate ? (
-                      <Button
-                        tone="secondary"
-                        size="compact"
-                        label={gt`End handoff`}
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={gt`End handoff`}
                         disabled={mutatingStageReview}
-                        onPress={() => void handleCancelStageReview(activeStageReview)}
-                      />
+                        hitSlop={4}
+                        onPress={() => {
+                          void Haptics.selectionAsync();
+                          void handleCancelStageReview(activeStageReview);
+                        }}
+                        className={`h-8 items-center justify-center rounded-full border border-border bg-card px-3 active:opacity-75 ${
+                          mutatingStageReview ? "opacity-50" : ""
+                        }`}
+                      >
+                        <Text className="font-t3-medium text-xs text-foreground-secondary">
+                          {gt`End handoff`}
+                        </Text>
+                      </Pressable>
                     ) : null}
                   </View>
                 ) : (
-                  <View className="flex-row items-center gap-2">
-                    <Button
-                      tone="secondary"
-                      size="compact"
-                      label={gt`Open thread`}
-                      onPress={() => handleOpenImplementationThread(activeStageReview.threadId)}
-                    />
+                  <View className="flex-row flex-wrap items-center gap-1.5">
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={gt`Open thread`}
+                      hitSlop={4}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        handleOpenImplementationThread(activeStageReview.threadId);
+                      }}
+                      className="h-8 items-center justify-center rounded-full border border-border bg-card px-3 active:opacity-75"
+                    >
+                      <Text className="font-t3-medium text-xs text-foreground">
+                        {gt`Open thread`}
+                      </Text>
+                    </Pressable>
                     {canUpdate ? (
-                      <Button
-                        tone="secondary"
-                        size="compact"
-                        label={gt`Cancel`}
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={gt`Cancel`}
                         disabled={mutatingStageReview}
-                        onPress={() => void handleCancelStageReview(activeStageReview)}
-                      />
+                        hitSlop={4}
+                        onPress={() => {
+                          void Haptics.selectionAsync();
+                          void handleCancelStageReview(activeStageReview);
+                        }}
+                        className={`h-8 items-center justify-center rounded-full border border-border bg-card px-3 active:opacity-75 ${
+                          mutatingStageReview ? "opacity-50" : ""
+                        }`}
+                      >
+                        <Text className="font-t3-medium text-xs text-foreground-secondary">
+                          {gt`Cancel`}
+                        </Text>
+                      </Pressable>
                     ) : null}
                   </View>
                 )}
