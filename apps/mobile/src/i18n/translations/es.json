@@ -4763,14 +4763,20 @@
   "63857944167877b5": "Traerá automáticamente la instantánea congelada de vuelta a esta discusión al finalizar.",
   "4a228eb1bc3958d8": "1 bloqueo encontrado · enviando de vuelta para revisión",
   "7a40688870d09e95": [["count"], " bloqueos encontrados · enviando de vuelta para revisión"],
-  "cc5d6095bca4147d": [
+  "2ca620055b68b73a": ["Revisión de fase en espera de aprobación · ", ["stage"]],
+  "44656fc644298321": "1 miembro de la discusión espera tu aprobación. Abre la discusión para responder.",
+  "b882d37f3b375ea6": [
+    ["count"],
+    " miembros de la discusión esperan tu aprobación. Abre la discusión para responder."
+  ],
+  "eeb4463dcaa222bf": [
     "Revisión de fase en curso · ",
     ["stage"],
     " (",
     ["replied"],
     "/",
     ["total"],
-    ")"
+    " respondieron)"
   ],
   "a279312cbf1d834e": "En espera en el hilo original",
   "ba8d5d38bac36bdf": "Enviado",
@@ -12786,6 +12792,7 @@
   "0332d32d6b28e768": "Run with /swarm",
   "248e1f0e79da08ed": "Revisar automáticamente en la discusión al terminar",
   "e773fc50946ee72b": "Ya hay otra revisión automática de fase activa en esta discusión.",
+  "8878cd3f2a9e618a": "Congela la instantánea completada y trae el informe de fase para revisión. Los bloqueos claros se corrigen automáticamente hasta el límite inferior.",
   "cecfaecf84bba2e7": "Congela la instantánea completada y trae el informe de fase para revisión.",
   "315eb36253022ec9": "Nombre de fase (p. ej., Fase 1)",
   "6aac50080eaab34c": "Enfoque de revisión (opcional)",

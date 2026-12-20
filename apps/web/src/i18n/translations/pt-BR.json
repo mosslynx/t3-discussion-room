@@ -7439,6 +7439,21 @@
   "744985ab3a0d1e4e": "Cancelar",
   "4a228eb1bc3958d8": "1 bloqueio encontrado · enviando de volta para revisão",
   "7a40688870d09e95": [["count"], " bloqueios encontrados · enviando de volta para revisão"],
+  "2ca620055b68b73a": ["Revisão de etapa aguardando aprovação · ", ["stage"]],
+  "44656fc644298321": "1 membro da discussão está aguardando sua aprovação. Abra a discussão para responder.",
+  "b882d37f3b375ea6": [
+    ["count"],
+    " membros da discussão estão aguardando sua aprovação. Abra a discussão para responder."
+  ],
+  "eeb4463dcaa222bf": [
+    "Revisão de etapa em andamento · ",
+    ["stage"],
+    " (",
+    ["replied"],
+    "/",
+    ["total"],
+    " responderam)"
+  ],
   "60bbf444f2350154": "Falha ao cancelar o clone",
   "ca12aec1c4a4dc0d": [["name"], " clonado"],
   "a268d27673dea311": "Abrir projeto",
@@ -11701,15 +11716,6 @@
   "ca749533f172e013": "Implementation thread is still running",
   "5a4a6a7bc8fae1e1": "Remove review target",
   "c1bbbaa67ffb854a": ["Aguardando implementação · ", ["stage"]],
-  "cc5d6095bca4147d": [
-    "Revisão de etapa em andamento · ",
-    ["stage"],
-    " (",
-    ["replied"],
-    "/",
-    ["total"],
-    ")"
-  ],
   "6f4ab67d40bdec34": ["Revisão de etapa em andamento · ", ["stage"]],
   "6aa2a37137048097": ["Reavaliando revisão automática ", ["current"], "/", ["max"], "."],
   "700e0b4ac6c31133": ["Revisão automática ativada (até ", ["max"], ")."],
@@ -24381,6 +24387,7 @@
   ],
   "bf4ce80a2c1df24a": "Revisar automaticamente na discussão ao concluir",
   "8b5bbf9dfe07b36c": "Outra revisão automática de etapa já está ativa nesta discussão.",
+  "5e582fabac2b7208": "Congela o snapshot concluído e envia o relatório da etapa de volta para esta discussão para revisão. Bloqueios claros disparam revisões automáticas até o limite abaixo.",
   "236cbe976fab4d33": "Congela o snapshot concluído e envia o relatório da etapa de volta para esta discussão para revisão. Você confirma antes de enviar revisões.",
   "9075728f7899bd9c": "Nome da etapa",
   "ba0d9d1527487b9c": "Foco da revisão (opcional)",

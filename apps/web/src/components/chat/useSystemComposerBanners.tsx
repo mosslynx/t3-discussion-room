@@ -9,21 +9,23 @@ import {
   formatDiscussionStageReviewReason,
   resolveDiscussionPublicTitle,
   resolveDiscussionStageReviewForThread,
+  resolveStageReviewActiveStepThreadRefs,
   resolveStageReviewReplyProgress,
 } from "@t3tools/client-runtime/discussion";
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { type EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 
 import { useStableCallback } from "../../hooks/useStableCallback";
 import {
   DISCUSSION_WORKFLOW,
+  EnvironmentId,
   ProjectId,
+  ThreadId,
   resolveDiscussionImplementationThreads,
   resolveDiscussionRoster,
   type ComposerContextRecord,
   type DiscussionImplementationLink,
-  type EnvironmentId,
   type WorkflowRunDetail,
 } from "@t3tools/contracts";
 import { type EnvironmentConnectionPresentation } from "@t3tools/client-runtime/connection";
@@ -48,6 +50,7 @@ import {
   useEnvironmentStateHeldFor,
 } from "../../hooks/useEnvironmentDisconnectDelay";
 import { serverEnvironment } from "../../state/server";
+import { environmentThreadDetails } from "../../state/threads";
 import { type EnvironmentPresentation } from "../../state/environments";
 import { useWorkflowEnvironmentIds } from "../workflows/useWorkflowEnvironmentIds";
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
@@ -75,6 +78,30 @@ import {
 } from "../../versionSkew";
 
 const EMPTY_FALSE_ATOM = Atom.make(false).pipe(Atom.withLabel("web-system-banners:empty-false"));
+const EMPTY_ZERO_ATOM = Atom.make(0).pipe(Atom.withLabel("web-system-banners:empty-zero"));
+
+const stageReviewPendingApprovalCountAtom = Atom.family((serializedRefs: string) =>
+  Atom.make((get) => {
+    if (!serializedRefs) return 0;
+    let count = 0;
+    for (const entry of serializedRefs.split("\n")) {
+      const separator = entry.indexOf("\u0000");
+      if (separator <= 0) continue;
+      const ref = scopeThreadRef(
+        EnvironmentId.make(entry.slice(0, separator)),
+        ThreadId.make(entry.slice(separator + 1)),
+      );
+      const pending = get(environmentThreadDetails.pendingRequestsAtom(ref));
+      if (pending && (pending.approvals.length > 0 || pending.userInputs.length > 0)) {
+        count += 1;
+      }
+    }
+    return count;
+  }).pipe(
+    Atom.setIdleTTL(0),
+    Atom.withLabel(`web-system-banners:stage-review-pending:${serializedRefs}`),
+  ),
+);
 
 export type EnvironmentUnavailableState = {
   readonly environmentId: EnvironmentId;
@@ -252,6 +279,25 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
           threadStageReview.reviewId,
         )
       : null;
+  const threadStageReviewActiveRefsKey =
+    threadStageReview?.status === "reviewing" &&
+    threadStageReview.reviewTurn !== undefined &&
+    resolvedDiscussionBackLink?.detail !== null &&
+    resolvedDiscussionBackLink?.detail !== undefined
+      ? resolveStageReviewActiveStepThreadRefs(
+          resolvedDiscussionBackLink.detail.steps,
+          threadStageReview.reviewTurn,
+          resolvedDiscussionBackLink.environmentId,
+          threadStageReview.reviewId,
+        )
+          .map((ref) => `${ref.environmentId}\u0000${ref.threadId}`)
+          .join("\n")
+      : "";
+  const threadStageReviewPendingApprovalCount = useAtomValue(
+    threadStageReviewActiveRefsKey
+      ? stageReviewPendingApprovalCountAtom(threadStageReviewActiveRefsKey)
+      : EMPTY_ZERO_ATOM,
+  );
   const discussionIsEnded =
     resolvedDiscussionBackLink?.detail !== null &&
     resolvedDiscussionBackLink?.detail !== undefined &&
@@ -620,15 +666,19 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
         const display = deriveDiscussionStageReviewDisplay({
           record: threadStageReview,
           progress: threadStageReviewProgress,
+          pendingApprovalCount: threadStageReviewPendingApprovalCount,
           resolve: messages,
         });
+        const isApprovalWarning = display.tone === "warning";
         items.push({
           id: `discussion-source:${resolvedDiscussionBackLink.environmentId}:${resolvedDiscussionBackLink.runId}:${discussionBackLink.thread.id}`,
-          variant: "info",
+          variant: isApprovalWarning ? "warning" : "info",
           group: "attention",
-          icon: <MessagesSquareIcon />,
+          icon: isApprovalWarning ? <AlertTriangleIcon /> : <MessagesSquareIcon />,
           title: display.title,
-          description: sourceDiscussionTitle,
+          description: isApprovalWarning
+            ? (display.description ?? sourceDiscussionTitle)
+            : sourceDiscussionTitle,
           actions: (
             <>
               <Button

@@ -4756,7 +4756,21 @@
   "63857944167877b5": "Bringt den eingefrorenen Snapshot nach Abschluss automatisch zur Prüfung in diese Diskussion zurück.",
   "4a228eb1bc3958d8": "1 Blocker gefunden · wird zur Überarbeitung zurückgesendet",
   "7a40688870d09e95": [["count"], " Blocker gefunden · wird zur Überarbeitung zurückgesendet"],
-  "cc5d6095bca4147d": ["Phasenprüfung läuft · ", ["stage"], " (", ["replied"], "/", ["total"], ")"],
+  "2ca620055b68b73a": ["Phasenprüfung wartet auf Freigabe · ", ["stage"]],
+  "44656fc644298321": "1 Diskussionsmitglied wartet auf deine Freigabe. Öffne die Diskussion zum Antworten.",
+  "b882d37f3b375ea6": [
+    ["count"],
+    " Diskussionsmitglieder warten auf deine Freigabe. Öffne die Diskussion zum Antworten."
+  ],
+  "eeb4463dcaa222bf": [
+    "Phasenprüfung läuft · ",
+    ["stage"],
+    " (",
+    ["replied"],
+    "/",
+    ["total"],
+    " geantwortet)"
+  ],
   "a279312cbf1d834e": "Wartet im ursprünglichen Thread",
   "ba8d5d38bac36bdf": "Gesendet",
   "d9fb5f81e4193e31": "Nicht gesendet",
@@ -12809,6 +12823,7 @@
   "0332d32d6b28e768": "Run with /swarm",
   "248e1f0e79da08ed": "Nach Abschluss automatisch in der Diskussion prüfen",
   "e773fc50946ee72b": "In dieser Diskussion ist bereits eine andere automatische Phasenprüfung aktiv.",
+  "8878cd3f2a9e618a": "Friert den abgeschlossenen Snapshot ein und bringt den Phasenbericht zur Prüfung zurück. Klare Blocker werden bis zum Limit unten automatisch überarbeitet.",
   "cecfaecf84bba2e7": "Friert den abgeschlossenen Snapshot ein und bringt den Phasenbericht zur Prüfung zurück.",
   "315eb36253022ec9": "Phasenname (z. B. Phase 1)",
   "6aac50080eaab34c": "Prüfschwerpunkt (optional)",

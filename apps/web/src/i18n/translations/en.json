@@ -7305,6 +7305,21 @@
   "744985ab3a0d1e4e": "Cancel",
   "4a228eb1bc3958d8": "1 blocker found · sending back for revision",
   "7a40688870d09e95": [["count"], " blockers found · sending back for revision"],
+  "2ca620055b68b73a": ["Stage review waiting for approval · ", ["stage"]],
+  "44656fc644298321": "1 discussion member is waiting for your approval. Open the discussion to respond.",
+  "b882d37f3b375ea6": [
+    ["count"],
+    " discussion members are waiting for your approval. Open the discussion to respond."
+  ],
+  "eeb4463dcaa222bf": [
+    "Stage review in progress · ",
+    ["stage"],
+    " (",
+    ["replied"],
+    "/",
+    ["total"],
+    " replied)"
+  ],
   "60bbf444f2350154": "Failed to cancel clone",
   "ca12aec1c4a4dc0d": ["Cloned ", ["name"]],
   "a268d27673dea311": "Open project",
@@ -11494,15 +11509,6 @@
   "ca749533f172e013": "Implementation thread is still running",
   "5a4a6a7bc8fae1e1": "Remove review target",
   "c1bbbaa67ffb854a": ["Waiting for implementation · ", ["stage"]],
-  "cc5d6095bca4147d": [
-    "Stage review in progress · ",
-    ["stage"],
-    " (",
-    ["replied"],
-    "/",
-    ["total"],
-    ")"
-  ],
   "6f4ab67d40bdec34": ["Stage review in progress · ", ["stage"]],
   "6aa2a37137048097": ["Re-reviewing auto-revision ", ["current"], "/", ["max"], "."],
   "700e0b4ac6c31133": ["Auto-revise enabled (up to ", ["max"], ")."],
@@ -24073,6 +24079,7 @@
   ],
   "bf4ce80a2c1df24a": "Auto-review in discussion when done",
   "8b5bbf9dfe07b36c": "Another automatic stage review is already active in this discussion.",
+  "5e582fabac2b7208": "Freezes the completed snapshot and sends the stage report back to this discussion for review. Clear blockers auto-revise up to the limit below.",
   "236cbe976fab4d33": "Freezes the completed snapshot and sends the stage report back to this discussion for review. You confirm before sending revisions.",
   "9075728f7899bd9c": "Stage name",
   "ba0d9d1527487b9c": "Review focus (optional)",

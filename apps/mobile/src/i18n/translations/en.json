@@ -4683,14 +4683,20 @@
   "63857944167877b5": "Will automatically bring the frozen snapshot back to this discussion once finished.",
   "4a228eb1bc3958d8": "1 blocker found · sending back for revision",
   "7a40688870d09e95": [["count"], " blockers found · sending back for revision"],
-  "cc5d6095bca4147d": [
+  "2ca620055b68b73a": ["Stage review waiting for approval · ", ["stage"]],
+  "44656fc644298321": "1 discussion member is waiting for your approval. Open the discussion to respond.",
+  "b882d37f3b375ea6": [
+    ["count"],
+    " discussion members are waiting for your approval. Open the discussion to respond."
+  ],
+  "eeb4463dcaa222bf": [
     "Stage review in progress · ",
     ["stage"],
     " (",
     ["replied"],
     "/",
     ["total"],
-    ")"
+    " replied)"
   ],
   "a279312cbf1d834e": "Waiting in the original thread",
   "ba8d5d38bac36bdf": "Sent",
@@ -12575,6 +12581,7 @@
   "0332d32d6b28e768": "Run with /swarm",
   "248e1f0e79da08ed": "Auto-review in discussion when done",
   "e773fc50946ee72b": "Another automatic stage review is already active in this discussion.",
+  "8878cd3f2a9e618a": "Freezes the completed snapshot and brings the stage report back for review. Clear blockers auto-revise up to the limit below.",
   "cecfaecf84bba2e7": "Freezes the completed snapshot and brings the stage report back for review.",
   "315eb36253022ec9": "Stage name (e.g. Phase 1)",
   "6aac50080eaab34c": "Review focus (optional)",

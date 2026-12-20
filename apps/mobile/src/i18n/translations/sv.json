@@ -4726,14 +4726,20 @@
   "63857944167877b5": "Tar automatiskt tillbaka den frysta ögonblicksbilden till den här diskussionen när det är klart.",
   "4a228eb1bc3958d8": "1 blockerare hittades · skickar tillbaka för ändring",
   "7a40688870d09e95": [["count"], " blockerare hittades · skickar tillbaka för ändring"],
-  "cc5d6095bca4147d": [
+  "2ca620055b68b73a": ["Etappgranskning väntar på godkännande · ", ["stage"]],
+  "44656fc644298321": "1 diskussionsmedlem väntar på ditt godkännande. Öppna diskussionen för att svara.",
+  "b882d37f3b375ea6": [
+    ["count"],
+    " diskussionsmedlemmar väntar på ditt godkännande. Öppna diskussionen för att svara."
+  ],
+  "eeb4463dcaa222bf": [
     "Etappgranskning pågår · ",
     ["stage"],
     " (",
     ["replied"],
     "/",
     ["total"],
-    ")"
+    " svarade)"
   ],
   "a279312cbf1d834e": "Väntar i den ursprungliga tråden",
   "ba8d5d38bac36bdf": "Skickat",
@@ -12672,6 +12678,7 @@
   "0332d32d6b28e768": "Run with /swarm",
   "248e1f0e79da08ed": "Granska automatiskt i diskussionen när det är klart",
   "e773fc50946ee72b": "En annan automatisk etappgranskning är redan aktiv i den här diskussionen.",
+  "8878cd3f2a9e618a": "Fryser den färdiga ögonblicksbilden och tar tillbaka etapprapporten för granskning. Tydliga blockerare åtgärdas automatiskt upp till gränsen nedan.",
   "cecfaecf84bba2e7": "Fryser den färdiga ögonblicksbilden och tar tillbaka etapprapporten för granskning.",
   "315eb36253022ec9": "Etappnamn (t.ex. Fas 1)",
   "6aac50080eaab34c": "Granskningsfokus (valfritt)",

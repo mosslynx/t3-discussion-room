@@ -7378,6 +7378,21 @@
   "744985ab3a0d1e4e": "Avbryt",
   "4a228eb1bc3958d8": "1 blockerare hittades · skickar tillbaka för ändring",
   "7a40688870d09e95": [["count"], " blockerare hittades · skickar tillbaka för ändring"],
+  "2ca620055b68b73a": ["Etappgranskning väntar på godkännande · ", ["stage"]],
+  "44656fc644298321": "1 diskussionsmedlem väntar på ditt godkännande. Öppna diskussionen för att svara.",
+  "b882d37f3b375ea6": [
+    ["count"],
+    " diskussionsmedlemmar väntar på ditt godkännande. Öppna diskussionen för att svara."
+  ],
+  "eeb4463dcaa222bf": [
+    "Etappgranskning pågår · ",
+    ["stage"],
+    " (",
+    ["replied"],
+    "/",
+    ["total"],
+    " svarade)"
+  ],
   "60bbf444f2350154": "Det gick inte att avbryta kloningen",
   "ca12aec1c4a4dc0d": ["Klonade ", ["name"]],
   "a268d27673dea311": "Öppna projekt",
@@ -11625,15 +11640,6 @@
   "ca749533f172e013": "Implementation thread is still running",
   "5a4a6a7bc8fae1e1": "Remove review target",
   "c1bbbaa67ffb854a": ["Väntar på implementering · ", ["stage"]],
-  "cc5d6095bca4147d": [
-    "Etappgranskning pågår · ",
-    ["stage"],
-    " (",
-    ["replied"],
-    "/",
-    ["total"],
-    ")"
-  ],
   "6f4ab67d40bdec34": ["Etappgranskning pågår · ", ["stage"]],
   "6aa2a37137048097": ["Omgranskar automatisk ändring ", ["current"], "/", ["max"], "."],
   "700e0b4ac6c31133": ["Automatisk ändring aktiverad (upp till ", ["max"], ")."],
@@ -24214,6 +24220,7 @@
   ],
   "bf4ce80a2c1df24a": "Granska automatiskt i diskussionen när det är klart",
   "8b5bbf9dfe07b36c": "En annan automatisk etappgranskning är redan aktiv i den här diskussionen.",
+  "5e582fabac2b7208": "Fryser den färdiga ögonblicksbilden och skickar etapprapporten tillbaka till diskussionen för granskning. Tydliga blockerare åtgärdas automatiskt upp till gränsen nedan.",
   "236cbe976fab4d33": "Fryser den färdiga ögonblicksbilden och skickar etapprapporten tillbaka till diskussionen för granskning. Du bekräftar innan ändringar skickas.",
   "9075728f7899bd9c": "Etappnamn",
   "ba0d9d1527487b9c": "Granskningsfokus (valfritt)",

@@ -20,6 +20,7 @@ import {
   MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS,
   resolveDiscussionPublicTitle,
   resolveDiscussionStageReviewForThread,
+  resolveStageReviewActiveStepThreadRefs,
   resolveStageReviewReplyProgress,
   setDiscussionProcessOverrides,
   stripLeadingDiscussionSwarmCommand,
@@ -91,6 +92,7 @@ import {
   type ProviderOptionSelection,
   type ProviderRuntimeModeLimit,
   type RuntimeMode,
+  type ScopedThreadRef,
   type ServerConfig,
   type ServerProvider,
   type SidebarProjectGroupingMode,
@@ -3029,6 +3031,7 @@ export interface VerifiedDiscussionImplementationSource {
   readonly verifiedFromDetail: boolean;
   readonly stageReview?: DiscussionStageReviewRecord | null | undefined;
   readonly stageReviewProgress?: StageReviewReplyProgress | null | undefined;
+  readonly stageReviewActiveThreadRefs?: ReadonlyArray<ScopedThreadRef> | undefined;
 }
 
 export function selectDiscussionSourceCandidates(input: {
@@ -3156,6 +3159,15 @@ export function verifyDiscussionImplementationSource(input: {
             stageReview.reviewId,
           )
         : null;
+    const stageReviewActiveThreadRefs =
+      stageReview?.status === "reviewing" && stageReview.reviewTurn !== undefined
+        ? resolveStageReviewActiveStepThreadRefs(
+            input.detail.steps,
+            stageReview.reviewTurn,
+            candidate.environmentId,
+            stageReview.reviewId,
+          )
+        : [];
 
     return {
       environmentId: candidate.environmentId,
@@ -3167,6 +3179,7 @@ export function verifyDiscussionImplementationSource(input: {
       verifiedFromDetail: true,
       ...(stageReview !== null ? { stageReview } : {}),
       ...(stageReviewProgress !== null ? { stageReviewProgress } : {}),
+      ...(stageReviewActiveThreadRefs.length > 0 ? { stageReviewActiveThreadRefs } : {}),
     };
   }
 

@@ -10,6 +10,7 @@ import {
   resolveDiscussionMemberMemoryEligibility,
   resolveDiscussionPublicTitle,
   resolveDiscussionStageReviewForThread,
+  resolveStageReviewActiveStepThreadRefs,
   type DiscussionImplementationThreadShell,
   type DiscussionStageReviewRecord,
   type DiscussionTimeline,
@@ -4023,6 +4024,119 @@ describe("discussion member memory inheritance UI & dispatch", () => {
     const initialArmed = deriveDiscussionStageReviewDisplay({ record: baseRecord });
     expect(initialArmed.title).toContain("up to 2 auto-revisions");
     expect(initialArmed.stopActionLabel).toBe("Stop auto-review");
+
+    const reviewingProgress = deriveDiscussionStageReviewDisplay({
+      record: { ...baseRecord, status: "reviewing" },
+      progress: { replied: 1, total: 2, summarized: false },
+    });
+    expect(reviewingProgress.tone).toBe("info");
+    expect(reviewingProgress.title).toBe("Stage review in progress · Phase 1 (1/2 replied)");
+
+    const waitingSingleApproval = deriveDiscussionStageReviewDisplay({
+      record: { ...baseRecord, status: "reviewing" },
+      progress: { replied: 1, total: 2, summarized: false },
+      pendingApprovalCount: 1,
+    });
+    expect(waitingSingleApproval.tone).toBe("warning");
+    expect(waitingSingleApproval.title).toBe("Stage review waiting for approval · Phase 1");
+    expect(waitingSingleApproval.description).toContain("1 discussion member");
+
+    const waitingMultiApproval = deriveDiscussionStageReviewDisplay({
+      record: { ...baseRecord, status: "reviewing" },
+      pendingApprovalCount: 2,
+    });
+    expect(waitingMultiApproval.tone).toBe("warning");
+    expect(waitingMultiApproval.description).toContain("2 discussion members");
+
+    const activeRefs = resolveStageReviewActiveStepThreadRefs(
+      [
+        {
+          name: discussionMessageStep(3),
+          kind: "wait",
+          status: "completed",
+          result: {
+            visibility: "public",
+            question: "Review Phase 1",
+            recipients: [0, 1],
+            automatic: false,
+            quotes: [],
+            models: [],
+            reviewTarget: {
+              threadId: ThreadId.make("t-impl"),
+              stageReviewId: "stage-review:r0",
+            },
+          },
+          threadId: null,
+          environmentId: null,
+        },
+        {
+          name: discussionReplyStep(3, 0, 0),
+          kind: "agent",
+          status: "completed",
+          result: "Looks good",
+          threadId: ThreadId.make("t-m0"),
+          environmentId: null,
+        },
+        {
+          name: discussionReplyStep(3, 0, 1),
+          kind: "agent",
+          status: "running",
+          result: null,
+          threadId: ThreadId.make("t-m1"),
+          environmentId: null,
+        },
+        {
+          name: discussionReplyStep(2, 0, 0),
+          kind: "agent",
+          status: "running",
+          result: null,
+          threadId: ThreadId.make("t-other-turn"),
+          environmentId: null,
+        },
+      ],
+      3,
+      EnvironmentId.make("env-1"),
+      "stage-review:r0",
+    );
+    expect(activeRefs).toEqual([
+      { environmentId: EnvironmentId.make("env-1"), threadId: ThreadId.make("t-m1") },
+    ]);
+    expect(
+      resolveStageReviewActiveStepThreadRefs(
+        [
+          {
+            name: discussionMessageStep(3),
+            kind: "wait",
+            status: "completed",
+            result: {
+              visibility: "public",
+              question: "Review Phase 1",
+              recipients: [0, 1],
+              automatic: false,
+              quotes: [],
+              models: [],
+              reviewTarget: {
+                threadId: ThreadId.make("t-impl"),
+                stageReviewId: "stage-review:other",
+              },
+            },
+            threadId: null,
+            environmentId: null,
+          },
+          {
+            name: discussionReplyStep(3, 0, 1),
+            kind: "agent",
+            status: "running",
+            result: null,
+            threadId: ThreadId.make("t-m1"),
+            environmentId: null,
+          },
+        ],
+        3,
+        EnvironmentId.make("env-1"),
+        "stage-review:r0",
+      ),
+    ).toEqual([]);
 
     const dispatching = deriveDiscussionStageReviewDisplay({
       record: {

@@ -1230,6 +1230,13 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
                   <p className="ps-6 text-2xs leading-relaxed text-muted-foreground">
                     {hasBlockingStageReview ? (
                       <T>Another automatic stage review is already active in this discussion.</T>
+                    ) : effectiveStageReviewEnabled &&
+                      supportsDiscussionStageAutoRevise &&
+                      stageMaxAutoRevisions > 0 ? (
+                      <T>
+                        Freezes the completed snapshot and sends the stage report back to this
+                        discussion for review. Clear blockers auto-revise up to the limit below.
+                      </T>
                     ) : (
                       <T>
                         Freezes the completed snapshot and sends the stage report back to this

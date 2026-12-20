@@ -60,6 +60,7 @@ import {
   type ResponseContextRecord,
   type RuntimeMode,
   type ScopedProjectRef,
+  type ScopedThreadRef,
   type ServerProvider,
   type ServerProviderModel,
   type ServerProviderState,
@@ -90,7 +91,7 @@ import { parseThreadLinkHref } from "@t3tools/shared/threadLinks";
 import { countThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
 import { isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
 
-import { scopeProjectRef } from "./environment/scoped.ts";
+import { scopeProjectRef, scopeThreadRef } from "./environment/scoped.ts";
 import {
   threadRuntimeIsActive,
   type EnvironmentProject,
@@ -6026,6 +6027,44 @@ export function resolveStageReviewReplyProgress(
   };
 }
 
+export function resolveStageReviewActiveStepThreadRefs(
+  steps: ReadonlyArray<
+    Pick<WorkflowStep, "name" | "kind" | "status" | "result" | "threadId" | "environmentId">
+  >,
+  reviewTurn: number,
+  fallbackEnvironmentId: EnvironmentId,
+  expectedReviewId?: string | null,
+): ReadonlyArray<ScopedThreadRef> {
+  const messageStep = steps.find(
+    (step) => step.name === discussionMessageStep(reviewTurn) && step.status === "completed",
+  );
+  const decodedMessage =
+    messageStep?.result !== undefined && messageStep.result !== null
+      ? Option.getOrNull(decodeStageReviewDiscussionMessage(messageStep.result))
+      : null;
+  if (
+    expectedReviewId != null &&
+    decodedMessage !== null &&
+    decodedMessage.reviewTarget?.stageReviewId !== expectedReviewId
+  ) {
+    return [];
+  }
+  const replyPattern = new RegExp(`^reply-${reviewTurn}-\\d+-\\d+$`);
+  const summaryStepName = discussionSummaryStep(reviewTurn);
+  const seen = new Set<string>();
+  const refs: Array<ScopedThreadRef> = [];
+  for (const step of steps) {
+    if (step.kind !== "agent" || step.status !== "running" || !step.threadId) continue;
+    if (step.name !== summaryStepName && !replyPattern.test(step.name)) continue;
+    const stepEnvId = discussionStepEnvironmentId(step.environmentId, fallbackEnvironmentId);
+    const key = `${stepEnvId}\u0000${step.threadId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    refs.push(scopeThreadRef(stepEnvId, ThreadId.make(step.threadId)));
+  }
+  return refs;
+}
+
 export function formatDiscussionStageReviewReason(
   record: Pick<DiscussionStageReviewRecord, "status" | "reasonCode" | "reason">,
   resolve: M = mSource,
@@ -6359,6 +6398,7 @@ export function appendMissingStageVerdictBlockers(
 export function deriveDiscussionStageReviewDisplay(input: {
   readonly record: DiscussionStageReviewRecord;
   readonly progress?: StageReviewReplyProgress | null | undefined;
+  readonly pendingApprovalCount?: number | undefined;
   readonly hasSummary?: boolean | undefined;
   readonly resolve?: M | undefined;
 }): DiscussionStageReviewDisplay {
@@ -6434,10 +6474,33 @@ export function deriveDiscussionStageReviewDisplay(input: {
         stopActionLabel: resolve(msg("Stop auto-review")),
       };
     }
+    const pendingApprovalCount = Math.max(0, input.pendingApprovalCount ?? 0);
+    if (pendingApprovalCount > 0) {
+      return {
+        tone: "warning",
+        title: resolve(msg`Stage review waiting for approval · ${{ stage }}`),
+        description:
+          pendingApprovalCount === 1
+            ? resolve(
+                msg(
+                  "1 discussion member is waiting for your approval. Open the discussion to respond.",
+                ),
+              )
+            : resolve(
+                msg`${{ count: pendingApprovalCount }} discussion members are waiting for your approval. Open the discussion to respond.`,
+              ),
+        verdictBlockers: [],
+        isAutoReviseChain,
+        isDispatchingAutoRevision: false,
+        stopActionLabel: isAutoReviseChain
+          ? resolve(msg("Stop auto-review"))
+          : resolve(msg("Cancel")),
+      };
+    }
     const title =
       progress && progress.total > 0
         ? resolve(
-            msg`Stage review in progress · ${{ stage }} (${{ replied: progress.replied }}/${{ total: progress.total }})`,
+            msg`Stage review in progress · ${{ stage }} (${{ replied: progress.replied }}/${{ total: progress.total }} replied)`,
           )
         : resolve(msg`Stage review in progress · ${{ stage }}`);
     const description =

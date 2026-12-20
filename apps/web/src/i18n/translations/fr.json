@@ -7486,6 +7486,21 @@
   "744985ab3a0d1e4e": "Annuler",
   "4a228eb1bc3958d8": "1 blocage détecté · renvoi pour révision",
   "7a40688870d09e95": [["count"], " blocages détectés · renvoi pour révision"],
+  "2ca620055b68b73a": ["Revue d'étape en attente d'approbation · ", ["stage"]],
+  "44656fc644298321": "1 membre de la discussion attend votre approbation. Ouvrez la discussion pour répondre.",
+  "b882d37f3b375ea6": [
+    ["count"],
+    " membres de la discussion attendent votre approbation. Ouvrez la discussion pour répondre."
+  ],
+  "eeb4463dcaa222bf": [
+    "Revue d'étape en cours · ",
+    ["stage"],
+    " (",
+    ["replied"],
+    "/",
+    ["total"],
+    " réponses)"
+  ],
   "60bbf444f2350154": "Échec de l’annulation du clonage",
   "ca12aec1c4a4dc0d": [["name"], " cloné"],
   "a268d27673dea311": "Ouvrir le projet",
@@ -11741,15 +11756,6 @@
   "ca749533f172e013": "Implementation thread is still running",
   "5a4a6a7bc8fae1e1": "Remove review target",
   "c1bbbaa67ffb854a": ["En attente d'implémentation · ", ["stage"]],
-  "cc5d6095bca4147d": [
-    "Revue d'étape en cours · ",
-    ["stage"],
-    " (",
-    ["replied"],
-    "/",
-    ["total"],
-    ")"
-  ],
   "6f4ab67d40bdec34": ["Revue d'étape en cours · ", ["stage"]],
   "6aa2a37137048097": [
     "Nouvelle révision de la correction automatique ",
@@ -24496,6 +24502,7 @@
   ],
   "bf4ce80a2c1df24a": "Examiner automatiquement dans la discussion une fois terminé",
   "8b5bbf9dfe07b36c": "Une autre revue d'étape automatique est déjà active dans cette discussion.",
+  "5e582fabac2b7208": "Fige l'instantané terminé et renvoie le rapport d'étape dans cette discussion pour revue. Les blocages clairs déclenchent des révisions automatiques jusqu'à la limite ci-dessous.",
   "236cbe976fab4d33": "Fige l'instantané terminé et renvoie le rapport d'étape dans cette discussion pour revue. Vous confirmez avant d'envoyer des modifications.",
   "9075728f7899bd9c": "Nom de l'étape",
   "ba0d9d1527487b9c": "Axe de revue (facultatif)",

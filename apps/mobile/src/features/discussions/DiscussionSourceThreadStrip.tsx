@@ -1,11 +1,14 @@
+import { useAtomValue } from "@effect/atom-react";
 import {
   deriveDiscussionStageReviewDisplay,
   isDiscussionStageReviewActive,
 } from "@t3tools/client-runtime/discussion";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/models";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope, EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { useNavigation } from "@react-navigation/native";
+import { Atom } from "effect/reactivity";
 import * as Haptics from "expo-haptics";
 import { useGT, useMessages } from "gt-react-native";
 import { useState } from "react";
@@ -17,12 +20,38 @@ import { AppText as Text } from "../../components/ui/AppText";
 import * as Dialog from "../../components/ui/Dialog";
 import { useBarOverlap } from "../../components/ui/useBarInset";
 import { useEnvironmentScope } from "../../state/session";
+import { environmentThreadDetails } from "../../state/threads";
 import type { VerifiedDiscussionImplementationSource } from "./discussionHelpers";
 import {
   cancelDiscussionStageReview,
   reopenAndStageDiscussionReview,
 } from "./discussionImplementationActions";
 import { openSourceDiscussionRoute } from "./discussionState";
+
+const EMPTY_ZERO_ATOM = Atom.make(0).pipe(Atom.withLabel("mobile-discussion-strip:empty-zero"));
+
+const stageReviewPendingApprovalCountAtom = Atom.family((serializedRefs: string) =>
+  Atom.make((get) => {
+    if (!serializedRefs) return 0;
+    let count = 0;
+    for (const entry of serializedRefs.split("\n")) {
+      const separator = entry.indexOf("\u0000");
+      if (separator <= 0) continue;
+      const ref = scopeThreadRef(
+        EnvironmentId.make(entry.slice(0, separator)),
+        ThreadId.make(entry.slice(separator + 1)),
+      );
+      const pending = get(environmentThreadDetails.pendingRequestsAtom(ref));
+      if (pending && (pending.approvals.length > 0 || pending.userInputs.length > 0)) {
+        count += 1;
+      }
+    }
+    return count;
+  }).pipe(
+    Atom.setIdleTTL(0),
+    Atom.withLabel(`mobile-discussion-strip:stage-review-pending:${serializedRefs}`),
+  ),
+);
 
 export interface DiscussionSourceThreadStripProps {
   readonly source: VerifiedDiscussionImplementationSource;
@@ -48,6 +77,19 @@ export function DiscussionSourceThreadStrip(props: DiscussionSourceThreadStripPr
     props.source.stageReview && isDiscussionStageReviewActive(props.source.stageReview)
       ? props.source.stageReview
       : null;
+  const serializedStageReviewActiveRefs =
+    activeStageReview?.status === "reviewing" &&
+    props.source.stageReviewActiveThreadRefs &&
+    props.source.stageReviewActiveThreadRefs.length > 0
+      ? props.source.stageReviewActiveThreadRefs
+          .map((ref) => `${String(ref.environmentId)}\u0000${String(ref.threadId)}`)
+          .join("\n")
+      : "";
+  const stageReviewPendingApprovalCount = useAtomValue(
+    serializedStageReviewActiveRefs
+      ? stageReviewPendingApprovalCountAtom(serializedStageReviewActiveRefs)
+      : EMPTY_ZERO_ATOM,
+  );
   const latestRunId = props.thread.latestRun?.runId ?? null;
   const failedStageReview =
     !activeStageReview &&
@@ -63,6 +105,7 @@ export function DiscussionSourceThreadStrip(props: DiscussionSourceThreadStripPr
     ? deriveDiscussionStageReviewDisplay({
         record: activeStageReview,
         progress: props.source.stageReviewProgress,
+        pendingApprovalCount: stageReviewPendingApprovalCount,
         resolve: m,
       })
     : null;
@@ -177,7 +220,8 @@ export function DiscussionSourceThreadStrip(props: DiscussionSourceThreadStripPr
 
       {activeStageReview && activeStageReviewDisplay ? (
         <View className="flex-row items-center gap-1.5">
-          {activeStageReview.status === "awaiting_confirmation" ? (
+          {activeStageReview.status === "awaiting_confirmation" ||
+          activeStageReviewDisplay.tone === "warning" ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={gt`View review`}

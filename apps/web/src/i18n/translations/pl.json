@@ -8198,6 +8198,21 @@
   "744985ab3a0d1e4e": "Anuluj",
   "4a228eb1bc3958d8": "Znaleziono 1 bloker · odsyłanie do poprawy",
   "7a40688870d09e95": ["Znaleziono ", ["count"], " blokery · odsyłanie do poprawy"],
+  "2ca620055b68b73a": ["Przegląd etapu czeka na zatwierdzenie · ", ["stage"]],
+  "44656fc644298321": "1 uczestnik dyskusji czeka na Twoje zatwierdzenie. Otwórz dyskusję, aby odpowiedzieć.",
+  "b882d37f3b375ea6": [
+    ["count"],
+    " uczestników dyskusji czeka na Twoje zatwierdzenie. Otwórz dyskusję, aby odpowiedzieć."
+  ],
+  "eeb4463dcaa222bf": [
+    "Trwa przegląd etapu · ",
+    ["stage"],
+    " (",
+    ["replied"],
+    "/",
+    ["total"],
+    " odpowiedzi)"
+  ],
   "60bbf444f2350154": "Nie udało się anulować klonowania",
   "ca12aec1c4a4dc0d": ["Sklonowano ", ["name"]],
   "a268d27673dea311": "Otwórz projekt",
@@ -12723,7 +12738,6 @@
   "ca749533f172e013": "Implementation thread is still running",
   "5a4a6a7bc8fae1e1": "Remove review target",
   "c1bbbaa67ffb854a": ["Oczekiwanie na implementację · ", ["stage"]],
-  "cc5d6095bca4147d": ["Trwa przegląd etapu · ", ["stage"], " (", ["replied"], "/", ["total"], ")"],
   "6f4ab67d40bdec34": ["Trwa przegląd etapu · ", ["stage"]],
   "6aa2a37137048097": ["Ponowny przegląd automatycznej poprawki ", ["current"], "/", ["max"], "."],
   "700e0b4ac6c31133": ["Automatyczne poprawki włączone (maks. ", ["max"], ")."],
@@ -26055,6 +26069,7 @@
   ],
   "bf4ce80a2c1df24a": "Automatycznie przekaż do przeglądu w dyskusji po zakończeniu",
   "8b5bbf9dfe07b36c": "W tej dyskusji jest już aktywny inny automatyczny przegląd etapu.",
+  "5e582fabac2b7208": "Zamraża ukończoną migawkę i przesyła raport etapu do tej dyskusji. Wyraźne blokery są automatycznie poprawiane w ramach poniższego limitu.",
   "236cbe976fab4d33": "Zamraża ukończoną migawkę i przesyła raport etapu do tej dyskusji. Przed wysłaniem poprawek wymagane jest potwierdzenie.",
   "9075728f7899bd9c": "Nazwa etapu",
   "ba0d9d1527487b9c": "Zakres przeglądu (opcjonalnie)",

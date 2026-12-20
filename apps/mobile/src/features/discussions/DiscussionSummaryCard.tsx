@@ -50,6 +50,7 @@ export interface DiscussionSummaryCardProps {
   readonly onToggleCollapse?: () => void;
   readonly onSummarize: (memberIndex?: number) => void;
   readonly implementLabel?: string;
+  readonly implementTone?: "primary" | "secondary";
   readonly onImplement?: () => void;
 }
 
@@ -336,7 +337,7 @@ export function DiscussionSummaryCard(props: DiscussionSummaryCardProps) {
                 )}
                 {props.onImplement ? (
                   <Button
-                    tone="primary"
+                    tone={props.implementTone ?? "primary"}
                     size="compact"
                     icon="hammer"
                     label={props.implementLabel ?? gt`Implement…`}
@@ -361,7 +362,7 @@ export function DiscussionSummaryCard(props: DiscussionSummaryCardProps) {
           )}
           {props.onImplement ? (
             <Button
-              tone="primary"
+              tone={props.implementTone ?? "primary"}
               size="compact"
               icon="hammer"
               label={props.implementLabel ?? gt`Implement…`}

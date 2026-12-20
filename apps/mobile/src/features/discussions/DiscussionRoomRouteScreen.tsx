@@ -3493,6 +3493,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         onSummarize={(targetTurn, memberIndex) => void handleSummarize(targetTurn, memberIndex)}
         canImplement={canImplementTurn}
         hasLiveImplementation={hasLiveImplementation}
+        stageReviewSettled={turnStageReview !== null && turnStageReview.status !== "failed"}
         canStageReview={canStageReview}
         canReopenForReview={canReopenForReview}
         turnImplementations={resolvedImplementations.byTurn.get(row.turn.turn)}
@@ -3926,48 +3927,101 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 </View>
                 {activeStageReview.status === "awaiting_confirmation" ? (
                   <View className="flex-row flex-wrap items-center gap-1.5">
-                    {canImplement ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel={gt`Edit & send revisions…`}
-                        disabled={mutatingStageReview}
-                        hitSlop={4}
-                        onPress={() => {
-                          void Haptics.selectionAsync();
-                          openImplementSheet({
-                            ...(activeStageReview.reviewTurn !== undefined
-                              ? { turn: activeStageReview.reviewTurn }
-                              : {}),
-                            targetThreadId: activeStageReview.threadId,
-                            resolveStageReviewId: activeStageReview.reviewId,
-                          });
-                        }}
-                        className={`h-8 items-center justify-center rounded-full bg-primary px-3 active:opacity-75 ${
-                          mutatingStageReview ? "opacity-50" : ""
-                        }`}
-                      >
-                        <Text className="font-t3-semibold text-xs text-primary-foreground">
-                          {gt`Edit & send revisions…`}
-                        </Text>
-                      </Pressable>
-                    ) : null}
-                    {canUpdate ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel={gt`Accept`}
-                        disabled={mutatingStageReview}
-                        hitSlop={4}
-                        onPress={() => {
-                          void Haptics.selectionAsync();
-                          void handleAcceptStageReview(activeStageReview);
-                        }}
-                        className={`h-8 items-center justify-center rounded-full border border-border bg-card px-3 active:opacity-75 ${
-                          mutatingStageReview ? "opacity-50" : ""
-                        }`}
-                      >
-                        <Text className="font-t3-medium text-xs text-foreground">{gt`Accept`}</Text>
-                      </Pressable>
-                    ) : null}
+                    {activeStageReviewDisplay.tone === "success" ? (
+                      <>
+                        {canUpdate ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={gt`Accept`}
+                            disabled={mutatingStageReview}
+                            hitSlop={4}
+                            onPress={() => {
+                              void Haptics.selectionAsync();
+                              void handleAcceptStageReview(activeStageReview);
+                            }}
+                            className={`h-8 items-center justify-center rounded-full bg-primary px-3 active:opacity-75 ${
+                              mutatingStageReview ? "opacity-50" : ""
+                            }`}
+                          >
+                            <Text className="font-t3-semibold text-xs text-primary-foreground">
+                              {gt`Accept`}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                        {canImplement ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={gt`Edit & send revisions…`}
+                            disabled={mutatingStageReview}
+                            hitSlop={4}
+                            onPress={() => {
+                              void Haptics.selectionAsync();
+                              openImplementSheet({
+                                ...(activeStageReview.reviewTurn !== undefined
+                                  ? { turn: activeStageReview.reviewTurn }
+                                  : {}),
+                                targetThreadId: activeStageReview.threadId,
+                                resolveStageReviewId: activeStageReview.reviewId,
+                              });
+                            }}
+                            className={`h-8 items-center justify-center rounded-full border border-border bg-card px-3 active:opacity-75 ${
+                              mutatingStageReview ? "opacity-50" : ""
+                            }`}
+                          >
+                            <Text className="font-t3-medium text-xs text-foreground">
+                              {gt`Edit & send revisions…`}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                      </>
+                    ) : (
+                      <>
+                        {canImplement ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={gt`Edit & send revisions…`}
+                            disabled={mutatingStageReview}
+                            hitSlop={4}
+                            onPress={() => {
+                              void Haptics.selectionAsync();
+                              openImplementSheet({
+                                ...(activeStageReview.reviewTurn !== undefined
+                                  ? { turn: activeStageReview.reviewTurn }
+                                  : {}),
+                                targetThreadId: activeStageReview.threadId,
+                                resolveStageReviewId: activeStageReview.reviewId,
+                              });
+                            }}
+                            className={`h-8 items-center justify-center rounded-full bg-primary px-3 active:opacity-75 ${
+                              mutatingStageReview ? "opacity-50" : ""
+                            }`}
+                          >
+                            <Text className="font-t3-semibold text-xs text-primary-foreground">
+                              {gt`Edit & send revisions…`}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                        {canUpdate ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={gt`Accept`}
+                            disabled={mutatingStageReview}
+                            hitSlop={4}
+                            onPress={() => {
+                              void Haptics.selectionAsync();
+                              void handleAcceptStageReview(activeStageReview);
+                            }}
+                            className={`h-8 items-center justify-center rounded-full border border-border bg-card px-3 active:opacity-75 ${
+                              mutatingStageReview ? "opacity-50" : ""
+                            }`}
+                          >
+                            <Text className="font-t3-medium text-xs text-foreground">
+                              {gt`Accept`}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                      </>
+                    )}
                     {canUpdate ? (
                       <Pressable
                         accessibilityRole="button"

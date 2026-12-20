@@ -151,12 +151,14 @@ function StageReviewScreenshotThumbnail(props: {
       className="gap-1 overflow-hidden rounded-xl border border-border-subtle bg-screen p-1 active:opacity-75"
     >
       {url ? (
-        <Image
-          source={assetImageSource(props.environmentId, resource, url)}
-          cachePolicy="memory-disk"
-          style={{ width: 140, height: 88, borderRadius: 8 }}
-          contentFit="cover"
-        />
+        <View className="h-[88px] w-[140px] overflow-hidden rounded-lg bg-muted/40">
+          <Image
+            source={assetImageSource(props.environmentId, resource, url)}
+            cachePolicy="memory-disk"
+            style={{ width: "100%", height: "100%" }}
+            contentFit="contain"
+          />
+        </View>
       ) : (
         <View className="h-[88px] w-[140px] items-center justify-center rounded-lg bg-muted">
           <SymbolView name="photo" size={18} tintColorClassName="accent-foreground-tertiary" />
@@ -1358,6 +1360,7 @@ export interface DiscussionTurnSummaryRowProps {
   readonly onSummarize: (turn: number, memberIndex?: number) => void;
   readonly canImplement?: boolean;
   readonly hasLiveImplementation?: boolean;
+  readonly stageReviewSettled?: boolean;
   readonly canStageReview?: boolean;
   readonly canReopenForReview?: boolean;
   readonly turnImplementations?: ReadonlyArray<DiscussionLinkableImplementation>;
@@ -1452,6 +1455,7 @@ export function DiscussionTurnSummaryRow(props: DiscussionTurnSummaryRowProps) {
           canSummarize={props.canSummarize && summaryTarget.canSummarize}
           busy={props.summarizing}
           implementLabel={implementLabel}
+          implementTone={props.stageReviewSettled ? "secondary" : "primary"}
           onImplement={
             props.canImplement === true && props.onImplement !== undefined
               ? () => props.onImplement?.(turn, summaryMarkdown)

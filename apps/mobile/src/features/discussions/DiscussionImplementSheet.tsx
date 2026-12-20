@@ -626,7 +626,11 @@ export function DiscussionImplementSheet(props: DiscussionImplementSheetProps) {
                 <Text className="text-2xs text-foreground-muted">
                   {props.hasBlockingStageReview === true
                     ? gt`Another automatic stage review is already active in this discussion.`
-                    : gt`Freezes the completed snapshot and brings the stage report back for review.`}
+                    : draft.stageReviewEnabled &&
+                        props.supportsStageAutoRevise === true &&
+                        draft.stageMaxAutoRevisions > 0
+                      ? gt`Freezes the completed snapshot and brings the stage report back for review. Clear blockers auto-revise up to the limit below.`
+                      : gt`Freezes the completed snapshot and brings the stage report back for review.`}
                 </Text>
               </View>
               <ThemedSwitch

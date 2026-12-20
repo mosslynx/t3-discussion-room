@@ -4789,14 +4789,20 @@
   "63857944167877b5": "Ramènera automatiquement l'instantané figé dans cette discussion une fois terminé.",
   "4a228eb1bc3958d8": "1 blocage détecté · renvoi pour révision",
   "7a40688870d09e95": [["count"], " blocages détectés · renvoi pour révision"],
-  "cc5d6095bca4147d": [
+  "2ca620055b68b73a": ["Revue d'étape en attente d'approbation · ", ["stage"]],
+  "44656fc644298321": "1 membre de la discussion attend votre approbation. Ouvrez la discussion pour répondre.",
+  "b882d37f3b375ea6": [
+    ["count"],
+    " membres de la discussion attendent votre approbation. Ouvrez la discussion pour répondre."
+  ],
+  "eeb4463dcaa222bf": [
     "Revue d'étape en cours · ",
     ["stage"],
     " (",
     ["replied"],
     "/",
     ["total"],
-    ")"
+    " réponses)"
   ],
   "a279312cbf1d834e": "En attente dans le fil d'origine",
   "ba8d5d38bac36bdf": "Envoyé",
@@ -12831,6 +12837,7 @@
   "0332d32d6b28e768": "Run with /swarm",
   "248e1f0e79da08ed": "Examiner automatiquement dans la discussion une fois terminé",
   "e773fc50946ee72b": "Une autre revue d'étape automatique est déjà active dans cette discussion.",
+  "8878cd3f2a9e618a": "Fige l'instantané terminé et ramène le rapport d'étape pour revue. Les blocages clairs déclenchent des révisions automatiques jusqu'à la limite ci-dessous.",
   "cecfaecf84bba2e7": "Fige l'instantané terminé et ramène le rapport d'étape pour revue.",
   "315eb36253022ec9": "Nom de l'étape (ex. Phase 1)",
   "6aac50080eaab34c": "Axe de revue (facultatif)",

@@ -4756,14 +4756,20 @@
   "63857944167877b5": "Trará automaticamente o snapshot congelado de volta a esta discussão ao concluir.",
   "4a228eb1bc3958d8": "1 bloqueio encontrado · enviando de volta para revisão",
   "7a40688870d09e95": [["count"], " bloqueios encontrados · enviando de volta para revisão"],
-  "cc5d6095bca4147d": [
+  "2ca620055b68b73a": ["Revisão de etapa aguardando aprovação · ", ["stage"]],
+  "44656fc644298321": "1 membro da discussão está aguardando sua aprovação. Abra a discussão para responder.",
+  "b882d37f3b375ea6": [
+    ["count"],
+    " membros da discussão estão aguardando sua aprovação. Abra a discussão para responder."
+  ],
+  "eeb4463dcaa222bf": [
     "Revisão de etapa em andamento · ",
     ["stage"],
     " (",
     ["replied"],
     "/",
     ["total"],
-    ")"
+    " responderam)"
   ],
   "a279312cbf1d834e": "Aguardando na thread original",
   "ba8d5d38bac36bdf": "Enviado",
@@ -12768,6 +12774,7 @@
   "0332d32d6b28e768": "Run with /swarm",
   "248e1f0e79da08ed": "Revisar automaticamente na discussão ao concluir",
   "e773fc50946ee72b": "Outra revisão automática de etapa já está ativa nesta discussão.",
+  "8878cd3f2a9e618a": "Congela o snapshot concluído e traz o relatório da etapa para revisão. Bloqueios claros disparam revisões automáticas até o limite abaixo.",
   "cecfaecf84bba2e7": "Congela o snapshot concluído e traz o relatório da etapa para revisão.",
   "315eb36253022ec9": "Nome da etapa (ex.: Fase 1)",
   "6aac50080eaab34c": "Foco da revisão (opcional)",

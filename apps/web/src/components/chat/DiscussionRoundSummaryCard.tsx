@@ -142,6 +142,7 @@ export function DiscussionRoundSummaryCard({
   onSummarize,
   canImplement = false,
   hasContinueTarget = false,
+  implementButtonVariant = "default",
   onImplement,
 }: {
   readonly turn: number;
@@ -161,6 +162,7 @@ export function DiscussionRoundSummaryCard({
   readonly onSummarize?: ((memberIndex?: number) => void) | undefined;
   readonly canImplement?: boolean | undefined;
   readonly hasContinueTarget?: boolean | undefined;
+  readonly implementButtonVariant?: "default" | "outline" | undefined;
   readonly onImplement?: ((summaryMarkdown: string) => void) | undefined;
 }) {
   const gt = useGT();
@@ -370,7 +372,7 @@ export function DiscussionRoundSummaryCard({
       ) : null}
       {canImplement && onImplement ? (
         <div className="mt-3 flex flex-wrap items-center justify-end gap-2 border-t border-border/50 pt-3">
-          <Button size="xs" variant="default" onClick={() => onImplement(markdown)}>
+          <Button size="xs" variant={implementButtonVariant} onClick={() => onImplement(markdown)}>
             <PlayIcon aria-hidden />
             {hasContinueTarget ? <T>Send revisions…</T> : <T>Implement…</T>}
           </Button>

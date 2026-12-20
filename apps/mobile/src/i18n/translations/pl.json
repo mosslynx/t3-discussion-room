@@ -4902,7 +4902,21 @@
   "63857944167877b5": "Po zakończeniu automatycznie przekaże zamrożoną migawkę z powrotem do tej dyskusji w celu przeglądu.",
   "4a228eb1bc3958d8": "Znaleziono 1 bloker · odsyłanie do poprawy",
   "7a40688870d09e95": ["Znaleziono ", ["count"], " blokery · odsyłanie do poprawy"],
-  "cc5d6095bca4147d": ["Trwa przegląd etapu · ", ["stage"], " (", ["replied"], "/", ["total"], ")"],
+  "2ca620055b68b73a": ["Przegląd etapu czeka na zatwierdzenie · ", ["stage"]],
+  "44656fc644298321": "1 uczestnik dyskusji czeka na Twoje zatwierdzenie. Otwórz dyskusję, aby odpowiedzieć.",
+  "b882d37f3b375ea6": [
+    ["count"],
+    " uczestników dyskusji czeka na Twoje zatwierdzenie. Otwórz dyskusję, aby odpowiedzieć."
+  ],
+  "eeb4463dcaa222bf": [
+    "Trwa przegląd etapu · ",
+    ["stage"],
+    " (",
+    ["replied"],
+    "/",
+    ["total"],
+    " odpowiedzi)"
+  ],
   "a279312cbf1d834e": "Oczekiwanie w oryginalnym wątku",
   "ba8d5d38bac36bdf": "Wysłano",
   "d9fb5f81e4193e31": "Niewysłane",
@@ -13793,6 +13807,7 @@
   "0332d32d6b28e768": "Run with /swarm",
   "248e1f0e79da08ed": "Automatycznie przekaż do przeglądu w dyskusji po zakończeniu",
   "e773fc50946ee72b": "W tej dyskusji jest już aktywny inny automatyczny przegląd etapu.",
+  "8878cd3f2a9e618a": "Zamraża ukończoną migawkę i przekazuje raport etapu do przeglądu. Wyraźne blokery są automatycznie poprawiane w ramach poniższego limitu.",
   "cecfaecf84bba2e7": "Zamraża ukończoną migawkę i przekazuje raport etapu do przeglądu.",
   "315eb36253022ec9": "Nazwa etapu (np. Etap 1)",
   "6aac50080eaab34c": "Zakres przeglądu (opcjonalnie)",

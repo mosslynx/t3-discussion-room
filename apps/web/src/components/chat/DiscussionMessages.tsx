@@ -409,7 +409,7 @@ function DiscussionStageScreenshotTile({
             alt={attachment.name}
             name={attachment.name}
             mimeType={attachment.mimeType}
-            className="size-full object-cover transition-transform duration-200 group-hover/shot:scale-[1.02]"
+            className="size-full object-contain p-1 transition-transform duration-200 group-hover/shot:scale-[1.02]"
           />
         ) : (
           <div className="flex size-full items-center justify-center text-muted-foreground">
@@ -687,6 +687,38 @@ function DiscussionStageReviewConfirmationBar({
       resolve: m,
     });
     const isWarning = display.tone === "warning";
+    const isPassed = display.tone === "success";
+    const editRevisionsButton = onEditRevisions ? (
+      <Button
+        size="xs"
+        variant={isPassed ? "outline" : "default"}
+        disabled={busy}
+        onClick={() =>
+          onEditRevisions(
+            stageReview,
+            appendMissingStageVerdictBlockers(
+              revisionDraftMarkdown,
+              stageReview.verdict?.blockers,
+              m,
+            ),
+          )
+        }
+      >
+        <PlayIcon aria-hidden />
+        <T>Edit & send revisions…</T>
+      </Button>
+    ) : null;
+    const acceptButton = onAccept ? (
+      <Button
+        size="xs"
+        variant={isPassed ? "default" : "outline"}
+        disabled={busy}
+        onClick={() => onAccept(stageReview)}
+      >
+        <CheckIcon aria-hidden />
+        <T>Accept current result</T>
+      </Button>
+    ) : null;
     return (
       <div
         data-discussion-stage-review-confirmation={stageReview.reviewId}
@@ -729,37 +761,17 @@ function DiscussionStageReviewConfirmationBar({
           </div>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-          {onEditRevisions ? (
-            <Button
-              size="xs"
-              variant="default"
-              disabled={busy}
-              onClick={() =>
-                onEditRevisions(
-                  stageReview,
-                  appendMissingStageVerdictBlockers(
-                    revisionDraftMarkdown,
-                    stageReview.verdict?.blockers,
-                    m,
-                  ),
-                )
-              }
-            >
-              <PlayIcon aria-hidden />
-              <T>Edit & send revisions…</T>
-            </Button>
-          ) : null}
-          {onAccept ? (
-            <Button
-              size="xs"
-              variant="outline"
-              disabled={busy}
-              onClick={() => onAccept(stageReview)}
-            >
-              <CheckIcon aria-hidden />
-              <T>Accept current result</T>
-            </Button>
-          ) : null}
+          {isPassed ? (
+            <>
+              {acceptButton}
+              {editRevisionsButton}
+            </>
+          ) : (
+            <>
+              {editRevisionsButton}
+              {acceptButton}
+            </>
+          )}
           {onCancel ? (
             <Button
               size="xs"
@@ -2726,6 +2738,11 @@ export function DiscussionMessages({
                             onImplementTurn !== undefined
                           }
                           hasContinueTarget={hasContinueTarget}
+                          implementButtonVariant={
+                            turnStageReview !== null && turnStageReview.status !== "failed"
+                              ? "outline"
+                              : "default"
+                          }
                           onImplement={
                             audience === null &&
                             isPublicTurn &&
