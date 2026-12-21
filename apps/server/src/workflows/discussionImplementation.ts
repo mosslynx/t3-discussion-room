@@ -12,6 +12,7 @@ import {
   DiscussionReviewSnapshot,
   DiscussionRoundSummary,
   MessageId,
+  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ProjectId,
   RunId,
   ThreadId,
@@ -48,7 +49,11 @@ import {
   discussionContextRecord,
   formatComposerContextReference,
 } from "@t3tools/shared/composerContextReferences";
-import { formatAutopilotPauseRuleBlock } from "@t3tools/shared/discussionAutopilotPrompt";
+import {
+  containsAutopilotPauseRuleBlock,
+  fitDiscussionPromptWithTail,
+  formatAutopilotPauseRuleBlock,
+} from "@t3tools/shared/discussionAutopilotPrompt";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
@@ -701,6 +706,7 @@ const inspectRecipientWorktree = Effect.fn("DiscussionImplementation.inspectReci
 
 export interface StageReviewPromptAutopilotOptions {
   readonly pauseRule?: string | undefined;
+  readonly omitPauseRule?: boolean | undefined;
   readonly allowAutonomousMilestones: true;
 }
 
@@ -710,7 +716,8 @@ export function formatStageReviewPromptNote(
 ): string {
   const stage = request.stage?.trim() || "this stage";
   if (autopilot?.allowAutonomousMilestones === true) {
-    const pauseRuleBlock = formatAutopilotPauseRuleBlock(autopilot.pauseRule);
+    const pauseRuleBlock =
+      autopilot.omitPauseRule === true ? null : formatAutopilotPauseRuleBlock(autopilot.pauseRule);
     const lines = [
       `[Discussion Autopilot stage review enabled: ${stage}]`,
       ...(request.focus?.trim() ? [`Review focus: ${request.focus.trim()}`] : []),
@@ -728,6 +735,68 @@ export function formatStageReviewPromptNote(
     "If you captured visual verification screenshots (.png/.jpg/.webp), save them inside this implementation worktree/workspace directory (prefer an ignored directory inside it) and include up to 4 absolute paths in `screenshots` (paths outside the workspace are skipped for security).",
   ];
   return lines.join("\n");
+}
+
+const EMBEDDED_PAUSE_RULE_BLOCK_RE =
+  /\n*Trusted user pause rule[^\n]*\n<trusted_user_pause_rule>[\s\S]*?<\/trusted_user_pause_rule>(?:\n[^\n]*pauseTriggered[^\n]*)?/g;
+
+export function assembleDiscussionImplementationPrompt(input: {
+  readonly baseText: string;
+  readonly stageReview?: DiscussionStageReviewRequest | undefined;
+  readonly autopilot?: StageReviewPromptAutopilotOptions | undefined;
+  readonly trailingReference?: string | undefined;
+  readonly maxChars?: number | undefined;
+}): string {
+  const maxChars = Math.max(
+    1,
+    Math.min(
+      PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+      Math.trunc(input.maxChars ?? PROVIDER_SEND_TURN_MAX_INPUT_CHARS),
+    ),
+  );
+  const trailingRef = input.trailingReference?.trim() ?? "";
+  if (input.stageReview === undefined) {
+    return fitDiscussionPromptWithTail({
+      body: input.baseText,
+      tail: trailingRef || undefined,
+      maxChars,
+    });
+  }
+  const baseHasPauseRule = containsAutopilotPauseRuleBlock(input.baseText);
+  const stageNoteWithoutRule = formatStageReviewPromptNote(
+    input.stageReview,
+    input.autopilot ? { ...input.autopilot, omitPauseRule: true } : undefined,
+  );
+  const stageNoteWithRule = formatStageReviewPromptNote(input.stageReview, input.autopilot);
+  const buildTail = (note: string) => (trailingRef ? `${note}\n\n${trailingRef}` : note);
+
+  if (baseHasPauseRule) {
+    const tailWithoutRule = buildTail(stageNoteWithoutRule);
+    if (input.baseText.length + 2 + tailWithoutRule.length <= maxChars) {
+      return `${input.baseText}\n\n${tailWithoutRule}`;
+    }
+    // Truncation is required: strip any embedded pause-rule block from the body and keep it once
+    // inside the protected tail so truncation never cuts it out or duplicates it.
+    if (input.autopilot?.pauseRule?.trim()) {
+      const strippedBody = input.baseText.replace(EMBEDDED_PAUSE_RULE_BLOCK_RE, "").trimEnd();
+      return fitDiscussionPromptWithTail({
+        body: strippedBody,
+        tail: buildTail(stageNoteWithRule),
+        maxChars,
+      });
+    }
+    return fitDiscussionPromptWithTail({
+      body: input.baseText,
+      tail: tailWithoutRule,
+      maxChars,
+    });
+  }
+
+  return fitDiscussionPromptWithTail({
+    body: input.baseText,
+    tail: buildTail(stageNoteWithRule),
+    maxChars,
+  });
 }
 
 export function formatUntrustedStageReportSection(
@@ -2657,6 +2726,18 @@ export function resolveConfirmedDiscussionImplementerMember(
   return undefined;
 }
 
+export interface LaunchDiscussionImplementationAutoContinueGuard {
+  readonly afterRunId: RunId;
+  readonly implementationRunId?: RunId | undefined;
+  readonly expectedProjectId: ProjectId;
+  readonly expectedRuntimeMode: RuntimeMode;
+  readonly expectedInteractionMode: ProviderInteractionMode;
+  readonly expectedWorktreePath: string | null;
+  readonly expectedWorkspaceRoot: string;
+  readonly expectedModelSelection: ModelSelection;
+  readonly expectedAuthSessionId?: AuthSessionId | undefined;
+}
+
 export const launchDiscussionImplementation = Effect.fn("DiscussionImplementation.launch")(
   function* (params: {
     readonly input: WorkflowStartDiscussionImplementationInput;
@@ -2665,6 +2746,7 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
     readonly steps: ReadonlyArray<StepRow>;
     readonly automatedOrigin?: boolean | undefined;
     readonly autopilot?: StageReviewPromptAutopilotOptions | undefined;
+    readonly autoContinueGuard?: LaunchDiscussionImplementationAutoContinueGuard | undefined;
     readonly idempotencyStore?: DiscussionImplementationIdempotencyStore;
     readonly linkImplementation: (
       link: DiscussionImplementationLink,
@@ -2747,10 +2829,11 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
     const basePromptText = normalizeImplementationPromptText(input.text, input.useSwarm);
     const stageOutputSchema =
       input.stageReview !== undefined ? DISCUSSION_STAGE_REPORT_OUTPUT_SCHEMA : undefined;
-    const promptText =
-      input.stageReview !== undefined
-        ? `${basePromptText}\n\n${formatStageReviewPromptNote(input.stageReview, params.autopilot)}`
-        : basePromptText;
+    const promptText = assembleDiscussionImplementationPrompt({
+      baseText: basePromptText,
+      stageReview: input.stageReview,
+      autopilot: params.autopilot,
+    });
     const messageOrigin =
       params.automatedOrigin === true
         ? ({ createdBy: "system", creationSource: "server" } as const)
@@ -2845,6 +2928,53 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
           reason: "Archived implementation thread cannot be continued.",
         });
       }
+      const autoContinueGuard = params.autoContinueGuard;
+      if (autoContinueGuard !== undefined || params.automatedOrigin === true) {
+        if (validatedTarget.thread.settledOverride === "settled") {
+          return yield* new DiscussionImplementationError({
+            reason: "Implementation thread was settled by the user.",
+          });
+        }
+        if (autoContinueGuard !== undefined) {
+          if (
+            validatedTarget.thread.projectId !== autoContinueGuard.expectedProjectId ||
+            validatedTarget.thread.worktreePath !== autoContinueGuard.expectedWorktreePath ||
+            validatedTarget.project?.workspaceRoot !== autoContinueGuard.expectedWorkspaceRoot ||
+            !modelSelectionsEqual(
+              validatedTarget.thread.modelSelection,
+              autoContinueGuard.expectedModelSelection,
+            )
+          ) {
+            return yield* new DiscussionImplementationError({
+              reason: "Implementation thread workspace or model selection changed.",
+            });
+          }
+          if (
+            validatedTarget.thread.runtimeMode !== autoContinueGuard.expectedRuntimeMode ||
+            validatedTarget.thread.interactionMode !== autoContinueGuard.expectedInteractionMode
+          ) {
+            return yield* new DiscussionImplementationError({
+              reason: "Implementation thread execution mode changed.",
+            });
+          }
+        } else {
+          if (
+            !modelSelectionsEqual(validatedTarget.thread.modelSelection, input.modelSelection) ||
+            (input.workspace === "root"
+              ? validatedTarget.thread.worktreePath !== null
+              : validatedTarget.thread.worktreePath === null)
+          ) {
+            return yield* new DiscussionImplementationError({
+              reason: "Implementation thread workspace or model selection changed.",
+            });
+          }
+          if (validatedTarget.thread.runtimeMode !== input.runtimeMode) {
+            return yield* new DiscussionImplementationError({
+              reason: "Implementation thread execution mode changed.",
+            });
+          }
+        }
+      }
       const targetRecords = yield* threads
         .getThreadRecords(
           continueThreadId,
@@ -2857,6 +2987,7 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
             (cause) =>
               new DiscussionImplementationError({
                 reason: `Could not read implementation thread ${continueThreadId}.`,
+                retryable: !isProjectionThreadNotFoundCause(cause),
                 cause,
               }),
           ),
@@ -2892,32 +3023,78 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
           !collectComposerContextReferences(promptText).some(
             (item) => item.contextId === source.contextId,
           );
-        const sent = yield* threads
-          .sendToThread({
-            projectId: validatedTarget.thread.projectId,
-            commandId: launchCommandId,
-            threadId: continueThreadId,
-            messageId,
-            text: needsReference
-              ? `${promptText}\n\n${formatComposerContextReference(source)}`
-              : promptText,
-            attachments: [],
-            ...(messageContext === undefined ? {} : { context: messageContext }),
-            runtimeMode: input.runtimeMode,
-            mode: "queue",
-            ...(stageOutputSchema === undefined ? {} : { outputSchema: stageOutputSchema }),
-            ...messageOrigin,
-          })
-          .pipe(
-            Effect.provideService(SqlClient.SafeIntegers, false),
-            Effect.mapError(
-              (cause) =>
-                new DiscussionImplementationError({
-                  reason: cause.message,
-                  cause,
+        const continuePromptText = needsReference
+          ? assembleDiscussionImplementationPrompt({
+              baseText: basePromptText,
+              stageReview: input.stageReview,
+              autopilot: params.autopilot,
+              trailingReference: formatComposerContextReference(source),
+            })
+          : promptText;
+        const dispatchEffect = threads.sendToThread({
+          projectId: validatedTarget.thread.projectId,
+          commandId: launchCommandId,
+          threadId: continueThreadId,
+          messageId,
+          text: continuePromptText,
+          attachments: [],
+          ...(messageContext === undefined ? {} : { context: messageContext }),
+          ...(autoContinueGuard === undefined ? { runtimeMode: input.runtimeMode } : {}),
+          mode: autoContinueGuard === undefined ? "queue" : "auto",
+          ...(stageOutputSchema === undefined ? {} : { outputSchema: stageOutputSchema }),
+          ...(autoContinueGuard === undefined
+            ? {}
+            : {
+                requireIdleAfterRun: {
+                  afterRunId: autoContinueGuard.afterRunId,
+                  ...(autoContinueGuard.implementationRunId === undefined
+                    ? {}
+                    : { implementationRunId: autoContinueGuard.implementationRunId }),
+                  expectedProjectId: autoContinueGuard.expectedProjectId,
+                  expectedRuntimeMode: autoContinueGuard.expectedRuntimeMode,
+                  expectedInteractionMode: autoContinueGuard.expectedInteractionMode,
+                  expectedWorktreePath: autoContinueGuard.expectedWorktreePath,
+                  expectedWorkspaceRoot: autoContinueGuard.expectedWorkspaceRoot,
+                  expectedModelSelection: autoContinueGuard.expectedModelSelection,
+                  ...(autoContinueGuard.expectedAuthSessionId === undefined
+                    ? {}
+                    : { expectedAuthSessionId: autoContinueGuard.expectedAuthSessionId }),
+                },
+              }),
+          ...messageOrigin,
+        });
+        const guardedDispatchEffect =
+          autoContinueGuard !== undefined
+            ? dispatchEffect.pipe(
+                Effect.provideService(DispatchModeLimit, {
+                  runtimeMode: autoContinueGuard.expectedRuntimeMode,
+                  interactionMode: autoContinueGuard.expectedInteractionMode,
                 }),
-            ),
-          );
+              )
+            : params.automatedOrigin === true
+              ? dispatchEffect.pipe(
+                  Effect.provideService(DispatchModeLimit, {
+                    runtimeMode: input.runtimeMode,
+                    interactionMode: validatedTarget.thread.interactionMode,
+                  }),
+                )
+              : dispatchEffect;
+        const sent = yield* guardedDispatchEffect.pipe(
+          Effect.provideService(SqlClient.SafeIntegers, false),
+          Effect.mapError((cause) => {
+            const retryable =
+              cause._tag === "ThreadManagementDurableRunProjectionError" ||
+              cause._tag === "OrchestratorRequireIdleReadError" ||
+              ((cause._tag === "ThreadManagementProjectionLoadError" ||
+                cause._tag === "OrchestratorProjectionError") &&
+                !isProjectionThreadNotFoundCause(cause.cause));
+            return new DiscussionImplementationError({
+              reason: cause.message,
+              ...(retryable ? { retryable: true } : {}),
+              cause,
+            });
+          }),
+        );
         implementationRunId = sent.run.id;
       }
       const preservedMember = resolveConfirmedDiscussionImplementerMember(

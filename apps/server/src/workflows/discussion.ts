@@ -8,6 +8,7 @@ import {
   DiscussionInput,
   DiscussionMaterials,
   getProviderAttachmentLimitError,
+  isProviderSendTurnSupportedImageMimeType,
   DiscussionMessage,
   discussionMessageStep,
   discussionProjectTag,
@@ -17,11 +18,13 @@ import {
   discussionSummaryStep,
   DiscussionSummaryModel,
   DiscussionTurnDelivery,
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   resolveDiscussionAutopilot,
   resolveDiscussionMemberDelivery,
   resolveDiscussionReviewSnapshot,
   resolveDiscussionStageReviews,
+  type ChatAttachment,
   type ChatFileAttachment,
   type DiscussionDeliveryFailureReasonCode,
   type DiscussionDeliveryMemberRecord,
@@ -222,6 +225,50 @@ export const discussion = workflow(
 const isMaterials = Schema.is(DiscussionMaterials);
 const decodeMessage = Schema.decodeOption(Schema.fromJsonString(DiscussionMessage));
 const decodeRoundSummary = Schema.decodeUnknownOption(DiscussionRoundSummary);
+
+interface PreSendFailureMetadata {
+  readonly reasonCode?: DiscussionDeliveryFailureReasonCode | undefined;
+  readonly actualChars?: number | undefined;
+  readonly limitChars?: number | undefined;
+  readonly maxInputChars?: number | undefined;
+  readonly attachmentCount?: number | undefined;
+  readonly maxAttachments?: number | undefined;
+  readonly totalImageBytes?: number | undefined;
+  readonly maxTotalImageBytes?: number | undefined;
+  readonly historyFileBytes?: number | undefined;
+  readonly maxHistoryFileBytes?: number | undefined;
+}
+
+const MAX_TOTAL_IMAGE_BYTES = 80 * 1024 * 1024;
+
+export function inspectAttachmentLimitFailure(
+  attachments: ReadonlyArray<Pick<ChatAttachment, "type" | "mimeType" | "sizeBytes">>,
+): ({ readonly reason: string } & PreSendFailureMetadata) | undefined {
+  const reason = getProviderAttachmentLimitError(attachments);
+  if (reason === undefined) return undefined;
+  if (attachments.length > PROVIDER_SEND_TURN_MAX_ATTACHMENTS) {
+    return {
+      reason,
+      reasonCode: "attachment_limit_exceeded",
+      attachmentCount: attachments.length,
+      maxAttachments: PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+    };
+  }
+  const totalImageBytes = attachments.reduce(
+    (total, attachment) =>
+      total +
+      (attachment.type === "image" || isProviderSendTurnSupportedImageMimeType(attachment.mimeType)
+        ? attachment.sizeBytes
+        : 0),
+    0,
+  );
+  return {
+    reason,
+    reasonCode: "attachment_limit_exceeded",
+    totalImageBytes,
+    maxTotalImageBytes: MAX_TOTAL_IMAGE_BYTES,
+  };
+}
 
 function summarySnapshotFromStep(
   turn: number,
@@ -971,14 +1018,14 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
             attachmentsDir,
           });
           const rawTooLong = rawTotalChars > PROVIDER_SEND_TURN_MAX_INPUT_CHARS;
-          const rawAttachmentError = raw.materials
-            ? getProviderAttachmentLimitError(raw.materials.attachments)
+          const rawAttachmentFailure = raw.materials
+            ? inspectAttachmentLimitFailure(raw.materials.attachments)
             : undefined;
           const rawContextError =
-            raw.materials && rawAttachmentError === undefined && !isMaterials(raw.materials)
+            raw.materials && rawAttachmentFailure === undefined && !isMaterials(raw.materials)
               ? "The selected context exceeds the discussion limit."
               : undefined;
-          const rawAttachmentLimit = rawAttachmentError ?? rawContextError;
+          const rawAttachmentLimit = rawAttachmentFailure?.reason ?? rawContextError;
           if (!rawTooLong && rawAttachmentLimit === undefined) {
             const delivery: DiscussionDeliveryMemberRecord = {
               mode: "full",
@@ -999,15 +1046,7 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
 
           const shouldRecordSpecialDelivery =
             !hasStartedThread || turnDeliveryPasses[`${pass}:${plan.member}`] === undefined;
-          const failOrReconnectPreSend = (
-            reason: string,
-            meta?: {
-              readonly reasonCode?: DiscussionDeliveryFailureReasonCode | undefined;
-              readonly actualChars?: number | undefined;
-              readonly limitChars?: number | undefined;
-              readonly maxInputChars?: number | undefined;
-            },
-          ) => {
+          const failOrReconnectPreSend = (reason: string, meta?: PreSendFailureMetadata) => {
             if (existingStep !== undefined) {
               // Step already started (or may have already persisted a deterministic turn before
               // stepThread committed, or already dispatched retry round 1): never bypass journal
@@ -1030,6 +1069,24 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
               ...(meta?.actualChars === undefined ? {} : { actualChars: meta.actualChars }),
               ...(meta?.limitChars === undefined ? {} : { limitChars: meta.limitChars }),
               ...(meta?.maxInputChars === undefined ? {} : { maxInputChars: meta.maxInputChars }),
+              ...(meta?.attachmentCount === undefined
+                ? {}
+                : { attachmentCount: meta.attachmentCount }),
+              ...(meta?.maxAttachments === undefined
+                ? {}
+                : { maxAttachments: meta.maxAttachments }),
+              ...(meta?.totalImageBytes === undefined
+                ? {}
+                : { totalImageBytes: meta.totalImageBytes }),
+              ...(meta?.maxTotalImageBytes === undefined
+                ? {}
+                : { maxTotalImageBytes: meta.maxTotalImageBytes }),
+              ...(meta?.historyFileBytes === undefined
+                ? {}
+                : { historyFileBytes: meta.historyFileBytes }),
+              ...(meta?.maxHistoryFileBytes === undefined
+                ? {}
+                : { maxHistoryFileBytes: meta.maxHistoryFileBytes }),
             };
             recordMemberDelivery(plan.member, delivery, true);
             preparedPlans.push({ kind: "failed_pre_send", reason, delivery });
@@ -1092,10 +1149,8 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
             raw.materials.attachments.length > (currentTurnMaterials?.attachments.length ?? 0);
 
           if (priorRecords.length === 0 && !hasHistoricalAttachments) {
-            if (rawAttachmentError !== undefined) {
-              failOrReconnectPreSend(rawAttachmentError, {
-                reasonCode: "attachment_limit_exceeded",
-              });
+            if (rawAttachmentFailure !== undefined) {
+              failOrReconnectPreSend(rawAttachmentFailure.reason, rawAttachmentFailure);
             } else if (rawContextError !== undefined) {
               failOrReconnectPreSend(rawContextError, {
                 reasonCode: "context_limit_exceeded",
@@ -1126,10 +1181,8 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
               : null;
 
           let historyAttachment: ChatFileAttachment | null = null;
-          let attachmentFailure: {
-            readonly reason: string;
-            readonly reasonCode?: DiscussionDeliveryFailureReasonCode | undefined;
-          } | null = null;
+          let attachmentFailure: ({ readonly reason: string } & PreSendFailureMetadata) | null =
+            null;
           if (historyDocument !== null) {
             const writeResult = yield* Activity.make({
               name: `discussion/history-attachment/${turn}/${pass}/${plan.member}`,
@@ -1148,6 +1201,12 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
               attachmentFailure = {
                 reason: writeResult.reason,
                 reasonCode: "attachment_limit_exceeded",
+                ...(writeResult.historyFileBytes === undefined
+                  ? {}
+                  : { historyFileBytes: writeResult.historyFileBytes }),
+                ...(writeResult.maxHistoryFileBytes === undefined
+                  ? {}
+                  : { maxHistoryFileBytes: writeResult.maxHistoryFileBytes }),
               };
             } else if (writeResult.kind === "write_failed") {
               attachmentFailure = { reason: writeResult.reason };
@@ -1155,12 +1214,7 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
           }
 
           if (attachmentFailure !== null) {
-            failOrReconnectPreSend(
-              attachmentFailure.reason,
-              attachmentFailure.reasonCode === undefined
-                ? undefined
-                : { reasonCode: attachmentFailure.reasonCode },
-            );
+            failOrReconnectPreSend(attachmentFailure.reason, attachmentFailure);
             continue;
           }
 
@@ -1168,19 +1222,17 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
             ...(currentTurnMaterials ? [currentTurnMaterials] : []),
             ...(historyAttachment ? [{ attachments: [historyAttachment] }] : []),
           ]);
-          const catchUpAttachmentError = catchUpMaterials
-            ? getProviderAttachmentLimitError(catchUpMaterials.attachments)
+          const catchUpAttachmentFailure = catchUpMaterials
+            ? inspectAttachmentLimitFailure(catchUpMaterials.attachments)
             : undefined;
           const catchUpContextError =
             catchUpMaterials &&
-            catchUpAttachmentError === undefined &&
+            catchUpAttachmentFailure === undefined &&
             !isMaterials(catchUpMaterials)
               ? "The selected context exceeds the discussion limit."
               : undefined;
-          if (catchUpAttachmentError !== undefined) {
-            failOrReconnectPreSend(catchUpAttachmentError, {
-              reasonCode: "attachment_limit_exceeded",
-            });
+          if (catchUpAttachmentFailure !== undefined) {
+            failOrReconnectPreSend(catchUpAttachmentFailure.reason, catchUpAttachmentFailure);
             continue;
           }
           if (catchUpContextError !== undefined) {

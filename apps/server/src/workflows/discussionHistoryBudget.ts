@@ -818,7 +818,12 @@ export function buildBudgetedDiscussionCatchUpPrompt(
 export const FrozenHistoryAttachmentWriteResultSchema = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("written"), attachment: ChatFileAttachment }),
   Schema.Struct({ kind: Schema.Literal("no_storage") }),
-  Schema.Struct({ kind: Schema.Literal("too_large"), reason: Schema.String }),
+  Schema.Struct({
+    kind: Schema.Literal("too_large"),
+    reason: Schema.String,
+    historyFileBytes: Schema.optionalKey(NonNegativeInt),
+    maxHistoryFileBytes: Schema.optionalKey(NonNegativeInt),
+  }),
   Schema.Struct({ kind: Schema.Literal("write_failed"), reason: Schema.String }),
 ]);
 export type FrozenHistoryAttachmentWriteResult =
@@ -855,6 +860,8 @@ export const writeFrozenDiscussionHistoryAttachment = Effect.fn(
     return {
       kind: "too_large",
       reason: `Frozen discussion history exceeds the ${Math.round(PROVIDER_SEND_TURN_MAX_FILE_BYTES / (1024 * 1024))} MiB file attachment limit.`,
+      historyFileBytes: input.document.byteLength,
+      maxHistoryFileBytes: PROVIDER_SEND_TURN_MAX_FILE_BYTES,
     };
   }
   const configOption = yield* Effect.serviceOption(ServerConfig);

@@ -4,16 +4,21 @@ import { assert, describe, expect, it } from "@effect/vitest";
 import {
   AuthOrchestrationOperateScope,
   AuthSessionId,
+  ChatAttachmentId,
   DISCUSSION_WORKFLOW,
   EnvironmentId,
   MessageId,
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ProjectId,
   ProviderInstanceId,
   RunId,
+  ThreadId,
   type DiscussionAutopilotRecord,
   type DiscussionMessage,
   type DiscussionStageReport,
+  type DiscussionStageReviewRecord,
   type DiscussionStageVerdict,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -31,6 +36,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
+import * as Result from "effect/Result";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as AuthSessions from "../persistence/AuthSessions.ts";
@@ -47,10 +53,14 @@ import WorkflowOpenedRunReceiptsMigration from "../persistence/Migrations/122_Wo
 import WorkflowRunTagIndexMigration from "../persistence/Migrations/123_WorkflowRunTagIndex.ts";
 import WorkflowRunResultPreviewsMigration from "../persistence/Migrations/131_WorkflowRunResultPreviews.ts";
 import { ServerConfig } from "../config.ts";
-import { discussion } from "./discussion.ts";
+import { DispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
+import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { discussion, inspectAttachmentLimitFailure } from "./discussion.ts";
 import {
   decideAutopilot,
   detectRepeatedBlockerHint,
+  evaluateAutopilotFinalDeliveryAcceptance,
   formatAutopilotAdvancePrompt,
   formatAutopilotCollectReportPrompt,
   formatAutopilotContinueDiscussionPrompt,
@@ -58,10 +68,18 @@ import {
   formatAutopilotKickoffPrompt,
   formatAutopilotRevisePrompt,
   formatTrustedPauseRuleBlock,
+  isAutopilotGoalCompleted,
   parsePlanVerdictSummaryResult,
 } from "./discussionAutopilot.ts";
-import { buildBudgetedDiscussionCatchUpPrompt } from "./discussionHistoryBudget.ts";
-import { formatStageReviewPromptNote } from "./discussionImplementation.ts";
+import {
+  buildBudgetedDiscussionCatchUpPrompt,
+  writeFrozenDiscussionHistoryAttachment,
+} from "./discussionHistoryBudget.ts";
+import {
+  assembleDiscussionImplementationPrompt,
+  formatStageReviewPromptNote,
+  launchDiscussionImplementation,
+} from "./discussionImplementation.ts";
 import {
   cloneRetainedStageReviewScreenshots,
   evaluateStageReviewVerdict,
@@ -987,6 +1005,7 @@ const makeDiscussionTestRuntime = Effect.fn("makeDiscussionTestRuntime")(functio
     database,
   );
   const agents = WorkflowAgents.of({
+    retainMaterials: (_runId, materials) => Effect.succeed({ materials, release: Effect.void }),
     start: (input) =>
       Effect.gen(function* () {
         turns.set(input.key, yield* Deferred.make<AgentResult>());
@@ -1448,5 +1467,553 @@ it.effect(
         Effect.scoped,
         Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
       );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+describe("P0-2 unified final-delivery acceptance and goal completion", () => {
+  const baseSha = "1111111111111111111111111111111111111111";
+  const otherSha = "2222222222222222222222222222222222222222";
+  const snapSha = "3333333333333333333333333333333333333333";
+  const implRunId = RunId.make("run:impl:1");
+  const settledRunId = RunId.make("run:impl:2");
+
+  const validAutopilot = makeAutopilotRecord({
+    phase: "implementing",
+    initialBaseRef: baseSha,
+    activeReviewId: "review-final",
+  });
+
+  const validReview: DiscussionStageReviewRecord = {
+    reviewId: "review-final",
+    autopilotId: "ap-1",
+    isFinalAudit: true,
+    threadId: ThreadId.make("thread:impl:1"),
+    implementationRunId: implRunId,
+    settledRunId,
+    stage: "Final delivery audit",
+    followUps: 2,
+    status: "awaiting_confirmation",
+    snapshotOid: snapSha,
+    preparedCompareBase: baseSha,
+    report: { ...baseReport, goalCompleted: true, remainingStages: [] },
+    verdict: { ...passVerdict, goalCompleted: true },
+    createdAt: "2026-12-21T00:00:00.000Z",
+    updatedAt: "2026-12-21T00:00:00.000Z",
+  };
+
+  it("enforces contradictory completion checks and explicit goalCompleted on final audit while keeping intermediate fields optional", () => {
+    expect(
+      isAutopilotGoalCompleted({
+        report: baseReport,
+        verdict: passVerdict,
+        isFinalAudit: false,
+      }),
+    ).toBe(false);
+    expect(
+      isAutopilotGoalCompleted({
+        report: { ...baseReport, remainingStages: [] },
+        verdict: passVerdict,
+        isFinalAudit: false,
+      }),
+    ).toBe(true);
+    expect(
+      isAutopilotGoalCompleted({
+        report: { ...baseReport, goalCompleted: true },
+        verdict: passVerdict,
+        isFinalAudit: false,
+      }),
+    ).toBe(true);
+
+    expect(
+      isAutopilotGoalCompleted({
+        report: { ...baseReport, goalCompleted: true, remainingStages: ["Finish docs"] },
+        verdict: { ...passVerdict, goalCompleted: true },
+        isFinalAudit: true,
+      }),
+    ).toBe(false);
+    expect(
+      isAutopilotGoalCompleted({
+        report: { ...baseReport, status: "partial", goalCompleted: true },
+        verdict: { ...passVerdict, goalCompleted: true },
+        isFinalAudit: true,
+      }),
+    ).toBe(false);
+
+    expect(
+      isAutopilotGoalCompleted({
+        report: { ...baseReport, goalCompleted: true, remainingStages: [] },
+        verdict: passVerdict,
+        isFinalAudit: true,
+      }),
+    ).toBe(false);
+    expect(
+      isAutopilotGoalCompleted({
+        report: { ...baseReport, goalCompleted: true, remainingStages: [] },
+        verdict: { ...passVerdict, goalCompleted: true },
+        isFinalAudit: true,
+      }),
+    ).toBe(true);
+
+    expect(
+      decideAutopilot(validAutopilot, {
+        phase: "implementing",
+        reviewId: "review-final",
+        report: { ...baseReport, goalCompleted: true, remainingStages: [] },
+        verdict: passVerdict,
+        snapshotOid: snapSha,
+        actualCompareBase: baseSha,
+        singleSelfReview: false,
+        validIndependentReviewCount: 2,
+        isFinalAudit: true,
+      }),
+    ).toMatchObject({ _tag: "final_audit" });
+
+    expect(
+      decideAutopilot(validAutopilot, {
+        phase: "implementing",
+        reviewId: "review-final",
+        report: { ...baseReport, goalCompleted: true, remainingStages: ["Polish UX"] },
+        verdict: { ...passVerdict, goalCompleted: true },
+        snapshotOid: snapSha,
+        actualCompareBase: baseSha,
+        singleSelfReview: false,
+        validIndependentReviewCount: 2,
+        isFinalAudit: true,
+      }),
+    ).toMatchObject({ _tag: "advance", nextHint: "Polish UX" });
+  });
+
+  it("checks the entire final-delivery acceptance checklist consistently", () => {
+    const baseInput = {
+      autopilot: validAutopilot,
+      review: validReview,
+      expectedReviewId: "review-final",
+      expectedRunId: settledRunId,
+      actualCompareBase: baseSha,
+      actualSnapshotOid: snapSha,
+      singleSelfReview: false,
+      validIndependentReviewCount: 2,
+      hasNewerImplementationRun: false,
+      hasNewerPublicDiscussion: false,
+      hasLiveCohortWork: false,
+    };
+
+    expect(evaluateAutopilotFinalDeliveryAcceptance(baseInput)).toEqual({
+      accepted: true,
+      action: "deliver",
+    });
+
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        ...baseInput,
+        review: { ...validReview, autopilotId: "ap-other" },
+      }),
+    ).toMatchObject({ accepted: false, action: "pause", code: "autopilot_mismatch" });
+
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        ...baseInput,
+        expectedReviewId: "review-newer",
+      }),
+    ).toMatchObject({ accepted: false, action: "pause", code: "review_mismatch" });
+
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        ...baseInput,
+        expectedRunId: RunId.make("run:other"),
+      }),
+    ).toMatchObject({ accepted: false, action: "pause", code: "run_mismatch" });
+
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        ...baseInput,
+        actualCompareBase: null,
+      }),
+    ).toMatchObject({ accepted: false, action: "re_audit", code: "compare_base_mismatch" });
+
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        ...baseInput,
+        actualCompareBase: otherSha,
+      }),
+    ).toMatchObject({ accepted: false, action: "re_audit", code: "compare_base_mismatch" });
+
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        ...baseInput,
+        actualSnapshotOid: null,
+      }),
+    ).toMatchObject({ accepted: false, action: "re_audit", code: "missing_snapshot" });
+
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        ...baseInput,
+        review: { ...validReview, stale: true },
+      }),
+    ).toMatchObject({ accepted: false, action: "re_audit", code: "stale_snapshot" });
+
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        ...baseInput,
+        review: { ...validReview, autoStopReason: "single_self_review" },
+      }),
+    ).toMatchObject({ accepted: false, action: "re_audit", code: "single_self_review" });
+
+    expect(
+      decideAutopilot(validAutopilot, {
+        phase: "implementing",
+        reviewId: "review-final",
+        report: { ...baseReport, goalCompleted: true, remainingStages: [] },
+        verdict: { ...passVerdict, goalCompleted: true },
+        snapshotOid: snapSha,
+        actualCompareBase: baseSha,
+        singleSelfReview: true,
+        validIndependentReviewCount: 0,
+        isFinalAudit: true,
+        stopReason: "single_self_review",
+      }),
+    ).toMatchObject({ _tag: "pause", pauseTriggered: false });
+
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        ...baseInput,
+        review: { ...validReview, autoStopReason: "authorization_changed" },
+      }),
+    ).toMatchObject({ accepted: false, action: "pause", code: "unsafe_stop_reason" });
+
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        ...baseInput,
+        singleSelfReview: true,
+        validIndependentReviewCount: 0,
+      }),
+    ).toMatchObject({ accepted: false, action: "re_audit", code: "single_self_review" });
+
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        ...baseInput,
+        hasNewerImplementationRun: true,
+      }),
+    ).toMatchObject({ accepted: false, action: "re_audit", code: "newer_implementation_run" });
+
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        ...baseInput,
+        hasNewerPublicDiscussion: true,
+      }),
+    ).toMatchObject({ accepted: false, action: "pause", code: "newer_public_discussion" });
+
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        ...baseInput,
+        hasLiveCohortWork: true,
+      }),
+    ).toMatchObject({ accepted: false, action: "pause", code: "live_cohort_work" });
+  });
+});
+
+describe("P2-2 final prompt budgeting and single pauseRule injection", () => {
+  it("budgets kickoff + stage-report tail strictly within maxChars and injects pauseRule exactly once", () => {
+    const pauseRule = "Ask me before altering auth tables";
+    const kickoff = formatAutopilotKickoffPrompt({
+      discussionRef: { environmentId: ENV_LOCAL, runId: "run-p2-2" },
+      discussionTitle: "Autopilot budget",
+      originalQuestion: "Build the feature completely.",
+      planSummaryMarkdown: "P".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS),
+      pauseRule,
+    });
+
+    const assembled = assembleDiscussionImplementationPrompt({
+      baseText: kickoff.text,
+      stageReview: { stage: "Stage 1", focus: "Core wiring" },
+      autopilot: { allowAutonomousMilestones: true, pauseRule },
+    });
+
+    expect(assembled.length).toBeLessThanOrEqual(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+    expect(assembled).toContain("t3_submit_output");
+    expect(assembled).toContain("[Discussion Autopilot stage review enabled: Stage 1]");
+    expect(assembled.match(/<trusted_user_pause_rule>/g)?.length).toBe(1);
+    expect(assembled).toContain(pauseRule);
+
+    const smallKickoff = formatAutopilotKickoffPrompt({
+      discussionRef: { environmentId: ENV_LOCAL, runId: "run-p2-2-small" },
+      discussionTitle: "Small kickoff",
+      originalQuestion: "Build feature Y.",
+      planSummaryMarkdown: "Short plan.",
+      pauseRule,
+    });
+    const smallAssembled = assembleDiscussionImplementationPrompt({
+      baseText: smallKickoff.text,
+      stageReview: { stage: "Stage 1" },
+      autopilot: { allowAutonomousMilestones: true, pauseRule },
+    });
+    expect(smallAssembled.length).toBeLessThanOrEqual(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+    expect(smallAssembled.match(/<trusted_user_pause_rule>/g)?.length).toBe(1);
+    expect(smallAssembled).toContain("t3_submit_output");
+  });
+});
+
+it.effect(
+  "P2-1 emits structured attachment_limit_exceeded metadata for count, image bytes, and oversized frozen history",
+  () =>
+    Effect.gen(function* () {
+      const oversizedHistory = yield* writeFrozenDiscussionHistoryAttachment({
+        runId: "run-history-too-large",
+        turn: 1,
+        pass: 0,
+        member: 0,
+        document: {
+          markdown: "x",
+          byteLength: PROVIDER_SEND_TURN_MAX_FILE_BYTES + 1,
+          indexEntries: [],
+        },
+      });
+      expect(oversizedHistory).toMatchObject({
+        kind: "too_large",
+        historyFileBytes: PROVIDER_SEND_TURN_MAX_FILE_BYTES + 1,
+        maxHistoryFileBytes: PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+      });
+
+      const tooManyFiles = Array.from(
+        { length: PROVIDER_SEND_TURN_MAX_ATTACHMENTS + 1 },
+        (_, i) => ({
+          type: "file" as const,
+          mimeType: "text/plain",
+          sizeBytes: 128 + i,
+        }),
+      );
+      expect(inspectAttachmentLimitFailure(tooManyFiles)).toMatchObject({
+        reasonCode: "attachment_limit_exceeded",
+        attachmentCount: PROVIDER_SEND_TURN_MAX_ATTACHMENTS + 1,
+        maxAttachments: PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+      });
+
+      const tooLargeImages = Array.from({ length: 9 }, () => ({
+        type: "image" as const,
+        mimeType: "image/png",
+        sizeBytes: 10 * 1024 * 1024,
+      }));
+      expect(inspectAttachmentLimitFailure(tooLargeImages)).toMatchObject({
+        reasonCode: "attachment_limit_exceeded",
+        totalImageBytes: 90 * 1024 * 1024,
+        maxTotalImageBytes: 80 * 1024 * 1024,
+      });
+
+      const { runtime, take, end } = yield* makeDiscussionTestRuntime();
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const turn0Images = Array.from({ length: 5 }, (_, index) => ({
+          type: "image" as const,
+          id: ChatAttachmentId.make(`img-a-${index}`),
+          name: `shot-a-${index}.png`,
+          mimeType: "image/png",
+          sizeBytes: 10 * 1024 * 1024,
+        }));
+        const turn1Images = Array.from({ length: 4 }, (_, index) => ({
+          type: "image" as const,
+          id: ChatAttachmentId.make(`img-b-${index}`),
+          name: `shot-b-${index}.png`,
+          mimeType: "image/png",
+          sizeBytes: 10 * 1024 * 1024,
+        }));
+        const { runId } = yield* workflows.start(
+          DISCUSSION_WORKFLOW,
+          {
+            project: "proj-1",
+            baseRef: "d".repeat(40),
+            question: "First batch of screenshots",
+            mode: "chat",
+            participants: fourMembers.slice(0, 2),
+            chat: {
+              visibility: "public",
+              recipients: [0],
+              automatic: false,
+              quotes: [],
+              materials: { attachments: turn0Images },
+            },
+          },
+          { idempotencyKey: "structured-image-bytes-limit" },
+        );
+        for (const item of yield* take(1)) {
+          yield* end(item, "Got batch 1.");
+        }
+        yield* workflows.waitFor(runId, (row) => row.detail === "message-1");
+        yield* workflows.updateDiscussion({
+          runId,
+          turn: 1,
+          action: {
+            _tag: "send",
+            id: "turn-1-images",
+            message: {
+              visibility: "public",
+              recipients: [1],
+              automatic: false,
+              quotes: [],
+              shares: ["message-0"],
+              question: "Second batch of screenshots",
+              models: [{ model: "gpt-5.4" }, { model: "claude-sonnet" }],
+              materials: { attachments: turn1Images },
+            },
+          },
+        });
+        yield* workflows.waitFor(runId, (row) => row.detail === "message-2");
+        const detail = yield* workflows.get(runId);
+        const deliveryStep = detail.steps.find((step) => step.name === "delivery-1");
+        expect(deliveryStep?.result).toMatchObject({
+          turn: 1,
+          members: {
+            "1": {
+              mode: "failed_pre_send",
+              reasonCode: "attachment_limit_exceeded",
+              totalImageBytes: 90 * 1024 * 1024,
+              maxTotalImageBytes: 80 * 1024 * 1024,
+            },
+          },
+        });
+        yield* workflows.cancel(runId);
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "P1-5 launchDiscussionImplementation enforces autoContinueGuard binding, mode=auto, requireIdleAfterRun, and DispatchModeLimit",
+  () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("proj-1");
+      const threadId = ThreadId.make("thread:impl:existing");
+      const afterRunId = RunId.make("run:prev:1");
+      const modelSelection = { instanceId: PROVIDER_A, model: "gpt-5.4" } as const;
+      const capturedSends: Array<{
+        readonly mode: string;
+        readonly createdBy: string;
+        readonly creationSource: string;
+        readonly requireIdleAfterRun?: unknown;
+        readonly limit?: { readonly runtimeMode: string; readonly interactionMode: string };
+      }> = [];
+
+      let threadState = {
+        id: threadId,
+        projectId,
+        title: "Impl thread",
+        worktreePath: "/repo/wt-1" as string | null,
+        branch: "feat/impl",
+        modelSelection,
+        runtimeMode: "full-access" as const,
+        interactionMode: "default" as const,
+        archivedAt: null,
+        deletedAt: null,
+        settledOverride: null as "settled" | null,
+        workflowRun: null,
+        forkedFrom: null,
+      };
+
+      const mockThreads = Layer.succeed(ThreadManagement.ThreadManagementService, {
+        getThreadShell: () => Effect.succeed(threadState as never),
+        getThreadRecords: () =>
+          Effect.succeed({
+            thread: threadState,
+            runs: [],
+            messages: [],
+            contextTransfers: [],
+            contextHandoffs: [],
+          } as never),
+        sendToThread: (input: {
+          readonly mode: string;
+          readonly createdBy: string;
+          readonly creationSource: string;
+          readonly requireIdleAfterRun?: unknown;
+        }) =>
+          Effect.gen(function* () {
+            const limit = Option.getOrUndefined(yield* Effect.serviceOption(DispatchModeLimit));
+            capturedSends.push({
+              mode: input.mode,
+              createdBy: input.createdBy,
+              creationSource: input.creationSource,
+              requireIdleAfterRun: input.requireIdleAfterRun,
+              ...(limit === undefined ? {} : { limit }),
+            });
+            return { run: { id: RunId.make("run:continued:2") } } as never;
+          }),
+      } as never);
+      const mockLaunches = Layer.succeed(ThreadLaunch.ThreadLaunchService, {} as never);
+      const mockProjects = Layer.succeed(ProjectService.ProjectService, {
+        getById: () => Effect.succeedSome({ id: projectId, workspaceRoot: "/repo" } as never),
+      } as never);
+
+      const guard = {
+        afterRunId,
+        implementationRunId: afterRunId,
+        expectedProjectId: projectId,
+        expectedRuntimeMode: "full-access" as const,
+        expectedInteractionMode: "default" as const,
+        expectedWorktreePath: "/repo/wt-1",
+        expectedWorkspaceRoot: "/repo",
+        expectedModelSelection: modelSelection,
+      };
+
+      const runLaunch = (idempotencyKey: string) =>
+        launchDiscussionImplementation({
+          input: {
+            idempotencyKey,
+            runId: "run-ap-1",
+            turn: 2,
+            titleSeed: "Continue autopilot",
+            text: "Continue implementation",
+            modelSelection,
+            runtimeMode: "full-access",
+            workspace: "worktree",
+            continueThreadId: threadId,
+            stageReview: { stage: "Stage 2" },
+          },
+          discussion: {
+            project: projectId,
+            baseRef: "a".repeat(40),
+            question: "Original goal",
+            mode: "chat",
+            participants: fourMembers.slice(0, 2),
+          },
+          discussionTitle: "Autopilot",
+          steps: [],
+          automatedOrigin: true,
+          autopilot: { allowAutonomousMilestones: true },
+          autoContinueGuard: guard,
+          linkImplementation: () => Effect.void,
+        }).pipe(
+          Effect.provide(Layer.mergeAll(mockThreads, mockLaunches, mockProjects, NodeCrypto.layer)),
+        );
+
+      const ok = yield* runLaunch("continue-ok");
+      expect(ok.threadId).toBe(threadId);
+      expect(capturedSends).toHaveLength(1);
+      expect(capturedSends[0]).toMatchObject({
+        mode: "auto",
+        createdBy: "system",
+        creationSource: "server",
+        requireIdleAfterRun: {
+          afterRunId,
+          expectedProjectId: projectId,
+          expectedWorktreePath: "/repo/wt-1",
+          expectedWorkspaceRoot: "/repo",
+        },
+        limit: { runtimeMode: "full-access", interactionMode: "default" },
+      });
+
+      threadState = { ...threadState, worktreePath: "/repo/wt-other" };
+      const moved = yield* Effect.result(runLaunch("continue-moved"));
+      expect(Result.isFailure(moved)).toBe(true);
+      if (Result.isFailure(moved)) {
+        expect(moved.failure.reason).toContain("workspace or model selection changed");
+      }
+
+      threadState = { ...threadState, worktreePath: "/repo/wt-1", settledOverride: "settled" };
+      const settled = yield* Effect.result(runLaunch("continue-settled"));
+      expect(Result.isFailure(settled)).toBe(true);
+      if (Result.isFailure(settled)) {
+        expect(settled.failure.reason).toContain("settled by the user");
+      }
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
