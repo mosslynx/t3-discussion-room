@@ -8030,8 +8030,30 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                             ...(existingAuth.authSessionId === undefined
                               ? {}
                               : { expectedAuthSessionId: existingAuth.authSessionId }),
+                          }).pipe(provideDiscussionImplServices);
+                          let collectRunId: RunId | undefined;
+                          const dispatchCollect = Effect.gen(function* () {
+                            const sentCollect = yield* sendCollectEffect;
+                            if (sentCollect.ok) {
+                              collectRunId = sentCollect.runId;
+                              if (record.autopilotId !== undefined) {
+                                const postCollectStop = yield* readAutopilotStop(
+                                  runId,
+                                  record.autopilotId,
+                                );
+                                if (postCollectStop !== undefined) {
+                                  yield* interruptRunawayAutopilotRun({
+                                    runId,
+                                    autopilotId: record.autopilotId,
+                                    threadId: record.threadId,
+                                    targetRunId: sentCollect.runId,
+                                    reason: postCollectStop.reason,
+                                  });
+                                }
+                              }
+                            }
+                            return sentCollect;
                           }).pipe(
-                            provideDiscussionImplServices,
                             Effect.onInterrupt(() =>
                               record.autopilotId === undefined
                                 ? Effect.void
@@ -8041,51 +8063,36 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                                       record.autopilotId!,
                                     );
                                     if (postInterruptStop === undefined) return;
-                                    const landedRecords = Option.isSome(threadManagement)
-                                      ? yield* threadManagement.value
-                                          .getThreadRecords(record.threadId, ["runs", "messages"], {
-                                            messageIds: [collectMsgId],
-                                          })
-                                          .pipe(
-                                            Effect.provideService(SqlClient.SafeIntegers, false),
-                                            Effect.orElseSucceed(() => null),
-                                          )
-                                      : null;
-                                    const landedRun =
-                                      landedRecords === null
-                                        ? undefined
-                                        : resolveRunByMessageId(landedRecords, collectMsgId);
-                                    if (landedRun !== undefined) {
+                                    let runawayRunId = collectRunId;
+                                    if (
+                                      runawayRunId === undefined &&
+                                      Option.isSome(threadManagement)
+                                    ) {
+                                      const landedRecords = yield* threadManagement.value
+                                        .getThreadRecords(record.threadId, ["runs", "messages"], {
+                                          messageIds: [collectMsgId],
+                                        })
+                                        .pipe(
+                                          Effect.provideService(SqlClient.SafeIntegers, false),
+                                          Effect.orElseSucceed(() => null),
+                                        );
+                                      runawayRunId =
+                                        landedRecords === null
+                                          ? undefined
+                                          : resolveRunByMessageId(landedRecords, collectMsgId)?.id;
+                                    }
+                                    if (runawayRunId !== undefined) {
                                       yield* interruptRunawayAutopilotRun({
                                         runId,
                                         autopilotId: record.autopilotId!,
                                         threadId: record.threadId,
-                                        targetRunId: landedRun.id,
+                                        targetRunId: runawayRunId,
                                         reason: postInterruptStop.reason,
                                       });
                                     }
                                   }).pipe(Effect.ignore),
                             ),
                           );
-                          const dispatchCollect = Effect.gen(function* () {
-                            const sentCollect = yield* sendCollectEffect;
-                            if (sentCollect.ok && record.autopilotId !== undefined) {
-                              const postCollectStop = yield* readAutopilotStop(
-                                runId,
-                                record.autopilotId,
-                              );
-                              if (postCollectStop !== undefined) {
-                                yield* interruptRunawayAutopilotRun({
-                                  runId,
-                                  autopilotId: record.autopilotId,
-                                  threadId: record.threadId,
-                                  targetRunId: sentCollect.runId,
-                                  reason: postCollectStop.reason,
-                                });
-                              }
-                            }
-                            return sentCollect;
-                          });
                           const sentCollect =
                             record.autopilotId === undefined
                               ? yield* dispatchCollect
@@ -10500,6 +10507,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       },
     };
     const targetLaunchThreadId = continueThreadId ?? derivedIds.threadId;
+    let capturedLaunchThreadId: ThreadId = targetLaunchThreadId;
+    let capturedLaunchRunId: RunId | undefined;
     return yield* trackAutopilotDispatch(
       runId,
       autopilotId,
@@ -10568,39 +10577,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                   );
                 }),
               ),
-          }).pipe(
-            Effect.provideService(Digest.Digest, digest),
-            provideDiscussionImplServices,
-            Effect.onInterrupt(() =>
-              Effect.gen(function* () {
-                const postInterruptStop = yield* readAutopilotStop(runId, autopilotId);
-                if (postInterruptStop === undefined) return;
-                const landedRecords = Option.isSome(threadManagement)
-                  ? yield* threadManagement.value
-                      .getThreadRecords(targetLaunchThreadId, ["runs", "messages"], {
-                        messageIds: [derivedIds.messageId],
-                      })
-                      .pipe(
-                        Effect.provideService(SqlClient.SafeIntegers, false),
-                        Effect.orElseSucceed(() => null),
-                      )
-                  : null;
-                const landedRun =
-                  landedRecords === null
-                    ? undefined
-                    : resolveRunByMessageId(landedRecords, derivedIds.messageId);
-                if (landedRun !== undefined) {
-                  yield* interruptRunawayAutopilotRun({
-                    runId,
-                    autopilotId,
-                    threadId: targetLaunchThreadId,
-                    targetRunId: landedRun.id,
-                    reason: postInterruptStop.reason,
-                  });
-                }
-              }).pipe(Effect.ignore),
-            ),
-          ),
+          }).pipe(Effect.provideService(Digest.Digest, digest), provideDiscussionImplServices),
         );
         if (Result.isFailure(launchedResult)) {
           if (launchedResult.failure.retryable === true) {
@@ -10617,6 +10594,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         }
         const launched = launchedResult.success;
         const launchedImplRunId = launched.implementationRunId;
+        capturedLaunchThreadId = launched.threadId;
+        capturedLaunchRunId = launchedImplRunId;
         if (launchedImplRunId === undefined || launched.linkError !== undefined) {
           const postLaunchStop = yield* readAutopilotStop(runId, autopilotId);
           if (postLaunchStop !== undefined) {
@@ -10778,7 +10757,41 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           state: "done" as const,
           ...(armed.kind === "armed" ? { watchReview: { runId, reviewId: armed.reviewId } } : {}),
         };
-      }),
+      }).pipe(
+        Effect.onInterrupt(() =>
+          Effect.gen(function* () {
+            const postInterruptStop = yield* readAutopilotStop(runId, autopilotId);
+            if (postInterruptStop === undefined) return;
+            yield* keyValues
+              .delete(intentKey)
+              .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
+            let runawayRunId = capturedLaunchRunId;
+            if (runawayRunId === undefined && Option.isSome(threadManagement)) {
+              const landedRecords = yield* threadManagement.value
+                .getThreadRecords(capturedLaunchThreadId, ["runs", "messages"], {
+                  messageIds: [derivedIds.messageId],
+                })
+                .pipe(
+                  Effect.provideService(SqlClient.SafeIntegers, false),
+                  Effect.orElseSucceed(() => null),
+                );
+              runawayRunId =
+                landedRecords === null
+                  ? undefined
+                  : resolveRunByMessageId(landedRecords, derivedIds.messageId)?.id;
+            }
+            if (runawayRunId !== undefined) {
+              yield* interruptRunawayAutopilotRun({
+                runId,
+                autopilotId,
+                threadId: capturedLaunchThreadId,
+                targetRunId: runawayRunId,
+                reason: postInterruptStop.reason,
+              });
+            }
+          }).pipe(Effect.ignore),
+        ),
+      ),
     );
   });
   const reconcileAutopilotStep = Effect.fn("WorkflowEngine.reconcileAutopilotStep")(function* (
