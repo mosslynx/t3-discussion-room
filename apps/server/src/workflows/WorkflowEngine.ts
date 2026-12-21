@@ -59,6 +59,7 @@ import {
   type DiscussionParticipant,
   type DiscussionReviewTarget,
   DiscussionRoundSummary,
+  discussionScope,
   DiscussionStageReport,
   DiscussionStageReviewActionKind,
   DiscussionStageReviewAutoStopReason,
@@ -73,7 +74,6 @@ import {
   isDiscussionStageReviewSuperseded,
   isOrchestrationV2WorkActive,
   MAX_DISCUSSION_STAGE_REVIEW_AUTO_REVISIONS,
-  resolveDiscussionAutopilot,
   resolveDiscussionReviewSnapshot,
   discussionSummaryConfigStep,
   discussionSummaryStep,
@@ -87,6 +87,8 @@ import {
   nextDiscussionImplementationSeq,
   nextDiscussionStageReviewSeq,
   NonNegativeInt,
+  type OrchestrationV2Run,
+  type OrchestrationV2ThreadShell,
   ProjectId,
   ProviderInteractionMode,
   type PullRequestListCursors,
@@ -135,6 +137,7 @@ import {
   inferInheritanceModeFromProjection,
   inspectWorkspaceRepoLayout,
   launchDiscussionImplementation,
+  type LaunchDiscussionImplementationAutoContinueGuard,
   matchesDiscussionImplementationFingerprint,
   resolveConfirmedDiscussionImplementerMember,
   resolveDiscussionProjectWorkspace,
@@ -146,6 +149,7 @@ import {
 } from "./discussionImplementation.ts";
 import {
   decideAutopilot,
+  evaluateAutopilotFinalDeliveryAcceptance,
   formatAutopilotAdvancePrompt,
   formatAutopilotCollectReportPrompt,
   formatAutopilotContinueDiscussionPrompt,
@@ -153,6 +157,8 @@ import {
   formatAutopilotKickoffPrompt,
   formatAutopilotRevisePrompt,
   formatPlanVerdictRepairPrompt,
+  formatStageVerdictRepairPrompt,
+  isAutopilotGoalCompleted,
   parsePlanVerdictSummaryResult,
 } from "./discussionAutopilot.ts";
 import { discussionMessageProblem, discussionStopKey } from "./discussionMessage.ts";
@@ -178,6 +184,7 @@ import {
   type DiscussionSummaryReply,
   isSummaryReply,
   parseDiscussionSummaryResult,
+  parseStageReviewSummaryResult,
   unwrapMarkdownFence,
 } from "./discussionSummary.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -204,6 +211,7 @@ import { issueReference, noteFor, stepReferences, subjectSet } from "./runRefere
 import {
   DISCUSSION_AUTOPILOT_AUTH_KEY_PREFIX,
   DISCUSSION_AUTOPILOT_INTENT_KEY_PREFIX,
+  DISCUSSION_AUTOPILOT_RESUME_KEY_PREFIX,
   DISCUSSION_AUTOPILOT_STOP_KEY_PREFIX,
   forStep,
   isReservedWorkflowStoreKey,
@@ -330,7 +338,8 @@ const StageReviewAutoReviseIntent = Schema.Struct({
   focus: Schema.optionalKey(Schema.String),
   followUps: Schema.Number,
   snapshotOid: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  verdict: DiscussionStageVerdict,
+  verdict: Schema.optionalKey(DiscussionStageVerdict),
+  userApprovedContinuation: Schema.optionalKey(Schema.Boolean),
   idempotencyKey: Schema.String,
   commandId: CommandId,
   messageId: MessageId,
@@ -357,6 +366,7 @@ const AutopilotAuthRecord = Schema.Struct({
   pausedAtReviewId: Schema.optionalKey(Schema.String),
   resumedFromTurn: Schema.optionalKey(Schema.Number),
   resumedFromReviewId: Schema.optionalKey(Schema.String),
+  ruleUpdatedAt: Schema.optionalKey(Schema.String),
   createdAt: Schema.String,
   updatedAt: Schema.String,
 });
@@ -366,6 +376,12 @@ const AutopilotStopRecord = Schema.Struct({
   autopilotId: Schema.String,
   stoppedAt: Schema.String,
   reason: Schema.String,
+  cleanupPending: Schema.optionalKey(Schema.Boolean),
+  activeThreadId: Schema.optionalKey(ThreadId),
+  activeReviewId: Schema.optionalKey(Schema.String),
+  targetReviewIds: Schema.optionalKey(Schema.Array(Schema.String)),
+  targetThreadIds: Schema.optionalKey(Schema.Array(ThreadId)),
+  targetRunIds: Schema.optionalKey(Schema.Array(RunId)),
 });
 type AutopilotStopRecord = typeof AutopilotStopRecord.Type;
 const AutopilotPendingIntent = Schema.Struct({
@@ -379,10 +395,20 @@ const AutopilotPendingIntent = Schema.Struct({
   stageNumber: Schema.optionalKey(Schema.Number),
   openPoints: Schema.optionalKey(Schema.Array(Schema.String)),
   planSummaryMarkdown: Schema.optionalKey(Schema.String),
+  expectedPauseRule: Schema.optionalKey(Schema.NullOr(Schema.String)),
   verdict: Schema.optionalKey(DiscussionStageVerdict),
   createdAt: Schema.String,
 });
 type AutopilotPendingIntent = typeof AutopilotPendingIntent.Type;
+const AutopilotResumeReceipt = Schema.Struct({
+  runId: Schema.String,
+  autopilotId: Schema.String,
+  idempotencyKey: Schema.String,
+  pausedSeq: Schema.Number,
+  resumedSeq: Schema.Number,
+  resumedAt: Schema.String,
+});
+type AutopilotResumeReceipt = typeof AutopilotResumeReceipt.Type;
 const DiscussionImplAutoAuthBaseline = Schema.Struct({
   project: Schema.String,
   workspace: Schema.Literals(["worktree", "root"]),
@@ -435,6 +461,10 @@ const decodeAutopilotPendingIntent = Schema.decodeUnknownOption(
   Schema.fromJsonString(AutopilotPendingIntent),
 );
 const encodeAutopilotPendingIntent = Schema.encodeSync(Schema.toCodecJson(AutopilotPendingIntent));
+const decodeAutopilotResumeReceipt = Schema.decodeUnknownOption(
+  Schema.fromJsonString(AutopilotResumeReceipt),
+);
+const encodeAutopilotResumeReceipt = Schema.encodeSync(Schema.toCodecJson(AutopilotResumeReceipt));
 const encodeAutopilotRecord = Schema.encodeSync(Schema.toCodecJson(DiscussionAutopilotRecord));
 const decodeRoundSummary = Schema.decodeUnknownOption(DiscussionRoundSummary);
 const decodeDiscussionImplLaunchBaseline = Schema.decodeUnknownOption(
@@ -618,9 +648,45 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   const discussionUpdates = yield* KeyedLock.make<string>();
   const discussionImplLaunches = yield* KeyedLock.make<string>();
   const stageReviewArmLocks = yield* KeyedLock.make<string>();
+  const autopilotRootLocks = yield* KeyedLock.make<string>();
   const stageReviewWatchers = new Map<string, Fiber.Fiber<void>>();
   const autopilotWatchers = new Map<string, Fiber.Fiber<void>>();
   const autopilotPlanSummaryAttempted = new Set<string>();
+  const stageReviewCohortCache = new Map<
+    string,
+    {
+      readonly fingerprint: string;
+      readonly value: {
+        readonly ok: true;
+        readonly thread: OrchestrationV2ThreadShell;
+        readonly cohortRuns: ReadonlyArray<OrchestrationV2Run>;
+        readonly activeCohortRuns: ReadonlyArray<OrchestrationV2Run>;
+        readonly latestCohortRun: OrchestrationV2Run | undefined;
+        readonly latestCompletedCohortRun: OrchestrationV2Run | undefined;
+        readonly reportRun: OrchestrationV2Run | undefined;
+        readonly decodedReport: DiscussionStageReport | undefined;
+        readonly hasLiveBackgroundWork: boolean;
+        readonly hasLiveCohortWork: boolean;
+        readonly hasPendingUserRequest: boolean;
+        readonly collectAttemptsDispatched: number;
+        readonly activeCollectRun: OrchestrationV2Run | undefined;
+        readonly failedCollectStatus: OrchestrationV2Run["status"] | undefined;
+      };
+    }
+  >();
+  const STAGE_REVIEW_COHORT_CACHE_MAX = 200;
+  const clearAutopilotPlanSummaryAttempts = (runId: string, autopilotId?: string) => {
+    const prefix = autopilotId === undefined ? `${runId}:` : `${runId}:${autopilotId}:`;
+    for (const key of autopilotPlanSummaryAttempted) {
+      if (key.startsWith(prefix)) {
+        autopilotPlanSummaryAttempted.delete(key);
+      }
+    }
+  };
+  const normalizeWorkspaceRootLockKey = (workspaceRoot: string) => {
+    const normalized = workspaceRoot.replaceAll("\\", "/").replace(/\/+$/, "");
+    return /^[a-zA-Z]:\//.test(normalized) ? normalized.toLowerCase() : normalized;
+  };
   const activeLaunchIntents = new Set<string>();
   const agents = yield* WorkflowAgents;
   const stopTurn = plain(agents.interrupt);
@@ -2838,22 +2904,200 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         raw === undefined ? undefined : Option.getOrUndefined(decodeStageReviewAutoAuth(raw)),
       ),
     );
+  const autopilotLatestEntry = (
+    steps: ReadonlyArray<WorkflowStore.StepRow>,
+  ): { readonly seq: number; readonly record: DiscussionAutopilotRecord } | null => {
+    const decodeRecord = Schema.decodeUnknownOption(DiscussionAutopilotRecord);
+    let latest: { readonly seq: number; readonly record: DiscussionAutopilotRecord } | null = null;
+    for (const step of steps) {
+      const match = /^autopilot-(\d+)$/.exec(step.name);
+      if (!match || step.status !== "completed" || step.result_json === null) continue;
+      const seq = Number(match[1]);
+      if (!Number.isSafeInteger(seq) || (latest !== null && seq < latest.seq)) continue;
+      const decoded = decodeRecord(WorkflowStore.jsonValue(step.result_json));
+      if (Option.isSome(decoded)) {
+        latest = { seq, record: decoded.value };
+      }
+    }
+    return latest;
+  };
   const autopilotOf = (steps: ReadonlyArray<WorkflowStore.StepRow>) =>
-    resolveDiscussionAutopilot(
-      steps
-        .filter((step) => step.name.startsWith("autopilot-"))
-        .map(({ name, status, result_json }) => ({
-          name,
-          status,
-          result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
-        })),
-    );
+    autopilotLatestEntry(steps)?.record ?? null;
   const autopilotAuthKey = (runId: string, autopilotId: string) =>
     `${DISCUSSION_AUTOPILOT_AUTH_KEY_PREFIX}${runId}:${autopilotId}`;
   const autopilotStopKey = (runId: string, autopilotId: string) =>
     `${DISCUSSION_AUTOPILOT_STOP_KEY_PREFIX}${runId}:${autopilotId}`;
   const autopilotIntentKey = (runId: string, autopilotId: string) =>
     `${DISCUSSION_AUTOPILOT_INTENT_KEY_PREFIX}${runId}:${autopilotId}`;
+  const autopilotResumeKey = Effect.fn("WorkflowEngine.autopilotResumeKey")(function* (
+    runId: string,
+    autopilotId: string,
+    idempotencyKey: string,
+  ) {
+    const keyHash = yield* digest.digestHex(
+      Digest.sha256,
+      new TextEncoder().encode(`${runId}\0${autopilotId}\0${idempotencyKey}`),
+    );
+    return `${DISCUSSION_AUTOPILOT_RESUME_KEY_PREFIX}${runId}:${autopilotId}:${keyHash.slice(0, 32)}`;
+  });
+  const readAutopilotResumeReceipt = Effect.fn("WorkflowEngine.readAutopilotResumeReceipt")(
+    function* (runId: string, autopilotId: string, idempotencyKey: string) {
+      const key = yield* autopilotResumeKey(runId, autopilotId, idempotencyKey);
+      const raw = yield* keyValues
+        .get(key)
+        .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+      return {
+        key,
+        receipt:
+          raw === undefined ? undefined : Option.getOrUndefined(decodeAutopilotResumeReceipt(raw)),
+      };
+    },
+  );
+  const projectPublicDiscussionTurns = (
+    discussion: DiscussionInput,
+    steps: ReadonlyArray<WorkflowStore.StepRow>,
+  ) => {
+    const roster = discussionRoster(discussion, steps);
+    const messagesByTurn = new Map<number, DiscussionMessage>();
+    if (discussion.chat) {
+      messagesByTurn.set(0, {
+        ...discussion.chat,
+        question: discussion.question,
+        models: discussion.participants,
+      });
+    }
+    const repliesByTurn = new Map<
+      number,
+      Array<{
+        readonly step: string;
+        readonly pass: number;
+        readonly member: number;
+        readonly author: string;
+        readonly text: string;
+      }>
+    >();
+    const summariesByTurn = new Map<number, DiscussionRoundSummary>();
+    for (const step of steps) {
+      if (step.status !== "completed" || step.result_json === null) continue;
+      const msgMatch = /^message-(\d+)$/.exec(step.name);
+      if (msgMatch) {
+        const turn = Number(msgMatch[1]);
+        const decoded = decodeDiscussionMessage(step.result_json);
+        if (Option.isSome(decoded)) {
+          messagesByTurn.set(turn, decoded.value);
+        }
+        continue;
+      }
+      const replyMatch = /^reply-(\d+)-(\d+)-(\d+)$/.exec(step.name);
+      if (replyMatch) {
+        const turn = Number(replyMatch[1]);
+        const pass = Number(replyMatch[2]);
+        const member = Number(replyMatch[3]);
+        const textValue = WorkflowStore.jsonValue(step.result_json);
+        if (isSummaryReply(textValue)) {
+          const list = repliesByTurn.get(turn) ?? [];
+          list.push({
+            step: step.name,
+            pass,
+            member,
+            author: roster.participants[member]?.name ?? `Member ${member}`,
+            text: textValue,
+          });
+          repliesByTurn.set(turn, list);
+        }
+        continue;
+      }
+      const sumMatch = /^summary-(\d+)$/.exec(step.name);
+      if (sumMatch) {
+        const turn = Number(sumMatch[1]);
+        const decoded = decodeRoundSummary(WorkflowStore.jsonValue(step.result_json));
+        if (Option.isSome(decoded)) {
+          summariesByTurn.set(turn, decoded.value);
+        }
+      }
+    }
+    const sources = new Map<string, DiscussionSummaryQuote>();
+    const publicTurns: Array<{
+      readonly turn: number;
+      readonly message: DiscussionMessage;
+      readonly replies: ReadonlyArray<{
+        readonly step: string;
+        readonly pass: number;
+        readonly member: number;
+        readonly author: string;
+        readonly text: string;
+      }>;
+      readonly quotes: ReadonlyArray<DiscussionSummaryQuote>;
+      readonly summary: DiscussionRoundSummary | undefined;
+    }> = [];
+    for (const [turn, message] of [...messagesByTurn.entries()].toSorted(([a], [b]) => a - b)) {
+      const turnMembers = message.members ?? discussion.participants;
+      const isPublic =
+        message.visibility === "public" &&
+        discussionScope(message, turnMembers.length) === "public";
+      const selections = [...new Set([...message.quotes, ...(message.shares ?? [])])].filter((id) =>
+        sources.has(id),
+      );
+      const quotes = selections.map((id) => sources.get(id)!);
+      const turnAuthor =
+        message.reviewTarget?.stageReviewId !== undefined || message.autopilotTurn !== undefined
+          ? "system"
+          : "user";
+      sources.set(discussionMessageStep(turn), {
+        author: turnAuthor,
+        text: message.question,
+      });
+      const turnReplies = (repliesByTurn.get(turn) ?? []).toSorted(
+        (left, right) => left.pass - right.pass || left.member - right.member,
+      );
+      for (const reply of turnReplies) {
+        sources.set(reply.step, { author: reply.author, text: reply.text });
+      }
+      if (!isPublic) continue;
+      publicTurns.push({
+        turn,
+        message,
+        replies: turnReplies,
+        quotes,
+        summary: summariesByTurn.get(turn),
+      });
+    }
+    const firstPublicUserTurn = publicTurns.find(
+      (entry) =>
+        entry.message.reviewTarget?.stageReviewId === undefined &&
+        entry.message.autopilotTurn === undefined &&
+        entry.message.question.trim().length > 0,
+    );
+    const initialPublicRequirement =
+      firstPublicUserTurn?.message.question.trim() ??
+      publicTurns
+        .find((entry) => entry.message.question.trim().length > 0)
+        ?.message.question.trim() ??
+      "";
+    const latestPublicTurn = publicTurns.at(-1);
+    return {
+      publicTurns,
+      initialPublicRequirement,
+      latestPublicTurn,
+      hasNewerPublicTurnAfter: (turn: number) => publicTurns.some((entry) => entry.turn > turn),
+      getPublicTurn: (turn: number) => publicTurns.find((entry) => entry.turn === turn),
+    };
+  };
+  const hasPendingPublicMail = Effect.fn("WorkflowEngine.hasPendingPublicMail")(function* (
+    runId: string,
+    discussion: DiscussionInput,
+    steps: ReadonlyArray<WorkflowStore.StepRow>,
+  ) {
+    const nextTurn = nextDiscussionTurn(steps);
+    const pending = yield* store.mailNext([{ runId, wait: discussionMessageStep(nextTurn) }]);
+    if (pending === undefined) return false;
+    const decoded = decodeDiscussionMessage(pending.valueJson);
+    if (Option.isNone(decoded)) return false;
+    const msg = decoded.value;
+    const roster = discussionRoster(discussion, steps);
+    const turnMembers = msg.members ?? roster.participants;
+    return msg.visibility === "public" && discussionScope(msg, turnMembers.length) === "public";
+  });
   const readAutopilotAuth = (runId: string, autopilotId: string) =>
     keyValues.get(autopilotAuthKey(runId, autopilotId)).pipe(
       Effect.provideService(SqlClient.SafeIntegers, false),
@@ -3016,6 +3260,78 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       );
     },
   );
+  const syncAutopilotWaitingOnUserLocked = Effect.fn(
+    "WorkflowEngine.syncAutopilotWaitingOnUserLocked",
+  )(function* (runId: string, autopilotId: string, hasPendingUserRequest: boolean) {
+    if ((yield* readAutopilotStop(runId, autopilotId)) !== undefined) return;
+    const steps = yield* store.steps(runId);
+    const current = autopilotOf(steps);
+    if (current === null || current.autopilotId !== autopilotId) return;
+    if (hasPendingUserRequest && current.status === "running") {
+      const { pauseEvidence: _e, pauseTriggered: _t, ...baseRecord } = current;
+      yield* recordAutopilotLocked(runId, {
+        ...baseRecord,
+        status: "waiting_on_user",
+        pauseReason: "Waiting for your approval or input in the implementation thread.",
+        pauseTriggered: false,
+        updatedAt: yield* nowIsoTimestamp,
+      });
+    } else if (!hasPendingUserRequest && current.status === "waiting_on_user") {
+      const { pauseReason: _r, pauseEvidence: _e, pauseTriggered: _t, ...baseRecord } = current;
+      yield* recordAutopilotLocked(runId, {
+        ...baseRecord,
+        status: "running",
+        updatedAt: yield* nowIsoTimestamp,
+      });
+    }
+  });
+  const stopAutopilotOwnedDiscussionTurnLocked = Effect.fn(
+    "WorkflowEngine.stopAutopilotOwnedDiscussionTurnLocked",
+  )(function* (runId: string, autopilotId: string, steps: ReadonlyArray<WorkflowStore.StepRow>) {
+    const nextTurn = nextDiscussionTurn(steps);
+    const wait = discussionMessageStep(nextTurn);
+    const pending = yield* store.mailNext([{ runId, wait }]);
+    if (pending !== undefined) {
+      const decoded = decodeDiscussionMessage(pending.valueJson);
+      const mailOwnedByAutopilot =
+        Option.isSome(decoded) &&
+        (decoded.value.autopilotTurn?.autopilotId === autopilotId ||
+          decoded.value.reviewTarget?.autopilotId === autopilotId);
+      if (mailOwnedByAutopilot) {
+        yield* store.mailDeleteIfPresent(pending.signalId);
+      }
+    }
+    const activeTurn = nextTurn - 1;
+    if (activeTurn >= 0) {
+      const msgStep = steps.find(
+        (step) =>
+          step.name === discussionMessageStep(activeTurn) &&
+          step.status === "completed" &&
+          step.result_json !== null,
+      );
+      const decoded =
+        msgStep?.result_json != null ? decodeDiscussionMessage(msgStep.result_json) : Option.none();
+      const turnOwnedByAutopilot =
+        Option.isSome(decoded) &&
+        (decoded.value.autopilotTurn?.autopilotId === autopilotId ||
+          decoded.value.reviewTarget?.autopilotId === autopilotId);
+      if (turnOwnedByAutopilot) {
+        const replyPrefix = `reply-${activeTurn}-`;
+        const summaryName = discussionSummaryStep(activeTurn);
+        const hasRunningTurnStep = steps.some(
+          (step) =>
+            step.status === "running" &&
+            (step.name.startsWith(replyPrefix) || step.name === summaryName),
+        );
+        if (
+          hasRunningTurnStep ||
+          !steps.some((step) => step.name === discussionMessageStep(activeTurn + 1))
+        ) {
+          yield* stopDiscussionTurn(runId, activeTurn, true);
+        }
+      }
+    }
+  });
   const stopActiveAutopilotLocked = Effect.fn("WorkflowEngine.stopActiveAutopilotLocked")(
     function* (runId: string, reason: string) {
       const steps = yield* store.steps(runId);
@@ -3024,70 +3340,334 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       const now = yield* nowIsoTimestamp;
       const trimmedReason = reason.trim() || "Stopped by user.";
       const existingStop = yield* readAutopilotStop(runId, current.autopilotId);
-      const kvSets =
-        existingStop === undefined
-          ? [
-              {
-                key: autopilotStopKey(runId, current.autopilotId),
-                valueJson: WorkflowStore.jsonText(
-                  encodeAutopilotStop({
-                    runId,
-                    autopilotId: current.autopilotId,
-                    stoppedAt: now,
-                    reason: trimmedReason,
-                  }),
-                ),
-              },
-            ]
-          : [];
+      if (current.status === "delivered") {
+        return {
+          record: current,
+          stopRecord: existingStop,
+          alreadyTerminal: true as const,
+        };
+      }
+      if (current.status === "stopped") {
+        return {
+          record: current,
+          stopRecord: existingStop,
+          alreadyTerminal: true as const,
+        };
+      }
+
+      const allReviews = stageReviewsOf(steps);
+      const ownedReviews = allReviews.filter(
+        (item) =>
+          item.autopilotId === current.autopilotId ||
+          (current.activeReviewId !== undefined && item.reviewId === current.activeReviewId),
+      );
+      const activeOwnedReviews = ownedReviews.filter((item) => isDiscussionStageReviewActive(item));
+      const targetThreadIds = new Set<ThreadId>();
+      if (current.activeThreadId !== undefined) {
+        targetThreadIds.add(current.activeThreadId);
+      }
+      const targetRunIds = new Set<RunId>();
+      for (const rev of ownedReviews) {
+        targetThreadIds.add(rev.threadId);
+        if (rev.implementationRunId !== undefined) targetRunIds.add(rev.implementationRunId);
+        if (rev.settledRunId !== undefined) targetRunIds.add(rev.settledRunId);
+      }
+      const stopRecord: AutopilotStopRecord = existingStop ?? {
+        runId,
+        autopilotId: current.autopilotId,
+        stoppedAt: now,
+        reason: trimmedReason,
+        cleanupPending: true,
+        ...(current.activeThreadId === undefined ? {} : { activeThreadId: current.activeThreadId }),
+        ...(current.activeReviewId === undefined ? {} : { activeReviewId: current.activeReviewId }),
+        targetReviewIds: ownedReviews.map((item) => item.reviewId),
+        targetThreadIds: [...targetThreadIds],
+        targetRunIds: [...targetRunIds],
+      };
+
       const batchSteps: Array<{ readonly name: string; readonly change: Schema.Json }> = [];
-      if (current.status !== "stopped" && current.status !== "delivered") {
-        const { pauseEvidence: _e, pauseTriggered: _t, ...baseRecord } = current;
+      const kvSets: Array<{ readonly key: string; readonly valueJson: string }> = [];
+      const kvDeletes: Array<string> = [autopilotIntentKey(runId, current.autopilotId)];
+      if (existingStop === undefined) {
+        kvSets.push({
+          key: autopilotStopKey(runId, current.autopilotId),
+          valueJson: WorkflowStore.jsonText(encodeAutopilotStop(stopRecord)),
+        });
+      }
+      const { pauseEvidence: _e, pauseTriggered: _t, ...baseRecord } = current;
+      batchSteps.push({
+        name: discussionAutopilotStep(nextDiscussionAutopilotSeq(steps)),
+        change: encodeAutopilotRecord({
+          ...baseRecord,
+          status: "stopped",
+          pauseReason: trimmedReason,
+          pauseTriggered: false,
+          updatedAt: now,
+        }),
+      });
+
+      const stoppedRoots = new Set<string>();
+      let nextStageSeq = nextDiscussionStageReviewSeq(steps);
+      for (const rev of activeOwnedReviews) {
+        const candidateTurn = rev.reviewTurn ?? rev.preparedTurn;
+        if (candidateTurn !== undefined) {
+          yield* stopOwnedStageReviewTurnLocked(runId, steps, rev.reviewId, candidateTurn);
+        }
+        const rootId = stageReviewRootId(rev);
+        if (!stoppedRoots.has(rootId)) {
+          stoppedRoots.add(rootId);
+          if ((yield* readStageReviewChainStop(runId, rootId)) === undefined) {
+            kvSets.push({
+              key: stageReviewStopKey(runId, rootId),
+              valueJson: WorkflowStore.jsonText(
+                encodeStageReviewChainStop({
+                  runId,
+                  rootReviewId: rootId,
+                  stoppedAt: now,
+                  reasonCode: "cancelled_by_user",
+                  reason: trimmedReason,
+                }),
+              ),
+            });
+          }
+        }
         batchSteps.push({
-          name: discussionAutopilotStep(nextDiscussionAutopilotSeq(steps)),
-          change: encodeAutopilotRecord({
-            ...baseRecord,
-            status: "stopped",
-            pauseReason: trimmedReason,
-            pauseTriggered: false,
+          name: discussionStageReviewStep(nextStageSeq++),
+          change: encodeStageReviewRecord({
+            ...rev,
+            status: "cancelled",
+            reasonCode: "cancelled_by_user",
+            reason: trimmedReason,
             updatedAt: now,
           }),
         });
       }
+
+      const pendingAutoIntents = yield* readPendingAutoReviseIntents(
+        `${DISCUSSION_STAGE_REVIEW_AUTOREVISE_KEY_PREFIX}${runId}:`,
+      );
+      for (const { key, intent } of pendingAutoIntents) {
+        if (intent.autopilotId !== current.autopilotId) continue;
+        kvDeletes.push(key);
+        if (!stoppedRoots.has(intent.rootReviewId)) {
+          stoppedRoots.add(intent.rootReviewId);
+          if ((yield* readStageReviewChainStop(runId, intent.rootReviewId)) === undefined) {
+            kvSets.push({
+              key: stageReviewStopKey(runId, intent.rootReviewId),
+              valueJson: WorkflowStore.jsonText(
+                encodeStageReviewChainStop({
+                  runId,
+                  rootReviewId: intent.rootReviewId,
+                  stoppedAt: now,
+                  reasonCode: "cancelled_by_user",
+                  reason: trimmedReason,
+                }),
+              ),
+            });
+          }
+        }
+      }
+
       yield* store.recordDiscussionBatch(runId, batchSteps, {
         ...(kvSets.length > 0 ? { sets: kvSets } : {}),
-        deletes: [autopilotIntentKey(runId, current.autopilotId)],
+        deletes: kvDeletes,
       });
+      for (const rev of activeOwnedReviews) {
+        yield* cleanupStageReviewResourcesIfEnded(runId, {
+          ...rev,
+          status: "cancelled",
+          reasonCode: "cancelled_by_user",
+          reason: trimmedReason,
+          updatedAt: now,
+        });
+        yield* interruptStageReviewWatchers(runId, rev.reviewId);
+      }
+      yield* stopAutopilotOwnedDiscussionTurnLocked(runId, current.autopilotId, steps);
+      clearAutopilotPlanSummaryAttempts(runId, current.autopilotId);
       yield* interruptAutopilotWatcher(runId);
-      return current;
+      return {
+        record: current,
+        stopRecord,
+        alreadyTerminal: false as const,
+      };
     },
   );
-  const UNSAFE_FINAL_AUDIT_DELIVERY_STOP_REASONS = new Set<DiscussionStageReviewAutoStopReason>([
-    "single_self_review",
-    "incomplete_coverage",
-    "implementation_changed",
-    "authorization_changed",
-    "report_blocked",
-    "verdict_unavailable",
-    "discussion_changed",
-    "revision_limit_reached",
-    "revision_dispatch_failed",
-    "partial_passed",
-  ]);
-  const computeAutopilotGoalCompleted = (
-    report: DiscussionStageReport | undefined,
-    verdict: DiscussionStageVerdict | undefined,
-  ): boolean => {
-    if (verdict?.decision !== "pass") return false;
-    if (verdict.goalCompleted === false) return false;
-    if (report?.status === "partial" || report?.status === "blocked") return false;
-    if (report?.remainingStages !== undefined && report.remainingStages.length > 0) return false;
-    return (
-      verdict.goalCompleted === true ||
-      report?.goalCompleted === true ||
-      (report?.remainingStages !== undefined && report.remainingStages.length === 0)
+  const executeScopedAutopilotStopCleanup = Effect.fn(
+    "WorkflowEngine.executeScopedAutopilotStopCleanup",
+  )(function* (stopRecord: AutopilotStopRecord) {
+    // Re-ensure any owned active reviews or autopilot turns are stopped under lock first.
+    const lockCleanup = yield* Effect.result(
+      discussionUpdates.withLock(
+        stopRecord.runId,
+        Effect.gen(function* () {
+          const steps = yield* store.steps(stopRecord.runId);
+          const ownedReviewIds = new Set(stopRecord.targetReviewIds ?? []);
+          if (stopRecord.activeReviewId !== undefined)
+            ownedReviewIds.add(stopRecord.activeReviewId);
+          const activeOwned = stageReviewsOf(steps).filter(
+            (item) =>
+              isDiscussionStageReviewActive(item) &&
+              (item.autopilotId === stopRecord.autopilotId || ownedReviewIds.has(item.reviewId)),
+          );
+          if (activeOwned.length > 0) {
+            const now = yield* nowIsoTimestamp;
+            let nextSeq = nextDiscussionStageReviewSeq(steps);
+            const batch: Array<{ readonly name: string; readonly change: Schema.Json }> = [];
+            for (const rev of activeOwned) {
+              const candidateTurn = rev.reviewTurn ?? rev.preparedTurn;
+              if (candidateTurn !== undefined) {
+                yield* stopOwnedStageReviewTurnLocked(
+                  stopRecord.runId,
+                  steps,
+                  rev.reviewId,
+                  candidateTurn,
+                );
+              }
+              batch.push({
+                name: discussionStageReviewStep(nextSeq++),
+                change: encodeStageReviewRecord({
+                  ...rev,
+                  status: "cancelled",
+                  reasonCode: "cancelled_by_user",
+                  reason: stopRecord.reason,
+                  updatedAt: now,
+                }),
+              });
+            }
+            yield* store.recordDiscussionBatch(stopRecord.runId, batch);
+            for (const rev of activeOwned) {
+              yield* interruptStageReviewWatchers(stopRecord.runId, rev.reviewId);
+            }
+          }
+          yield* stopAutopilotOwnedDiscussionTurnLocked(
+            stopRecord.runId,
+            stopRecord.autopilotId,
+            steps,
+          );
+        }),
+      ),
     );
-  };
+
+    let allClean = Result.isSuccess(lockCleanup);
+    if (Result.isFailure(lockCleanup)) {
+      yield* Effect.logWarning("Discussion autopilot emergency stop lock cleanup failed", {
+        runId: stopRecord.runId,
+        autopilotId: stopRecord.autopilotId,
+        error: lockCleanup.failure,
+      });
+    }
+    if (Option.isSome(threadManagement)) {
+      const targetThreads = new Set<ThreadId>(stopRecord.targetThreadIds ?? []);
+      if (stopRecord.activeThreadId !== undefined) targetThreads.add(stopRecord.activeThreadId);
+      const scopedAnchorRunIds = new Set<RunId>(stopRecord.targetRunIds ?? []);
+
+      for (const threadId of targetThreads) {
+        const shellResult = yield* Effect.result(
+          threadManagement.value
+            .getThreadShell(threadId)
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+        );
+        if (Result.isFailure(shellResult)) {
+          if (!isProjectionThreadNotFoundCause(shellResult.failure)) allClean = false;
+          continue;
+        }
+        const shell = shellResult.success;
+        if (shell === null || shell.deletedAt !== null) continue;
+        const recordsResult = yield* Effect.result(
+          threadManagement.value
+            .getThreadRecords(threadId, ["runs", "messages"])
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+        );
+        if (Result.isFailure(recordsResult)) {
+          if (!isProjectionThreadNotFoundCause(recordsResult.failure)) allClean = false;
+          continue;
+        }
+        const runs = recordsResult.success.runs ?? [];
+        const messages = recordsResult.success.messages ?? [];
+        const threadAnchorRuns = runs.filter((run) => scopedAnchorRunIds.has(run.id));
+        let candidateRuns = runs;
+        if (threadAnchorRuns.length > 0) {
+          const cohortIds = new Set<RunId>();
+          for (const anchor of threadAnchorRuns) {
+            const cohort = collectImplementationRunCohort({
+              runs,
+              messages,
+              implementationRunId: anchor.id,
+            });
+            for (const id of cohort) cohortIds.add(id);
+          }
+          candidateRuns = runs.filter((run) => cohortIds.has(run.id));
+        }
+        const activeRuns = candidateRuns.filter(
+          (run) =>
+            run.status === "preparing" ||
+            run.status === "starting" ||
+            run.status === "running" ||
+            run.status === "queued" ||
+            run.status === "waiting",
+        );
+        for (const run of activeRuns) {
+          const interrupted = yield* Effect.result(
+            threadManagement.value
+              .interruptThread({
+                projectId: shell.projectId,
+                threadId,
+                commandId: CommandId.make(`autopilot:stop:${stopRecord.autopilotId}:${run.id}`),
+                runId: run.id,
+                followRestart: true,
+                reason: stopRecord.reason,
+              })
+              .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+          );
+          if (Result.isFailure(interrupted)) {
+            if (!isProjectionThreadNotFoundCause(interrupted.failure)) allClean = false;
+            yield* Effect.logWarning(
+              "Discussion autopilot emergency stop could not interrupt run",
+              {
+                runId: stopRecord.runId,
+                threadId,
+                targetRunId: run.id,
+                error: interrupted.failure,
+              },
+            );
+          }
+        }
+        if (threadManagement.value.stopDelegatedTasks !== undefined) {
+          const stoppedDelegated = yield* Effect.result(
+            threadManagement.value
+              .stopDelegatedTasks({
+                threadId,
+                commandId: CommandId.make(
+                  `autopilot:stop-delegated:${stopRecord.autopilotId}:${threadId}`,
+                ),
+                reason: stopRecord.reason,
+              })
+              .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+          );
+          if (Result.isFailure(stoppedDelegated)) {
+            if (!isProjectionThreadNotFoundCause(stoppedDelegated.failure)) allClean = false;
+            yield* Effect.logWarning(
+              "Discussion autopilot emergency stop could not stop delegated tasks",
+              {
+                runId: stopRecord.runId,
+                threadId,
+                error: stoppedDelegated.failure,
+              },
+            );
+          }
+        }
+      }
+    }
+
+    if (allClean && stopRecord.cleanupPending === true) {
+      yield* keyValues
+        .set(
+          autopilotStopKey(stopRecord.runId, stopRecord.autopilotId),
+          WorkflowStore.jsonText(encodeAutopilotStop({ ...stopRecord, cleanupPending: false })),
+        )
+        .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
+    }
+  });
   const inspectReviewIndependentCoverage = (
     steps: ReadonlyArray<WorkflowStore.StepRow>,
     review: DiscussionStageReviewRecord,
@@ -3226,27 +3806,70 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       readonly threadId: ThreadId;
       readonly implementationRunId: RunId;
       readonly reviewId: string;
+      readonly skipCache?: boolean | undefined;
     }) {
       if (Option.isNone(threadManagement)) {
         return { ok: false as const, kind: "transient_error" as const };
       }
+      const cacheKey = `${params.threadId}:${params.implementationRunId}:${params.reviewId}`;
+      const shellResult = yield* Effect.result(
+        threadManagement.value
+          .getThreadShell(params.threadId)
+          .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+      );
+      if (Result.isFailure(shellResult)) {
+        if (isProjectionThreadNotFoundCause(shellResult.failure)) {
+          stageReviewCohortCache.delete(cacheKey);
+          return { ok: false as const, kind: "thread_gone" as const };
+        }
+        return { ok: false as const, kind: "transient_error" as const };
+      }
+      const shell = shellResult.success;
+      if (shell === null || shell.archivedAt !== null || shell.deletedAt !== null) {
+        stageReviewCohortCache.delete(cacheKey);
+        return { ok: false as const, kind: "thread_gone" as const };
+      }
+      const shellHasLiveMetadata =
+        shell.latestRunId !== null || shell.activeRunId !== null || shell.itemCount > 0;
+      const shellFingerprint = [
+        DateTime.formatIso(shell.updatedAt),
+        shell.status,
+        shell.latestRunId ?? "",
+        shell.activeRunId ?? "",
+        shell.pendingRuntimeRequest?.id ?? "",
+        String(shell.pendingBackgroundTasks?.length ?? 0),
+        String(shell.itemCount),
+        String(shell.runningSubagentCount ?? 0),
+      ].join("|");
+      if (params.skipCache !== true && shellHasLiveMetadata) {
+        const cached = stageReviewCohortCache.get(cacheKey);
+        if (cached !== undefined && cached.fingerprint === shellFingerprint) {
+          return cached.value;
+        }
+      }
+
       const recordsResult = yield* Effect.result(
         threadManagement.value
           .getThreadRecords(
             params.threadId,
-            ["runs", "messages", "subagents", "providerThreads", "turnItems"],
-            { turnItemTypes: ["command_execution", "dynamic_tool", "subagent"] },
+            ["runs", "messages", "subagents", "providerThreads", "turnItems", "runtimeRequests"],
+            {
+              turnItemTypes: ["command_execution", "dynamic_tool", "subagent"],
+              runtimeRequestStatuses: ["pending"],
+            },
           )
           .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
       );
       if (Result.isFailure(recordsResult)) {
         if (isProjectionThreadNotFoundCause(recordsResult.failure)) {
+          stageReviewCohortCache.delete(cacheKey);
           return { ok: false as const, kind: "thread_gone" as const };
         }
         return { ok: false as const, kind: "transient_error" as const };
       }
       const records = recordsResult.success;
       if (records.thread.archivedAt !== null || records.thread.deletedAt !== null) {
+        stageReviewCohortCache.delete(cacheKey);
         return { ok: false as const, kind: "thread_gone" as const };
       }
       const runs = records.runs ?? [];
@@ -3254,6 +3877,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       const subagents = records.subagents ?? [];
       const providerThreads = records.providerThreads ?? [];
       const turnItems = records.turnItems ?? [];
+      const runtimeRequests =
+        (records as { readonly runtimeRequests?: ReadonlyArray<{ readonly status?: string }> })
+          .runtimeRequests ?? [];
+      const hasPendingUserRequest =
+        shell.pendingRuntimeRequest !== null ||
+        runtimeRequests.some((req) => req.status === "pending");
       const cohort = collectImplementationRunCohort({
         runs,
         messages,
@@ -3339,20 +3968,30 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         }
       }
 
-      return {
+      const result = {
         ok: true as const,
-        thread: records.thread,
+        thread: shell,
         cohortRuns,
         activeCohortRuns,
         latestCohortRun,
         latestCompletedCohortRun,
         reportRun,
         decodedReport,
+        hasLiveBackgroundWork,
         hasLiveCohortWork: activeCohortRuns.length > 0 || hasLiveBackgroundWork,
+        hasPendingUserRequest,
         collectAttemptsDispatched,
         activeCollectRun,
         failedCollectStatus,
       };
+      if (shellHasLiveMetadata) {
+        if (stageReviewCohortCache.size >= STAGE_REVIEW_COHORT_CACHE_MAX) {
+          const oldest = stageReviewCohortCache.keys().next().value;
+          if (oldest !== undefined) stageReviewCohortCache.delete(oldest);
+        }
+        stageReviewCohortCache.set(cacheKey, { fingerprint: shellFingerprint, value: result });
+      }
+      return result;
     },
   );
   const persistStageReviewAutoAuthFromBaseline = Effect.fn(
@@ -3655,12 +4294,13 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         const batchSteps: Array<{ readonly name: string; readonly change: Schema.Json }> = [];
         if (parent !== undefined && parent.status === "reviewing") {
           const nextSeq = nextDiscussionStageReviewSeq(steps);
+          const preservedVerdict = parent.verdict ?? intent.verdict;
           batchSteps.push({
             name: discussionStageReviewStep(nextSeq),
             change: encodeStageReviewRecord({
               ...parent,
               status: "awaiting_confirmation",
-              verdict: parent.verdict ?? intent.verdict,
+              ...(preservedVerdict === undefined ? {} : { verdict: preservedVerdict }),
               autoStopReason,
               updatedAt: now,
             }),
@@ -4142,13 +4782,17 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             (parentReview.status === "reviewing" ||
               (intent.autopilotId !== undefined && parentReview.status === "awaiting_confirmation"))
           ) {
+            const preservedVerdict = parentReview.verdict ?? intent.verdict;
             batchSteps.push({
               name: discussionStageReviewStep(nextStageSeq),
               change: encodeStageReviewRecord({
                 ...parentReview,
                 status: "completed",
                 resolution: "continued",
-                verdict: parentReview.verdict ?? intent.verdict,
+                ...(preservedVerdict === undefined ? {} : { verdict: preservedVerdict }),
+                ...(intent.userApprovedContinuation === true
+                  ? { userApprovedContinuation: true, userApprovedAt: now }
+                  : {}),
                 continuedByIdempotencyKey: `internal:${intent.commandId}`,
                 updatedAt: now,
               }),
@@ -4577,10 +5221,38 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     const keyHash = yield* digest.digestHex(
       Digest.sha256,
       new TextEncoder().encode(
-        `${runId}\0final-audit\0${autopilotId}\0${precheck.parent.reviewId}`,
+        `${runId}\0final-audit\0${autopilotId}\0${initialIntent.idempotencyKey}`,
       ),
     );
     const finalAuditReviewId = `stage-review:final-audit:${keyHash.slice(0, 24)}`;
+
+    const resolvedCompareBase =
+      precheck.autopilot.initialBaseRef?.trim() || auth.initialBaseRef?.trim() || null;
+    if (resolvedCompareBase === null) {
+      yield* discussionUpdates.withLock(
+        runId,
+        Effect.gen(function* () {
+          const steps = yield* store.steps(runId);
+          const parent = stageReviewsOf(steps).find(
+            (item) => item.reviewId === precheck.parent.reviewId,
+          );
+          if (parent !== undefined && parent.status === "reviewing") {
+            yield* recordStageReviewLocked(runId, {
+              ...parent,
+              status: "awaiting_confirmation",
+              ...(initialIntent.verdict === undefined ? {} : { verdict: initialIntent.verdict }),
+              updatedAt: yield* nowIsoTimestamp,
+            });
+          }
+          yield* pauseAutopilotIfActiveLocked(runId, autopilotId, {
+            reason:
+              "Autopilot paused before final audit: initial Git baseline commit could not be resolved.",
+            pausedAtReviewId: precheck.parent.reviewId,
+          });
+        }),
+      );
+      return { state: "done" as const };
+    }
 
     const verified = yield* verifyReusableStageReviewSnapshot({
       discussionProject: precheck.discussion.project,
@@ -4677,7 +5349,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           const parentRootId = stageReviewRootId(parent);
           const sanitizedReport = sanitizeStageReportForPublicDisplay(parent.report);
           const targetTurn = nextDiscussionTurn(steps);
-          const compareBase = autopilot.initialBaseRef ?? auth.initialBaseRef ?? null;
+          const compareBase =
+            autopilot.initialBaseRef?.trim() || auth.initialBaseRef?.trim() || resolvedCompareBase;
           const screenshotImport =
             parent.screenshotImport !== undefined
               ? {
@@ -4777,6 +5450,398 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             ),
       ),
     );
+  });
+  const commitAutopilotFinalDeliveryOrRecover = Effect.fn(
+    "WorkflowEngine.commitAutopilotFinalDeliveryOrRecover",
+  )(function* (params: {
+    readonly runId: string;
+    readonly autopilotId: string;
+    readonly reviewId: string;
+    readonly expectedRunId?: RunId | undefined;
+    readonly verdict?: DiscussionStageVerdict | undefined;
+    readonly retainedAttachmentIds?: ReadonlyArray<string> | undefined;
+    readonly deliverySummary: string;
+    readonly discussionProject: string;
+    readonly fromResume?: boolean | undefined;
+  }): Effect.fn.Return<{
+    readonly state: "done" | "pending";
+    readonly watchChild?: { readonly runId: string; readonly reviewId: string };
+    readonly routeToAdvance?: boolean;
+  }> {
+    const { runId, autopilotId, reviewId } = params;
+    const precheck = yield* discussionUpdates.withLock(
+      runId,
+      Effect.gen(function* () {
+        if ((yield* readAutopilotStop(runId, autopilotId)) !== undefined) return null;
+        const row = yield* store.run(runId);
+        if (
+          row === undefined ||
+          row.ended_at !== null ||
+          row.status === "paused" ||
+          isDiscussionArchived(toRun(row)) ||
+          row.input_json === null
+        ) {
+          return null;
+        }
+        const steps = yield* store.steps(runId);
+        const current = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
+        const currentAp = autopilotOf(steps);
+        if (
+          current === undefined ||
+          currentAp === null ||
+          currentAp.autopilotId !== autopilotId ||
+          currentAp.status !== "running"
+        ) {
+          return null;
+        }
+        const validStatus =
+          params.fromResume === true
+            ? current.status === "awaiting_confirmation" || current.status === "reviewing"
+            : current.status === "reviewing";
+        if (!validStatus) return null;
+        const parentReview =
+          current.parentReviewId === undefined
+            ? undefined
+            : stageReviewsOf(steps).find((item) => item.reviewId === current.parentReviewId);
+        const parentWasFinalAuditSameSnapshot =
+          parentReview?.isFinalAudit === true &&
+          parentReview.snapshotOid != null &&
+          parentReview.snapshotOid === current.snapshotOid;
+        return {
+          current,
+          executionId: yield* store.discussionExecutionId(runId),
+          parentWasFinalAuditSameSnapshot,
+        };
+      }),
+    );
+    if (precheck === null) return { state: "done" as const };
+
+    const anchorRunId = precheck.current.settledRunId ?? precheck.current.implementationRunId;
+    let hasLiveCohortWork = false;
+    if (anchorRunId !== undefined) {
+      const cohortState = yield* inspectStageReviewCohortState({
+        threadId: precheck.current.threadId,
+        implementationRunId: anchorRunId,
+        reviewId,
+        skipCache: true,
+      });
+      if (!cohortState.ok) {
+        if (cohortState.kind === "transient_error") return { state: "pending" as const };
+        yield* discussionUpdates.withLock(
+          runId,
+          pauseAutopilotIfActiveLocked(runId, autopilotId, {
+            reason: "Autopilot paused before delivery: implementation thread is unavailable.",
+            pausedAtReviewId: reviewId,
+          }),
+        );
+        return { state: "done" as const };
+      }
+      hasLiveCohortWork = cohortState.hasLiveCohortWork;
+      if (hasLiveCohortWork && params.fromResume !== true) {
+        return { state: "pending" as const };
+      }
+    }
+
+    let hasNewerImplementationRun = false;
+    if (
+      (precheck.current.settledRunId !== undefined ||
+        precheck.current.implementationRunId !== undefined) &&
+      Option.isSome(threadManagement)
+    ) {
+      const checked = yield* checkNewerImplementationRun(
+        threadManagement.value,
+        precheck.current.threadId,
+        {
+          implementationRunId: precheck.current.implementationRunId,
+          settledRunId: precheck.current.settledRunId,
+        },
+      );
+      if (checked === "transient_error") {
+        return { state: "pending" as const };
+      }
+      if (checked === "thread_gone") {
+        yield* discussionUpdates.withLock(
+          runId,
+          pauseAutopilotIfActiveLocked(runId, autopilotId, {
+            reason: "Autopilot paused before delivery: implementation thread was deleted.",
+            pausedAtReviewId: reviewId,
+          }),
+        );
+        return { state: "done" as const };
+      }
+      hasNewerImplementationRun = checked === "newer";
+    }
+
+    const verifiedSnapshot = yield* verifyReusableStageReviewSnapshot({
+      discussionProject: params.discussionProject,
+      threadId: precheck.current.threadId,
+      implementationRunId: precheck.current.implementationRunId,
+      settledRunId: precheck.current.settledRunId,
+      snapshotOid: precheck.current.snapshotOid,
+      snapshotRef: precheck.current.snapshotRef,
+      preparedBranch: precheck.current.preparedBranch,
+      preparedDirty: precheck.current.preparedDirty,
+    }).pipe(provideDiscussionImplServices);
+    const actualSnapshotOid = verifiedSnapshot.ok ? verifiedSnapshot.targetOid : null;
+    const snapshotStale = precheck.current.stale === true || !verifiedSnapshot.ok;
+
+    const lockedOutcome = yield* discussionUpdates.withLock(
+      runId,
+      Effect.gen(function* () {
+        if ((yield* readAutopilotStop(runId, autopilotId)) !== undefined) {
+          return { outcome: "done" as const };
+        }
+        const row = yield* store.run(runId);
+        if (
+          row === undefined ||
+          row.ended_at !== null ||
+          row.status === "paused" ||
+          isDiscussionArchived(toRun(row)) ||
+          row.input_json === null
+        ) {
+          return { outcome: "done" as const };
+        }
+        const discussion = decodeDiscussion(WorkflowStore.jsonValue(row.input_json));
+        if (Option.isNone(discussion) || discussion.value.mode !== "chat") {
+          return { outcome: "done" as const };
+        }
+        const steps = yield* store.steps(runId);
+        const current = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
+        const currentAp = autopilotOf(steps);
+        if (
+          current === undefined ||
+          currentAp === null ||
+          currentAp.autopilotId !== autopilotId ||
+          currentAp.status !== "running"
+        ) {
+          return { outcome: "done" as const };
+        }
+        const validStatus =
+          params.fromResume === true
+            ? current.status === "awaiting_confirmation" || current.status === "reviewing"
+            : current.status === "reviewing";
+        if (!validStatus) return { outcome: "done" as const };
+
+        const publicProjection = projectPublicDiscussionTurns(discussion.value, steps);
+        const hasNewerPublicDiscussion =
+          current.reviewTurn !== undefined
+            ? publicProjection.hasNewerPublicTurnAfter(current.reviewTurn) ||
+              (yield* hasPendingPublicMail(runId, discussion.value, steps))
+            : false;
+        const consumedTurn = findConsumedStageReviewTurn(steps, current.reviewId);
+        const actualCompareBase =
+          consumedTurn?.message.reviewTarget?.frozenCompareBase ??
+          current.preparedCompareBase ??
+          null;
+        const parentAuth = yield* readStageReviewAutoAuth(runId, stageReviewRootId(current));
+        const coverage = inspectReviewIndependentCoverage(steps, current, parentAuth);
+        const effectiveVerdict = params.verdict ?? current.verdict;
+        const acceptance = evaluateAutopilotFinalDeliveryAcceptance({
+          autopilot: currentAp,
+          review: {
+            ...current,
+            ...(effectiveVerdict === undefined ? {} : { verdict: effectiveVerdict }),
+            stale: current.stale === true || snapshotStale,
+          },
+          expectedReviewId: reviewId,
+          ...(params.expectedRunId === undefined ? {} : { expectedRunId: params.expectedRunId }),
+          actualCompareBase,
+          actualSnapshotOid,
+          singleSelfReview: coverage.singleSelfReview,
+          validIndependentReviewCount: coverage.validIndependentReviewCount,
+          hasNewerImplementationRun,
+          hasNewerPublicDiscussion,
+          hasLiveCohortWork,
+        });
+
+        const now = yield* nowIsoTimestamp;
+        if (acceptance.accepted) {
+          const { pauseReason: _r, pauseEvidence: _e, pauseTriggered: _t, ...baseAp } = currentAp;
+          yield* store.recordDiscussionBatch(
+            runId,
+            [
+              {
+                name: discussionStageReviewStep(nextDiscussionStageReviewSeq(steps)),
+                change: encodeStageReviewRecord({
+                  ...current,
+                  status: "completed",
+                  resolution: "accepted",
+                  ...(effectiveVerdict === undefined ? {} : { verdict: effectiveVerdict }),
+                  ...(current.screenshotAttachmentIds === undefined &&
+                  params.retainedAttachmentIds !== undefined &&
+                  params.retainedAttachmentIds.length > 0
+                    ? { screenshotAttachmentIds: params.retainedAttachmentIds }
+                    : {}),
+                  updatedAt: now,
+                }),
+              },
+              {
+                name: discussionAutopilotStep(nextDiscussionAutopilotSeq(steps)),
+                change: encodeAutopilotRecord({
+                  ...baseAp,
+                  status: "delivered",
+                  deliverySummary: params.deliverySummary,
+                  updatedAt: now,
+                }),
+              },
+            ],
+            { deletes: [autopilotIntentKey(runId, autopilotId)] },
+          );
+          return { outcome: "delivered" as const };
+        }
+
+        if (acceptance.code === "newer_public_discussion") {
+          const { activeReviewId: _ar, ...baseAp } = currentAp;
+          const batchSteps: Array<{ readonly name: string; readonly change: Schema.Json }> = [];
+          if (current.status === "reviewing") {
+            batchSteps.push({
+              name: discussionStageReviewStep(nextDiscussionStageReviewSeq(steps)),
+              change: encodeStageReviewRecord({
+                ...current,
+                status: "awaiting_confirmation",
+                stale: current.stale === true || snapshotStale || hasNewerImplementationRun,
+                ...(effectiveVerdict === undefined ? {} : { verdict: effectiveVerdict }),
+                autoStopReason: "discussion_changed",
+                ...(current.screenshotAttachmentIds === undefined &&
+                params.retainedAttachmentIds !== undefined &&
+                params.retainedAttachmentIds.length > 0
+                  ? { screenshotAttachmentIds: params.retainedAttachmentIds }
+                  : {}),
+                updatedAt: now,
+              }),
+            });
+          }
+          batchSteps.push({
+            name: discussionAutopilotStep(nextDiscussionAutopilotSeq(steps)),
+            change: encodeAutopilotRecord({
+              ...baseAp,
+              phase: "discussing",
+              updatedAt: now,
+            }),
+          });
+          yield* store.recordDiscussionBatch(runId, batchSteps, {
+            deletes: [autopilotIntentKey(runId, autopilotId)],
+          });
+          return { outcome: "done" as const };
+        }
+
+        if (acceptance.action === "advance") {
+          if (params.fromResume === true) {
+            return { outcome: "advance" as const };
+          }
+          if (current.status === "reviewing") {
+            yield* recordStageReviewLocked(runId, {
+              ...current,
+              status: "awaiting_confirmation",
+              ...(effectiveVerdict === undefined ? {} : { verdict: effectiveVerdict }),
+              updatedAt: now,
+            });
+          }
+          yield* pauseAutopilotIfActiveLocked(runId, autopilotId, {
+            reason: acceptance.reason,
+            pausedAtReviewId: reviewId,
+          });
+          return { outcome: "done" as const };
+        }
+
+        const canAutoReAudit =
+          acceptance.action === "re_audit" &&
+          verifiedSnapshot.ok &&
+          !hasNewerImplementationRun &&
+          current.report !== undefined &&
+          (params.fromResume === true ||
+            (!precheck.parentWasFinalAuditSameSnapshot &&
+              acceptance.code !== "single_self_review" &&
+              acceptance.code !== "insufficient_independent_reviews"));
+        if (canAutoReAudit) {
+          const finalIntent: AutopilotPendingIntent = {
+            runId,
+            autopilotId,
+            discussionExecutionId: current.discussionExecutionId ?? precheck.executionId,
+            kind: "final_audit",
+            idempotencyKey: `autopilot:${autopilotId}:final-audit:${acceptance.code}:${current.reviewId}`,
+            sourceTurn: current.reviewTurn ?? 0,
+            parentReviewId: current.reviewId,
+            ...(effectiveVerdict === undefined ? {} : { verdict: effectiveVerdict }),
+            createdAt: now,
+          };
+          yield* store.recordDiscussionBatch(
+            runId,
+            current.status === "reviewing"
+              ? [
+                  {
+                    name: discussionStageReviewStep(nextDiscussionStageReviewSeq(steps)),
+                    change: encodeStageReviewRecord({
+                      ...current,
+                      status: "reviewing",
+                      ...(effectiveVerdict === undefined ? {} : { verdict: effectiveVerdict }),
+                      stale: current.stale === true,
+                      ...(current.screenshotAttachmentIds === undefined &&
+                      params.retainedAttachmentIds !== undefined &&
+                      params.retainedAttachmentIds.length > 0
+                        ? { screenshotAttachmentIds: params.retainedAttachmentIds }
+                        : {}),
+                      updatedAt: now,
+                    }),
+                  },
+                ]
+              : [],
+            {
+              sets: [
+                {
+                  key: autopilotIntentKey(runId, autopilotId),
+                  valueJson: WorkflowStore.jsonText(encodeAutopilotPendingIntent(finalIntent)),
+                },
+              ],
+            },
+          );
+          return { outcome: "re_audit" as const };
+        }
+
+        const pauseStopReason: DiscussionStageReviewAutoStopReason | undefined =
+          acceptance.code === "single_self_review"
+            ? "single_self_review"
+            : acceptance.code === "insufficient_independent_reviews"
+              ? "incomplete_coverage"
+              : acceptance.code === "stale_snapshot" ||
+                  acceptance.code === "newer_implementation_run" ||
+                  acceptance.code === "missing_snapshot"
+                ? "implementation_changed"
+                : current.autoStopReason;
+        if (current.status === "reviewing") {
+          yield* recordStageReviewLocked(runId, {
+            ...current,
+            status: "awaiting_confirmation",
+            stale: current.stale === true || snapshotStale || hasNewerImplementationRun,
+            ...(effectiveVerdict === undefined ? {} : { verdict: effectiveVerdict }),
+            ...(pauseStopReason === undefined ? {} : { autoStopReason: pauseStopReason }),
+            ...(current.screenshotAttachmentIds === undefined &&
+            params.retainedAttachmentIds !== undefined &&
+            params.retainedAttachmentIds.length > 0
+              ? { screenshotAttachmentIds: params.retainedAttachmentIds }
+              : {}),
+            updatedAt: now,
+          });
+        }
+        yield* pauseAutopilotIfActiveLocked(runId, autopilotId, {
+          reason: acceptance.reason,
+          pausedAtReviewId: reviewId,
+        });
+        return { outcome: "done" as const };
+      }),
+    );
+
+    if (lockedOutcome.outcome === "delivered") {
+      clearAutopilotPlanSummaryAttempts(runId, autopilotId);
+      return { state: "done" as const };
+    }
+    if (lockedOutcome.outcome === "re_audit") {
+      return yield* executeAutopilotFinalAuditIntent(runId, autopilotId);
+    }
+    if (lockedOutcome.outcome === "advance") {
+      return { state: "done" as const, routeToAdvance: true };
+    }
+    return { state: "done" as const };
   });
   const reconcileReviewingStageReview = Effect.fn("WorkflowEngine.reconcileReviewingStageReview")(
     function* (
@@ -5054,9 +6119,32 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             row.input_json !== null
               ? decodeDiscussion(WorkflowStore.jsonValue(row.input_json))
               : Option.none();
-          const originalQuestion = Option.isSome(decodedDiscussionInput)
-            ? decodedDiscussionInput.value.question
+          const publicProjection = Option.isSome(decodedDiscussionInput)
+            ? projectPublicDiscussionTurns(decodedDiscussionInput.value, steps)
+            : null;
+          const hasPublicActivityAfterTurn =
+            Option.isSome(decodedDiscussionInput) && publicProjection !== null
+              ? publicProjection.hasNewerPublicTurnAfter(reviewTurn) ||
+                (yield* hasPendingPublicMail(runId, decodedDiscussionInput.value, steps))
+              : hasActivityAfterTurn;
+          const originalQuestion =
+            record.autopilotId !== undefined
+              ? (publicProjection?.initialPublicRequirement ?? "")
+              : Option.isSome(decodedDiscussionInput)
+                ? decodedDiscussionInput.value.question
+                : "";
+          const actualCompareBase = Option.isSome(decodedReviewMessage)
+            ? (decodedReviewMessage.value.reviewTarget?.frozenCompareBase ??
+              record.preparedCompareBase ??
+              null)
+            : (record.preparedCompareBase ?? null);
+          const discussionProject = Option.isSome(decodedDiscussionInput)
+            ? decodedDiscussionInput.value.project
             : "";
+          const parentWasFinalAuditSameSnapshot =
+            parentReview?.isFinalAudit === true &&
+            parentReview.snapshotOid != null &&
+            parentReview.snapshotOid === record.snapshotOid;
           return {
             state: "ready" as const,
             record,
@@ -5069,9 +6157,13 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             previousBlockers,
             incompleteCoverage,
             hasActivityAfterTurn,
+            hasPublicActivityAfterTurn,
             discussionUnavailable,
             discussionChanged,
             originalQuestion,
+            actualCompareBase,
+            discussionProject,
+            parentWasFinalAuditSameSnapshot,
           };
         }),
       );
@@ -5144,7 +6236,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         if (
           liveAutopilot === null ||
           liveAutopilot.autopilotId !== autopilotId ||
-          liveAutopilot.status !== "running"
+          !isDiscussionAutopilotActive(liveAutopilot)
         ) {
           yield* discussionUpdates.withLock(
             runId,
@@ -5152,25 +6244,62 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               const steps = yield* store.steps(runId);
               const current = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
               if (!current || current.status !== "reviewing") return;
-              yield* recordStageReviewLocked(runId, {
-                ...current,
-                status: "awaiting_confirmation",
-                stale: current.stale === true || stale,
-                ...(inspection.summaryVerdict === undefined
-                  ? {}
-                  : { verdict: inspection.summaryVerdict }),
-                ...(current.screenshotAttachmentIds === undefined &&
-                inspection.retainedAttachmentIds.length > 0
-                  ? { screenshotAttachmentIds: inspection.retainedAttachmentIds }
-                  : {}),
-                updatedAt: yield* nowIsoTimestamp,
-              });
+              const now = yield* nowIsoTimestamp;
+              const kvSets: Array<{ readonly key: string; readonly valueJson: string }> = [];
+              if (
+                liveAutopilot !== null &&
+                liveAutopilot.autopilotId === autopilotId &&
+                liveAutopilot.status === "paused"
+              ) {
+                const existingAuth = yield* readAutopilotAuth(runId, autopilotId);
+                if (existingAuth !== undefined) {
+                  const {
+                    pausedAtTurn: _oldTurn,
+                    pausedAtReviewId: _oldReviewId,
+                    resumedFromTurn: _oldResumedTurn,
+                    resumedFromReviewId: _oldResumedReview,
+                    ...restAuth
+                  } = existingAuth;
+                  kvSets.push({
+                    key: autopilotAuthKey(runId, autopilotId),
+                    valueJson: WorkflowStore.jsonText(
+                      encodeAutopilotAuth({
+                        ...restAuth,
+                        pausedAtReviewId: reviewId,
+                        updatedAt: now,
+                      }),
+                    ),
+                  });
+                }
+              }
+              yield* store.recordDiscussionBatch(
+                runId,
+                [
+                  {
+                    name: discussionStageReviewStep(nextDiscussionStageReviewSeq(steps)),
+                    change: encodeStageReviewRecord({
+                      ...current,
+                      status: "awaiting_confirmation",
+                      stale: current.stale === true || stale,
+                      ...(inspection.summaryVerdict === undefined
+                        ? {}
+                        : { verdict: inspection.summaryVerdict }),
+                      ...(current.screenshotAttachmentIds === undefined &&
+                      inspection.retainedAttachmentIds.length > 0
+                        ? { screenshotAttachmentIds: inspection.retainedAttachmentIds }
+                        : {}),
+                      updatedAt: now,
+                    }),
+                  },
+                ],
+                kvSets.length > 0 ? { sets: kvSets } : undefined,
+              );
             }),
           );
           return { state: "done" as const };
         }
-        // User intervened with a new discussion turn while autopilot was running -> absorb and re-align.
-        if (inspection.hasActivityAfterTurn && !inspection.discussionUnavailable) {
+        // User intervened with a new PUBLIC discussion turn while autopilot was running -> absorb and re-align.
+        if (inspection.hasPublicActivityAfterTurn && !inspection.discussionUnavailable) {
           yield* discussionUpdates.withLock(
             runId,
             Effect.gen(function* () {
@@ -5256,7 +6385,19 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 } as const)
               : decideAutopilot(liveAutopilot, {
                   phase: "implementing",
+                  reviewId: inspection.record.reviewId,
+                  ...(inspection.record.autopilotId === undefined
+                    ? {}
+                    : { reviewAutopilotId: inspection.record.autopilotId }),
                   reviewTurn: inspection.record.reviewTurn,
+                  ...(inspection.record.implementationRunId === undefined
+                    ? {}
+                    : { implementationRunId: inspection.record.implementationRunId }),
+                  ...(inspection.record.settledRunId === undefined
+                    ? {}
+                    : { settledRunId: inspection.record.settledRunId }),
+                  snapshotOid: inspection.record.snapshotOid ?? null,
+                  actualCompareBase: inspection.actualCompareBase,
                   report: inspection.record.report,
                   verdict: apVerdict,
                   summaryMarkdown: inspection.summaryMarkdown,
@@ -5265,6 +6406,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                   isFinalAudit,
                   previousBlockers: inspection.previousBlockers,
                   stale: inspection.record.stale === true || stale,
+                  hasNewerImplementationRun: stale,
+                  hasNewerPublicDiscussion: inspection.hasPublicActivityAfterTurn,
                   ...(apEvaluation.outcome === "await_human" &&
                   apEvaluation.autoStopReason !== undefined
                     ? { stopReason: apEvaluation.autoStopReason }
@@ -5310,87 +6453,50 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         }
 
         if (decision._tag === "deliver") {
-          const anchorRunId =
-            inspection.record.implementationRunId ?? inspection.record.settledRunId;
-          if (anchorRunId !== undefined) {
-            const cohortState = yield* inspectStageReviewCohortState({
-              threadId: inspection.record.threadId,
-              implementationRunId: anchorRunId,
-              reviewId,
-            });
-            if (!cohortState.ok) {
-              if (cohortState.kind === "transient_error") return { state: "pending" as const };
-              yield* discussionUpdates.withLock(
-                runId,
-                pauseAutopilotIfActiveLocked(runId, autopilotId, {
-                  reason: "Autopilot paused before delivery: implementation thread is unavailable.",
-                  pausedAtReviewId: reviewId,
-                }),
-              );
-              return { state: "done" as const };
-            }
-            if (cohortState.hasLiveCohortWork) {
-              return { state: "pending" as const };
-            }
-          }
-          yield* discussionUpdates.withLock(
+          const delivered = yield* commitAutopilotFinalDeliveryOrRecover({
             runId,
-            Effect.gen(function* () {
-              if ((yield* readAutopilotStop(runId, autopilotId)) !== undefined) return;
-              const steps = yield* store.steps(runId);
-              const current = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
-              const currentAp = autopilotOf(steps);
-              if (
-                current === undefined ||
-                current.status !== "reviewing" ||
-                currentAp === null ||
-                currentAp.autopilotId !== autopilotId ||
-                currentAp.status !== "running"
-              ) {
-                return;
-              }
-              const now = yield* nowIsoTimestamp;
-              const {
-                pauseReason: _r,
-                pauseEvidence: _e,
-                pauseTriggered: _t,
-                ...baseAp
-              } = currentAp;
-              yield* store.recordDiscussionBatch(
-                runId,
-                [
-                  {
-                    name: discussionStageReviewStep(nextDiscussionStageReviewSeq(steps)),
-                    change: encodeStageReviewRecord({
-                      ...current,
-                      status: "completed",
-                      resolution: "accepted",
-                      ...(apVerdict === undefined ? {} : { verdict: apVerdict }),
-                      ...(current.screenshotAttachmentIds === undefined &&
-                      inspection.retainedAttachmentIds.length > 0
-                        ? { screenshotAttachmentIds: inspection.retainedAttachmentIds }
-                        : {}),
-                      updatedAt: now,
-                    }),
-                  },
-                  {
-                    name: discussionAutopilotStep(nextDiscussionAutopilotSeq(steps)),
-                    change: encodeAutopilotRecord({
-                      ...baseAp,
-                      status: "delivered",
-                      deliverySummary: decision.summary,
-                      updatedAt: now,
-                    }),
-                  },
-                ],
-                { deletes: [autopilotIntentKey(runId, autopilotId)] },
-              );
-            }),
-          );
-          return { state: "done" as const };
+            autopilotId,
+            reviewId,
+            expectedRunId: inspection.record.settledRunId ?? inspection.record.implementationRunId,
+            ...(apVerdict === undefined ? {} : { verdict: apVerdict }),
+            retainedAttachmentIds: inspection.retainedAttachmentIds,
+            deliverySummary: decision.summary,
+            discussionProject: inspection.discussionProject,
+          });
+          return {
+            state: delivered.state,
+            ...(delivered.watchChild === undefined ? {} : { watchChild: delivered.watchChild }),
+          };
         }
 
         if (decision._tag === "final_audit") {
+          if (isFinalAudit && inspection.parentWasFinalAuditSameSnapshot) {
+            yield* discussionUpdates.withLock(
+              runId,
+              Effect.gen(function* () {
+                const steps = yield* store.steps(runId);
+                const current = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
+                if (current !== undefined && current.status === "reviewing") {
+                  yield* recordStageReviewLocked(runId, {
+                    ...current,
+                    status: "awaiting_confirmation",
+                    stale: current.stale === true || stale,
+                    ...(apVerdict === undefined ? {} : { verdict: apVerdict }),
+                    ...(current.screenshotAttachmentIds === undefined &&
+                    inspection.retainedAttachmentIds.length > 0
+                      ? { screenshotAttachmentIds: inspection.retainedAttachmentIds }
+                      : {}),
+                    updatedAt: yield* nowIsoTimestamp,
+                  });
+                }
+                yield* pauseAutopilotIfActiveLocked(runId, autopilotId, {
+                  reason: decision.reason,
+                  pausedAtReviewId: reviewId,
+                });
+              }),
+            );
+            return { state: "done" as const };
+          }
           const persistedFinalAudit = yield* discussionUpdates.withLock(
             runId,
             Effect.gen(function* () {
@@ -6169,28 +7275,11 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               yield* Effect.sleep(STAGE_REVIEW_RECOVERY_EVERY);
               return;
             }
-            if (Option.isSome(threadLaunch)) {
-              const prepCheck = yield* Effect.result(
-                threadManagement.value
-                  .getThreadRecords(record.threadId, ["runs"], { runIds: [implementationRunId] })
-                  .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
-              );
-              const prepRun = Result.isSuccess(prepCheck)
-                ? prepCheck.success.runs.find((candidate) => candidate.id === implementationRunId)
-                : undefined;
-              if (prepRun?.status === "preparing" && prepRun.workspacePreparation !== undefined) {
-                yield* threadLaunch.value
-                  .prepareRun({
-                    commandId: CommandId.make(`${reviewId}:prepare:${yield* random.uuidV4()}`),
-                    threadId: record.threadId,
-                    runId: prepRun.id,
-                  })
-                  .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
-              }
-            }
             // Inspect cohort before waiting so an active subordinate collect_report run is
             // awaited directly instead of returning immediately on an earlier completed run.
-            const preCohort = yield* inspectStageReviewCohortState({
+            // Also reuses the shell-keyed cohort cache so unchanged wait slices skip redundant
+            // getThreadRecords reads (including prepCheck once preparation is past).
+            let preCohort = yield* inspectStageReviewCohortState({
               threadId: record.threadId,
               implementationRunId,
               reviewId,
@@ -6207,18 +7296,68 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               yield* Effect.sleep(STAGE_REVIEW_RECOVERY_EVERY);
               return;
             }
+            if (Option.isSome(threadLaunch)) {
+              const prepRun = preCohort.cohortRuns.find(
+                (candidate) =>
+                  candidate.id === implementationRunId &&
+                  candidate.status === "preparing" &&
+                  candidate.workspacePreparation !== undefined,
+              );
+              if (prepRun !== undefined) {
+                yield* threadLaunch.value
+                  .prepareRun({
+                    commandId: CommandId.make(`${reviewId}:prepare:${yield* random.uuidV4()}`),
+                    threadId: record.threadId,
+                    runId: prepRun.id,
+                  })
+                  .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+                const refreshed = yield* inspectStageReviewCohortState({
+                  threadId: record.threadId,
+                  implementationRunId,
+                  reviewId,
+                  skipCache: true,
+                });
+                if (!refreshed.ok) {
+                  if (refreshed.kind === "thread_gone") {
+                    yield* failArmed(
+                      "Implementation thread was deleted or archived.",
+                      "cancelled",
+                      "thread_deleted_or_archived",
+                    );
+                    return;
+                  }
+                  yield* Effect.sleep(STAGE_REVIEW_RECOVERY_EVERY);
+                  return;
+                }
+                preCohort = refreshed;
+              }
+            }
+            if (record.autopilotId !== undefined) {
+              yield* discussionUpdates.withLock(
+                runId,
+                syncAutopilotWaitingOnUserLocked(
+                  runId,
+                  record.autopilotId,
+                  preCohort.hasPendingUserRequest,
+                ),
+              );
+            }
             const waitTargetRunId =
               preCohort.activeCollectRun?.id ??
               preCohort.activeCohortRuns.at(-1)?.id ??
               preCohort.latestCohortRun?.id ??
               implementationRunId;
+            const waitSliceMs =
+              record.autopilotId !== undefined && preCohort.hasPendingUserRequest
+                ? Duration.toMillis(STAGE_REVIEW_RECOVERY_EVERY)
+                : STAGE_REVIEW_WAIT_SLICE_MS;
             const waitedResult = yield* Effect.result(
               threadManagement.value
                 .waitForThread({
                   projectId: availability.projectId,
                   threadId: record.threadId,
                   runId: waitTargetRunId,
-                  timeoutMs: STAGE_REVIEW_WAIT_SLICE_MS,
+                  timeoutMs: waitSliceMs,
                   untilDelegatedWorkSettled: true,
                 })
                 .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
@@ -6256,6 +7395,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               threadId: record.threadId,
               implementationRunId,
               reviewId,
+              skipCache: true,
             });
             if (!cohortState.ok) {
               if (cohortState.kind === "thread_gone") {
@@ -6268,6 +7408,16 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               }
               yield* Effect.sleep(STAGE_REVIEW_RECOVERY_EVERY);
               return;
+            }
+            if (record.autopilotId !== undefined) {
+              yield* discussionUpdates.withLock(
+                runId,
+                syncAutopilotWaitingOnUserLocked(
+                  runId,
+                  record.autopilotId,
+                  cohortState.hasPendingUserRequest,
+                ),
+              );
             }
             // Keep waiting while cohort runs or live non-daemon background tasks (subagents,
             // background_task, awaited work) are still alive — 40+ minutes without text is valid.
@@ -6378,7 +7528,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                   (!apStopped &&
                     liveAp !== null &&
                     liveAp.autopilotId === record.autopilotId &&
-                    liveAp.status === "running");
+                    isDiscussionAutopilotActive(liveAp));
                 if (
                   apStillRunning &&
                   existingAuth !== undefined &&
@@ -6417,35 +7567,38 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                         return;
                       }
                     } else {
+                      const threadShell = validatedCollect.success.thread;
                       let expectedWorktreePath = existingAuth.expectedWorktreePath;
                       const anchorRunForCollect = cohortState.cohortRuns.find(
                         (candidate) => candidate.id === implementationRunId,
                       );
-                      if (
-                        expectedWorktreePath === undefined &&
-                        existingAuth.workspace === "worktree" &&
-                        anchorRunForCollect?.boundWorktreePath != null
-                      ) {
-                        expectedWorktreePath = anchorRunForCollect.boundWorktreePath;
-                        yield* keyValues
-                          .set(
-                            stageReviewAuthKey(runId, rootId),
-                            WorkflowStore.jsonText(
-                              encodeStageReviewAutoAuth({
-                                ...existingAuth,
-                                expectedWorktreePath,
-                              }),
-                            ),
-                          )
-                          .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
-                      } else if (
-                        expectedWorktreePath === undefined &&
-                        existingAuth.workspace === "root"
-                      ) {
-                        expectedWorktreePath = null;
+                      const resolvedAnchorWorktree =
+                        typeof anchorRunForCollect?.boundWorktreePath === "string" &&
+                        anchorRunForCollect.boundWorktreePath.trim().length > 0
+                          ? anchorRunForCollect.boundWorktreePath
+                          : undefined;
+                      if (expectedWorktreePath === undefined) {
+                        if (existingAuth.workspace === "root") {
+                          expectedWorktreePath = null;
+                        } else if (
+                          resolvedAnchorWorktree !== undefined &&
+                          resolvedAnchorWorktree === threadShell.worktreePath
+                        ) {
+                          expectedWorktreePath = resolvedAnchorWorktree;
+                          yield* keyValues
+                            .set(
+                              stageReviewAuthKey(runId, rootId),
+                              WorkflowStore.jsonText(
+                                encodeStageReviewAutoAuth({
+                                  ...existingAuth,
+                                  expectedWorktreePath,
+                                }),
+                              ),
+                            )
+                            .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+                        }
                       }
                       const expectedWorkspaceRoot = existingAuth.expectedWorkspaceRoot;
-                      const threadShell = validatedCollect.success.thread;
                       const workspaceMatches =
                         expectedWorktreePath !== undefined &&
                         expectedWorkspaceRoot !== undefined &&
@@ -6505,8 +7658,59 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                             ...(existingAuth.authSessionId === undefined
                               ? {}
                               : { expectedAuthSessionId: existingAuth.authSessionId }),
-                          }).pipe(provideDiscussionImplServices);
+                          }).pipe(
+                            provideDiscussionImplServices,
+                            Effect.onInterrupt(() =>
+                              record.autopilotId === undefined
+                                ? Effect.void
+                                : Effect.gen(function* () {
+                                    const postInterruptStop = yield* readAutopilotStop(
+                                      runId,
+                                      record.autopilotId!,
+                                    );
+                                    if (postInterruptStop === undefined) return;
+                                    const landedRecords = Option.isSome(threadManagement)
+                                      ? yield* threadManagement.value
+                                          .getThreadRecords(record.threadId, ["runs", "messages"], {
+                                            messageIds: [collectMsgId],
+                                          })
+                                          .pipe(
+                                            Effect.provideService(SqlClient.SafeIntegers, false),
+                                            Effect.orElseSucceed(() => null),
+                                          )
+                                      : null;
+                                    const landedRun =
+                                      landedRecords === null
+                                        ? undefined
+                                        : resolveRunByMessageId(landedRecords, collectMsgId);
+                                    if (landedRun !== undefined) {
+                                      yield* interruptRunawayAutopilotRun({
+                                        runId,
+                                        autopilotId: record.autopilotId!,
+                                        threadId: record.threadId,
+                                        targetRunId: landedRun.id,
+                                        reason: postInterruptStop.reason,
+                                      });
+                                    }
+                                  }).pipe(Effect.ignore),
+                            ),
+                          );
                           if (sentCollect.ok) {
+                            if (record.autopilotId !== undefined) {
+                              const postCollectStop = yield* readAutopilotStop(
+                                runId,
+                                record.autopilotId,
+                              );
+                              if (postCollectStop !== undefined) {
+                                yield* interruptRunawayAutopilotRun({
+                                  runId,
+                                  autopilotId: record.autopilotId,
+                                  threadId: record.threadId,
+                                  targetRunId: sentCollect.runId,
+                                  reason: postCollectStop.reason,
+                                });
+                              }
+                            }
                             return;
                           }
                           if (sentCollect.retryable) {
@@ -7016,9 +8220,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 const implementerLabel =
                   link.label ??
                   (link.member !== undefined ? roster.participants[link.member]?.name : undefined);
+                const publicProjectionForAudit = isFinalAudit
+                  ? projectPublicDiscussionTurns(discussion.value, steps)
+                  : null;
                 const question = isFinalAudit
                   ? formatAutopilotFinalAuditQuestion({
-                      originalQuestion: discussion.value.question,
+                      originalQuestion: publicProjectionForAudit?.initialPublicRequirement ?? "",
                       initialBaseRef:
                         activeAutopilotForTurn?.initialBaseRef ?? preparedPayload.compareBase,
                       implementerLabel,
@@ -7794,6 +9001,97 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       }
     }
   });
+  const assertRootWorkspaceAvailable = Effect.fn("WorkflowEngine.assertRootWorkspaceAvailable")(
+    function* (params: {
+      readonly runId: string;
+      readonly discussionProject: string;
+      readonly projectId: ProjectId;
+      readonly workspaceRoot: string;
+    }) {
+      const normalizedTargetRoot = normalizeWorkspaceRootLockKey(params.workspaceRoot);
+      const candidateRunIds = yield* store.nonTerminalAutopilotDiscussionRunIds;
+      for (const otherRunId of candidateRunIds) {
+        if (otherRunId === params.runId) continue;
+        const otherRow = yield* store.run(otherRunId);
+        if (otherRow === undefined || otherRow.ended_at !== null || otherRow.input_json === null) {
+          continue;
+        }
+        const otherSteps = yield* store.steps(otherRunId);
+        const otherAp = autopilotOf(otherSteps);
+        if (otherAp === null || otherAp.implementer.workspace !== "root") continue;
+        if (otherAp.status === "stopped" || otherAp.status === "delivered") continue;
+        const otherDisc = decodeDiscussion(WorkflowStore.jsonValue(otherRow.input_json));
+        if (Option.isNone(otherDisc)) continue;
+        const otherResolved = yield* Effect.result(
+          resolveDiscussionProjectWorkspace(otherDisc.value.project).pipe(
+            provideDiscussionImplServices,
+          ),
+        );
+        const sameProject =
+          otherDisc.value.project === params.discussionProject ||
+          (Result.isSuccess(otherResolved) &&
+            (otherResolved.success.projectId === params.projectId ||
+              (otherResolved.success.workspaceRoot !== undefined &&
+                normalizeWorkspaceRootLockKey(otherResolved.success.workspaceRoot) ===
+                  normalizedTargetRoot)));
+        if (!sameProject) continue;
+
+        if (isDiscussionAutopilotActive(otherAp)) {
+          return yield* new WorkflowInputError({
+            problem:
+              "Another Discussion Autopilot is already running in the shared project root workspace for this project. Use an isolated worktree or stop the other autopilot first.",
+          });
+        }
+        // Keep shared root occupied while a paused autopilot's implementation run/cohort is still actively executing.
+        if (otherAp.status === "paused" && otherAp.activeThreadId !== undefined) {
+          const otherReviews = stageReviewsOf(otherSteps);
+          const otherActiveRev =
+            otherAp.activeReviewId === undefined
+              ? undefined
+              : otherReviews.find((item) => item.reviewId === otherAp.activeReviewId);
+          const anchorRunId = otherActiveRev?.implementationRunId ?? otherActiveRev?.settledRunId;
+          let stillExecuting = false;
+          if (anchorRunId !== undefined && otherActiveRev !== undefined) {
+            const cohort = yield* inspectStageReviewCohortState({
+              threadId: otherAp.activeThreadId,
+              implementationRunId: anchorRunId,
+              reviewId: otherActiveRev.reviewId,
+              skipCache: true,
+            });
+            if (cohort.ok && cohort.hasLiveCohortWork) {
+              stillExecuting = true;
+            }
+          } else if (Option.isSome(threadManagement)) {
+            const recs = yield* threadManagement.value
+              .getThreadRecords(otherAp.activeThreadId, ["runs"])
+              .pipe(
+                Effect.provideService(SqlClient.SafeIntegers, false),
+                Effect.orElseSucceed(() => null),
+              );
+            if (
+              recs !== null &&
+              recs.runs.some(
+                (run) =>
+                  run.status === "preparing" ||
+                  run.status === "starting" ||
+                  run.status === "running" ||
+                  run.status === "queued" ||
+                  run.status === "waiting",
+              )
+            ) {
+              stillExecuting = true;
+            }
+          }
+          if (stillExecuting) {
+            return yield* new WorkflowInputError({
+              problem:
+                "Another paused Discussion Autopilot still has an active implementation running in the shared project root workspace for this project. Use an isolated worktree or wait for/stop it first.",
+            });
+          }
+        }
+      }
+    },
+  );
   const validateAutopilotPreflight = Effect.fn("WorkflowEngine.validateAutopilotPreflight")(
     function* (params: {
       readonly runId: string;
@@ -7902,43 +9200,6 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           });
         }
       }
-      if (params.implementer.workspace === "root") {
-        const activeIds = yield* store.activeAutopilotDiscussionRunIds;
-        for (const otherRunId of activeIds) {
-          if (otherRunId === params.runId) continue;
-          const otherRow = yield* store.run(otherRunId);
-          if (otherRow === undefined || otherRow.ended_at !== null || otherRow.input_json === null)
-            continue;
-          const otherSteps = yield* store.steps(otherRunId);
-          const otherAp = autopilotOf(otherSteps);
-          if (
-            otherAp === null ||
-            !isDiscussionAutopilotActive(otherAp) ||
-            otherAp.implementer.workspace !== "root"
-          ) {
-            continue;
-          }
-          const otherDisc = decodeDiscussion(WorkflowStore.jsonValue(otherRow.input_json));
-          if (Option.isNone(otherDisc)) continue;
-          const otherResolved = yield* Effect.result(
-            resolveDiscussionProjectWorkspace(otherDisc.value.project).pipe(
-              provideDiscussionImplServices,
-            ),
-          );
-          const sameProject =
-            otherDisc.value.project === params.discussion.project ||
-            (Result.isSuccess(otherResolved) &&
-              (otherResolved.success.projectId === resolvedProject.projectId ||
-                (otherResolved.success.workspaceRoot !== undefined &&
-                  otherResolved.success.workspaceRoot === resolvedProject.workspaceRoot)));
-          if (sameProject) {
-            return yield* new WorkflowInputError({
-              problem:
-                "Another Discussion Autopilot is already running in the shared project root workspace for this project. Use an isolated worktree or stop the other autopilot first.",
-            });
-          }
-        }
-      }
       let initialBaseRef: string | undefined = params.discussion.baseRef?.trim() || undefined;
       if (Option.isSome(gitVcsDriver)) {
         const headOid = yield* gitVcsDriver.value
@@ -7975,36 +9236,29 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     discussion: DiscussionInput,
     turn: number,
     pauseRule: string | undefined,
-  ): Effect.fn.Return<DiscussionRoundSummary | undefined> {
+  ): Effect.fn.Return<
+    | { readonly kind: "summary"; readonly summary: DiscussionRoundSummary }
+    | { readonly kind: "stale" }
+    | { readonly kind: "failed" }
+  > {
     const attemptKey = `${runId}:${autopilotId}:${turn}`;
-    if (autopilotPlanSummaryAttempted.has(attemptKey)) return undefined;
+    if (autopilotPlanSummaryAttempted.has(attemptKey)) return { kind: "failed" as const };
     autopilotPlanSummaryAttempted.add(attemptKey);
 
     const steps = yield* store.steps(runId);
     const roster = discussionRoster(discussion, steps);
-    const post = steps.find((step) => step.name === discussionMessageStep(turn));
-    const message: DiscussionMessage | undefined =
-      turn === 0 && discussion.chat
-        ? { ...discussion.chat, question: discussion.question, models: discussion.participants }
-        : post?.status === "completed" && post.result_json
-          ? Option.getOrUndefined(decodeDiscussionMessage(post.result_json))
-          : undefined;
-    if (!message) return undefined;
-
-    const prefix = `reply-${turn}-`;
-    const replies: DiscussionSummaryReply[] = [];
-    for (const step of steps) {
-      if (step.status !== "completed" || !step.result_json || !step.name.startsWith(prefix))
-        continue;
-      const match = /^(\d+)-(\d+)$/.exec(step.name.slice(prefix.length));
-      if (!match) continue;
-      const author = roster.participants[Number(match[2])]?.name;
-      const text = WorkflowStore.jsonValue(step.result_json);
-      if (author && isSummaryReply(text)) {
-        replies.push({ author, pass: Number(match[1]), text });
-      }
+    const publicProjection = projectPublicDiscussionTurns(discussion, steps);
+    const publicTurn = publicProjection.getPublicTurn(turn);
+    if (publicTurn === undefined || publicTurn.replies.length === 0) {
+      return { kind: "failed" as const };
     }
-    if (replies.length === 0) return undefined;
+
+    const message = publicTurn.message;
+    const replies: DiscussionSummaryReply[] = publicTurn.replies.map((entry) => ({
+      author: entry.author,
+      pass: entry.pass,
+      text: entry.text,
+    }));
 
     const choice = (yield* store.discussionSummaryConfig(runId, discussion.summaryModel))
       .summaryModel;
@@ -8015,18 +9269,18 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       replies,
       choice,
     );
-    if (!selected) return undefined;
+    if (!selected) return { kind: "failed" as const };
 
     const hostLanguageSample =
-      message.visibility === "public" && !message.autopilotTurn && message.question.trim()
+      !message.autopilotTurn && message.question.trim()
         ? message.question
-        : discussion.question;
+        : publicProjection.initialPublicRequirement;
     const { by, project, title, brief, model, ...launch } = discussionSummaryAgent(
       discussion.project,
       message.question,
       selected,
       replies,
-      [],
+      publicTurn.quotes,
       undefined,
       {
         ...(hostLanguageSample.trim() ? { hostLanguageSample } : {}),
@@ -8035,78 +9289,308 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     );
     const name = discussionSummaryStep(turn);
     const attempt = yield* store.stepStarted(runId, name, "step", "replace");
-    const target = yield* Effect.result(
-      link.inFlight.track(
-        runId,
-        agents.start({
-          key: `${runId}/${name}/autopilot-plan/${attempt}`,
-          origin: { runId, workflow: DISCUSSION_WORKFLOW, step: name },
-          project,
-          title,
-          prompt: brief,
-          launch,
-          model,
-          thread: undefined,
-          environment: undefined,
-          outputSchema: undefined,
-        }),
-      ),
-    );
-    if (Result.isFailure(target)) {
-      yield* store.stepEnded(runId, name, "failed", target.failure.message);
-      return undefined;
-    }
-    yield* store.stepThread(runId, name, target.success.threadId, null, target.success.turnId);
-    const firstResult = yield* Effect.result(
-      agents.result(target.success).pipe(Effect.timeout("10 minutes")),
-    );
-    if (Result.isFailure(firstResult) || firstResult.success.ending !== "completed") {
-      yield* store.stepEnded(
-        runId,
-        name,
-        "failed",
-        Result.isFailure(firstResult)
-          ? text(firstResult.failure)
-          : firstResult.success.detail || firstResult.success.ending,
-      );
-      return undefined;
-    }
-    let parsed = parsePlanVerdictSummaryResult(firstResult.success.reply, by);
-    if (parsed === null || parsed.planVerdict === undefined) {
-      const repairTarget = yield* Effect.result(
+    let stepFinalized = false;
+    let activeTarget: { readonly threadId: string; readonly turnId?: string } | undefined;
+
+    return yield* Effect.gen(function* () {
+      const target = yield* Effect.result(
         link.inFlight.track(
           runId,
           agents.start({
-            key: `${runId}/${name}/autopilot-plan/${attempt}/repair/1`,
+            key: `${runId}/${name}/autopilot-plan/${attempt}`,
             origin: { runId, workflow: DISCUSSION_WORKFLOW, step: name },
             project,
             title,
-            prompt: formatPlanVerdictRepairPrompt(Boolean(pauseRule?.trim())),
-            launch: undefined,
+            prompt: brief,
+            launch,
             model,
-            thread: target.success.threadId,
-            environment: target.success.environment,
+            thread: undefined,
+            environment: undefined,
             outputSchema: undefined,
           }),
         ),
       );
-      if (Result.isSuccess(repairTarget)) {
-        const repairResult = yield* Effect.result(
-          agents.result(repairTarget.success).pipe(Effect.timeout("10 minutes")),
+      if (Result.isFailure(target)) {
+        stepFinalized = true;
+        yield* store.stepEnded(runId, name, "failed", target.failure.message);
+        return { kind: "failed" as const };
+      }
+      activeTarget = target.success;
+      yield* store.stepThread(runId, name, target.success.threadId, null, target.success.turnId);
+      const firstResult = yield* Effect.result(
+        agents.result(target.success).pipe(Effect.timeout("10 minutes")),
+      );
+      if (Result.isFailure(firstResult) || firstResult.success.ending !== "completed") {
+        stepFinalized = true;
+        yield* store.stepEnded(
+          runId,
+          name,
+          "failed",
+          Result.isFailure(firstResult)
+            ? text(firstResult.failure)
+            : firstResult.success.detail || firstResult.success.ending,
         );
-        if (Result.isSuccess(repairResult) && repairResult.success.ending === "completed") {
-          const repaired = parsePlanVerdictSummaryResult(repairResult.success.reply, by);
-          if (repaired !== null) parsed = repaired;
+        return { kind: "failed" as const };
+      }
+      let parsed = parsePlanVerdictSummaryResult(firstResult.success.reply, by);
+      if (parsed === null || parsed.planVerdict === undefined) {
+        const repairTarget = yield* Effect.result(
+          link.inFlight.track(
+            runId,
+            agents.start({
+              key: `${runId}/${name}/autopilot-plan/${attempt}/repair/1`,
+              origin: { runId, workflow: DISCUSSION_WORKFLOW, step: name },
+              project,
+              title,
+              prompt: formatPlanVerdictRepairPrompt(Boolean(pauseRule?.trim())),
+              launch: undefined,
+              model,
+              thread: target.success.threadId,
+              environment: target.success.environment,
+              outputSchema: undefined,
+            }),
+          ),
+        );
+        if (Result.isSuccess(repairTarget)) {
+          activeTarget = repairTarget.success;
+          const repairResult = yield* Effect.result(
+            agents.result(repairTarget.success).pipe(Effect.timeout("10 minutes")),
+          );
+          if (Result.isSuccess(repairResult) && repairResult.success.ending === "completed") {
+            const repaired = parsePlanVerdictSummaryResult(repairResult.success.reply, by);
+            if (repaired !== null) parsed = repaired;
+          }
         }
       }
+      if (parsed === null) {
+        stepFinalized = true;
+        yield* store.stepEnded(runId, name, "failed", "The model returned an empty summary.");
+        return { kind: "failed" as const };
+      }
+      // Re-verify public turn, pending public mail, and pauseRule BEFORE persisting a plan verdict
+      // so stale verdicts generated under an outdated pauseRule or superseded turn never leak.
+      const stillFresh = yield* discussionUpdates.withLock(
+        runId,
+        Effect.gen(function* () {
+          if ((yield* readAutopilotStop(runId, autopilotId)) !== undefined) return false;
+          const latestSteps = yield* store.steps(runId);
+          const currentAp = autopilotOf(latestSteps);
+          if (
+            currentAp === null ||
+            currentAp.autopilotId !== autopilotId ||
+            currentAp.status !== "running" ||
+            currentAp.phase !== "discussing"
+          ) {
+            return false;
+          }
+          if ((currentAp.pauseRule ?? null) !== (pauseRule ?? null)) return false;
+          const latestProjection = projectPublicDiscussionTurns(discussion, latestSteps);
+          if (latestProjection.latestPublicTurn?.turn !== turn) return false;
+          if (yield* hasPendingPublicMail(runId, discussion, latestSteps)) return false;
+          return true;
+        }),
+      );
+      if (!stillFresh) {
+        autopilotPlanSummaryAttempted.delete(attemptKey);
+        stepFinalized = true;
+        yield* store.stepEnded(
+          runId,
+          name,
+          "failed",
+          "Superseded by updated discussion or pause rule.",
+        );
+        return { kind: "stale" as const };
+      }
+      yield* store.stepResult(runId, name, parsed, undefined, true);
+      stepFinalized = true;
+      yield* store.stepEnded(runId, name, "completed", null);
+      return { kind: "summary" as const, summary: parsed };
+    }).pipe(
+      Effect.onInterrupt(() =>
+        Effect.gen(function* () {
+          // Ensure manual pause or stop never leaves summary-<turn> stuck running forever
+          // and allows resume to cleanly retry generating the plan verdict.
+          autopilotPlanSummaryAttempted.delete(attemptKey);
+          if (activeTarget !== undefined) {
+            yield* stopTurn(activeTarget).pipe(Effect.timeoutOption(STOP_TIMEOUT), Effect.ignore);
+          }
+          if (!stepFinalized) {
+            stepFinalized = true;
+            yield* store
+              .stepEnded(runId, name, "failed", "Interrupted before summary completed.")
+              .pipe(Effect.ignore);
+          }
+        }),
+      ),
+    );
+  });
+  const recoverStageReviewSummaryVerdict = Effect.fn(
+    "WorkflowEngine.recoverStageReviewSummaryVerdict",
+  )(function* (
+    runId: string,
+    discussion: DiscussionInput,
+    review: DiscussionStageReviewRecord,
+    pauseRule: string | undefined,
+  ): Effect.fn.Return<DiscussionStageVerdict | undefined> {
+    if (review.reviewTurn === undefined) return undefined;
+    const steps = yield* store.steps(runId);
+    const turn = review.reviewTurn;
+    const existingSumStep = steps.find(
+      (step) =>
+        step.name === discussionSummaryStep(turn) &&
+        step.status === "completed" &&
+        step.result_json !== null,
+    );
+    const existingSummary =
+      existingSumStep?.result_json != null
+        ? Option.getOrUndefined(
+            decodeRoundSummary(WorkflowStore.jsonValue(existingSumStep.result_json)),
+          )
+        : undefined;
+    if (existingSummary?.stageVerdict !== undefined) {
+      return existingSummary.stageVerdict;
     }
-    if (parsed === null) {
-      yield* store.stepEnded(runId, name, "failed", "The model returned an empty summary.");
-      return undefined;
-    }
-    yield* store.stepResult(runId, name, parsed, undefined, true);
-    yield* store.stepEnded(runId, name, "completed", null);
-    return parsed;
+
+    const publicProjection = projectPublicDiscussionTurns(discussion, steps);
+    const publicTurn = publicProjection.getPublicTurn(turn);
+    if (publicTurn === undefined || publicTurn.replies.length === 0) return undefined;
+    const roster = discussionRoster(discussion, steps);
+    const replies: DiscussionSummaryReply[] = publicTurn.replies.map((entry) => ({
+      author: entry.author,
+      pass: entry.pass,
+      text: entry.text,
+    }));
+    const choice = (yield* store.discussionSummaryConfig(runId, discussion.summaryModel))
+      .summaryModel;
+    const selected = discussionSummaryTarget(
+      publicTurn.message,
+      roster.participants,
+      roster.removedMembers,
+      replies,
+      choice,
+    );
+    if (!selected) return undefined;
+    const isFinalAudit = review.isFinalAudit === true;
+    const hasPauseRule = Boolean(pauseRule?.trim());
+    const completedReviewers = new Set(publicTurn.replies.map((entry) => entry.member));
+    const coverage = discussionReviewCoverage(
+      publicTurn.message,
+      roster.participants,
+      completedReviewers,
+      new Map(),
+    );
+    const { by, project, title, brief, model, ...launch } = discussionSummaryAgent(
+      discussion.project,
+      publicTurn.message.question,
+      selected,
+      replies,
+      publicTurn.quotes,
+      {
+        stage: review.stage,
+        ...(review.focus === undefined ? {} : { focus: review.focus }),
+        ...(review.report === undefined ? {} : { reportStatus: review.report.status }),
+        requiresVerdict: true,
+        autopilotMode: true,
+        coverage,
+        ...(isFinalAudit ? { isFinalAudit: true } : {}),
+        ...(hasPauseRule && pauseRule ? { pauseRule } : {}),
+        ...(publicProjection.initialPublicRequirement
+          ? { hostLanguageSample: publicProjection.initialPublicRequirement }
+          : {}),
+      },
+    );
+    const name = discussionSummaryStep(turn);
+    const attempt = yield* store.stepStarted(runId, name, "step", "replace");
+    let stepFinalized = false;
+    let activeTarget: { readonly threadId: string; readonly turnId?: string } | undefined;
+
+    return yield* Effect.gen(function* () {
+      const target = yield* Effect.result(
+        link.inFlight.track(
+          runId,
+          agents.start({
+            key: `${runId}/${name}/autopilot-verdict-recover/${attempt}`,
+            origin: { runId, workflow: DISCUSSION_WORKFLOW, step: name },
+            project,
+            title,
+            prompt: brief,
+            launch,
+            model,
+            thread: undefined,
+            environment: undefined,
+            outputSchema: undefined,
+          }),
+        ),
+      );
+      if (Result.isFailure(target)) {
+        stepFinalized = true;
+        yield* store.stepEnded(runId, name, "failed", target.failure.message);
+        return undefined;
+      }
+      activeTarget = target.success;
+      yield* store.stepThread(runId, name, target.success.threadId, null, target.success.turnId);
+      const firstResult = yield* Effect.result(
+        agents.result(target.success).pipe(Effect.timeout("10 minutes")),
+      );
+      if (Result.isFailure(firstResult) || firstResult.success.ending !== "completed") {
+        stepFinalized = true;
+        yield* store.stepEnded(runId, name, "failed", "Verdict recovery summary did not complete.");
+        return undefined;
+      }
+      let parsed = parseStageReviewSummaryResult(firstResult.success.reply, by);
+      if (parsed === null || parsed.stageVerdict === undefined) {
+        const repairTarget = yield* Effect.result(
+          link.inFlight.track(
+            runId,
+            agents.start({
+              key: `${runId}/${name}/autopilot-verdict-recover/${attempt}/repair/1`,
+              origin: { runId, workflow: DISCUSSION_WORKFLOW, step: name },
+              project,
+              title,
+              prompt: formatStageVerdictRepairPrompt(isFinalAudit, hasPauseRule),
+              launch: undefined,
+              model,
+              thread: target.success.threadId,
+              environment: target.success.environment,
+              outputSchema: undefined,
+            }),
+          ),
+        );
+        if (Result.isSuccess(repairTarget)) {
+          activeTarget = repairTarget.success;
+          const repairResult = yield* Effect.result(
+            agents.result(repairTarget.success).pipe(Effect.timeout("10 minutes")),
+          );
+          if (Result.isSuccess(repairResult) && repairResult.success.ending === "completed") {
+            const repaired = parseStageReviewSummaryResult(repairResult.success.reply, by);
+            if (repaired !== null) parsed = repaired;
+          }
+        }
+      }
+      if (parsed === null) {
+        stepFinalized = true;
+        yield* store.stepEnded(runId, name, "failed", "The model returned an empty summary.");
+        return undefined;
+      }
+      yield* store.stepResult(runId, name, parsed, undefined, true);
+      stepFinalized = true;
+      yield* store.stepEnded(runId, name, "completed", null);
+      return parsed.stageVerdict;
+    }).pipe(
+      Effect.onInterrupt(() =>
+        Effect.gen(function* () {
+          if (activeTarget !== undefined) {
+            yield* stopTurn(activeTarget).pipe(Effect.timeoutOption(STOP_TIMEOUT), Effect.ignore);
+          }
+          if (!stepFinalized) {
+            stepFinalized = true;
+            yield* store
+              .stepEnded(runId, name, "failed", "Interrupted before verdict recovery completed.")
+              .pipe(Effect.ignore);
+          }
+        }),
+      ),
+    );
   });
   const executeAutopilotIntent = Effect.fn("WorkflowEngine.executeAutopilotIntent")(function* (
     runId: string,
@@ -8306,6 +9790,27 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
           return null;
         }
+        // Re-check public discussion version, pending public user input, and pauseRule staleness before launch.
+        const publicProjection = projectPublicDiscussionTurns(discussion.value, steps);
+        const latestPublicTurn = publicProjection.latestPublicTurn?.turn;
+        const nextWaitName = discussionMessageStep(nextDiscussionTurn(steps));
+        const waitingNow = yield* store.waitAt({ runId, wait: nextWaitName });
+        const pendingPublic = yield* hasPendingPublicMail(runId, discussion.value, steps);
+        const pauseRuleChanged =
+          intent.expectedPauseRule !== undefined &&
+          (autopilot.pauseRule ?? null) !== intent.expectedPauseRule;
+        if (
+          latestPublicTurn !== intent.sourceTurn ||
+          !waitingNow ||
+          pendingPublic ||
+          pauseRuleChanged
+        ) {
+          yield* keyValues
+            .delete(intentKey)
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
+          clearAutopilotPlanSummaryAttempts(runId, autopilotId);
+          return null;
+        }
         const executionId = yield* store.discussionExecutionId(runId);
         const title = resolveDiscussionPublicTitle({
           discussion: discussion.value,
@@ -8318,6 +9823,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           autopilot,
           executionId,
           title,
+          initialPublicRequirement: publicProjection.initialPublicRequirement,
         };
       }),
     );
@@ -8334,7 +9840,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         runId,
       },
       discussionTitle: launchContext.title,
-      originalQuestion: launchContext.discussion.question,
+      originalQuestion: launchContext.initialPublicRequirement,
       planSummaryMarkdown: intent.planSummaryMarkdown,
       turn: intent.sourceTurn,
       stageName,
@@ -8348,8 +9854,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     const derivedIds = discussionImplementationDerivedIds(keyHash);
     const stageReviewId = derivedIds.stageReviewId;
     // When re-entering implementation after user intervention in discussion, preserve the existing
-    // linked worktree/thread instead of creating a new worktree from initialBaseRef.
+    // linked worktree/thread instead of creating a new worktree from initialBaseRef. Retry on
+    // transient availability errors rather than silently discarding Stage 1 commits.
     let continueThreadId: ThreadId | undefined;
+    let autoContinueGuard: LaunchDiscussionImplementationAutoContinueGuard | undefined;
     if (launchContext.autopilot.activeThreadId !== undefined) {
       const linkedImpls = resolveDiscussionImplementations(
         launchContext.steps
@@ -8364,8 +9872,102 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         const availability = yield* inspectImplementationThreadAvailability(
           launchContext.autopilot.activeThreadId,
         );
-        if (availability.state === "available") {
-          continueThreadId = launchContext.autopilot.activeThreadId;
+        if (availability.state === "transient_error") {
+          return { state: "pending" as const };
+        }
+        if (availability.state === "archived_or_deleted") {
+          yield* discussionUpdates.withLock(
+            runId,
+            pauseAutopilotIfActiveLocked(runId, autopilotId, {
+              reason:
+                "Autopilot paused: existing implementation thread was archived or deleted; unlink it or start a fresh autopilot to launch a new worktree.",
+              pausedAtTurn: intent.sourceTurn,
+            }),
+          );
+          return { state: "done" as const };
+        }
+        continueThreadId = launchContext.autopilot.activeThreadId;
+        if (Option.isSome(threadManagement)) {
+          const existingRecordsResult = yield* Effect.result(
+            threadManagement.value
+              .getThreadRecords(continueThreadId, ["runs"])
+              .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+          );
+          if (Result.isFailure(existingRecordsResult)) {
+            if (!isProjectionThreadNotFoundCause(existingRecordsResult.failure)) {
+              return { state: "pending" as const };
+            }
+            yield* discussionUpdates.withLock(
+              runId,
+              pauseAutopilotIfActiveLocked(runId, autopilotId, {
+                reason:
+                  "Autopilot paused: existing implementation thread was deleted; unlink it or start a fresh autopilot to launch a new worktree.",
+                pausedAtTurn: intent.sourceTurn,
+              }),
+            );
+            return { state: "done" as const };
+          }
+          const existingRecords = existingRecordsResult.success;
+          const latestRun = existingRecords.runs.at(-1);
+          if (latestRun !== undefined) {
+            if (
+              latestRun.status === "preparing" ||
+              latestRun.status === "queued" ||
+              latestRun.status === "starting" ||
+              latestRun.status === "running" ||
+              latestRun.status === "waiting"
+            ) {
+              return { state: "pending" as const };
+            }
+            const latestThreadReview = stageReviewsOf(launchContext.steps).findLast(
+              (item) => item.threadId === continueThreadId,
+            );
+            const latestStageAuth =
+              latestThreadReview === undefined
+                ? undefined
+                : yield* readStageReviewAutoAuth(runId, stageReviewRootId(latestThreadReview));
+            let guardedWorktreePath: string | null | undefined;
+            if (auth.workspace === "root") {
+              guardedWorktreePath = null;
+            } else {
+              const candidateWorktree =
+                typeof latestStageAuth?.expectedWorktreePath === "string" &&
+                latestStageAuth.expectedWorktreePath.trim().length > 0
+                  ? latestStageAuth.expectedWorktreePath
+                  : typeof latestRun.boundWorktreePath === "string" &&
+                      latestRun.boundWorktreePath.trim().length > 0
+                    ? latestRun.boundWorktreePath
+                    : typeof existingRecords.thread.worktreePath === "string" &&
+                        existingRecords.thread.worktreePath.trim().length > 0
+                      ? existingRecords.thread.worktreePath
+                      : undefined;
+              guardedWorktreePath = candidateWorktree;
+            }
+            if (guardedWorktreePath === undefined) {
+              yield* discussionUpdates.withLock(
+                runId,
+                pauseAutopilotIfActiveLocked(runId, autopilotId, {
+                  reason:
+                    "Autopilot paused: existing implementation worktree path could not be verified.",
+                  pausedAtTurn: intent.sourceTurn,
+                }),
+              );
+              return { state: "done" as const };
+            }
+            autoContinueGuard = {
+              afterRunId: latestRun.id,
+              ...(latestThreadReview?.implementationRunId === undefined
+                ? {}
+                : { implementationRunId: latestThreadReview.implementationRunId }),
+              expectedProjectId: ProjectId.make(auth.project),
+              expectedRuntimeMode: auth.implementer.runtimeMode,
+              expectedInteractionMode: "default",
+              expectedWorktreePath: guardedWorktreePath,
+              expectedWorkspaceRoot: auth.workspaceRoot,
+              expectedModelSelection: auth.resolvedModelSelection,
+              expectedAuthSessionId: auth.authSessionId,
+            };
+          }
         }
       }
     }
@@ -8410,6 +10012,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             ? {}
             : { pauseRule: launchContext.autopilot.pauseRule }),
         },
+        ...(autoContinueGuard === undefined ? {} : { autoContinueGuard }),
         idempotencyStore: {
           read: (key) =>
             keyValues.get(key).pipe(
@@ -8460,6 +10063,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       }).pipe(Effect.provideService(Digest.Digest, digest), provideDiscussionImplServices),
     );
     if (Result.isFailure(launchedResult)) {
+      if (launchedResult.failure.retryable === true) {
+        return { state: "pending" as const };
+      }
       yield* discussionUpdates.withLock(
         runId,
         pauseAutopilotIfActiveLocked(runId, autopilotId, {
@@ -8496,9 +10102,15 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       return { state: "done" as const };
     }
 
+    // Tri-state worktree binding: `null` ONLY for explicit root; `undefined` while async worktree
+    // preparation is pending; non-empty string once bound on the run or existing continued thread.
     let expectedWorktreePath: string | null | undefined =
       auth.workspace === "root" ? null : undefined;
-    if (expectedWorktreePath === undefined && Option.isSome(threadManagement)) {
+    if (
+      expectedWorktreePath === undefined &&
+      auth.workspace === "worktree" &&
+      Option.isSome(threadManagement)
+    ) {
       const launchedRecords = yield* threadManagement.value
         .getThreadRecords(launched.threadId, ["runs"])
         .pipe(
@@ -8508,9 +10120,16 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       const matchedRun = launchedRecords?.runs.find(
         (candidate) => candidate.id === launchedImplRunId,
       );
-      if (matchedRun?.boundWorktreePath != null) {
+      if (
+        typeof matchedRun?.boundWorktreePath === "string" &&
+        matchedRun.boundWorktreePath.trim().length > 0
+      ) {
         expectedWorktreePath = matchedRun.boundWorktreePath;
-      } else if (launchedRecords?.thread.worktreePath !== undefined) {
+      } else if (
+        continueThreadId !== undefined &&
+        typeof launchedRecords?.thread.worktreePath === "string" &&
+        launchedRecords.thread.worktreePath.trim().length > 0
+      ) {
         expectedWorktreePath = launchedRecords.thread.worktreePath;
       }
     }
@@ -8674,7 +10293,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         if (
           autopilot === null ||
           autopilot.autopilotId !== autopilotId ||
-          autopilot.status !== "running"
+          !isDiscussionAutopilotActive(autopilot)
         ) {
           return { kind: "done" as const };
         }
@@ -8811,7 +10430,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           "WorkflowEngine.dispatchResumeImplementationFollowUp",
         )(function* (params: {
           readonly isAdvance: boolean;
-          readonly fallbackVerdict: DiscussionStageVerdict;
+          readonly verdict?: DiscussionStageVerdict | undefined;
+          readonly userApprovedContinuation?: boolean | undefined;
+          readonly promptVerdictFallback: DiscussionStageVerdict;
           readonly summaryNote: string;
         }) {
           if (afterRunId === undefined || parentAuth === undefined) {
@@ -8825,6 +10446,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             );
             return { state: "done" as const };
           }
+          const publicProjection = projectPublicDiscussionTurns(discussion, steps);
           const idempotencyKey = `autopilot:${autopilotId}:resume:${params.isAdvance ? "advance" : "revise"}:${resumedReview.reviewId}`;
           const keyHash = yield* digest.digestHex(
             Digest.sha256,
@@ -8845,7 +10467,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 reviewTurn,
                 stageNumber: nextStageNumber,
                 completedStage: resumedReview.stage,
-                originalQuestion: discussion.question,
+                originalQuestion: publicProjection.initialPublicRequirement,
                 reviewSummaryMarkdown: params.summaryNote,
                 nextStageHint: resumedReview.report?.remainingStages?.[0],
                 remainingStages: resumedReview.report?.remainingStages,
@@ -8858,7 +10480,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 revisionIndex: autopilot.revisionCount + 1,
                 focus: resumedReview.focus,
                 snapshotOid: resumedReview.snapshotOid,
-                verdict: params.fallbackVerdict,
+                verdict: params.verdict ?? params.promptVerdictFallback,
                 pauseRule: autopilot.pauseRule,
               });
           const now = yield* nowIsoTimestamp;
@@ -8895,7 +10517,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             ...(resumedReview.snapshotOid === undefined
               ? {}
               : { snapshotOid: resumedReview.snapshotOid }),
-            verdict: params.fallbackVerdict,
+            ...(params.verdict === undefined ? {} : { verdict: params.verdict }),
+            ...(params.userApprovedContinuation === true ? { userApprovedContinuation: true } : {}),
             idempotencyKey,
             commandId: derivedIds.commandId,
             messageId: derivedIds.messageId,
@@ -8922,105 +10545,68 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         });
 
         if (resumedReview.status === "awaiting_confirmation") {
-          const resumedVerdict = resumedReview.verdict;
+          let resumedVerdict = resumedReview.verdict;
           const isFinalAudit = resumedReview.isFinalAudit === true;
+          if (
+            resumedVerdict === undefined &&
+            resumedReview.autoStopReason === "verdict_unavailable"
+          ) {
+            const recovered = yield* recoverStageReviewSummaryVerdict(
+              runId,
+              discussion,
+              resumedReview,
+              autopilot.pauseRule,
+            );
+            if (recovered !== undefined) {
+              resumedVerdict = recovered;
+            }
+          }
           const shouldRevise =
             resumedVerdict?.decision === "revise" ||
             resumedReview.autoStopReason === "report_blocked" ||
             resumedReview.report?.status === "blocked";
-          const goalCompleted = computeAutopilotGoalCompleted(resumedReview.report, resumedVerdict);
+          const goalCompleted = isAutopilotGoalCompleted({
+            report: resumedReview.report,
+            verdict: resumedVerdict,
+            isFinalAudit,
+          });
 
           if (isFinalAudit && !shouldRevise) {
-            const cohortState =
-              resumedReview.implementationRunId === undefined
-                ? undefined
-                : yield* inspectStageReviewCohortState({
-                    threadId: resumedReview.threadId,
-                    implementationRunId: resumedReview.implementationRunId,
-                    reviewId: resumedReview.reviewId,
-                  });
-            if (
-              cohortState !== undefined &&
-              !cohortState.ok &&
-              cohortState.kind === "transient_error"
-            ) {
+            const summaryText =
+              resumedVerdict?.reason ?? "Final independent audit passed and goal is delivered.";
+            const delivered = yield* commitAutopilotFinalDeliveryOrRecover({
+              runId,
+              autopilotId,
+              reviewId: resumedReview.reviewId,
+              expectedRunId: resumedReview.settledRunId ?? resumedReview.implementationRunId,
+              ...(resumedVerdict === undefined ? {} : { verdict: resumedVerdict }),
+              deliverySummary: summaryText,
+              discussionProject: discussion.project,
+              fromResume: true,
+            });
+            if (delivered.state === "pending") {
               return { state: "pending" as const };
             }
             yield* clearResumedMarker;
-            if (
-              cohortState !== undefined &&
-              !cohortState.ok &&
-              cohortState.kind === "thread_gone"
-            ) {
-              yield* discussionUpdates.withLock(
-                runId,
-                pauseAutopilotIfActiveLocked(runId, autopilotId, {
-                  reason: "Autopilot paused: implementation thread is no longer available.",
-                  pausedAtReviewId: resumedReview.reviewId,
-                }),
-              );
-              return { state: "done" as const };
+            if (delivered.routeToAdvance === true) {
+              return yield* dispatchResumeImplementationFollowUp({
+                isAdvance: true,
+                ...(resumedVerdict === undefined
+                  ? { userApprovedContinuation: true }
+                  : { verdict: resumedVerdict }),
+                promptVerdictFallback: {
+                  decision: "pass",
+                  reason: "User resumed Discussion Autopilot to finish remaining stages.",
+                  blockers: [],
+                },
+                summaryNote:
+                  "Final audit indicated remaining work before delivery. Continue cleanly toward finishing the remaining goal.",
+              });
             }
-            if (cohortState?.ok === true && cohortState.hasLiveCohortWork) {
-              yield* discussionUpdates.withLock(
-                runId,
-                pauseAutopilotIfActiveLocked(runId, autopilotId, {
-                  reason:
-                    "Autopilot paused: implementation background tasks are still running; cannot deliver until they finish.",
-                  pausedAtReviewId: resumedReview.reviewId,
-                }),
-              );
-              return { state: "done" as const };
-            }
-            const coverage = inspectReviewIndependentCoverage(steps, resumedReview, parentAuth);
-            const hasUnsafeStopReason =
-              resumedReview.autoStopReason !== undefined &&
-              UNSAFE_FINAL_AUDIT_DELIVERY_STOP_REASONS.has(resumedReview.autoStopReason);
-            const hasIndependentFinalAudit =
-              goalCompleted &&
-              !hasUnsafeStopReason &&
-              coverage.repliedCount > 0 &&
-              !coverage.singleSelfReview &&
-              coverage.validIndependentReviewCount >= 1;
-            if (hasIndependentFinalAudit) {
-              const summaryText =
-                resumedVerdict?.reason ?? "Final independent audit passed and goal is delivered.";
-              yield* discussionUpdates.withLock(
-                runId,
-                Effect.gen(function* () {
-                  const latestSteps = yield* store.steps(runId);
-                  const cur = stageReviewsOf(latestSteps).find(
-                    (item) => item.reviewId === resumedReview.reviewId,
-                  );
-                  const curAp = autopilotOf(latestSteps);
-                  if (!cur || !curAp || curAp.status !== "running") return;
-                  const now = yield* nowIsoTimestamp;
-                  yield* store.recordDiscussionBatch(runId, [
-                    {
-                      name: discussionStageReviewStep(nextDiscussionStageReviewSeq(latestSteps)),
-                      change: encodeStageReviewRecord({
-                        ...cur,
-                        status: "completed",
-                        resolution: "accepted",
-                        updatedAt: now,
-                      }),
-                    },
-                    {
-                      name: discussionAutopilotStep(nextDiscussionAutopilotSeq(latestSteps)),
-                      change: encodeAutopilotRecord({
-                        ...curAp,
-                        status: "delivered",
-                        deliverySummary: summaryText,
-                        updatedAt: now,
-                      }),
-                    },
-                  ]);
-                }),
-              );
-              return { state: "done" as const };
-            }
-            // Boundary 5: never deliver without a valid independent final audit — re-run final audit against initialBaseRef.
-            return yield* dispatchFinalAuditRetry("retry");
+            return {
+              state: delivered.state,
+              ...(delivered.watchChild === undefined ? {} : { watchReview: delivered.watchChild }),
+            };
           }
 
           yield* clearResumedMarker;
@@ -9030,13 +10616,18 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           const isAdvance = !shouldRevise;
           return yield* dispatchResumeImplementationFollowUp({
             isAdvance,
-            fallbackVerdict: resumedVerdict ?? {
+            ...(resumedVerdict === undefined
+              ? { userApprovedContinuation: true }
+              : { verdict: resumedVerdict }),
+            promptVerdictFallback: {
               decision: isAdvance ? "pass" : "revise",
               reason: "User resumed Discussion Autopilot and approved continuing.",
               blockers: [],
             },
             summaryNote:
-              "The user reviewed the pause condition and resumed Discussion Autopilot. Continue cleanly toward finishing the remaining goal.",
+              resumedVerdict === undefined
+                ? "No structured stage verdict was recovered; the user explicitly approved continuing Discussion Autopilot."
+                : "The user reviewed the pause condition and resumed Discussion Autopilot. Continue cleanly toward finishing the remaining goal.",
           });
         }
 
@@ -9066,7 +10657,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               "The previous stage review failed before finishing; verify implementation and submit a valid stage report.";
             return yield* dispatchResumeImplementationFollowUp({
               isAdvance: false,
-              fallbackVerdict: {
+              userApprovedContinuation: true,
+              promptVerdictFallback: {
                 decision: "revise",
                 reason: failureNote,
                 blockers: [failureNote],
@@ -9122,7 +10714,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       return { state: "done" as const };
     }
 
-    // Phase === "discussing" (Hook 1)
+    // Phase === "discussing" (Hook 1): strictly public discussion turns only (P0-3).
+    if (autopilot.status !== "running") return { state: "pending" as const };
     const latestTurn = nextDiscussionTurn(steps) - 1;
     const nextMessageName = discussionMessageStep(latestTurn + 1);
     const replyPrefix = `reply-${latestTurn}-`;
@@ -9135,75 +10728,80 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       (yield* store.mailNext([{ runId, wait: nextMessageName }])) === undefined;
     if (!sealed) return { state: "pending" as const };
 
-    let validReplyCount = 0;
-    for (const step of steps) {
-      if (step.status !== "completed" || !step.result_json || !step.name.startsWith(replyPrefix))
-        continue;
-      if (isDiscussionValidReplyText(WorkflowStore.jsonValue(step.result_json))) {
-        validReplyCount += 1;
-      }
-    }
-    const turnMessageStep = steps.find(
-      (step) =>
-        step.name === discussionMessageStep(latestTurn) &&
-        step.status === "completed" &&
-        step.result_json !== null,
-    );
-    const turnMessage =
-      turnMessageStep?.result_json != null
-        ? Option.getOrUndefined(decodeDiscussionMessage(turnMessageStep.result_json))
-        : undefined;
-    const turnWasStopped = yield* store.marked(runId, discussionStopKey(latestTurn));
-    if (validReplyCount === 0 || (turnWasStopped && turnMessage?.autopilotTurn !== undefined)) {
+    const publicProjection = projectPublicDiscussionTurns(discussion, steps);
+    const latestPublic = publicProjection.latestPublicTurn;
+    if (latestPublic === undefined) {
       yield* discussionUpdates.withLock(
         runId,
         pauseAutopilotIfActiveLocked(runId, autopilotId, {
-          reason: turnWasStopped
-            ? "Discussion turn was stopped before a plan verdict could be formed."
-            : "No discussion member produced a valid reply for this turn.",
+          reason: "Discussion Autopilot requires at least one public discussion round.",
           pausedAtTurn: latestTurn,
         }),
       );
       return { state: "done" as const };
     }
+    const targetPublicTurn = latestPublic.turn;
+    const targetPublicMessage = latestPublic.message;
+    const turnWasStopped = yield* store.marked(runId, discussionStopKey(targetPublicTurn));
+    if (
+      latestPublic.replies.length === 0 ||
+      (turnWasStopped && targetPublicMessage.autopilotTurn !== undefined)
+    ) {
+      yield* discussionUpdates.withLock(
+        runId,
+        pauseAutopilotIfActiveLocked(runId, autopilotId, {
+          reason: turnWasStopped
+            ? "Discussion turn was stopped before a plan verdict could be formed."
+            : "No discussion member produced a valid public reply for this turn.",
+          pausedAtTurn: targetPublicTurn,
+        }),
+      );
+      return { state: "done" as const };
+    }
 
-    const summaryStep = steps.find(
+    const snapshotPauseRule = autopilot.pauseRule ?? null;
+    const summaryStepRow = steps.find(
       (step) =>
-        step.name === discussionSummaryStep(latestTurn) &&
+        step.name === discussionSummaryStep(targetPublicTurn) &&
         step.status === "completed" &&
         step.result_json !== null,
     );
-    let summary =
-      summaryStep?.result_json != null
-        ? Option.getOrUndefined(
-            decodeRoundSummary(WorkflowStore.jsonValue(summaryStep.result_json)),
-          )
-        : undefined;
-    const isAlreadyPlanConvergeTurn = turnMessage?.autopilotTurn?.kind === "plan_converge";
-    if (summary?.planVerdict === undefined && !isAlreadyPlanConvergeTurn) {
+    const summaryInvalidatedByRule =
+      summaryStepRow?.ended_at != null &&
+      auth?.ruleUpdatedAt !== undefined &&
+      summaryStepRow.ended_at < auth.ruleUpdatedAt;
+    let summary = summaryInvalidatedByRule ? undefined : latestPublic.summary;
+    const isAlreadyPlanConvergeTurn = targetPublicMessage.autopilotTurn?.kind === "plan_converge";
+    if (
+      summary?.planVerdict === undefined &&
+      (!isAlreadyPlanConvergeTurn || summaryInvalidatedByRule)
+    ) {
       const generated = yield* summarizeForAutopilotPlanVerdict(
         runId,
         autopilotId,
         discussion,
-        latestTurn,
+        targetPublicTurn,
         autopilot.pauseRule,
       );
-      if (generated !== undefined) {
-        summary = generated;
+      if (generated.kind === "stale") {
+        return { state: "pending" as const };
+      }
+      if (generated.kind === "summary") {
+        summary = generated.summary;
       }
     }
 
     const planVerdict = summary?.planVerdict;
     let decision = decideAutopilot(autopilot, {
       phase: "discussing",
-      turn: latestTurn,
+      turn: targetPublicTurn,
       ...(summary === undefined ? {} : { summary }),
       ...(planVerdict === undefined ? {} : { planVerdict }),
     });
 
-    // If the user explicitly clicked Resume after pausing on THIS exact turn, honor their approval
+    // If the user explicitly clicked Resume after pausing on THIS exact public turn, honor their approval
     // instead of immediately re-pausing on the same already-acknowledged verdict.
-    if (auth?.resumedFromTurn === latestTurn) {
+    if (auth?.resumedFromTurn === targetPublicTurn) {
       const { resumedFromTurn: _clrTurn, ...restAuth } = auth;
       yield* keyValues
         .set(
@@ -9239,7 +10837,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           reason: decision.reason,
           pauseTriggered: decision.pauseTriggered,
           pauseEvidence: decision.pauseEvidence,
-          pausedAtTurn: latestTurn,
+          pausedAtTurn: targetPublicTurn,
         }),
       );
       return { state: "done" as const };
@@ -9257,6 +10855,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             idempotencyKey: `autopilot:${autopilotId}:converge:${latestTurn + 1}`,
             sourceTurn: latestTurn,
             openPoints: [...decision.openPoints],
+            expectedPauseRule: snapshotPauseRule,
             createdAt: now,
           }
         : {
@@ -9265,16 +10864,17 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             discussionExecutionId: executionId,
             kind: "launch_implementation",
             idempotencyKey: `autopilot:${autopilotId}:stage:${autopilot.stageCount + 1}`,
-            sourceTurn: latestTurn,
+            sourceTurn: targetPublicTurn,
             stageNumber: autopilot.stageCount + 1,
             ...(summaryMarkdown === undefined ? {} : { planSummaryMarkdown: summaryMarkdown }),
+            expectedPauseRule: snapshotPauseRule,
             createdAt: now,
           };
 
     const persisted = yield* discussionUpdates.withLock(
       runId,
       Effect.gen(function* () {
-        if ((yield* readAutopilotStop(runId, autopilotId)) !== undefined) return false;
+        if ((yield* readAutopilotStop(runId, autopilotId)) !== undefined) return "done" as const;
         const latestSteps = yield* store.steps(runId);
         const currentAp = autopilotOf(latestSteps);
         if (
@@ -9283,7 +10883,21 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           currentAp.status !== "running" ||
           currentAp.phase !== "discussing"
         ) {
-          return false;
+          return "done" as const;
+        }
+        // Re-check public discussion version, pending public user input, and pauseRule before committing.
+        const freshProjection = projectPublicDiscussionTurns(discussion, latestSteps);
+        const freshWait = discussionMessageStep(nextDiscussionTurn(latestSteps));
+        const stillWaiting = yield* store.waitAt({ runId, wait: freshWait });
+        const hasQueuedPublic = yield* hasPendingPublicMail(runId, discussion, latestSteps);
+        if (
+          freshProjection.latestPublicTurn?.turn !== targetPublicTurn ||
+          !stillWaiting ||
+          hasQueuedPublic ||
+          (currentAp.pauseRule ?? null) !== snapshotPauseRule
+        ) {
+          clearAutopilotPlanSummaryAttempts(runId, autopilotId);
+          return "stale" as const;
         }
         yield* keyValues
           .set(
@@ -9291,10 +10905,11 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             WorkflowStore.jsonText(encodeAutopilotPendingIntent(pendingIntent)),
           )
           .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
-        return true;
+        return "persisted" as const;
       }),
     );
-    if (!persisted) return { state: "done" as const };
+    if (persisted === "stale") return { state: "pending" as const };
+    if (persisted !== "persisted") return { state: "done" as const };
     return yield* executeAutopilotIntent(runId, autopilotId);
   });
   const watchAutopilot = Effect.fn("WorkflowEngine.watchAutopilot")(function* (
@@ -9315,7 +10930,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             if (
               latestAp === null ||
               latestAp.autopilotId !== autopilotId ||
-              latestAp.status !== "running"
+              !isDiscussionAutopilotActive(latestAp)
             ) {
               return;
             }
@@ -9346,6 +10961,18 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     autopilotWatchers.set(runId, fiber);
   });
   const recoverAutopilots = Effect.gen(function* () {
+    // Reconcile any crash-interrupted emergency stop markers with cleanupPending === true.
+    const stopRows = yield* keyValues
+      .list(DISCUSSION_AUTOPILOT_STOP_KEY_PREFIX)
+      .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+    for (const row of stopRows) {
+      const decoded = decodeAutopilotStop(row.valueJson);
+      if (Option.isNone(decoded)) continue;
+      if (decoded.value.cleanupPending === true) {
+        yield* executeScopedAutopilotStopCleanup(decoded.value);
+      }
+    }
+
     const intentRows = yield* keyValues
       .list(DISCUSSION_AUTOPILOT_INTENT_KEY_PREFIX)
       .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
@@ -9367,7 +10994,11 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       }
       const steps = yield* store.steps(intent.runId);
       const ap = autopilotOf(steps);
-      if (ap === null || ap.autopilotId !== intent.autopilotId || ap.status !== "running") {
+      if (
+        ap === null ||
+        ap.autopilotId !== intent.autopilotId ||
+        !isDiscussionAutopilotActive(ap)
+      ) {
         yield* keyValues
           .delete(row.key)
           .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
@@ -9382,12 +11013,15 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       if (ap === null || !isDiscussionAutopilotActive(ap)) continue;
       const stop = yield* readAutopilotStop(runId, ap.autopilotId);
       if (stop !== undefined) {
-        yield* discussionUpdates.withLock(runId, stopActiveAutopilotLocked(runId, stop.reason));
+        const stopped = yield* Effect.result(
+          discussionUpdates.withLock(runId, stopActiveAutopilotLocked(runId, stop.reason)),
+        );
+        if (Result.isSuccess(stopped) && stopped.success?.stopRecord?.cleanupPending === true) {
+          yield* executeScopedAutopilotStopCleanup(stopped.success.stopRecord);
+        }
         continue;
       }
-      if (ap.status === "running") {
-        yield* watchAutopilot(runId, ap.autopilotId);
-      }
+      yield* watchAutopilot(runId, ap.autopilotId);
     }
   }).pipe(Effect.withSpan("Workflows.recoverAutopilots"));
   const recoverStageReviews = Effect.gen(function* () {
@@ -10060,81 +11694,102 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     });
     const pauseRule = action.pauseRule?.trim() || undefined;
 
-    const committed = yield* discussionUpdates.withLock(
-      runId,
-      Effect.gen(function* () {
-        const row = yield* requireRun(runId);
-        if (row.ended_at !== null || row.status === "paused" || isDiscussionArchived(toRun(row))) {
-          return yield* new WorkflowInputError({
-            problem:
-              "Discussion Autopilot can only be started on an active, unarchived discussion.",
-          });
-        }
-        const steps = yield* store.steps(runId);
-        const existing = autopilotOf(steps);
-        if (existing?.autopilotId === autopilotId) {
-          return {
-            autopilotId,
-            shouldWatch: existing.status === "running",
-          };
-        }
-        if (existing !== null && isDiscussionAutopilotActive(existing)) {
-          return yield* new WorkflowInputError({
-            problem: "Discussion Autopilot is already active on this discussion.",
-          });
-        }
-        const now = yield* nowIsoTimestamp;
-        const executionId = yield* store.discussionExecutionId(runId);
-        const authRecord: AutopilotAuthRecord = {
+    const commitStart = Effect.gen(function* () {
+      if (action.implementer.workspace === "root") {
+        yield* assertRootWorkspaceAvailable({
           runId,
-          autopilotId,
-          discussionExecutionId: executionId,
-          project: preflight.projectId,
+          discussionProject: preRead.discussion.project,
+          projectId: preflight.projectId,
           workspaceRoot: preflight.workspaceRoot,
-          workspace: action.implementer.workspace,
-          implementer: action.implementer,
-          resolvedModelSelection: preflight.resolvedModelSelection,
-          ...(preflight.resolvedMember === undefined
-            ? {}
-            : { resolvedMember: preflight.resolvedMember }),
-          ...(preflight.resolvedLabel === undefined
-            ? {}
-            : { resolvedLabel: preflight.resolvedLabel }),
-          ...(preflight.initialBaseRef === undefined
-            ? {}
-            : { initialBaseRef: preflight.initialBaseRef }),
-          authSessionId: preflight.callerAuth.sessionId,
-          authSubject: preflight.callerAuth.subject,
-          scopes: [...preflight.callerAuth.scopes],
-          createdAt: now,
-          updatedAt: now,
-        };
-        const record: DiscussionAutopilotRecord = {
-          autopilotId,
-          status: "running",
-          phase: "discussing",
-          implementer: action.implementer,
-          ...(pauseRule === undefined ? {} : { pauseRule }),
-          ...(preflight.initialBaseRef === undefined
-            ? {}
-            : { initialBaseRef: preflight.initialBaseRef }),
-          stageCount: 0,
-          revisionCount: 0,
-          discussionRoundCount: 0,
-          createdAt: now,
-          updatedAt: now,
-        };
-        yield* recordAutopilotLocked(runId, record, {
-          sets: [
-            {
-              key: autopilotAuthKey(runId, autopilotId),
-              valueJson: WorkflowStore.jsonText(encodeAutopilotAuth(authRecord)),
-            },
-          ],
         });
-        return { autopilotId, shouldWatch: true };
-      }),
-    );
+      }
+      return yield* discussionUpdates.withLock(
+        runId,
+        Effect.gen(function* () {
+          const row = yield* requireRun(runId);
+          if (
+            row.ended_at !== null ||
+            row.status === "paused" ||
+            isDiscussionArchived(toRun(row))
+          ) {
+            return yield* new WorkflowInputError({
+              problem:
+                "Discussion Autopilot can only be started on an active, unarchived discussion.",
+            });
+          }
+          const steps = yield* store.steps(runId);
+          const existing = autopilotOf(steps);
+          if (existing?.autopilotId === autopilotId) {
+            return {
+              autopilotId,
+              shouldWatch: isDiscussionAutopilotActive(existing),
+            };
+          }
+          if (existing !== null && isDiscussionAutopilotActive(existing)) {
+            return yield* new WorkflowInputError({
+              problem: "Discussion Autopilot is already active on this discussion.",
+            });
+          }
+          const now = yield* nowIsoTimestamp;
+          const executionId = yield* store.discussionExecutionId(runId);
+          const authRecord: AutopilotAuthRecord = {
+            runId,
+            autopilotId,
+            discussionExecutionId: executionId,
+            project: preflight.projectId,
+            workspaceRoot: preflight.workspaceRoot,
+            workspace: action.implementer.workspace,
+            implementer: action.implementer,
+            resolvedModelSelection: preflight.resolvedModelSelection,
+            ...(preflight.resolvedMember === undefined
+              ? {}
+              : { resolvedMember: preflight.resolvedMember }),
+            ...(preflight.resolvedLabel === undefined
+              ? {}
+              : { resolvedLabel: preflight.resolvedLabel }),
+            ...(preflight.initialBaseRef === undefined
+              ? {}
+              : { initialBaseRef: preflight.initialBaseRef }),
+            authSessionId: preflight.callerAuth.sessionId,
+            authSubject: preflight.callerAuth.subject,
+            scopes: [...preflight.callerAuth.scopes],
+            createdAt: now,
+            updatedAt: now,
+          };
+          const record: DiscussionAutopilotRecord = {
+            autopilotId,
+            status: "running",
+            phase: "discussing",
+            implementer: action.implementer,
+            ...(pauseRule === undefined ? {} : { pauseRule }),
+            ...(preflight.initialBaseRef === undefined
+              ? {}
+              : { initialBaseRef: preflight.initialBaseRef }),
+            stageCount: 0,
+            revisionCount: 0,
+            discussionRoundCount: 0,
+            createdAt: now,
+            updatedAt: now,
+          };
+          yield* recordAutopilotLocked(runId, record, {
+            sets: [
+              {
+                key: autopilotAuthKey(runId, autopilotId),
+                valueJson: WorkflowStore.jsonText(encodeAutopilotAuth(authRecord)),
+              },
+            ],
+          });
+          return { autopilotId, shouldWatch: true };
+        }),
+      );
+    });
+    const committed =
+      action.implementer.workspace === "root"
+        ? yield* autopilotRootLocks.withLock(
+            normalizeWorkspaceRootLockKey(preflight.workspaceRoot),
+            commitStart,
+          )
+        : yield* commitStart;
     if (committed.shouldWatch) {
       yield* interruptAutopilotWatcher(runId);
       yield* watchAutopilot(runId, committed.autopilotId);
@@ -10166,6 +11821,21 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             problem: "No Discussion Autopilot exists on this discussion.",
           });
         }
+        // Check atomic resume idempotency receipt BEFORE rejecting or re-confirming a later pause.
+        const existingReceipt = yield* readAutopilotResumeReceipt(
+          runId,
+          current.autopilotId,
+          action.idempotencyKey,
+        );
+        if (existingReceipt.receipt !== undefined) {
+          return {
+            kind: "idempotent" as const,
+            discussion,
+            steps,
+            current,
+            resumeReceiptKey: existingReceipt.key,
+          };
+        }
         if (current.status === "stopped" || current.status === "delivered") {
           return yield* new WorkflowInputError({
             problem:
@@ -10177,7 +11847,13 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             problem: "This Discussion Autopilot was emergency-stopped and cannot be resumed.",
           });
         }
-        return { discussion, steps, current };
+        return {
+          kind: "proceed" as const,
+          discussion,
+          steps,
+          current,
+          resumeReceiptKey: existingReceipt.key,
+        };
       }),
     );
     const preflight = yield* validateAutopilotPreflight({
@@ -10187,242 +11863,224 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       implementer: preRead.current.implementer,
       callerAuth,
     });
+    if (preRead.kind === "idempotent") {
+      return;
+    }
 
-    const resumed = yield* discussionUpdates.withLock(
-      runId,
-      Effect.gen(function* () {
-        const row = yield* requireRun(runId);
-        if (row.ended_at !== null || row.status === "paused" || isDiscussionArchived(toRun(row))) {
-          return yield* new WorkflowInputError({
-            problem:
-              "Discussion Autopilot can only be resumed on an active, unarchived discussion.",
-          });
-        }
-        const steps = yield* store.steps(runId);
-        const current = autopilotOf(steps);
-        if (current === null || current.autopilotId !== preRead.current.autopilotId) {
-          return yield* new WorkflowInputError({
-            problem: "Discussion Autopilot changed while resuming.",
-          });
-        }
-        if ((yield* readAutopilotStop(runId, current.autopilotId)) !== undefined) {
-          return yield* new WorkflowInputError({
-            problem: "This Discussion Autopilot was emergency-stopped and cannot be resumed.",
-          });
-        }
-        if (current.status === "running") {
-          return { autopilotId: current.autopilotId };
-        }
-        if (current.status !== "paused" && current.status !== "waiting_on_user") {
-          return yield* new WorkflowInputError({
-            problem: "Only a paused Discussion Autopilot can be resumed.",
-          });
-        }
-        const now = yield* nowIsoTimestamp;
-        const executionId = yield* store.discussionExecutionId(runId);
-        const existingAuth = yield* readAutopilotAuth(runId, current.autopilotId);
-        const nextPauseRule =
-          action.pauseRule === undefined
-            ? current.pauseRule
-            : action.pauseRule === null
-              ? undefined
-              : action.pauseRule.trim() || undefined;
-        const {
-          pauseReason: _r,
-          pauseEvidence: _e,
-          pauseTriggered: _t,
-          pauseRule: _prevRule,
-          ...baseRecord
-        } = current;
-        const updatedRecord: DiscussionAutopilotRecord = {
-          ...baseRecord,
-          status: "running",
-          ...(nextPauseRule === undefined ? {} : { pauseRule: nextPauseRule }),
-          updatedAt: now,
-        };
-        const latestTurn = nextDiscussionTurn(steps) - 1;
-        const pausedTurnMatchesLatest =
-          existingAuth?.pausedAtTurn !== undefined && existingAuth.pausedAtTurn === latestTurn;
-        const pausedReviewMatchesActive =
-          existingAuth?.pausedAtReviewId !== undefined &&
-          current.activeReviewId === existingAuth.pausedAtReviewId;
-        const refreshedAuth: AutopilotAuthRecord = {
+    const commitResume = Effect.gen(function* () {
+      if (preRead.current.implementer.workspace === "root") {
+        yield* assertRootWorkspaceAvailable({
           runId,
-          autopilotId: current.autopilotId,
-          discussionExecutionId: executionId,
-          project: preflight.projectId,
+          discussionProject: preRead.discussion.project,
+          projectId: preflight.projectId,
           workspaceRoot: preflight.workspaceRoot,
-          workspace: current.implementer.workspace,
-          implementer: current.implementer,
-          resolvedModelSelection: preflight.resolvedModelSelection,
-          ...(preflight.resolvedMember === undefined
-            ? {}
-            : { resolvedMember: preflight.resolvedMember }),
-          ...(preflight.resolvedLabel === undefined
-            ? {}
-            : { resolvedLabel: preflight.resolvedLabel }),
-          ...(current.initialBaseRef !== undefined
-            ? { initialBaseRef: current.initialBaseRef }
-            : preflight.initialBaseRef === undefined
-              ? {}
-              : { initialBaseRef: preflight.initialBaseRef }),
-          authSessionId: preflight.callerAuth.sessionId,
-          authSubject: preflight.callerAuth.subject,
-          scopes: [...preflight.callerAuth.scopes],
-          ...(pausedTurnMatchesLatest ? { resumedFromTurn: latestTurn } : {}),
-          ...(pausedReviewMatchesActive && existingAuth?.pausedAtReviewId !== undefined
-            ? { resumedFromReviewId: existingAuth.pausedAtReviewId }
-            : {}),
-          createdAt: existingAuth?.createdAt ?? now,
-          updatedAt: now,
-        };
-        const kvSets: Array<{ readonly key: string; readonly valueJson: string }> = [
-          {
-            key: autopilotAuthKey(runId, current.autopilotId),
-            valueJson: WorkflowStore.jsonText(encodeAutopilotAuth(refreshedAuth)),
-          },
-        ];
-        if (current.activeReviewId !== undefined) {
-          const activeRev = stageReviewsOf(steps).find(
-            (item) => item.reviewId === current.activeReviewId,
+        });
+      }
+      return yield* discussionUpdates.withLock(
+        runId,
+        Effect.gen(function* () {
+          const row = yield* requireRun(runId);
+          if (
+            row.ended_at !== null ||
+            row.status === "paused" ||
+            isDiscussionArchived(toRun(row))
+          ) {
+            return yield* new WorkflowInputError({
+              problem:
+                "Discussion Autopilot can only be resumed on an active, unarchived discussion.",
+            });
+          }
+          const steps = yield* store.steps(runId);
+          const latestEntry = autopilotLatestEntry(steps);
+          const current = latestEntry?.record ?? null;
+          if (current === null || current.autopilotId !== preRead.current.autopilotId) {
+            return yield* new WorkflowInputError({
+              problem: "Discussion Autopilot changed while resuming.",
+            });
+          }
+          const recheckedReceipt = yield* readAutopilotResumeReceipt(
+            runId,
+            current.autopilotId,
+            action.idempotencyKey,
           );
-          if (activeRev !== undefined) {
-            const revRootId = stageReviewRootId(activeRev);
-            const revAuth = yield* readStageReviewAutoAuth(runId, revRootId);
-            if (revAuth !== undefined) {
-              const { disabledAutoStopReason: _dr, disabledReason: _dm, ...cleanRevAuth } = revAuth;
-              kvSets.push({
-                key: stageReviewAuthKey(runId, revRootId),
-                valueJson: WorkflowStore.jsonText(
-                  encodeStageReviewAutoAuth({
-                    ...cleanRevAuth,
-                    authSessionId: preflight.callerAuth.sessionId,
-                    authSubject: preflight.callerAuth.subject,
-                  }),
-                ),
-              });
+          if (recheckedReceipt.receipt !== undefined) {
+            return { autopilotId: current.autopilotId, shouldWatch: false as const };
+          }
+          if ((yield* readAutopilotStop(runId, current.autopilotId)) !== undefined) {
+            return yield* new WorkflowInputError({
+              problem: "This Discussion Autopilot was emergency-stopped and cannot be resumed.",
+            });
+          }
+          if (current.status === "running") {
+            return { autopilotId: current.autopilotId, shouldWatch: false as const };
+          }
+          if (current.status !== "paused" && current.status !== "waiting_on_user") {
+            return yield* new WorkflowInputError({
+              problem: "Only a paused Discussion Autopilot can be resumed.",
+            });
+          }
+          const now = yield* nowIsoTimestamp;
+          const executionId = yield* store.discussionExecutionId(runId);
+          const existingAuth = yield* readAutopilotAuth(runId, current.autopilotId);
+          const nextPauseRule =
+            action.pauseRule === undefined
+              ? current.pauseRule
+              : action.pauseRule === null
+                ? undefined
+                : action.pauseRule.trim() || undefined;
+          const {
+            pauseReason: _r,
+            pauseEvidence: _e,
+            pauseTriggered: _t,
+            pauseRule: _prevRule,
+            ...baseRecord
+          } = current;
+          const updatedRecord: DiscussionAutopilotRecord = {
+            ...baseRecord,
+            status: "running",
+            ...(nextPauseRule === undefined ? {} : { pauseRule: nextPauseRule }),
+            updatedAt: now,
+          };
+          const publicProjection = projectPublicDiscussionTurns(preRead.discussion, steps);
+          const latestPublicTurn = publicProjection.latestPublicTurn?.turn;
+          const pausedTurnMatchesLatest =
+            latestPublicTurn !== undefined &&
+            existingAuth?.pausedAtTurn !== undefined &&
+            existingAuth.pausedAtTurn === latestPublicTurn;
+          const pausedReviewMatchesActive =
+            existingAuth?.pausedAtReviewId !== undefined &&
+            current.activeReviewId === existingAuth.pausedAtReviewId;
+          const refreshedAuth: AutopilotAuthRecord = {
+            runId,
+            autopilotId: current.autopilotId,
+            discussionExecutionId: executionId,
+            project: preflight.projectId,
+            workspaceRoot: preflight.workspaceRoot,
+            workspace: current.implementer.workspace,
+            implementer: current.implementer,
+            resolvedModelSelection: preflight.resolvedModelSelection,
+            ...(preflight.resolvedMember === undefined
+              ? {}
+              : { resolvedMember: preflight.resolvedMember }),
+            ...(preflight.resolvedLabel === undefined
+              ? {}
+              : { resolvedLabel: preflight.resolvedLabel }),
+            ...(current.initialBaseRef !== undefined
+              ? { initialBaseRef: current.initialBaseRef }
+              : preflight.initialBaseRef === undefined
+                ? {}
+                : { initialBaseRef: preflight.initialBaseRef }),
+            authSessionId: preflight.callerAuth.sessionId,
+            authSubject: preflight.callerAuth.subject,
+            scopes: [...preflight.callerAuth.scopes],
+            ...(pausedTurnMatchesLatest && latestPublicTurn !== undefined
+              ? { resumedFromTurn: latestPublicTurn }
+              : {}),
+            ...(pausedReviewMatchesActive && existingAuth?.pausedAtReviewId !== undefined
+              ? { resumedFromReviewId: existingAuth.pausedAtReviewId }
+              : {}),
+            createdAt: existingAuth?.createdAt ?? now,
+            updatedAt: now,
+          };
+          const resumedSeq = nextDiscussionAutopilotSeq(steps);
+          const resumeReceipt: AutopilotResumeReceipt = {
+            runId,
+            autopilotId: current.autopilotId,
+            idempotencyKey: action.idempotencyKey,
+            pausedSeq: latestEntry!.seq,
+            resumedSeq,
+            resumedAt: now,
+          };
+          const kvSets: Array<{ readonly key: string; readonly valueJson: string }> = [
+            {
+              key: autopilotAuthKey(runId, current.autopilotId),
+              valueJson: WorkflowStore.jsonText(encodeAutopilotAuth(refreshedAuth)),
+            },
+            {
+              key: recheckedReceipt.key,
+              valueJson: WorkflowStore.jsonText(encodeAutopilotResumeReceipt(resumeReceipt)),
+            },
+          ];
+          if (current.activeReviewId !== undefined) {
+            const activeRev = stageReviewsOf(steps).find(
+              (item) => item.reviewId === current.activeReviewId,
+            );
+            if (activeRev !== undefined) {
+              const revRootId = stageReviewRootId(activeRev);
+              const revAuth = yield* readStageReviewAutoAuth(runId, revRootId);
+              if (revAuth !== undefined) {
+                const {
+                  disabledAutoStopReason: _dr,
+                  disabledReason: _dm,
+                  ...cleanRevAuth
+                } = revAuth;
+                kvSets.push({
+                  key: stageReviewAuthKey(runId, revRootId),
+                  valueJson: WorkflowStore.jsonText(
+                    encodeStageReviewAutoAuth({
+                      ...cleanRevAuth,
+                      authSessionId: preflight.callerAuth.sessionId,
+                      authSubject: preflight.callerAuth.subject,
+                    }),
+                  ),
+                });
+              }
             }
           }
-        }
-        yield* recordAutopilotLocked(runId, updatedRecord, { sets: kvSets });
-        return { autopilotId: current.autopilotId };
-      }),
-    );
-    yield* interruptAutopilotWatcher(runId);
-    yield* watchAutopilot(runId, resumed.autopilotId);
+          clearAutopilotPlanSummaryAttempts(runId, current.autopilotId);
+          yield* recordAutopilotLocked(runId, updatedRecord, { sets: kvSets });
+          return { autopilotId: current.autopilotId, shouldWatch: true as const };
+        }),
+      );
+    });
+    const resumed =
+      preRead.current.implementer.workspace === "root"
+        ? yield* autopilotRootLocks.withLock(
+            normalizeWorkspaceRootLockKey(preflight.workspaceRoot),
+            commitResume,
+          )
+        : yield* commitResume;
+    if (resumed.shouldWatch) {
+      yield* interruptAutopilotWatcher(runId);
+      yield* watchAutopilot(runId, resumed.autopilotId);
+    }
   });
   const stopAutopilotAction = Effect.fn("WorkflowEngine.stopAutopilotAction")(function* (
     runId: string,
     action: Extract<DiscussionAction["action"], { readonly _tag: "stopAutopilot" }>,
   ) {
     const stopReason = action.reason?.trim() || "Emergency stop requested.";
-    // Phase 1 (locked): atomically persist the durable stop marker + status="stopped" FIRST so
-    // no future dispatch or server restart can ever revive it, then cancel stage reviews & quiet discussion.
-    const stopTarget = yield* discussionUpdates.withLock(
+    // Phase 1 (locked): atomically persist the scoped durable stop marker + status="stopped" FIRST
+    // so no future dispatch or restart can revive it. Never sweep unrelated reviews/runs on terminal autopilots.
+    const stopOutcome = yield* discussionUpdates.withLock(
       runId,
       Effect.gen(function* () {
         const row = yield* requireRun(runId);
         if (row.workflow !== DISCUSSION_WORKFLOW) {
           return yield* new WorkflowInputError({ problem: "Choose a discussion run." });
         }
-        const steps = yield* store.steps(runId);
-        const stoppedRecord = yield* stopActiveAutopilotLocked(runId, stopReason);
-        if (stoppedRecord === null) {
+        const stopped = yield* stopActiveAutopilotLocked(runId, stopReason);
+        if (stopped === null) {
           return yield* new WorkflowInputError({
             problem: "No Discussion Autopilot exists on this discussion.",
           });
         }
-        const activeReviews = stageReviewsOf(steps).filter((item) =>
-          isDiscussionStageReviewActive(item),
-        );
-        const threadIds = new Set<ThreadId>();
-        if (stoppedRecord.activeThreadId !== undefined) {
-          threadIds.add(stoppedRecord.activeThreadId);
-        }
-        for (const rev of activeReviews) {
-          threadIds.add(rev.threadId);
-        }
-        yield* cancelActiveStageReviewsLocked(runId, {
-          reasonCode: "cancelled_by_user",
-          reason: stopReason,
-        });
-        yield* quietDiscussion(runId);
-        return {
-          autopilotId: stoppedRecord.autopilotId,
-          threadIds: [...threadIds],
-        };
+        return stopped;
       }),
     );
-    // Phase 2 (unlocked): interrupt active implementation runs and owned delegated work.
-    if (Option.isSome(threadManagement)) {
-      for (const threadId of stopTarget.threadIds) {
-        const shellResult = yield* Effect.result(
-          threadManagement.value
-            .getThreadShell(threadId)
-            .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
-        );
-        if (Result.isFailure(shellResult) || shellResult.success === null) continue;
-        const shell = shellResult.success;
-        const recordsResult = yield* Effect.result(
-          threadManagement.value
-            .getThreadRecords(threadId, ["runs"])
-            .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
-        );
-        const runs = Result.isSuccess(recordsResult) ? recordsResult.success.runs : [];
-        const activeRuns = runs.filter(
-          (run) =>
-            run.status === "preparing" ||
-            run.status === "starting" ||
-            run.status === "running" ||
-            run.status === "queued" ||
-            run.status === "waiting",
-        );
-        for (const run of activeRuns) {
-          yield* threadManagement.value
-            .interruptThread({
-              projectId: shell.projectId,
-              threadId,
-              commandId: CommandId.make(`autopilot:stop:${stopTarget.autopilotId}:${run.id}`),
-              runId: run.id,
-              followRestart: true,
-              reason: stopReason,
-            })
-            .pipe(
-              Effect.provideService(SqlClient.SafeIntegers, false),
-              Effect.catch((error) =>
-                Effect.logWarning("Discussion autopilot emergency stop could not interrupt run", {
-                  runId,
-                  threadId,
-                  targetRunId: run.id,
-                  error,
-                }),
-              ),
-            );
-        }
-        if (threadManagement.value.stopDelegatedTasks !== undefined) {
-          yield* threadManagement.value
-            .stopDelegatedTasks({
-              threadId,
-              commandId: CommandId.make(
-                `autopilot:stop-delegated:${stopTarget.autopilotId}:${threadId}`,
-              ),
-              reason: stopReason,
-            })
-            .pipe(
-              Effect.provideService(SqlClient.SafeIntegers, false),
-              Effect.catch((error) =>
-                Effect.logWarning(
-                  "Discussion autopilot emergency stop could not stop delegated tasks",
-                  {
-                    runId,
-                    threadId,
-                    error,
-                  },
-                ),
-              ),
-            );
-        }
+    // Phase 2 (unlocked): interrupt strictly scoped implementation runs and delegated tasks,
+    // clearing cleanupPending once complete (and recoverable on restart if interrupted mid-cleanup).
+    if (stopOutcome.alreadyTerminal) {
+      if (
+        stopOutcome.record.status === "stopped" &&
+        stopOutcome.stopRecord?.cleanupPending === true
+      ) {
+        yield* executeScopedAutopilotStopCleanup(stopOutcome.stopRecord);
       }
+      return;
+    }
+    if (stopOutcome.stopRecord !== undefined) {
+      yield* executeScopedAutopilotStopCleanup(stopOutcome.stopRecord);
     }
   });
   const updateDiscussion: Workflows["Service"]["updateDiscussion"] = Effect.fn(
@@ -10458,10 +12116,24 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             problem: "Discussion Autopilot has already finished.",
           });
         }
+        const decodedDisc =
+          row.input_json !== null
+            ? decodeDiscussion(WorkflowStore.jsonValue(row.input_json))
+            : Option.none();
+        const pausedAtTurn =
+          current.phase === "discussing" && Option.isSome(decodedDisc)
+            ? projectPublicDiscussionTurns(decodedDisc.value, steps).latestPublicTurn?.turn
+            : undefined;
         yield* pauseAutopilotIfActiveLocked(runId, current.autopilotId, {
           reason: action.reason?.trim() || "Paused by user.",
           pauseTriggered: false,
+          ...(current.phase === "implementing" && current.activeReviewId !== undefined
+            ? { pausedAtReviewId: current.activeReviewId }
+            : pausedAtTurn === undefined
+              ? {}
+              : { pausedAtTurn }),
         });
+        clearAutopilotPlanSummaryAttempts(runId, current.autopilotId);
         yield* interruptAutopilotWatcher(runId);
         return;
       }
@@ -10509,11 +12181,33 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         const nextPauseRule =
           action.pauseRule == null ? undefined : action.pauseRule.trim() || undefined;
         const { pauseRule: _prevRule, ...baseRecord } = current;
-        yield* recordAutopilotLocked(runId, {
-          ...baseRecord,
-          ...(nextPauseRule === undefined ? {} : { pauseRule: nextPauseRule }),
-          updatedAt: yield* nowIsoTimestamp,
-        });
+        const now = yield* nowIsoTimestamp;
+        const existingAuth = yield* readAutopilotAuth(runId, current.autopilotId);
+        yield* recordAutopilotLocked(
+          runId,
+          {
+            ...baseRecord,
+            ...(nextPauseRule === undefined ? {} : { pauseRule: nextPauseRule }),
+            updatedAt: now,
+          },
+          existingAuth === undefined
+            ? undefined
+            : {
+                sets: [
+                  {
+                    key: autopilotAuthKey(runId, current.autopilotId),
+                    valueJson: WorkflowStore.jsonText(
+                      encodeAutopilotAuth({
+                        ...existingAuth,
+                        ruleUpdatedAt: now,
+                        updatedAt: now,
+                      }),
+                    ),
+                  },
+                ],
+              },
+        );
+        clearAutopilotPlanSummaryAttempts(runId, current.autopilotId);
         return;
       }
       if (action._tag === "rename") {
@@ -12040,6 +13734,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     row: WorkflowStore.RunRow,
   ) {
     const runId = row.run_id;
+    clearAutopilotPlanSummaryAttempts(runId);
     yield* interruptAutopilotWatcher(runId);
     yield* interruptStageReviewWatchers(runId);
     const engine = byTag.get(row.engine_tag);
