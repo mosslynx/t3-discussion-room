@@ -93,7 +93,14 @@ type Attempt<A> =
       readonly reason: string;
       readonly thread?: AgentThread;
       readonly stopped?: true;
+      readonly timedOut?: true;
     };
+
+export interface DiscussionSummaryRepair {
+  readonly isValid: (parsed: Schema.Json) => boolean;
+  readonly prompt: string;
+  readonly maxRetries?: number | undefined;
+}
 
 const AGENT_OPTIONS = [
   "brief",
@@ -289,6 +296,7 @@ export const settleTurn = Effect.fn("workflow.agent.settle")(function* (
         // Stopping the later turn it may answer from could stop someone else's.
         return {
           ending: "stopped" as const,
+          timedOut: true,
           detail: `${late}: its turn ended without its result, and the agent may still be at work on its thread`,
           reply: "",
         };
@@ -296,6 +304,7 @@ export const settleTurn = Effect.fn("workflow.agent.settle")(function* (
     }
     return {
       ending: "stopped" as const,
+      timedOut: true,
       detail: `${late}${stop === "stopped" ? "" : ", and its turn could not be stopped"}`,
       reply: "",
     };
@@ -320,6 +329,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
   /** What a failure does: pause the run at this step, or come back as the step's answer. */
   onFailure: "pause" | "return",
   summary?: (reply: string) => Schema.Json | null,
+  summaryRepair?: DiscussionSummaryRepair,
 ): Effect.fn.Return<Attempt<A>, StepFailed, InRun> {
   checkOptions(`agent("${name}")`, options, AGENT_OPTIONS);
   if (
@@ -688,13 +698,21 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
     const startedAt = turn.startedAt;
     let problem = turn.failed === undefined ? "" : `the agent could not be started: ${turn.failed}`;
     let stopped = false;
+    let timedOut = false;
     let died = false;
     let retryable = true;
+    let fallbackSummaryReply: string | undefined;
     for (let correction = 0; turn.failed === undefined; correction++) {
       const result = yield* ended(turn, startedAt, round, correction);
       if (result.ending !== "completed") {
         stopped = result.ending === "stopped";
+        timedOut =
+          result.timedOut === true || (stopped && /^it was not done after /i.test(result.detail));
         died = result.ending === "failed";
+        if (fallbackSummaryReply !== undefined && (!stopped || timedOut)) {
+          yield* done(round, fallbackSummaryReply);
+          return { outcome: "done", value: fallbackSummaryReply as A, thread: threadOf(turn) };
+        }
         retryable =
           result.failureClass !== "usage_limit" &&
           result.failureClass !== "permission_error" &&
@@ -706,6 +724,38 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
         break;
       }
       if (decodeOutput === undefined) {
+        if (summary && summaryRepair) {
+          const parsed = summary(result.reply);
+          const valid = parsed !== null && summaryRepair.isValid(parsed);
+          if (!valid) {
+            if (parsed !== null && fallbackSummaryReply === undefined) {
+              fallbackSummaryReply = result.reply;
+            }
+            const maxRetries = summaryRepair.maxRetries ?? 1;
+            if (correction < maxRetries) {
+              const corrected = yield* journaled(
+                run,
+                name,
+                `agent/${name}/${round}/correct/${correction}`,
+                AgentTurn,
+                start(`${round}/correct/${correction}`, summaryRepair.prompt, threadOf(turn)),
+              );
+              if (corrected.failed === undefined) {
+                turn = corrected;
+                continue;
+              }
+              if (corrected.failed === "Discussion turn stopped.") {
+                problem = `the agent could not be started: ${corrected.failed}`;
+                stopped = true;
+                break;
+              }
+            }
+            const chosenReply =
+              parsed !== null ? result.reply : (fallbackSummaryReply ?? result.reply);
+            yield* done(round, chosenReply);
+            return { outcome: "done", value: chosenReply as A, thread: threadOf(turn) };
+          }
+        }
         yield* done(round, result.reply);
         return { outcome: "done", value: result.reply as A, thread: threadOf(turn) };
       }
@@ -788,7 +838,8 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
       return {
         outcome: "failed",
         reason: problem,
-        ...(chatTurn && stopped ? { stopped: true as const } : {}),
+        ...(chatTurn && stopped && !timedOut ? { stopped: true as const } : {}),
+        ...(chatTurn && timedOut ? { timedOut: true as const } : {}),
         ...(turn.failed === undefined
           ? { thread: threadOf(turn) }
           : chatTurn && attemptThread
@@ -817,7 +868,8 @@ export const summarizeDiscussion = (
   name: string,
   options: AgentOptions<string, string>,
   parse: (reply: string) => Schema.Json | null,
-) => Effect.orDie(attempt(name, options, "return", parse));
+  repair?: DiscussionSummaryRepair,
+) => Effect.orDie(attempt(name, options, "return", parse, repair));
 
 const orPause = <A = string, I = string>(
   name: string,

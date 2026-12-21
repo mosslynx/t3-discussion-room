@@ -1,0 +1,1043 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, describe, expect, it } from "@effect/vitest";
+import {
+  DISCUSSION_WORKFLOW,
+  EnvironmentId,
+  MessageId,
+  ProviderInstanceId,
+  RunId,
+  type DiscussionAutopilotRecord,
+  type DiscussionMessage,
+  type DiscussionStageReport,
+  type DiscussionStageVerdict,
+} from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import {
+  collectImplementationRunCohort,
+  hasIndependentRunOrUserSteerSinceAnchor,
+  parseStageReviewCollectReportParentRunId,
+  stageReviewCollectReportMessageId,
+} from "@t3tools/shared/orchestrationV2ThreadError";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
+import * as TestClock from "effect/testing/TestClock";
+
+import WorkflowsMigration from "../persistence/Migrations/110_Workflows.ts";
+import WorkflowSkippedRunsMigration from "../persistence/Migrations/113_WorkflowSkippedRuns.ts";
+import WorkflowRunTagsMigration from "../persistence/Migrations/115_WorkflowRunTags.ts";
+import WorkflowMailSenderMigration from "../persistence/Migrations/117_WorkflowMailSender.ts";
+import WorkflowPoolsMigration from "../persistence/Migrations/118_WorkflowPools.ts";
+import WorkflowRunSubjectMigration from "../persistence/Migrations/119_WorkflowRunSubject.ts";
+import WorkflowOpenedRunReceiptsMigration from "../persistence/Migrations/122_WorkflowOpenedRunReceipts.ts";
+import WorkflowRunTagIndexMigration from "../persistence/Migrations/123_WorkflowRunTagIndex.ts";
+import WorkflowRunResultPreviewsMigration from "../persistence/Migrations/131_WorkflowRunResultPreviews.ts";
+import { discussion } from "./discussion.ts";
+import {
+  decideAutopilot,
+  detectRepeatedBlockerHint,
+  formatAutopilotAdvancePrompt,
+  formatAutopilotCollectReportPrompt,
+  formatAutopilotContinueDiscussionPrompt,
+  formatAutopilotFinalAuditQuestion,
+  formatAutopilotKickoffPrompt,
+  formatAutopilotRevisePrompt,
+  formatTrustedPauseRuleBlock,
+  parsePlanVerdictSummaryResult,
+} from "./discussionAutopilot.ts";
+import { formatStageReviewPromptNote } from "./discussionImplementation.ts";
+import { evaluateStageReviewVerdict } from "./discussionStageReview.ts";
+import {
+  buildDiscussionSummaryPrompt,
+  discussionReviewCoverage,
+  parseStageReviewSummaryResult,
+} from "./discussionSummary.ts";
+import { type AgentResult, WorkflowAgents } from "./WorkflowAgents.ts";
+import * as WorkflowEngine from "./WorkflowEngine.ts";
+import * as Workflows from "./Workflows.ts";
+
+const PROVIDER_A = ProviderInstanceId.make("provider-a");
+const ENV_LOCAL = EnvironmentId.make("env-local");
+
+const SUMMARY_BY = {
+  member: 0,
+  instanceId: PROVIDER_A,
+  author: "Codex",
+  model: "gpt-5.4",
+} as const;
+
+const makeAutopilotRecord = (
+  overrides: Partial<DiscussionAutopilotRecord> = {},
+): DiscussionAutopilotRecord => ({
+  autopilotId: "ap-1",
+  status: "running",
+  phase: "discussing",
+  implementer: {
+    member: 0,
+    workspace: "worktree",
+    runtimeMode: "full-access",
+    inheritMemberMemory: true,
+    followUps: 2,
+  },
+  stageCount: 1,
+  revisionCount: 0,
+  discussionRoundCount: 1,
+  createdAt: "2026-12-21T00:00:00.000Z",
+  updatedAt: "2026-12-21T00:00:00.000Z",
+  ...overrides,
+});
+
+const baseReport: DiscussionStageReport = {
+  stage: "Stage 1",
+  status: "ready_for_review",
+  completed: ["Implemented core state machine"],
+  verification: ["vp test run passed"],
+};
+
+const passVerdict: DiscussionStageVerdict = {
+  decision: "pass",
+  reason: "All stage requirements verified.",
+  blockers: [],
+};
+
+const reviseVerdict: DiscussionStageVerdict = {
+  decision: "revise",
+  reason: "Two concrete defects remain.",
+  blockers: ["Handle null response in parser", "Fix mobile status badge overflow"],
+};
+
+describe("decideAutopilot", () => {
+  it("handles discussing phase verdicts without any arbitrary round cap", () => {
+    const deepRoundRecord = makeAutopilotRecord({
+      phase: "discussing",
+      discussionRoundCount: 12,
+    });
+
+    expect(
+      decideAutopilot(deepRoundRecord, {
+        phase: "discussing",
+        turn: 12,
+        planVerdict: {
+          decision: "continue",
+          reason: "Still aligning on SQLite migration boundaries.",
+          openPoints: ["Confirm rollback strategy for autopilot steps"],
+        },
+      }),
+    ).toEqual({
+      _tag: "continue_discussion",
+      reason: "Still aligning on SQLite migration boundaries.",
+      openPoints: ["Confirm rollback strategy for autopilot steps"],
+    });
+
+    expect(
+      decideAutopilot(deepRoundRecord, {
+        phase: "discussing",
+        turn: 13,
+        planVerdict: {
+          decision: "ready",
+          reason: "Plan converged with clear verification steps.",
+          openPoints: ["Double-check i18n key naming during implementation"],
+        },
+      }),
+    ).toEqual({
+      _tag: "launch_implementation",
+      reason: "Plan converged with clear verification steps.",
+      openPoints: ["Double-check i18n key naming during implementation"],
+    });
+
+    expect(
+      decideAutopilot(deepRoundRecord, {
+        phase: "discussing",
+        turn: 13,
+        planVerdict: {
+          decision: "needs_human",
+          reason: "Pause rule matched: requires production API credentials.",
+          openPoints: [],
+          pauseTriggered: true,
+          pauseEvidence: "Pause before touching production credentials",
+        },
+      }),
+    ).toEqual({
+      _tag: "pause",
+      reason: "Pause rule matched: requires production API credentials.",
+      pauseTriggered: true,
+      pauseEvidence: "Pause before touching production credentials",
+    });
+
+    expect(
+      decideAutopilot(deepRoundRecord, {
+        phase: "discussing",
+        turn: 13,
+      }),
+    ).toEqual({
+      _tag: "pause",
+      reason: "Discussion round summary did not produce a valid plan verdict.",
+      pauseTriggered: false,
+    });
+  });
+
+  it("handles implementing phase revisions without low caps and adds soft repeated-blocker guidance", () => {
+    const record = makeAutopilotRecord({
+      phase: "implementing",
+      revisionCount: 14,
+      stageCount: 2,
+    });
+
+    const freshRevise = decideAutopilot(record, {
+      phase: "implementing",
+      report: baseReport,
+      verdict: reviseVerdict,
+      singleSelfReview: false,
+      validIndependentReviewCount: 2,
+      isFinalAudit: false,
+      previousBlockers: ["Add missing TypeScript export"],
+    });
+    expect(freshRevise._tag).toBe("revise");
+    if (freshRevise._tag === "revise") {
+      expect(freshRevise.blockers).toEqual(reviseVerdict.blockers);
+      expect(freshRevise.repeatedBlockerHint).toBeUndefined();
+    }
+
+    const repeatedRevise = decideAutopilot(record, {
+      phase: "implementing",
+      report: baseReport,
+      verdict: reviseVerdict,
+      singleSelfReview: false,
+      validIndependentReviewCount: 1,
+      isFinalAudit: false,
+      previousBlockers: ["Handle null response in parser cleanly"],
+    });
+    expect(repeatedRevise._tag).toBe("revise");
+    if (repeatedRevise._tag === "revise") {
+      expect(repeatedRevise.repeatedBlockerHint).toContain("fresh approach");
+    }
+  });
+
+  it("advances on partial+pass and intermediate stages, requires final audit before deliver, and enforces independent coverage on final audit", () => {
+    const record = makeAutopilotRecord({ phase: "implementing" });
+
+    // partial + pass => advance (never pause/stop!)
+    expect(
+      decideAutopilot(record, {
+        phase: "implementing",
+        report: {
+          ...baseReport,
+          status: "partial",
+          remainingStages: ["Finish mobile sheet"],
+        },
+        verdict: passVerdict,
+        singleSelfReview: false,
+        validIndependentReviewCount: 2,
+        isFinalAudit: false,
+      }),
+    ).toEqual({
+      _tag: "advance",
+      reason: "Continue remaining partial work",
+      nextHint: "Finish mobile sheet",
+    });
+
+    // stage pass with remaining stages => advance
+    expect(
+      decideAutopilot(record, {
+        phase: "implementing",
+        report: {
+          ...baseReport,
+          remainingStages: ["Stage 2: UI wiring"],
+        },
+        verdict: passVerdict,
+        singleSelfReview: false,
+        validIndependentReviewCount: 2,
+        isFinalAudit: false,
+      }),
+    ).toEqual({
+      _tag: "advance",
+      reason: passVerdict.reason,
+      nextHint: "Stage 2: UI wiring",
+    });
+
+    // goalCompleted on normal review => triggers final_audit first
+    expect(
+      decideAutopilot(record, {
+        phase: "implementing",
+        report: { ...baseReport, goalCompleted: true },
+        verdict: passVerdict,
+        singleSelfReview: false,
+        validIndependentReviewCount: 2,
+        isFinalAudit: false,
+      }),
+    ).toMatchObject({ _tag: "final_audit" });
+
+    // remainingStages: [] also counts as goalCompleted and triggers final_audit first
+    expect(
+      decideAutopilot(record, {
+        phase: "implementing",
+        report: { ...baseReport, remainingStages: [] },
+        verdict: passVerdict,
+        singleSelfReview: false,
+        validIndependentReviewCount: 2,
+        isFinalAudit: false,
+      }),
+    ).toMatchObject({ _tag: "final_audit" });
+
+    // final_audit + pass + independent coverage => deliver!
+    const delivered = decideAutopilot(record, {
+      phase: "implementing",
+      report: { ...baseReport, goalCompleted: true },
+      verdict: { ...passVerdict, goalCompleted: true },
+      singleSelfReview: false,
+      validIndependentReviewCount: 1,
+      isFinalAudit: true,
+    });
+    expect(delivered._tag).toBe("deliver");
+    if (delivered._tag === "deliver") {
+      expect(delivered.summary).toContain("All stage requirements verified.");
+      expect(delivered.summary).toContain("Implemented core state machine");
+    }
+
+    // final_audit + singleSelfReview => pause (must NOT deliver without independent review!)
+    expect(
+      decideAutopilot(record, {
+        phase: "implementing",
+        report: { ...baseReport, goalCompleted: true },
+        verdict: { ...passVerdict, goalCompleted: true },
+        singleSelfReview: true,
+        validIndependentReviewCount: 0,
+        isFinalAudit: true,
+      }),
+    ).toMatchObject({ _tag: "pause", pauseTriggered: false });
+
+    // final_audit where verdict explicitly sets goalCompleted: false => advance, do not deliver
+    expect(
+      decideAutopilot(record, {
+        phase: "implementing",
+        report: { ...baseReport, goalCompleted: true },
+        verdict: { ...passVerdict, goalCompleted: false },
+        singleSelfReview: false,
+        validIndependentReviewCount: 2,
+        isFinalAudit: true,
+      }),
+    ).toMatchObject({ _tag: "advance" });
+  });
+
+  it("pauses immediately on pauseTriggered (verdict or report), blocked report, stale thread, or non-running record", () => {
+    const record = makeAutopilotRecord({ phase: "implementing" });
+
+    expect(
+      decideAutopilot(record, {
+        phase: "implementing",
+        report: { ...baseReport, pauseTriggered: true, openQuestions: ["Need prod secret"] },
+        verdict: passVerdict,
+        singleSelfReview: false,
+        validIndependentReviewCount: 2,
+        isFinalAudit: false,
+      }),
+    ).toMatchObject({
+      _tag: "pause",
+      pauseTriggered: true,
+      pauseEvidence: "Need prod secret",
+    });
+
+    expect(
+      decideAutopilot(record, {
+        phase: "implementing",
+        report: baseReport,
+        verdict: {
+          decision: "needs_human",
+          reason: "Matched user pause rule.",
+          blockers: [],
+          pauseTriggered: true,
+          pauseEvidence: "About to alter database schema",
+        },
+        singleSelfReview: false,
+        validIndependentReviewCount: 2,
+        isFinalAudit: false,
+      }),
+    ).toEqual({
+      _tag: "pause",
+      reason: "Matched user pause rule.",
+      pauseTriggered: true,
+      pauseEvidence: "About to alter database schema",
+    });
+
+    expect(
+      decideAutopilot(makeAutopilotRecord({ status: "paused", pauseReason: "Manual pause" }), {
+        phase: "implementing",
+        report: baseReport,
+        verdict: passVerdict,
+        singleSelfReview: false,
+        validIndependentReviewCount: 2,
+        isFinalAudit: true,
+      }),
+    ).toEqual({
+      _tag: "pause",
+      reason: "Manual pause",
+      pauseTriggered: false,
+    });
+  });
+});
+
+describe("verdict parsing and evaluation", () => {
+  it("parses plan-verdict fences, JSON fallback, and fails closed on conflicts or untagged fences", () => {
+    const parsed = parsePlanVerdictSummaryResult(
+      [
+        "### Alignment",
+        "- Core architecture agreed.",
+        "",
+        "```plan-verdict",
+        JSON.stringify({
+          decision: "ready",
+          reason: "Ready to implement.",
+          openPoints: ["Verify mobile spacing"],
+          pauseTriggered: false,
+        }),
+        "```",
+      ].join("\n"),
+      SUMMARY_BY,
+    );
+    expect(parsed?.markdown).toBe("### Alignment\n- Core architecture agreed.");
+    expect(parsed?.planVerdict).toEqual({
+      decision: "ready",
+      reason: "Ready to implement.",
+      openPoints: ["Verify mobile spacing"],
+      pauseTriggered: false,
+    });
+
+    const jsonFallback = parsePlanVerdictSummaryResult(
+      [
+        "Need one more round.",
+        "",
+        "```json",
+        JSON.stringify({
+          decision: "continue",
+          reason: "Need consensus on persistence.",
+          openPoints: ["Choose KV prefix"],
+        }),
+        "```",
+      ].join("\n"),
+      SUMMARY_BY,
+    );
+    expect(jsonFallback?.planVerdict?.decision).toBe("continue");
+
+    const normalJson = parsePlanVerdictSummaryResult(
+      ["Example:", "", "```json", '{"port": 3774}', "```"].join("\n"),
+      SUMMARY_BY,
+    );
+    expect(normalJson?.planVerdict).toBeUndefined();
+    expect(normalJson?.markdown).toContain('{"port": 3774}');
+
+    const conflicting = parsePlanVerdictSummaryResult(
+      [
+        "Summary.",
+        "",
+        "```plan-verdict",
+        JSON.stringify({ decision: "ready", reason: "Go", openPoints: [] }),
+        "```",
+        "",
+        "```json",
+        JSON.stringify({ decision: "needs_human", reason: "Stop", openPoints: [] }),
+        "```",
+      ].join("\n"),
+      SUMMARY_BY,
+    );
+    expect(conflicting?.planVerdict).toBeUndefined();
+
+    const untagged = parsePlanVerdictSummaryResult(
+      [
+        "Example:",
+        "",
+        "```",
+        JSON.stringify({ decision: "ready", reason: "Go", openPoints: [] }),
+        "```",
+      ].join("\n"),
+      SUMMARY_BY,
+    );
+    expect(untagged?.planVerdict).toBeUndefined();
+  });
+
+  it("parses extended autopilot stage-verdict fields while preserving conflict safety", () => {
+    const parsed = parseStageReviewSummaryResult(
+      [
+        "Final audit passed across all requirements.",
+        "",
+        "```stage-verdict",
+        JSON.stringify({
+          decision: "pass",
+          reason: "Complete end-to-end verification passed.",
+          blockers: [],
+          goalCompleted: true,
+          pauseTriggered: false,
+        }),
+        "```",
+      ].join("\n"),
+      SUMMARY_BY,
+    );
+    expect(parsed?.stageVerdict).toEqual({
+      decision: "pass",
+      reason: "Complete end-to-end verification passed.",
+      blockers: [],
+      goalCompleted: true,
+      pauseTriggered: false,
+    });
+
+    const paused = parseStageReviewSummaryResult(
+      [
+        "Pause rule matched.",
+        "",
+        "```stage-verdict",
+        JSON.stringify({
+          decision: "needs_human",
+          reason: "Triggered pause rule.",
+          blockers: [],
+          pauseTriggered: true,
+          pauseEvidence: "Migration drops column users.legacy_token",
+        }),
+        "```",
+      ].join("\n"),
+      SUMMARY_BY,
+    );
+    expect(paused?.stageVerdict?.pauseTriggered).toBe(true);
+    expect(paused?.stageVerdict?.pauseEvidence).toBe("Migration drops column users.legacy_token");
+  });
+
+  it("keeps manual evaluateStageReviewVerdict unchanged while applying autopilot rules when autopilotMode is true", () => {
+    const partialReport: DiscussionStageReport = { ...baseReport, status: "partial" };
+
+    // Manual mode unchanged
+    expect(
+      evaluateStageReviewVerdict({
+        report: partialReport,
+        verdict: passVerdict,
+        singleSelfReview: false,
+        incompleteCoverage: false,
+        autoRevisionCount: 0,
+        maxAutoRevisions: 2,
+        stale: false,
+      }),
+    ).toEqual({ outcome: "await_human", autoStopReason: "partial_passed" });
+    expect(
+      evaluateStageReviewVerdict({
+        report: baseReport,
+        verdict: reviseVerdict,
+        singleSelfReview: true,
+        incompleteCoverage: true,
+        autoRevisionCount: 3,
+        maxAutoRevisions: 2,
+        stale: false,
+      }),
+    ).toEqual({ outcome: "await_human", autoStopReason: "single_self_review" });
+
+    // Autopilot mode: no stop on partial+pass, incompleteCoverage, singleSelfReview during revise, or > maxAutoRevisions
+    expect(
+      evaluateStageReviewVerdict({
+        report: partialReport,
+        verdict: passVerdict,
+        singleSelfReview: false,
+        incompleteCoverage: true,
+        validIndependentReviewCount: 2,
+        autoRevisionCount: 0,
+        maxAutoRevisions: 2,
+        stale: false,
+        autopilotMode: true,
+      }),
+    ).toEqual({ outcome: "await_human" });
+
+    expect(
+      evaluateStageReviewVerdict({
+        report: baseReport,
+        verdict: reviseVerdict,
+        singleSelfReview: true,
+        incompleteCoverage: true,
+        validIndependentReviewCount: 0,
+        autoRevisionCount: 10,
+        maxAutoRevisions: 3,
+        stale: false,
+        autopilotMode: true,
+      }),
+    ).toEqual({ outcome: "auto_revise" });
+
+    // Autopilot final audit blocks delivery if singleSelfReview or 0 independent reviewers, allows >= 1 independent even with incompleteCoverage
+    expect(
+      evaluateStageReviewVerdict({
+        report: baseReport,
+        verdict: passVerdict,
+        singleSelfReview: true,
+        incompleteCoverage: true,
+        validIndependentReviewCount: 0,
+        autoRevisionCount: 0,
+        maxAutoRevisions: 3,
+        stale: false,
+        autopilotMode: true,
+        isFinalAudit: true,
+      }),
+    ).toEqual({ outcome: "await_human", autoStopReason: "single_self_review" });
+
+    expect(
+      evaluateStageReviewVerdict({
+        report: baseReport,
+        verdict: passVerdict,
+        singleSelfReview: false,
+        incompleteCoverage: true,
+        validIndependentReviewCount: 1,
+        autoRevisionCount: 0,
+        maxAutoRevisions: 3,
+        stale: false,
+        autopilotMode: true,
+        isFinalAudit: true,
+      }),
+    ).toEqual({ outcome: "await_human" });
+
+    // Pause rule triggered => pause_rule_triggered
+    expect(
+      evaluateStageReviewVerdict({
+        report: { ...baseReport, pauseTriggered: true },
+        verdict: passVerdict,
+        singleSelfReview: false,
+        autoRevisionCount: 0,
+        maxAutoRevisions: 3,
+        stale: false,
+        autopilotMode: true,
+      }),
+    ).toEqual({ outcome: "await_human", autoStopReason: "pause_rule_triggered" });
+  });
+});
+
+describe("prompts, coverage, and cohort tracking", () => {
+  it("builds autopilot summary prompts, stage notes, coverage timeout classification, and helper prompts", () => {
+    const planPrompt = buildDiscussionSummaryPrompt({
+      question: "Continue discussion",
+      replies: [{ author: "Codex", pass: 0, text: "Let's use SQLite steps." }],
+      planVerdict: {
+        hostLanguageSample: "请实现自动讨论闭环",
+        pauseRule: "Pause before dropping tables",
+      },
+    });
+    expect(planPrompt).toContain("```plan-verdict");
+    expect(planPrompt).toContain("<trusted_user_pause_rule>");
+    expect(planPrompt).toContain("Pause before dropping tables");
+
+    const finalAuditSummaryPrompt = buildDiscussionSummaryPrompt({
+      question: "Final audit",
+      replies: [{ author: "Claude", pass: 0, text: "Verified end-to-end." }],
+      stageVerdict: {
+        hostLanguageSample: "Build feature X",
+        requiresVerdict: true,
+        autopilotMode: true,
+        isFinalAudit: true,
+        pauseRule: "Ask before changing auth scopes",
+      },
+    });
+    expect(finalAuditSummaryPrompt).toContain("FINAL INDEPENDENT DELIVERY AUDIT");
+    expect(finalAuditSummaryPrompt).toContain("goalCompleted");
+    expect(finalAuditSummaryPrompt).toContain("<trusted_user_pause_rule>");
+
+    const coverage = discussionReviewCoverage(
+      {
+        visibility: "public",
+        recipients: [0, 1],
+        automatic: true,
+        quotes: [],
+        question: "Review",
+        models: [{ model: "a" }, { model: "b" }],
+      },
+      [
+        { name: "Codex", instanceId: PROVIDER_A, model: "a" },
+        { name: "Claude", instanceId: PROVIDER_A, model: "b" },
+      ],
+      new Set([0]),
+      new Map([[1, "the agent's turn was stopped: it was not done after 10m"]]),
+    );
+    expect(coverage.completed).toBe(1);
+    expect(coverage.members[1]).toEqual({
+      member: 1,
+      name: "Claude",
+      status: "missing",
+      reason: "timed out",
+    });
+
+    const autopilotNote = formatStageReviewPromptNote(
+      { stage: "Stage 1", focus: "Core engine" },
+      { allowAutonomousMilestones: true, pauseRule: "Ask before editing auth" },
+    );
+    expect(autopilotNote).toContain("You own milestone pacing");
+    expect(autopilotNote).toContain("<trusted_user_pause_rule>");
+    expect(formatStageReviewPromptNote({ stage: "Stage 1" })).toContain(
+      "stop before starting subsequent stages",
+    );
+
+    expect(formatTrustedPauseRuleBlock("   ")).toBeNull();
+    expect(detectRepeatedBlockerHint(["Fix parser bug"], ["Fix parser bug"])).toBeDefined();
+    expect(
+      formatAutopilotContinueDiscussionPrompt({
+        openPoints: ["Pick error format"],
+        roundNumber: 3,
+        pauseRule: "Ask before shipping breaking API",
+      }),
+    ).toContain("Pick error format");
+    expect(
+      formatAutopilotKickoffPrompt({
+        discussionRef: { environmentId: ENV_LOCAL, runId: "run-1" },
+        discussionTitle: "Autopilot",
+        originalQuestion: "Build X",
+      }).text,
+    ).toContain("Build X");
+    expect(
+      formatAutopilotAdvancePrompt({
+        runId: "run-1",
+        reviewTurn: 2,
+        stageNumber: 2,
+        completedStage: "Stage 1",
+        originalQuestion: "Build X",
+      }),
+    ).toContain("Stage 2");
+    expect(formatAutopilotCollectReportPrompt({ stage: "Stage 1", attempt: 1 })).toContain(
+      "t3_submit_output",
+    );
+    expect(formatAutopilotFinalAuditQuestion({ originalQuestion: "Build X" })).toContain(
+      "Final independent delivery audit",
+    );
+    expect(
+      formatAutopilotRevisePrompt({
+        runId: "run-1",
+        reviewTurn: 3,
+        stage: "Stage 1",
+        revisionIndex: 4,
+        verdict: reviseVerdict,
+        repeatedBlockerHint: "Try a fresh strategy.",
+        pauseRule: "Pause before schema drops",
+      }),
+    ).toContain("Try a fresh strategy.");
+  });
+
+  it("includes subordinate system collect_report runs in the parent cohort without masking user steers or cross-stage runs", () => {
+    const run1 = RunId.make("run:impl:1");
+    const collectRun = RunId.make("run:collect:2");
+    const otherStageRun = RunId.make("run:impl:3");
+    const otherCollectRun = RunId.make("run:collect:4");
+    const collectMsgId = stageReviewCollectReportMessageId({
+      parentRunId: run1,
+      reviewId: "review-1",
+      attempt: 1,
+    });
+    expect(parseStageReviewCollectReportParentRunId(collectMsgId)).toBe(run1);
+
+    const makeRun = (id: RunId, ordinal: number) => ({
+      id,
+      ordinal,
+      status: "completed" as const,
+      startedAt: DateTime.makeUnsafe("2026-12-21T00:00:00.000Z"),
+      completedAt: DateTime.makeUnsafe(`2026-12-21T00:0${ordinal}:00.000Z`),
+      restartContinuationOfRunId: undefined,
+      usageLimitContinuationOfRunId: undefined,
+    });
+
+    const runs = [makeRun(run1, 1), makeRun(collectRun, 2)];
+    const messages = [
+      {
+        id: MessageId.make("message:discussion-impl:1"),
+        role: "user" as const,
+        runId: run1,
+        createdBy: "system" as const,
+        delegatedCompletion: undefined,
+        notification: undefined,
+        scheduledTaskId: undefined,
+      },
+      {
+        id: collectMsgId,
+        role: "user" as const,
+        runId: collectRun,
+        createdBy: "system" as const,
+        delegatedCompletion: undefined,
+        notification: undefined,
+        scheduledTaskId: undefined,
+      },
+    ];
+
+    const cohort = collectImplementationRunCohort({
+      runs,
+      messages,
+      implementationRunId: run1,
+    });
+    expect(cohort.has(run1)).toBe(true);
+    expect(cohort.has(collectRun)).toBe(true);
+
+    // Subordinate collect_report run does NOT trigger interference when settling on collectRun
+    expect(
+      hasIndependentRunOrUserSteerSinceAnchor({
+        runs,
+        messages,
+        implementationRunId: run1,
+        settledRunId: collectRun,
+      }),
+    ).toBe(false);
+
+    // A later stage's collect_report run belongs ONLY to otherStageRun, NOT run1
+    const otherCollectMsgId = stageReviewCollectReportMessageId({
+      parentRunId: otherStageRun,
+      reviewId: "review-2",
+      attempt: 1,
+    });
+    const crossStageCohort = collectImplementationRunCohort({
+      runs: [...runs, makeRun(otherStageRun, 3), makeRun(otherCollectRun, 4)],
+      messages: [
+        ...messages,
+        {
+          id: otherCollectMsgId,
+          role: "user" as const,
+          runId: otherCollectRun,
+          createdBy: "system" as const,
+          delegatedCompletion: undefined,
+          notification: undefined,
+          scheduledTaskId: undefined,
+        },
+      ],
+      implementationRunId: run1,
+    });
+    expect(crossStageCohort.has(otherStageRun)).toBe(false);
+    expect(crossStageCohort.has(otherCollectRun)).toBe(false);
+
+    // A user-authored message spoofing the collect prefix MUST NOT join the cohort
+    const forgedMessages = [messages[0]!, { ...messages[1]!, createdBy: "user" as const }];
+    expect(
+      hasIndependentRunOrUserSteerSinceAnchor({
+        runs,
+        messages: forgedMessages,
+        implementationRunId: run1,
+        settledRunId: run1,
+      }),
+    ).toBe(true);
+  });
+});
+
+const makeDiscussionTestRuntime = Effect.fn("makeDiscussionTestRuntime")(function* () {
+  type Started = Parameters<WorkflowAgents["Service"]["start"]>[0];
+  const starts = yield* Queue.unbounded<Started>();
+  const turns = new Map<string, Deferred.Deferred<AgentResult>>();
+  const stopImmediately = new Set<string>();
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const home = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-discussion-autopilot-" });
+  const database = NodeSqliteClient.layer({ filename: path.join(home, "state.sqlite") });
+  yield* Effect.provide(
+    Effect.andThen(WorkflowsMigration, WorkflowSkippedRunsMigration).pipe(
+      Effect.andThen(WorkflowRunTagsMigration),
+      Effect.andThen(WorkflowMailSenderMigration),
+      Effect.andThen(WorkflowPoolsMigration),
+      Effect.andThen(WorkflowRunSubjectMigration),
+      Effect.andThen(WorkflowOpenedRunReceiptsMigration),
+      Effect.andThen(WorkflowRunTagIndexMigration),
+      Effect.andThen(WorkflowRunResultPreviewsMigration),
+    ),
+    database,
+  );
+  const agents = WorkflowAgents.of({
+    start: (input) =>
+      Effect.gen(function* () {
+        turns.set(input.key, yield* Deferred.make<AgentResult>());
+        yield* Queue.offer(starts, input);
+        return {
+          threadId: input.thread ?? `thread-${input.origin.step}`,
+          turnId: input.key,
+        };
+      }),
+    result: ({ turnId }) => Deferred.await(turns.get(turnId)!),
+    interrupt: ({ turnId }) =>
+      Effect.gen(function* () {
+        if (turnId && stopImmediately.has(turnId)) {
+          yield* Deferred.succeed(turns.get(turnId)!, {
+            ending: "stopped",
+            detail: "interrupted",
+            reply: "",
+          });
+        }
+        return "stopped" as const;
+      }),
+  });
+  const runtime = WorkflowEngine.layer([discussion]).pipe(
+    Layer.provide(Layer.succeed(WorkflowAgents, agents)),
+    Layer.provide(database),
+    Layer.provide(NodeCrypto.layer),
+  );
+  const take = (count: number) =>
+    Effect.map(
+      Effect.forEach(Array.from({ length: count }), () => Queue.take(starts)),
+      (values) => values.toSorted((a, b) => a.origin.step.localeCompare(b.origin.step)),
+    );
+  const end = (input: Started, reply: string, ending: AgentResult["ending"] = "completed") =>
+    Deferred.succeed(turns.get(input.key)!, { ending, detail: ending, reply });
+  return { runtime, starts, take, end, stopImmediately };
+});
+
+const fourMembers = [
+  { name: "Codex", instanceId: PROVIDER_A, model: "gpt-5.4" },
+  { name: "Claude", instanceId: PROVIDER_A, model: "claude-sonnet" },
+  { name: "Gemini", instanceId: PROVIDER_A, model: "gemini-pro" },
+  { name: "Cursor", instanceId: PROVIDER_A, model: "cursor-fast" },
+] as const;
+
+it.effect(
+  "single-member timeout does not stop a 4-member round and healthy members still generate the summary",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, take, end } = yield* makeDiscussionTestRuntime();
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const { runId } = yield* workflows.start(
+          DISCUSSION_WORKFLOW,
+          {
+            project: "proj-1",
+            baseRef: "a".repeat(40),
+            question: "Design the caching layer",
+            mode: "chat",
+            participants: [...fourMembers],
+            chat: {
+              visibility: "public",
+              recipients: [0, 1, 2, 3],
+              automatic: true,
+              followUps: 1,
+              autoSummarize: 0,
+              quotes: [],
+            },
+          },
+          { idempotencyKey: "timeout-isolation-4-members" },
+        );
+
+        const pass0 = yield* take(4);
+        // 3 healthy members finish; member 3 never replies and will hit the 10-minute step timeout.
+        yield* end(pass0[0]!, "Use LRU in memory.");
+        yield* end(pass0[1]!, "Add bounded TTL eviction.");
+        yield* end(pass0[2]!, "Expose hit-rate metrics.");
+
+        // Wait for follow-up pass 1 among the 3 healthy members (TestClock advances past 10m timeout).
+        const followUp = yield* Queue.take(starts);
+        assert.isTrue(followUp.origin.step.startsWith("reply-0-1-"));
+        assert.notEqual(followUp.origin.step, "reply-0-1-3");
+        yield* end(followUp, "[[PASS]]");
+
+        // Round summary MUST still run with the 3 healthy members' replies!
+        const summaryStart = yield* Queue.take(starts);
+        assert.equal(summaryStart.origin.step, "summary-0");
+        assert.include(summaryStart.prompt, "Use LRU in memory.");
+        assert.include(summaryStart.prompt, "Add bounded TTL eviction.");
+        assert.include(summaryStart.prompt, "Expose hit-rate metrics.");
+        yield* end(summaryStart, "### Consensus\n- Bounded LRU with TTL and hit-rate metrics.");
+
+        yield* workflows.waitFor(runId, (row) => row.detail === "message-1");
+        const detail = yield* workflows.get(runId);
+        const failedTimeoutStep = detail.steps.find((step) => step.name === "reply-0-0-3");
+        assert.equal(failedTimeoutStep?.status, "failed");
+        assert.include(failedTimeoutStep?.detail ?? "", "not done after 10m");
+        const summaryStep = detail.steps.find((step) => step.name === "summary-0");
+        assert.equal(summaryStep?.status, "completed");
+        yield* workflows.cancel(runId);
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("10 seconds"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "autopilot plan_converge runs summary without autoSummarize and repairs a missing plan-verdict once",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, take, end } = yield* makeDiscussionTestRuntime();
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const { runId } = yield* workflows.start(
+          DISCUSSION_WORKFLOW,
+          {
+            project: "proj-1",
+            baseRef: "b".repeat(40),
+            question: "请实现自动讨论闭环",
+            mode: "chat",
+            participants: fourMembers.slice(0, 2),
+            chat: {
+              visibility: "public",
+              recipients: [0, 1],
+              automatic: false,
+              quotes: [],
+            },
+          },
+          { idempotencyKey: "autopilot-plan-repair" },
+        );
+        for (const item of yield* take(2)) {
+          yield* end(item, `initial ${item.origin.step}`);
+        }
+        yield* workflows.waitFor(runId, (row) => row.detail === "message-1");
+
+        const autopilotMessage: DiscussionMessage = {
+          visibility: "public",
+          recipients: [0, 1],
+          automatic: false,
+          quotes: [],
+          question: "Converge on implementation approach.",
+          models: [{ model: "gpt-5.4" }, { model: "claude-sonnet" }],
+          autopilotTurn: {
+            autopilotId: "ap-1",
+            kind: "plan_converge",
+            pauseRule: "Ask before modifying production secrets",
+          },
+        };
+        yield* workflows.updateDiscussion({
+          runId,
+          turn: 1,
+          action: { _tag: "send", id: "ap-turn-1", message: autopilotMessage },
+        });
+        for (const item of yield* take(2)) {
+          yield* end(item, `aligned ${item.origin.step}`);
+        }
+
+        // First summary attempt runs automatically (even though autoSummarize was omitted!)
+        const summaryAttempt1 = yield* Queue.take(starts);
+        assert.equal(summaryAttempt1.origin.step, "summary-1");
+        assert.include(summaryAttempt1.prompt, "```plan-verdict");
+        assert.include(summaryAttempt1.prompt, "Ask before modifying production secrets");
+        // Format slip: forgot the trailing ```plan-verdict fence
+        yield* end(summaryAttempt1, "### Summary\nWe agreed on the design.");
+
+        // Engine automatically issues 1 corrective format-repair retry on the same summary thread!
+        const summaryRepair = yield* Queue.take(starts);
+        assert.equal(summaryRepair.origin.step, "summary-1");
+        assert.equal(summaryRepair.thread, "thread-summary-1");
+        assert.include(summaryRepair.prompt, "```plan-verdict");
+        yield* end(
+          summaryRepair,
+          [
+            "### Summary",
+            "We agreed on the design.",
+            "",
+            "```plan-verdict",
+            JSON.stringify({
+              decision: "ready",
+              reason: "Design is ready for implementation.",
+              openPoints: [],
+            }),
+            "```",
+          ].join("\n"),
+        );
+
+        yield* workflows.waitFor(runId, (row) => row.detail === "message-2");
+        const detail = yield* workflows.get(runId);
+        const summaryStep = detail.steps.find((step) => step.name === "summary-1");
+        assert.equal(summaryStep?.status, "completed");
+        expect(summaryStep?.result).toMatchObject({
+          planVerdict: {
+            decision: "ready",
+            reason: "Design is ready for implementation.",
+            openPoints: [],
+          },
+        });
+        yield* workflows.cancel(runId);
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);

@@ -92,7 +92,11 @@ export function discussionMessageProblem(
       return `Choose between ${MIN_DISCUSSION_FOLLOW_UPS} and ${MAX_DISCUSSION_FOLLOW_UPS} follow-ups.`;
   }
   if (message.autoSummarize !== undefined) {
-    if (!automatic && message.reviewTarget?.requiresVerdict !== true)
+    if (
+      !automatic &&
+      message.reviewTarget?.requiresVerdict !== true &&
+      message.autopilotTurn === undefined
+    )
       return "Enable follow-ups to automatically summarize a turn.";
     if (typeof message.autoSummarize === "number" && !audienceSet.has(message.autoSummarize))
       return "Choose a member of this turn's audience to summarize it.";

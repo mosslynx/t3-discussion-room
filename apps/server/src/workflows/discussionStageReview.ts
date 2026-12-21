@@ -148,10 +148,45 @@ export function evaluateStageReviewVerdict(input: {
   readonly verdict?: DiscussionStageVerdict | undefined;
   readonly singleSelfReview: boolean;
   readonly incompleteCoverage?: boolean | undefined;
+  readonly validIndependentReviewCount?: number | undefined;
   readonly autoRevisionCount: number;
   readonly maxAutoRevisions: number;
   readonly stale: boolean;
+  readonly autopilotMode?: boolean | undefined;
+  readonly isFinalAudit?: boolean | undefined;
 }): StageReviewVerdictEvaluation {
+  if (input.autopilotMode === true) {
+    if (input.verdict?.pauseTriggered === true || input.report?.pauseTriggered === true) {
+      return { outcome: "await_human", autoStopReason: "pause_rule_triggered" };
+    }
+    if (input.report?.status === "blocked") {
+      return { outcome: "await_human", autoStopReason: "report_blocked" };
+    }
+    if (input.verdict === undefined) {
+      return { outcome: "await_human", autoStopReason: "verdict_unavailable" };
+    }
+    if (input.verdict.decision === "needs_human") {
+      return { outcome: "await_human", autoStopReason: "needs_human" };
+    }
+    if (input.verdict.decision === "pass") {
+      if (input.isFinalAudit === true) {
+        if (input.singleSelfReview) {
+          return { outcome: "await_human", autoStopReason: "single_self_review" };
+        }
+        if (
+          input.validIndependentReviewCount !== undefined &&
+          input.validIndependentReviewCount < 1
+        ) {
+          return { outcome: "await_human", autoStopReason: "incomplete_coverage" };
+        }
+      }
+      return { outcome: "await_human" };
+    }
+    if (input.stale) {
+      return { outcome: "await_human", autoStopReason: "implementation_changed" };
+    }
+    return { outcome: "auto_revise" };
+  }
   if (input.report?.status === "blocked") {
     return { outcome: "await_human", autoStopReason: "report_blocked" };
   }

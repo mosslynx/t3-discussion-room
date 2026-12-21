@@ -1,9 +1,10 @@
-import type {
-  OrchestrationV2ConversationMessage,
-  OrchestrationV2ProviderFailure,
-  OrchestrationV2Run,
-  OrchestrationV2TurnItem,
+import {
+  MessageId,
   RunId,
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2ProviderFailure,
+  type OrchestrationV2Run,
+  type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
@@ -113,7 +114,45 @@ export function runRanAfter(
   return end(run) === end(other) ? run.ordinal > other.ordinal : end(run) > end(other);
 }
 
-/** Collects an implementation run together with its automatic continuations and system delegated wakes. */
+export const STAGE_REVIEW_COLLECT_REPORT_MESSAGE_PREFIX = "message:stage-review:collect:";
+
+export function stageReviewCollectReportMessageId(input: {
+  readonly parentRunId: RunId;
+  readonly reviewId: string;
+  readonly attempt: number;
+}): MessageId {
+  return MessageId.make(
+    `${STAGE_REVIEW_COLLECT_REPORT_MESSAGE_PREFIX}${encodeURIComponent(input.parentRunId)}:${encodeURIComponent(input.reviewId)}:${input.attempt}`,
+  );
+}
+
+export function parseStageReviewCollectReportParentRunId(messageId: string): RunId | undefined {
+  if (!messageId.startsWith(STAGE_REVIEW_COLLECT_REPORT_MESSAGE_PREFIX)) return undefined;
+  const rest = messageId.slice(STAGE_REVIEW_COLLECT_REPORT_MESSAGE_PREFIX.length);
+  const sep = rest.indexOf(":");
+  if (sep <= 0) return undefined;
+  try {
+    const decoded = decodeURIComponent(rest.slice(0, sep)).trim();
+    return decoded.length > 0 ? RunId.make(decoded) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isSubordinateCollectReportMessage(
+  message: Pick<OrchestrationV2ConversationMessage, "role" | "createdBy"> & {
+    readonly id?: MessageId | undefined;
+  },
+): boolean {
+  return (
+    message.role === "user" &&
+    message.createdBy === "system" &&
+    message.id !== undefined &&
+    parseStageReviewCollectReportParentRunId(message.id) !== undefined
+  );
+}
+
+/** Collects an implementation run together with its automatic continuations, system delegated wakes, and subordinate stage-report collection nudges. */
 export function collectImplementationRunCohort(input: {
   readonly runs: ReadonlyArray<
     Pick<OrchestrationV2Run, "id" | "restartContinuationOfRunId" | "usageLimitContinuationOfRunId">
@@ -122,7 +161,7 @@ export function collectImplementationRunCohort(input: {
     Pick<
       OrchestrationV2ConversationMessage,
       "role" | "runId" | "delegatedCompletion" | "notification" | "createdBy"
-    >
+    > & { readonly id?: MessageId | undefined }
   >;
   readonly implementationRunId?: RunId | undefined;
   readonly settledRunId?: RunId | undefined;
@@ -146,8 +185,14 @@ export function collectImplementationRunCohort(input: {
   }
   for (const message of input.messages ?? []) {
     if (message.role !== "user" || message.runId === null || message.createdBy === "user") continue;
+    const collectParentRunId =
+      message.createdBy === "system" && message.id !== undefined
+        ? parseStageReviewCollectReportParentRunId(message.id)
+        : undefined;
     link(
-      message.delegatedCompletion?.parentRunId ?? message.notification?.sourceRunId,
+      message.delegatedCompletion?.parentRunId ??
+        message.notification?.sourceRunId ??
+        collectParentRunId,
       message.runId,
     );
   }
@@ -258,7 +303,8 @@ export function hasIndependentRunOrUserSteerSinceAnchor(input: {
       !cohort.has(message.runId) ||
       message.delegatedCompletion !== undefined ||
       message.notification !== undefined ||
-      message.scheduledTaskId !== undefined
+      message.scheduledTaskId !== undefined ||
+      isSubordinateCollectReportMessage(message)
     ) {
       continue;
     }

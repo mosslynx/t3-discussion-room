@@ -95,6 +95,8 @@ export const AgentResult = Schema.Struct({
    */
   ending: Schema.Literals(["completed", "failed", "stopped"]),
   failureClass: Schema.optionalKey(OrchestrationV2ProviderFailureClass),
+  /** True when the turn ended because its step timeout expired rather than an explicit stop. */
+  timedOut: Schema.optional(Schema.Boolean),
   detail: Schema.String,
   reply: Schema.String,
   /** What the agent submitted against the output schema, when it did. */

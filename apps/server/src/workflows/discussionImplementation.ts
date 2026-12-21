@@ -48,6 +48,7 @@ import {
   discussionContextRecord,
   formatComposerContextReference,
 } from "@t3tools/shared/composerContextReferences";
+import { formatAutopilotPauseRuleBlock } from "@t3tools/shared/discussionAutopilotPrompt";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
@@ -698,8 +699,28 @@ const inspectRecipientWorktree = Effect.fn("DiscussionImplementation.inspectReci
   },
 );
 
-export function formatStageReviewPromptNote(request: DiscussionStageReviewRequest): string {
+export interface StageReviewPromptAutopilotOptions {
+  readonly pauseRule?: string | undefined;
+  readonly allowAutonomousMilestones: true;
+}
+
+export function formatStageReviewPromptNote(
+  request: DiscussionStageReviewRequest,
+  autopilot?: StageReviewPromptAutopilotOptions,
+): string {
   const stage = request.stage?.trim() || "this stage";
+  if (autopilot?.allowAutonomousMilestones === true) {
+    const pauseRuleBlock = formatAutopilotPauseRuleBlock(autopilot.pauseRule);
+    const lines = [
+      `[Discussion Autopilot stage review enabled: ${stage}]`,
+      ...(request.focus?.trim() ? [`Review focus: ${request.focus.trim()}`] : []),
+      "You own milestone pacing and technical decisions. Complete a substantial, coherent milestone (or the entire goal) and verify your changes thoroughly rather than stopping prematurely for tiny sub-steps.",
+      "When you finish this milestone or the full goal, reach partial progress, or hit a real blocker, submit your structured stage report via `t3_submit_output` with the honest status (`ready_for_review`, `partial`, or `blocked`). Set `goalCompleted: true` (or `remainingStages: []`) when the entire original requirement is finished and ready for final independent audit, or optionally list remaining milestones in `remainingStages`.",
+      ...(pauseRuleBlock !== null ? [pauseRuleBlock] : []),
+      "If you captured visual verification screenshots (.png/.jpg/.webp), save them inside this implementation worktree/workspace directory (prefer an ignored directory inside it) and include up to 4 absolute paths in `screenshots` (paths outside the workspace are skipped for security).",
+    ];
+    return lines.join("\n");
+  }
   const lines = [
     `[Stage review enabled: ${stage}]`,
     ...(request.focus?.trim() ? [`Review focus: ${request.focus.trim()}`] : []),
@@ -719,6 +740,19 @@ export function formatUntrustedStageReportSection(
     `- Stage: ${truncateUtf8Bytes(report.stage, 512)}`,
     `- Reported status: ${report.status}`,
   ];
+  if (report.goalCompleted !== undefined) {
+    lines.push(`- Reported goal completed: ${report.goalCompleted ? "yes" : "no"}`);
+  }
+  if (report.pauseTriggered === true) {
+    lines.push("- Reported pause rule triggered: yes");
+  }
+  if (report.remainingStages !== undefined) {
+    lines.push(
+      report.remainingStages.length === 0
+        ? "- Reported remaining stages: none"
+        : `- Reported remaining stages: ${truncateUtf8Bytes(report.remainingStages.join("; "), 512)}`,
+    );
+  }
   if (target?.screenshotImport) {
     const { submitted, imported } = target.screenshotImport;
     const outside = target.skippedOutsideRootScreenshotCount ?? 0;
@@ -793,6 +827,7 @@ const buildReviewContextFromSnapshot = Effect.fn("DiscussionImplementation.build
     readonly gitCwd: string | null;
     readonly multiRepo: boolean;
     readonly previousReviewOid: string | null;
+    readonly isFinalAudit?: boolean | undefined;
     readonly assistantSummary: string | null;
     readonly stageReportSection?: string | null | undefined;
     readonly git: GitVcsDriver.GitVcsDriver["Service"] | null;
@@ -885,7 +920,13 @@ const buildReviewContextFromSnapshot = Effect.fn("DiscussionImplementation.build
           ]),
       ...(compareBase && targetOid
         ? [
-            `Diff range (${input.previousReviewOid ? "incremental since last review" : "since discussion base"}): ${shortOid(compareBase)} ${shortOid(targetOid)}`,
+            `Diff range (${
+              input.isFinalAudit === true
+                ? "full final audit since initial baseline"
+                : input.previousReviewOid
+                  ? "incremental since last review"
+                  : "since discussion base"
+            }): ${shortOid(compareBase)} ${shortOid(targetOid)}`,
           ]
         : []),
     ];
@@ -1054,6 +1095,7 @@ export const rebuildDiscussionReviewFromSnapshot = Effect.fn(
     gitCwd: implCwd ?? project?.workspaceRoot ?? null,
     multiRepo,
     previousReviewOid: input.previousReviewOid,
+    isFinalAudit: input.reviewTarget?.isFinalAudit === true,
     assistantSummary,
     stageReportSection,
     git,
@@ -1240,6 +1282,7 @@ export const prepareDiscussionReview = Effect.fn("DiscussionImplementation.prepa
       previousReviewOid: hasFrozenCompareBase
         ? input.reviewTarget.frozenCompareBase!
         : input.previousReviewOid,
+      isFinalAudit: input.reviewTarget.isFinalAudit === true,
       assistantSummary,
       stageReportSection,
       git,
@@ -2620,6 +2663,8 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
     readonly discussion: DiscussionInput;
     readonly discussionTitle: string;
     readonly steps: ReadonlyArray<StepRow>;
+    readonly automatedOrigin?: boolean | undefined;
+    readonly autopilot?: StageReviewPromptAutopilotOptions | undefined;
     readonly idempotencyStore?: DiscussionImplementationIdempotencyStore;
     readonly linkImplementation: (
       link: DiscussionImplementationLink,
@@ -2704,8 +2749,12 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
       input.stageReview !== undefined ? DISCUSSION_STAGE_REPORT_OUTPUT_SCHEMA : undefined;
     const promptText =
       input.stageReview !== undefined
-        ? `${basePromptText}\n\n${formatStageReviewPromptNote(input.stageReview)}`
+        ? `${basePromptText}\n\n${formatStageReviewPromptNote(input.stageReview, params.autopilot)}`
         : basePromptText;
+    const messageOrigin =
+      params.automatedOrigin === true
+        ? ({ createdBy: "system", creationSource: "server" } as const)
+        : ({ createdBy: "user", creationSource: "web" } as const);
     const publicDiscussionTitle = resolveDiscussionPublicTitle({
       discussion,
       runTitle: params.discussionTitle,
@@ -2857,8 +2906,7 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
             runtimeMode: input.runtimeMode,
             mode: "queue",
             ...(stageOutputSchema === undefined ? {} : { outputSchema: stageOutputSchema }),
-            createdBy: "user",
-            creationSource: "web",
+            ...messageOrigin,
           })
           .pipe(
             Effect.provideService(SqlClient.SafeIntegers, false),
@@ -2983,8 +3031,7 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
             interactionMode: "default",
             workspaceStrategy,
             ...(strictWorktree ? { strictWorktree: true } : {}),
-            createdBy: "user",
-            creationSource: "web",
+            ...messageOrigin,
             initialMessage: {
               messageId,
               text: promptText,
@@ -3151,8 +3198,7 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
             interactionMode: "default",
             workspaceStrategy,
             ...(strictWorktree ? { strictWorktree: true } : {}),
-            createdBy: "user",
-            creationSource: "web",
+            ...messageOrigin,
             initialMessage: {
               messageId,
               text: promptText,
@@ -3236,8 +3282,7 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
                   sourcePoint: { type: "run", runId: lineage.sourceRunId },
                   discussionRunId: input.runId,
                 },
-                createdBy: "user",
-                creationSource: "web",
+                ...messageOrigin,
                 initialMessage: {
                   messageId,
                   text: promptText,
