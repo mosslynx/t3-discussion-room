@@ -121,6 +121,7 @@ import {
   partitionSidebarDiscussionGroups,
   removeDiscussionDraftQuote,
   resolveDiscussionAutopilot,
+  resolveDiscussionAutopilotWithSeq,
   resolveDiscussionPublicTitle,
   resolveDiscussionLinkableImplementations,
   resolveDiscussionMemberDelivery,
@@ -2650,6 +2651,10 @@ describe("client-runtime discussion logic", () => {
     ];
     expect(nextDiscussionAutopilotSeq(autopilotSteps)).toBe(2);
     expect(resolveDiscussionAutopilot(autopilotSteps)?.status).toBe("paused");
+    expect(resolveDiscussionAutopilotWithSeq(autopilotSteps)).toEqual({
+      seq: 1,
+      record: { ...baseRecord, status: "paused" },
+    });
 
     const rearmClamped = resolveDiscussionStageReviewRearmPlan({
       record: {

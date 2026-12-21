@@ -121,19 +121,23 @@ describe("discussionAutopilotPrompt", () => {
       planSummaryMarkdown: "P".repeat(4_000),
       pauseRule: "Pause before schema drop",
       includePauseRule: false,
+      includeTrailingReference: false,
       maxChars: 2_000,
       reservedTailChars: stageTail.length + 2,
     });
 
     expect(containsAutopilotPauseRuleBlock(kickoff.text)).toBe(false);
+    expect(kickoff.text).not.toContain("](t3-context://v1/discussion/");
+    expect(kickoff.trailingReference).toContain("](t3-context://v1/discussion/");
+    const protectedTail = `${stageTail}\n\n${kickoff.trailingReference}`;
     const finalKickoff = fitDiscussionPromptWithTail({
       body: kickoff.text,
-      tail: stageTail,
+      tail: protectedTail,
       maxChars: 2_000,
     });
     expect(finalKickoff.length).toBeLessThanOrEqual(2_000);
     expect(finalKickoff).toContain("KEEP_ORIGINAL_GOAL");
-    expect(finalKickoff.endsWith(stageTail)).toBe(true);
+    expect(finalKickoff.endsWith(protectedTail)).toBe(true);
     expect(finalKickoff.match(/<trusted_user_pause_rule>/g)).toHaveLength(1);
 
     const advance = buildDiscussionAutopilotAdvancePrompt({

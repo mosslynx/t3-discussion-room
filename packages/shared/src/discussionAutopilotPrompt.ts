@@ -109,6 +109,7 @@ export interface BuildDiscussionAutopilotKickoffPromptInput {
   readonly stageName?: string | undefined;
   readonly pauseRule?: string | null | undefined;
   readonly includePauseRule?: boolean | undefined;
+  readonly includeTrailingReference?: boolean | undefined;
   readonly useSwarm?: boolean | undefined;
   readonly maxChars?: number | undefined;
   readonly reservedTailChars?: number | undefined;
@@ -118,6 +119,7 @@ export interface BuiltDiscussionAutopilotPrompt {
   readonly text: string;
   readonly context: OrchestrationMessageContext;
   readonly records: ReadonlyArray<DiscussionContextRecord>;
+  readonly trailingReference: string;
   readonly usedSwarm: boolean;
 }
 
@@ -126,6 +128,7 @@ export function buildDiscussionAutopilotKickoffPrompt(
 ): BuiltDiscussionAutopilotPrompt {
   const record = discussionContextRecord(input.discussionRef, input.discussionTitle);
   const refToken = formatComposerContextReference(record);
+  const includeTrailingReference = input.includeTrailingReference !== false;
   const originalQuestion = input.originalQuestion.trim();
   const rawSummary = input.planSummaryMarkdown?.trim() ?? "";
   const pauseRuleBlock =
@@ -154,12 +157,15 @@ export function buildDiscussionAutopilotKickoffPrompt(
     if (pauseRuleBlock !== null) {
       sections.push(pauseRuleBlock);
     }
-    const combined = sections.join("\n\n");
-    const alreadyHasDiscussionRef = collectComposerContextReferences(combined).some(
-      (occurrence) => occurrence.kind === "discussion" && occurrence.contextId === record.contextId,
-    );
-    if (!alreadyHasDiscussionRef) {
-      sections.push(refToken);
+    if (includeTrailingReference) {
+      const combined = sections.join("\n\n");
+      const alreadyHasDiscussionRef = collectComposerContextReferences(combined).some(
+        (occurrence) =>
+          occurrence.kind === "discussion" && occurrence.contextId === record.contextId,
+      );
+      if (!alreadyHasDiscussionRef) {
+        sections.push(refToken);
+      }
     }
     const body = sections.join("\n\n");
     if (!usedSwarm) return body;
@@ -191,6 +197,7 @@ export function buildDiscussionAutopilotKickoffPrompt(
     text,
     context: { version: 1, records: [record] },
     records: [record],
+    trailingReference: refToken,
     usedSwarm,
   };
 }

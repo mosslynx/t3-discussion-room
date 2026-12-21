@@ -44,6 +44,7 @@ import {
   nextDiscussionStageReviewSeq,
   resolveActiveDiscussionStageReview,
   resolveDiscussionAutopilot,
+  resolveDiscussionAutopilotWithSeq,
   resolveDiscussionImplementationThreads,
   resolveDiscussionImplementations,
   resolveDiscussionReviewSnapshot,
@@ -677,8 +678,20 @@ describe("discussion implementation & review workflow contracts", () => {
       disagreements: [],
       decisions: [],
       planVerdict,
+      evaluatedPauseRule: "Pause before schema drops",
     });
     expect(summary.planVerdict).toEqual(planVerdict);
+    expect(summary.evaluatedPauseRule).toBe("Pause before schema drops");
+    expect(
+      decodeSummary({
+        model: "gpt-5.4",
+        headline: "No rule",
+        conclusions: [],
+        disagreements: [],
+        decisions: [],
+        evaluatedPauseRule: null,
+      }).evaluatedPauseRule,
+    ).toBeNull();
 
     const autopilotMsg = decodeMessage({
       visibility: "public",
@@ -764,7 +777,9 @@ describe("discussion implementation & review workflow contracts", () => {
     ];
     expect(nextDiscussionAutopilotSeq(autopilotSteps)).toBe(3);
     expect(resolveDiscussionAutopilot(autopilotSteps)).toEqual(record1);
+    expect(resolveDiscussionAutopilotWithSeq(autopilotSteps)).toEqual({ seq: 1, record: record1 });
     expect(resolveDiscussionAutopilot([])).toBeNull();
+    expect(resolveDiscussionAutopilotWithSeq([])).toBeNull();
 
     for (const action of [
       {
@@ -775,6 +790,12 @@ describe("discussion implementation & review workflow contracts", () => {
       },
       { _tag: "pauseAutopilot", reason: "Taking a quick look" },
       { _tag: "resumeAutopilot", idempotencyKey: "ap-resume-1", pauseRule: null },
+      {
+        _tag: "resumeAutopilot",
+        idempotencyKey: "ap-resume-2",
+        expectedAutopilotId: "ap-1",
+        expectedPausedSeq: 1,
+      },
       { _tag: "stopAutopilot", reason: "Emergency stop" },
       { _tag: "updateAutopilotRule", pauseRule: null },
       { _tag: "updateAutopilotRule", pauseRule: "Ask before deploy" },

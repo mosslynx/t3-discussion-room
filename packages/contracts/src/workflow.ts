@@ -682,9 +682,9 @@ export function nextDiscussionAutopilotSeq(
   return nextStepSeq;
 }
 
-export function resolveDiscussionAutopilot(
+export function resolveDiscussionAutopilotWithSeq(
   steps: ReadonlyArray<DiscussionStep>,
-): DiscussionAutopilotRecord | null {
+): { readonly seq: number; readonly record: DiscussionAutopilotRecord } | null {
   let latest: DiscussionAutopilotRecord | null = null;
   let latestSeq = -1;
   for (const step of steps) {
@@ -697,7 +697,13 @@ export function resolveDiscussionAutopilot(
     latestSeq = seq;
     latest = decoded.value;
   }
-  return latest;
+  return latest === null ? null : { seq: latestSeq, record: latest };
+}
+
+export function resolveDiscussionAutopilot(
+  steps: ReadonlyArray<DiscussionStep>,
+): DiscussionAutopilotRecord | null {
+  return resolveDiscussionAutopilotWithSeq(steps)?.record ?? null;
 }
 
 export function isDiscussionAutopilotActive(
@@ -1090,6 +1096,7 @@ export const DiscussionRoundSummary = Schema.Struct({
   markdown: Schema.optionalKey(Schema.String),
   stageVerdict: Schema.optionalKey(DiscussionStageVerdict),
   planVerdict: Schema.optionalKey(DiscussionPlanVerdict),
+  evaluatedPauseRule: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 export type DiscussionRoundSummary = typeof DiscussionRoundSummary.Type;
 
@@ -1176,6 +1183,8 @@ export const DiscussionAction = Schema.Struct({
     Schema.TaggedStruct("resumeAutopilot", {
       idempotencyKey: TrimmedNonEmptyString,
       pauseRule: Schema.optionalKey(Schema.NullOr(DiscussionAutopilotPauseRuleInput)),
+      expectedAutopilotId: Schema.optionalKey(TrimmedNonEmptyString),
+      expectedPausedSeq: Schema.optionalKey(NonNegativeInt),
     }),
     Schema.TaggedStruct("stopAutopilot", {
       reason: Schema.optionalKey(TrimmedString),
