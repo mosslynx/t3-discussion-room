@@ -101,6 +101,7 @@ import {
   formatDiscussionDeliveryBadge,
   formatDiscussionDeliveryTooltip,
   formatDiscussionMemberMentionHref,
+  formatDiscussionPreSendFailureReason,
   formatDiscussionQueuedScope,
   formatDiscussionQuotedSourcesQuestion,
   formatDiscussionReplyToQuestion,
@@ -2652,5 +2653,129 @@ describe("client-runtime discussion logic", () => {
       supportsAutoRevise: true,
     });
     expect(rearmClamped?.request.maxAutoRevisions).toBe(3);
+  });
+
+  it("localizes structured and legacy pre-send input-limit failures while preserving unknown errors verbatim", () => {
+    const zhResolve: M = (encodedMsg, options) => {
+      const english = mSource(encodedMsg, options);
+      if (typeof english !== "string") return english;
+      if (english.startsWith("Current turn and attachments exceed the ")) {
+        return english
+          .replace("Current turn and attachments exceed the ", "当前轮次和附件超过 ")
+          .replace("-character input limit (", " 字符输入上限（")
+          .replace(
+            " available chars) and were not sent.",
+            " 可用字符），未发送。",
+          ) as typeof english;
+      }
+      if (english.startsWith("Input exceeds the ")) {
+        return english
+          .replace("Input exceeds the ", "输入超过 ")
+          .replace("-character limit (", " 字符上限（")
+          .replace(" chars) and was not sent.", " 字符），未发送。") as typeof english;
+      }
+      if (english === "The selected context exceeds the discussion limit.") {
+        return "所选上下文超过讨论上限。" as typeof english;
+      }
+      return english;
+    };
+
+    // Structured pre-send failure with distinct available limit vs max input limit.
+    expect(
+      formatDiscussionPreSendFailureReason(
+        {
+          memberDelivery: {
+            mode: "failed_pre_send",
+            originalChars: 145_230,
+            reason: "English fallback",
+            reasonCode: "input_limit_exceeded",
+            actualChars: 145_230,
+            limitChars: 118_000,
+            maxInputChars: 120_000,
+          },
+          detail: "English fallback",
+        },
+        zhResolve,
+      ),
+    ).toBe("当前轮次和附件超过 120,000 字符输入上限（145,230 / 118,000 可用字符），未发送。");
+
+    // Structured pre-send failure when limitChars === maxInputChars.
+    expect(
+      formatDiscussionPreSendFailureReason(
+        {
+          memberDelivery: {
+            mode: "failed_pre_send",
+            reasonCode: "input_limit_exceeded",
+            actualChars: 132_450,
+            limitChars: 120_000,
+            maxInputChars: 120_000,
+          },
+        },
+        zhResolve,
+      ),
+    ).toBe("输入超过 120,000 字符上限（132,450 字符），未发送。");
+
+    // Legacy persisted English strings without reasonCode (both budget and expansion formats).
+    expect(
+      formatDiscussionPreSendFailureReason(
+        {
+          detail:
+            "Current turn and attachments exceed the 120,000-character input limit (145,230 / 120,000 available chars) and were not sent.",
+        },
+        zhResolve,
+      ),
+    ).toBe("当前轮次和附件超过 120,000 字符输入上限（145,230 / 120,000 可用字符），未发送。");
+    expect(
+      formatDiscussionPreSendFailureReason(
+        {
+          detail:
+            "Input exceeds the 120,000-character limit (132,450 chars after expansion) and was not sent.",
+        },
+        zhResolve,
+      ),
+    ).toBe("输入超过 120,000 字符上限（132,450 字符），未发送。");
+    expect(
+      formatDiscussionPreSendFailureReason(
+        {
+          memberDelivery: {
+            mode: "failed_pre_send",
+            reasonCode: "context_limit_exceeded",
+          },
+        },
+        zhResolve,
+      ),
+    ).toBe("所选上下文超过讨论上限。");
+
+    // resolveDiscussionMissingReplyReason routes through the shared localized formatter.
+    expect(
+      resolveDiscussionMissingReplyReason({
+        memberDelivery: {
+          mode: "failed_pre_send",
+          reasonCode: "input_limit_exceeded",
+          actualChars: 125_000,
+          maxInputChars: 120_000,
+        },
+        runEnded: false,
+        resolve: zhResolve,
+      }),
+    ).toBe("输入超过 120,000 字符上限（125,000 字符），未发送。");
+
+    // Unknown error strings fall back verbatim without mangling.
+    expect(
+      formatDiscussionPreSendFailureReason(
+        { detail: "Upstream provider returned HTTP 502" },
+        zhResolve,
+      ),
+    ).toBe("Upstream provider returned HTTP 502");
+    expect(
+      resolveDiscussionMissingReplyReason({
+        memberDelivery: {
+          mode: "failed_pre_send",
+          reason: "Provider quota exhausted",
+        },
+        runEnded: false,
+        resolve: zhResolve,
+      }),
+    ).toBe("Provider quota exhausted");
   });
 });

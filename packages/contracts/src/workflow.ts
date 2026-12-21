@@ -605,6 +605,13 @@ export const DiscussionDeliveryMemberMode = Schema.Literals([
 ]);
 export type DiscussionDeliveryMemberMode = typeof DiscussionDeliveryMemberMode.Type;
 
+export const DiscussionDeliveryFailureReasonCode = Schema.Literals([
+  "input_limit_exceeded",
+  "context_limit_exceeded",
+  "attachment_limit_exceeded",
+]);
+export type DiscussionDeliveryFailureReasonCode = typeof DiscussionDeliveryFailureReasonCode.Type;
+
 export const DiscussionDeliveryMemberRecord = Schema.Struct({
   mode: DiscussionDeliveryMemberMode,
   originalChars: Schema.optionalKey(NonNegativeInt),
@@ -612,6 +619,10 @@ export const DiscussionDeliveryMemberRecord = Schema.Struct({
   omittedTurns: Schema.optionalKey(NonNegativeInt),
   historyAttachmentId: Schema.optionalKey(TrimmedNonEmptyString),
   reason: Schema.optionalKey(TrimmedNonEmptyString),
+  reasonCode: Schema.optionalKey(DiscussionDeliveryFailureReasonCode),
+  actualChars: Schema.optionalKey(NonNegativeInt),
+  limitChars: Schema.optionalKey(NonNegativeInt),
+  maxInputChars: Schema.optionalKey(NonNegativeInt),
 });
 export type DiscussionDeliveryMemberRecord = typeof DiscussionDeliveryMemberRecord.Type;
 

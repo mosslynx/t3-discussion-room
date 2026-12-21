@@ -61,6 +61,7 @@ import {
   type ComposerContextRecord,
   type ContextMenuItem,
   type DiscussionContextRecord,
+  type DiscussionDeliveryFailureReasonCode,
   type DiscussionDeliveryMemberMode,
   type DiscussionDeliveryMemberRecord,
   type DiscussionImplementationLink,
@@ -6013,6 +6014,7 @@ export {
   isDiscussionStageReviewSuperseded,
   resolveDiscussionMemberDelivery,
   resolveDiscussionTurnDeliveries,
+  type DiscussionDeliveryFailureReasonCode,
   type DiscussionDeliveryMemberMode,
   type DiscussionDeliveryMemberRecord,
   type DiscussionStageReport,
@@ -7167,20 +7169,140 @@ export function deriveDiscussionAutopilotDisplay(
   };
 }
 
+const LEGACY_BUDGET_INPUT_LIMIT_RE =
+  /^Current turn and attachments exceed the ([\d,]+)-character input limit \(([\d,]+) \/ ([\d,]+) available chars\) and were not sent\.$/;
+const LEGACY_EXPANSION_INPUT_LIMIT_RE =
+  /^Input exceeds the ([\d,]+)-character limit \(([\d,]+) chars after expansion\) and was not sent\.$/;
+const LEGACY_HISTORY_ATTACHMENT_LIMIT_RE =
+  /^Frozen discussion history exceeds the ([\d,]+) MiB file attachment limit\.$/;
+
+function parseFormattedNonNegativeInt(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const parsed = Number(raw.replaceAll(",", ""));
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+function formatGroupedInt(value: number): string {
+  return value.toLocaleString("en-US");
+}
+
+export interface FormatDiscussionPreSendFailureInput {
+  readonly memberDelivery?: DiscussionDeliveryMemberRecord | null | undefined;
+  readonly detail?: string | null | undefined;
+}
+
+export function formatDiscussionPreSendFailureReason(
+  input: FormatDiscussionPreSendFailureInput,
+  resolve: M = mSource,
+): string | null {
+  const delivery = input.memberDelivery;
+  if (delivery?.mode === "failed_pre_send") {
+    if (delivery.reasonCode === "input_limit_exceeded") {
+      const maxInput = delivery.maxInputChars ?? delivery.limitChars;
+      const limit = delivery.limitChars;
+      const actual = delivery.actualChars ?? delivery.originalChars;
+      if (
+        actual !== undefined &&
+        limit !== undefined &&
+        maxInput !== undefined &&
+        limit !== maxInput
+      ) {
+        return resolve(
+          msg`Current turn and attachments exceed the ${{ maxInput: formatGroupedInt(maxInput) }}-character input limit (${{ actual: formatGroupedInt(actual) }} / ${{ limit: formatGroupedInt(limit) }} available chars) and were not sent.`,
+        );
+      }
+      if (actual !== undefined && maxInput !== undefined) {
+        return resolve(
+          msg`Input exceeds the ${{ limit: formatGroupedInt(maxInput) }}-character limit (${{ actual: formatGroupedInt(actual) }} chars) and was not sent.`,
+        );
+      }
+      if (maxInput !== undefined) {
+        return resolve(
+          msg`Input exceeds the ${{ limit: formatGroupedInt(maxInput) }}-character limit and was not sent.`,
+        );
+      }
+      return resolve(msg("Input exceeds the discussion limit."));
+    }
+    if (delivery.reasonCode === "context_limit_exceeded") {
+      return resolve(msg("The selected context exceeds the discussion limit."));
+    }
+  }
+
+  const rawDetail =
+    input.detail?.trim() ||
+    (delivery?.mode === "failed_pre_send" ? delivery.reason?.trim() : undefined) ||
+    "";
+  if (!rawDetail) return null;
+
+  const budgetMatch = LEGACY_BUDGET_INPUT_LIMIT_RE.exec(rawDetail);
+  if (budgetMatch) {
+    const maxInput = parseFormattedNonNegativeInt(budgetMatch[1]);
+    const actual = parseFormattedNonNegativeInt(budgetMatch[2]);
+    const limit = parseFormattedNonNegativeInt(budgetMatch[3]);
+    if (maxInput !== null && actual !== null && limit !== null) {
+      return resolve(
+        msg`Current turn and attachments exceed the ${{ maxInput: formatGroupedInt(maxInput) }}-character input limit (${{ actual: formatGroupedInt(actual) }} / ${{ limit: formatGroupedInt(limit) }} available chars) and were not sent.`,
+      );
+    }
+  }
+
+  const expansionMatch = LEGACY_EXPANSION_INPUT_LIMIT_RE.exec(rawDetail);
+  if (expansionMatch) {
+    const limit = parseFormattedNonNegativeInt(expansionMatch[1]);
+    const actual = parseFormattedNonNegativeInt(expansionMatch[2]);
+    if (limit !== null && actual !== null) {
+      return resolve(
+        msg`Input exceeds the ${{ limit: formatGroupedInt(limit) }}-character limit (${{ actual: formatGroupedInt(actual) }} chars) and was not sent.`,
+      );
+    }
+  }
+
+  const historyLimitMatch = LEGACY_HISTORY_ATTACHMENT_LIMIT_RE.exec(rawDetail);
+  if (historyLimitMatch) {
+    const limitMiB = parseFormattedNonNegativeInt(historyLimitMatch[1]);
+    if (limitMiB !== null) {
+      return resolve(
+        msg`Frozen discussion history exceeds the ${{ limitMiB: formatGroupedInt(limitMiB) }} MiB file attachment limit.`,
+      );
+    }
+  }
+
+  if (rawDetail === "Input exceeds the discussion limit.") {
+    return resolve(msg("Input exceeds the discussion limit."));
+  }
+  if (rawDetail === "The selected context exceeds the discussion limit.") {
+    return resolve(msg("The selected context exceeds the discussion limit."));
+  }
+  if (rawDetail === "The question exceeds the input limit.") {
+    return resolve(msg("The question exceeds the input limit."));
+  }
+  if (rawDetail === "The peer answers exceed the input limit. Nothing was forwarded.") {
+    return resolve(msg("The peer answers exceed the input limit. Nothing was forwarded."));
+  }
+
+  return rawDetail;
+}
+
 export function resolveDiscussionMissingReplyReason(input: {
   readonly memberDelivery?: DiscussionDeliveryMemberRecord | null | undefined;
   readonly turnStopReason?: string | null | undefined;
   readonly runEnded: boolean;
   readonly runDetail?: string | null | undefined;
+  readonly resolve?: M | undefined;
 }): string | null {
-  if (input.memberDelivery?.mode === "failed_pre_send" && input.memberDelivery.reason?.trim()) {
-    return input.memberDelivery.reason.trim();
+  const resolve = input.resolve ?? mSource;
+  if (input.memberDelivery?.mode === "failed_pre_send") {
+    const formatted = formatDiscussionPreSendFailureReason(
+      { memberDelivery: input.memberDelivery },
+      resolve,
+    );
+    if (formatted !== null) return formatted;
   }
   if (input.turnStopReason?.trim()) {
-    return input.turnStopReason.trim();
+    return formatDiscussionPreSendFailureReason({ detail: input.turnStopReason }, resolve);
   }
   if (input.runEnded && input.runDetail?.trim()) {
-    return input.runDetail.trim();
+    return formatDiscussionPreSendFailureReason({ detail: input.runDetail }, resolve);
   }
   return null;
 }

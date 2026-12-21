@@ -12,6 +12,7 @@ import {
   DISCUSSION_STAGE_REPORT_OUTPUT_SCHEMA,
   DiscussionAction,
   DiscussionAutopilotRecord,
+  DiscussionDeliveryMemberRecord,
   DiscussionImplementationInheritanceMode,
   DiscussionImplementationLink,
   DiscussionInput,
@@ -67,6 +68,8 @@ const decodeActionKind = Schema.decodeSync(DiscussionStageReviewActionKind);
 const decodeStageReviewRecord = Schema.decodeSync(DiscussionStageReviewRecord);
 const decodeStageReviewRecordOption = Schema.decodeUnknownOption(DiscussionStageReviewRecord);
 const decodeActionOption = Schema.decodeUnknownOption(DiscussionAction);
+const decodeDeliveryMemberRecord = Schema.decodeSync(DiscussionDeliveryMemberRecord);
+const decodeDeliveryMemberRecordOption = Schema.decodeUnknownOption(DiscussionDeliveryMemberRecord);
 
 describe("discussion implementation & review workflow contracts", () => {
   it("decodes linkImplementation actions, reviewTarget messages, and review snapshots", () => {
@@ -795,5 +798,36 @@ describe("discussion implementation & review workflow contracts", () => {
     expect(clientRpcRequiredScopes(WS_METHODS.workflowsUpdateDiscussion, undefined)).toEqual([
       AuthOrchestrationOperateScope,
     ]);
+
+    const legacyFailure = decodeDeliveryMemberRecord({
+      mode: "failed_pre_send",
+      originalChars: 132_450,
+      reason:
+        "Input exceeds the 120,000-character limit (132,450 chars after expansion) and was not sent.",
+    });
+    expect(legacyFailure.reasonCode).toBeUndefined();
+
+    const structuredFailure = decodeDeliveryMemberRecord({
+      mode: "failed_pre_send",
+      originalChars: 145_230,
+      reason:
+        "Current turn and attachments exceed the 120,000-character input limit (145,230 / 118,000 available chars) and were not sent.",
+      reasonCode: "input_limit_exceeded",
+      actualChars: 145_230,
+      limitChars: 118_000,
+      maxInputChars: 120_000,
+    });
+    expect(structuredFailure.reasonCode).toBe("input_limit_exceeded");
+    expect(structuredFailure.actualChars).toBe(145_230);
+    expect(structuredFailure.limitChars).toBe(118_000);
+    expect(structuredFailure.maxInputChars).toBe(120_000);
+    expect(
+      Option.isNone(
+        decodeDeliveryMemberRecordOption({
+          ...structuredFailure,
+          reasonCode: "unknown_code",
+        }),
+      ),
+    ).toBe(true);
   });
 });
