@@ -8,10 +8,10 @@ import {
   AuthOrchestrationOperateScope,
   clampManagedRuntimeMode,
   discussionScope,
+  indexDiscussionStageReviews,
   isDiscussionArchived,
   type EnvironmentId,
   PROVIDER_DISPLAY_NAMES,
-  resolveActiveDiscussionStageReview,
   resolveDiscussionRoster,
   resolveDiscussionSummaryModel,
   ThreadId,
@@ -28,8 +28,11 @@ import {
 import {
   deriveDiscussionStageReviewDisplay,
   formatDiscussionStageReviewStage,
+  resolveDiscussionStageReviewRearmPlan,
   resolveStageReviewReplyProgress,
+  type DiscussionStageReviewRearmPlan,
 } from "@t3tools/client-runtime/discussion";
+import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/models";
 import { useRouter } from "@tanstack/react-router";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react";
 import {
@@ -213,6 +216,7 @@ import {
   clearStagedDiscussionReview,
   readStagedDiscussionAudience,
   readStagedDiscussionReview,
+  rearmDiscussionStageReview,
   registerDiscussionImplementController,
   rememberDiscussionImplementationSource,
   resolveDiscussionStageReview,
@@ -358,6 +362,14 @@ export function DiscussionComposer({
   const archived = !!run && !ended && isDiscussionArchived(run);
   const canStart = useAtomValue(serverEnvironment.startDiscussion.permissionAtom(environmentId));
   const canUpdate = useAtomValue(serverEnvironment.updateDiscussion.permissionAtom(environmentId));
+  const canStartImplementation = useAtomValue(
+    serverEnvironment.startDiscussionImplementation.permissionAtom(environmentId),
+  );
+  const environmentServerConfig = useAtomValue(serverEnvironment.configValueAtom(environmentId));
+  const supportsDiscussionStageReview =
+    environmentServerConfig?.environment.capabilities.discussionStageReview === true;
+  const supportsDiscussionStageAutoRevise =
+    environmentServerConfig?.environment.capabilities.discussionStageAutoRevise === true;
   const canResume = useAtomValue(serverEnvironment.resumeWorkflowRun.permissionAtom(environmentId));
   const start = useAtomCommand(serverEnvironment.startDiscussion, { reportFailure: false });
   const update = useAtomCommand(serverEnvironment.updateDiscussion, { reportFailure: false });
@@ -2445,7 +2457,30 @@ export function DiscussionComposer({
           },
         ]
       : [];
-  const activeStageReview = data ? resolveActiveDiscussionStageReview(data.steps) : null;
+  const stageReviewIndex = data ? indexDiscussionStageReviews(data.steps) : null;
+  const activeStageReview = stageReviewIndex?.active ?? null;
+  const latestFailedStageReview = stageReviewIndex?.latestFailed ?? null;
+  const failedStageReviewThread = latestFailedStageReview
+    ? (implementationThreadsById.get(latestFailedStageReview.threadId) ?? null)
+    : null;
+  const failedStageReviewRearmPlan =
+    !activeStageReview && latestFailedStageReview && run && data
+      ? resolveDiscussionStageReviewRearmPlan({
+          record: latestFailedStageReview,
+          steps: data.steps,
+          isWorking: failedStageReviewThread
+            ? threadRuntimeIsActive(failedStageReviewThread.runtime)
+            : false,
+          latestRunId: failedStageReviewThread?.latestRun?.runId,
+          discussionEnded: ended,
+          discussionPaused: run.status === "paused",
+          discussionArchived: archived,
+          hasBlockingStageReview: false,
+          supportsStageReview: supportsDiscussionStageReview,
+          supportsAutoRevise: supportsDiscussionStageAutoRevise,
+          resolve: m,
+        })
+      : null;
   const activeStageReviewProgress =
     activeStageReview?.status === "reviewing" &&
     activeStageReview.reviewTurn !== undefined &&
@@ -2458,6 +2493,25 @@ export function DiscussionComposer({
           activeStageReview.reviewId,
         )
       : null;
+  const handleRearmStageReview = async (plan: DiscussionStageReviewRearmPlan) => {
+    if (!run || mutatingStageReviewId !== null) return;
+    const targetTurn =
+      publicTurns.at(-1)?.turn ??
+      linkableImplementations.implementations.find(
+        (item) => item.link.threadId === plan.record.threadId,
+      )?.link.turn ??
+      0;
+    setMutatingStageReviewId(plan.record.reviewId);
+    await rearmDiscussionStageReview({
+      environmentId,
+      runId: run.runId,
+      threadId: plan.record.threadId,
+      turn: targetTurn,
+      plan,
+      onUpdated: refresh,
+    });
+    setMutatingStageReviewId(null);
+  };
   const handleCancelStageReview = async (review: DiscussionStageReviewRecord) => {
     if (!run || mutatingStageReviewId !== null) return;
     setMutatingStageReviewId(review.reviewId);
@@ -2534,7 +2588,48 @@ export function DiscussionComposer({
             ),
           },
         ]
-      : [];
+      : run &&
+          failedStageReviewRearmPlan &&
+          !ended &&
+          !archived &&
+          run.status !== "paused" &&
+          failedStageReviewThread !== null &&
+          failedStageReviewThread.archivedAt === null
+        ? [
+            {
+              id: `discussion-stage-review-failed:${run.runId}:${failedStageReviewRearmPlan.record.reviewId}:${failedStageReviewRearmPlan.mode}`,
+              variant: "warning",
+              icon: <CircleAlertIcon />,
+              title: failedStageReviewRearmPlan.bannerTitle,
+              description: failedStageReviewRearmPlan.bannerDescription,
+              actions: (
+                <>
+                  {canStartImplementation ? (
+                    <Button
+                      size="xs"
+                      variant="default"
+                      disabled={
+                        mutatingStageReviewId === failedStageReviewRearmPlan.record.reviewId
+                      }
+                      onClick={() => void handleRearmStageReview(failedStageReviewRearmPlan)}
+                    >
+                      {failedStageReviewRearmPlan.actionLabel}
+                    </Button>
+                  ) : null}
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onClick={() =>
+                      handleOpenImplementationThread(failedStageReviewRearmPlan.record.threadId)
+                    }
+                  >
+                    <T>Open thread</T>
+                  </Button>
+                </>
+              ),
+            },
+          ]
+        : [];
   const discussionBannerItems: readonly ComposerBannerStackItem[] = [
     ...(usageLimitsBanner ? [usageLimitsBanner] : []),
     ...archivedBannerItems,

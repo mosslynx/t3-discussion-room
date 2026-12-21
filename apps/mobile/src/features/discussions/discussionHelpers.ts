@@ -15,6 +15,7 @@ import {
   discussionTurnItems,
   discussionTurnSummary,
   discussionWorkLabel,
+  hasDiscussionReviewAfterFailedStageReview,
   isDiscussionPublicTurn,
   isDiscussionTurnRunning,
   isTypingLeadingDiscussionMention,
@@ -64,6 +65,7 @@ import {
   DISCUSSION_PASS,
   DISCUSSION_WORKFLOW,
   discussionAudienceOf,
+  indexDiscussionStageReviews,
   isDiscussionArchived,
   isRuntimeModeAbove,
   MessageId,
@@ -3034,12 +3036,17 @@ export interface VerifiedDiscussionImplementationSource {
   readonly runId: string;
   readonly title: string;
   readonly discussionEnded: boolean;
+  readonly discussionPaused?: boolean | undefined;
+  readonly discussionArchived?: boolean | undefined;
   readonly canReopen: boolean;
   readonly implementerLabel: string | null;
   readonly verifiedFromDetail: boolean;
   readonly stageReview?: DiscussionStageReviewRecord | null | undefined;
   readonly stageReviewProgress?: StageReviewReplyProgress | null | undefined;
   readonly stageReviewActiveThreadRefs?: ReadonlyArray<ScopedThreadRef> | undefined;
+  readonly hasBlockingStageReview?: boolean | undefined;
+  readonly stageReviewTurn?: number | undefined;
+  readonly stageReviewSupersededByManualReview?: boolean | undefined;
 }
 
 export function selectDiscussionSourceCandidates(input: {
@@ -3153,11 +3160,19 @@ export function verifyDiscussionImplementationSource(input: {
         : undefined) ||
       null;
 
+    const stageReviewIndex = indexDiscussionStageReviews(input.detail.steps);
+    const hasBlockingStageReview =
+      stageReviewIndex.active?.status === "armed" ||
+      stageReviewIndex.active?.status === "reviewing";
     const stageReview = resolveDiscussionStageReviewForThread(
       input.detail.steps,
       input.threadId,
       input.threadLatestRunId,
     );
+    const stageReviewSupersededByManualReview =
+      stageReview !== null && stageReview.status === "failed"
+        ? hasDiscussionReviewAfterFailedStageReview(input.detail.steps, input.threadId, stageReview)
+        : false;
     const stageReviewProgress =
       stageReview?.status === "reviewing" && stageReview.reviewTurn !== undefined
         ? resolveStageReviewReplyProgress(
@@ -3176,15 +3191,21 @@ export function verifyDiscussionImplementationSource(input: {
             stageReview.reviewId,
           )
         : [];
+    const stageReviewTurn = publicTurns.at(-1)?.turn ?? matchedLink.turn;
 
     return {
       environmentId: candidate.environmentId,
       runId: candidate.runId,
       title: publicTitle,
       discussionEnded: input.detail.run.endedAt !== null,
+      discussionPaused: input.detail.run.status === "paused",
+      discussionArchived: isDiscussionArchived(input.detail.run),
       canReopen: canReopenDiscussion(input.detail.discussion, input.detail.run),
       implementerLabel,
       verifiedFromDetail: true,
+      hasBlockingStageReview,
+      stageReviewTurn,
+      stageReviewSupersededByManualReview,
       ...(stageReview !== null ? { stageReview } : {}),
       ...(stageReviewProgress !== null ? { stageReviewProgress } : {}),
       ...(stageReviewActiveThreadRefs.length > 0 ? { stageReviewActiveThreadRefs } : {}),

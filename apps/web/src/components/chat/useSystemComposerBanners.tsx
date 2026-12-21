@@ -7,8 +7,11 @@ import {
   discussionTimeline,
   findDiscussionSourcesFromMessages,
   formatDiscussionStageReviewReason,
+  formatDiscussionStageReviewStage,
+  hasDiscussionReviewAfterFailedStageReview,
   resolveDiscussionPublicTitle,
   resolveDiscussionStageReviewForThread,
+  resolveDiscussionStageReviewRearmPlan,
   resolveStageReviewActiveStepThreadRefs,
   resolveStageReviewReplyProgress,
 } from "@t3tools/client-runtime/discussion";
@@ -22,6 +25,8 @@ import {
   EnvironmentId,
   ProjectId,
   ThreadId,
+  indexDiscussionStageReviews,
+  isDiscussionArchived,
   resolveDiscussionImplementationThreads,
   resolveDiscussionRoster,
   type ComposerContextRecord,
@@ -58,6 +63,7 @@ import { collectDiscussionPublicTurns } from "./discussion.logic";
 import {
   cancelDiscussionStageReview,
   readRememberedDiscussionImplementationSource,
+  rearmDiscussionStageReview,
   stageDiscussionAudience,
   stageDiscussionReviewAndOpen,
   useDiscussionWorkflowRunDetails,
@@ -250,8 +256,20 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
       ? serverEnvironment.updateDiscussion.permissionAtom(resolvedDiscussionBackLink.environmentId)
       : EMPTY_FALSE_ATOM,
   );
+  const canStartSourceImplementation = useAtomValue(
+    resolvedDiscussionBackLink !== null
+      ? serverEnvironment.startDiscussionImplementation.permissionAtom(
+          resolvedDiscussionBackLink.environmentId,
+        )
+      : EMPTY_FALSE_ATOM,
+  );
   const [stagingDiscussionReview, setStagingDiscussionReview] = useState(false);
   const [cancellingStageReview, setCancellingStageReview] = useState(false);
+  const [rearmingStageReview, setRearmingStageReview] = useState(false);
+  const sourceStageReviewIndex =
+    resolvedDiscussionBackLink?.detail !== null && resolvedDiscussionBackLink?.detail !== undefined
+      ? indexDiscussionStageReviews(resolvedDiscussionBackLink.detail.steps)
+      : null;
   const threadStageReview =
     resolvedDiscussionBackLink?.detail && discussionBackLink
       ? resolveDiscussionStageReviewForThread(
@@ -302,6 +320,37 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
     resolvedDiscussionBackLink?.detail !== null &&
     resolvedDiscussionBackLink?.detail !== undefined &&
     resolvedDiscussionBackLink.detail.run.endedAt !== null;
+  const discussionIsPaused =
+    resolvedDiscussionBackLink?.detail !== null &&
+    resolvedDiscussionBackLink?.detail !== undefined &&
+    resolvedDiscussionBackLink.detail.run.status === "paused";
+  const discussionIsArchived =
+    resolvedDiscussionBackLink?.detail !== null &&
+    resolvedDiscussionBackLink?.detail !== undefined &&
+    isDiscussionArchived(resolvedDiscussionBackLink.detail.run);
+  const sourceHasBlockingStageReview =
+    sourceStageReviewIndex?.active?.status === "armed" ||
+    sourceStageReviewIndex?.active?.status === "reviewing";
+  const sourceSupportsStageReview =
+    serverConfig?.environment.capabilities.discussionStageReview === true;
+  const sourceSupportsAutoRevise =
+    serverConfig?.environment.capabilities.discussionStageAutoRevise === true;
+  const stageReviewRearmPlan =
+    resolvedDiscussionBackLink?.detail && discussionBackLink
+      ? resolveDiscussionStageReviewRearmPlan({
+          record: threadStageReview,
+          steps: resolvedDiscussionBackLink.detail.steps,
+          isWorking: discussionBackLink.isWorking,
+          latestRunId: discussionBackLink.thread.latestRun?.runId,
+          discussionEnded: discussionIsEnded,
+          discussionPaused: discussionIsPaused,
+          discussionArchived: discussionIsArchived,
+          hasBlockingStageReview: sourceHasBlockingStageReview,
+          supportsStageReview: sourceSupportsStageReview,
+          supportsAutoRevise: sourceSupportsAutoRevise,
+          resolve: messages,
+        })
+      : null;
   const sourceDiscussionTitle = resolvedDiscussionBackLink
     ? resolvedDiscussionBackLink.detail !== null
       ? discussionDisplayTitle(
@@ -372,6 +421,41 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
     setCancellingStageReview(false);
   };
   const handleCancelStageReviewStable = useStableCallback(handleCancelStageReview);
+
+  const handleRearmStageReview = async () => {
+    if (
+      !resolvedDiscussionBackLink?.detail ||
+      !discussionBackLink ||
+      !stageReviewRearmPlan ||
+      rearmingStageReview
+    ) {
+      return;
+    }
+    const publicTurns = resolvedDiscussionBackLink.detail.discussion
+      ? collectDiscussionPublicTurns(
+          discussionTimeline(
+            resolvedDiscussionBackLink.detail.discussion,
+            resolvedDiscussionBackLink.detail.steps,
+          ),
+          resolveDiscussionRoster(
+            resolvedDiscussionBackLink.detail.discussion.participants,
+            resolvedDiscussionBackLink.detail.steps,
+          ).participants.length,
+        )
+      : [];
+    const targetTurn = publicTurns.at(-1)?.turn ?? resolvedDiscussionBackLink.link?.turn ?? 0;
+    setRearmingStageReview(true);
+    await rearmDiscussionStageReview({
+      environmentId: resolvedDiscussionBackLink.environmentId,
+      runId: resolvedDiscussionBackLink.runId,
+      threadId: discussionBackLink.thread.id,
+      threadShell: discussionBackLink.thread,
+      turn: targetTurn,
+      plan: stageReviewRearmPlan,
+    });
+    setRearmingStageReview(false);
+  };
+  const handleRearmStageReviewStable = useStableCallback(handleRearmStageReview);
 
   const handleReviewInDiscussion = async () => {
     if (!resolvedDiscussionBackLink || !discussionBackLink || stagingDiscussionReview) return;
@@ -619,8 +703,18 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
       const canReviewNow = !discussionIsEnded || canUpdateSourceDiscussion;
       const stageStatus = threadStageReview?.status ?? null;
       const latestRunId = discussionBackLink.thread.latestRun?.runId ?? null;
+      const stageReviewSupersededByManualReview =
+        threadStageReview !== null &&
+        stageStatus === "failed" &&
+        resolvedDiscussionBackLink.detail !== null &&
+        hasDiscussionReviewAfterFailedStageReview(
+          resolvedDiscussionBackLink.detail.steps,
+          discussionBackLink.thread.id,
+          threadStageReview,
+        );
       const showFailedStageReview =
         stageStatus === "failed" &&
+        !stageReviewSupersededByManualReview &&
         !discussionBackLink.isWorking &&
         (threadStageReview?.implementationRunId === undefined ||
           latestRunId === null ||
@@ -724,22 +818,40 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
           ),
         });
       } else if (threadStageReview && showFailedStageReview) {
+        const canRearmHere =
+          stageReviewRearmPlan !== null &&
+          canStartSourceImplementation &&
+          discussionBackLink.thread.archivedAt === null;
         items.push({
           id: `discussion-source:${resolvedDiscussionBackLink.environmentId}:${resolvedDiscussionBackLink.runId}:${discussionBackLink.thread.id}`,
           variant: "warning",
           group: "attention",
           icon: <AlertTriangleIcon />,
-          title: gt`Auto-review skipped · ${{ stage: threadStageReview.stage }}`,
+          title:
+            stageReviewRearmPlan?.bannerTitle ??
+            gt`Auto-review skipped · ${{
+              stage: formatDiscussionStageReviewStage(threadStageReview.stage, messages),
+            }}`,
           description:
             threadStageReview.reasonCode !== undefined || threadStageReview.reason !== undefined
               ? formatDiscussionStageReviewReason(threadStageReview, messages)
               : sourceDiscussionTitle,
           actions: (
             <>
-              {canReviewNow ? (
+              {canRearmHere ? (
                 <Button
                   size="xs"
                   variant="default"
+                  disabled={rearmingStageReview}
+                  onClick={() => void handleRearmStageReviewStable()}
+                >
+                  {stageReviewRearmPlan.actionLabel}
+                </Button>
+              ) : null}
+              {canReviewNow ? (
+                <Button
+                  size="xs"
+                  variant={canRearmHere ? "outline" : "default"}
                   disabled={stagingDiscussionReview || !canUpdateSourceDiscussion}
                   onClick={() => void handleReviewInDiscussionStable()}
                 >
@@ -756,7 +868,44 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
             </>
           ),
         });
+      } else if (
+        stageReviewRearmPlan?.mode === "working_unarmed" &&
+        canStartSourceImplementation &&
+        discussionBackLink.thread.archivedAt === null
+      ) {
+        items.push({
+          id: `discussion-source:${resolvedDiscussionBackLink.environmentId}:${resolvedDiscussionBackLink.runId}:${discussionBackLink.thread.id}:unarmed`,
+          variant: "warning",
+          group: "attention",
+          icon: <AlertTriangleIcon />,
+          title: stageReviewRearmPlan.bannerTitle,
+          description: stageReviewRearmPlan.bannerDescription,
+          actions: (
+            <>
+              <Button
+                size="xs"
+                variant="default"
+                disabled={rearmingStageReview}
+                onClick={() => void handleRearmStageReviewStable()}
+              >
+                {stageReviewRearmPlan.actionLabel}
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => void handleOpenSourceDiscussionStable()}
+              >
+                <T context="verb, opens the source discussion">Open</T>
+              </Button>
+            </>
+          ),
+        });
       } else {
+        const canRearmCompleted =
+          !discussionBackLink.isWorking &&
+          stageReviewRearmPlan?.mode === "completed_after_failure" &&
+          canStartSourceImplementation &&
+          discussionBackLink.thread.archivedAt === null;
         items.push({
           id: `discussion-source:${resolvedDiscussionBackLink.environmentId}:${resolvedDiscussionBackLink.runId}:${discussionBackLink.thread.id}`,
           variant: "default",
@@ -776,6 +925,16 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
                   onClick={() => void handleReviewInDiscussionStable()}
                 >
                   {discussionIsEnded ? <T>Reopen & review</T> : <T>Review in discussion</T>}
+                </Button>
+              ) : null}
+              {canRearmCompleted ? (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={rearmingStageReview}
+                  onClick={() => void handleRearmStageReviewStable()}
+                >
+                  {stageReviewRearmPlan.actionLabel}
                 </Button>
               ) : null}
               <Button

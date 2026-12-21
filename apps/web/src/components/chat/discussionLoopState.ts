@@ -4,6 +4,7 @@ import {
   resolveDiscussionLinkableImplementations,
   type DiscussionImplementationThreadShell,
   type DiscussionJumpTarget,
+  type DiscussionStageReviewRearmPlan,
   type ResolvedDiscussionLinkableImplementations,
 } from "@t3tools/client-runtime/discussion";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -20,6 +21,7 @@ import {
   EnvironmentId,
   ProjectId,
   ThreadId,
+  clampManagedRuntimeMode,
   resolveDiscussionImplementationThreads,
   type DiscussionImplementationInheritedFrom,
   type DiscussionStageReviewRequest,
@@ -37,7 +39,7 @@ import { useSyncExternalStore } from "react";
 
 import { useComposerDraftStore } from "../../composerDraftStore";
 import type { NewThreadHandler } from "../../hooks/useHandleNewThread";
-import { newMessageId, newThreadId } from "../../lib/utils";
+import { newMessageId, newThreadId, randomUUID } from "../../lib/utils";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { readThreadShell } from "../../state/entities";
 import { readEnvironmentScope } from "../../state/session";
@@ -757,6 +759,98 @@ export async function cancelDiscussionStageReview(input: {
       stackedThreadToast({
         type: "error",
         title: m(msg("Could not cancel stage review")),
+        description:
+          thrownErrorMessage(squashAtomCommandFailure(result), m) ?? m(msg("An error occurred.")),
+      }),
+    );
+  }
+  return false;
+}
+
+export async function rearmDiscussionStageReview(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly threadId: ThreadId;
+  readonly threadShell?: EnvironmentThreadShell | null | undefined;
+  readonly turn: number;
+  readonly plan: DiscussionStageReviewRearmPlan;
+  readonly onUpdated?: (() => void) | undefined;
+}): Promise<boolean> {
+  const m = await getMessages();
+  if (
+    !appAtomRegistry.get(
+      serverEnvironment.startDiscussionImplementation.permissionAtom(input.environmentId),
+    )
+  ) {
+    toastManager.add(
+      stackedThreadToast({
+        type: "error",
+        title: m(msg("Could not re-arm automatic stage review")),
+        description: m(msg("This connection cannot change threads or projects.")),
+      }),
+    );
+    return false;
+  }
+  const shell =
+    input.threadShell ??
+    readThreadShell(scopeThreadRef(input.environmentId, input.threadId)) ??
+    appAtomRegistry.get(
+      environmentThreadShells.quietThreadShellAtom(
+        scopeThreadRef(input.environmentId, input.threadId),
+      ),
+    );
+  if (!shell || shell.archivedAt !== null) {
+    toastManager.add(
+      stackedThreadToast({
+        type: "error",
+        title: m(msg("Could not re-arm automatic stage review")),
+        description: m(msg("Implementation thread is no longer available.")),
+      }),
+    );
+    return false;
+  }
+  const managedPolicy = appAtomRegistry.get(
+    serverEnvironment.configValueAtom(input.environmentId),
+  )?.managedPolicy;
+  const runtimeMode =
+    clampManagedRuntimeMode(managedPolicy, shell.runtimeMode) ?? shell.runtimeMode;
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    serverEnvironment.startDiscussionImplementation,
+    {
+      environmentId: input.environmentId,
+      input: {
+        idempotencyKey: randomUUID(),
+        runId: input.runId,
+        turn: input.turn,
+        titleSeed: shell.title.trim() || "Stage review",
+        text: input.plan.promptText,
+        modelSelection: shell.modelSelection,
+        runtimeMode,
+        workspace: shell.worktreePath === null ? "root" : "worktree",
+        inheritMemberMemory: false,
+        useSwarm: false,
+        continueThreadId: input.threadId,
+        stageReview: input.plan.request,
+      },
+    },
+    { reportFailure: false },
+  );
+  if (result._tag === "Success") {
+    appAtomRegistry.refresh(
+      serverEnvironment.workflowRun({
+        environmentId: input.environmentId,
+        input: { runId: input.runId },
+      }),
+    );
+    input.onUpdated?.();
+    return true;
+  }
+  if (!isAtomCommandInterrupted(result)) {
+    toastManager.add(
+      stackedThreadToast({
+        type: "error",
+        title: m(msg("Could not re-arm automatic stage review")),
         description:
           thrownErrorMessage(squashAtomCommandFailure(result), m) ?? m(msg("An error occurred.")),
       }),

@@ -21,20 +21,27 @@ import {
   discussionTurnSummary,
   discussionViewItems,
   formatDiscussionStageReviewReason,
+  formatDiscussionStageReviewStage,
+  hasDiscussionReviewAfterFailedStageReview,
   isDiscussionPublicTurn,
   isDiscussionTurnRunning,
   nextDiscussionMemberName,
   resolveDiscussionLinkableImplementations,
   resolveDiscussionMemberMemoryEligibility,
   resolveDiscussionPublicTitle,
+  resolveDiscussionStageReviewRearmPlan,
   resolveNewDiscussionProjects,
   resolveStageReviewReplyProgress,
   shouldShowDiscussionScrollToBottom,
   type DiscussionLinkableImplementation,
   type DiscussionMemberMemoryEligibility,
+  type DiscussionStageReviewRearmPlan,
 } from "@t3tools/client-runtime/discussion";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import type { EnvironmentThreadStructure } from "@t3tools/client-runtime/state/models";
+import {
+  threadRuntimeIsActive,
+  type EnvironmentThreadStructure,
+} from "@t3tools/client-runtime/state/models";
 import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
 import { threadErrorText, type ThreadSyncError } from "@t3tools/client-runtime/state/threads";
 import { discussionChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
@@ -201,6 +208,7 @@ import {
   cancelDiscussionStageReview,
   deleteAndUnlinkDiscussionImplementation,
   dispatchDiscussionImplementation,
+  rearmDiscussionStageReview,
   reopenAndStageDiscussionReview,
   resolveDiscussionStageReview,
   unlinkDiscussionImplementation,
@@ -1486,7 +1494,37 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     activeStageReview && stageReviewNeedsOverride(activeStageReview)
       ? gt`Accept anyway`
       : gt`Accept`;
-  const latestFailedStageReview = stageReviewIndex?.latestFailed ?? null;
+  const latestFailedStageReview =
+    stageReviewIndex?.latestFailed &&
+    data &&
+    !hasDiscussionReviewAfterFailedStageReview(
+      data.steps,
+      stageReviewIndex.latestFailed.threadId,
+      stageReviewIndex.latestFailed,
+    )
+      ? stageReviewIndex.latestFailed
+      : null;
+  const failedStageReviewThread = latestFailedStageReview
+    ? (implThreadsById.get(latestFailedStageReview.threadId) ?? null)
+    : null;
+  const failedStageReviewRearmPlan =
+    !activeStageReview && latestFailedStageReview && run && data
+      ? resolveDiscussionStageReviewRearmPlan({
+          record: latestFailedStageReview,
+          steps: data.steps,
+          isWorking: failedStageReviewThread
+            ? threadRuntimeIsActive(failedStageReviewThread.runtime)
+            : false,
+          latestRunId: failedStageReviewThread?.latestRun?.runId,
+          discussionEnded: ended,
+          discussionPaused: run.status === "paused",
+          discussionArchived: archived,
+          hasBlockingStageReview: false,
+          supportsStageReview: supportsDiscussionStageReview,
+          supportsAutoRevise: supportsDiscussionStageAutoRevise,
+          resolve: m,
+        })
+      : null;
   const stageReviewsByTurn =
     stageReviewIndex?.byTurn ?? new Map<number, ReadonlyArray<DiscussionStageReviewRecord>>();
   const [mutatingStageReview, setMutatingStageReview] = useState(false);
@@ -2636,6 +2674,39 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     setMutatingStageReview(false);
     if (!result.ok) {
       Dialog.alert(gt`Could not update stage review`, result.error);
+      return;
+    }
+    detail.refresh();
+  };
+
+  const handleRearmStageReview = async (plan: DiscussionStageReviewRearmPlan) => {
+    if (!run || mutatingStageReview) return;
+    const thread = implThreadsById.get(plan.record.threadId);
+    if (!thread || thread.archivedAt !== null) {
+      Dialog.alert(
+        gt`Could not re-arm automatic stage review`,
+        gt`Implementation thread is no longer available.`,
+      );
+      return;
+    }
+    const targetTurn =
+      publicTurns.at(-1)?.turn ??
+      resolvedImplementations.implementations.find(
+        (item) => item.link.threadId === plan.record.threadId,
+      )?.link.turn ??
+      0;
+    setMutatingStageReview(true);
+    const result = await rearmDiscussionStageReview({
+      environmentId,
+      runId: run.runId,
+      thread,
+      turn: targetTurn,
+      plan,
+      resolve: m,
+    });
+    setMutatingStageReview(false);
+    if (!result.ok) {
+      Dialog.alert(gt`Could not re-arm automatic stage review`, result.error);
       return;
     }
     detail.refresh();
@@ -4097,20 +4168,60 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
             ) : audience === null &&
               latestFailedStageReview &&
               !ended &&
+              !archived &&
               run?.status !== "paused" ? (
-              <View className="mx-3.5 mt-2 gap-1.5 rounded-2xl border border-warning-border bg-warning px-3.5 py-2.5">
-                <Text
-                  numberOfLines={1}
-                  className="font-t3-semibold text-xs text-warning-foreground"
-                >
-                  {gt`Auto-review skipped · ${{ stage: latestFailedStageReview.stage }}`}
-                </Text>
-                {latestFailedStageReview.reasonCode !== undefined ||
-                latestFailedStageReview.reason !== undefined ? (
-                  <Text className="text-2xs text-warning-foreground">
-                    {formatDiscussionStageReviewReason(latestFailedStageReview, m)}
+              <View className="mx-3.5 mt-2 gap-2 rounded-2xl border border-warning-border bg-warning px-3.5 py-2.5">
+                <View className="gap-1">
+                  <Text
+                    numberOfLines={1}
+                    className="font-t3-semibold text-xs text-warning-foreground"
+                  >
+                    {failedStageReviewRearmPlan?.bannerTitle ??
+                      gt`Auto-review skipped · ${{
+                        stage: formatDiscussionStageReviewStage(latestFailedStageReview.stage, m),
+                      }}`}
                   </Text>
-                ) : null}
+                  {failedStageReviewRearmPlan?.bannerDescription ||
+                  latestFailedStageReview.reasonCode !== undefined ||
+                  latestFailedStageReview.reason !== undefined ? (
+                    <Text className="text-2xs text-warning-foreground">
+                      {failedStageReviewRearmPlan?.bannerDescription ??
+                        formatDiscussionStageReviewReason(latestFailedStageReview, m)}
+                    </Text>
+                  ) : null}
+                </View>
+                <View className="flex-row flex-wrap items-center gap-1.5">
+                  {failedStageReviewRearmPlan &&
+                  canStartDiscussionImplementation &&
+                  failedStageReviewThread !== null &&
+                  failedStageReviewThread.archivedAt === null ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={mutatingStageReview}
+                      onPress={() => void handleRearmStageReview(failedStageReviewRearmPlan)}
+                      className="h-7 flex-row items-center justify-center rounded-full bg-primary px-3 active:opacity-75"
+                    >
+                      <Text className="font-t3-semibold text-2xs text-primary-foreground">
+                        {failedStageReviewRearmPlan.actionLabel}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() =>
+                      openImplementationThreadRoute(
+                        navigation,
+                        environmentId,
+                        latestFailedStageReview.threadId,
+                      )
+                    }
+                    className="h-7 flex-row items-center justify-center rounded-full border border-warning-border bg-card/70 px-3 active:opacity-75"
+                  >
+                    <Text className="font-t3-medium text-2xs text-foreground">
+                      {gt`Open thread`}
+                    </Text>
+                  </Pressable>
+                </View>
               </View>
             ) : null}
 

@@ -14,6 +14,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  RunId,
   SourceControlProviderKind,
   ThreadId,
   discussionImplStep,
@@ -21,6 +22,7 @@ import {
   discussionMessageStep,
   discussionProjectTag,
   discussionReplyStep,
+  discussionStageReviewStep,
   type DiscussionImplementationLink,
   type DiscussionInput,
   type DiscussionMessage,
@@ -98,6 +100,7 @@ import {
   formatDiscussionReplyToQuestion,
   formatDiscussionStageReviewStage,
   groupSidebarProjectEntries,
+  hasDiscussionReviewAfterFailedStageReview,
   independentTurnState,
   isDiscussionPublicTurn,
   isScratchDiscussionProject,
@@ -112,6 +115,7 @@ import {
   resolveDiscussionLinkableImplementations,
   resolveDiscussionMemberMemoryEligibility,
   resolveDiscussionReviewStagedState,
+  resolveDiscussionStageReviewRearmPlan,
   resolveDiscussionSummaryAttribution,
   resolveNewDiscussionProjects,
   searchSidebarDiscussions,
@@ -2119,5 +2123,160 @@ describe("client-runtime discussion logic", () => {
       resolve,
     });
     expect(cancelled.title).toBe("阶段审查");
+  });
+
+  it("derives stage review re-arm plans across failed, manual continuation, and manual review superseding", () => {
+    const resolve: M = (encodedMsg, options) => {
+      const english = mSource(encodedMsg, options);
+      return (english === "Stage review" ? "阶段审查" : english) as typeof english;
+    };
+    const implThreadId = ThreadId.make("t-impl");
+    const run9 = RunId.make("run-9");
+    const run10 = RunId.make("run-10");
+    const failedRecord = {
+      reviewId: "stage-review:r-failed",
+      rootReviewId: "stage-review:r-failed",
+      threadId: implThreadId,
+      implementationRunId: run9,
+      settledRunId: run9,
+      stage: "Stage review",
+      focus: "Check visual clarity",
+      followUps: 4 as const,
+      maxAutoRevisions: 2 as const,
+      autoRevisionCount: 0,
+      status: "failed" as const,
+      reasonCode: "implementation_failed" as const,
+      reason: 'Implementation ended with status "failed" before submitting a stage report.',
+      createdAt: "2026-12-21T03:52:58.000Z",
+      updatedAt: "2026-12-21T03:58:00.000Z",
+    };
+
+    const idleFailed = resolveDiscussionStageReviewRearmPlan({
+      record: failedRecord,
+      isWorking: false,
+      latestRunId: run9,
+      discussionEnded: false,
+      supportsStageReview: true,
+      supportsAutoRevise: true,
+      resolve,
+    });
+    expect(idleFailed).toMatchObject({
+      mode: "failed_idle",
+      bannerTone: "warning",
+      bannerTitle: "Auto-review skipped · 阶段审查",
+      actionLabel: "Continue & auto-review",
+      request: {
+        focus: "Check visual clarity",
+        followUps: 4,
+        maxAutoRevisions: 2,
+      },
+    });
+
+    const missingReport = resolveDiscussionStageReviewRearmPlan({
+      record: { ...failedRecord, reasonCode: "missing_stage_report", stage: "Stage 2" },
+      isWorking: false,
+      latestRunId: run9,
+      discussionEnded: false,
+      supportsStageReview: true,
+      supportsAutoRevise: false,
+      resolve,
+    });
+    expect(missingReport).toMatchObject({
+      mode: "failed_idle",
+      actionLabel: "Submit report & auto-review",
+      request: {
+        stage: "Stage 2",
+        focus: "Check visual clarity",
+        followUps: 4,
+      },
+    });
+    expect(missingReport?.request.maxAutoRevisions).toBeUndefined();
+
+    // User manually sent "继续" after 502 failure while run 10 is still running.
+    const workingManualContinue = resolveDiscussionStageReviewRearmPlan({
+      record: failedRecord,
+      isWorking: true,
+      latestRunId: run10,
+      discussionEnded: false,
+      supportsStageReview: true,
+      supportsAutoRevise: true,
+      resolve,
+    });
+    expect(workingManualContinue).toMatchObject({
+      mode: "working_unarmed",
+      bannerTone: "warning",
+      bannerTitle: "Auto-review not armed · 阶段审查",
+      actionLabel: "Re-arm auto-review",
+    });
+
+    // User manually continued and run 10 finished without re-arming.
+    const completedAfterFailure = resolveDiscussionStageReviewRearmPlan({
+      record: failedRecord,
+      isWorking: false,
+      latestRunId: run10,
+      discussionEnded: false,
+      supportsStageReview: true,
+      supportsAutoRevise: true,
+      resolve,
+    });
+    expect(completedAfterFailure).toMatchObject({
+      mode: "completed_after_failure",
+      bannerTone: "default",
+      actionLabel: "Submit report & auto-review",
+    });
+
+    // A manual review completed AFTER the failure supersedes it even when the wait step opened
+    // earlier in rowid order than the failed stage-review step.
+    const stepsWithManualReview = [
+      {
+        name: discussionMessageStep(27),
+        status: "completed" as const,
+        endedAt: "2026-12-21T04:25:00.000Z",
+        result: {
+          visibility: "public",
+          recipients: [0, 1],
+          automatic: true,
+          quotes: [],
+          question: "Please review latest changes",
+          models: [],
+          reviewTarget: { threadId: implThreadId },
+        },
+      },
+      {
+        name: discussionStageReviewStep(20),
+        status: "completed" as const,
+        endedAt: "2026-12-21T03:58:00.000Z",
+        result: failedRecord,
+      },
+    ];
+    expect(
+      hasDiscussionReviewAfterFailedStageReview(stepsWithManualReview, implThreadId, failedRecord),
+    ).toBe(true);
+    expect(
+      resolveDiscussionStageReviewRearmPlan({
+        record: failedRecord,
+        steps: stepsWithManualReview,
+        isWorking: false,
+        latestRunId: run10,
+        discussionEnded: false,
+        supportsStageReview: true,
+        supportsAutoRevise: true,
+        resolve,
+      }),
+    ).toBeNull();
+
+    // Ended, paused, archived, or blocking reviews suppress re-arming.
+    expect(
+      resolveDiscussionStageReviewRearmPlan({
+        record: failedRecord,
+        isWorking: false,
+        latestRunId: run9,
+        discussionEnded: false,
+        hasBlockingStageReview: true,
+        supportsStageReview: true,
+        supportsAutoRevise: true,
+        resolve,
+      }),
+    ).toBeNull();
   });
 });

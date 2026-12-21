@@ -3206,9 +3206,14 @@ describe("rounds timeline collapsible processes and jump resolution", () => {
       runId: "run-pasted",
       title: "Ship verified back-link",
       discussionEnded: true,
+      discussionPaused: false,
+      discussionArchived: false,
       canReopen: true,
       implementerLabel: "Codex",
       verifiedFromDetail: true,
+      hasBlockingStageReview: false,
+      stageReviewTurn: 1,
+      stageReviewSupersededByManualReview: false,
     });
 
     // In-flight remembered source stays visible while linking/refreshing, and disappears if settled unlinked.

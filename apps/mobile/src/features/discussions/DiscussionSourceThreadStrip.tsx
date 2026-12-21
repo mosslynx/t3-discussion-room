@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import {
   deriveDiscussionStageReviewDisplay,
   isDiscussionStageReviewActive,
+  resolveDiscussionStageReviewRearmPlan,
 } from "@t3tools/client-runtime/discussion";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/models";
@@ -19,11 +20,13 @@ import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import * as Dialog from "../../components/ui/Dialog";
 import { useBarOverlap } from "../../components/ui/useBarInset";
+import { environmentServerConfigsAtom, serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
 import { environmentThreadDetails } from "../../state/threads";
 import type { VerifiedDiscussionImplementationSource } from "./discussionHelpers";
 import {
   cancelDiscussionStageReview,
+  rearmDiscussionStageReview,
   reopenAndStageDiscussionReview,
 } from "./discussionImplementationActions";
 import { openSourceDiscussionRoute } from "./discussionState";
@@ -67,8 +70,16 @@ export function DiscussionSourceThreadStrip(props: DiscussionSourceThreadStripPr
   const barOverlap = useBarOverlap();
   const [staging, setStaging] = useState(false);
   const [cancellingStageReview, setCancellingStageReview] = useState(false);
+  const [rearmingStageReview, setRearmingStageReview] = useState(false);
 
   const canOperate = useEnvironmentScope(props.source.environmentId, AuthOrchestrationOperateScope);
+  const canStartImplementation = useAtomValue(
+    serverEnvironment.startDiscussionImplementation.permissionAtom(props.source.environmentId),
+  );
+  const serverConfig = useAtomValue(environmentServerConfigsAtom).get(props.source.environmentId);
+  const supportsStageReview = serverConfig?.environment.capabilities.discussionStageReview === true;
+  const supportsAutoRevise =
+    serverConfig?.environment.capabilities.discussionStageAutoRevise === true;
   const discussionEnded = props.source.discussionEnded;
   const canStageOrReopen = !discussionEnded || props.source.canReopen;
   const displayTitle = props.source.title.trim() || gt`Discussion`;
@@ -91,9 +102,27 @@ export function DiscussionSourceThreadStrip(props: DiscussionSourceThreadStripPr
       : EMPTY_ZERO_ATOM,
   );
   const latestRunId = props.thread.latestRun?.runId ?? null;
+  const rearmPlan =
+    !activeStageReview &&
+    props.source.stageReviewSupersededByManualReview !== true &&
+    props.thread.archivedAt === null
+      ? resolveDiscussionStageReviewRearmPlan({
+          record: props.source.stageReview,
+          isWorking: isRunning,
+          latestRunId,
+          discussionEnded,
+          discussionPaused: props.source.discussionPaused,
+          discussionArchived: props.source.discussionArchived,
+          hasBlockingStageReview: props.source.hasBlockingStageReview,
+          supportsStageReview,
+          supportsAutoRevise,
+          resolve: m,
+        })
+      : null;
   const failedStageReview =
     !activeStageReview &&
     !isRunning &&
+    props.source.stageReviewSupersededByManualReview !== true &&
     props.source.stageReview?.status === "failed" &&
     (props.source.stageReview.implementationRunId === undefined ||
       latestRunId === null ||
@@ -115,6 +144,10 @@ export function DiscussionSourceThreadStrip(props: DiscussionSourceThreadStripPr
         resolve: m,
       })
     : null;
+  const warningRearmPlan =
+    rearmPlan && (rearmPlan.mode === "failed_idle" || rearmPlan.mode === "working_unarmed")
+      ? rearmPlan
+      : null;
 
   const handleOpenDiscussion = () => {
     void Haptics.selectionAsync();
@@ -147,6 +180,24 @@ export function DiscussionSourceThreadStrip(props: DiscussionSourceThreadStripPr
     }
   };
 
+  const handleRearmStageReview = async () => {
+    if (!rearmPlan || rearmingStageReview) return;
+    void Haptics.selectionAsync();
+    setRearmingStageReview(true);
+    const result = await rearmDiscussionStageReview({
+      environmentId: props.source.environmentId,
+      runId: props.source.runId,
+      thread: props.thread,
+      turn: props.source.stageReviewTurn ?? 0,
+      plan: rearmPlan,
+      resolve: m,
+    });
+    setRearmingStageReview(false);
+    if (!result.ok) {
+      Dialog.alert(gt`Could not re-arm automatic stage review`, result.error);
+    }
+  };
+
   const handleReviewPress = async () => {
     if (staging) return;
     void Haptics.selectionAsync();
@@ -174,9 +225,13 @@ export function DiscussionSourceThreadStrip(props: DiscussionSourceThreadStripPr
     openSourceDiscussionRoute(navigation, props.source.environmentId, props.source.runId);
   };
 
-  const stripDisplay = activeStageReviewDisplay ?? failedStageReviewDisplay;
+  const isWarningStrip =
+    activeStageReviewDisplay?.tone === "warning" ||
+    failedStageReviewDisplay !== null ||
+    warningRearmPlan !== null;
   const stripSummaryText =
     activeStageReviewDisplay?.title ??
+    warningRearmPlan?.bannerTitle ??
     failedStageReviewDisplay?.description ??
     failedStageReviewDisplay?.title ??
     displayTitle;
@@ -185,9 +240,7 @@ export function DiscussionSourceThreadStrip(props: DiscussionSourceThreadStripPr
     <View
       style={barOverlap > 0 ? { marginTop: barOverlap } : undefined}
       className={`min-h-8 flex-row items-center justify-between gap-2 border-b px-3.5 py-1 ${
-        stripDisplay?.tone === "warning"
-          ? "border-warning-border bg-warning/60"
-          : "border-border-subtle bg-subtle/40"
+        isWarningStrip ? "border-warning-border bg-warning/60" : "border-border-subtle bg-subtle/40"
       }`}
     >
       <Pressable
@@ -198,20 +251,14 @@ export function DiscussionSourceThreadStrip(props: DiscussionSourceThreadStripPr
         className="min-w-0 flex-1 flex-row items-center gap-1.5 active:opacity-70"
       >
         <SymbolView
-          name={
-            stripDisplay?.tone === "warning"
-              ? "exclamationmark.triangle"
-              : "bubble.left.and.bubble.right"
-          }
+          name={isWarningStrip ? "exclamationmark.triangle" : "bubble.left.and.bubble.right"}
           size={13}
-          tintColorClassName={
-            stripDisplay?.tone === "warning" ? "accent-warning-foreground" : "accent-primary"
-          }
+          tintColorClassName={isWarningStrip ? "accent-warning-foreground" : "accent-primary"}
         />
         <Text
-          numberOfLines={failedStageReviewDisplay ? 2 : 1}
+          numberOfLines={failedStageReviewDisplay || warningRearmPlan ? 2 : 1}
           className={`min-w-0 shrink font-t3-medium text-xs ${
-            stripDisplay?.tone === "warning" ? "text-warning-foreground" : "text-foreground"
+            isWarningStrip ? "text-warning-foreground" : "text-foreground"
           }`}
         >
           {stripSummaryText}
@@ -248,6 +295,23 @@ export function DiscussionSourceThreadStrip(props: DiscussionSourceThreadStripPr
             </Pressable>
           ) : null}
         </View>
+      ) : warningRearmPlan && canStartImplementation ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={warningRearmPlan.actionLabel}
+          disabled={rearmingStageReview}
+          hitSlop={6}
+          onPress={() => void handleRearmStageReview()}
+          className="h-6 shrink-0 flex-row items-center justify-center rounded-full bg-primary px-2.5 py-0 active:opacity-75"
+        >
+          {rearmingStageReview ? (
+            <AppActivityIndicator colorClassName="accent-primary-foreground" />
+          ) : (
+            <Text className="font-t3-semibold text-2xs leading-none text-primary-foreground">
+              {warningRearmPlan.actionLabel}
+            </Text>
+          )}
+        </Pressable>
       ) : canOperate && canStageOrReopen ? (
         <Pressable
           accessibilityRole="button"

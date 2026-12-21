@@ -1,4 +1,6 @@
+import type { DiscussionStageReviewRearmPlan } from "@t3tools/client-runtime/discussion";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   isAtomCommandInterrupted,
   runAtomCommand,
@@ -6,6 +8,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import {
   AuthOrchestrationOperateScope,
+  clampManagedRuntimeMode,
   type DiscussionImplementationInheritedFrom,
   type EnvironmentId,
   type ThreadId,
@@ -408,6 +411,64 @@ export async function cancelDiscussionStageReview(input: {
     error:
       thrownErrorMessage(squashAtomCommandFailure(result), input.resolve) ??
       input.resolve(msg("Could not cancel stage review.")),
+  };
+}
+
+export async function rearmDiscussionStageReview(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly thread: EnvironmentThreadShell;
+  readonly turn: number;
+  readonly plan: DiscussionStageReviewRearmPlan;
+  readonly resolve: M;
+}): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: string }> {
+  if (input.thread.archivedAt !== null) {
+    return {
+      ok: false,
+      error: input.resolve(msg("Implementation thread is no longer available.")),
+    };
+  }
+  const managedPolicy = appAtomRegistry
+    .get(environmentServerConfigsAtom)
+    .get(input.environmentId)?.managedPolicy;
+  const runtimeMode =
+    clampManagedRuntimeMode(managedPolicy, input.thread.runtimeMode) ?? input.thread.runtimeMode;
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    serverEnvironment.startDiscussionImplementation,
+    {
+      environmentId: input.environmentId,
+      input: {
+        idempotencyKey: uuidv4(),
+        runId: input.runId,
+        turn: input.turn,
+        titleSeed: input.thread.title.trim() || "Stage review",
+        text: input.plan.promptText,
+        modelSelection: input.thread.modelSelection,
+        runtimeMode,
+        workspace: input.thread.worktreePath === null ? "root" : "worktree",
+        inheritMemberMemory: false,
+        useSwarm: false,
+        continueThreadId: input.thread.id,
+        stageReview: input.plan.request,
+      },
+    },
+    { label: "discussion rearm stage review", reportFailure: false },
+  );
+  if (result._tag === "Success") {
+    appAtomRegistry.refresh(
+      serverEnvironment.workflowRun({
+        environmentId: input.environmentId,
+        input: { runId: input.runId },
+      }),
+    );
+    return { ok: true };
+  }
+  return {
+    ok: false,
+    error:
+      thrownErrorMessage(squashAtomCommandFailure(result), input.resolve) ??
+      input.resolve(msg("Could not re-arm automatic stage review")),
   };
 }
 

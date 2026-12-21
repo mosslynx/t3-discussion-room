@@ -11,10 +11,12 @@ import {
   DISCUSSION_WORKFLOW,
   DiscussionMessage,
   DiscussionRoundSummary,
+  DiscussionStageReviewRecord,
   EnvironmentId,
   MAX_DISCUSSION_FOLLOW_UPS,
   MIN_DISCUSSION_FOLLOW_UPS,
   ProjectId,
+  RunId,
   ThreadId,
   discussionAudienceOf,
   discussionMessageStep,
@@ -47,7 +49,6 @@ import {
   type DiscussionStageReviewIndex,
   type DiscussionStageReviewMaxAutoRevisions,
   type DiscussionStageReviewReasonCode,
-  type DiscussionStageReviewRecord,
   type DiscussionStageReviewRequest,
   type DiscussionStageReviewResolution,
   type DiscussionStageReviewStatus,
@@ -5683,7 +5684,10 @@ export interface DiscussionImplementationThreadShell {
   readonly settledOverride: "settled" | "active" | null;
   readonly settledAt: string | null;
   readonly runtime: ThreadStructureRuntime | null;
-  readonly latestRun?: Pick<ThreadRunSummary, "status"> | null | undefined;
+  readonly latestRun?:
+    | (Pick<ThreadRunSummary, "status"> & { readonly runId?: RunId | undefined })
+    | null
+    | undefined;
   readonly hasPendingApprovals?: boolean | undefined;
   readonly hasPendingUserInput?: boolean | undefined;
 }
@@ -5970,7 +5974,6 @@ export {
   type DiscussionStageReviewIndex,
   type DiscussionStageReviewMaxAutoRevisions,
   type DiscussionStageReviewReasonCode,
-  type DiscussionStageReviewRecord,
   type DiscussionStageReviewRequest,
   type DiscussionStageReviewResolution,
   type DiscussionStageReviewStatus,
@@ -6728,5 +6731,187 @@ export function deriveDiscussionStageReviewDisplay(input: {
     isAutoReviseChain,
     isDispatchingAutoRevision: false,
     stopActionLabel: resolve(msg("End handoff")),
+  };
+}
+
+export type { DiscussionStageReviewRecord };
+
+const decodeStageReviewRecordOption = Schema.decodeUnknownOption(DiscussionStageReviewRecord);
+
+const STAGE_REVIEW_REARM_WHILE_RUNNING_PROMPT =
+  "Once the current continuation finishes, confirm the requested changes and checks are complete and submit your structured stage report via t3_submit_output.";
+const STAGE_REVIEW_REARM_MISSING_REPORT_PROMPT =
+  "Submit your structured stage report via t3_submit_output for the completed changes on this branch.";
+const STAGE_REVIEW_REARM_CONTINUE_PROMPT =
+  "Continue the interrupted implementation from where it stopped, finish the remaining work and checks, and submit your structured stage report via t3_submit_output.";
+const STAGE_REVIEW_REARM_FALLBACK_PROMPT =
+  "Confirm the implementation and checks are complete and submit your structured stage report via t3_submit_output.";
+
+export function hasDiscussionReviewAfterFailedStageReview(
+  steps: ReadonlyArray<Pick<WorkflowStep, "name" | "status" | "result" | "endedAt">>,
+  threadId: ThreadId,
+  failedReview: Pick<DiscussionStageReviewRecord, "reviewId" | "status" | "updatedAt">,
+): boolean {
+  if (failedReview.status !== "failed") return false;
+  let failedStepIndex = -1;
+  for (let index = steps.length - 1; index >= 0; index -= 1) {
+    const step = steps[index]!;
+    if (!step.name.startsWith("stage-review-")) continue;
+    const decoded =
+      step.result !== undefined && step.result !== null
+        ? Option.getOrNull(decodeStageReviewRecordOption(step.result))
+        : null;
+    if (decoded?.reviewId === failedReview.reviewId && decoded.status === "failed") {
+      failedStepIndex = index;
+      break;
+    }
+  }
+  const failedAtMs = Date.parse(failedReview.updatedAt);
+  for (let index = 0; index < steps.length; index += 1) {
+    const step = steps[index]!;
+    if (!step.name.startsWith("message-") || step.status !== "completed") continue;
+    // Wait steps keep the rowid from when the wait opened, so compare endedAt against
+    // failedReview.updatedAt when timestamps are available; fall back to step order otherwise.
+    const endedAtMs = step.endedAt ? Date.parse(step.endedAt) : Number.NaN;
+    if (Number.isFinite(failedAtMs) && Number.isFinite(endedAtMs)) {
+      if (endedAtMs < failedAtMs) continue;
+    } else if (failedStepIndex < 0 || index <= failedStepIndex) {
+      continue;
+    }
+    const decoded =
+      step.result !== undefined && step.result !== null
+        ? Option.getOrNull(decodeStageReviewDiscussionMessage(step.result))
+        : null;
+    if (decoded?.reviewTarget?.threadId === threadId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export type DiscussionStageReviewRearmMode =
+  | "failed_idle"
+  | "working_unarmed"
+  | "completed_after_failure";
+
+export interface DiscussionStageReviewRearmPlan {
+  readonly mode: DiscussionStageReviewRearmMode;
+  readonly record: DiscussionStageReviewRecord;
+  readonly request: DiscussionStageReviewRequest;
+  readonly promptText: string;
+  readonly bannerTone: "warning" | "default";
+  readonly bannerTitle: string;
+  readonly bannerDescription: string;
+  readonly actionLabel: string;
+}
+
+export function resolveDiscussionStageReviewRearmPlan(input: {
+  readonly record: DiscussionStageReviewRecord | null | undefined;
+  readonly steps?:
+    | ReadonlyArray<Pick<WorkflowStep, "name" | "status" | "result" | "endedAt">>
+    | undefined;
+  readonly isWorking: boolean;
+  readonly latestRunId?: RunId | null | undefined;
+  readonly discussionEnded: boolean;
+  readonly discussionPaused?: boolean | undefined;
+  readonly discussionArchived?: boolean | undefined;
+  readonly hasBlockingStageReview?: boolean | undefined;
+  readonly supportsStageReview: boolean;
+  readonly supportsAutoRevise: boolean;
+  readonly resolve?: M | undefined;
+}): DiscussionStageReviewRearmPlan | null {
+  const { record } = input;
+  if (
+    !record ||
+    record.status !== "failed" ||
+    input.discussionEnded ||
+    input.discussionPaused === true ||
+    input.discussionArchived === true ||
+    input.hasBlockingStageReview === true ||
+    !input.supportsStageReview
+  ) {
+    return null;
+  }
+  if (
+    input.steps !== undefined &&
+    hasDiscussionReviewAfterFailedStageReview(input.steps, record.threadId, record)
+  ) {
+    return null;
+  }
+
+  const resolve = input.resolve ?? mSource;
+  const stage = formatDiscussionStageReviewStage(record.stage, resolve);
+  const followUps: DiscussionStageReviewFollowUps =
+    record.followUps === 0 || record.followUps === 2 || record.followUps === 4
+      ? record.followUps
+      : DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS;
+  const request: DiscussionStageReviewRequest = {
+    ...(!isDefaultDiscussionStageReviewStage(record.stage) ? { stage: record.stage.trim() } : {}),
+    ...(record.focus !== undefined ? { focus: record.focus } : {}),
+    followUps,
+    ...(record.maxAutoRevisions !== undefined &&
+    record.maxAutoRevisions > 0 &&
+    input.supportsAutoRevise
+      ? { maxAutoRevisions: record.maxAutoRevisions }
+      : {}),
+  };
+
+  if (input.isWorking) {
+    return {
+      mode: "working_unarmed",
+      record,
+      request,
+      promptText: STAGE_REVIEW_REARM_WHILE_RUNNING_PROMPT,
+      bannerTone: "warning",
+      bannerTitle: resolve(msg`Auto-review not armed · ${{ stage }}`),
+      bannerDescription: resolve(
+        msg(
+          "Previous auto-review stopped; this continuation will not auto-review unless re-armed.",
+        ),
+      ),
+      actionLabel: resolve(msg("Re-arm auto-review")),
+    };
+  }
+
+  const isOnFailedRun =
+    input.latestRunId == null ||
+    record.implementationRunId === undefined ||
+    input.latestRunId === record.implementationRunId ||
+    (record.settledRunId !== undefined && input.latestRunId === record.settledRunId);
+
+  if (isOnFailedRun) {
+    const isMissingReport = record.reasonCode === "missing_stage_report";
+    const isInterruptedOrFailed =
+      record.reasonCode === "implementation_failed" ||
+      record.reasonCode === "implementation_stopped";
+    return {
+      mode: "failed_idle",
+      record,
+      request,
+      promptText: isMissingReport
+        ? STAGE_REVIEW_REARM_MISSING_REPORT_PROMPT
+        : isInterruptedOrFailed
+          ? STAGE_REVIEW_REARM_CONTINUE_PROMPT
+          : STAGE_REVIEW_REARM_FALLBACK_PROMPT,
+      bannerTone: "warning",
+      bannerTitle: resolve(msg`Auto-review skipped · ${{ stage }}`),
+      bannerDescription: formatDiscussionStageReviewReason(record, resolve),
+      actionLabel: isMissingReport
+        ? resolve(msg("Submit report & auto-review"))
+        : isInterruptedOrFailed
+          ? resolve(msg("Continue & auto-review"))
+          : resolve(msg("Re-arm auto-review")),
+    };
+  }
+
+  return {
+    mode: "completed_after_failure",
+    record,
+    request,
+    promptText: STAGE_REVIEW_REARM_MISSING_REPORT_PROMPT,
+    bannerTone: "default",
+    bannerTitle: resolve(msg`Auto-review skipped · ${{ stage }}`),
+    bannerDescription: formatDiscussionStageReviewReason(record, resolve),
+    actionLabel: resolve(msg("Submit report & auto-review")),
   };
 }
