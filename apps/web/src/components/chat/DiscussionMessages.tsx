@@ -23,10 +23,15 @@ import {
 import {
   appendMissingStageVerdictBlockers,
   deriveDiscussionStageReviewDisplay,
+  formatDiscussionDeliveryBadge,
+  formatDiscussionDeliveryTooltip,
   formatDiscussionStageReviewReason,
   formatDiscussionStageReviewSkippedScreenshots,
   formatDiscussionScreenshotImport,
   isDefaultDiscussionStageReviewStage,
+  resolveDiscussionMemberDelivery,
+  resolveDiscussionMissingReplyReason,
+  resolveDiscussionTurnDeliveries,
   stageReviewAcceptance,
   stageReviewNeedsOverride,
 } from "@t3tools/client-runtime/discussion";
@@ -1295,6 +1300,7 @@ export function DiscussionMessages({
   const latestTurnInView = viewTimeline.at(-1)?.turn ?? -1;
   const latestAllTurn = allTimeline.at(-1)?.turn ?? -1;
   const stepByName = new Map(data.steps.map((step) => [step.name, step]));
+  const deliveriesByTurn = resolveDiscussionTurnDeliveries(data.steps);
   const runningScopes = discussionRunningScopes(
     allTimeline,
     members.length,
@@ -2517,6 +2523,27 @@ export function DiscussionMessages({
                                 <T context="removed discussion member badge">Removed</T>
                               </span>
                             ) : null}
+                            {(() => {
+                              const delivery = resolveDiscussionMemberDelivery(
+                                deliveriesByTurn.get(turn),
+                                pass,
+                                member,
+                              );
+                              const badge = formatDiscussionDeliveryBadge(delivery, m);
+                              if (!badge) return null;
+                              const tooltip = formatDiscussionDeliveryTooltip(delivery, m);
+                              return (
+                                <SharedTooltipTrigger
+                                  render={
+                                    <span className="rounded bg-muted/70 px-1.5 py-0.5 text-3xs font-normal text-muted-foreground" />
+                                  }
+                                  label={tooltip ?? ""}
+                                  disabled={!tooltip}
+                                >
+                                  {badge}
+                                </SharedTooltipTrigger>
+                              );
+                            })()}
                             <span className="text-xs wrap-anywhere text-muted-foreground">
                               {modelName}
                             </span>
@@ -2583,18 +2610,50 @@ export function DiscussionMessages({
                               memberName={author.name}
                             />
                           ) : null;
+                        const turnDelivery = deliveriesByTurn.get(turn);
+                        const memberDelivery = resolveDiscussionMemberDelivery(
+                          turnDelivery,
+                          pass,
+                          member,
+                        );
+                        const turnFinished =
+                          data.run.endedAt !== null ||
+                          turn < latestAllTurn ||
+                          (data.run.status === "waiting" &&
+                            data.run.detail === discussionMessageStep(turn + 1));
+                        const stoppedStep =
+                          step?.status === "failed" &&
+                          (step.detail?.includes("interrupted") ||
+                            step.detail === "Discussion turn stopped.");
+                        const failureDetail =
+                          step?.status === "failed"
+                            ? stoppedStep
+                              ? null
+                              : (step.detail ?? gt`Failed`)
+                            : !step
+                              ? resolveDiscussionMissingReplyReason({
+                                  memberDelivery,
+                                  turnStopReason: turnDelivery?.stopReason,
+                                  runEnded: data.run.endedAt !== null,
+                                  runDetail: data.run.detail,
+                                })
+                              : null;
                         const statusFallback = (
-                          <p className="text-sm text-muted-foreground">
-                            {step?.status === "failed"
-                              ? step.detail?.includes("interrupted") ||
-                                step.detail === "Discussion turn stopped."
-                                ? gt`Stopped`
-                                : (step.detail ?? gt`Failed`)
-                              : step?.status === "completed" || data.run.endedAt !== null
-                                ? gt`No reply`
-                                : step?.status === "running"
-                                  ? gt`Replying…`
-                                  : gt`Waiting for reply…`}
+                          <p
+                            className={cn(
+                              "text-sm",
+                              failureDetail ? "text-destructive" : "text-muted-foreground",
+                            )}
+                          >
+                            {stoppedStep
+                              ? gt`Stopped`
+                              : failureDetail !== null
+                                ? failureDetail
+                                : step?.status === "completed" || turnFinished
+                                  ? gt`No reply`
+                                  : step?.status === "running"
+                                    ? gt`Replying…`
+                                    : gt`Waiting for reply…`}
                           </p>
                         );
                         return isCompare ? (

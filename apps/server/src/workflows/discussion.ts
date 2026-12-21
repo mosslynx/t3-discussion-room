@@ -2,6 +2,7 @@ import {
   DISCUSSION_FOLLOW_UPS,
   DISCUSSION_PASS,
   discussionAudienceOf,
+  discussionDeliveryStep,
   discussionScope,
   DISCUSSION_WORKFLOW,
   DiscussionInput,
@@ -12,11 +13,16 @@ import {
   discussionProjectTag,
   discussionReplyStep,
   discussionReviewStep,
+  DiscussionRoundSummary,
   discussionSummaryStep,
   DiscussionSummaryModel,
+  DiscussionTurnDelivery,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+  resolveDiscussionMemberDelivery,
   resolveDiscussionReviewSnapshot,
   resolveDiscussionStageReviews,
+  type ChatFileAttachment,
+  type DiscussionDeliveryMemberRecord,
   type DiscussionReviewSnapshot,
   type RuntimeMode,
 } from "@t3tools/contracts";
@@ -25,6 +31,17 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Activity } from "effect/workflow";
+import {
+  buildBudgetedDiscussionCatchUpPrompt,
+  DiscussionRoundSummarySnapshotSchema,
+  estimateFinalProviderInputChars,
+  FrozenHistoryAttachmentWriteResultSchema,
+  renderFrozenDiscussionHistoryMarkdown,
+  writeFrozenDiscussionHistoryAttachment,
+  type DiscussionHistoryRecord,
+  type DiscussionRoundSummarySnapshot,
+} from "./discussionHistoryBudget.ts";
+import { ServerConfig } from "../config.ts";
 import {
   buildDiscussionReviewMemberPrefix,
   formatDiscussionReviewHistoryMarker,
@@ -197,6 +214,39 @@ export const discussion = workflow(
 
 const isMaterials = Schema.is(DiscussionMaterials);
 const decodeMessage = Schema.decodeOption(Schema.fromJsonString(DiscussionMessage));
+const decodeRoundSummary = Schema.decodeUnknownOption(DiscussionRoundSummary);
+
+function summarySnapshotFromStep(
+  turn: number,
+  scope: string,
+  value: unknown,
+  reviewThreadId?: string,
+): DiscussionRoundSummarySnapshot | null {
+  const decoded = decodeRoundSummary(value);
+  if (Option.isNone(decoded)) return null;
+  const summary = decoded.value;
+  const markdown =
+    summary.markdown?.trim() ||
+    [
+      summary.headline,
+      ...summary.conclusions.map((point) => `- ${point.text}`),
+      ...summary.decisions.map((decision) => `- Decision: ${decision}`),
+    ]
+      .filter(Boolean)
+      .join("\n");
+  if (!markdown) return null;
+  const blockers = summary.stageVerdict?.blockers;
+  const stageVerdictDecision = summary.stageVerdict?.decision;
+  return {
+    scope,
+    turn,
+    headline: summary.headline,
+    markdown,
+    ...(blockers && blockers.length > 0 ? { blockers } : {}),
+    ...(stageVerdictDecision !== undefined ? { stageVerdictDecision } : {}),
+    ...(reviewThreadId !== undefined ? { reviewThreadId } : {}),
+  };
+}
 
 interface Spoken {
   readonly author: string;
@@ -204,6 +254,12 @@ interface Spoken {
   readonly member?: number;
   readonly quotes?: ReadonlyArray<Spoken>;
 }
+
+function serializeSpokenEntries(entries: ReadonlyArray<Spoken>): string {
+  return JSON.stringify(entries);
+}
+
+const decodeTurnDeliveryOption = Schema.decodeUnknownOption(DiscussionTurnDelivery);
 
 interface DiscussionBranch {
   readonly thread: AgentThread;
@@ -214,6 +270,7 @@ interface DiscussionBranch {
 interface IndependentReply {
   readonly thread: AgentThread;
   readonly replyName: string;
+  readonly turn: number;
   readonly publicCursor: number;
   readonly at: number;
   readonly question: Spoken;
@@ -327,7 +384,15 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
   );
   // Rebuilt from journaled turns on replay. A private thread never serves public or independent turns.
   const threads = new Map<string, DiscussionBranch>();
-  const history: { scope: string; entry: Spoken }[] = [];
+  const history: DiscussionHistoryRecord[] = [];
+  const turnMeta = new Map<
+    number,
+    {
+      readonly scope: string;
+      readonly visibility: DiscussionMessage["visibility"];
+      readonly reviewThreadId?: string | undefined;
+    }
+  >();
   const independent = new Set<string>();
   const independentReplies = initialMembers.map(() => new Array<IndependentReply>());
   const published = new Set<string>();
@@ -361,6 +426,11 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
     const turnRuntimeMode = message.runtimeMode ?? defaultRuntimeMode ?? "approval-required";
     const audience = discussionAudienceOf(message, turnMembers.length);
     const scope = discussionScope(message, turnMembers.length);
+    turnMeta.set(turn, {
+      scope,
+      visibility,
+      ...(message.reviewTarget ? { reviewThreadId: message.reviewTarget.threadId } : {}),
+    });
     const isolated = visibility === "independent";
     const selections = [...new Set([...quotes, ...(message.shares ?? [])])].filter((id) =>
       sources.has(id),
@@ -389,7 +459,17 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
       [source, ...post.quotes].flatMap((record) => resources.get(record) ?? []),
     );
     if (postMaterials) resources.set(post, postMaterials);
-    if (!isolated) history.push({ scope, entry: post });
+    if (!isolated) {
+      history.push({
+        scope,
+        turn,
+        kind:
+          message.reviewTarget?.stageReviewId !== undefined
+            ? "stage_review_trigger"
+            : "user_question",
+        entry: post,
+      });
+    }
     let speakers = message.recipients.filter((member) => turnMembers[member] !== undefined);
     const turnPreviousReviewOid =
       isolated || message.reviewTarget === undefined
@@ -527,6 +607,37 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
           // Automated stage reviews must fail closed rather than collecting blind reviews without
           // the frozen snapshot or untrusted report when the implementation thread became unavailable.
           speakers = [];
+          if (turn >= replayUntil) {
+            yield* Activity.make({
+              name: `discussion/review-unavailable/${turn}`,
+              success: Schema.Void,
+              execute: Effect.gen(function* () {
+                const stepName = discussionDeliveryStep(turn);
+                const unavailableSnapshot = {
+                  turn,
+                  members: {},
+                  stopReason: "Stage review snapshot was unavailable; no replies were requested.",
+                };
+                if (run.store.upsertDiscussionDelivery) {
+                  yield* run.store.upsertDiscussionDelivery(
+                    run.runId,
+                    stepName,
+                    unavailableSnapshot,
+                  );
+                } else {
+                  yield* run.store.stepStarted(run.runId, stepName, "step", "replace");
+                  yield* run.store.stepResult(
+                    run.runId,
+                    stepName,
+                    unavailableSnapshot,
+                    undefined,
+                    true,
+                  );
+                  yield* run.store.stepEnded(run.runId, stepName, "completed", null);
+                }
+              }),
+            });
+          }
         }
       }
     }
@@ -551,6 +662,9 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
     const summaryReplies: DiscussionSummaryReply[] = [];
     const completedReviewers = new Set<number>();
     const failures = new Map<number, string>();
+    const turnDeliveryMembers: Record<string, DiscussionDeliveryMemberRecord> = {};
+    const turnDeliveryPasses: Record<string, DiscussionDeliveryMemberRecord> = {};
+    let hasSpecialDelivery = false;
     for (let pass = 0; !message.shareOnly && speakers.length; pass++) {
       const plans = speakers.map((member) => {
         const key = `${branchScope}/${member}`;
@@ -586,11 +700,11 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
             )
           : undefined;
         const name = discussionReplyStep(turn, pass, member);
-        const build = (forked: boolean) => {
+        const buildDetailed = (forked: boolean) => {
           const known = new Set(forked || current ? inherited : []);
           if (forked && fromAnswer) known.add(fromAnswer.entry);
           const cursor = forked ? (trunk?.seen ?? fromAnswer?.publicCursor ?? 0) : 0;
-          const delta: Spoken[] = [];
+          const deltaRecords: DiscussionHistoryRecord[] = [];
           // A share-only post to this branch can predate the public cursor it inherits.
           const start = isolated
             ? message.includeHistory
@@ -601,16 +715,21 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
           for (let i = start; i < history.length; i++) {
             while (next < privateReplies.length && privateReplies[next]!.at <= i) {
               const reply = privateReplies[next++]!;
-              if (!known.has(reply.entry) && !shared?.has(reply.entry))
-                delta.push(reply.question, reply.entry);
+              if (!known.has(reply.entry) && !shared?.has(reply.entry)) {
+                deltaRecords.push(
+                  { scope, turn: reply.turn, kind: "user_question", entry: reply.question },
+                  { scope, turn: reply.turn, kind: "reply", entry: reply.entry },
+                );
+              }
             }
             const item = history[i]!;
             if (item.scope === "public") {
               if (i < cursor || (forked && trunk && item.entry.member === member)) continue;
             } else if (isolated || item.scope !== scope) continue;
             if (!isolated && item.scope === scope && item.entry.member === member) continue;
-            delta.push(item.entry);
+            deltaRecords.push(item);
           }
+          const delta = deltaRecords.map((record) => record.entry);
           const reviewPrefix =
             pass === 0 && preparedReview !== null
               ? buildDiscussionReviewMemberPrefix(preparedReview, member)
@@ -655,7 +774,16 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
           const inputMaterials = combineMaterials(
             entries.flatMap((record) => resources.get(record) ?? []),
           );
-          return { brief, ...(inputMaterials ? { materials: inputMaterials } : {}) };
+          return {
+            brief,
+            ...(inputMaterials ? { materials: inputMaterials } : {}),
+            deltaRecords,
+            reviewPrefix,
+          };
+        };
+        const build = (forked: boolean) => {
+          const { brief, materials: builtMaterials } = buildDetailed(forked);
+          return { brief, ...(builtMaterials ? { materials: builtMaterials } : {}) };
         };
         return {
           key,
@@ -663,51 +791,482 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
           name,
           member,
           build,
+          buildDetailed,
           inherited,
           fromAnswer,
           privateReplies,
           ...(forkFrom ? { forkFrom, forkFallback: () => build(false) } : {}),
         };
       });
-      const prompts = turn >= replayUntil ? plans.map((plan) => plan.build(!!plan.forkFrom)) : [];
-      for (const { brief, materials: inputMaterials } of prompts) {
-        if (brief.length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS)
-          return yield* stop(
-            "The discussion exceeds the input limit. No message in this round was sent.",
-          );
-        if (inputMaterials) {
-          const limit = getProviderAttachmentLimitError(inputMaterials.attachments);
-          if (limit || !isMaterials(inputMaterials))
-            return yield* stop(limit ?? "The selected context exceeds the discussion limit.");
+      type PreparedPlan =
+        | {
+            readonly kind: "ready";
+            readonly brief: string;
+            readonly materials?: DiscussionMaterials;
+            readonly delivery: DiscussionDeliveryMemberRecord;
+          }
+        | {
+            readonly kind: "passthrough_replay";
+            readonly brief: string;
+            readonly materials?: DiscussionMaterials;
+            readonly rejectNewStartReason?: string;
+          }
+        | {
+            readonly kind: "already_failed_pre_send";
+            readonly reason: string;
+          }
+        | {
+            readonly kind: "failed_pre_send";
+            readonly reason: string;
+            readonly delivery: DiscussionDeliveryMemberRecord;
+          };
+      const preparedPlans: PreparedPlan[] = [];
+      let cachedPassSummaries: ReadonlyMap<number, DiscussionRoundSummarySnapshot> | null = null;
+      const loadVisibleSummaries = Effect.gen(function* () {
+        if (cachedPassSummaries !== null) return cachedPassSummaries;
+        const rows = yield* Activity.make({
+          name: `discussion/catchup-summaries/${turn}/${pass}`,
+          success: Schema.Array(DiscussionRoundSummarySnapshotSchema),
+          execute: Effect.map(run.store.steps(run.runId), (steps) => {
+            const found: DiscussionRoundSummarySnapshot[] = [];
+            for (const step of steps) {
+              if (
+                step.status !== "completed" ||
+                step.result_json === null ||
+                !step.name.startsWith("summary-")
+              ) {
+                continue;
+              }
+              const rawTurn = step.name.slice("summary-".length);
+              if (!/^\d+$/.test(rawTurn)) continue;
+              const summaryTurn = Number(rawTurn);
+              if (summaryTurn >= turn) continue;
+              const meta = turnMeta.get(summaryTurn);
+              // Independent blind rounds summarize all blind respondents, including unpublished
+              // answers, so their summaries must never enter member catch-up context.
+              if (!meta || meta.visibility === "independent") continue;
+              if (meta.scope !== "public" && meta.scope !== scope) continue;
+              const snapshot = summarySnapshotFromStep(
+                summaryTurn,
+                meta.scope,
+                jsonValue(step.result_json),
+                meta.reviewThreadId,
+              );
+              if (snapshot) found.push(snapshot);
+            }
+            return found;
+          }),
+        });
+        const map = new Map<number, DiscussionRoundSummarySnapshot>();
+        for (const item of rows) map.set(item.turn, item);
+        cachedPassSummaries = map;
+        return map;
+      });
+
+      if (turn >= replayUntil) {
+        const configOption = yield* Effect.serviceOption(ServerConfig);
+        const attachmentsDir = Option.isSome(configOption)
+          ? configOption.value.attachmentsDir
+          : null;
+        // Lightweight indexed read of only this turn/pass reply statuses and delivery step so
+        // restart replay preserves existing pass metadata and never scans full historical blobs.
+        const passSteps = run.store.discussionPassSteps
+          ? yield* run.store.discussionPassSteps(run.runId, turn, pass)
+          : yield* run.store.steps(run.runId);
+        const existingStepsByName = new Map(passSteps.map((step) => [step.name, step] as const));
+        const existingDeliveryStep = existingStepsByName.get(discussionDeliveryStep(turn));
+        const existingDelivery =
+          existingDeliveryStep?.status === "completed" && existingDeliveryStep.result_json !== null
+            ? Option.getOrUndefined(
+                decodeTurnDeliveryOption(jsonValue(existingDeliveryStep.result_json)),
+              )
+            : undefined;
+        if (existingDelivery !== undefined) {
+          for (const [key, value] of Object.entries(existingDelivery.members)) {
+            if (turnDeliveryMembers[key] === undefined) turnDeliveryMembers[key] = value;
+          }
+          if (existingDelivery.passes !== undefined) {
+            for (const [key, value] of Object.entries(existingDelivery.passes)) {
+              if (turnDeliveryPasses[key] === undefined) turnDeliveryPasses[key] = value;
+            }
+          }
+          hasSpecialDelivery = true;
+        }
+        let passUsedSpecialDelivery = false;
+        const recordMemberDelivery = (
+          member: number,
+          delivery: DiscussionDeliveryMemberRecord,
+          _isSpecial: boolean,
+        ) => {
+          turnDeliveryPasses[`${pass}:${member}`] = delivery;
+          if (pass === 0 || turnDeliveryMembers[String(member)] === undefined) {
+            turnDeliveryMembers[String(member)] = delivery;
+          }
+        };
+        for (const plan of plans) {
+          const raw = plan.buildDetailed(!!plan.forkFrom);
+          const existingStep = existingStepsByName.get(plan.name);
+          const hasStartedThread = existingStep !== undefined && existingStep.thread_id !== null;
+          if (existingStep !== undefined) {
+            if (existingStep.status === "completed") {
+              preparedPlans.push({
+                kind: "passthrough_replay",
+                brief: raw.brief,
+                ...(raw.materials ? { materials: raw.materials } : {}),
+              });
+              continue;
+            }
+            if (existingStep.status === "failed" && !hasStartedThread) {
+              const recordedPassDelivery = resolveDiscussionMemberDelivery(
+                existingDelivery,
+                pass,
+                plan.member,
+              );
+              const preSendMarked = yield* run.store.marked(
+                run.runId,
+                `discussion-pre-send-fail:${plan.name}`,
+              );
+              if (preSendMarked || recordedPassDelivery?.mode === "failed_pre_send") {
+                preparedPlans.push({
+                  kind: "already_failed_pre_send",
+                  reason:
+                    existingStep.detail ??
+                    recordedPassDelivery?.reason ??
+                    "Input exceeds the discussion limit.",
+                });
+                continue;
+              }
+            }
+            // In-flight running steps (whether thread_id is bound or not) and non-pre-send failed
+            // steps ALWAYS compute budgeted catch-up so both unstarted recoveries and retry rounds
+            // after restart never send an unbudgeted >120k prompt.
+          }
+
+          const rawTotalChars = estimateFinalProviderInputChars({
+            brief: raw.brief,
+            materials: raw.materials,
+            attachmentsDir,
+          });
+          const rawTooLong = rawTotalChars > PROVIDER_SEND_TURN_MAX_INPUT_CHARS;
+          const rawAttachmentLimit = raw.materials
+            ? (getProviderAttachmentLimitError(raw.materials.attachments) ??
+              (!isMaterials(raw.materials)
+                ? "The selected context exceeds the discussion limit."
+                : undefined))
+            : undefined;
+          if (!rawTooLong && rawAttachmentLimit === undefined) {
+            const delivery: DiscussionDeliveryMemberRecord = {
+              mode: "full",
+              originalChars: rawTotalChars,
+              sentChars: rawTotalChars,
+            };
+            preparedPlans.push({
+              kind: "ready",
+              brief: raw.brief,
+              ...(raw.materials ? { materials: raw.materials } : {}),
+              delivery,
+            });
+            if (!hasStartedThread || turnDeliveryPasses[`${pass}:${plan.member}`] === undefined) {
+              recordMemberDelivery(plan.member, delivery, false);
+            }
+            continue;
+          }
+
+          const shouldRecordSpecialDelivery =
+            !hasStartedThread || turnDeliveryPasses[`${pass}:${plan.member}`] === undefined;
+          const failOrReconnectPreSend = (reason: string) => {
+            if (existingStep !== undefined) {
+              // Step already started (or may have already persisted a deterministic turn before
+              // stepThread committed, or already dispatched retry round 1): never bypass journal
+              // replay / findStartedTurn recovery; reject ONLY genuinely unstarted launches.
+              preparedPlans.push({
+                kind: "passthrough_replay",
+                brief: raw.brief,
+                ...(raw.materials ? { materials: raw.materials } : {}),
+                rejectNewStartReason: reason,
+              });
+              return;
+            }
+            passUsedSpecialDelivery = true;
+            hasSpecialDelivery = true;
+            const delivery: DiscussionDeliveryMemberRecord = {
+              mode: "failed_pre_send",
+              originalChars: rawTotalChars,
+              reason,
+            };
+            recordMemberDelivery(plan.member, delivery, true);
+            preparedPlans.push({ kind: "failed_pre_send", reason, delivery });
+          };
+
+          const materialsForEntries = (entries: ReadonlyArray<Spoken>) =>
+            combineMaterials(
+              entries.flatMap((entry) =>
+                entry === post
+                  ? [source, ...post.quotes].flatMap((record) => resources.get(record) ?? [])
+                  : (resources.get(entry) ?? []),
+              ),
+            );
+
+          // Always anchor the current turn's question, explicit quotes, and materials inline;
+          // overflow strictly earlier turns and any excess same-turn peer replies (including a
+          // single oversized follow-up peer reply) into history.
+          let priorRecords: DiscussionHistoryRecord[];
+          let currentTurnRecords: DiscussionHistoryRecord[];
+          if (isolated) {
+            priorRecords = [...raw.deltaRecords];
+            currentTurnRecords = [];
+          } else {
+            priorRecords = raw.deltaRecords.filter((record) => record.turn < turn);
+            currentTurnRecords = raw.deltaRecords.filter((record) => record.turn === turn);
+            const currentOverflowReserve = 2_500;
+            while (currentTurnRecords.length > 0) {
+              const entries = currentTurnRecords.map((record) => record.entry);
+              const candidateLen = estimateFinalProviderInputChars({
+                brief: serializeSpokenEntries(entries),
+                materials: materialsForEntries(entries),
+                attachmentsDir,
+              });
+              if (candidateLen + currentOverflowReserve <= PROVIDER_SEND_TURN_MAX_INPUT_CHARS) {
+                break;
+              }
+              const splittableIdx = currentTurnRecords.findIndex((record) => record.entry !== post);
+              if (splittableIdx < 0) break;
+              const [moved] = currentTurnRecords.splice(splittableIdx, 1);
+              if (moved) priorRecords.push(moved);
+            }
+          }
+          const currentEntries: ReadonlyArray<Spoken> = isolated
+            ? [post]
+            : currentTurnRecords.length > 0
+              ? currentTurnRecords.map((record) => record.entry)
+              : [
+                  {
+                    author: "system",
+                    text: `Review the latest peer reply from turn ${turn} included in the catch-up context above and respond.`,
+                  },
+                ];
+          // Isolated rounds retain attachments from all explicitly shared quotes (`quoted`),
+          // matching the normal isolated path instead of dropping unpublished shared materials.
+          const currentTurnMaterials = isolated
+            ? combineMaterials([source, ...quoted].flatMap((record) => resources.get(record) ?? []))
+            : materialsForEntries(currentEntries);
+          const hasHistoricalAttachments =
+            raw.materials !== undefined &&
+            raw.materials.attachments.length > (currentTurnMaterials?.attachments.length ?? 0);
+
+          if (priorRecords.length === 0 && !hasHistoricalAttachments) {
+            failOrReconnectPreSend(
+              rawAttachmentLimit ??
+                `Input exceeds the ${PROVIDER_SEND_TURN_MAX_INPUT_CHARS.toLocaleString("en-US")}-character limit (${rawTotalChars.toLocaleString("en-US")} chars after expansion) and was not sent.`,
+            );
+            continue;
+          }
+
+          const summariesByTurn = yield* loadVisibleSummaries;
+          const historyDocument =
+            priorRecords.length > 0
+              ? renderFrozenDiscussionHistoryMarkdown(
+                  priorRecords,
+                  summariesByTurn,
+                  scope,
+                  resources,
+                )
+              : null;
+
+          let historyAttachment: ChatFileAttachment | null = null;
+          let attachmentFailureReason: string | null = null;
+          if (historyDocument !== null) {
+            const writeResult = yield* Activity.make({
+              name: `discussion/history-attachment/${turn}/${pass}/${plan.member}`,
+              success: FrozenHistoryAttachmentWriteResultSchema,
+              execute: writeFrozenDiscussionHistoryAttachment({
+                runId: run.runId,
+                turn,
+                pass,
+                member: plan.member,
+                document: historyDocument,
+              }),
+            });
+            if (writeResult.kind === "written") {
+              historyAttachment = writeResult.attachment;
+            } else if (writeResult.kind === "too_large" || writeResult.kind === "write_failed") {
+              attachmentFailureReason = writeResult.reason;
+            }
+          }
+
+          if (attachmentFailureReason !== null) {
+            failOrReconnectPreSend(attachmentFailureReason);
+            continue;
+          }
+
+          const catchUpMaterials = combineMaterials([
+            ...(currentTurnMaterials ? [currentTurnMaterials] : []),
+            ...(historyAttachment ? [{ attachments: [historyAttachment] }] : []),
+          ]);
+          const catchUpAttachmentLimit = catchUpMaterials
+            ? (getProviderAttachmentLimitError(catchUpMaterials.attachments) ??
+              (!isMaterials(catchUpMaterials)
+                ? "The selected context exceeds the discussion limit."
+                : undefined))
+            : undefined;
+          if (catchUpAttachmentLimit !== undefined) {
+            failOrReconnectPreSend(catchUpAttachmentLimit);
+            continue;
+          }
+
+          const measureCatchUpBrief = (brief: string) =>
+            estimateFinalProviderInputChars({
+              brief,
+              materials: catchUpMaterials,
+              attachmentsDir,
+            });
+          const budgeted = buildBudgetedDiscussionCatchUpPrompt({
+            allowedScope: scope,
+            priorRecords,
+            currentTurn: turn,
+            currentEntries,
+            currentQuoted: isolated || pass === 0 ? quoted : [],
+            reviewPrefix: raw.reviewPrefix,
+            ...(message.reviewTarget
+              ? { targetReviewThreadId: message.reviewTarget.threadId }
+              : {}),
+            isStageReview: message.reviewTarget?.stageReviewId !== undefined,
+            isolated,
+            includeHistory: message.includeHistory === true,
+            pass,
+            followUps: message.followUps,
+            summariesByTurn,
+            historyDocument,
+            historyAttachmentName: historyAttachment?.name ?? null,
+            maxBriefChars: PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+            measureBriefChars: measureCatchUpBrief,
+          });
+          const finalTotalChars = budgeted.ok ? measureCatchUpBrief(budgeted.brief) : 0;
+          if (!budgeted.ok || finalTotalChars > PROVIDER_SEND_TURN_MAX_INPUT_CHARS) {
+            failOrReconnectPreSend(
+              budgeted.ok
+                ? `Input exceeds the ${PROVIDER_SEND_TURN_MAX_INPUT_CHARS.toLocaleString("en-US")}-character limit (${finalTotalChars.toLocaleString("en-US")} chars after expansion) and was not sent.`
+                : budgeted.reason,
+            );
+            continue;
+          }
+
+          const delivery: DiscussionDeliveryMemberRecord = {
+            mode: historyAttachment !== null ? "budgeted_history_attachment" : "budgeted_inline",
+            originalChars: rawTotalChars,
+            sentChars: finalTotalChars,
+            omittedTurns: budgeted.omittedTurns,
+            ...(historyAttachment ? { historyAttachmentId: historyAttachment.id } : {}),
+          };
+          passUsedSpecialDelivery = true;
+          hasSpecialDelivery = true;
+          if (shouldRecordSpecialDelivery) {
+            recordMemberDelivery(plan.member, delivery, true);
+          }
+          preparedPlans.push({
+            kind: "ready",
+            brief: budgeted.brief,
+            ...(catchUpMaterials ? { materials: catchUpMaterials } : {}),
+            delivery,
+          });
+        }
+
+        if (hasSpecialDelivery && passUsedSpecialDelivery) {
+          const deliverySnapshot = {
+            turn,
+            members: { ...turnDeliveryMembers },
+            passes: { ...turnDeliveryPasses },
+          };
+          yield* Activity.make({
+            name: `discussion/delivery/${turn}/${pass}`,
+            success: Schema.Void,
+            execute: Effect.gen(function* () {
+              const stepName = discussionDeliveryStep(turn);
+              if (run.store.upsertDiscussionDelivery) {
+                yield* run.store.upsertDiscussionDelivery(run.runId, stepName, deliverySnapshot);
+              } else {
+                yield* run.store.stepStarted(run.runId, stepName, "step", "replace");
+                yield* run.store.stepResult(run.runId, stepName, deliverySnapshot, undefined, true);
+                yield* run.store.stepEnded(run.runId, stepName, "completed", null);
+              }
+            }),
+          });
         }
       }
+
       const replies =
         turn < replayUntil
           ? plans.map(({ name }) => recordedReply(recorded.get(name)))
           : yield* Effect.forEach(
               plans,
-              ({ current, name, member, forkFrom, forkFallback }, index) => {
-                const participant = turnMembers[member]!;
-                const model = { instanceId: participant.instanceId, ...models[member]! };
-                return agent.try(name, {
-                  ...prompts[index]!,
-                  model,
-                  runtimeMode: turnRuntimeMode,
-                  timeout: "10 minutes",
-                  ...(message.reviewTarget?.stageReviewId !== undefined
-                    ? { stageReviewThreadId: message.reviewTarget.threadId }
-                    : {}),
-                  ...(current
-                    ? { thread: current.thread, freshContext: isolated }
-                    : {
-                        ...(forkFrom && forkFallback ? { forkFrom, forkFallback } : {}),
-                        title: `Discussion · ${participant.name} · ${visibility}`,
-                        project,
-                        workspace: { type: "worktree", baseRef: memberBaseRef },
-                        discussion: true,
+              ({ current, name, member, forkFrom, forkFallback }, index) =>
+                Effect.gen(function* () {
+                  const prepared = preparedPlans[index]!;
+                  if (prepared.kind === "already_failed_pre_send") {
+                    return {
+                      outcome: "failed" as const,
+                      reason: prepared.reason,
+                    };
+                  }
+                  if (prepared.kind === "failed_pre_send") {
+                    yield* Activity.make({
+                      name: `discussion/pre-send-fail/${name}`,
+                      success: Schema.Void,
+                      execute: Effect.gen(function* () {
+                        if (run.store.recordDiscussionPreSendFailure) {
+                          yield* run.store.recordDiscussionPreSendFailure(
+                            run.runId,
+                            name,
+                            prepared.reason,
+                          );
+                          return;
+                        }
+                        const rows = run.store.discussionPassSteps
+                          ? yield* run.store.discussionPassSteps(run.runId, turn, pass)
+                          : yield* run.store.steps(run.runId);
+                        const existing = rows.find((step) => step.name === name);
+                        if (
+                          existing !== undefined &&
+                          (existing.status === "completed" || existing.thread_id !== null)
+                        ) {
+                          return;
+                        }
+                        yield* run.store.mark(run.runId, `discussion-pre-send-fail:${name}`);
+                        yield* run.store.stepStarted(run.runId, name, "agent", "replace");
+                        yield* run.store.stepEnded(run.runId, name, "failed", prepared.reason);
                       }),
-                });
-              },
+                    });
+                    return {
+                      outcome: "failed" as const,
+                      reason: prepared.reason,
+                    };
+                  }
+                  const participant = turnMembers[member]!;
+                  const model = { instanceId: participant.instanceId, ...models[member]! };
+                  return yield* agent.try(name, {
+                    brief: prepared.brief,
+                    ...(prepared.materials ? { materials: prepared.materials } : {}),
+                    ...(prepared.kind === "passthrough_replay" &&
+                    prepared.rejectNewStartReason !== undefined
+                      ? { rejectNewStartReason: prepared.rejectNewStartReason }
+                      : {}),
+                    model,
+                    runtimeMode: turnRuntimeMode,
+                    timeout: "10 minutes",
+                    ...(message.reviewTarget?.stageReviewId !== undefined
+                      ? { stageReviewThreadId: message.reviewTarget.threadId }
+                      : {}),
+                    ...(current
+                      ? { thread: current.thread, freshContext: isolated }
+                      : {
+                          ...(forkFrom && forkFallback ? { forkFrom, forkFallback } : {}),
+                          title: `Discussion · ${participant.name} · ${visibility}`,
+                          project,
+                          workspace: { type: "worktree", baseRef: memberBaseRef },
+                          discussion: true,
+                        }),
+                  });
+                }),
               { concurrency: plans.length },
             );
       const through = history.length;
@@ -753,6 +1312,7 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
           independentReplies[member]!.push({
             thread: answer.thread,
             replyName: name,
+            turn,
             at: through,
             question: post,
             entry,
@@ -762,7 +1322,7 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
           });
         } else {
           if (visibility === "public") published.add(name);
-          history.push({ scope, entry });
+          history.push({ scope, turn, kind: "reply", entry });
           silent = 0;
           if (message.followUps) {
             const trimmed = answer.value.trimStart();
@@ -952,6 +1512,8 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
       }
       history.push({
         scope,
+        turn,
+        kind: "review_marker",
         entry: {
           author: "system",
           text:

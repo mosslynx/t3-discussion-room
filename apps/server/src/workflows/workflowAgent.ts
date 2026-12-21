@@ -79,6 +79,11 @@ export interface AgentOptions<A, I> extends AgentLaunch {
    * discussion reply turn (never re-checked during journal replay of completed/in-flight turns).
    */
   readonly stageReviewThreadId?: ThreadId;
+  /**
+   * Refuse genuinely new `agents.start` calls with this reason while still replaying journaled
+   * turns and adopting already-started turns found via `findStartedTurn` (both round 0 and retries).
+   */
+  readonly rejectNewStartReason?: string;
 }
 
 type Attempt<A> =
@@ -110,6 +115,7 @@ const AGENT_OPTIONS = [
   "forkFrom",
   "forkFallback",
   "stageReviewThreadId",
+  "rejectNewStartReason",
 ];
 
 // What only shapes a new thread: a continued one keeps its project, machine, model and modes.
@@ -480,6 +486,9 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
       const existingTurn = yield* Effect.orDie(lookupExistingTurn());
       if (existingTurn !== undefined) {
         return existingTurn;
+      }
+      if (options.rejectNewStartReason !== undefined) {
+        return yield* new WorkflowAgentError({ reason: options.rejectNewStartReason });
       }
       if (chatTurn) {
         if (yield* stopped) {

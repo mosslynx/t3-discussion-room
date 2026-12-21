@@ -702,8 +702,8 @@ export const make = Effect.fn("WorkflowRuntime.make")(function* <E, R>(
     signal: Effect.fn("Workflows.signal")(function* (...input) {
       return yield* (yield* current).signal(...input);
     }),
-    updateDiscussion: Effect.fn("Workflows.updateDiscussion")(function* (input) {
-      return yield* (yield* current).updateDiscussion(input);
+    updateDiscussion: Effect.fn("Workflows.updateDiscussion")(function* (input, callerAuth) {
+      return yield* (yield* current).updateDiscussion(input, callerAuth);
     }),
     startDiscussionImplementation: Effect.fn("Workflows.startDiscussionImplementation")(
       function* (input, callerAuth) {
@@ -983,8 +983,8 @@ export const gate = Effect.fn("WorkflowRuntime.gate")(function* <E, R>(
     signal: Effect.fn("Workflows.signal")(function* (...input) {
       return yield* (yield* current).signal(...input);
     }),
-    updateDiscussion: Effect.fn("Workflows.updateDiscussion")(function* (input) {
-      return yield* (yield* current).updateDiscussion(input);
+    updateDiscussion: Effect.fn("Workflows.updateDiscussion")(function* (input, callerAuth) {
+      return yield* (yield* current).updateDiscussion(input, callerAuth);
     }),
     startDiscussionImplementation: Effect.fn("Workflows.startDiscussionImplementation")(
       function* (input, callerAuth) {

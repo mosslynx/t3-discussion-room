@@ -1,5 +1,6 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- synchronous realpath and bounded fd reads for screenshot ingestion.
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- path containment checks for screenshot ingestion.
 import * as NodePath from "node:path";
 
@@ -30,7 +31,11 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { createPendingAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
+import {
+  createPendingAttachmentId,
+  resolveAttachmentPath,
+  resolveAttachmentPathById,
+} from "../attachmentStore.ts";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import { ServerConfig } from "../config.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
@@ -142,6 +147,7 @@ export function evaluateStageReviewVerdict(input: {
   readonly report?: DiscussionStageReport | undefined;
   readonly verdict?: DiscussionStageVerdict | undefined;
   readonly singleSelfReview: boolean;
+  readonly incompleteCoverage?: boolean | undefined;
   readonly autoRevisionCount: number;
   readonly maxAutoRevisions: number;
   readonly stale: boolean;
@@ -159,10 +165,16 @@ export function evaluateStageReviewVerdict(input: {
     if (input.report?.status === "partial") {
       return { outcome: "await_human", autoStopReason: "partial_passed" };
     }
+    if (input.incompleteCoverage === true) {
+      return { outcome: "await_human", autoStopReason: "incomplete_coverage" };
+    }
     return { outcome: "await_human" };
   }
   if (input.singleSelfReview) {
     return { outcome: "await_human", autoStopReason: "single_self_review" };
+  }
+  if (input.incompleteCoverage === true) {
+    return { outcome: "await_human", autoStopReason: "incomplete_coverage" };
   }
   if (input.autoRevisionCount >= input.maxAutoRevisions) {
     return { outcome: "await_human", autoStopReason: "revision_limit_reached" };
@@ -382,6 +394,354 @@ export const cleanupPendingStageReviewAttachments = Effect.fn(
       catch: () => undefined,
     }).pipe(Effect.ignore);
   }
+});
+
+/**
+ * Clones already-retained stage review screenshots into fresh `pending-...` attachments so
+ * `rerunStageReview` can pass them through `sendDiscussion` -> `retainMaterials` without weakening
+ * pending-upload ownership checks.
+ */
+export const cloneRetainedStageReviewScreenshots = Effect.fn(
+  "DiscussionStageReview.cloneRetainedScreenshots",
+)(function* (
+  attachmentIds: ReadonlyArray<string>,
+): Effect.fn.Return<ReadonlyArray<ChatAttachment>> {
+  if (attachmentIds.length === 0) return [];
+  const configOption = yield* Effect.serviceOption(ServerConfig);
+  if (Option.isNone(configOption)) return [];
+  const { attachmentsDir } = configOption.value;
+
+  const attachments: ChatAttachment[] = [];
+  const seen = new Set<string>();
+  for (const attachmentId of attachmentIds.slice(0, DISCUSSION_STAGE_REVIEW_MAX_SCREENSHOTS)) {
+    const trimmed = attachmentId.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    const sourcePath = resolveAttachmentPathById({ attachmentsDir, attachmentId: trimmed });
+    if (!sourcePath) continue;
+    const cloned = yield* Effect.try({
+      try: () => {
+        const stat = NodeFS.lstatSync(sourcePath, { bigint: true });
+        if (!stat.isFile() || stat.size <= 0n || stat.size > BigInt(MAX_STAGE_SCREENSHOT_BYTES)) {
+          return null;
+        }
+        const bytes = NodeFS.readFileSync(sourcePath);
+        if (bytes.byteLength <= 0 || bytes.byteLength > MAX_STAGE_SCREENSHOT_BYTES) return null;
+        const mimeType = fileHeaderMimeType(bytes.subarray(0, 64));
+        if (!mimeType) return null;
+        const ext = ALLOWED_IMAGE_MIME_TYPES.get(mimeType);
+        if (!ext) return null;
+        NodeFS.mkdirSync(attachmentsDir, { recursive: true });
+        const id = createPendingAttachmentId(ext);
+        const attachment: ChatAttachment = {
+          type: "image",
+          id,
+          name: `${NodePath.basename(sourcePath, NodePath.extname(sourcePath)).slice(0, 100) || "screenshot"}${ext}`,
+          mimeType,
+          sizeBytes: bytes.byteLength,
+        };
+        const targetFile = resolveAttachmentPath({ attachmentsDir, attachment });
+        if (!targetFile) return null;
+        NodeFS.writeFileSync(targetFile, bytes);
+        return attachment;
+      },
+      catch: () => null,
+    }).pipe(Effect.orElseSucceed(() => null));
+    if (cloned === null) continue;
+    if (getProviderAttachmentLimitError([...attachments, cloned]) !== undefined) {
+      yield* cleanupPendingStageReviewAttachments([cloned]);
+      continue;
+    }
+    attachments.push(cloned);
+  }
+  return attachments;
+});
+
+export type VerifyReusableStageReviewSnapshotResult =
+  | {
+      readonly ok: true;
+      readonly implCwd: string;
+      readonly projectId: string;
+      readonly worktreePath: string | null;
+      readonly workspaceRoot: string | null;
+      readonly branch: string | null;
+      readonly modelSelection: ModelSelection;
+      readonly runtimeMode: RuntimeMode;
+      readonly interactionMode: ProviderInteractionMode;
+      readonly targetOid: string;
+      readonly snapshotRef: string | null;
+      readonly dirty: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: string;
+    };
+
+export const verifyReusableStageReviewSnapshot = Effect.fn(
+  "DiscussionStageReview.verifyReusableSnapshot",
+)(function* (input: {
+  readonly discussionProject: string;
+  readonly threadId: ThreadId;
+  readonly implementationRunId?: RunId | undefined;
+  readonly settledRunId?: RunId | undefined;
+  readonly snapshotOid: string | null | undefined;
+  readonly snapshotRef: string | null | undefined;
+  readonly preparedBranch?: string | null | undefined;
+  readonly preparedDirty?: boolean | undefined;
+}): Effect.fn.Return<VerifyReusableStageReviewSnapshotResult> {
+  const validated = yield* Effect.result(
+    validateDiscussionImplementationThread({
+      discussionProject: input.discussionProject,
+      threadId: input.threadId,
+    }),
+  );
+  if (Result.isFailure(validated)) {
+    return { ok: false, reason: validated.failure.reason };
+  }
+  const { thread: implThread, project: implProject, cwd: implCwd } = validated.success;
+  if (implThread.archivedAt !== null || implThread.deletedAt !== null) {
+    return { ok: false, reason: "Implementation thread was deleted or archived." };
+  }
+  if (implCwd === null) {
+    return { ok: false, reason: "Implementation workspace directory is unavailable." };
+  }
+  const repoLayout = yield* inspectWorkspaceRepoLayout(implThread.projectId);
+  if (repoLayout === "multi") {
+    return {
+      ok: false,
+      reason: "Automatic stage review requires a single Git repository workspace; review manually.",
+    };
+  }
+  if (repoLayout === "unavailable") {
+    return {
+      ok: false,
+      reason: "Could not verify single-repository layout for this workspace; review manually.",
+    };
+  }
+  const threads = Option.getOrNull(
+    yield* Effect.serviceOption(ThreadManagement.ThreadManagementService),
+  );
+  if (
+    threads !== null &&
+    (input.implementationRunId !== undefined || input.settledRunId !== undefined)
+  ) {
+    const recordsResult = yield* Effect.result(
+      threads
+        .getThreadRecords(input.threadId, ["runs", "messages", "turnItems"], {
+          turnItemTypes: ["user_message"],
+        })
+        .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+    );
+    if (Result.isFailure(recordsResult)) {
+      return {
+        ok: false,
+        reason: "Could not verify implementation run history. Please retry in a moment.",
+      };
+    }
+    const anchor = {
+      implementationRunId: input.implementationRunId,
+      settledRunId: input.settledRunId,
+    };
+    if (
+      detectNewerRunInRecords(recordsResult.success.runs, anchor, {
+        messages: recordsResult.success.messages ?? [],
+        turnItems: recordsResult.success.turnItems ?? [],
+      })
+    ) {
+      return {
+        ok: false,
+        reason:
+          "Implementation has newer runs since this snapshot was frozen. Start a fresh stage review or review manually instead.",
+      };
+    }
+    const anchorRun = recordsResult.success.runs.find(
+      (run) => run.id === (input.settledRunId ?? input.implementationRunId),
+    );
+    if (
+      anchorRun?.boundWorktreePath !== undefined &&
+      anchorRun.boundWorktreePath !== implThread.worktreePath
+    ) {
+      return {
+        ok: false,
+        reason:
+          "Implementation thread moved to a different workspace since this snapshot was frozen.",
+      };
+    }
+    if (
+      anchorRun?.boundWorkspaceRoot !== undefined &&
+      anchorRun.boundWorkspaceRoot !== implProject?.workspaceRoot
+    ) {
+      return {
+        ok: false,
+        reason: "Project workspace root changed since this snapshot was frozen.",
+      };
+    }
+  }
+  const git = Option.getOrNull(yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver));
+  const checkpoints = Option.getOrNull(
+    yield* Effect.serviceOption(CheckpointStore.CheckpointStore),
+  );
+  if (git === null || checkpoints === null) {
+    return { ok: false, reason: "Git checkpointing is unavailable on this server." };
+  }
+
+  const refOrOid = input.snapshotRef ?? input.snapshotOid;
+  if (!refOrOid) {
+    return { ok: false, reason: "This stage review does not have a reusable frozen snapshot." };
+  }
+  const resolvedOid = yield* git
+    .execute({
+      operation: "DiscussionStageReview.verifyReusableOid",
+      cwd: implCwd,
+      args: ["rev-parse", "--verify", `${refOrOid}^{commit}`],
+      allowNonZeroExit: true,
+      timeoutMs: GIT_STAGE_FREEZE_TIMEOUT_MS,
+    })
+    .pipe(
+      Effect.map((res) => (res.exitCode === 0 ? res.stdout.trim() || null : null)),
+      Effect.orElseSucceed(() => null),
+    );
+  if (resolvedOid === null || (input.snapshotOid && resolvedOid !== input.snapshotOid)) {
+    return {
+      ok: false,
+      reason: "The frozen snapshot commit is no longer available in this workspace.",
+    };
+  }
+
+  const dirty = input.preparedDirty === true || input.snapshotRef != null;
+  const shortSha = resolvedOid.slice(0, 7);
+  if (!dirty) {
+    const cleanHead = yield* Effect.result(checkpoints.resolveCleanHead(implCwd));
+    if (Result.isFailure(cleanHead) || cleanHead.success !== resolvedOid) {
+      return {
+        ok: false,
+        reason: `Implementation workspace changed since frozen snapshot ${shortSha}. Start a fresh stage review or review manually instead.`,
+      };
+    }
+  } else {
+    // Dirty snapshot: require live HEAD === snapshot parent AND byte-identical working tree
+    // (including untracked files) using a read-only scratch index so no edits are missed.
+    const [headOid, snapParentOid] = yield* Effect.all([
+      git
+        .execute({
+          operation: "DiscussionStageReview.readLiveHead",
+          cwd: implCwd,
+          args: ["rev-parse", "--verify", "HEAD^{commit}"],
+          allowNonZeroExit: true,
+          timeoutMs: GIT_STAGE_FREEZE_TIMEOUT_MS,
+        })
+        .pipe(
+          Effect.map((res) => (res.exitCode === 0 ? res.stdout.trim() || null : null)),
+          Effect.orElseSucceed(() => null),
+        ),
+      git
+        .execute({
+          operation: "DiscussionStageReview.readSnapshotParent",
+          cwd: implCwd,
+          args: ["rev-parse", "--verify", `${resolvedOid}^`],
+          allowNonZeroExit: true,
+          timeoutMs: GIT_STAGE_FREEZE_TIMEOUT_MS,
+        })
+        .pipe(
+          Effect.map((res) => (res.exitCode === 0 ? res.stdout.trim() || null : null)),
+          Effect.orElseSucceed(() => null),
+        ),
+    ]);
+    if (headOid === null || snapParentOid === null || headOid !== snapParentOid) {
+      return {
+        ok: false,
+        reason: `Implementation workspace moved or could not be verified against frozen snapshot ${shortSha}. Start a fresh stage review or review manually instead.`,
+      };
+    }
+    const tmpDir = yield* Effect.try({
+      try: () => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-snap-verify-")),
+      catch: () => null,
+    }).pipe(Effect.orElseSucceed(() => null));
+    if (tmpDir === null) {
+      return {
+        ok: false,
+        reason: "Could not verify dirty workspace contents against the frozen snapshot.",
+      };
+    }
+    const treeMatches = yield* Effect.ensuring(
+      Effect.gen(function* () {
+        const scratchIndex = NodePath.join(tmpDir, "index");
+        const indexEnv = { GIT_INDEX_FILE: scratchIndex };
+        const readTree = yield* git
+          .execute({
+            operation: "DiscussionStageReview.readSnapshotTree",
+            cwd: implCwd,
+            args: ["read-tree", resolvedOid],
+            env: indexEnv,
+            allowNonZeroExit: true,
+            timeoutMs: GIT_STAGE_FREEZE_TIMEOUT_MS,
+          })
+          .pipe(Effect.orElseSucceed(() => null));
+        if (readTree === null || readTree.exitCode !== 0) return false;
+        yield* git
+          .execute({
+            operation: "DiscussionStageReview.refreshSnapshotScratchIndex",
+            cwd: implCwd,
+            args: ["update-index", "-q", "--refresh"],
+            env: indexEnv,
+            allowNonZeroExit: true,
+            timeoutMs: GIT_STAGE_FREEZE_TIMEOUT_MS,
+          })
+          .pipe(Effect.orElseSucceed(() => null));
+        const diffIndex = yield* git
+          .execute({
+            operation: "DiscussionStageReview.diffSnapshotTree",
+            cwd: implCwd,
+            args: ["diff-index", "--quiet", resolvedOid],
+            env: indexEnv,
+            allowNonZeroExit: true,
+            timeoutMs: GIT_STAGE_FREEZE_TIMEOUT_MS,
+          })
+          .pipe(Effect.orElseSucceed(() => null));
+        if (diffIndex === null || diffIndex.exitCode !== 0) return false;
+        const extraUntracked = yield* git
+          .execute({
+            operation: "DiscussionStageReview.listExtraUntracked",
+            cwd: implCwd,
+            args: ["ls-files", "--others", "--exclude-standard"],
+            env: indexEnv,
+            allowNonZeroExit: true,
+            timeoutMs: GIT_STAGE_FREEZE_TIMEOUT_MS,
+          })
+          .pipe(Effect.orElseSucceed(() => null));
+        if (extraUntracked === null || extraUntracked.exitCode !== 0) return false;
+        return extraUntracked.stdout.trim().length === 0;
+      }),
+      Effect.sync(() => {
+        try {
+          NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+        } catch {
+          // Best-effort cleanup of temp scratch index dir.
+        }
+      }),
+    );
+    if (!treeMatches) {
+      return {
+        ok: false,
+        reason: `Implementation workspace files changed since frozen snapshot ${shortSha}. Start a fresh stage review or review manually instead.`,
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    implCwd,
+    projectId: implThread.projectId,
+    worktreePath: implThread.worktreePath,
+    workspaceRoot: implProject?.workspaceRoot ?? null,
+    branch: input.preparedBranch !== undefined ? input.preparedBranch : (implThread.branch ?? null),
+    modelSelection: implThread.modelSelection,
+    runtimeMode: implThread.runtimeMode,
+    interactionMode: implThread.interactionMode,
+    targetOid: resolvedOid,
+    snapshotRef: input.snapshotRef ?? null,
+    dirty,
+  };
 });
 
 export const deleteStageReviewSnapshotRef = Effect.fn("DiscussionStageReview.deleteSnapshotRef")(

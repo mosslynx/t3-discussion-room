@@ -27,15 +27,19 @@ import {
   isDiscussionTurnRunning,
   nextDiscussionMemberName,
   resolveDiscussionLinkableImplementations,
+  resolveDiscussionMemberDelivery,
   resolveDiscussionMemberMemoryEligibility,
   resolveDiscussionPublicTitle,
   resolveDiscussionStageReviewRearmPlan,
+  resolveDiscussionStageReviewRerunPlan,
+  resolveDiscussionTurnDeliveries,
   resolveNewDiscussionProjects,
   resolveStageReviewReplyProgress,
   shouldShowDiscussionScrollToBottom,
   type DiscussionLinkableImplementation,
   type DiscussionMemberMemoryEligibility,
   type DiscussionStageReviewRearmPlan,
+  type DiscussionStageReviewRerunPlan,
 } from "@t3tools/client-runtime/discussion";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
@@ -210,6 +214,7 @@ import {
   dispatchDiscussionImplementation,
   rearmDiscussionStageReview,
   reopenAndStageDiscussionReview,
+  rerunDiscussionStageReview,
   resolveDiscussionStageReview,
   unlinkDiscussionImplementation,
 } from "./discussionImplementationActions";
@@ -1465,7 +1470,10 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     serverConfig?.environment.capabilities.discussionStageReview === true;
   const supportsDiscussionStageAutoRevise =
     serverConfig?.environment.capabilities.discussionStageAutoRevise === true;
+  const supportsDiscussionStageReviewRerun =
+    serverConfig?.environment.capabilities.discussionStageReviewRerun === true;
   const stageReviewIndex = data ? indexDiscussionStageReviews(data.steps) : null;
+  const deliveriesByTurn = data ? resolveDiscussionTurnDeliveries(data.steps) : null;
   const activeStageReview = stageReviewIndex?.active ?? null;
   const activeStageReviewProgress =
     activeStageReview?.status === "reviewing" &&
@@ -1495,26 +1503,42 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       ? gt`Accept anyway`
       : gt`Accept`;
   const latestFailedStageReview =
-    stageReviewIndex?.latestFailed &&
+    stageReviewIndex?.latestRecoverable &&
     data &&
     !hasDiscussionReviewAfterFailedStageReview(
       data.steps,
-      stageReviewIndex.latestFailed.threadId,
-      stageReviewIndex.latestFailed,
+      stageReviewIndex.latestRecoverable.threadId,
+      stageReviewIndex.latestRecoverable,
     )
-      ? stageReviewIndex.latestFailed
+      ? stageReviewIndex.latestRecoverable
       : null;
   const failedStageReviewThread = latestFailedStageReview
     ? (implThreadsById.get(latestFailedStageReview.threadId) ?? null)
     : null;
-  const failedStageReviewRearmPlan =
+  const failedStageReviewWorking = failedStageReviewThread
+    ? threadRuntimeIsActive(failedStageReviewThread.runtime)
+    : false;
+  const failedStageReviewRerunPlan =
     !activeStageReview && latestFailedStageReview && run && data
+      ? resolveDiscussionStageReviewRerunPlan({
+          record: latestFailedStageReview,
+          steps: data.steps,
+          isWorking: failedStageReviewWorking,
+          latestRunId: failedStageReviewThread?.latestRun?.runId,
+          discussionEnded: ended,
+          discussionPaused: run.status === "paused",
+          discussionArchived: archived,
+          hasBlockingStageReview: false,
+          supportsStageReviewRerun: supportsDiscussionStageReviewRerun,
+          resolve: m,
+        })
+      : null;
+  const failedStageReviewRearmPlan =
+    !activeStageReview && !failedStageReviewRerunPlan && latestFailedStageReview && run && data
       ? resolveDiscussionStageReviewRearmPlan({
           record: latestFailedStageReview,
           steps: data.steps,
-          isWorking: failedStageReviewThread
-            ? threadRuntimeIsActive(failedStageReviewThread.runtime)
-            : false,
+          isWorking: failedStageReviewWorking,
           latestRunId: failedStageReviewThread?.latestRun?.runId,
           discussionEnded: ended,
           discussionPaused: run.status === "paused",
@@ -2679,6 +2703,23 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     detail.refresh();
   };
 
+  const handleRerunStageReview = async (plan: DiscussionStageReviewRerunPlan) => {
+    if (!run || mutatingStageReview) return;
+    setMutatingStageReview(true);
+    const result = await rerunDiscussionStageReview({
+      environmentId,
+      runId: run.runId,
+      reviewId: plan.record.reviewId,
+      resolve: m,
+    });
+    setMutatingStageReview(false);
+    if (!result.ok) {
+      Dialog.alert(gt`Could not re-run stage review`, result.error);
+      return;
+    }
+    detail.refresh();
+  };
+
   const handleRearmStageReview = async (plan: DiscussionStageReviewRearmPlan) => {
     if (!run || mutatingStageReview) return;
     const thread = implThreadsById.get(plan.record.threadId);
@@ -3501,11 +3542,23 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     if (row.kind === "reply") {
       const rowKey = row.key;
       const hasPending = pendingApprovalReplyKeys.has(rowKey);
+      const replyPass = Number(/^reply-\d+-(\d+)-/.exec(row.reply.name)?.[1] ?? 0);
+      const turnDelivery = deliveriesByTurn?.get(row.turn.turn);
+      const turnFinished =
+        ended ||
+        row.turn.turn < latestAllTurn ||
+        (run !== null &&
+          run.status === "waiting" &&
+          run.detail === discussionMessageStep(row.turn.turn + 1));
       return (
         <DiscussionReplyRow
           environmentId={environmentId}
           runId={runId}
           runEnded={ended}
+          turnFinished={turnFinished}
+          runDetail={run?.detail}
+          delivery={resolveDiscussionMemberDelivery(turnDelivery, replyPass, row.reply.member)}
+          turnStopReason={turnDelivery?.stopReason}
           turnItem={row.turn}
           reply={row.reply}
           latestReplyKeyByThreadMap={latestReplyKeyMap}
@@ -4176,25 +4229,42 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                     numberOfLines={1}
                     className="font-t3-semibold text-xs text-warning-foreground"
                   >
-                    {failedStageReviewRearmPlan?.bannerTitle ??
+                    {failedStageReviewRerunPlan?.bannerTitle ??
+                      failedStageReviewRearmPlan?.bannerTitle ??
                       gt`Auto-review skipped · ${{
                         stage: formatDiscussionStageReviewStage(latestFailedStageReview.stage, m),
                       }}`}
                   </Text>
-                  {failedStageReviewRearmPlan?.bannerDescription ||
+                  {failedStageReviewRerunPlan?.bannerDescription ||
+                  failedStageReviewRearmPlan?.bannerDescription ||
                   latestFailedStageReview.reasonCode !== undefined ||
                   latestFailedStageReview.reason !== undefined ? (
                     <Text className="text-2xs text-warning-foreground">
-                      {failedStageReviewRearmPlan?.bannerDescription ??
+                      {failedStageReviewRerunPlan?.bannerDescription ??
+                        failedStageReviewRearmPlan?.bannerDescription ??
                         formatDiscussionStageReviewReason(latestFailedStageReview, m)}
                     </Text>
                   ) : null}
                 </View>
                 <View className="flex-row flex-wrap items-center gap-1.5">
-                  {failedStageReviewRearmPlan &&
-                  canStartDiscussionImplementation &&
+                  {failedStageReviewRerunPlan &&
+                  canUpdate &&
                   failedStageReviewThread !== null &&
                   failedStageReviewThread.archivedAt === null ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={mutatingStageReview}
+                      onPress={() => void handleRerunStageReview(failedStageReviewRerunPlan)}
+                      className="h-7 flex-row items-center justify-center rounded-full bg-primary px-3 active:opacity-75"
+                    >
+                      <Text className="font-t3-semibold text-2xs text-primary-foreground">
+                        {failedStageReviewRerunPlan.actionLabel}
+                      </Text>
+                    </Pressable>
+                  ) : failedStageReviewRearmPlan &&
+                    canStartDiscussionImplementation &&
+                    failedStageReviewThread !== null &&
+                    failedStageReviewThread.archivedAt === null ? (
                     <Pressable
                       accessibilityRole="button"
                       disabled={mutatingStageReview}

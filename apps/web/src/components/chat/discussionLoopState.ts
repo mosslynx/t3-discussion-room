@@ -859,6 +859,65 @@ export async function rearmDiscussionStageReview(input: {
   return false;
 }
 
+export async function rerunDiscussionStageReview(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly reviewId: string;
+  readonly onUpdated?: (() => void) | undefined;
+}): Promise<boolean> {
+  const m = await getMessages();
+  if (
+    !appAtomRegistry.get(serverEnvironment.updateDiscussion.permissionAtom(input.environmentId))
+  ) {
+    toastManager.add(
+      stackedThreadToast({
+        type: "error",
+        title: m(msg("Could not re-run stage review")),
+        description: m(msg("This connection cannot change threads or projects.")),
+      }),
+    );
+    return false;
+  }
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    serverEnvironment.updateDiscussion,
+    {
+      environmentId: input.environmentId,
+      input: {
+        runId: input.runId,
+        turn: 0,
+        action: {
+          _tag: "rerunStageReview",
+          reviewId: input.reviewId,
+          idempotencyKey: randomUUID(),
+        },
+      },
+    },
+    { reportFailure: false },
+  );
+  if (result._tag === "Success") {
+    appAtomRegistry.refresh(
+      serverEnvironment.workflowRun({
+        environmentId: input.environmentId,
+        input: { runId: input.runId },
+      }),
+    );
+    input.onUpdated?.();
+    return true;
+  }
+  if (!isAtomCommandInterrupted(result)) {
+    toastManager.add(
+      stackedThreadToast({
+        type: "error",
+        title: m(msg("Could not re-run stage review")),
+        description:
+          thrownErrorMessage(squashAtomCommandFailure(result), m) ?? m(msg("An error occurred.")),
+      }),
+    );
+  }
+  return false;
+}
+
 export async function resolveDiscussionStageReview(input: {
   readonly environmentId: EnvironmentId;
   readonly runId: string;

@@ -185,6 +185,7 @@ export const DiscussionStageReviewAutoStopReason = Schema.Literals([
   "report_blocked",
   "revision_limit_reached",
   "single_self_review",
+  "incomplete_coverage",
   "authorization_changed",
   "implementation_changed",
   "discussion_changed",
@@ -342,6 +343,7 @@ export const DiscussionStageReviewRecord = Schema.Struct({
   preparedTurn: Schema.optionalKey(NonNegativeInt),
   preparedBranch: Schema.optionalKey(Schema.NullOr(Schema.String)),
   preparedDirty: Schema.optionalKey(Schema.Boolean),
+  preparedCompareBase: Schema.optionalKey(Schema.NullOr(Schema.String)),
   preparedAttachments: Schema.optionalKey(Schema.Array(ChatAttachment)),
   snapshotOid: Schema.optionalKey(Schema.NullOr(Schema.String)),
   snapshotRef: Schema.optionalKey(Schema.NullOr(Schema.String)),
@@ -367,6 +369,7 @@ export const DiscussionReviewTarget = Schema.Struct({
   stage: Schema.optionalKey(TrimmedNonEmptyString),
   focus: Schema.optionalKey(TrimmedNonEmptyString),
   frozenTargetOid: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  frozenCompareBase: Schema.optionalKey(Schema.NullOr(Schema.String)),
   frozenSnapshotRef: Schema.optionalKey(Schema.NullOr(Schema.String)),
   frozenBranch: Schema.optionalKey(Schema.NullOr(Schema.String)),
   frozenDirty: Schema.optionalKey(Schema.Boolean),
@@ -462,14 +465,69 @@ export const DiscussionReviewSnapshot = Schema.Struct({
 });
 export type DiscussionReviewSnapshot = typeof DiscussionReviewSnapshot.Type;
 
+export const DiscussionDeliveryMemberMode = Schema.Literals([
+  "full",
+  "budgeted_history_attachment",
+  "budgeted_inline",
+  "failed_pre_send",
+]);
+export type DiscussionDeliveryMemberMode = typeof DiscussionDeliveryMemberMode.Type;
+
+export const DiscussionDeliveryMemberRecord = Schema.Struct({
+  mode: DiscussionDeliveryMemberMode,
+  originalChars: Schema.optionalKey(NonNegativeInt),
+  sentChars: Schema.optionalKey(NonNegativeInt),
+  omittedTurns: Schema.optionalKey(NonNegativeInt),
+  historyAttachmentId: Schema.optionalKey(TrimmedNonEmptyString),
+  reason: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type DiscussionDeliveryMemberRecord = typeof DiscussionDeliveryMemberRecord.Type;
+
+export const DiscussionTurnDelivery = Schema.Struct({
+  turn: NonNegativeInt,
+  members: Schema.Record(Schema.String, DiscussionDeliveryMemberRecord),
+  passes: Schema.optionalKey(Schema.Record(Schema.String, DiscussionDeliveryMemberRecord)),
+  stopReason: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type DiscussionTurnDelivery = typeof DiscussionTurnDelivery.Type;
+
+export function resolveDiscussionMemberDelivery(
+  turnDelivery: DiscussionTurnDelivery | null | undefined,
+  pass: number,
+  member: number,
+): DiscussionDeliveryMemberRecord | undefined {
+  if (!turnDelivery) return undefined;
+  if (turnDelivery.passes !== undefined) {
+    return turnDelivery.passes[`${pass}:${member}`];
+  }
+  return pass === 0 ? turnDelivery.members[String(member)] : undefined;
+}
+
 export const discussionImplStep = (seq: number) => `impl-${seq}`;
 export const discussionReviewStep = (turn: number) => `review-${turn}`;
 export const discussionStageReviewStep = (seq: number) => `stage-review-${seq}`;
+export const discussionDeliveryStep = (turn: number) => `delivery-${turn}`;
 
 const decodeImplementationLink = Schema.decodeUnknownOption(DiscussionImplementationLink);
 const decodeImplementationUnlink = Schema.decodeUnknownOption(DiscussionImplementationUnlink);
 const decodeReviewSnapshot = Schema.decodeUnknownOption(DiscussionReviewSnapshot);
 const decodeStageReviewRecord = Schema.decodeUnknownOption(DiscussionStageReviewRecord);
+const decodeTurnDelivery = Schema.decodeUnknownOption(DiscussionTurnDelivery);
+
+export function resolveDiscussionTurnDeliveries(
+  steps: ReadonlyArray<DiscussionStep>,
+): ReadonlyMap<number, DiscussionTurnDelivery> {
+  const byTurn = new Map<number, DiscussionTurnDelivery>();
+  for (const step of steps) {
+    if (step.status !== "completed" || !step.name.startsWith("delivery-")) continue;
+    const raw = step.name.slice("delivery-".length);
+    if (!/^\d+$/.test(raw)) continue;
+    const decoded = decodeTurnDelivery(step.result);
+    if (Option.isNone(decoded)) continue;
+    byTurn.set(Number(raw), decoded.value);
+  }
+  return byTurn;
+}
 
 export function nextDiscussionStageReviewSeq(
   steps: ReadonlyArray<Pick<DiscussionStep, "name">>,
@@ -499,6 +557,7 @@ export interface DiscussionStageReviewIndex {
   readonly all: ReadonlyArray<DiscussionStageReviewRecord>;
   readonly active: DiscussionStageReviewRecord | null;
   readonly latestFailed: DiscussionStageReviewRecord | null;
+  readonly latestRecoverable: DiscussionStageReviewRecord | null;
   readonly byTurn: ReadonlyMap<number, ReadonlyArray<DiscussionStageReviewRecord>>;
   readonly latestByThread: ReadonlyMap<ThreadId, DiscussionStageReviewRecord>;
 }
@@ -582,7 +641,15 @@ export function indexDiscussionStageReviews(
   }
   const latest = all.at(-1);
   const latestFailed = latest?.status === "failed" ? latest : null;
-  return { all, active, latestFailed, byTurn, latestByThread };
+  const latestRecoverable =
+    latest &&
+    (latest.status === "failed" ||
+      (latest.status === "cancelled" &&
+        latest.report !== undefined &&
+        (latest.snapshotOid != null || latest.snapshotRef != null)))
+      ? latest
+      : null;
+  return { all, active, latestFailed, latestRecoverable, byTurn, latestByThread };
 }
 
 export function resolveActiveDiscussionStageReview(
@@ -630,16 +697,18 @@ export function resolveDiscussionStageReviewForThread(
     (review) => review.status === "armed" || review.status === "reviewing",
   );
   if (activeInFlight !== undefined) return activeInFlight;
+  const latestForThread = forThread.at(-1)!;
   if (latestRunId != null) {
-    for (let cursor = forThread.length - 1; cursor >= 0; cursor -= 1) {
-      const candidate = forThread[cursor]!;
-      if (candidate.status === "awaiting_confirmation") break;
-      if (
-        candidate.status === "failed" &&
-        (candidate.implementationRunId === latestRunId || candidate.settledRunId === latestRunId)
-      ) {
-        return candidate;
-      }
+    const matchesLatestRun =
+      latestForThread.implementationRunId === latestRunId ||
+      latestForThread.settledRunId === latestRunId;
+    if (matchesLatestRun) {
+      const isRecoverableLatest =
+        latestForThread.status === "failed" ||
+        (latestForThread.status === "cancelled" &&
+          latestForThread.report !== undefined &&
+          (latestForThread.snapshotOid != null || latestForThread.snapshotRef != null));
+      if (isRecoverableLatest) return latestForThread;
     }
   }
   return index.latestByThread.get(threadId) ?? null;
@@ -742,6 +811,57 @@ export const discussionMessageStep = (turn: number) => `message-${turn}`;
 export const discussionReplyStep = (turn: number, round: number, member: number) =>
   `reply-${turn}-${round}-${member}`;
 export const discussionSummaryStep = (turn: number) => `summary-${turn}`;
+
+const decodeDiscussionMessageOption = Schema.decodeUnknownOption(DiscussionMessage);
+
+/**
+ * Shared server/client superseding check scoped to a single implementation thread:
+ * returns true if a newer stage review or a subsequent manual/auto review message for the
+ * same `threadId` already superseded `review`.
+ */
+export function isDiscussionStageReviewSuperseded(
+  steps: ReadonlyArray<DiscussionStep & { readonly endedAt?: string | null | undefined }>,
+  review: Pick<DiscussionStageReviewRecord, "reviewId" | "threadId" | "status" | "updatedAt">,
+): boolean {
+  const forThread = resolveDiscussionStageReviews(steps).filter(
+    (item) => item.threadId === review.threadId,
+  );
+  const reviewIdx = forThread.findIndex((item) => item.reviewId === review.reviewId);
+  if (reviewIdx >= 0 && reviewIdx < forThread.length - 1) {
+    return true;
+  }
+
+  let reviewStepIndex = -1;
+  for (let index = steps.length - 1; index >= 0; index -= 1) {
+    const step = steps[index]!;
+    if (!step.name.startsWith("stage-review-")) continue;
+    const decoded = decodeStageReviewRecord(step.result);
+    if (Option.isSome(decoded) && decoded.value.reviewId === review.reviewId) {
+      reviewStepIndex = index;
+      break;
+    }
+  }
+  const reviewAtMs = Date.parse(review.updatedAt);
+  for (let index = 0; index < steps.length; index += 1) {
+    const step = steps[index]!;
+    if (!step.name.startsWith("message-") || step.status !== "completed") continue;
+    const endedAtMs = step.endedAt ? Date.parse(step.endedAt) : Number.NaN;
+    if (Number.isFinite(reviewAtMs) && Number.isFinite(endedAtMs)) {
+      if (endedAtMs < reviewAtMs) continue;
+    } else if (reviewStepIndex < 0 || index <= reviewStepIndex) {
+      continue;
+    }
+    const decoded = decodeDiscussionMessageOption(step.result);
+    if (
+      Option.isSome(decoded) &&
+      decoded.value.reviewTarget?.threadId === review.threadId &&
+      decoded.value.reviewTarget.stageReviewId !== review.reviewId
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 export const DISCUSSION_FOLLOW_UPS = 2;
 export const DISCUSSION_PASS = "[[PASS]]";
 
@@ -840,6 +960,10 @@ export const DiscussionAction = Schema.Struct({
     Schema.TaggedStruct("resolveStageReview", {
       reviewId: TrimmedNonEmptyString,
       resolution: Schema.Literal("accepted"),
+    }),
+    Schema.TaggedStruct("rerunStageReview", {
+      reviewId: TrimmedNonEmptyString,
+      idempotencyKey: TrimmedNonEmptyString,
     }),
   ]),
 });

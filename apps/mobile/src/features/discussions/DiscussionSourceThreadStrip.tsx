@@ -3,6 +3,7 @@ import {
   deriveDiscussionStageReviewDisplay,
   isDiscussionStageReviewActive,
   resolveDiscussionStageReviewRearmPlan,
+  resolveDiscussionStageReviewRerunPlan,
 } from "@t3tools/client-runtime/discussion";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/models";
@@ -28,6 +29,7 @@ import {
   cancelDiscussionStageReview,
   rearmDiscussionStageReview,
   reopenAndStageDiscussionReview,
+  rerunDiscussionStageReview,
 } from "./discussionImplementationActions";
 import { openSourceDiscussionRoute } from "./discussionState";
 
@@ -80,6 +82,8 @@ export function DiscussionSourceThreadStrip(props: DiscussionSourceThreadStripPr
   const supportsStageReview = serverConfig?.environment.capabilities.discussionStageReview === true;
   const supportsAutoRevise =
     serverConfig?.environment.capabilities.discussionStageAutoRevise === true;
+  const supportsStageReviewRerun =
+    serverConfig?.environment.capabilities.discussionStageReviewRerun === true;
   const discussionEnded = props.source.discussionEnded;
   const canStageOrReopen = !discussionEnded || props.source.canReopen;
   const displayTitle = props.source.title.trim() || gt`Discussion`;
@@ -102,8 +106,25 @@ export function DiscussionSourceThreadStrip(props: DiscussionSourceThreadStripPr
       : EMPTY_ZERO_ATOM,
   );
   const latestRunId = props.thread.latestRun?.runId ?? null;
+  const rerunPlan =
+    !activeStageReview &&
+    props.source.stageReviewSupersededByManualReview !== true &&
+    props.thread.archivedAt === null
+      ? resolveDiscussionStageReviewRerunPlan({
+          record: props.source.stageReview,
+          isWorking: isRunning,
+          latestRunId,
+          discussionEnded,
+          discussionPaused: props.source.discussionPaused,
+          discussionArchived: props.source.discussionArchived,
+          hasBlockingStageReview: props.source.hasBlockingStageReview,
+          supportsStageReviewRerun,
+          resolve: m,
+        })
+      : null;
   const rearmPlan =
     !activeStageReview &&
+    !rerunPlan &&
     props.source.stageReviewSupersededByManualReview !== true &&
     props.thread.archivedAt === null
       ? resolveDiscussionStageReviewRearmPlan({
@@ -180,6 +201,22 @@ export function DiscussionSourceThreadStrip(props: DiscussionSourceThreadStripPr
     }
   };
 
+  const handleRerunStageReview = async () => {
+    if (!rerunPlan || rearmingStageReview) return;
+    void Haptics.selectionAsync();
+    setRearmingStageReview(true);
+    const result = await rerunDiscussionStageReview({
+      environmentId: props.source.environmentId,
+      runId: props.source.runId,
+      reviewId: rerunPlan.record.reviewId,
+      resolve: m,
+    });
+    setRearmingStageReview(false);
+    if (!result.ok) {
+      Dialog.alert(gt`Could not re-run stage review`, result.error);
+    }
+  };
+
   const handleRearmStageReview = async () => {
     if (!rearmPlan || rearmingStageReview) return;
     void Haptics.selectionAsync();
@@ -228,9 +265,11 @@ export function DiscussionSourceThreadStrip(props: DiscussionSourceThreadStripPr
   const isWarningStrip =
     activeStageReviewDisplay?.tone === "warning" ||
     failedStageReviewDisplay !== null ||
+    rerunPlan !== null ||
     warningRearmPlan !== null;
   const stripSummaryText =
     activeStageReviewDisplay?.title ??
+    rerunPlan?.bannerTitle ??
     warningRearmPlan?.bannerTitle ??
     failedStageReviewDisplay?.description ??
     failedStageReviewDisplay?.title ??
@@ -256,7 +295,7 @@ export function DiscussionSourceThreadStrip(props: DiscussionSourceThreadStripPr
           tintColorClassName={isWarningStrip ? "accent-warning-foreground" : "accent-primary"}
         />
         <Text
-          numberOfLines={failedStageReviewDisplay || warningRearmPlan ? 2 : 1}
+          numberOfLines={failedStageReviewDisplay || rerunPlan || warningRearmPlan ? 2 : 1}
           className={`min-w-0 shrink font-t3-medium text-xs ${
             isWarningStrip ? "text-warning-foreground" : "text-foreground"
           }`}
@@ -295,6 +334,23 @@ export function DiscussionSourceThreadStrip(props: DiscussionSourceThreadStripPr
             </Pressable>
           ) : null}
         </View>
+      ) : rerunPlan && canOperate ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={rerunPlan.actionLabel}
+          disabled={rearmingStageReview}
+          hitSlop={6}
+          onPress={() => void handleRerunStageReview()}
+          className="h-6 shrink-0 flex-row items-center justify-center rounded-full bg-primary px-2.5 py-0 active:opacity-75"
+        >
+          {rearmingStageReview ? (
+            <AppActivityIndicator colorClassName="accent-primary-foreground" />
+          ) : (
+            <Text className="font-t3-semibold text-2xs leading-none text-primary-foreground">
+              {rerunPlan.actionLabel}
+            </Text>
+          )}
+        </Pressable>
       ) : warningRearmPlan && canStartImplementation ? (
         <Pressable
           accessibilityRole="button"

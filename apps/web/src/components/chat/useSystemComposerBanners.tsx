@@ -12,6 +12,7 @@ import {
   resolveDiscussionPublicTitle,
   resolveDiscussionStageReviewForThread,
   resolveDiscussionStageReviewRearmPlan,
+  resolveDiscussionStageReviewRerunPlan,
   resolveStageReviewActiveStepThreadRefs,
   resolveStageReviewReplyProgress,
 } from "@t3tools/client-runtime/discussion";
@@ -64,6 +65,7 @@ import {
   cancelDiscussionStageReview,
   readRememberedDiscussionImplementationSource,
   rearmDiscussionStageReview,
+  rerunDiscussionStageReview,
   stageDiscussionAudience,
   stageDiscussionReviewAndOpen,
   useDiscussionWorkflowRunDetails,
@@ -335,8 +337,25 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
     serverConfig?.environment.capabilities.discussionStageReview === true;
   const sourceSupportsAutoRevise =
     serverConfig?.environment.capabilities.discussionStageAutoRevise === true;
-  const stageReviewRearmPlan =
+  const sourceSupportsStageReviewRerun =
+    serverConfig?.environment.capabilities.discussionStageReviewRerun === true;
+  const stageReviewRerunPlan =
     resolvedDiscussionBackLink?.detail && discussionBackLink
+      ? resolveDiscussionStageReviewRerunPlan({
+          record: threadStageReview,
+          steps: resolvedDiscussionBackLink.detail.steps,
+          isWorking: discussionBackLink.isWorking,
+          latestRunId: discussionBackLink.thread.latestRun?.runId,
+          discussionEnded: discussionIsEnded,
+          discussionPaused: discussionIsPaused,
+          discussionArchived: discussionIsArchived,
+          hasBlockingStageReview: sourceHasBlockingStageReview,
+          supportsStageReviewRerun: sourceSupportsStageReviewRerun,
+          resolve: messages,
+        })
+      : null;
+  const stageReviewRearmPlan =
+    resolvedDiscussionBackLink?.detail && discussionBackLink && !stageReviewRerunPlan
       ? resolveDiscussionStageReviewRearmPlan({
           record: threadStageReview,
           steps: resolvedDiscussionBackLink.detail.steps,
@@ -421,6 +440,18 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
     setCancellingStageReview(false);
   };
   const handleCancelStageReviewStable = useStableCallback(handleCancelStageReview);
+
+  const handleRerunStageReview = async () => {
+    if (!resolvedDiscussionBackLink || !stageReviewRerunPlan || rearmingStageReview) return;
+    setRearmingStageReview(true);
+    await rerunDiscussionStageReview({
+      environmentId: resolvedDiscussionBackLink.environmentId,
+      runId: resolvedDiscussionBackLink.runId,
+      reviewId: stageReviewRerunPlan.record.reviewId,
+    });
+    setRearmingStageReview(false);
+  };
+  const handleRerunStageReviewStable = useStableCallback(handleRerunStageReview);
 
   const handleRearmStageReview = async () => {
     if (
@@ -705,7 +736,7 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
       const latestRunId = discussionBackLink.thread.latestRun?.runId ?? null;
       const stageReviewSupersededByManualReview =
         threadStageReview !== null &&
-        stageStatus === "failed" &&
+        (stageStatus === "failed" || stageStatus === "cancelled") &&
         resolvedDiscussionBackLink.detail !== null &&
         hasDiscussionReviewAfterFailedStageReview(
           resolvedDiscussionBackLink.detail.steps,
@@ -713,14 +744,15 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
           threadStageReview,
         );
       const showFailedStageReview =
-        stageStatus === "failed" &&
         !stageReviewSupersededByManualReview &&
         !discussionBackLink.isWorking &&
-        (threadStageReview?.implementationRunId === undefined ||
-          latestRunId === null ||
-          latestRunId === threadStageReview.implementationRunId ||
-          (threadStageReview.settledRunId !== undefined &&
-            latestRunId === threadStageReview.settledRunId));
+        (stageReviewRerunPlan !== null ||
+          (stageStatus === "failed" &&
+            (threadStageReview?.implementationRunId === undefined ||
+              latestRunId === null ||
+              latestRunId === threadStageReview.implementationRunId ||
+              (threadStageReview.settledRunId !== undefined &&
+                latestRunId === threadStageReview.settledRunId))));
 
       if (threadStageReview && stageStatus === "armed") {
         const display = deriveDiscussionStageReviewDisplay({
@@ -818,7 +850,12 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
           ),
         });
       } else if (threadStageReview && showFailedStageReview) {
+        const canRerunHere =
+          stageReviewRerunPlan !== null &&
+          canUpdateSourceDiscussion &&
+          discussionBackLink.thread.archivedAt === null;
         const canRearmHere =
+          !canRerunHere &&
           stageReviewRearmPlan !== null &&
           canStartSourceImplementation &&
           discussionBackLink.thread.archivedAt === null;
@@ -828,17 +865,28 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
           group: "attention",
           icon: <AlertTriangleIcon />,
           title:
+            stageReviewRerunPlan?.bannerTitle ??
             stageReviewRearmPlan?.bannerTitle ??
             gt`Auto-review skipped · ${{
               stage: formatDiscussionStageReviewStage(threadStageReview.stage, messages),
             }}`,
           description:
-            threadStageReview.reasonCode !== undefined || threadStageReview.reason !== undefined
+            stageReviewRerunPlan?.bannerDescription ??
+            (threadStageReview.reasonCode !== undefined || threadStageReview.reason !== undefined
               ? formatDiscussionStageReviewReason(threadStageReview, messages)
-              : sourceDiscussionTitle,
+              : sourceDiscussionTitle),
           actions: (
             <>
-              {canRearmHere ? (
+              {canRerunHere ? (
+                <Button
+                  size="xs"
+                  variant="default"
+                  disabled={rearmingStageReview}
+                  onClick={() => void handleRerunStageReviewStable()}
+                >
+                  {stageReviewRerunPlan.actionLabel}
+                </Button>
+              ) : canRearmHere ? (
                 <Button
                   size="xs"
                   variant="default"
@@ -851,7 +899,7 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
               {canReviewNow ? (
                 <Button
                   size="xs"
-                  variant={canRearmHere ? "outline" : "default"}
+                  variant={canRerunHere || canRearmHere ? "outline" : "default"}
                   disabled={stagingDiscussionReview || !canUpdateSourceDiscussion}
                   onClick={() => void handleReviewInDiscussionStable()}
                 >

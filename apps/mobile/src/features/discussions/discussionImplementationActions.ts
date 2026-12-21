@@ -472,6 +472,46 @@ export async function rearmDiscussionStageReview(input: {
   };
 }
 
+export async function rerunDiscussionStageReview(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly reviewId: string;
+  readonly resolve: M;
+}): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: string }> {
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    serverEnvironment.updateDiscussion,
+    {
+      environmentId: input.environmentId,
+      input: {
+        runId: input.runId,
+        turn: 0,
+        action: {
+          _tag: "rerunStageReview",
+          reviewId: input.reviewId,
+          idempotencyKey: uuidv4(),
+        },
+      },
+    },
+    { label: "discussion rerun stage review", reportFailure: false },
+  );
+  if (result._tag === "Success") {
+    appAtomRegistry.refresh(
+      serverEnvironment.workflowRun({
+        environmentId: input.environmentId,
+        input: { runId: input.runId },
+      }),
+    );
+    return { ok: true };
+  }
+  return {
+    ok: false,
+    error:
+      thrownErrorMessage(squashAtomCommandFailure(result), input.resolve) ??
+      input.resolve(msg("Could not re-run stage review")),
+  };
+}
+
 export async function resolveDiscussionStageReview(input: {
   readonly environmentId: EnvironmentId;
   readonly runId: string;

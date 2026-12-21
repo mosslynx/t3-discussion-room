@@ -601,6 +601,32 @@ export class WorkflowStore extends Context.Service<
     /** The hook's token: the one kept for it, or `fresh` from now on. */
     readonly hookToken: (hookId: string, fresh: string) => Effect.Effect<string>;
     readonly steps: (runId: string) => Effect.Effect<ReadonlyArray<StepRow>>;
+    /** Lightweight indexed read of only the current turn/pass reply statuses and delivery step. */
+    readonly discussionPassSteps?: (
+      runId: string,
+      turn: number,
+      pass: number,
+    ) => Effect.Effect<
+      ReadonlyArray<{
+        readonly name: string;
+        readonly status: string;
+        readonly detail: string | null;
+        readonly thread_id: string | null;
+        readonly result_json: string | null;
+      }>
+    >;
+    /** Atomically upserts a turn's delivery metadata without clearing prior passes mid-write. */
+    readonly upsertDiscussionDelivery?: (
+      runId: string,
+      name: string,
+      delivery: Schema.Json,
+    ) => Effect.Effect<void>;
+    /** Atomically marks a member reply as failed pre-send (with durable mark) unless already started/completed. */
+    readonly recordDiscussionPreSendFailure?: (
+      runId: string,
+      name: string,
+      reason: string,
+    ) => Effect.Effect<void>;
     /** Whether the run's step of that name waits for a place in a pool. */
     readonly queuesForPlace: (runId: string, name: string) => Effect.Effect<boolean>;
     /**
@@ -676,7 +702,7 @@ export const make = Effect.gen(function* () {
     );
   // Avoid acquiring another transaction for every unrelated workflow step.
   const discussionStep = (name: string) =>
-    /^(?:message|reply|summary|review|first|second)-\d/.test(name);
+    /^(?:message|reply|summary|review|delivery|first|second)-\d/.test(name);
   const stepChange =
     (runId: string, name: string) =>
     <A, E>(effect: Effect.Effect<A, E>) =>
@@ -1371,6 +1397,108 @@ export const make = Effect.gen(function* () {
       `.pipe(Effect.orDie);
       return mark ? mark.name.slice(DISCUSSION_REOPEN.length) : runId;
     }),
+    discussionPassSteps: Effect.fn("WorkflowStore.discussionPassSteps")(function* (
+      runId: string,
+      turn: number,
+      pass: number,
+    ) {
+      const replyPrefix = `reply-${turn}-${pass}-`;
+      const deliveryName = `delivery-${turn}`;
+      return yield* sql<{
+        readonly name: string;
+        readonly status: string;
+        readonly detail: string | null;
+        readonly thread_id: string | null;
+        readonly result_json: string | null;
+      }>`
+        SELECT
+          name,
+          status,
+          detail,
+          thread_id,
+          CASE WHEN name = ${deliveryName} THEN result_json ELSE NULL END AS result_json
+        FROM workflow_steps
+        WHERE run_id = ${runId}
+          AND (
+            name = ${deliveryName}
+            OR (name >= ${replyPrefix} AND name < ${prefixUpperBound(replyPrefix)})
+          )
+      `.pipe(Effect.orDie);
+    }),
+    upsertDiscussionDelivery: Effect.fn("WorkflowStore.upsertDiscussionDelivery")(function* (
+      runId: string,
+      name: string,
+      delivery: Schema.Json,
+    ) {
+      const at = yield* now;
+      yield* write(
+        runId,
+        withDiscussionChange(
+          runId,
+          sql`
+            INSERT INTO workflow_steps (run_id, name, kind, status, attempts, started_at, ended_at, result_json)
+            VALUES (${runId}, ${name}, 'step', 'completed', 1, ${at}, ${at}, ${jsonText(delivery)})
+            ON CONFLICT (run_id, name) DO UPDATE
+            SET kind = 'step',
+                status = 'completed',
+                attempts = attempts + 1,
+                detail = NULL,
+                ended_at = excluded.ended_at,
+                result_json = excluded.result_json
+          `,
+        ),
+      );
+    }, Effect.uninterruptible),
+    recordDiscussionPreSendFailure: Effect.fn("WorkflowStore.recordDiscussionPreSendFailure")(
+      function* (runId: string, name: string, reason: string) {
+        const at = yield* now;
+        const markName = `discussion-pre-send-fail:${name}`;
+        yield* write(
+          runId,
+          withDiscussionChange(
+            runId,
+            Effect.gen(function* () {
+              const existing = (yield* sql<{
+                readonly status: string;
+                readonly thread_id: string | null;
+              }>`
+                SELECT status, thread_id
+                FROM workflow_steps
+                WHERE run_id = ${runId} AND name = ${name}
+              `)[0];
+              if (
+                existing !== undefined &&
+                (existing.status === "completed" || existing.thread_id !== null)
+              ) {
+                return;
+              }
+              const cutDetail = detailCut(reason);
+              yield* sql`
+                INSERT INTO workflow_steps (run_id, name, kind, status, attempts, detail, started_at, ended_at)
+                VALUES (${runId}, ${name}, 'agent', 'failed', 1, ${cutDetail}, ${at}, ${at})
+                ON CONFLICT (run_id, name) DO UPDATE
+                SET kind = 'agent',
+                    status = 'failed',
+                    attempts = attempts + 1,
+                    detail = excluded.detail,
+                    result_json = NULL,
+                    said = NULL,
+                    thread_id = NULL,
+                    environment_id = NULL,
+                    turn_id = NULL,
+                    ended_at = excluded.ended_at
+              `;
+              yield* sql`
+                INSERT INTO workflow_marks (run_id, name, count)
+                VALUES (${runId}, ${markName}, 1)
+                ON CONFLICT (run_id, name) DO UPDATE SET count = count + 1
+              `;
+            }),
+          ),
+        );
+      },
+      Effect.uninterruptible,
+    ),
     activeStageReviewDiscussionRunIds: Effect.gen(function* () {
       const rows = yield* sql<{ run_id: string }>`
         SELECT DISTINCT r.run_id
@@ -1415,6 +1543,49 @@ export const make = Effect.gen(function* () {
                 INSERT INTO workflow_marks (run_id, name, count)
                 VALUES (${runId}, ${DISCUSSION_REOPEN + executionId}, ${nextTurn})
               `;
+              // Preserve the ended run's stop reason on its last turn so reopening a legacy
+              // stopped discussion never drops the explanation behind missing replies.
+              if (nextTurn > 0) {
+                const endedRows = yield* sql<{ readonly detail: string | null }>`
+                  SELECT detail FROM workflow_runs
+                  WHERE run_id = ${runId} AND workflow = ${DISCUSSION_WORKFLOW} AND ended_at IS NOT NULL
+                `;
+                const stopDetail = endedRows[0]?.detail?.trim();
+                if (stopDetail) {
+                  const lastTurn = nextTurn - 1;
+                  const deliveryStepName = `delivery-${lastTurn}`;
+                  const existingDelivery = yield* sql<{ readonly result_json: string | null }>`
+                    SELECT result_json FROM workflow_steps
+                    WHERE run_id = ${runId} AND name = ${deliveryStepName}
+                  `;
+                  if (existingDelivery.length === 0) {
+                    const at = yield* now;
+                    const payload = jsonText({
+                      turn: lastTurn,
+                      members: {},
+                      stopReason: stopDetail,
+                    });
+                    yield* sql`
+                      INSERT INTO workflow_steps (run_id, name, kind, status, attempts, started_at, ended_at, result_json)
+                      VALUES (${runId}, ${deliveryStepName}, 'step', 'completed', 1, ${at}, ${at}, ${payload})
+                    `;
+                  } else if (existingDelivery[0]?.result_json) {
+                    const parsed = jsonValue(existingDelivery[0].result_json);
+                    if (
+                      parsed !== null &&
+                      typeof parsed === "object" &&
+                      !Array.isArray(parsed) &&
+                      !("stopReason" in parsed)
+                    ) {
+                      yield* sql`
+                        UPDATE workflow_steps
+                        SET result_json = ${jsonText({ ...parsed, stopReason: stopDetail })}
+                        WHERE run_id = ${runId} AND name = ${deliveryStepName}
+                      `;
+                    }
+                  }
+                }
+              }
               yield* sql`
                 UPDATE workflow_runs SET status = 'running', detail = NULL, result_json = NULL, ended_at = NULL,
                   pauses = 0, held = 0, engine_pruned_at = NULL

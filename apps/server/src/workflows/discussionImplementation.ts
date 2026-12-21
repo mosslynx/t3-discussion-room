@@ -1209,9 +1209,15 @@ export const prepareDiscussionReview = Effect.fn("DiscussionImplementation.prepa
     );
     const memberSync: Record<string, DiscussionMemberSyncStatus> = Object.fromEntries(syncEntries);
 
+    const hasFrozenCompareBase =
+      input.reviewTarget.stageReviewId !== undefined &&
+      input.reviewTarget.frozenCompareBase !== undefined;
+    const compareBaseRef = hasFrozenCompareBase
+      ? input.reviewTarget.frozenCompareBase!
+      : (input.previousReviewOid ?? input.baseRef);
     const compareBase =
-      targetOid !== null && implCwd !== null && git !== null
-        ? yield* resolveCommitOid(git, implCwd, input.previousReviewOid ?? input.baseRef)
+      targetOid !== null && implCwd !== null && git !== null && compareBaseRef !== null
+        ? yield* resolveCommitOid(git, implCwd, compareBaseRef)
         : null;
 
     const createdAt = DateTime.formatIso(yield* DateTime.now);
@@ -1231,7 +1237,9 @@ export const prepareDiscussionReview = Effect.fn("DiscussionImplementation.prepa
       implThread,
       gitCwd: implCwd,
       multiRepo,
-      previousReviewOid: input.previousReviewOid,
+      previousReviewOid: hasFrozenCompareBase
+        ? input.reviewTarget.frozenCompareBase!
+        : input.previousReviewOid,
       assistantSummary,
       stageReportSection,
       git,

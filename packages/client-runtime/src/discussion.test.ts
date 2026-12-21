@@ -17,12 +17,14 @@ import {
   RunId,
   SourceControlProviderKind,
   ThreadId,
+  discussionDeliveryStep,
   discussionImplStep,
   discussionMemberStep,
   discussionMessageStep,
   discussionProjectTag,
   discussionReplyStep,
   discussionStageReviewStep,
+  resolveDiscussionStageReviewForThread,
   type DiscussionImplementationLink,
   type DiscussionInput,
   type DiscussionMessage,
@@ -94,10 +96,13 @@ import {
   findDiscussionMemberMentions,
   findDiscussionSourceFromMessages,
   findDiscussionSourcesFromMessages,
+  formatDiscussionDeliveryBadge,
+  formatDiscussionDeliveryTooltip,
   formatDiscussionMemberMentionHref,
   formatDiscussionQueuedScope,
   formatDiscussionQuotedSourcesQuestion,
   formatDiscussionReplyToQuestion,
+  formatDiscussionStageReviewAutoStopReason,
   formatDiscussionStageReviewStage,
   groupSidebarProjectEntries,
   hasDiscussionReviewAfterFailedStageReview,
@@ -113,10 +118,14 @@ import {
   removeDiscussionDraftQuote,
   resolveDiscussionPublicTitle,
   resolveDiscussionLinkableImplementations,
+  resolveDiscussionMemberDelivery,
   resolveDiscussionMemberMemoryEligibility,
+  resolveDiscussionMissingReplyReason,
   resolveDiscussionReviewStagedState,
   resolveDiscussionStageReviewRearmPlan,
+  resolveDiscussionStageReviewRerunPlan,
   resolveDiscussionSummaryAttribution,
+  resolveDiscussionTurnDeliveries,
   resolveNewDiscussionProjects,
   searchSidebarDiscussions,
   setDiscussionProcessOverrides,
@@ -2278,5 +2287,211 @@ describe("client-runtime discussion logic", () => {
         resolve,
       }),
     ).toBeNull();
+  });
+
+  it("resolves snapshot re-review plans, incomplete coverage stop reason, and on-demand delivery badges", () => {
+    const implThreadId = ThreadId.make("thread:impl:ca1def9");
+    const run14 = RunId.make("run:impl:14");
+    const run15 = RunId.make("run:impl:15");
+    const cancelledWithSnapshot = {
+      reviewId: "stage-review:rev6",
+      threadId: implThreadId,
+      implementationRunId: run14,
+      settledRunId: run14,
+      stage: "Phase 2 Rev6",
+      followUps: 4,
+      maxAutoRevisions: 3 as const,
+      autoRevisionCount: 0,
+      status: "cancelled" as const,
+      reasonCode: "discussion_ended" as const,
+      snapshotOid: "ca1def9000000000000000000000000000000000",
+      snapshotRef: null,
+      report: {
+        stage: "Phase 2 Rev6",
+        status: "ready_for_review" as const,
+        completed: ["Fixed queue dispatch"],
+        verification: ["pnpm test 55/55"],
+      },
+      createdAt: "2026-12-21T14:16:00.000Z",
+      updatedAt: "2026-12-21T14:20:01.000Z",
+    };
+
+    const rerunPlan = resolveDiscussionStageReviewRerunPlan({
+      record: cancelledWithSnapshot,
+      isWorking: false,
+      latestRunId: run14,
+      discussionEnded: false,
+      supportsStageReviewRerun: true,
+    });
+    expect(rerunPlan).toMatchObject({
+      bannerTone: "warning",
+      bannerTitle: "Auto-review interrupted · Phase 2 Rev6",
+      actionLabel: "Re-review snapshot",
+    });
+
+    // Suppressed when implementation moved to a newer run, is actively running, or server lacks capability.
+    expect(
+      resolveDiscussionStageReviewRerunPlan({
+        record: cancelledWithSnapshot,
+        isWorking: false,
+        latestRunId: run15,
+        discussionEnded: false,
+        supportsStageReviewRerun: true,
+      }),
+    ).toBeNull();
+    expect(
+      resolveDiscussionStageReviewRerunPlan({
+        record: cancelledWithSnapshot,
+        isWorking: true,
+        latestRunId: run14,
+        discussionEnded: false,
+        supportsStageReviewRerun: true,
+      }),
+    ).toBeNull();
+    expect(
+      resolveDiscussionStageReviewRerunPlan({
+        record: cancelledWithSnapshot,
+        isWorking: false,
+        latestRunId: run14,
+        discussionEnded: false,
+        supportsStageReviewRerun: false,
+      }),
+    ).toBeNull();
+
+    // Incomplete coverage auto-stop reason and delivery metadata helpers.
+    expect(formatDiscussionStageReviewAutoStopReason("incomplete_coverage")).toContain(
+      "Not all invited discussion members",
+    );
+    const deliveries = resolveDiscussionTurnDeliveries([
+      {
+        name: discussionDeliveryStep(31),
+        status: "completed",
+        result: {
+          turn: 31,
+          members: {
+            "0": { mode: "full", originalChars: 5661, sentChars: 5661 },
+            "4": {
+              mode: "budgeted_history_attachment",
+              originalChars: 322031,
+              sentChars: 24000,
+              omittedTurns: 28,
+              historyAttachmentId: "workflow-abc-123-md",
+            },
+            "5": {
+              mode: "budgeted_inline",
+              originalChars: 150000,
+              sentChars: 20000,
+              omittedTurns: 5,
+            },
+          },
+          passes: {
+            "0:4": { mode: "full", originalChars: 1200, sentChars: 1200 },
+            "1:4": {
+              mode: "budgeted_history_attachment",
+              originalChars: 322031,
+              sentChars: 24000,
+              omittedTurns: 28,
+              historyAttachmentId: "workflow-abc-123-md",
+            },
+          },
+          stopReason: "Legacy stop reason preserved on reopen",
+        },
+      },
+    ]);
+    expect(formatDiscussionDeliveryBadge(deliveries.get(31)?.members["0"])).toBeNull();
+    expect(formatDiscussionDeliveryBadge(deliveries.get(31)?.members["4"])).toBe(
+      "On-demand history",
+    );
+    expect(resolveDiscussionMemberDelivery(deliveries.get(31), 0, 4)?.mode).toBe("full");
+    expect(resolveDiscussionMemberDelivery(deliveries.get(31), 1, 4)?.mode).toBe(
+      "budgeted_history_attachment",
+    );
+    // Strict pass scoping: when `passes` is present, missing pass entries must NOT fall back to `members`.
+    const passOnlyFailed = resolveDiscussionTurnDeliveries([
+      {
+        name: discussionDeliveryStep(32),
+        status: "completed",
+        result: {
+          turn: 32,
+          members: {
+            "4": {
+              mode: "failed_pre_send",
+              originalChars: 130_000,
+              reason: "Pass 1 failed",
+            },
+          },
+          passes: {
+            "1:4": {
+              mode: "failed_pre_send",
+              originalChars: 130_000,
+              reason: "Pass 1 failed",
+            },
+          },
+        },
+      },
+    ]);
+    expect(resolveDiscussionMemberDelivery(passOnlyFailed.get(32), 0, 4)).toBeUndefined();
+    expect(resolveDiscussionMemberDelivery(passOnlyFailed.get(32), 1, 4)?.mode).toBe(
+      "failed_pre_send",
+    );
+    for (const unrecoverableReason of [
+      "thread_deleted_or_archived",
+      "thread_unlinked",
+      "newer_run_started",
+    ] as const) {
+      expect(
+        resolveDiscussionStageReviewRerunPlan({
+          record: { ...cancelledWithSnapshot, reasonCode: unrecoverableReason },
+          isWorking: false,
+          latestRunId: run14,
+          discussionEnded: false,
+          supportsStageReviewRerun: true,
+        }),
+      ).toBeNull();
+    }
+    for (const recoverableReason of ["queued_cancelled", "queued_replaced"] as const) {
+      expect(
+        resolveDiscussionStageReviewRerunPlan({
+          record: { ...cancelledWithSnapshot, reasonCode: recoverableReason },
+          isWorking: false,
+          latestRunId: run14,
+          discussionEnded: false,
+          supportsStageReviewRerun: true,
+        }),
+      ).not.toBeNull();
+    }
+    expect(formatDiscussionDeliveryTooltip(deliveries.get(31)?.members["4"])).toContain(
+      "discussion-history.md",
+    );
+    expect(formatDiscussionDeliveryBadge(deliveries.get(31)?.members["5"])).toBeNull();
+    expect(formatDiscussionDeliveryTooltip(deliveries.get(31)?.members["5"])).toBeNull();
+    expect(
+      resolveDiscussionMissingReplyReason({
+        turnStopReason: deliveries.get(31)?.stopReason,
+        runEnded: false,
+        runDetail: null,
+      }),
+    ).toBe("Legacy stop reason preserved on reopen");
+
+    const failedA = {
+      ...cancelledWithSnapshot,
+      reviewId: "stage-review:failed-a",
+      status: "failed" as const,
+      reasonCode: "dispatch_failed" as const,
+    };
+    const cancelledB = {
+      ...cancelledWithSnapshot,
+      reviewId: "stage-review:cancelled-b",
+      status: "cancelled" as const,
+    };
+    const pickedForThread = resolveDiscussionStageReviewForThread(
+      [
+        { name: discussionStageReviewStep(0), status: "completed", result: failedA },
+        { name: discussionStageReviewStep(1), status: "completed", result: cancelledB },
+      ],
+      implThreadId,
+      run14,
+    );
+    expect(pickedForThread?.reviewId).toBe("stage-review:cancelled-b");
   });
 });

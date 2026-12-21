@@ -7,10 +7,13 @@ import {
   discussionSummaryMarkdown,
   discussionTurnSummary,
   discussionTurnTimestamp,
+  formatDiscussionDeliveryBadge,
   formatDiscussionStageReviewSkippedScreenshots,
   formatDiscussionScreenshotImport,
   isDefaultDiscussionStageReviewStage,
   isDiscussionTurnRunning,
+  resolveDiscussionMissingReplyReason,
+  type DiscussionDeliveryMemberRecord,
   type DiscussionLinkableImplementation,
 } from "@t3tools/client-runtime/discussion";
 import {
@@ -893,6 +896,10 @@ export interface DiscussionReplyRowProps {
   readonly environmentId: EnvironmentId;
   readonly runId: string;
   readonly runEnded: boolean;
+  readonly turnFinished?: boolean | undefined;
+  readonly runDetail?: string | null | undefined;
+  readonly delivery?: DiscussionDeliveryMemberRecord | undefined;
+  readonly turnStopReason?: string | null | undefined;
   readonly turnItem: DiscussionTurn;
   readonly reply: DiscussionMemberReply;
   readonly latestReplyKeyByThreadMap: ReadonlyMap<string, string>;
@@ -915,6 +922,7 @@ export interface DiscussionReplyRowProps {
 
 export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
   const gt = useGT();
+  const m = useMessages();
   const markdownStyles = useMarkdownPreviewStyles();
   const { turnItem, reply } = props;
   const { turn, message, replies } = turnItem;
@@ -954,7 +962,18 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
 
   const isRunning = step?.status === "running";
   const isFailed = step?.status === "failed";
-  const isPending = step === undefined && !props.runEnded;
+  const deliveryBadge = formatDiscussionDeliveryBadge(props.delivery, m);
+  const endedOrPreSendDetail =
+    step === undefined
+      ? resolveDiscussionMissingReplyReason({
+          memberDelivery: props.delivery,
+          turnStopReason: props.turnStopReason,
+          runEnded: props.runEnded,
+          runDetail: props.runDetail,
+        })
+      : null;
+  const isPending =
+    step === undefined && !props.runEnded && !props.turnFinished && endedOrPreSendDetail === null;
   const canCollapse = completedText !== null && completedText.length > 0;
   const canInspectActivity = !isRunning && Boolean(step?.threadId && step?.turnId);
 
@@ -1091,6 +1110,16 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
                     {`· ${modelLabel}`}
                   </Text>
                 ) : null}
+                {deliveryBadge ? (
+                  <View className="shrink-0 rounded-full border border-border-subtle bg-subtle px-1.5 py-0.5">
+                    <Text
+                      numberOfLines={1}
+                      className="font-t3-medium text-3xs text-foreground-muted"
+                    >
+                      {deliveryBadge}
+                    </Text>
+                  </View>
+                ) : null}
                 {replyTo ? (
                   replyToIndex >= 0 ? (
                     <View
@@ -1127,7 +1156,7 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
                 />
               ) : isRunning ? (
                 <AppActivityIndicator colorClassName="accent-primary" />
-              ) : isFailed ? (
+              ) : isFailed || endedOrPreSendDetail !== null ? (
                 <SymbolView
                   name="exclamationmark.circle"
                   size={15}
@@ -1346,6 +1375,8 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
             </>
           )}
         </>
+      ) : endedOrPreSendDetail !== null ? (
+        <Text className="text-sm text-danger-foreground">{endedOrPreSendDetail}</Text>
       ) : null}
     </View>
   );

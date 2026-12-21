@@ -12,8 +12,11 @@ import { isWindowsDrivePath } from "@t3tools/shared/path";
 import * as Context from "effect/Context";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import { ServerConfig } from "../config.ts";
+import { estimateFinalProviderInputChars } from "./discussionHistoryBudget.ts";
 import type { IssueAddress } from "./WorkflowForge.ts";
 
 export class WorkflowAgentError extends Schema.TaggedError<WorkflowAgentError>()(
@@ -54,8 +57,11 @@ export const discussionTranscript = Effect.fn("WorkflowAgents.discussionTranscri
   build: NonNullable<AgentLaunch["forkFallback"]>,
 ) {
   const { brief, materials } = build();
+  const configOption = yield* Effect.serviceOption(ServerConfig);
+  const attachmentsDir = Option.isSome(configOption) ? configOption.value.attachmentsDir : null;
+  const finalLength = estimateFinalProviderInputChars({ brief, materials, attachmentsDir });
   if (
-    brief.length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS ||
+    finalLength > PROVIDER_SEND_TURN_MAX_INPUT_CHARS ||
     (materials &&
       (!isMaterials(materials) || getProviderAttachmentLimitError(materials.attachments)))
   ) {

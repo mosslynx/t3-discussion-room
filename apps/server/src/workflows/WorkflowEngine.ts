@@ -63,6 +63,8 @@ import {
   DiscussionStageReviewRequest,
   discussionStageReviewStep,
   DiscussionStageVerdict,
+  isDiscussionStageReviewSuperseded,
+  resolveDiscussionReviewSnapshot,
   discussionSummaryConfigStep,
   discussionSummaryStep,
   isDiscussionArchived,
@@ -126,6 +128,7 @@ import {
   buildStageReviewServerQuestion,
   checkNewerImplementationRun,
   cleanupPendingStageReviewAttachments,
+  cloneRetainedStageReviewScreenshots,
   deleteStageReviewSnapshotRefFromCandidates,
   evaluateStageReviewVerdict,
   formatStageReviewAutoRevisePrompt,
@@ -133,6 +136,7 @@ import {
   stageReviewTitle,
   nowIsoTimestamp,
   sanitizeStageReportForPublicDisplay,
+  verifyReusableStageReviewSnapshot,
 } from "./discussionStageReview.ts";
 import {
   discussionReviewCoverage,
@@ -2153,6 +2157,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         stamped.reviewTarget.stage !== undefined ||
         stamped.reviewTarget.focus !== undefined ||
         stamped.reviewTarget.frozenTargetOid !== undefined ||
+        stamped.reviewTarget.frozenCompareBase !== undefined ||
         stamped.reviewTarget.frozenSnapshotRef !== undefined ||
         stamped.reviewTarget.frozenBranch !== undefined ||
         stamped.reviewTarget.frozenDirty !== undefined ||
@@ -2447,7 +2452,35 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     }
 
     const refToClean = input.snapshotRef ?? latestRecord.snapshotRef ?? null;
-    if (refToClean !== null) {
+    const allReviewsForCleanup = stageReviewsOf(latestSteps);
+    // Keep frozen snapshot refs whenever the review itself is still recoverable for snapshot
+    // re-review, borrowed by a rerun, or shared with another review (deleteDiscussion reclaims all).
+    const unrecoverableReason =
+      latestRecord.reasonCode === "thread_deleted_or_archived" ||
+      latestRecord.reasonCode === "thread_unlinked" ||
+      latestRecord.reasonCode === "newer_run_started";
+    const refRecoverable =
+      latestRecord.report !== undefined &&
+      latestRecord.snapshotRef != null &&
+      (latestRecord.status === "failed" || latestRecord.status === "cancelled") &&
+      !unrecoverableReason &&
+      !isDiscussionStageReviewSuperseded(
+        latestSteps.map(({ name, status, result_json, ended_at }) => ({
+          name,
+          status,
+          result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
+          endedAt: ended_at,
+        })),
+        latestRecord,
+      );
+    const refSharedOrRecoverable =
+      refToClean !== null &&
+      (latestRecord.parentReviewId !== undefined ||
+        refRecoverable ||
+        allReviewsForCleanup.some(
+          (other) => other.reviewId !== input.reviewId && other.snapshotRef === refToClean,
+        ));
+    if (refToClean !== null && !refSharedOrRecoverable) {
       let discussionProject = input.discussionProject;
       if (discussionProject === undefined) {
         const row = yield* store.run(input.runId);
@@ -3823,6 +3856,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             repliedMemberIndices.size === 1 &&
             confirmedImplementerMember !== undefined &&
             repliedMemberIndices.has(confirmedImplementerMember);
+          const invitedMembers = Option.isSome(decodedReviewMessage)
+            ? [...new Set(decodedReviewMessage.value.recipients)]
+            : [];
+          const incompleteCoverage =
+            invitedMembers.length > 1 &&
+            invitedMembers.some((member) => !repliedMemberIndices.has(member));
           const discussionChanged =
             (yield* store.hasDiscussionActivityAfterTurn(runId, reviewTurn)) ||
             isDiscussionArchived(toRun(row)) ||
@@ -3835,6 +3874,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             retainedAttachmentIds,
             summaryVerdict,
             singleSelfReview,
+            incompleteCoverage,
             discussionChanged,
           };
         }),
@@ -3907,6 +3947,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         report: inspection.record.report,
         verdict,
         singleSelfReview: inspection.singleSelfReview,
+        incompleteCoverage: inspection.incompleteCoverage,
         autoRevisionCount: inspection.record.autoRevisionCount ?? 0,
         maxAutoRevisions,
         stale: inspection.record.stale === true || stale,
@@ -4232,7 +4273,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           return;
         }
         const implementationRunId = record.implementationRunId;
-        if (implementationRunId === undefined || Option.isNone(threadManagement)) {
+        const isPrePreparedRecovery =
+          record.preparedTurn !== undefined && record.report !== undefined;
+        if (
+          !isPrePreparedRecovery &&
+          (implementationRunId === undefined || Option.isNone(threadManagement))
+        ) {
           yield* failArmed(
             "Implementation run could not be tracked.",
             "failed",
@@ -4252,9 +4298,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         yield* Effect.gen(function* () {
           // Crash recovery: if a frozen snapshot was already persisted before delivery, never re-freeze live disk.
           let preparedPayload: {
-            readonly settledRunId: RunId;
+            readonly settledRunId?: RunId | undefined;
             readonly targetOid: string | null;
             readonly snapshotRef: string | null;
+            readonly compareBase?: string | null | undefined;
             readonly branch: string | null;
             readonly dirty: boolean;
             readonly alreadyStale: boolean;
@@ -4270,7 +4317,13 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           if (record.preparedTurn !== undefined && record.report !== undefined) {
             let recoveredDisabledStop = record.autoStopReason;
             let recoveredStale = record.stale === true;
-            if ((record.maxAutoRevisions ?? 0) > 0 && recoveredDisabledStop === undefined) {
+            if (
+              (record.maxAutoRevisions ?? 0) > 0 &&
+              recoveredDisabledStop === undefined &&
+              Option.isSome(threadManagement) &&
+              (record.settledRunId ?? implementationRunId) !== undefined
+            ) {
+              const anchorRunId = (record.settledRunId ?? implementationRunId)!;
               const existingAutoAuth = yield* readStageReviewAutoAuth(runId, rootId);
               if (existingAutoAuth?.disabledAutoStopReason !== undefined) {
                 recoveredDisabledStop = existingAutoAuth.disabledAutoStopReason;
@@ -4305,7 +4358,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                   const anchorRecords = yield* Effect.result(
                     threadManagement.value
                       .getThreadRecords(record.threadId, ["runs", "attempts"], {
-                        runIds: [record.settledRunId ?? implementationRunId],
+                        runIds: [anchorRunId],
                       })
                       .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
                   );
@@ -4314,7 +4367,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                     return;
                   }
                   const anchorRun = anchorRecords.success.runs.find(
-                    (candidate) => candidate.id === (record.settledRunId ?? implementationRunId),
+                    (candidate) => candidate.id === anchorRunId,
                   );
                   if (anchorRun !== undefined) {
                     anchorModelSelection = anchorRun.modelSelection;
@@ -4362,9 +4415,14 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             activeAttachments = record.preparedAttachments ?? [];
             activeSnapshotRef = record.snapshotRef ?? null;
             preparedPayload = {
-              settledRunId: record.settledRunId ?? implementationRunId,
+              ...(record.settledRunId !== undefined || implementationRunId !== undefined
+                ? { settledRunId: record.settledRunId ?? implementationRunId }
+                : {}),
               targetOid: record.snapshotOid ?? null,
               snapshotRef: record.snapshotRef ?? null,
+              ...(record.preparedCompareBase !== undefined
+                ? { compareBase: record.preparedCompareBase }
+                : {}),
               branch: record.preparedBranch ?? null,
               dirty: record.preparedDirty === true,
               alreadyStale: recoveredStale,
@@ -4379,6 +4437,14 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               fromPersistedRecovery: true,
             };
           } else {
+            if (implementationRunId === undefined || Option.isNone(threadManagement)) {
+              yield* failArmed(
+                "Implementation run could not be tracked.",
+                "failed",
+                "implementation_failed",
+              );
+              return;
+            }
             const availability = yield* inspectImplementationThreadAvailability(record.threadId);
             if (availability.state === "archived_or_deleted") {
               yield* failArmed(
@@ -4674,7 +4740,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                   yield* recordStageReviewLocked(runId, {
                     ...current,
                     status: "reviewing",
-                    settledRunId: preparedPayload.settledRunId,
+                    ...(preparedPayload.settledRunId === undefined
+                      ? {}
+                      : { settledRunId: preparedPayload.settledRunId }),
                     reviewTurn: alreadyConsumed.turn,
                     snapshotOid:
                       alreadyConsumed.message.reviewTarget?.frozenTargetOid ??
@@ -4717,7 +4785,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                     yield* recordStageReviewLocked(runId, {
                       ...current,
                       status: "reviewing",
-                      settledRunId: preparedPayload.settledRunId,
+                      ...(preparedPayload.settledRunId === undefined
+                        ? {}
+                        : { settledRunId: preparedPayload.settledRunId }),
                       reviewTurn: current.preparedTurn,
                       snapshotOid: preparedPayload.targetOid,
                       snapshotRef: preparedPayload.snapshotRef,
@@ -4775,7 +4845,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                     yield* recordStageReviewLocked(runId, {
                       ...current,
                       status: "reviewing",
-                      settledRunId: preparedPayload.settledRunId,
+                      ...(preparedPayload.settledRunId === undefined
+                        ? {}
+                        : { settledRunId: preparedPayload.settledRunId }),
                       reviewTurn: current.preparedTurn,
                       snapshotOid: preparedPayload.targetOid,
                       snapshotRef: preparedPayload.snapshotRef,
@@ -4810,7 +4882,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 if (row.status === "paused") {
                   yield* recordStageReviewLocked(runId, {
                     ...current,
-                    settledRunId: preparedPayload.settledRunId,
+                    ...(preparedPayload.settledRunId === undefined
+                      ? {}
+                      : { settledRunId: preparedPayload.settledRunId }),
                     status: "failed",
                     reasonCode: "discussion_paused",
                     reason: "Discussion is paused; resume it and trigger review manually.",
@@ -4841,7 +4915,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 if (activeMembers.length === 0) {
                   yield* recordStageReviewLocked(runId, {
                     ...current,
-                    settledRunId: preparedPayload.settledRunId,
+                    ...(preparedPayload.settledRunId === undefined
+                      ? {}
+                      : { settledRunId: preparedPayload.settledRunId }),
                     status: "failed",
                     reasonCode: "no_active_members",
                     reason: "Discussion has no active members available to review.",
@@ -4863,7 +4939,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                   const preparedRecord = {
                     ...activeRecord,
                     status: "armed" as const,
-                    settledRunId: preparedPayload.settledRunId,
+                    ...(preparedPayload.settledRunId === undefined
+                      ? {}
+                      : { settledRunId: preparedPayload.settledRunId }),
                     preparedTurn: turn,
                     preparedBranch: preparedPayload.branch,
                     preparedDirty: preparedPayload.dirty,
@@ -4910,6 +4988,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                   stage: activeRecord.stage,
                   ...(activeRecord.focus === undefined ? {} : { focus: activeRecord.focus }),
                   frozenTargetOid: preparedPayload.targetOid,
+                  ...(preparedPayload.compareBase === undefined
+                    ? {}
+                    : { frozenCompareBase: preparedPayload.compareBase }),
                   frozenSnapshotRef: preparedPayload.snapshotRef,
                   frozenBranch: preparedPayload.branch,
                   frozenDirty: preparedPayload.dirty,
@@ -4952,8 +5033,46 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                   ),
                 );
                 if (Result.isFailure(sent)) {
+                  let preservedScreenshotIds: ReadonlyArray<string> =
+                    activeRecord.screenshotAttachmentIds ?? [];
+                  if (
+                    preservedScreenshotIds.length === 0 &&
+                    preparedPayload.attachments.length > 0 &&
+                    agents.retainMaterials
+                  ) {
+                    const retained = yield* Effect.result(
+                      agents.retainMaterials(runId, {
+                        attachments: [...preparedPayload.attachments],
+                      }),
+                    );
+                    if (Result.isSuccess(retained)) {
+                      preservedScreenshotIds = retained.success.materials.attachments.map(
+                        (item) => item.id,
+                      );
+                    }
+                  }
                   yield* recordStageReviewLocked(runId, {
                     ...activeRecord,
+                    ...(preparedPayload.settledRunId === undefined
+                      ? {}
+                      : { settledRunId: preparedPayload.settledRunId }),
+                    preparedBranch: preparedPayload.branch,
+                    preparedDirty: preparedPayload.dirty,
+                    ...(preparedPayload.compareBase === undefined
+                      ? {}
+                      : { preparedCompareBase: preparedPayload.compareBase }),
+                    snapshotOid: preparedPayload.targetOid,
+                    snapshotRef: preparedPayload.snapshotRef,
+                    report: preparedPayload.report,
+                    ...(preparedPayload.skippedOutsideRootScreenshotCount > 0
+                      ? {
+                          skippedOutsideRootScreenshotCount:
+                            preparedPayload.skippedOutsideRootScreenshotCount,
+                        }
+                      : {}),
+                    ...(preservedScreenshotIds.length > 0
+                      ? { screenshotAttachmentIds: preservedScreenshotIds }
+                      : {}),
                     status: "failed",
                     reasonCode: "dispatch_failed",
                     reason: sent.failure.problem,
@@ -4971,7 +5090,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                   yield* recordStageReviewLocked(runId, {
                     ...activeRecord,
                     status: "reviewing",
-                    settledRunId: preparedPayload.settledRunId,
+                    ...(preparedPayload.settledRunId === undefined
+                      ? {}
+                      : { settledRunId: preparedPayload.settledRunId }),
                     reviewTurn: actualTurn,
                     snapshotOid: preparedPayload.targetOid,
                     snapshotRef: preparedPayload.snapshotRef,
@@ -4996,7 +5117,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 yield* recordStageReviewLocked(runId, {
                   ...activeRecord,
                   status: "reviewing",
-                  settledRunId: preparedPayload.settledRunId,
+                  ...(preparedPayload.settledRunId === undefined
+                    ? {}
+                    : { settledRunId: preparedPayload.settledRunId }),
                   reviewTurn: turn,
                   snapshotOid: preparedPayload.targetOid,
                   snapshotRef: preparedPayload.snapshotRef,
@@ -5671,10 +5794,559 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       return yield* signalWait(address, value, options);
     },
   );
+  const rerunStageReview = Effect.fn("WorkflowEngine.rerunStageReview")(function* (
+    runId: string,
+    action: { readonly reviewId: string; readonly idempotencyKey: string },
+  ) {
+    const keyHash = yield* digest.digestHex(
+      Digest.sha256,
+      new TextEncoder().encode(`${runId}\0rerun\0${action.reviewId}\0${action.idempotencyKey}`),
+    );
+    const rerunReviewId = `stage-review:rerun:${keyHash.slice(0, 24)}`;
+
+    const toSupersededSteps = (rows: ReadonlyArray<WorkflowStore.StepRow>) =>
+      rows.map(({ name, status, result_json, ended_at }) => ({
+        name,
+        status,
+        result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
+        endedAt: ended_at,
+      }));
+
+    // Phase 1 (locked precheck): verify discussion, target stage review, compareBase, and retained screenshots.
+    const precheck = yield* discussionUpdates.withLock(
+      runId,
+      Effect.gen(function* () {
+        const row = yield* requireRun(runId);
+        if (row.workflow !== DISCUSSION_WORKFLOW) {
+          return yield* new WorkflowInputError({ problem: "Choose a discussion run." });
+        }
+        if (row.ended_at !== null || row.status === "paused" || isDiscussionArchived(toRun(row))) {
+          return yield* new WorkflowInputError({
+            problem: "Stage review can only be re-run on an active, unarchived discussion.",
+          });
+        }
+        const discussion = yield* discussionInput(row);
+        const steps = yield* store.steps(runId);
+        const allReviews = stageReviewsOf(steps);
+        const alreadyCreated = allReviews.find((item) => item.reviewId === rerunReviewId);
+        if (alreadyCreated !== undefined) {
+          return {
+            kind: "idempotent" as const,
+            watch: alreadyCreated.status === "armed" || alreadyCreated.status === "reviewing",
+          };
+        }
+        const source = allReviews.find((item) => item.reviewId === action.reviewId);
+        if (source === undefined) {
+          return yield* new WorkflowInputError({ problem: "Stage review not found." });
+        }
+        if (isDiscussionStageReviewSuperseded(toSupersededSteps(steps), source)) {
+          return yield* new WorkflowInputError({
+            problem: "This stage review has already been superseded by a newer review.",
+          });
+        }
+        if (source.status !== "failed" && source.status !== "cancelled") {
+          return yield* new WorkflowInputError({
+            problem: "Only a failed or cancelled stage review can be re-run from its snapshot.",
+          });
+        }
+        if (
+          source.reasonCode === "thread_deleted_or_archived" ||
+          source.reasonCode === "thread_unlinked" ||
+          source.reasonCode === "newer_run_started"
+        ) {
+          return yield* new WorkflowInputError({
+            problem: "This stage review can no longer be re-run from its snapshot.",
+          });
+        }
+        if (
+          source.report === undefined ||
+          (source.snapshotOid == null && source.snapshotRef == null)
+        ) {
+          return yield* new WorkflowInputError({
+            problem: "This stage review does not have a frozen snapshot and stage report to reuse.",
+          });
+        }
+        if (allReviews.some((item) => item.status === "armed" || item.status === "reviewing")) {
+          return yield* new WorkflowInputError({
+            problem: "Another automatic stage review is already active in this discussion.",
+          });
+        }
+        const pendingIntents = yield* readLaunchIntents(
+          `${DISCUSSION_STAGE_REVIEW_INTENT_KEY_PREFIX}${runId}:`,
+        );
+        if (pendingIntents.some(({ intent }) => intent.stageReview !== undefined)) {
+          return yield* new WorkflowInputError({
+            problem: "Another automatic stage review is already being started in this discussion.",
+          });
+        }
+        const pendingAutoRevise = yield* readPendingAutoReviseIntents(
+          `${DISCUSSION_STAGE_REVIEW_AUTOREVISE_KEY_PREFIX}${runId}:`,
+        );
+        if (pendingAutoRevise.length > 0) {
+          return yield* new WorkflowInputError({
+            problem: "Another automatic stage review is already active in this discussion.",
+          });
+        }
+        const roster = discussionRoster(discussion, steps);
+        if (roster.activeMembers.length === 0) {
+          return yield* new WorkflowInputError({
+            problem: "Discussion has no active members available to review.",
+          });
+        }
+        const linked = resolveDiscussionImplementations(
+          steps
+            .filter((step) => step.name.startsWith("impl-"))
+            .map(({ name, status, result_json }) => ({
+              name,
+              status,
+              result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
+            })),
+        );
+        const link = linked.findLast((item) => item.threadId === source.threadId);
+        if (link === undefined) {
+          return yield* new WorkflowInputError({
+            problem: "Implementation thread is no longer linked to this discussion.",
+          });
+        }
+        // Only fall back to a turn's message attachments or compareBase when that turn was
+        // verified as a public message belonging to THIS exact stage review and thread.
+        const consumedSource = findConsumedStageReviewTurn(steps, source.reviewId);
+        const verifiedConsumed =
+          consumedSource !== null &&
+          consumedSource.message.visibility === "public" &&
+          consumedSource.message.reviewTarget?.stageReviewId === source.reviewId &&
+          consumedSource.message.reviewTarget.threadId === source.threadId
+            ? consumedSource
+            : null;
+        let retainedScreenshotIds: ReadonlyArray<string> = source.screenshotAttachmentIds ?? [];
+        if (retainedScreenshotIds.length === 0 && verifiedConsumed !== null) {
+          retainedScreenshotIds =
+            verifiedConsumed.message.materials?.attachments
+              .filter((attachment) => attachment.type === "image")
+              .map((attachment) => attachment.id) ?? [];
+        }
+        let hasCompareBase = false;
+        let compareBase: string | null = null;
+        if ("preparedCompareBase" in source && source.preparedCompareBase !== undefined) {
+          hasCompareBase = true;
+          compareBase = source.preparedCompareBase;
+        } else if (verifiedConsumed !== null) {
+          const priorReviewSnapshot = resolveDiscussionReviewSnapshot(
+            steps
+              .filter((step) => step.name.startsWith("review-"))
+              .map(({ name, status, result_json }) => ({
+                name,
+                status,
+                result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
+              })),
+            verifiedConsumed.turn,
+          );
+          if (priorReviewSnapshot !== null) {
+            hasCompareBase = true;
+            compareBase = priorReviewSnapshot.compareBase;
+          }
+        }
+        const precheckExecutionId = yield* store.discussionExecutionId(runId);
+        return {
+          kind: "proceed" as const,
+          discussion,
+          source,
+          executionId: precheckExecutionId,
+          retainedScreenshotIds,
+          hasCompareBase,
+          compareBase,
+        };
+      }),
+    );
+    if (precheck.kind === "idempotent") {
+      if (precheck.watch) yield* watchStageReview(runId, rerunReviewId);
+      return;
+    }
+
+    // Phase 2 (unlocked Git + attachment cloning): verify snapshot freshness without holding the discussion lock.
+    const verified = yield* verifyReusableStageReviewSnapshot({
+      discussionProject: precheck.discussion.project,
+      threadId: precheck.source.threadId,
+      implementationRunId: precheck.source.implementationRunId,
+      settledRunId: precheck.source.settledRunId,
+      snapshotOid: precheck.source.snapshotOid,
+      snapshotRef: precheck.source.snapshotRef,
+      preparedBranch: precheck.source.preparedBranch,
+      preparedDirty: precheck.source.preparedDirty,
+    }).pipe(provideDiscussionImplServices);
+    if (!verified.ok) {
+      return yield* new WorkflowInputError({ problem: verified.reason });
+    }
+
+    const clonedAttachments = yield* cloneRetainedStageReviewScreenshots(
+      precheck.retainedScreenshotIds,
+    ).pipe(provideDiscussionImplServices);
+    let keepPendingForRestart = false;
+
+    const dispatched = yield* Effect.ensuring(
+      discussionUpdates.withLock(
+        runId,
+        Effect.gen(function* () {
+          const row = yield* requireRun(runId);
+          if (
+            row.ended_at !== null ||
+            row.status === "paused" ||
+            isDiscussionArchived(toRun(row))
+          ) {
+            return yield* new WorkflowInputError({
+              problem: "Stage review can only be re-run on an active, unarchived discussion.",
+            });
+          }
+          const discussion = yield* discussionInput(row);
+          const currentExecutionId = yield* store.discussionExecutionId(runId);
+          if (currentExecutionId !== precheck.executionId) {
+            return yield* new WorkflowInputError({
+              problem: "Discussion was reopened while preparing re-review. Please retry.",
+            });
+          }
+          const steps = yield* store.steps(runId);
+          const allReviews = stageReviewsOf(steps);
+          const existing = allReviews.find((item) => item.reviewId === rerunReviewId);
+          if (existing !== undefined) {
+            return {
+              watch: existing.status === "armed" || existing.status === "reviewing",
+            };
+          }
+          const currentSource = allReviews.find((item) => item.reviewId === action.reviewId);
+          if (
+            currentSource === undefined ||
+            currentSource.reasonCode === "thread_deleted_or_archived" ||
+            currentSource.reasonCode === "thread_unlinked" ||
+            currentSource.reasonCode === "newer_run_started" ||
+            isDiscussionStageReviewSuperseded(toSupersededSteps(steps), currentSource)
+          ) {
+            return yield* new WorkflowInputError({
+              problem: "This stage review has already been superseded by a newer review.",
+            });
+          }
+          if (allReviews.some((item) => item.status === "armed" || item.status === "reviewing")) {
+            return yield* new WorkflowInputError({
+              problem: "Another automatic stage review is already active in this discussion.",
+            });
+          }
+          const pendingIntents = yield* readLaunchIntents(
+            `${DISCUSSION_STAGE_REVIEW_INTENT_KEY_PREFIX}${runId}:`,
+          );
+          if (pendingIntents.some(({ intent }) => intent.stageReview !== undefined)) {
+            return yield* new WorkflowInputError({
+              problem:
+                "Another automatic stage review is already being started in this discussion.",
+            });
+          }
+          const pendingAutoRevise = yield* readPendingAutoReviseIntents(
+            `${DISCUSSION_STAGE_REVIEW_AUTOREVISE_KEY_PREFIX}${runId}:`,
+          );
+          if (pendingAutoRevise.length > 0) {
+            return yield* new WorkflowInputError({
+              problem: "Another automatic stage review is already active in this discussion.",
+            });
+          }
+          const roster = discussionRoster(discussion, steps);
+          const activeMembers = roster.activeMembers;
+          if (activeMembers.length === 0) {
+            return yield* new WorkflowInputError({
+              problem: "Discussion has no active members available to review.",
+            });
+          }
+          const linked = resolveDiscussionImplementations(
+            steps
+              .filter((step) => step.name.startsWith("impl-"))
+              .map(({ name, status, result_json }) => ({
+                name,
+                status,
+                result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
+              })),
+          );
+          const link = linked.findLast((item) => item.threadId === precheck.source.threadId);
+          if (link === undefined) {
+            return yield* new WorkflowInputError({
+              problem: "Implementation thread is no longer linked to this discussion.",
+            });
+          }
+          if (Option.isSome(threadManagement)) {
+            const postShellResult = yield* Effect.result(
+              threadManagement.value
+                .getThreadShell(precheck.source.threadId)
+                .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+            );
+            if (Result.isFailure(postShellResult)) {
+              return yield* new WorkflowInputError({
+                problem: "Could not verify implementation thread state. Please retry in a moment.",
+              });
+            }
+            const postShell = postShellResult.success;
+            if (
+              postShell === null ||
+              postShell.archivedAt !== null ||
+              postShell.deletedAt !== null
+            ) {
+              return yield* new WorkflowInputError({
+                problem: "Implementation thread was deleted or archived.",
+              });
+            }
+            if (
+              postShell.projectId !== verified.projectId ||
+              postShell.worktreePath !== verified.worktreePath ||
+              postShell.runtimeMode !== verified.runtimeMode ||
+              postShell.interactionMode !== verified.interactionMode ||
+              !modelSelectionsEqual(postShell.modelSelection, verified.modelSelection)
+            ) {
+              return yield* new WorkflowInputError({
+                problem:
+                  "Implementation thread workspace or settings changed while preparing re-review. Please retry.",
+              });
+            }
+            if (Option.isSome(projectService) && verified.workspaceRoot !== null) {
+              const postProjectResult = yield* Effect.result(
+                projectService.value
+                  .getById(ProjectId.make(verified.projectId))
+                  .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+              );
+              if (
+                Result.isFailure(postProjectResult) ||
+                Option.isNone(postProjectResult.success) ||
+                postProjectResult.success.value.workspaceRoot !== verified.workspaceRoot
+              ) {
+                return yield* new WorkflowInputError({
+                  problem:
+                    "Project workspace root changed while preparing re-review. Please retry.",
+                });
+              }
+            }
+            if (
+              precheck.source.implementationRunId !== undefined ||
+              precheck.source.settledRunId !== undefined
+            ) {
+              const freshCheck = yield* checkNewerImplementationRun(
+                threadManagement.value,
+                precheck.source.threadId,
+                {
+                  implementationRunId: precheck.source.implementationRunId,
+                  settledRunId: precheck.source.settledRunId,
+                },
+              );
+              if (freshCheck === "thread_gone") {
+                return yield* new WorkflowInputError({
+                  problem: "Implementation thread was deleted or archived.",
+                });
+              }
+              if (freshCheck === "newer") {
+                return yield* new WorkflowInputError({
+                  problem:
+                    "Implementation has newer runs since this snapshot was frozen. Start a fresh stage review or review manually instead.",
+                });
+              }
+              if (freshCheck === "transient_error") {
+                return yield* new WorkflowInputError({
+                  problem: "Could not verify implementation run history. Please retry in a moment.",
+                });
+              }
+            }
+          }
+
+          const targetTurn = nextDiscussionTurn(steps);
+          const signalId = stageReviewSignalId(rerunReviewId, targetTurn);
+          const address = { runId, wait: discussionMessageStep(targetTurn) };
+          const pendingMail = yield* store.mailNext([address]);
+          if (
+            pendingMail !== undefined &&
+            !isStageReviewSignalId(pendingMail.signalId, rerunReviewId)
+          ) {
+            return yield* new WorkflowInputError({
+              problem:
+                "Discussion already has a queued message. Wait for it or dequeue it before re-running stage review.",
+            });
+          }
+          const waiting = yield* store.waitAt(address);
+          if (!waiting && !(yield* store.discussionCanQueue(runId, targetTurn))) {
+            return yield* new WorkflowInputError({
+              problem: "Discussion is currently busy; wait for the active turn to finish.",
+            });
+          }
+
+          const executionId = yield* store.discussionExecutionId(runId);
+          const sanitizedReport = sanitizeStageReportForPublicDisplay(precheck.source.report!);
+          const stage = stageReviewTitle(precheck.source.stage, sanitizedReport);
+          const { models, runtimeMode } = latestDiscussionMessageDefaults(
+            discussion,
+            steps,
+            roster.participants,
+          );
+          const automatic = precheck.source.followUps > 0 && activeMembers.length >= 2;
+          const implementerLabel =
+            link.label ??
+            (link.member !== undefined ? roster.participants[link.member]?.name : undefined);
+          const question = buildStageReviewServerQuestion({
+            stage,
+            focus: precheck.source.focus,
+            implementerLabel,
+            branch: verified.branch,
+          });
+          const screenshotImport =
+            precheck.source.screenshotImport !== undefined
+              ? {
+                  submitted: precheck.source.screenshotImport.submitted,
+                  imported: clonedAttachments.length,
+                }
+              : clonedAttachments.length > 0
+                ? { submitted: clonedAttachments.length, imported: clonedAttachments.length }
+                : undefined;
+
+          // Snapshot re-review never re-enables unattended auto-revise or wakes the implementation
+          // thread; it always settles at awaiting_confirmation for explicit human decision.
+          const reviewTarget: DiscussionReviewTarget = {
+            threadId: precheck.source.threadId,
+            stageReviewId: rerunReviewId,
+            stage,
+            ...(precheck.source.focus === undefined ? {} : { focus: precheck.source.focus }),
+            frozenTargetOid: verified.targetOid,
+            ...(precheck.hasCompareBase ? { frozenCompareBase: precheck.compareBase } : {}),
+            frozenSnapshotRef: verified.snapshotRef,
+            frozenBranch: verified.branch,
+            frozenDirty: verified.dirty,
+            report: sanitizedReport,
+            ...(screenshotImport ? { screenshotImport } : {}),
+            ...(precheck.source.skippedOutsideRootScreenshotCount !== undefined &&
+            precheck.source.skippedOutsideRootScreenshotCount > 0
+              ? {
+                  skippedOutsideRootScreenshotCount:
+                    precheck.source.skippedOutsideRootScreenshotCount,
+                }
+              : {}),
+          };
+          const reviewMessage: DiscussionMessage = {
+            question,
+            visibility: "public",
+            recipients: activeMembers,
+            automatic,
+            ...(automatic ? { followUps: precheck.source.followUps } : {}),
+            ...(automatic ? { autoSummarize: true } : {}),
+            quotes: [],
+            models,
+            runtimeMode,
+            reviewTarget,
+            ...(clonedAttachments.length > 0
+              ? { materials: { attachments: clonedAttachments } }
+              : {}),
+          };
+
+          // Persist armed record with fixed preparedTurn and attachments BEFORE sending so a crash
+          // between send and record converges cleanly on restart or retry without duplicate sends.
+          const armedAt = yield* nowIsoTimestamp;
+          const baseRecord = {
+            reviewId: rerunReviewId,
+            rootReviewId: rerunReviewId,
+            parentReviewId: precheck.source.reviewId,
+            threadId: precheck.source.threadId,
+            ...(precheck.source.implementationRunId === undefined
+              ? {}
+              : { implementationRunId: precheck.source.implementationRunId }),
+            ...(precheck.source.settledRunId === undefined
+              ? {}
+              : { settledRunId: precheck.source.settledRunId }),
+            stage,
+            ...(precheck.source.focus === undefined ? {} : { focus: precheck.source.focus }),
+            followUps: precheck.source.followUps,
+            discussionExecutionId: executionId,
+            preparedTurn: targetTurn,
+            preparedBranch: verified.branch,
+            preparedDirty: verified.dirty,
+            ...(precheck.hasCompareBase ? { preparedCompareBase: precheck.compareBase } : {}),
+            ...(clonedAttachments.length > 0 ? { preparedAttachments: clonedAttachments } : {}),
+            snapshotOid: verified.targetOid,
+            snapshotRef: verified.snapshotRef,
+            report: sanitizedReport,
+            ...(screenshotImport ? { screenshotImport } : {}),
+            ...(precheck.source.skippedOutsideRootScreenshotCount !== undefined &&
+            precheck.source.skippedOutsideRootScreenshotCount > 0
+              ? {
+                  skippedOutsideRootScreenshotCount:
+                    precheck.source.skippedOutsideRootScreenshotCount,
+                }
+              : {}),
+            stale: false,
+            createdAt: armedAt,
+          };
+          yield* recordStageReviewLocked(runId, {
+            ...baseRecord,
+            status: "armed",
+            updatedAt: armedAt,
+          });
+          keepPendingForRestart = true;
+
+          const sent = yield* Effect.result(
+            sendDiscussionDetailed(
+              runId,
+              targetTurn,
+              discussion,
+              reviewMessage,
+              { id: signalId },
+              false,
+              true,
+            ),
+          );
+          if (Result.isFailure(sent)) {
+            keepPendingForRestart = false;
+            const { preparedAttachments: _discardPending, ...durableBase } = baseRecord;
+            yield* recordStageReviewLocked(runId, {
+              ...durableBase,
+              ...(precheck.retainedScreenshotIds.length > 0
+                ? { screenshotAttachmentIds: [...precheck.retainedScreenshotIds] }
+                : {}),
+              status: "failed",
+              reasonCode: "dispatch_failed",
+              reason: sent.failure.problem,
+              updatedAt: yield* nowIsoTimestamp,
+            });
+            return yield* sent.failure;
+          }
+
+          let actualTurn = targetTurn;
+          let actualAttachments = sent.success.retainedAttachmentIds;
+          if (sent.success.delivery === "already_delivered") {
+            const postSteps = yield* store.steps(runId);
+            const consumed = findConsumedStageReviewTurn(postSteps, rerunReviewId);
+            actualTurn = consumed?.turn ?? targetTurn;
+            if (consumed?.message.materials?.attachments.length) {
+              actualAttachments = consumed.message.materials.attachments.map((item) => item.id);
+            }
+          }
+          yield* recordStageReviewLocked(runId, {
+            ...baseRecord,
+            status: "reviewing",
+            reviewTurn: actualTurn,
+            ...(actualAttachments.length > 0 ? { screenshotAttachmentIds: actualAttachments } : {}),
+            updatedAt: yield* nowIsoTimestamp,
+          });
+          // retainMaterials copied pending-* files to retained workflow-* IDs; reclaim temp copies.
+          keepPendingForRestart = false;
+          return { watch: true as const };
+        }),
+      ),
+      Effect.suspend(() =>
+        keepPendingForRestart
+          ? Effect.void
+          : cleanupPendingStageReviewAttachments(clonedAttachments).pipe(
+              provideDiscussionImplServices,
+            ),
+      ),
+    );
+    if (dispatched.watch) {
+      yield* watchStageReview(runId, rerunReviewId);
+    }
+  });
   const updateDiscussion: Workflows["Service"]["updateDiscussion"] = Effect.fn(
     "Workflows.updateDiscussion",
   )(
-    function* ({ runId, turn, action }) {
+    function* ({ runId, turn, action }, _callerAuth?: StageReviewCallerAuthorization) {
+      if (action._tag === "rerunStageReview") {
+        return yield* rerunStageReview(runId, action);
+      }
       const row = yield* requireRun(runId);
       if (row.workflow !== DISCUSSION_WORKFLOW)
         return yield* new WorkflowInputError({ problem: "Choose a discussion run." });
@@ -6084,7 +6756,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       }
       yield* store.recordDiscussionChange(runId, discussionMemberStep(roster.nextStepSeq), change);
     },
-    (effect, { runId }) => discussionUpdates.withLock(runId, effect),
+    (effect, input) =>
+      input.action._tag === "rerunStageReview"
+        ? effect
+        : discussionUpdates.withLock(input.runId, effect),
   );
   const startDiscussionImplementation: Workflows["Service"]["startDiscussionImplementation"] =
     Effect.fn("Workflows.startDiscussionImplementation")(

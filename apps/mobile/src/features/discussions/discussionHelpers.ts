@@ -3170,7 +3170,8 @@ export function verifyDiscussionImplementationSource(input: {
       input.threadLatestRunId,
     );
     const stageReviewSupersededByManualReview =
-      stageReview !== null && stageReview.status === "failed"
+      stageReview !== null &&
+      (stageReview.status === "failed" || stageReview.status === "cancelled")
         ? hasDiscussionReviewAfterFailedStageReview(input.detail.steps, input.threadId, stageReview)
         : false;
     const stageReviewProgress =

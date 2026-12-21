@@ -19,6 +19,7 @@ import {
   RunId,
   ThreadId,
   discussionAudienceOf,
+  discussionDeliveryStep,
   discussionMessageStep,
   discussionProjectTag,
   discussionReplyStep,
@@ -37,9 +38,14 @@ import {
   resolveDiscussionStageReviewByTurn,
   resolveDiscussionStageReviewForThread,
   resolveDiscussionStageReviews,
+  isDiscussionStageReviewSuperseded,
+  resolveDiscussionMemberDelivery,
+  resolveDiscussionTurnDeliveries,
   type ComposerContextRecord,
   type ContextMenuItem,
   type DiscussionContextRecord,
+  type DiscussionDeliveryMemberMode,
+  type DiscussionDeliveryMemberRecord,
   type DiscussionImplementationLink,
   type DiscussionInput,
   type DiscussionReviewTarget,
@@ -54,6 +60,7 @@ import {
   type DiscussionStageReviewStatus,
   type DiscussionStageVerdict,
   type DiscussionStageVerdictDecision,
+  type DiscussionTurnDelivery,
   type ModelSelection,
   type OrchestrationMessageContext,
   type ProviderDriverKind,
@@ -5960,6 +5967,7 @@ export {
   DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
   DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS,
   DISCUSSION_STAGE_REVIEW_MAX_AUTO_REVISIONS_PRESETS,
+  discussionDeliveryStep,
   indexDiscussionStageReviews,
   indexDiscussionStageReviewsByTurn,
   isDiscussionStageReviewActive,
@@ -5968,6 +5976,11 @@ export {
   resolveDiscussionStageReviewByTurn,
   resolveDiscussionStageReviewForThread,
   resolveDiscussionStageReviews,
+  isDiscussionStageReviewSuperseded,
+  resolveDiscussionMemberDelivery,
+  resolveDiscussionTurnDeliveries,
+  type DiscussionDeliveryMemberMode,
+  type DiscussionDeliveryMemberRecord,
   type DiscussionStageReport,
   type DiscussionStageReviewAutoStopReason,
   type DiscussionStageReviewFollowUps,
@@ -5979,6 +5992,7 @@ export {
   type DiscussionStageReviewStatus,
   type DiscussionStageVerdict,
   type DiscussionStageVerdictDecision,
+  type DiscussionTurnDelivery,
 };
 
 export interface StageReviewReplyProgress {
@@ -6199,6 +6213,12 @@ export function formatDiscussionStageReviewAutoStopReason(
       return resolve(
         msg(
           "Only the implementing member completed a review reply. Confirm manually before sending another revision.",
+        ),
+      );
+    case "incomplete_coverage":
+      return resolve(
+        msg(
+          "Not all invited discussion members completed a review reply. Confirm manually before sending another revision.",
         ),
       );
     case "authorization_changed":
@@ -6736,8 +6756,6 @@ export function deriveDiscussionStageReviewDisplay(input: {
 
 export type { DiscussionStageReviewRecord };
 
-const decodeStageReviewRecordOption = Schema.decodeUnknownOption(DiscussionStageReviewRecord);
-
 const STAGE_REVIEW_REARM_WHILE_RUNNING_PROMPT =
   "Once the current continuation finishes, confirm the requested changes and checks are complete and submit your structured stage report via t3_submit_output.";
 const STAGE_REVIEW_REARM_MISSING_REPORT_PROMPT =
@@ -6752,41 +6770,11 @@ export function hasDiscussionReviewAfterFailedStageReview(
   threadId: ThreadId,
   failedReview: Pick<DiscussionStageReviewRecord, "reviewId" | "status" | "updatedAt">,
 ): boolean {
-  if (failedReview.status !== "failed") return false;
-  let failedStepIndex = -1;
-  for (let index = steps.length - 1; index >= 0; index -= 1) {
-    const step = steps[index]!;
-    if (!step.name.startsWith("stage-review-")) continue;
-    const decoded =
-      step.result !== undefined && step.result !== null
-        ? Option.getOrNull(decodeStageReviewRecordOption(step.result))
-        : null;
-    if (decoded?.reviewId === failedReview.reviewId && decoded.status === "failed") {
-      failedStepIndex = index;
-      break;
-    }
-  }
-  const failedAtMs = Date.parse(failedReview.updatedAt);
-  for (let index = 0; index < steps.length; index += 1) {
-    const step = steps[index]!;
-    if (!step.name.startsWith("message-") || step.status !== "completed") continue;
-    // Wait steps keep the rowid from when the wait opened, so compare endedAt against
-    // failedReview.updatedAt when timestamps are available; fall back to step order otherwise.
-    const endedAtMs = step.endedAt ? Date.parse(step.endedAt) : Number.NaN;
-    if (Number.isFinite(failedAtMs) && Number.isFinite(endedAtMs)) {
-      if (endedAtMs < failedAtMs) continue;
-    } else if (failedStepIndex < 0 || index <= failedStepIndex) {
-      continue;
-    }
-    const decoded =
-      step.result !== undefined && step.result !== null
-        ? Option.getOrNull(decodeStageReviewDiscussionMessage(step.result))
-        : null;
-    if (decoded?.reviewTarget?.threadId === threadId) {
-      return true;
-    }
-  }
-  return false;
+  if (failedReview.status !== "failed" && failedReview.status !== "cancelled") return false;
+  return isDiscussionStageReviewSuperseded(steps, {
+    ...failedReview,
+    threadId,
+  });
 }
 
 export type DiscussionStageReviewRearmMode =
@@ -6914,4 +6902,104 @@ export function resolveDiscussionStageReviewRearmPlan(input: {
     bannerDescription: formatDiscussionStageReviewReason(record, resolve),
     actionLabel: resolve(msg("Submit report & auto-review")),
   };
+}
+
+export interface DiscussionStageReviewRerunPlan {
+  readonly record: DiscussionStageReviewRecord;
+  readonly bannerTone: "warning";
+  readonly bannerTitle: string;
+  readonly bannerDescription: string;
+  readonly actionLabel: string;
+}
+
+export function resolveDiscussionStageReviewRerunPlan(input: {
+  readonly record: DiscussionStageReviewRecord | null | undefined;
+  readonly steps?:
+    | ReadonlyArray<Pick<WorkflowStep, "name" | "status" | "result" | "endedAt">>
+    | undefined;
+  readonly isWorking: boolean;
+  readonly latestRunId?: RunId | null | undefined;
+  readonly discussionEnded: boolean;
+  readonly discussionPaused?: boolean | undefined;
+  readonly discussionArchived?: boolean | undefined;
+  readonly hasBlockingStageReview?: boolean | undefined;
+  readonly supportsStageReviewRerun: boolean;
+  readonly resolve?: M | undefined;
+}): DiscussionStageReviewRerunPlan | null {
+  const { record } = input;
+  if (
+    !record ||
+    (record.status !== "failed" && record.status !== "cancelled") ||
+    record.reasonCode === "thread_deleted_or_archived" ||
+    record.reasonCode === "thread_unlinked" ||
+    record.reasonCode === "newer_run_started" ||
+    record.report === undefined ||
+    (record.snapshotOid == null && record.snapshotRef == null) ||
+    input.isWorking ||
+    input.discussionEnded ||
+    input.discussionPaused === true ||
+    input.discussionArchived === true ||
+    input.hasBlockingStageReview === true ||
+    !input.supportsStageReviewRerun
+  ) {
+    return null;
+  }
+  const anchorRunId = record.settledRunId ?? record.implementationRunId;
+  if (input.latestRunId != null && anchorRunId !== undefined && input.latestRunId !== anchorRunId) {
+    return null;
+  }
+  if (
+    input.steps !== undefined &&
+    hasDiscussionReviewAfterFailedStageReview(input.steps, record.threadId, record)
+  ) {
+    return null;
+  }
+  const resolve = input.resolve ?? mSource;
+  const stage = formatDiscussionStageReviewStage(record.stage, resolve);
+  return {
+    record,
+    bannerTone: "warning",
+    bannerTitle:
+      record.status === "cancelled"
+        ? resolve(msg`Auto-review interrupted · ${{ stage }}`)
+        : resolve(msg`Auto-review skipped · ${{ stage }}`),
+    bannerDescription: formatDiscussionStageReviewReason(record, resolve),
+    actionLabel: resolve(msg("Re-review snapshot")),
+  };
+}
+
+export function formatDiscussionDeliveryBadge(
+  record: DiscussionDeliveryMemberRecord | null | undefined,
+  resolve: M = mSource,
+): string | null {
+  if (!record || record.mode !== "budgeted_history_attachment") return null;
+  return resolve(msg("On-demand history"));
+}
+
+export function formatDiscussionDeliveryTooltip(
+  record: DiscussionDeliveryMemberRecord | null | undefined,
+  resolve: M = mSource,
+): string | null {
+  if (!record || record.mode !== "budgeted_history_attachment") return null;
+  return resolve(
+    msg("Sent core context with visible catch-up history attached as discussion-history.md."),
+  );
+}
+
+export function resolveDiscussionMissingReplyReason(input: {
+  readonly memberDelivery?: DiscussionDeliveryMemberRecord | null | undefined;
+  readonly turnStopReason?: string | null | undefined;
+  readonly runEnded: boolean;
+  readonly runDetail?: string | null | undefined;
+}): string | null {
+  if (input.memberDelivery?.mode === "failed_pre_send" && input.memberDelivery.reason?.trim()) {
+    return input.memberDelivery.reason.trim();
+  }
+  if (input.turnStopReason?.trim()) {
+    return input.turnStopReason.trim();
+  }
+  if (input.runEnded && input.runDetail?.trim()) {
+    return input.runDetail.trim();
+  }
+  return null;
 }

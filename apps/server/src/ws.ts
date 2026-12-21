@@ -3925,7 +3925,13 @@ const layerWsRpc = (
               })
               .pipe(Effect.mapError(toWorkflowRequestError)),
           [WS_METHODS.workflowsUpdateDiscussion]: (input) =>
-            workflows.updateDiscussion(input).pipe(Effect.mapError(toWorkflowRequestError)),
+            workflows
+              .updateDiscussion(input, {
+                sessionId: currentSession.sessionId,
+                subject: currentSession.subject,
+                scopes: currentSession.scopes,
+              })
+              .pipe(Effect.mapError(toWorkflowRequestError)),
           [WS_METHODS.workflowsAnswer]: (input) =>
             serverAuth.listClientSessions(currentSessionId).pipe(
               Effect.map((sessions) =>

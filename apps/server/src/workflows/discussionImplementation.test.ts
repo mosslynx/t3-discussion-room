@@ -9,34 +9,39 @@ import {
   AuthOrchestrationOperateScope,
   AuthSessionId,
   CommandId,
-  type CheckpointRef,
+  CheckpointRef,
+  ComposerContextId,
   DEFAULT_SERVER_SETTINGS,
   DISCUSSION_PASS,
   DISCUSSION_STAGE_REPORT_OUTPUT_SCHEMA,
   DISCUSSION_WORKFLOW,
+  DiscussionRoundSummary,
   EnvironmentId,
   MessageId,
   type OrchestrationMessageContext,
   NodeId,
+  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ProjectId,
   ProviderInstanceId,
   ProviderThreadId,
   RunId,
   ThreadId,
+  discussionDeliveryStep,
   discussionImplStep,
   discussionMessageStep,
   discussionReviewStep,
   discussionStageReviewStep,
   discussionSummaryStep,
+  isDiscussionStageReviewSuperseded,
   nextDiscussionStageReviewSeq,
   resolveActiveDiscussionStageReview,
   resolveDiscussionImplementations,
   resolveDiscussionReviewSnapshot,
   resolveDiscussionStageReviewByTurn,
   resolveDiscussionStageReviews,
+  resolveDiscussionTurnDeliveries,
   type ChatAttachment,
   type DiscussionMessage,
-  type DiscussionRoundSummary,
   type DiscussionStageReport,
   DiscussionStageReviewRecord,
   type OrchestrationV2ConversationMessage,
@@ -47,9 +52,16 @@ import {
   type VcsError,
 } from "@t3tools/contracts";
 import {
+  collectAssistantCitations,
+  expandAssistantCitationsForProvider,
+  serializeAssistantCitation,
+} from "@t3tools/shared/assistantCitations";
+import {
   discussionContextRecord,
+  formatComposerContextReference,
   projectComposerContextForProvider,
 } from "@t3tools/shared/composerContextReferences";
+import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Digest from "effect/crypto/Digest";
@@ -70,6 +82,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { expect } from "vite-plus/test";
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
+import { resolveAttachmentPath, toSafeThreadAttachmentSegment } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import {
@@ -105,6 +118,11 @@ import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { discussion } from "./discussion.ts";
 import {
+  buildBudgetedDiscussionCatchUpPrompt,
+  estimateFinalProviderInputChars,
+  renderFrozenDiscussionHistoryMarkdown,
+} from "./discussionHistoryBudget.ts";
+import {
   DISCUSSION_IMPL_BASELINE_KEY_PREFIX,
   DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX,
   DISCUSSION_REVIEW_MAX_PROMPT_BYTES,
@@ -134,9 +152,18 @@ import {
   hasNewerImplementationRun,
   ingestStageReviewScreenshots,
   sanitizeStageReportForPublicDisplay,
+  verifyReusableStageReviewSnapshot,
 } from "./discussionStageReview.ts";
-import { parseStageReviewSummaryResult } from "./discussionSummary.ts";
-import { type AgentResult, WorkflowAgentError, WorkflowAgents } from "./WorkflowAgents.ts";
+import {
+  buildDiscussionSummaryPrompt,
+  parseStageReviewSummaryResult,
+} from "./discussionSummary.ts";
+import {
+  type AgentResult,
+  discussionTranscript,
+  WorkflowAgentError,
+  WorkflowAgents,
+} from "./WorkflowAgents.ts";
 import * as WorkflowAgentThreads from "./WorkflowAgentThreads.ts";
 import { unavailable as unavailableForge, WorkflowForge } from "./WorkflowForge.ts";
 import { agent, settleTurn } from "./workflowAgent.ts";
@@ -149,6 +176,7 @@ import * as StepServices from "./stepServices.ts";
 const encodeStageReviewRecord = Schema.encodeEffect(
   Schema.toCodecJson(DiscussionStageReviewRecord),
 );
+const decodeRoundSummaryFixture = Schema.decodeOption(DiscussionRoundSummary);
 const layerNode = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
 const layerServerConfig = ServerConfig.ServerConfig.layerTest(process.cwd(), {
   prefix: "t3-discussion-impl-test-",
@@ -12123,8 +12151,2060 @@ it.live(
               mockProjects,
               mockThreads,
               mockLaunches,
+              mockTaskFolders,
               mockWorktreeRestore,
               wrappedCheckpoints,
+              WorkflowStore.layer.pipe(Layer.provide(database)),
+              StepServices.layerKeyValues.pipe(Layer.provide(database)),
+            ),
+          ),
+        );
+      }),
+    ).pipe(Effect.provide(layerGitEnv)),
+);
+
+it.live(
+  "discussion budgeted catch-up attachment, partial pre-send isolation, incomplete_coverage stop, and rerunStageReview snapshot reuse",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const config = yield* ServerConfig.ServerConfig;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-stage-v10-" });
+        const repoDir = NodePath.join(root, "repo");
+        const implDir = NodePath.join(root, "wt-impl");
+        yield* fs.makeDirectory(repoDir, { recursive: true });
+        yield* runGit(repoDir, ["init", "-b", "main"]);
+        yield* runGit(repoDir, ["config", "user.name", "Test User"]);
+        yield* runGit(repoDir, ["config", "user.email", "test@example.com"]);
+        yield* fs.writeFileString(NodePath.join(repoDir, "app.ts"), "export const v = 1;\n");
+        yield* runGit(repoDir, ["add", "."]);
+        yield* runGit(repoDir, ["commit", "-m", "initial"]);
+        const baseSha = (yield* runGit(repoDir, ["rev-parse", "HEAD"])).trim();
+        yield* runGit(repoDir, ["worktree", "add", "-b", "feat/v10-impl", implDir, "HEAD"]);
+        yield* fs.writeFileString(NodePath.join(implDir, "app.ts"), "export const v = 2;\n");
+        // Write a real valid 1x1 PNG screenshot inside implDir for stage report ingestion & rerun cloning.
+        const tinyPng = Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2S8AAAAASUVORK5CYII=",
+          "base64",
+        );
+        NodeFS.writeFileSync(NodePath.join(implDir, "shot.png"), tinyPng);
+        yield* runGit(implDir, ["add", "."]);
+        yield* runGit(implDir, ["commit", "-m", "v10 change"]);
+
+        const threads = new Map<ThreadId, OrchestrationV2ThreadShell>();
+        const runsByThread = new Map<ThreadId, Array<OrchestrationV2Run>>();
+        const messagesByThread = new Map<ThreadId, Array<OrchestrationV2ConversationMessage>>();
+        const waitDeferredByRunId = new Map<
+          ThreadId | RunId,
+          Deferred.Deferred<OrchestrationV2Run>
+        >();
+        let runSeq = 0;
+        let launchCount = 0;
+        const capturedSends: Array<{ readonly threadId: ThreadId; readonly commandId: CommandId }> =
+          [];
+        const makeMockRun = (
+          threadId: ThreadId,
+          messageId: MessageId,
+          outputSchema?: Readonly<Record<string, unknown>>,
+        ): OrchestrationV2Run => {
+          runSeq += 1;
+          const id = RunId.make(`run:v10:${runSeq}`);
+          return {
+            id,
+            threadId,
+            ordinal: runSeq,
+            providerInstanceId: PROVIDER_A,
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            providerThreadId: ProviderThreadId.make(`pt:${id}`),
+            userMessageId: messageId,
+            rootNodeId: NodeId.make(`node:${id}`),
+            activeAttemptId: null,
+            status: "running",
+            queuePosition: null,
+            requestedAt: NOW,
+            startedAt: NOW,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+            boundWorktreePath: implDir,
+            boundWorkspaceRoot: repoDir,
+            ...(outputSchema === undefined ? {} : { outputSchema }),
+          } as unknown as OrchestrationV2Run;
+        };
+
+        const sessionId = AuthSessionId.make("session-v10-user");
+        const callerAuth = {
+          sessionId,
+          subject: "user-v10",
+          scopes: [AuthOrchestrationOperateScope],
+        } as const;
+
+        const mockAuthSessions = Layer.succeed(AuthSessions.AuthSessionRepository, {
+          getById: ({ sessionId: requestedId }: { readonly sessionId: AuthSessionId }) =>
+            Effect.succeed(
+              requestedId === sessionId
+                ? Option.some({
+                    sessionId,
+                    subject: "user-v10",
+                    scopes: [AuthOrchestrationOperateScope],
+                    method: "browser-session-cookie",
+                    client: {
+                      label: null,
+                      ipAddress: null,
+                      userAgent: null,
+                      deviceType: "desktop",
+                      os: "windows",
+                      browser: null,
+                    },
+                    issuedAt: DateTime.makeUnsafe("2026-06-01T00:00:00.000Z"),
+                    expiresAt: DateTime.makeUnsafe("2099-01-01T00:00:00.000Z"),
+                    lastConnectedAt: null,
+                    revokedAt: null,
+                  })
+                : Option.none(),
+            ),
+        } as unknown as AuthSessions.AuthSessionRepository["Service"]);
+
+        const mockProjects = Layer.succeed(ProjectService.ProjectService, {
+          listProjects: Effect.succeed([makeProject(PROJ_A, repoDir)]),
+          getById: (id: ProjectId) =>
+            Effect.succeed(
+              id === PROJ_A ? Option.some(makeProject(PROJ_A, repoDir)) : Option.none(),
+            ),
+        } as unknown as ProjectService.ProjectService["Service"]);
+
+        const mockWorktreeRestore = Layer.succeed(ThreadWorktreeRestore, {
+          restore: () => Effect.void,
+          restoreLeased: () => Effect.void,
+          markSetupPending: () => Effect.void,
+          pendingSetup: () => Effect.undefined,
+          setupState: () => Effect.succeed("clear" as const),
+          setupDone: () => Effect.void,
+          runSetupOnce: (_wt, setup) => setup,
+        });
+
+        const mockThreads = Layer.succeed(ThreadManagement.ThreadManagementService, {
+          getThreadShell: (id: ThreadId) => Effect.succeed(threads.get(id) ?? null),
+          getThreadRecords: (
+            id: ThreadId,
+            fields?: ReadonlyArray<string>,
+            filter?: { readonly messageIds?: ReadonlyArray<MessageId> },
+          ) =>
+            Effect.sync(() => {
+              const includeMessages = fields === undefined || fields.includes("messages");
+              const allMessages = messagesByThread.get(id) ?? [];
+              const filteredMessages =
+                filter?.messageIds !== undefined
+                  ? allMessages.filter((message) => filter.messageIds!.includes(message.id))
+                  : allMessages;
+              return {
+                thread: threads.get(id)!,
+                runs: runsByThread.get(id) ?? [],
+                attempts: [],
+                checkpoints: [],
+                ...(includeMessages ? { messages: filteredMessages } : {}),
+                turnItems: [],
+                contextTransfers: [],
+                contextHandoffs: [],
+              };
+            }),
+          sendToThread: (input: {
+            readonly projectId: ProjectId;
+            readonly commandId: CommandId;
+            readonly threadId: ThreadId;
+            readonly messageId: MessageId;
+            readonly outputSchema?: Readonly<Record<string, unknown>>;
+          }) =>
+            Effect.gen(function* () {
+              capturedSends.push({ threadId: input.threadId, commandId: input.commandId });
+              const run = makeMockRun(input.threadId, input.messageId, input.outputSchema);
+              runsByThread.set(input.threadId, [...(runsByThread.get(input.threadId) ?? []), run]);
+              waitDeferredByRunId.set(run.id, yield* Deferred.make<OrchestrationV2Run>());
+              return { run, delivery: "started" as const };
+            }),
+          waitForThread: (input: { readonly threadId: ThreadId; readonly runId?: RunId }) =>
+            Effect.gen(function* () {
+              const targetRunId = input.runId;
+              const deferred = targetRunId ? waitDeferredByRunId.get(targetRunId) : undefined;
+              if (!deferred) {
+                const current = (runsByThread.get(input.threadId) ?? []).find(
+                  (r) => r.id === targetRunId,
+                );
+                return { threadId: input.threadId, run: current ?? null, timedOut: false };
+              }
+              const settled = yield* Deferred.await(deferred);
+              return {
+                threadId: input.threadId,
+                run: settled,
+                resultRun: settled,
+                timedOut: false,
+              };
+            }),
+        } as unknown as ThreadManagement.ThreadManagementService["Service"]);
+
+        const mockLaunches = Layer.succeed(ThreadLaunch.ThreadLaunchService, {
+          checkWorktreeBase: () => Effect.void,
+          prepareRun: () => Effect.void,
+          retryPreparation: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
+          launch: (input: {
+            readonly threadId: ThreadId;
+            readonly projectId: ProjectId;
+            readonly title: string;
+            readonly initialMessage: {
+              readonly messageId: MessageId;
+              readonly outputSchema?: Readonly<Record<string, unknown>>;
+            };
+          }) =>
+            Effect.gen(function* () {
+              launchCount += 1;
+              const shell = makeThreadShell({
+                id: input.threadId,
+                projectId: input.projectId,
+                title: input.title,
+                branch: "feat/v10-impl",
+                worktreePath: implDir,
+              });
+              threads.set(input.threadId, shell);
+              const run = makeMockRun(
+                input.threadId,
+                input.initialMessage.messageId,
+                input.initialMessage.outputSchema,
+              );
+              const initialMsg = {
+                id: input.initialMessage.messageId,
+                threadId: input.threadId,
+                runId: run.id,
+                nodeId: null,
+                role: "user",
+                createdBy: "user",
+                creationSource: "web",
+                text: "Initial v10 launch prompt",
+                attachments: [],
+                streaming: false,
+                createdAt: NOW,
+                updatedAt: NOW,
+              } as unknown as OrchestrationV2ConversationMessage;
+              runsByThread.set(input.threadId, [run]);
+              messagesByThread.set(input.threadId, [initialMsg]);
+              waitDeferredByRunId.set(run.id, yield* Deferred.make<OrchestrationV2Run>());
+              return {
+                threadId: input.threadId,
+                projection: {
+                  thread: shell,
+                  runs: [run],
+                  messages: [initialMsg],
+                  contextTransfers: [],
+                  contextHandoffs: [],
+                },
+              };
+            }),
+        } as unknown as ThreadLaunch.ThreadLaunchService["Service"]);
+
+        const database = NodeSqliteClient.layer({
+          filename: NodePath.join(root, "stage-v10.sqlite"),
+        });
+        yield* Effect.provide(
+          WorkflowsMigration.pipe(
+            Effect.andThen(WorkflowSkippedRunsMigration),
+            Effect.andThen(WorkflowRunTagsMigration),
+            Effect.andThen(WorkflowMailSenderMigration),
+            Effect.andThen(WorkflowPoolsMigration),
+            Effect.andThen(WorkflowRunSubjectMigration),
+            Effect.andThen(WorkflowOpenedRunReceiptsMigration),
+            Effect.andThen(WorkflowRunTagIndexMigration),
+            Effect.andThen(WorkflowRunResultPreviewsMigration),
+          ),
+          database,
+        );
+
+        type Started = Parameters<WorkflowAgents["Service"]["start"]>[0];
+        const starts = yield* Queue.unbounded<Started>();
+        const turns = new Map<string, Deferred.Deferred<AgentResult>>();
+        const clonedPendingPaths: string[] = [];
+        const agentsLayer = Layer.succeed(
+          WorkflowAgents,
+          WorkflowAgents.of({
+            start: (input) =>
+              Effect.gen(function* () {
+                const deferred = yield* Deferred.make<AgentResult>();
+                turns.set(input.key, deferred);
+                yield* Queue.offer(starts, input);
+                return { threadId: input.thread ?? input.origin.step, turnId: input.key };
+              }),
+            result: ({ turnId }) => Deferred.await(turns.get(turnId)!),
+            interrupt: () => Effect.succeed("stopped" as const),
+            retainMaterials: (_key, materials) =>
+              Effect.sync(() => {
+                const retained = materials.attachments.map((att, index) => {
+                  const srcPath = resolveAttachmentPath({
+                    attachmentsDir: config.attachmentsDir,
+                    attachment: att,
+                  });
+                  if (!srcPath || !NodeFS.existsSync(srcPath) || !att.id.startsWith("pending-")) {
+                    return att;
+                  }
+                  clonedPendingPaths.push(srcPath);
+                  const newId = `workflow-v10retained-${String(index).padStart(2, "0")}-${att.id.slice("pending-".length)}`;
+                  const nextAtt = { ...att, id: newId };
+                  const dstPath = resolveAttachmentPath({
+                    attachmentsDir: config.attachmentsDir,
+                    attachment: nextAtt,
+                  });
+                  if (dstPath) {
+                    NodeFS.copyFileSync(srcPath, dstPath);
+                    return nextAtt;
+                  }
+                  return att;
+                });
+                return { materials: { ...materials, attachments: retained }, release: Effect.void };
+              }),
+          }),
+        );
+        const mockTaskFolders = Layer.succeed(TaskFolders.TaskFolders, {
+          plan: () => Effect.succeed(null),
+        } as unknown as TaskFolders.TaskFolders["Service"]);
+
+        const engineLayer = WorkflowEngine.layer([discussion]).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              database,
+              agentsLayer,
+              layerGitEnv,
+              mockProjects,
+              mockThreads,
+              mockLaunches,
+              mockTaskFolders,
+              mockAuthSessions,
+              mockWorktreeRestore,
+            ),
+          ),
+        );
+
+        return yield* Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          const digest = yield* Digest.Digest;
+
+          const { runId } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: baseSha,
+              question: "Requirement A: keep combat readable in Chinese",
+              mode: "chat",
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+              participants: [
+                { name: "Alice", instanceId: PROVIDER_A, model: "gpt-5.4" },
+                { name: "Bob", instanceId: PROVIDER_B, model: "gemini-4-neon" },
+              ],
+            },
+            { idempotencyKey: "disc-stage-v10" },
+          );
+          const t0a = yield* Queue.take(starts);
+          const t0b = yield* Queue.take(starts);
+          yield* Deferred.succeed(turns.get(t0a.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "ALICE_T0:" + "a".repeat(75_000),
+          });
+          yield* Deferred.succeed(turns.get(t0b.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "BOB_T0:" + "b".repeat(75_000),
+          });
+          yield* workflows.waitFor(
+            runId,
+            (run) => run.status === "waiting" && run.detail === "message-1",
+          );
+
+          // Private side-chat with Alice MUST NOT leak into public discussion-history.md for newcomers.
+          yield* workflows.signal(
+            { runId, wait: discussionMessageStep(1) },
+            {
+              question: "PRIVATE_SIDE_SECRET_DO_NOT_LEAK",
+              visibility: "single",
+              recipients: [0],
+              automatic: false,
+              quotes: [],
+              models: [{ model: "gpt-5.4" }, { model: "gemini-4-neon" }],
+            },
+            { id: "v10-msg-1" },
+          );
+          const t1a = yield* Queue.take(starts);
+          yield* Deferred.succeed(turns.get(t1a.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "PRIVATE_ALICE_REPLY_SECRET",
+          });
+          yield* workflows.waitFor(
+            runId,
+            (run) => run.status === "waiting" && run.detail === "message-2",
+          );
+
+          // Positive control (P2-1): record a schema-valid PUBLIC summary on Turn 0 and verify it IS
+          // included in newcomer Charlie's frozen discussion-history.md.
+          const publicSummaryFixture = {
+            model: "gpt-5.4",
+            author: "Alice",
+            headline: "Turn 0 public consensus",
+            markdown: "PUBLIC_T0_SUMMARY_SHOULD_APPEAR",
+            conclusions: [],
+            disagreements: [],
+            decisions: ["Keep combat readable"],
+          };
+          expect(Option.isSome(decodeRoundSummaryFixture(publicSummaryFixture))).toBe(true);
+          const v10Store = yield* WorkflowStore.WorkflowStore;
+          yield* v10Store.stepStarted(runId, discussionSummaryStep(0), "agent", "replace");
+          yield* v10Store.stepResult(
+            runId,
+            discussionSummaryStep(0),
+            publicSummaryFixture,
+            undefined,
+            true,
+          );
+          yield* v10Store.stepEnded(runId, discussionSummaryStep(0), "completed", null);
+
+          // Add newcomer Charlie after >150k public history and ask both Alice (veteran) & Charlie (newcomer).
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 2,
+            action: {
+              _tag: "addMember",
+              participant: { name: "Charlie", instanceId: PROVIDER_A, model: "claude-opus-5-5" },
+            },
+          });
+          const threeModels = [
+            { model: "gpt-5.4" },
+            { model: "gemini-4-neon" },
+            { model: "claude-opus-5-5" },
+          ];
+          yield* workflows.signal(
+            { runId, wait: discussionMessageStep(2) },
+            {
+              question: "Public catch-up check",
+              visibility: "public",
+              recipients: [0, 2],
+              automatic: false,
+              quotes: [],
+              models: threeModels,
+            },
+            { id: "v10-msg-2" },
+          );
+          const t2First = yield* Queue.take(starts);
+          const t2Second = yield* Queue.take(starts);
+          const t2Map = new Map([
+            [t2First.origin.step, t2First],
+            [t2Second.origin.step, t2Second],
+          ]);
+          const aliceT2 = t2Map.get("reply-2-0-0")!;
+          const charlieT2 = t2Map.get("reply-2-0-2")!;
+          expect(aliceT2.materials?.attachments.length ?? 0).toBe(0);
+          expect(charlieT2.prompt.length).toBeLessThanOrEqual(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+          expect(charlieT2.prompt).toContain("Requirement A: keep combat readable in Chinese");
+          expect(charlieT2.prompt).not.toContain("PRIVATE_SIDE_SECRET_DO_NOT_LEAK");
+          expect(charlieT2.materials?.attachments).toHaveLength(1);
+          const historyAtt = charlieT2.materials!.attachments[0]!;
+          expect(historyAtt.type).toBe("file");
+          if (historyAtt.type === "file") {
+            expect(historyAtt.name).toBe("discussion-history.md");
+            expect("source" in historyAtt ? historyAtt.source : undefined).toEqual({
+              _tag: "pasted-text",
+            });
+            const runIdHash = yield* digest.digestHex(
+              Digest.sha256,
+              new TextEncoder().encode(runId),
+            );
+            const expectedCleanupPrefix = `${toSafeThreadAttachmentSegment(`workflow:${runIdHash}`)}-`;
+            expect(historyAtt.id.startsWith(expectedCleanupPrefix)).toBe(true);
+            const filePath = resolveAttachmentPath({
+              attachmentsDir: config.attachmentsDir,
+              attachment: historyAtt,
+            })!;
+            expect(NodeFS.existsSync(filePath)).toBe(true);
+            const diskText = NodeFS.readFileSync(filePath, "utf8");
+            expect(diskText).toContain("ALICE_T0:");
+            expect(diskText).toContain("BOB_T0:");
+            expect(diskText).toContain("PUBLIC_T0_SUMMARY_SHOULD_APPEAR");
+            expect(diskText).not.toContain("PRIVATE_SIDE_SECRET_DO_NOT_LEAK");
+            expect(diskText).not.toContain("PRIVATE_ALICE_REPLY_SECRET");
+            const indexMatch = /"lines":"L(\d+)-L(\d+)"/.exec(charlieT2.prompt);
+            expect(indexMatch).not.toBeNull();
+            const lines = diskText.split("\n");
+            expect(lines[Number(indexMatch![1]) - 1]).toContain("## Turn 0:");
+          }
+          yield* Deferred.succeed(turns.get(aliceT2.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Alice ok.",
+          });
+          yield* Deferred.succeed(turns.get(charlieT2.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Charlie caught up.",
+          });
+          yield* workflows.waitFor(
+            runId,
+            (run) => run.status === "waiting" && run.detail === "message-3",
+          );
+
+          const detailAfterT2 = yield* workflows.get(runId);
+          const deliveriesT2 = resolveDiscussionTurnDeliveries(detailAfterT2.steps);
+          expect(deliveriesT2.get(2)?.members["2"]?.mode).toBe("budgeted_history_attachment");
+          expect(deliveriesT2.get(2)?.members["2"]?.historyAttachmentId).toBe(historyAtt.id);
+          expect(
+            detailAfterT2.steps.some(
+              (s) => s.name === discussionDeliveryStep(2) && s.status === "completed",
+            ),
+          ).toBe(true);
+
+          // Partial pre-send isolation: add Dave (3), send 100 attachments to [0, 3].
+          // Veteran Alice (100 attachments) succeeds; newcomer Dave (100 + history = 101 > 100) fails pre-send
+          // in isolation without stopping the room, and Dave's cursor does NOT advance.
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 3,
+            action: {
+              _tag: "addMember",
+              participant: { name: "Dave", instanceId: PROVIDER_B, model: "gemini-4-neon" },
+            },
+          });
+          const fourModels = [...threeModels, { model: "gemini-4-neon" }];
+          const hundredFiles = Array.from({ length: 100 }, (_, i) => ({
+            type: "file" as const,
+            id: `v10-file-${i}`,
+            name: `f${i}.txt`,
+            mimeType: "text/plain",
+            sizeBytes: 12,
+          }));
+          yield* workflows.signal(
+            { runId, wait: discussionMessageStep(3) },
+            {
+              question: "Turn with 100 attachments",
+              visibility: "public",
+              recipients: [0, 3],
+              automatic: false,
+              quotes: [],
+              models: fourModels,
+              materials: { attachments: hundredFiles },
+            },
+            { id: "v10-msg-3" },
+          );
+          const aliceT3 = yield* Queue.take(starts);
+          expect(aliceT3.origin.step).toBe("reply-3-0-0");
+          yield* Deferred.succeed(turns.get(aliceT3.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Alice handled 100 attachments.",
+          });
+          yield* workflows.waitFor(
+            runId,
+            (run) => run.status === "waiting" && run.detail === "message-4",
+          );
+          const detailAfterT3 = yield* workflows.get(runId);
+          expect(detailAfterT3.run.endedAt).toBeNull();
+          const daveFailStep = detailAfterT3.steps.find((s) => s.name === "reply-3-0-3");
+          expect(daveFailStep?.status).toBe("failed");
+          expect(daveFailStep?.detail).toContain("100");
+          expect(
+            resolveDiscussionTurnDeliveries(detailAfterT3.steps).get(3)?.members["3"]?.mode,
+          ).toBe("failed_pre_send");
+          // On turn 4 with 0 attachments, Dave's cursor was NOT advanced so Dave still receives budgeted catch-up.
+          yield* workflows.signal(
+            { runId, wait: discussionMessageStep(4) },
+            {
+              question: "Retry for Dave without attachments",
+              visibility: "public",
+              recipients: [3],
+              automatic: false,
+              quotes: [],
+              models: fourModels,
+            },
+            { id: "v10-msg-4" },
+          );
+          const daveT4 = yield* Queue.take(starts);
+          expect(daveT4.origin.step).toBe("reply-4-0-3");
+          expect(daveT4.materials?.attachments).toHaveLength(1);
+          yield* Deferred.succeed(turns.get(daveT4.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Dave finally caught up.",
+          });
+          yield* workflows.waitFor(
+            runId,
+            (run) => run.status === "waiting" && run.detail === "message-5",
+          );
+
+          // Remove Charlie & Dave so stage reviews have a clean 2-member roster [Alice, Bob].
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 5,
+            action: { _tag: "removeMember", member: 2 },
+          });
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 5,
+            action: { _tag: "removeMember", member: 3 },
+          });
+
+          const launched = yield* workflows.startDiscussionImplementation(
+            {
+              idempotencyKey: "v10-impl-1",
+              runId,
+              turn: 4,
+              titleSeed: "V10 Impl",
+              text: "Implement v10 feature",
+              modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+              runtimeMode: "full-access",
+              workspace: "worktree",
+              stageReview: { stage: "V10 Stage", followUps: 0, maxAutoRevisions: 2 },
+            },
+            callerAuth,
+          );
+          const r1Id = launched.implementationRunId!;
+          const review1Id = launched.stageReviewId!;
+          const r1 = (runsByThread.get(launched.threadId) ?? []).find((r) => r.id === r1Id)!;
+          const completedR1: OrchestrationV2Run = {
+            ...r1,
+            status: "completed",
+            completedAt: DateTime.makeUnsafe("2026-06-01T14:01:00.000Z"),
+            output: {
+              value: {
+                stage: "V10 Stage",
+                status: "ready_for_review",
+                completed: ["Built V10"],
+                verification: ["Verified"],
+                screenshots: ["shot.png"],
+              },
+              submittedAt: "2026-06-01T14:00:55.000Z",
+            },
+          } as unknown as OrchestrationV2Run;
+          runsByThread.set(launched.threadId, [completedR1]);
+          yield* Deferred.succeed(waitDeferredByRunId.get(r1Id)!, completedR1);
+
+          // Wait for both reviewers to start; Alice succeeds, Bob fails -> incomplete_coverage!
+          const rev1a = yield* Queue.take(starts);
+          const rev1b = yield* Queue.take(starts);
+          const rev1Map = new Map([
+            [rev1a.origin.step, rev1a],
+            [rev1b.origin.step, rev1b],
+          ]);
+          const rev1Alice = rev1Map.get("reply-5-0-0")!;
+          const rev1Bob = rev1Map.get("reply-5-0-1")!;
+          expect(rev1Alice.materials?.attachments.some((a) => a.type === "image")).toBe(true);
+          yield* Deferred.succeed(turns.get(rev1Alice.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Found a blocker that needs revision.",
+          });
+          yield* Deferred.succeed(turns.get(rev1Bob.key)!, {
+            ending: "failed",
+            detail: "provider timeout",
+            reply: "",
+          });
+          let sum1 = yield* Queue.take(starts);
+          while (sum1.origin.step === "reply-5-0-1") {
+            yield* Deferred.succeed(turns.get(sum1.key)!, {
+              ending: "failed",
+              detail: "provider timeout",
+              reply: "",
+            });
+            sum1 = yield* Queue.take(starts);
+          }
+          expect(sum1.origin.step).toBe(discussionSummaryStep(5));
+          yield* Deferred.succeed(turns.get(sum1.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: [
+              "Partial review found blocker.",
+              "",
+              "```stage-verdict",
+              JSON.stringify({
+                decision: "revise",
+                reason: "Fix blocker",
+                blockers: ["Fix blocker"],
+              }),
+              "```",
+            ].join("\n"),
+          });
+          const settled1 = Option.getOrNull(
+            yield* Stream.concat(Stream.succeed(undefined), workflows.watch).pipe(
+              Stream.mapEffect(() => workflows.get(runId)),
+              Stream.map((detail) =>
+                resolveDiscussionStageReviews(detail.steps).find(
+                  (item) => item.reviewId === review1Id,
+                ),
+              ),
+              Stream.filter((review) => review?.status === "awaiting_confirmation"),
+              Stream.runHead,
+            ),
+          );
+          expect(settled1?.autoStopReason).toBe("incomplete_coverage");
+          expect(capturedSends).toHaveLength(0);
+
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 5,
+            action: { _tag: "cancelStageReview", reviewId: review1Id },
+          });
+          const afterCancel = resolveDiscussionStageReviews(
+            (yield* workflows.get(runId)).steps,
+          ).find((item) => item.reviewId === review1Id)!;
+          expect(afterCancel.status).toBe("cancelled");
+          expect(afterCancel.snapshotOid).toBeTruthy();
+          expect(afterCancel.screenshotAttachmentIds?.length ?? 0).toBe(1);
+          const originalShotId = afterCancel.screenshotAttachmentIds![0]!;
+          const launchCountBeforeRerun = launchCount;
+          const sendCountBeforeRerun = capturedSends.length;
+
+          // Re-run stage review from frozen snapshot!
+          yield* workflows.updateDiscussion(
+            {
+              runId,
+              turn: 5,
+              action: {
+                _tag: "rerunStageReview",
+                reviewId: review1Id,
+                idempotencyKey: "rerun-v10-key-1",
+              },
+            },
+            callerAuth,
+          );
+          // Zero implementation wake-ups!
+          expect(launchCount).toBe(launchCountBeforeRerun);
+          expect(capturedSends).toHaveLength(sendCountBeforeRerun);
+
+          // Duplicate idempotencyKey is idempotent.
+          yield* workflows.updateDiscussion(
+            {
+              runId,
+              turn: 5,
+              action: {
+                _tag: "rerunStageReview",
+                reviewId: review1Id,
+                idempotencyKey: "rerun-v10-key-1",
+              },
+            },
+            callerAuth,
+          );
+
+          // Calling rerun on the superseded review1Id with a NEW key must fail with WorkflowInputError.
+          const supersededErr = yield* Effect.flip(
+            workflows.updateDiscussion(
+              {
+                runId,
+                turn: 5,
+                action: {
+                  _tag: "rerunStageReview",
+                  reviewId: review1Id,
+                  idempotencyKey: "rerun-v10-key-superseded",
+                },
+              },
+              callerAuth,
+            ),
+          );
+          expect(supersededErr._tag).toBe("WorkflowInputError");
+
+          // Verify both reviewers receive the reused snapshot + cloned PNG screenshot (distinct ID!).
+          const rev2a = yield* Queue.take(starts);
+          const rev2b = yield* Queue.take(starts);
+          // Re-review must inherit compareBase so reviewers get the real diff, never "No code changes".
+          expect(rev2a.prompt).not.toContain("No code changes");
+          expect(rev2a.prompt).toContain("app.ts");
+          const clonedImages = (rev2a.materials?.attachments ?? []).filter(
+            (a) => a.type === "image",
+          );
+          expect(clonedImages).toHaveLength(1);
+          expect(clonedImages[0]!.id).not.toBe(originalShotId);
+          // Temporary pending-* clone file copied by retainMaterials must be reclaimed promptly.
+          const lastPendingPath = clonedPendingPaths.at(-1);
+          expect(lastPendingPath).toBeDefined();
+          expect(NodeFS.existsSync(lastPendingPath!)).toBe(false);
+          const afterRerunStart = resolveDiscussionStageReviews(
+            (yield* workflows.get(runId)).steps,
+          );
+          const rerunRec = afterRerunStart.at(-1)!;
+          expect(rerunRec.parentReviewId).toBe(review1Id);
+          expect(rerunRec.snapshotOid).toBe(afterCancel.snapshotOid);
+          // Snapshot re-review must NOT re-enable unattended auto-revise.
+          expect(rerunRec.maxAutoRevisions).toBeUndefined();
+
+          // Both reviewers succeed -> settles at awaiting_confirmation with ZERO auto-revisions!
+          yield* Deferred.succeed(turns.get(rev2a.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Confirmed real bug to fix.",
+          });
+          yield* Deferred.succeed(turns.get(rev2b.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Agree, please fix.",
+          });
+
+          const settledRerun = Option.getOrNull(
+            yield* Stream.concat(Stream.succeed(undefined), workflows.watch).pipe(
+              Stream.mapEffect(() => workflows.get(runId)),
+              Stream.map((detail) => resolveDiscussionStageReviews(detail.steps).at(-1)),
+              Stream.filter(
+                (review) =>
+                  review?.reviewId === rerunRec.reviewId &&
+                  review.status === "awaiting_confirmation",
+              ),
+              Stream.runHead,
+            ),
+          );
+          expect(settledRerun).not.toBeNull();
+          expect(capturedSends).toHaveLength(sendCountBeforeRerun);
+
+          const store = yield* WorkflowStore.WorkflowStore;
+          const recordCancelledSnapshot = (targetReviewId: string, anchorRunId: RunId) =>
+            Effect.gen(function* () {
+              const nextSeq = nextDiscussionStageReviewSeq((yield* workflows.get(runId)).steps);
+              const ts = DateTime.formatIso(yield* DateTime.now);
+              const rec = yield* encodeStageReviewRecord({
+                reviewId: targetReviewId,
+                threadId: launched.threadId,
+                implementationRunId: anchorRunId,
+                settledRunId: anchorRunId,
+                stage: "Stale Stage",
+                followUps: 0,
+                status: "cancelled",
+                snapshotOid: afterCancel.snapshotOid ?? null,
+                snapshotRef: null,
+                preparedBranch: "feat/v10-impl",
+                preparedDirty: false,
+                report: {
+                  stage: "Stale Stage",
+                  status: "ready_for_review",
+                  completed: ["Built"],
+                  verification: ["Tested"],
+                },
+                createdAt: ts,
+                updatedAt: ts,
+              });
+              yield* store.stepStarted(
+                runId,
+                discussionStageReviewStep(nextSeq),
+                "step",
+                "replace",
+              );
+              yield* store.stepResult(
+                runId,
+                discussionStageReviewStep(nextSeq),
+                rec,
+                undefined,
+                true,
+              );
+              yield* store.stepEnded(runId, discussionStageReviewStep(nextSeq), "completed", null);
+            });
+
+          // Verify clean snapshot with omitted snapshotRef is treated as clean (not dirty).
+          const cleanVerify = yield* verifyReusableStageReviewSnapshot({
+            discussionProject: PROJ_A,
+            threadId: launched.threadId,
+            implementationRunId: r1Id,
+            settledRunId: r1Id,
+            snapshotOid: afterCancel.snapshotOid,
+            snapshotRef: undefined,
+            preparedBranch: "feat/v10-impl",
+            preparedDirty: false,
+          });
+          expect(cleanVerify.ok).toBe(true);
+          if (cleanVerify.ok) {
+            expect(cleanVerify.dirty).toBe(false);
+          }
+
+          // Verify dirty snapshot detects newly created untracked files under the SAME HEAD.
+          const checkpoints = yield* CheckpointStore.CheckpointStore;
+          yield* fs.writeFileString(NodePath.join(implDir, "dirty-initial.txt"), "v1\n");
+          const dirtyRef = CheckpointRef.make("refs/t3/discussion-reviews/v10-dirty-check");
+          yield* checkpoints.captureCheckpoint({ cwd: implDir, checkpointRef: dirtyRef });
+          const dirtyOid = (yield* runGit(implDir, ["rev-parse", "--verify", dirtyRef])).trim();
+          const dirtyFresh = yield* verifyReusableStageReviewSnapshot({
+            discussionProject: PROJ_A,
+            threadId: launched.threadId,
+            implementationRunId: r1Id,
+            settledRunId: r1Id,
+            snapshotOid: dirtyOid,
+            snapshotRef: dirtyRef,
+            preparedBranch: "feat/v10-impl",
+            preparedDirty: true,
+          });
+          expect(dirtyFresh.ok).toBe(true);
+          yield* fs.writeFileString(NodePath.join(implDir, "dirty-extra.txt"), "new untracked\n");
+          const dirtyMutated = yield* verifyReusableStageReviewSnapshot({
+            discussionProject: PROJ_A,
+            threadId: launched.threadId,
+            implementationRunId: r1Id,
+            settledRunId: r1Id,
+            snapshotOid: dirtyOid,
+            snapshotRef: dirtyRef,
+            preparedBranch: "feat/v10-impl",
+            preparedDirty: true,
+          });
+          expect(dirtyMutated.ok).toBe(false);
+          if (!dirtyMutated.ok) {
+            expect(dirtyMutated.reason).toContain("files changed");
+          }
+          NodeFS.rmSync(NodePath.join(implDir, "dirty-initial.txt"), { force: true });
+          NodeFS.rmSync(NodePath.join(implDir, "dirty-extra.txt"), { force: true });
+          yield* checkpoints.deleteCheckpointRefs({ cwd: implDir, checkpointRefs: [dirtyRef] });
+
+          // 1. Newer implementation run exists after r1 -> rejected.
+          const newerRun = makeMockRun(launched.threadId, MessageId.make("message:v10:newer-run"));
+          runsByThread.set(launched.threadId, [completedR1, newerRun]);
+          yield* recordCancelledSnapshot("stage-review:v10:newer-run-check", r1Id);
+          const newerRunErr = yield* Effect.flip(
+            workflows.updateDiscussion(
+              {
+                runId,
+                turn: 6,
+                action: {
+                  _tag: "rerunStageReview",
+                  reviewId: "stage-review:v10:newer-run-check",
+                  idempotencyKey: "rerun-v10-newer",
+                },
+              },
+              callerAuth,
+            ),
+          );
+          expect(newerRunErr._tag).toBe("WorkflowInputError");
+          if (newerRunErr._tag === "WorkflowInputError") {
+            expect(newerRunErr.problem).toContain("newer runs");
+          }
+
+          // 2. Latest run settled, but HEAD in implDir moved past frozen snapshotOid -> rejected.
+          const completedNewer: OrchestrationV2Run = {
+            ...newerRun,
+            status: "completed",
+            completedAt: DateTime.makeUnsafe("2026-06-01T14:05:00.000Z"),
+          } as unknown as OrchestrationV2Run;
+          runsByThread.set(launched.threadId, [completedR1, completedNewer]);
+          yield* recordCancelledSnapshot("stage-review:v10:stale-head-check", completedNewer.id);
+          yield* fs.writeFileString(NodePath.join(implDir, "app.ts"), "export const v = 3;\n");
+          yield* runGit(implDir, ["add", "."]);
+          yield* runGit(implDir, ["commit", "-m", "move head past snapshot"]);
+
+          const staleErr = yield* Effect.flip(
+            workflows.updateDiscussion(
+              {
+                runId,
+                turn: 6,
+                action: {
+                  _tag: "rerunStageReview",
+                  reviewId: "stage-review:v10:stale-head-check",
+                  idempotencyKey: "rerun-v10-stale",
+                },
+              },
+              callerAuth,
+            ),
+          );
+          expect(staleErr._tag).toBe("WorkflowInputError");
+          if (staleErr._tag === "WorkflowInputError") {
+            expect(staleErr.problem).toContain("changed since frozen snapshot");
+          }
+
+          // P0-1 regression: manual summary of independent blind replies must NEVER leak Bob's
+          // unpublished blind answer into Alice's private catch-up prompt or discussion-history.md.
+          const { runId: blindRunId } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: baseSha,
+              question: "Blind round 0",
+              mode: "chat",
+              chat: { visibility: "independent", recipients: [0, 1], automatic: false, quotes: [] },
+              participants: [
+                { name: "Alice", instanceId: PROVIDER_A, model: "gpt-5.4" },
+                { name: "Bob", instanceId: PROVIDER_B, model: "gemini-4-neon" },
+              ],
+            },
+            { idempotencyKey: "disc-v10-blind-leak-check" },
+          );
+          const b0First = yield* Queue.take(starts);
+          const b0Second = yield* Queue.take(starts);
+          const b0Map = new Map([
+            [b0First.origin.step, b0First],
+            [b0Second.origin.step, b0Second],
+          ]);
+          yield* Deferred.succeed(turns.get(b0Map.get("reply-0-0-0")!.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "ALICE_BLIND_0:" + "x".repeat(70_000),
+          });
+          yield* Deferred.succeed(turns.get(b0Map.get("reply-0-0-1")!.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "BOB_UNPUBLISHED_BLIND_SECRET_0",
+          });
+          yield* workflows.waitFor(
+            blindRunId,
+            (run) => run.status === "waiting" && run.detail === "message-1",
+          );
+          // Record a schema-valid completed manual summary for independent turn 0 containing Bob's secret.
+          const blindSummaryFixture = {
+            model: "gpt-5.4",
+            author: "Alice",
+            headline: "Blind summary",
+            markdown: "Summary mentioning BOB_UNPUBLISHED_BLIND_SECRET_0 and Alice",
+            conclusions: [],
+            disagreements: [],
+            decisions: [],
+          };
+          expect(Option.isSome(decodeRoundSummaryFixture(blindSummaryFixture))).toBe(true);
+          yield* store.stepStarted(blindRunId, discussionSummaryStep(0), "agent", "replace");
+          yield* store.stepResult(
+            blindRunId,
+            discussionSummaryStep(0),
+            blindSummaryFixture,
+            undefined,
+            true,
+          );
+          yield* store.stepEnded(blindRunId, discussionSummaryStep(0), "completed", null);
+
+          yield* workflows.signal(
+            { runId: blindRunId, wait: discussionMessageStep(1) },
+            {
+              question: "Blind round 1",
+              visibility: "independent",
+              recipients: [0, 1],
+              automatic: false,
+              quotes: [],
+              models: [{ model: "gpt-5.4" }, { model: "gemini-4-neon" }],
+            },
+            { id: "v10-blind-1" },
+          );
+          const b1First = yield* Queue.take(starts);
+          const b1Second = yield* Queue.take(starts);
+          const b1Map = new Map([
+            [b1First.origin.step, b1First],
+            [b1Second.origin.step, b1Second],
+          ]);
+          yield* Deferred.succeed(turns.get(b1Map.get("reply-1-0-0")!.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "ALICE_BLIND_1:" + "y".repeat(70_000),
+          });
+          yield* Deferred.succeed(turns.get(b1Map.get("reply-1-0-1")!.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "BOB_UNPUBLISHED_BLIND_SECRET_1",
+          });
+          yield* workflows.waitFor(
+            blindRunId,
+            (run) => run.status === "waiting" && run.detail === "message-2",
+          );
+
+          // Private chat with Alice exceeds 120k (140k of Alice's own blind answers) -> triggers catch-up!
+          yield* workflows.signal(
+            { runId: blindRunId, wait: discussionMessageStep(2) },
+            {
+              question: "Private follow-up with Alice",
+              visibility: "single",
+              recipients: [0],
+              automatic: false,
+              quotes: [],
+              models: [{ model: "gpt-5.4" }, { model: "gemini-4-neon" }],
+            },
+            { id: "v10-blind-priv-2" },
+          );
+          const alicePriv = yield* Queue.take(starts);
+          expect(alicePriv.origin.step).toBe("reply-2-0-0");
+          expect(alicePriv.prompt).not.toContain("BOB_UNPUBLISHED_BLIND_SECRET_0");
+          expect(alicePriv.prompt).not.toContain("BOB_UNPUBLISHED_BLIND_SECRET_1");
+          const blindHistAtt = alicePriv.materials?.attachments[0];
+          expect(blindHistAtt?.type).toBe("file");
+          if (blindHistAtt?.type === "file") {
+            const blindHistPath = resolveAttachmentPath({
+              attachmentsDir: config.attachmentsDir,
+              attachment: blindHistAtt,
+            })!;
+            const blindHistText = NodeFS.readFileSync(blindHistPath, "utf8");
+            expect(blindHistText).toContain("ALICE_BLIND_0:");
+            expect(blindHistText).not.toContain("BOB_UNPUBLISHED_BLIND_SECRET_0");
+            expect(blindHistText).not.toContain("BOB_UNPUBLISHED_BLIND_SECRET_1");
+          }
+          yield* Deferred.succeed(turns.get(alicePriv.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Alice private ok.",
+          });
+          yield* workflows.waitFor(
+            blindRunId,
+            (run) => run.status === "waiting" && run.detail === "message-3",
+          );
+
+          // P1-1, P1-6, P2-2, P2-3 pure guarantees: exact multi-line index, 40 attachments +
+          // 3 assistant citations + 12k terminal context strictly <= 120k, thread-scoped blockers,
+          // cancelled warning priority, and accurate quote coverage.
+          const threadBId = ThreadId.make("thread:v10-other-impl");
+          const multiLineRecords = [
+            {
+              scope: "public",
+              turn: 0,
+              kind: "user_question" as const,
+              entry: { author: "user", text: "Req line 1\nReq line 2\nReq line 3" },
+            },
+            {
+              scope: "public",
+              turn: 0,
+              kind: "reply" as const,
+              entry: {
+                author: "Alice",
+                text: Array.from({ length: 50 }, (_, i) => `L${i}`).join("\n"),
+              },
+            },
+            {
+              scope: "public",
+              turn: 0,
+              kind: "review_marker" as const,
+              entry: {
+                author: "system",
+                text: "Review turn 0 was cancelled or incomplete. No formal review conclusion was reached.",
+              },
+            },
+            {
+              scope: "public",
+              turn: 1,
+              kind: "user_question" as const,
+              entry: {
+                author: "user",
+                text: "Round 1 follow-up",
+                quotes: [{ author: "Alice", text: "Quoted snippet" }],
+              },
+            },
+            {
+              scope: "public",
+              turn: 1,
+              kind: "reply" as const,
+              entry: { author: "Bob", text: "All fixed\nVerified cleanly" },
+            },
+          ];
+          const multiLineSummaries = new Map([
+            [
+              0,
+              {
+                scope: "public",
+                turn: 0,
+                headline: "Needs fix on thread A",
+                markdown: "Line A\nLine B\nLine C",
+                blockers: ["Thread A blocker from round 0"],
+                stageVerdictDecision: "revise" as const,
+                reviewThreadId: launched.threadId,
+              },
+            ],
+            [
+              1,
+              {
+                scope: "public",
+                turn: 1,
+                headline: "Thread B passed",
+                markdown: "Thread B passed.",
+                stageVerdictDecision: "pass" as const,
+                reviewThreadId: threadBId,
+              },
+            ],
+          ]);
+          const doc = renderFrozenDiscussionHistoryMarkdown(
+            multiLineRecords,
+            multiLineSummaries,
+            "public",
+          );
+          const docLines = doc.markdown.split("\n");
+          expect(doc.indexEntries).toHaveLength(2);
+          for (const entry of doc.indexEntries) {
+            expect(docLines[entry.startLine - 1]).toContain(`## Turn ${entry.turn}:`);
+            expect(entry.endLine).toBeGreaterThan(entry.startLine);
+          }
+          expect(doc.indexEntries[1]!.startLine).toBeGreaterThan(60);
+
+          const fortyAttachments: ChatAttachment[] = Array.from({ length: 40 }, (_, i) => ({
+            type: "file",
+            id: `workflow-budgetcheck-${String(i).padStart(2, "0")}-00000000-0000-4000-8000-000000000000-txt`,
+            name: `attachment-${i}.txt`,
+            mimeType: "text/plain",
+            sizeBytes: 128,
+          }));
+          const makeRealCitation = (index: number) =>
+            serializeAssistantCitation({
+              version: 1,
+              environmentId: EnvironmentId.make("env-v10-budget"),
+              threadId: launched.threadId,
+              messageId: MessageId.make(`msg-v10-${index}`),
+              text: `Cited passage ${index}: ${"C".repeat(220)}`,
+              start: index * 100,
+              end: index * 100 + 236,
+              prefix: "before ",
+              suffix: " after",
+              comment: `Fix item ${index}`,
+            });
+          const terminalRecord = {
+            version: 1 as const,
+            contextId: ComposerContextId.make("ctx-terminal-v10"),
+            kind: "terminal" as const,
+            label: "Terminal output",
+            terminalId: "term-1",
+            terminalLabel: "pwsh",
+            lineStart: 1,
+            lineEnd: 100,
+            text: "T".repeat(12_000),
+          };
+          const terminalRefToken = formatComposerContextReference(terminalRecord);
+          const citationPayload = [
+            `Check ${makeRealCitation(1)}, ${makeRealCitation(2)}, ${makeRealCitation(3)} and ${terminalRefToken}.`,
+          ].join("\n");
+          const terminalContext = {
+            version: 1 as const,
+            records: [terminalRecord],
+          };
+          // Explicitly verify real provider expansion occurs before running budget checks.
+          expect(collectAssistantCitations(citationPayload)).toHaveLength(3);
+          expect(expandAssistantCitationsForProvider(citationPayload).length).toBeGreaterThan(
+            citationPayload.length,
+          );
+          expect(
+            projectComposerContextForProvider({
+              text: citationPayload,
+              records: terminalContext.records,
+            }).length,
+          ).toBeGreaterThan(citationPayload.length + 11_000);
+          const combinedMaterials = {
+            attachments: fortyAttachments,
+            context: terminalContext,
+          };
+          const measureReal = (brief: string) =>
+            estimateFinalProviderInputChars({
+              brief,
+              materials: combinedMaterials,
+              attachmentsDir: config.attachmentsDir,
+            });
+          const budgeted40 = buildBudgetedDiscussionCatchUpPrompt({
+            allowedScope: "public",
+            priorRecords: multiLineRecords,
+            currentTurn: 2,
+            currentEntries: [{ author: "user", text: `${citationPayload}\n${"z".repeat(80_000)}` }],
+            currentQuoted: [],
+            reviewPrefix: null,
+            targetReviewThreadId: launched.threadId,
+            isStageReview: true,
+            isolated: false,
+            includeHistory: true,
+            pass: 0,
+            followUps: undefined,
+            summariesByTurn: multiLineSummaries,
+            historyDocument: doc,
+            historyAttachmentName: "discussion-history.md",
+            maxBriefChars: PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+            measureBriefChars: measureReal,
+          });
+          expect(budgeted40.ok).toBe(true);
+          if (budgeted40.ok) {
+            // Thread B passing must NOT clear Thread A's unresolved blocker.
+            expect(budgeted40.brief).toContain("Thread A blocker from round 0");
+            // Cancelled review warning marker is preserved.
+            expect(budgeted40.brief).toContain("cancelled or incomplete");
+            // Turn 1 had a quote on its user question so it must NOT be counted as fully inline.
+            expect(budgeted40.omittedTurns).toBeGreaterThanOrEqual(2);
+            const projected = projectComposerContextForProvider({
+              text: budgeted40.brief,
+              records: terminalContext.records,
+            });
+            const citationExpanded = expandAssistantCitationsForProvider(projected);
+            const finalExpanded = yield* providerMessageTextWithAttachmentPaths({
+              text: citationExpanded,
+              attachments: fortyAttachments,
+              resolveAttachmentPath: (att) =>
+                resolveAttachmentPath({ attachmentsDir: config.attachmentsDir, attachment: att }),
+            });
+            expect(finalExpanded.length).toBeLessThanOrEqual(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+          }
+
+          // R3 P1-3 (1) & R3 P2-2: unattached historical context links with empty records still
+          // expand to unavailable placeholders; frozen history retains Attached Context verbatim;
+          // cancelled review marker on latestPriorTurn is preserved even under two 70k replies.
+          const histCtxEntry = {
+            author: "user",
+            text: `Inspect ${Array.from({ length: 20 }, (_, i) =>
+              formatComposerContextReference({
+                contextId: ComposerContextId.make(`ctx-hist-${i}`),
+                kind: "terminal",
+                label: `T${i}`,
+              }),
+            ).join(" ")}`,
+          };
+          const histCtxMaterials = new Map([
+            [
+              histCtxEntry,
+              {
+                attachments: [],
+                context: {
+                  version: 1 as const,
+                  records: [
+                    {
+                      version: 1 as const,
+                      contextId: ComposerContextId.make("ctx-hist-0"),
+                      kind: "terminal" as const,
+                      label: "T0",
+                      terminalId: "term-0",
+                      terminalLabel: "pwsh",
+                      lineStart: 1,
+                      lineEnd: 5,
+                      text: "HISTORICAL_TERMINAL_LOG_VERBATIM_PAYLOAD",
+                    },
+                  ],
+                },
+              },
+            ],
+          ]);
+          const latestCancelRecords = [
+            { scope: "public", turn: 0, kind: "user_question" as const, entry: histCtxEntry },
+            {
+              scope: "public",
+              turn: 1,
+              kind: "user_question" as const,
+              entry: { author: "user", text: "Latest round prompt" },
+            },
+            {
+              scope: "public",
+              turn: 1,
+              kind: "reply" as const,
+              entry: { author: "Alice", text: "A".repeat(70_000) },
+            },
+            {
+              scope: "public",
+              turn: 1,
+              kind: "reply" as const,
+              entry: { author: "Bob", text: "B".repeat(70_000) },
+            },
+            {
+              scope: "public",
+              turn: 1,
+              kind: "review_marker" as const,
+              entry: {
+                author: "system",
+                text: "Review turn 1 was cancelled or incomplete. No formal review conclusion was reached.",
+              },
+            },
+          ];
+          const histWithContextDoc = renderFrozenDiscussionHistoryMarkdown(
+            latestCancelRecords,
+            new Map(),
+            "public",
+            histCtxMaterials,
+          );
+          expect(histWithContextDoc.markdown).toContain("#### Attached Context");
+          expect(histWithContextDoc.markdown).toContain("HISTORICAL_TERMINAL_LOG_VERBATIM_PAYLOAD");
+          const emptyRecordsMeasure = (brief: string) =>
+            estimateFinalProviderInputChars({
+              brief,
+              materials: undefined,
+              attachmentsDir: config.attachmentsDir,
+            });
+          const budgetedLatestCancel = buildBudgetedDiscussionCatchUpPrompt({
+            allowedScope: "public",
+            priorRecords: latestCancelRecords,
+            currentTurn: 2,
+            currentEntries: [
+              { author: "user", text: `${histCtxEntry.text}\n${"w".repeat(90_000)}` },
+            ],
+            currentQuoted: [],
+            reviewPrefix: null,
+            isStageReview: false,
+            isolated: false,
+            includeHistory: true,
+            pass: 0,
+            followUps: undefined,
+            summariesByTurn: new Map(),
+            historyDocument: histWithContextDoc,
+            historyAttachmentName: "discussion-history.md",
+            maxBriefChars: PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+            measureBriefChars: emptyRecordsMeasure,
+          });
+          expect(budgetedLatestCancel.ok).toBe(true);
+          if (budgetedLatestCancel.ok) {
+            expect(budgetedLatestCancel.brief).toContain("cancelled or incomplete");
+            const projectedEmpty = projectComposerContextForProvider({
+              text: budgetedLatestCancel.brief,
+              records: [],
+            });
+            expect(projectedEmpty.length).toBeGreaterThan(budgetedLatestCancel.brief.length);
+            expect(projectedEmpty.length).toBeLessThanOrEqual(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+          }
+
+          // R3 P1-3 (2): forkFallback discussionTranscript rejects expanded overflow past 120k.
+          const forkOverflowErr = yield* Effect.flip(
+            discussionTranscript(() => ({
+              brief: `${citationPayload}\n${"f".repeat(109_000)}`,
+              materials: combinedMaterials,
+            })),
+          );
+          expect(forkOverflowErr._tag).toBe("WorkflowAgentError");
+          expect(forkOverflowErr.reason).toContain("input limit");
+
+          // R3 P1-3 (3) & R4 P1-3: stage summary prompt with real assistant citations & unattached
+          // terminal context links plus floor-clamped replies stays <= 120k after real single-pass
+          // projection, preserves valid JSON, and keeps stage-verdict instructions.
+          const nearCapSummaryPrompt = buildDiscussionSummaryPrompt({
+            question: `Review ${makeRealCitation(1)} ${makeRealCitation(2)} ${makeRealCitation(3)} ${terminalRefToken}`,
+            replies: [
+              { author: "Alice", pass: 0, text: `${makeRealCitation(4)}\n${"s".repeat(115_000)}` },
+            ],
+            stageVerdict: {
+              stage: "Stage 1",
+              requiresVerdict: true,
+            },
+          });
+          expect(nearCapSummaryPrompt).toContain("stage-verdict");
+          const expandedSummary = projectComposerContextForProvider({
+            text: nearCapSummaryPrompt,
+            records: [],
+          });
+          expect(expandedSummary.length).toBeLessThanOrEqual(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+
+          // Exact R4 P1-3 repro: 118k question + 12 terminal links + 4x64 + 1x5000 replies.
+          const twelveTerminalRefs = Array.from({ length: 12 }, (_, i) =>
+            formatComposerContextReference({
+              contextId: ComposerContextId.make(`ctx-sum-${i}`),
+              kind: "terminal",
+              label: `Terminal ${i}`,
+            }),
+          ).join(" ");
+          const floorStallSummary = buildDiscussionSummaryPrompt({
+            question: `${twelveTerminalRefs}\n${"q".repeat(117_000)}`,
+            replies: [
+              { author: "Alice", pass: 0, text: "a".repeat(64) },
+              { author: "Bob", pass: 0, text: "b".repeat(64) },
+              { author: "Cara", pass: 0, text: "c".repeat(64) },
+              { author: "Alice", pass: 1, text: "d".repeat(64) },
+              { author: "Bob", pass: 1, text: "e".repeat(5_000) },
+            ],
+            stageVerdict: {
+              stage: "Stage 1",
+              requiresVerdict: true,
+            },
+          });
+          expect(floorStallSummary).toContain("stage-verdict");
+          const projectedFloorStall = projectComposerContextForProvider({
+            text: floorStallSummary,
+            records: [],
+          });
+          expect(projectedFloorStall.length).toBeLessThanOrEqual(
+            PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+          );
+          const summaryJsonLine = floorStallSummary.slice(floorStallSummary.lastIndexOf("\n") + 1);
+          expect(() => JSON.parse(summaryJsonLine)).not.toThrow();
+
+          // Exact R5 P2-1 repro: 140 members each with 21 unique valid context references (2,940
+          // distinct IDs) in their name genuinely trigger the shrink branch and stay <= 120k after
+          // single-pass projection for both regular and stage summaries.
+          const crowdReplies = Array.from({ length: 140 }, (_, memberIdx) => {
+            const memberLinks = Array.from({ length: 21 }, (_, i) =>
+              formatComposerContextReference({
+                contextId: ComposerContextId.make(`ctx-name-${memberIdx}-${i}`),
+                kind: "terminal",
+                label: `N${memberIdx}-${i}`,
+              }),
+            ).join(" ");
+            return {
+              author: `M${memberIdx} ${memberLinks}`,
+              pass: 0,
+              text: `Reply ${memberIdx}`,
+            };
+          });
+          const crowdNormal = buildDiscussionSummaryPrompt({
+            question: "Summarize 140 members",
+            replies: crowdReplies,
+          });
+          expect(
+            projectComposerContextForProvider({ text: crowdNormal, records: [] }).length,
+          ).toBeLessThanOrEqual(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+          expect(() =>
+            JSON.parse(crowdNormal.slice(crowdNormal.lastIndexOf("\n") + 1)),
+          ).not.toThrow();
+          const crowdStage = buildDiscussionSummaryPrompt({
+            question: "Stage review with 140 members",
+            replies: crowdReplies,
+            stageVerdict: {
+              stage: "Stage 1",
+              requiresVerdict: true,
+              coverage: {
+                invited: 140,
+                completed: 140,
+                members: crowdReplies.map((r, i) => ({
+                  member: i,
+                  name: r.author,
+                  status: "completed",
+                })),
+              },
+            },
+          });
+          expect(crowdStage).toContain("stage-verdict");
+          expect(
+            projectComposerContextForProvider({ text: crowdStage, records: [] }).length,
+          ).toBeLessThanOrEqual(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+          expect(() =>
+            JSON.parse(crowdStage.slice(crowdStage.lastIndexOf("\n") + 1)),
+          ).not.toThrow();
+
+          // Exact R4 P1-4 repro: 117.8k body + terminal record containing 25 repeated citation links.
+          const repeatedCitation = makeRealCitation(1);
+          const dupCitationTerminal = {
+            version: 1 as const,
+            contextId: ComposerContextId.make("ctx-dup-cite-term"),
+            kind: "terminal" as const,
+            label: "Dup cite term",
+            terminalId: "term-dup",
+            terminalLabel: "pwsh",
+            lineStart: 1,
+            lineEnd: 50,
+            text: Array.from({ length: 25 }, () => repeatedCitation).join("\n"),
+          };
+          const dupCiteBrief = `${formatComposerContextReference(dupCitationTerminal)}\n${"x".repeat(117_800)}`;
+          const dupCiteMaterials = {
+            attachments: [],
+            context: { version: 1 as const, records: [dupCitationTerminal] },
+          };
+          const realOnePassProjectedLen = projectComposerContextForProvider({
+            text: dupCiteBrief,
+            records: dupCiteMaterials.context.records,
+          }).length;
+          expect(realOnePassProjectedLen).toBeGreaterThan(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+          expect(
+            estimateFinalProviderInputChars({
+              brief: dupCiteBrief,
+              materials: dupCiteMaterials,
+              attachmentsDir: config.attachmentsDir,
+            }),
+          ).toBeGreaterThanOrEqual(realOnePassProjectedLen);
+
+          // P0-1 regression: queued stage review with 0 screenshots replaced by a private chat
+          // carrying an image on the same turn must NEVER leak that private image on rerun.
+          const privLeakRunId = (yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: baseSha,
+              question: "Private leak check",
+              mode: "chat",
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+              participants: [
+                { name: "Alice", instanceId: PROVIDER_A, model: "gpt-5.4" },
+                { name: "Bob", instanceId: PROVIDER_B, model: "gemini-4-neon" },
+              ],
+            },
+            { idempotencyKey: "disc-v10-priv-leak-rerun" },
+          )).runId;
+          const pl0a = yield* Queue.take(starts);
+          const pl0b = yield* Queue.take(starts);
+          yield* Deferred.succeed(turns.get(pl0a.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Alice ready",
+          });
+          yield* Deferred.succeed(turns.get(pl0b.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Bob ready",
+          });
+          yield* workflows.waitFor(
+            privLeakRunId,
+            (run) => run.status === "waiting" && run.detail === "message-1",
+          );
+          // Link launched.threadId to privLeakRunId and create a real private image attachment on disk.
+          yield* workflows.updateDiscussion({
+            runId: privLeakRunId,
+            turn: 1,
+            action: {
+              _tag: "linkImplementation",
+              threadId: launched.threadId,
+              turn: 0,
+              label: "Impl",
+            },
+          });
+          const privateImgId = "workflow-privsecret-00000000-0000-4000-8000-000000000000-png";
+          const privateImgAtt: ChatAttachment = {
+            type: "image",
+            id: privateImgId,
+            name: "private-secret.png",
+            mimeType: "image/png",
+            sizeBytes: tinyPng.byteLength,
+          };
+          const privateImgPath = resolveAttachmentPath({
+            attachmentsDir: config.attachmentsDir,
+            attachment: privateImgAtt,
+          })!;
+          NodeFS.mkdirSync(config.attachmentsDir, { recursive: true });
+          NodeFS.writeFileSync(privateImgPath, tinyPng);
+          // Turn 1 is a PRIVATE chat with member 1 containing the private image.
+          yield* workflows.signal(
+            { runId: privLeakRunId, wait: discussionMessageStep(1) },
+            {
+              question: "Private image only for Bob",
+              visibility: "single",
+              recipients: [1],
+              automatic: false,
+              quotes: [],
+              models: [{ model: "gpt-5.4" }, { model: "gemini-4-neon" }],
+              materials: {
+                attachments: [
+                  {
+                    type: "image",
+                    id: privateImgId,
+                    name: "private-secret.png",
+                    mimeType: "image/png",
+                    sizeBytes: tinyPng.byteLength,
+                  },
+                ],
+              },
+            },
+            { id: "v10-priv-img-turn-1" },
+          );
+          const pl1b = yield* Queue.take(starts);
+          yield* Deferred.succeed(turns.get(pl1b.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Bob saw private image",
+          });
+          yield* workflows.waitFor(
+            privLeakRunId,
+            (run) => run.status === "waiting" && run.detail === "message-2",
+          );
+          // Record a cancelled stage review whose stale reviewTurn points to Turn 1 (replaced by private chat)
+          // and has 0 screenshots of its own; also commit matches current HEAD of implDir.
+          const currentImplHead = (yield* runGit(implDir, ["rev-parse", "HEAD"])).trim();
+          const replacedReviewId = "stage-review:v10:replaced-by-private";
+          const replacedAt = DateTime.formatIso(yield* DateTime.now);
+          const replacedRec = yield* encodeStageReviewRecord({
+            reviewId: replacedReviewId,
+            threadId: launched.threadId,
+            implementationRunId: completedNewer.id,
+            settledRunId: completedNewer.id,
+            stage: "Replaced Stage",
+            followUps: 0,
+            status: "cancelled",
+            reviewTurn: 1,
+            snapshotOid: currentImplHead,
+            snapshotRef: null,
+            preparedBranch: "feat/v10-impl",
+            preparedDirty: false,
+            report: {
+              stage: "Replaced Stage",
+              status: "ready_for_review",
+              completed: ["Built"],
+              verification: ["Tested"],
+            },
+            createdAt: replacedAt,
+            updatedAt: replacedAt,
+          });
+          yield* store.stepStarted(privLeakRunId, discussionStageReviewStep(0), "step", "replace");
+          yield* store.stepResult(
+            privLeakRunId,
+            discussionStageReviewStep(0),
+            replacedRec,
+            undefined,
+            true,
+          );
+          yield* store.stepEnded(privLeakRunId, discussionStageReviewStep(0), "completed", null);
+
+          // Rerun MUST NOT read Turn 1's private image!
+          yield* workflows.updateDiscussion({
+            runId: privLeakRunId,
+            turn: 2,
+            action: {
+              _tag: "rerunStageReview",
+              reviewId: replacedReviewId,
+              idempotencyKey: "rerun-priv-leak-test",
+            },
+          });
+          const pl2a = yield* Queue.take(starts);
+          const pl2b = yield* Queue.take(starts);
+          expect(pl2a.materials?.attachments ?? []).toHaveLength(0);
+          expect(pl2b.materials?.attachments ?? []).toHaveLength(0);
+          yield* Deferred.succeed(turns.get(pl2a.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Alice reviewed safely",
+          });
+          yield* Deferred.succeed(turns.get(pl2b.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Bob reviewed safely",
+          });
+          yield* workflows.waitFor(
+            privLeakRunId,
+            (run) => run.status === "waiting" && run.detail === "message-3",
+          );
+
+          // P1-5 regression: client-authored reviewTarget with frozenCompareBase is rejected,
+          // and manual review supersedes old cancelled stage review identically on client & server.
+          const spoofErr = yield* Effect.flip(
+            workflows.signal(
+              { runId: privLeakRunId, wait: discussionMessageStep(3) },
+              {
+                question: "Manual review spoofing frozenCompareBase",
+                visibility: "public",
+                recipients: [0],
+                automatic: false,
+                quotes: [],
+                models: [{ model: "gpt-5.4" }, { model: "gemini-4-neon" }],
+                reviewTarget: {
+                  threadId: launched.threadId,
+                  frozenCompareBase: null,
+                },
+              },
+              { id: "v10-spoof-compare-base" },
+            ),
+          );
+          expect(spoofErr._tag).toBe("WorkflowInputError");
+          expect(spoofErr.problem).toContain("managed by the server");
+
+          // P1-3 regression: cancelling a rerun child that shares parent's dirty snapshotRef
+          // MUST NOT delete the parent's snapshotRef from Git.
+          yield* fs.writeFileString(NodePath.join(implDir, "shared-ref.txt"), "dirty\n");
+          const sharedDirtyRef = CheckpointRef.make("refs/t3/discussion-reviews/v10-shared-parent");
+          yield* checkpoints.captureCheckpoint({ cwd: implDir, checkpointRef: sharedDirtyRef });
+          const sharedDirtyOid = (yield* runGit(implDir, [
+            "rev-parse",
+            "--verify",
+            sharedDirtyRef,
+          ])).trim();
+          const parentSharedRec = yield* encodeStageReviewRecord({
+            reviewId: "stage-review:v10:parent-shared",
+            threadId: launched.threadId,
+            implementationRunId: completedNewer.id,
+            settledRunId: completedNewer.id,
+            stage: "Parent Shared",
+            followUps: 0,
+            status: "cancelled",
+            snapshotOid: sharedDirtyOid,
+            snapshotRef: sharedDirtyRef,
+            preparedBranch: "feat/v10-impl",
+            preparedDirty: true,
+            report: {
+              stage: "Parent Shared",
+              status: "ready_for_review",
+              completed: ["Built"],
+              verification: ["Tested"],
+            },
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+          });
+          const childSharedRec = yield* encodeStageReviewRecord({
+            reviewId: "stage-review:v10:child-shared",
+            rootReviewId: "stage-review:v10:child-shared",
+            parentReviewId: "stage-review:v10:parent-shared",
+            threadId: launched.threadId,
+            implementationRunId: completedNewer.id,
+            settledRunId: completedNewer.id,
+            stage: "Parent Shared",
+            followUps: 0,
+            status: "armed",
+            snapshotOid: sharedDirtyOid,
+            snapshotRef: sharedDirtyRef,
+            preparedBranch: "feat/v10-impl",
+            preparedDirty: true,
+            report: {
+              stage: "Parent Shared",
+              status: "ready_for_review",
+              completed: ["Built"],
+              verification: ["Tested"],
+            },
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+          });
+          const sharedSeqBase = nextDiscussionStageReviewSeq(
+            (yield* workflows.get(privLeakRunId)).steps,
+          );
+          yield* store.stepStarted(
+            privLeakRunId,
+            discussionStageReviewStep(sharedSeqBase),
+            "step",
+            "replace",
+          );
+          yield* store.stepResult(
+            privLeakRunId,
+            discussionStageReviewStep(sharedSeqBase),
+            parentSharedRec,
+            undefined,
+            true,
+          );
+          yield* store.stepEnded(
+            privLeakRunId,
+            discussionStageReviewStep(sharedSeqBase),
+            "completed",
+            null,
+          );
+          yield* store.stepStarted(
+            privLeakRunId,
+            discussionStageReviewStep(sharedSeqBase + 1),
+            "step",
+            "replace",
+          );
+          yield* store.stepResult(
+            privLeakRunId,
+            discussionStageReviewStep(sharedSeqBase + 1),
+            childSharedRec,
+            undefined,
+            true,
+          );
+          yield* store.stepEnded(
+            privLeakRunId,
+            discussionStageReviewStep(sharedSeqBase + 1),
+            "completed",
+            null,
+          );
+          yield* workflows.updateDiscussion({
+            runId: privLeakRunId,
+            turn: 3,
+            action: { _tag: "cancelStageReview", reviewId: "stage-review:v10:child-shared" },
+          });
+          // Shared parent ref must STILL exist!
+          const refAfterChildCancel = (yield* runGit(implDir, [
+            "rev-parse",
+            "--verify",
+            sharedDirtyRef,
+          ])).trim();
+          expect(refAfterChildCancel).toBe(sharedDirtyOid);
+          NodeFS.rmSync(NodePath.join(implDir, "shared-ref.txt"), { force: true });
+          yield* checkpoints.deleteCheckpointRefs({
+            cwd: implDir,
+            checkpointRefs: [sharedDirtyRef],
+          });
+
+          // R3 P1-1 regression: cancelling a standalone (first, non-shared) queued dirty stage
+          // review with a report preserves its frozen snapshotRef so rerunStageReview succeeds.
+          const firstDirtyRef = CheckpointRef.make("refs/t3/discussion-reviews/v10-first-queued");
+          yield* fs.writeFileString(NodePath.join(implDir, "first-queued-dirty.txt"), "dirty1\n");
+          yield* checkpoints.captureCheckpoint({ cwd: implDir, checkpointRef: firstDirtyRef });
+          const firstDirtyOid = (yield* runGit(implDir, [
+            "rev-parse",
+            "--verify",
+            firstDirtyRef,
+          ])).trim();
+          const firstQueuedSeq = nextDiscussionStageReviewSeq(
+            (yield* workflows.get(privLeakRunId)).steps,
+          );
+          const firstQueuedRec = yield* encodeStageReviewRecord({
+            reviewId: "stage-review:v10:first-queued-dirty",
+            threadId: launched.threadId,
+            implementationRunId: completedNewer.id,
+            settledRunId: completedNewer.id,
+            stage: "First Queued Dirty",
+            followUps: 0,
+            status: "armed",
+            snapshotOid: firstDirtyOid,
+            snapshotRef: firstDirtyRef,
+            preparedBranch: "feat/v10-impl",
+            preparedDirty: true,
+            report: {
+              stage: "First Queued Dirty",
+              status: "ready_for_review",
+              completed: ["Built dirty change"],
+              verification: ["Checked"],
+            },
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+          });
+          yield* store.stepStarted(
+            privLeakRunId,
+            discussionStageReviewStep(firstQueuedSeq),
+            "step",
+            "replace",
+          );
+          yield* store.stepResult(
+            privLeakRunId,
+            discussionStageReviewStep(firstQueuedSeq),
+            firstQueuedRec,
+            undefined,
+            true,
+          );
+          yield* store.stepEnded(
+            privLeakRunId,
+            discussionStageReviewStep(firstQueuedSeq),
+            "completed",
+            null,
+          );
+          yield* workflows.updateDiscussion({
+            runId: privLeakRunId,
+            turn: 3,
+            action: { _tag: "cancelStageReview", reviewId: "stage-review:v10:first-queued-dirty" },
+          });
+          // Standalone dirty snapshotRef MUST still exist after cancellation!
+          const firstDirtyStillThere = (yield* runGit(implDir, [
+            "rev-parse",
+            "--verify",
+            firstDirtyRef,
+          ])).trim();
+          expect(firstDirtyStillThere).toBe(firstDirtyOid);
+          // Re-running from that preserved snapshotRef must succeed without waking implementation.
+          yield* workflows.updateDiscussion({
+            runId: privLeakRunId,
+            turn: 3,
+            action: {
+              _tag: "rerunStageReview",
+              reviewId: "stage-review:v10:first-queued-dirty",
+              idempotencyKey: "rerun-first-queued-dirty",
+            },
+          });
+          const rqA = yield* Queue.take(starts);
+          const rqB = yield* Queue.take(starts);
+          yield* Deferred.succeed(turns.get(rqA.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Alice re-reviewed preserved dirty snapshot.",
+          });
+          yield* Deferred.succeed(turns.get(rqB.key)!, {
+            ending: "completed",
+            detail: "",
+            reply: "Bob re-reviewed preserved dirty snapshot.",
+          });
+          yield* workflows.waitFor(
+            privLeakRunId,
+            (run) => run.status === "waiting" && run.detail === "message-4",
+          );
+          NodeFS.rmSync(NodePath.join(implDir, "first-queued-dirty.txt"), { force: true });
+          yield* checkpoints.deleteCheckpointRefs({
+            cwd: implDir,
+            checkpointRefs: [firstDirtyRef],
+          });
+
+          // R3 P2-4 regression: lightweight discussionPassSteps reads only the requested pass replies
+          // (without result_json blobs) plus delivery-<turn>.
+          const passStepRows = yield* store.discussionPassSteps!(privLeakRunId, 3, 0);
+          expect(passStepRows.some((row) => row.name === "reply-3-0-0")).toBe(true);
+          expect(passStepRows.some((row) => row.name === "reply-0-0-0")).toBe(false);
+          for (const row of passStepRows) {
+            if (row.name.startsWith("reply-")) {
+              expect(row.result_json).toBeNull();
+            }
+          }
+
+          // R4 P2-1 regression: server rerunStageReview rejects unrecoverable reasonCode
+          // (thread_unlinked) matching client eligibility even if thread is still linked.
+          const unlinkedSeq = nextDiscussionStageReviewSeq(
+            (yield* workflows.get(privLeakRunId)).steps,
+          );
+          const unlinkedAt = DateTime.formatIso(yield* DateTime.now);
+          const unlinkedRec = yield* encodeStageReviewRecord({
+            reviewId: "stage-review:v10:unlinked-reason",
+            threadId: launched.threadId,
+            implementationRunId: completedNewer.id,
+            settledRunId: completedNewer.id,
+            stage: "Unlinked Stage",
+            followUps: 0,
+            status: "cancelled",
+            reasonCode: "thread_unlinked",
+            snapshotOid: currentImplHead,
+            snapshotRef: null,
+            preparedBranch: "feat/v10-impl",
+            preparedDirty: false,
+            report: {
+              stage: "Unlinked Stage",
+              status: "ready_for_review",
+              completed: ["Built"],
+              verification: ["Checked"],
+            },
+            createdAt: unlinkedAt,
+            updatedAt: unlinkedAt,
+          });
+          yield* store.stepStarted(
+            privLeakRunId,
+            discussionStageReviewStep(unlinkedSeq),
+            "step",
+            "replace",
+          );
+          yield* store.stepResult(
+            privLeakRunId,
+            discussionStageReviewStep(unlinkedSeq),
+            unlinkedRec,
+            undefined,
+            true,
+          );
+          yield* store.stepEnded(
+            privLeakRunId,
+            discussionStageReviewStep(unlinkedSeq),
+            "completed",
+            null,
+          );
+          const unlinkedRerunErr = yield* Effect.flip(
+            workflows.updateDiscussion({
+              runId: privLeakRunId,
+              turn: 4,
+              action: {
+                _tag: "rerunStageReview",
+                reviewId: "stage-review:v10:unlinked-reason",
+                idempotencyKey: "rerun-unlinked-reason-rejected",
+              },
+            }),
+          );
+          expect(unlinkedRerunErr._tag).toBe("WorkflowInputError");
+          if (unlinkedRerunErr._tag === "WorkflowInputError") {
+            expect(unlinkedRerunErr.problem).toContain("no longer be re-run");
+          }
+
+          // R5 P2-2 regression: verifyReusableStageReviewSnapshot preserves explicit `preparedBranch: null`
+          // instead of falling back to the implementation thread's current branch.
+          const detachedCheck = yield* verifyReusableStageReviewSnapshot({
+            discussionProject: PROJ_A,
+            threadId: launched.threadId,
+            implementationRunId: completedNewer.id,
+            settledRunId: completedNewer.id,
+            snapshotOid: currentImplHead,
+            snapshotRef: null,
+            preparedBranch: null,
+            preparedDirty: false,
+          }).pipe(Effect.provide(Layer.mergeAll(mockProjects, mockThreads)));
+          expect(detachedCheck.ok).toBe(true);
+          if (detachedCheck.ok) {
+            expect(detachedCheck.branch).toBeNull();
+          }
+
+          // Multi-thread superseding parity: review for unrelated threadB does NOT supersede threadA.
+          const stepsMultiThread = [
+            {
+              name: discussionStageReviewStep(0),
+              status: "completed",
+              result: {
+                reviewId: "stage-review:thread-a",
+                threadId: launched.threadId,
+                stage: "A",
+                followUps: 0,
+                status: "cancelled",
+                createdAt: NOW_ISO,
+                updatedAt: NOW_ISO,
+              },
+            },
+            {
+              name: discussionStageReviewStep(1),
+              status: "completed",
+              result: {
+                reviewId: "stage-review:thread-b",
+                threadId: threadBId,
+                stage: "B",
+                followUps: 0,
+                status: "completed",
+                createdAt: NOW_ISO,
+                updatedAt: "2026-06-01T10:05:00.000Z",
+              },
+            },
+          ];
+          expect(
+            isDiscussionStageReviewSuperseded(stepsMultiThread, {
+              reviewId: "stage-review:thread-a",
+              threadId: launched.threadId,
+              status: "cancelled",
+              updatedAt: NOW_ISO,
+            }),
+          ).toBe(false);
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              engineLayer,
+              database,
+              mockProjects,
+              mockThreads,
+              mockLaunches,
+              mockTaskFolders,
+              mockWorktreeRestore,
               WorkflowStore.layer.pipe(Layer.provide(database)),
               StepServices.layerKeyValues.pipe(Layer.provide(database)),
             ),

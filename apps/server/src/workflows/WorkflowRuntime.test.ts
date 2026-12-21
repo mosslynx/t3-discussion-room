@@ -672,6 +672,9 @@ const discussionRuntime = Effect.fn("discussionRuntime")(function* (
   const released: string[] = [];
   const deleted = new Map<string, string>();
   const claims = new Map<string, Effect.Effect<void>>();
+  const holdStart = new Map<string, Deferred.Deferred<void>>();
+  const persistedTurns = new Map<string, { readonly threadId: string; readonly turnId: string }>();
+  const findStartedCalls: string[] = [];
   const store = Layer.effect(
     WorkflowStore.WorkflowStore,
     Effect.map(WorkflowStore.make, (real) =>
@@ -685,6 +688,16 @@ const discussionRuntime = Effect.fn("discussionRuntime")(function* (
   const { fileSystem, at, runtime, database } = yield* setup({
     store,
     agents: {
+      findStartedTurn: ({ key }) =>
+        Effect.sync(() => {
+          findStartedCalls.push(key);
+          const found = persistedTurns.get(key);
+          if (found === undefined) return undefined;
+          if (!turns.has(found.turnId)) {
+            turns.set(found.turnId, Deferred.makeUnsafe<AgentResult>());
+          }
+          return found;
+        }),
       deleteDiscussion: (runId, key) =>
         Effect.sync(() => {
           deleted.set(runId, key);
@@ -721,6 +734,8 @@ const discussionRuntime = Effect.fn("discussionRuntime")(function* (
               ...(fallback.materials ? { materials: fallback.materials } : {}),
             });
           } else yield* Queue.offer(starts, input);
+          const hold = holdStart.get(input.origin.step);
+          if (hold !== undefined) yield* Deferred.await(hold);
           const replyThread = input.key.endsWith("/0") ? input.origin.step : input.key;
           return {
             threadId:
@@ -780,6 +795,9 @@ const discussionRuntime = Effect.fn("discussionRuntime")(function* (
     released,
     deleted,
     claims,
+    holdStart,
+    persistedTurns,
+    findStartedCalls,
   };
 });
 
@@ -1491,59 +1509,640 @@ it.effect(
 );
 
 it.effect(
-  "discussion reopens at the next wait after a prompt or accumulated attachment limit",
+  "discussion isolates oversized current-turn input per member and uses budgeted catch-up for accumulated historical attachments",
   () =>
     Effect.gen(function* () {
       const { runtime, starts, end } = yield* discussionRuntime();
       yield* Effect.gen(function* () {
         const workflows = yield* Workflows.Workflows;
         const post = { ...sharedPost, recipients: [0] };
-        for (const limit of ["input limit", "attach up to"]) {
-          const tooLong = limit === "input limit";
-          const { runId, ready, send, update, cancel } = yield* openChat(
-            tooLong
-              ? { ...post, question: "x".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS) }
-              : {
-                  ...post,
-                  materials: {
-                    attachments: Array.from(
-                      { length: 100 },
-                      (_, i) => discussionMaterials(String(i)).attachments[0],
-                    ),
-                  },
-                },
-            undefined,
-            limit,
-          );
-          if (!tooLong) {
-            yield* end(yield* Queue.take(starts), "done");
-            yield* ready(1);
-            yield* send(1, { ...post, recipients: [1], materials: discussionMaterials("extra") });
-          }
-          const stopped = yield* workflows.waitFor(runId, (row) => row.endedAt !== null);
-          assert.include(stopped.detail ?? "", limit);
-          yield* update(0, { _tag: "reopen" });
-          const turn = tooLong ? 1 : 2;
-          assert.equal((yield* ready(turn)).status, "waiting");
-          assert.equal(yield* Queue.size(starts), 0);
-          yield* send(turn, {
-            ...post,
-            visibility: "independent",
-            recipients: [0, 1],
-            question: "fresh",
-          });
-          for (let i = 0; i < 2; i++) {
-            const next = yield* Queue.take(starts);
-            assert.include(next.prompt, "fresh");
-            yield* end(next, "done");
-          }
-          yield* ready(turn + 1);
-          yield* cancel;
+
+        // Case 1: Current turn itself exceeds 120k chars -> fails that member pre-send without ending the discussion.
+        const oversized = yield* openChat(
+          { ...post, question: "x".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS) },
+          undefined,
+          "oversized-isolated",
+        );
+        assert.equal((yield* oversized.ready(1)).status, "waiting");
+        assert.equal(yield* Queue.size(starts), 0);
+        const oversizedDetail = yield* workflows.get(oversized.runId);
+        assert.isNull(oversizedDetail.run.endedAt);
+        const failedStep = oversizedDetail.steps.find((step) => step.name === "reply-0-0-0");
+        assert.equal(failedStep?.status, "failed");
+        assert.include(failedStep?.detail ?? "", "limit");
+        yield* oversized.send(1, {
+          ...post,
+          visibility: "independent",
+          recipients: [0, 1],
+          question: "fresh",
+        });
+        for (let i = 0; i < 2; i++) {
+          const next = yield* Queue.take(starts);
+          assert.include(next.prompt, "fresh");
+          yield* end(next, "done");
         }
+        yield* oversized.ready(2);
+        yield* oversized.cancel;
+
+        // Case 2: Accumulated historical attachments (100 from turn 0 + 1 new in turn 1) trigger budgeted catch-up for late member 1.
+        const accumulated = yield* openChat(
+          {
+            ...post,
+            materials: {
+              attachments: Array.from(
+                { length: 100 },
+                (_, i) => discussionMaterials(String(i)).attachments[0],
+              ),
+            },
+          },
+          undefined,
+          "accumulated-attachments",
+        );
+        yield* end(yield* Queue.take(starts), "done");
+        yield* accumulated.ready(1);
+        yield* accumulated.send(1, {
+          ...post,
+          recipients: [1],
+          question: "review latest extra file",
+          materials: discussionMaterials("extra"),
+        });
+        const caughtUp = yield* Queue.take(starts);
+        assert.equal(caughtUp.origin.step, "reply-1-0-1");
+        assert.include(caughtUp.prompt, "review latest extra file");
+        // Stale turn-0 attachments are dropped; only the fresh turn-1 attachment is forwarded.
+        assert.equal(caughtUp.materials?.attachments.length, 1);
+        yield* end(caughtUp, "caught up cleanly");
+        yield* accumulated.ready(2);
+        const accDetail = yield* workflows.get(accumulated.runId);
+        assert.isNull(accDetail.run.endedAt);
+        const deliveryStep = accDetail.steps.find((step) => step.name === "delivery-1");
+        assert.equal(deliveryStep?.status, "completed");
+        assert.include(JSON.stringify(deliveryStep?.result), "budgeted_inline");
+        // Next turn resumes lightweight incremental sync for member 1 without hitting catch-up again.
+        yield* accumulated.send(2, { ...post, recipients: [1], question: "follow-up check" });
+        const incremental = yield* Queue.take(starts);
+        assert.equal(incremental.origin.step, "reply-2-0-1");
+        assert.include(incremental.prompt, "follow-up check");
+        assert.notInclude(incremental.prompt, "catching up on a long discussion");
+        yield* end(incremental, "incremental ok");
+        yield* accumulated.ready(3);
+        yield* accumulated.cancel;
       }).pipe(
         Effect.provide(runtime),
         Effect.scoped,
         Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "discussion budgets long history for a late-joining member while preserving user requirements and isolating single-member failures",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, end } = yield* discussionRuntime();
+      yield* Effect.gen(function* () {
+        const post = { ...sharedPost, recipients: [0] };
+        const { ready, send, update, cancel } = yield* openChat(
+          { ...post, question: "Requirement 1: frontend-only with backend API contract" },
+          undefined,
+          "long-catchup-late-member",
+        );
+        yield* end(yield* Queue.take(starts), "R0:" + "a".repeat(75_000));
+        yield* ready(1);
+        yield* send(1, {
+          ...post,
+          question: "Requirement 2: prioritize real player experience in Chinese",
+        });
+        yield* end(yield* Queue.take(starts), "R1:" + "b".repeat(75_000));
+        yield* ready(2);
+        // Add a brand-new 3rd member after >150k chars of public history have accumulated.
+        yield* update(2, {
+          _tag: "addMember",
+          participant: {
+            name: "Opus",
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-opus-5-5",
+          },
+        });
+        const threeModels = [...sharedPost.models, { model: "claude-opus-5-5" }];
+        yield* send(2, {
+          ...post,
+          models: threeModels,
+          recipients: [0, 2],
+          question: "Final review on latest snapshot",
+        });
+        const first = yield* Queue.take(starts);
+        const second = yield* Queue.take(starts);
+        const byStep = new Map([
+          [first.origin.step, first],
+          [second.origin.step, second],
+        ]);
+        const veteran = byStep.get("reply-2-0-0")!;
+        const newcomer = byStep.get("reply-2-0-2")!;
+        assert.isDefined(veteran);
+        assert.isDefined(newcomer);
+        assert.isAtMost(veteran.prompt.length, PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+        assert.isAtMost(newcomer.prompt.length, PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+        // Veteran gets small incremental delta; newcomer gets budgeted catch-up preserving BOTH user requirements!
+        assert.notInclude(veteran.prompt, "catching up on a long discussion");
+        assert.include(newcomer.prompt, "catching up on a long discussion");
+        assert.include(newcomer.prompt, "Requirement 1: frontend-only with backend API contract");
+        assert.include(
+          newcomer.prompt,
+          "Requirement 2: prioritize real player experience in Chinese",
+        );
+        assert.include(newcomer.prompt, "Final review on latest snapshot");
+        yield* end(veteran, "Veteran review ok");
+        yield* end(newcomer, "Opus review ok");
+        yield* ready(3);
+
+        // Next round: Opus cursor advanced, so it gets tiny normal incremental sync!
+        yield* send(3, {
+          ...post,
+          models: threeModels,
+          recipients: [2],
+          question: "Quick follow-up for Opus",
+        });
+        const opusNext = yield* Queue.take(starts);
+        assert.equal(opusNext.origin.step, "reply-3-0-2");
+        assert.notInclude(opusNext.prompt, "catching up on a long discussion");
+        assert.include(opusNext.prompt, "Quick follow-up for Opus");
+        yield* end(opusNext, "Opus follow-up ok");
+        yield* ready(4);
+        yield* cancel;
+
+        // P1-4 regression: pass > 0 newcomer with short earlier history + two 65k peer replies
+        // must NOT fail and must keep the current question's attachment intact.
+        const openFloor = yield* openChat(
+          { ...post, recipients: [0], question: "Short earlier turn" },
+          undefined,
+          "pass1-overflow-with-history",
+        );
+        yield* end(yield* Queue.take(starts), "Short reply");
+        yield* openFloor.ready(1);
+        yield* openFloor.update(1, {
+          _tag: "addMember",
+          participant: {
+            name: "Newbie",
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-opus-5-5",
+          },
+        });
+        yield* openFloor.send(1, {
+          ...post,
+          models: threeModels,
+          recipients: [0, 1],
+          automatic: true,
+          followUps: 2,
+          question: "Check this screenshot with @Newbie",
+          materials: discussionMaterials("turn1-img"),
+        });
+        const p0a = yield* Queue.take(starts);
+        const p0b = yield* Queue.take(starts);
+        yield* end(p0a, "@Newbie " + "p".repeat(65_000));
+        yield* end(p0b, "q".repeat(65_000));
+        const newbiePass1 = yield* Queue.take(starts);
+        assert.equal(newbiePass1.origin.step, "reply-1-1-2");
+        assert.include(newbiePass1.prompt, "Check this screenshot with @Newbie");
+        assert.equal(newbiePass1.materials?.attachments.length, 1);
+        assert.isAtMost(newbiePass1.prompt.length, PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+        yield* end(newbiePass1, "PASS");
+        // Drain any remaining follow-up pass cleanly.
+        yield* openFloor.cancel;
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "discussion restart replay never overwrites an existing completed reply even when conservative budget exceeds 120k",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, end, db } = yield* discussionRuntime();
+      const post = { ...sharedPost, recipients: [0] };
+      const runId = yield* Effect.gen(function* () {
+        const chat = yield* openChat(
+          {
+            ...post,
+            question: "k".repeat(1_000),
+            materials: discussionMaterials("near-limit"),
+          },
+          undefined,
+          "upgrade-replay-preserve-completed",
+        );
+        yield* end(yield* Queue.take(starts), "preserved historical answer");
+        yield* chat.ready(1);
+        return chat.runId;
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+
+      // Simulate a pre-upgrade discussion whose completed turn-0 prompt + attachment exceeds
+      // the new conservative 120k estimator on a normal (non-reopen) server restart.
+      const originalInput = (yield* db(
+        (sql) =>
+          sql<{ readonly input_json: string }>`
+              SELECT input_json FROM workflow_runs WHERE run_id = ${runId}
+            `,
+      ))[0]!.input_json;
+      const parsedInput = JSON.parse(originalInput) as { question: string };
+      parsedInput.question = "k".repeat(119_586);
+      yield* db(
+        (sql) =>
+          sql`UPDATE workflow_runs SET input_json = ${JSON.stringify(parsedInput)} WHERE run_id = ${runId}`,
+      );
+
+      // Restart against the same SQLite DB and advance to turn 1.
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const chat = yield* openChat(
+          {
+            ...post,
+            question: "k".repeat(1_000),
+            materials: discussionMaterials("near-limit"),
+          },
+          undefined,
+          "upgrade-replay-preserve-completed",
+        );
+        yield* chat.send(1, { ...post, question: "post-upgrade follow-up" });
+        const nextTurn = yield* Queue.take(starts);
+        assert.equal(nextTurn.origin.step, "reply-1-0-0");
+        yield* end(nextTurn, "turn 1 ok");
+        yield* chat.ready(2);
+        const detail = yield* workflows.get(runId);
+        const turn0Reply = detail.steps.find((step) => step.name === "reply-0-0-0");
+        assert.equal(turn0Reply?.status, "completed");
+        assert.equal(turn0Reply?.result, "preserved historical answer");
+        yield* chat.cancel;
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "discussion overflows a single oversized peer reply in follow-up passes instead of failing pre-send",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, take, end } = yield* discussionRuntime();
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const chat = yield* openChat(
+          {
+            ...sharedPost,
+            recipients: [0, 1],
+            automatic: true,
+            followUps: 2,
+            question: "Review the plan",
+          },
+          undefined,
+          "single-oversized-followup-reply",
+        );
+        const [a0, b0] = yield* take(2);
+        yield* end(a0!, "Initial thoughts from Codex.");
+        // Single 119,900-char peer reply targeting member 0 in pass 1.
+        yield* end(b0!, `@${panel[0]!.name} ${"x".repeat(119_885)}`);
+        const pass1 = yield* Queue.take(starts);
+        assert.equal(pass1.origin.step, "reply-0-1-0");
+        assert.isAtMost(pass1.prompt.length, PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+        yield* end(pass1, "Handled oversized peer reply cleanly.");
+        yield* chat.ready(1);
+        const detail = yield* workflows.get(chat.runId);
+        const pass1Step = detail.steps.find((step) => step.name === "reply-0-1-0");
+        assert.equal(pass1Step?.status, "completed");
+        assert.equal(pass1Step?.result, "Handled oversized peer reply cleanly.");
+        yield* chat.cancel;
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "discussion restart applies catch-up budgeting to an unstarted running step and preserves pass delivery metadata",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, settled, take, end, db, holdStart } = yield* discussionRuntime();
+      const post = { ...sharedPost, recipients: [0, 1] };
+      const runId = yield* Effect.gen(function* () {
+        const chat = yield* openChat(
+          {
+            ...post,
+            question: "Long history setup",
+          },
+          undefined,
+          "unstarted-running-step-budget",
+        );
+        const [a0, b0] = yield* take(2);
+        yield* end(a0!, "A".repeat(75_000));
+        yield* end(b0!, "B".repeat(75_000));
+        yield* chat.ready(1);
+        // Pause member 2 inside agents.start right after stepStarted so closing the scope simulates
+        // a real crash with status = 'running', thread_id = NULL, and no journaled AgentTurn.
+        holdStart.set("reply-1-0-2", yield* Deferred.make<void>());
+        yield* chat.send(1, { ...sharedPost, recipients: [0, 2], question: "Join now" });
+        const [m0, m2] = yield* take(2);
+        assert.equal(m0!.origin.step, "reply-1-0-0");
+        assert.equal(m2!.origin.step, "reply-1-0-2");
+        assert.isAtMost(m2!.prompt.length, PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+        yield* end(m0!, "Member 0 turn 1 ok");
+        while ((yield* Queue.take(settled)) !== "reply-1-0-0") {
+          // wait for reply-1-0-0 to finish recording before simulating process exit
+        }
+        return chat.runId;
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+
+      // Verify the real crash-window state in SQLite: reply-1-0-2 is running with thread_id = NULL.
+      const crashedRow = (yield* db(
+        (sql) =>
+          sql<{ readonly status: string; readonly thread_id: string | null }>`
+            SELECT status, thread_id FROM workflow_steps
+            WHERE run_id = ${runId} AND name = 'reply-1-0-2'
+          `,
+      ))[0];
+      assert.equal(crashedRow?.status, "running");
+      assert.isNull(crashedRow?.thread_id);
+
+      holdStart.delete("reply-1-0-2");
+
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const chat = yield* openChat(
+          { ...post, question: "Long history setup" },
+          undefined,
+          "unstarted-running-step-budget",
+        );
+        const restartedM2 = yield* Queue.take(starts);
+        assert.equal(restartedM2.origin.step, "reply-1-0-2");
+        // Must receive budgeted catch-up (<= 120k), NOT raw 150k+ unbudgeted prompt!
+        assert.isAtMost(restartedM2.prompt.length, PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+        yield* end(restartedM2, "Member 2 recovered with budget");
+        yield* chat.ready(2);
+        const detail = yield* workflows.get(runId);
+        const deliveryStep = detail.steps.find((step) => step.name === "delivery-1");
+        assert.isDefined(deliveryStep);
+        const result = deliveryStep?.result as
+          | { readonly passes?: Record<string, { readonly mode?: string }> }
+          | undefined;
+        assert.equal(result?.passes?.["0:0"]?.mode, "full");
+        assert.equal(result?.passes?.["0:2"]?.mode, "budgeted_inline");
+        yield* chat.cancel;
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "discussion restart retry of a bound budgeted step still uses budgeted input and never re-dispatches failed_pre_send",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, settled, take, end, db } = yield* discussionRuntime();
+      const post = { ...sharedPost, recipients: [0, 1] };
+      // First run: 150k history in turn 0; member 2 starts turn 1 with budgeted prompt (thread_id bound),
+      // while server exits before member 2 finishes turn 1.
+      const { runId, m2 } = yield* Effect.gen(function* () {
+        const chat = yield* openChat(
+          { ...post, question: "Long history retry setup" },
+          undefined,
+          "bound-step-retry-budget",
+        );
+        const [a0, b0] = yield* take(2);
+        yield* end(a0!, "A".repeat(75_000));
+        yield* end(b0!, "B".repeat(75_000));
+        yield* chat.ready(1);
+        yield* chat.send(1, { ...sharedPost, recipients: [0, 2], question: "Join and retry" });
+        const [m0, m2Started] = yield* take(2);
+        assert.equal(m0!.origin.step, "reply-1-0-0");
+        assert.equal(m2Started!.origin.step, "reply-1-0-2");
+        assert.isAtMost(m2Started!.prompt.length, PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+        yield* end(m0!, "Member 0 done");
+        while ((yield* Queue.take(settled)) !== "reply-1-0-0") {
+          // ensure turn 0 & reply-1-0-0 are committed before simulating restart
+        }
+        return { runId: chat.runId, m2: m2Started! };
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("10 millis"))),
+      );
+
+      // Confirm reply-1-0-2 has thread_id bound in SQLite before restart.
+      const boundRow = (yield* db(
+        (sql) =>
+          sql<{ readonly status: string; readonly thread_id: string | null }>`
+            SELECT status, thread_id FROM workflow_steps
+            WHERE run_id = ${runId} AND name = 'reply-1-0-2'
+          `,
+      ))[0];
+      assert.equal(boundRow?.status, "running");
+      assert.isNotNull(boundRow?.thread_id);
+
+      // Deliver a retryable provider failure for round 0 before Scope 2 boots so watchTurn
+      // immediately receives the failure on reconnect (never racing the 10m TestClock timeout).
+      yield* end(m2, "partial", "failed", { detail: "transient provider error" });
+
+      // Restart against the same DB: verify round-1 retry STILL receives budgeted input (<= 120k),
+      // NEVER raw 150k+!
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const chat = yield* openChat(
+          { ...post, question: "Long history retry setup" },
+          undefined,
+          "bound-step-retry-budget",
+        );
+        const retryM2 = yield* Queue.take(starts);
+        assert.equal(retryM2.origin.step, "reply-1-0-2");
+        assert.equal(retryM2.key, `${runId}/reply-1-0-2/1`);
+        assert.isAtMost(retryM2.prompt.length, PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+        yield* end(retryM2, "Recovered cleanly on budgeted retry");
+        yield* chat.ready(2);
+
+        // Also verify durable pre-send-fail mark + atomic delivery UPSERT on an oversized current turn.
+        yield* chat.send(2, {
+          ...sharedPost,
+          recipients: [0, 1],
+          question: "z".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS),
+        });
+        yield* chat.ready(3);
+        const marks = yield* db(
+          (sql) =>
+            sql<{ readonly name: string }>`
+              SELECT name FROM workflow_marks
+              WHERE run_id = ${runId} AND name LIKE 'discussion-pre-send-fail:reply-2-0-%'
+            `,
+        );
+        assert.equal(marks.length, 2);
+        const detail = yield* workflows.get(runId);
+        const del2 = detail.steps.find((step) => step.name === "delivery-2");
+        assert.equal(del2?.status, "completed");
+        assert.equal(yield* Queue.size(starts), 0);
+        yield* chat.cancel;
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("10 millis"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "discussion restart recovers an already-dispatched retry (/1) and a provider-accepted unrecorded turn (/0) even when post-restart input exceeds 120k",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, end, db, holdStart, persistedTurns, findStartedCalls } =
+        yield* discussionRuntime();
+      const post = { ...sharedPost, recipients: [0] };
+
+      // Case 1 (R5 P1-1): /0 fails transiently, /1 starts and binds Turn1, server restarts while
+      // post-restart raw prompt grows past 120k with 0 prior records -> /1 MUST still be recovered.
+      const { runId: retryRunId, retryTurn1 } = yield* Effect.gen(function* () {
+        const chat = yield* openChat(
+          { ...post, question: "k".repeat(1_000) },
+          undefined,
+          "r5-p1-1-recover-retry-1",
+        );
+        const turn0 = yield* Queue.take(starts);
+        assert.equal(turn0.key, `${chat.runId}/reply-0-0-0/0`);
+        yield* end(turn0, "partial", "failed", { detail: "transient provider error" });
+        const turn1 = yield* Queue.take(starts);
+        assert.equal(turn1.key, `${chat.runId}/reply-0-0-0/1`);
+        return { runId: chat.runId, retryTurn1: turn1 };
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("10 millis"))),
+      );
+
+      // Bump turn-0 question past 120k before restart (mirrors memberSync or upgrade expansion).
+      const rawInput1 = (yield* db(
+        (sql) =>
+          sql<{ readonly input_json: string }>`
+            SELECT input_json FROM workflow_runs WHERE run_id = ${retryRunId}
+          `,
+      ))[0]!.input_json;
+      const parsed1 = JSON.parse(rawInput1) as { question: string };
+      parsed1.question = "k".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+      yield* db(
+        (sql) =>
+          sql`UPDATE workflow_runs SET input_json = ${JSON.stringify(parsed1)} WHERE run_id = ${retryRunId}`,
+      );
+      // Resolve Turn1 before Scope 2 boots so watchTurn immediately receives Turn1's real answer.
+      yield* end(retryTurn1, "Recovered real answer from already-dispatched /1");
+
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const chat = yield* openChat(
+          { ...post, question: "k".repeat(1_000) },
+          undefined,
+          "r5-p1-1-recover-retry-1",
+        );
+        yield* chat.ready(1);
+        const detail = yield* workflows.get(retryRunId);
+        const step0 = detail.steps.find((step) => step.name === "reply-0-0-0");
+        assert.equal(step0?.status, "completed");
+        assert.equal(step0?.result, "Recovered real answer from already-dispatched /1");
+        assert.equal(yield* Queue.size(starts), 0);
+        yield* chat.cancel;
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("10 millis"))),
+      );
+
+      // Case 2 (R5 P1-2): stepStarted wrote status='running', thread_id=NULL, provider already
+      // accepted /0 (discoverable via findStartedTurn) before stepThread committed, and post-restart
+      // raw input exceeds 120k -> MUST adopt Turn0 via findStartedTurn instead of failing pre-send.
+      holdStart.set("reply-0-0-0", yield* Deferred.make<void>());
+      const adoptRunId = yield* Effect.gen(function* () {
+        const chat = yield* openChat(
+          { ...post, question: "m".repeat(1_000) },
+          undefined,
+          "r5-p1-2-adopt-find-started",
+        );
+        const started = yield* Queue.take(starts);
+        assert.equal(started.origin.step, "reply-0-0-0");
+        return chat.runId;
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("10 millis"))),
+      );
+      holdStart.delete("reply-0-0-0");
+
+      const adoptStepBefore = (yield* db(
+        (sql) =>
+          sql<{ readonly status: string; readonly thread_id: string | null }>`
+            SELECT status, thread_id FROM workflow_steps
+            WHERE run_id = ${adoptRunId} AND name = 'reply-0-0-0'
+          `,
+      ))[0];
+      assert.equal(adoptStepBefore?.status, "running");
+      assert.isNull(adoptStepBefore?.thread_id);
+
+      const rawInput2 = (yield* db(
+        (sql) =>
+          sql<{ readonly input_json: string }>`
+            SELECT input_json FROM workflow_runs WHERE run_id = ${adoptRunId}
+          `,
+      ))[0]!.input_json;
+      const parsed2 = JSON.parse(rawInput2) as { question: string };
+      parsed2.question = "m".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+      yield* db(
+        (sql) =>
+          sql`UPDATE workflow_runs SET input_json = ${JSON.stringify(parsed2)} WHERE run_id = ${adoptRunId}`,
+      );
+
+      const adoptTurnKey = `${adoptRunId}/reply-0-0-0/0`;
+      persistedTurns.set(adoptTurnKey, {
+        threadId: "provider-accepted-thread-0",
+        turnId: adoptTurnKey,
+      });
+      yield* end(
+        { key: adoptTurnKey } as Parameters<typeof end>[0],
+        "Adopted answer from provider-accepted turn before stepThread",
+      );
+      findStartedCalls.length = 0;
+
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const chat = yield* openChat(
+          { ...post, question: "m".repeat(1_000) },
+          undefined,
+          "r5-p1-2-adopt-find-started",
+        );
+        yield* chat.ready(1);
+        assert.isTrue(findStartedCalls.includes(adoptTurnKey));
+        assert.equal(yield* Queue.size(starts), 0);
+        const detail = yield* workflows.get(adoptRunId);
+        const step0 = detail.steps.find((step) => step.name === "reply-0-0-0");
+        assert.equal(step0?.status, "completed");
+        assert.equal(step0?.result, "Adopted answer from provider-accepted turn before stepThread");
+        const preSendMarks = yield* db(
+          (sql) =>
+            sql`SELECT name FROM workflow_marks WHERE run_id = ${adoptRunId} AND name LIKE 'discussion-pre-send-fail:%'`,
+        );
+        assert.isEmpty(preSendMarks);
+        yield* chat.cancel;
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("10 millis"))),
       );
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );

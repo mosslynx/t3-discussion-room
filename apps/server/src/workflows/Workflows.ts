@@ -130,7 +130,10 @@ export class Workflows extends Context.Service<
       /** Who answered, as the server knows them; kept with the answer. */
       answeredBy?: { readonly label: string; readonly sessionId?: string | undefined },
     ) => Effect.Effect<void, WorkflowInputError>;
-    readonly updateDiscussion: (input: DiscussionAction) => Effect.Effect<void, WorkflowError>;
+    readonly updateDiscussion: (
+      input: DiscussionAction,
+      callerAuth?: StageReviewCallerAuthorization,
+    ) => Effect.Effect<void, WorkflowError>;
     readonly startDiscussionImplementation: (
       input: WorkflowStartDiscussionImplementationInput,
       callerAuth?: StageReviewCallerAuthorization,
