@@ -24230,6 +24230,11 @@
   "d31e109dcd660868": "Piloto automático · Parado",
   "8b4e6c416f6c1800": "O piloto automático foi parado. Inicie uma nova execução quando estiver pronto.",
   "7eeb68990e9b9f86": "Parado",
+  "06a9b3b3b009121a": [
+    "Os anexos não deixam limite de caracteres disponível dentro do máximo de ",
+    ["maxInput"],
+    " caracteres e a mensagem não foi enviada."
+  ],
   "7fe4484ce984feb3": [
     "O turno atual e os anexos excedem o limite de entrada de ",
     ["maxInput"],
@@ -24253,10 +24258,40 @@
   ],
   "42bd946d0ebdd241": "A entrada excede o limite da discussão.",
   "5ec68e99dabbb8e0": "O contexto selecionado excede o limite da discussão.",
+  "164cb206be312d63": [
+    "Anexos demais (",
+    ["count"],
+    " / máx. ",
+    ["max"],
+    ") e a mensagem não foi enviada."
+  ],
+  "3729e5d9cd0697d5": [
+    "Você pode anexar até ",
+    ["max"],
+    " arquivos por mensagem ou resposta a uma pergunta."
+  ],
+  "cb3f981cbc22f2cd": [
+    "As imagens excedem o limite total de ",
+    ["limitMiB"],
+    " MiB (",
+    ["actualMiB"],
+    " MiB) e não foram enviadas."
+  ],
+  "8a343094a2f62f14": [
+    "As imagens podem somar até ",
+    ["limitMiB"],
+    " MiB por mensagem ou resposta a uma pergunta. Use imagens menores ou envie menos de uma vez."
+  ],
   "31d130a8ff496c91": [
     "O histórico congelado da discussão excede o limite de anexo de arquivo de ",
     ["limitMiB"],
     " MiB."
+  ],
+  "a0da59dc412471b1": "Os anexos excedem o limite da discussão.",
+  "3f825848408caa42": [
+    "A atualização de contexto com limite excedeu o máximo de entrada de ",
+    ["maxInput"],
+    " caracteres."
   ],
   "4d3b2155cbacb41d": "A pergunta excede o limite de entrada.",
   "5e37f23600811988": "As respostas dos outros membros excedem o limite de entrada. Nada foi encaminhado.",

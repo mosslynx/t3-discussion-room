@@ -4437,9 +4437,19 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                           handleOpenImplementationThread(autopilotRecord.activeThreadId);
                         }
                       }}
-                      className="h-8 items-center justify-center rounded-full border border-border bg-card px-3 active:opacity-75"
+                      className={`h-8 items-center justify-center rounded-full px-3 active:opacity-75 ${
+                        autopilotRecord.status === "waiting_on_user"
+                          ? "bg-primary"
+                          : "border border-border bg-card"
+                      }`}
                     >
-                      <Text className="font-t3-medium text-xs text-foreground">
+                      <Text
+                        className={`text-xs ${
+                          autopilotRecord.status === "waiting_on_user"
+                            ? "font-t3-semibold text-primary-foreground"
+                            : "font-t3-medium text-foreground"
+                        }`}
+                      >
                         {gt`Open thread`}
                       </Text>
                     </Pressable>

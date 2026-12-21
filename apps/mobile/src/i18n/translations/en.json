@@ -12960,6 +12960,11 @@
   "d31e109dcd660868": "Autopilot · Stopped",
   "8b4e6c416f6c1800": "Autopilot was stopped. Start a new run when you are ready.",
   "7eeb68990e9b9f86": "Stopped",
+  "06a9b3b3b009121a": [
+    "Attachments leave no character budget within the ",
+    ["maxInput"],
+    "-character input limit and the message was not sent."
+  ],
   "7fe4484ce984feb3": [
     "Current turn and attachments exceed the ",
     ["maxInput"],
@@ -12979,11 +12984,37 @@
   "7f562d0c657276f4": ["Input exceeds the ", ["limit"], "-character limit and was not sent."],
   "42bd946d0ebdd241": "Input exceeds the discussion limit.",
   "5ec68e99dabbb8e0": "The selected context exceeds the discussion limit.",
+  "164cb206be312d63": [
+    "Too many attachments (",
+    ["count"],
+    " / ",
+    ["max"],
+    " max) and the message was not sent."
+  ],
+  "3729e5d9cd0697d5": [
+    "You can attach up to ",
+    ["max"],
+    " files per message or question response."
+  ],
+  "cb3f981cbc22f2cd": [
+    "Images exceed the ",
+    ["limitMiB"],
+    " MiB total limit (",
+    ["actualMiB"],
+    " MiB) and were not sent."
+  ],
+  "8a343094a2f62f14": [
+    "Images can total up to ",
+    ["limitMiB"],
+    " MiB per message or question response. Use smaller images or send fewer at once."
+  ],
   "31d130a8ff496c91": [
     "Frozen discussion history exceeds the ",
     ["limitMiB"],
     " MiB file attachment limit."
   ],
+  "a0da59dc412471b1": "Attachments exceed the discussion limit.",
+  "3f825848408caa42": ["Budgeted catch-up exceeded the ", ["maxInput"], "-character input limit."],
   "4d3b2155cbacb41d": "The question exceeds the input limit.",
   "5e37f23600811988": "The peer answers exceed the input limit. Nothing was forwarded.",
   "af6335c65b840811": "Stage review",

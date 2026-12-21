@@ -25912,6 +25912,11 @@
   "d31e109dcd660868": "Autopilot · Zatrzymany",
   "8b4e6c416f6c1800": "Autopilot został zatrzymany. Rozpocznij nowe uruchomienie, gdy będziesz gotowy.",
   "7eeb68990e9b9f86": "Zatrzymany",
+  "06a9b3b3b009121a": [
+    "Załączniki nie pozostawiają wolnego limitu znaków w ramach limitu ",
+    ["maxInput"],
+    " znaków, więc wiadomość nie została wysłana."
+  ],
   "7fe4484ce984feb3": [
     "Bieżąca tura i załączniki przekraczają limit ",
     ["maxInput"],
@@ -25935,10 +25940,40 @@
   ],
   "42bd946d0ebdd241": "Dane wejściowe przekraczają limit dyskusji.",
   "5ec68e99dabbb8e0": "Wybrany kontekst przekracza limit dyskusji.",
+  "164cb206be312d63": [
+    "Za dużo załączników (",
+    ["count"],
+    " / maks. ",
+    ["max"],
+    "), więc wiadomość nie została wysłana."
+  ],
+  "3729e5d9cd0697d5": [
+    "Możesz załączyć maksymalnie ",
+    ["max"],
+    " plików na wiadomość lub odpowiedź na pytanie."
+  ],
+  "cb3f981cbc22f2cd": [
+    "Obrazy przekraczają łączny limit ",
+    ["limitMiB"],
+    " MiB (",
+    ["actualMiB"],
+    " MiB) i nie zostały wysłane."
+  ],
+  "8a343094a2f62f14": [
+    "Obrazy mogą mieć łącznie do ",
+    ["limitMiB"],
+    " MiB na wiadomość lub odpowiedź na pytanie. Użyj mniejszych obrazów lub wyślij ich mniej naraz."
+  ],
   "31d130a8ff496c91": [
     "Zamrożona historia dyskusji przekracza limit załącznika pliku wynoszący ",
     ["limitMiB"],
     " MiB."
+  ],
+  "a0da59dc412471b1": "Załączniki przekraczają limit dyskusji.",
+  "3f825848408caa42": [
+    "Kontekst nadrabiany w ramach budżetu przekroczył limit ",
+    ["maxInput"],
+    " znaków."
   ],
   "4d3b2155cbacb41d": "Pytanie przekracza limit danych wejściowych.",
   "5e37f23600811988": "Odpowiedzi pozostałych członków przekraczają limit danych wejściowych. Nic nie zostało przekazane.",

@@ -24058,6 +24058,11 @@
   "d31e109dcd660868": "Autopilot · Stoppad",
   "8b4e6c416f6c1800": "Autopiloten stoppades. Starta en ny körning när du är redo.",
   "7eeb68990e9b9f86": "Stoppad",
+  "06a9b3b3b009121a": [
+    "Bilagor lämnar inget teckenutrymme kvar inom inmatningsgränsen på ",
+    ["maxInput"],
+    " tecken och meddelandet skickades inte."
+  ],
   "7fe4484ce984feb3": [
     "Aktuell tur och bilagor överskrider inmatningsgränsen på ",
     ["maxInput"],
@@ -24081,10 +24086,40 @@
   ],
   "42bd946d0ebdd241": "Inmatningen överskrider diskussionsgränsen.",
   "5ec68e99dabbb8e0": "Den valda kontexten överskrider diskussionsgränsen.",
+  "164cb206be312d63": [
+    "För många bilagor (",
+    ["count"],
+    " / max ",
+    ["max"],
+    ") och meddelandet skickades inte."
+  ],
+  "3729e5d9cd0697d5": [
+    "Du kan bifoga upp till ",
+    ["max"],
+    " filer per meddelande eller svar på en fråga."
+  ],
+  "cb3f981cbc22f2cd": [
+    "Bilder överskrider den totala gränsen på ",
+    ["limitMiB"],
+    " MiB (",
+    ["actualMiB"],
+    " MiB) och skickades inte."
+  ],
+  "8a343094a2f62f14": [
+    "Bilder kan uppgå till högst ",
+    ["limitMiB"],
+    " MiB per meddelande eller svar på en fråga. Använd mindre bilder eller skicka färre åt gången."
+  ],
   "31d130a8ff496c91": [
     "Den låsta diskussionshistoriken överskrider filbilagegränsen på ",
     ["limitMiB"],
     " MiB."
+  ],
+  "a0da59dc412471b1": "Bilagor överskrider diskussionsgränsen.",
+  "3f825848408caa42": [
+    "Den budgeterade historikuppdateringen överskred inmatningsgränsen på ",
+    ["maxInput"],
+    " tecken."
   ],
   "4d3b2155cbacb41d": "Frågan överskrider inmatningsgränsen.",
   "5e37f23600811988": "Övriga medlemmars svar överskrider inmatningsgränsen. Inget vidarebefordrades.",

@@ -4502,6 +4502,51 @@ it("DiscussionAutopilotStatusBar renders live status, evidence, delivery summary
     expect(onStop).toHaveBeenCalledTimes(1);
   }
 
+  // 2b. Waiting-on-user state: renders prominent Open thread CTA + Pause + Emergency stop, and gates mutations for guests.
+  {
+    const onOpenThread = vi.fn();
+    const onPause = vi.fn();
+    const onStop = vi.fn();
+    const waitingThreadId = ThreadId.make("impl-auto-wait-1");
+    const waitingRecord: DiscussionAutopilotRecord = {
+      autopilotId: "autopilot:1",
+      status: "waiting_on_user",
+      phase: "implementing",
+      implementer: baseImplementer,
+      activeThreadId: waitingThreadId,
+      pauseReason: "Tool approval requested on implementation thread.",
+      stageCount: 1,
+      revisionCount: 0,
+      discussionRoundCount: 1,
+      createdAt: "2026-06-01T10:00:00.000Z",
+      updatedAt: "2026-06-01T10:06:00.000Z",
+    };
+
+    await using _screen = await render(
+      <DiscussionAutopilotStatusBar
+        record={waitingRecord}
+        canMutate
+        canStopActive
+        mutating={false}
+        onOpenThread={onOpenThread}
+        onPause={onPause}
+        onStop={onStop}
+      />,
+    );
+
+    await expect.element(page.getByText("Autopilot · Waiting on you")).toBeVisible();
+    await expect.element(page.getByText("Waiting")).toBeVisible();
+    await expect
+      .element(page.getByText("Tool approval requested on implementation thread."))
+      .toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Open thread" }));
+    expect(onOpenThread).toHaveBeenCalledWith(waitingThreadId);
+    await userEvent.click(page.getByRole("button", { name: "Pause" }));
+    expect(onPause).toHaveBeenCalledTimes(1);
+    await userEvent.click(page.getByRole("button", { name: "Emergency stop" }));
+    expect(onStop).toHaveBeenCalledTimes(1);
+  }
+
   // 3. Delivered state + Guest read-only gating: shows deliverySummary, hides all mutation buttons for guests.
   {
     const deliveredRecord: DiscussionAutopilotRecord = {
@@ -4804,5 +4849,56 @@ it("localizes pre-send input-limit failures in Chinese and English and falls bac
   {
     await using screen = await render(renderView(unknownFixture, null), { locale: "zh" });
     await expect.element(screen.getByText("Upstream rate limit 429")).toBeVisible();
+  }
+
+  // 3. P2-1 attachment count, total image bytes, zero-char budget, and catch-up input limit localize in zh & en.
+  const attachmentAndHistoryFixture = makeFailureFixture([
+    completedStep(discussionDeliveryStep(0), null, {
+      turn: 0,
+      members: {
+        "0": {
+          mode: "failed_pre_send",
+          reasonCode: "attachment_limit_exceeded",
+          attachmentCount: 12,
+          maxAttachments: 8,
+        },
+        "1": {
+          mode: "failed_pre_send",
+          reasonCode: "input_limit_exceeded",
+          limitChars: 0,
+          maxInputChars: 120_000,
+        },
+      },
+    }),
+  ]);
+
+  {
+    await using screen = await render(renderView(attachmentAndHistoryFixture, null), {
+      locale: "zh",
+    });
+    await expect
+      .element(screen.getByText("附件数量过多（12 / 最多 8 个），因此未发送。"))
+      .toBeVisible();
+    await expect
+      .element(
+        screen.getByText("附件已占满 120,000 字符输入上限，剩余可用字符数为 0，因此未发送。"),
+      )
+      .toBeVisible();
+  }
+
+  {
+    await using screen = await render(renderView(attachmentAndHistoryFixture, null), {
+      locale: "en",
+    });
+    await expect
+      .element(screen.getByText("Too many attachments (12 / 8 max) and the message was not sent."))
+      .toBeVisible();
+    await expect
+      .element(
+        screen.getByText(
+          "Attachments leave no character budget within the 120,000-character input limit and the message was not sent.",
+        ),
+      )
+      .toBeVisible();
   }
 });

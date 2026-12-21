@@ -24308,6 +24308,11 @@
   "d31e109dcd660868": "Autopilot · Gestoppt",
   "8b4e6c416f6c1800": "Autopilot wurde gestoppt. Starte einen neuen Lauf, wenn du bereit bist.",
   "7eeb68990e9b9f86": "Gestoppt",
+  "06a9b3b3b009121a": [
+    "Anhänge lassen innerhalb des Eingabelimits von ",
+    ["maxInput"],
+    " Zeichen kein Zeichenbudget mehr frei; die Nachricht wurde nicht gesendet."
+  ],
   "7fe4484ce984feb3": [
     "Der aktuelle Beitrag und Anhänge überschreiten das Eingabelimit von ",
     ["maxInput"],
@@ -24331,10 +24336,40 @@
   ],
   "42bd946d0ebdd241": "Die Eingabe überschreitet das Diskussionslimit.",
   "5ec68e99dabbb8e0": "Der ausgewählte Kontext überschreitet das Diskussionslimit.",
+  "164cb206be312d63": [
+    "Zu viele Anhänge (",
+    ["count"],
+    " / max. ",
+    ["max"],
+    "); die Nachricht wurde nicht gesendet."
+  ],
+  "3729e5d9cd0697d5": [
+    "Du kannst bis zu ",
+    ["max"],
+    " Dateien pro Nachricht oder Antwort auf eine Frage anhängen."
+  ],
+  "cb3f981cbc22f2cd": [
+    "Bilder überschreiten das Gesamtlimit von ",
+    ["limitMiB"],
+    " MiB (",
+    ["actualMiB"],
+    " MiB) und wurden nicht gesendet."
+  ],
+  "8a343094a2f62f14": [
+    "Bilder dürfen insgesamt bis zu ",
+    ["limitMiB"],
+    " MiB pro Nachricht oder Antwort auf eine Frage groß sein. Verwende kleinere Bilder oder sende weniger auf einmal."
+  ],
   "31d130a8ff496c91": [
     "Der eingefrorene Diskussionsverlauf überschreitet das Dateianhangslimit von ",
     ["limitMiB"],
     " MiB."
+  ],
+  "a0da59dc412471b1": "Anhänge überschreiten das Diskussionslimit.",
+  "3f825848408caa42": [
+    "Der budgetierte Kontext-Abgleich überschritt das Eingabelimit von ",
+    ["maxInput"],
+    " Zeichen."
   ],
   "4d3b2155cbacb41d": "Die Frage überschreitet das Eingabelimit.",
   "5e37f23600811988": "Die Antworten der anderen Mitglieder überschreiten das Eingabelimit. Nichts wurde weitergeleitet.",

@@ -1,5 +1,6 @@
 import {
   appendMissingStageVerdictBlockers,
+  deriveDiscussionAutopilotDisplay,
   deriveDiscussionStageReviewDisplay,
   discussionMemberAccent,
   discussionMembers,
@@ -4374,6 +4375,67 @@ describe("discussion member memory inheritance UI & dispatch", () => {
       expect(
         formatDiscussionPreSendFailureReason({ detail: "Upstream rate limit 429" }, zhResolver),
       ).toBe("Upstream rate limit 429");
+
+      expect(
+        resolveDiscussionMissingReplyReason({
+          memberDelivery: {
+            mode: "failed_pre_send",
+            reasonCode: "attachment_limit_exceeded",
+            attachmentCount: 12,
+            maxAttachments: 8,
+          },
+          runEnded: false,
+          resolve: zhResolver,
+        }),
+      ).toBe("附件数量过多（12 / 最多 8 个），因此未发送。");
+
+      expect(
+        resolveDiscussionMissingReplyReason({
+          memberDelivery: {
+            mode: "failed_pre_send",
+            reasonCode: "attachment_limit_exceeded",
+            totalImageBytes: 30 * 1024 * 1024,
+            maxTotalImageBytes: 20 * 1024 * 1024,
+          },
+          runEnded: false,
+          resolve: zhResolver,
+        }),
+      ).toBe("图片总大小超出了 20 MiB 上限（当前 30.0 MiB），因此未发送。");
+
+      expect(
+        formatDiscussionPreSendFailureReason(
+          { detail: "Budgeted catch-up exceeded the 120,000-character input limit." },
+          zhResolver,
+        ),
+      ).toBe("按预算汇总的历史追赶内容超出了 120,000 字符输入上限。");
+
+      const waitingDisplayZh = deriveDiscussionAutopilotDisplay(
+        {
+          autopilotId: "autopilot:wait-1",
+          status: "waiting_on_user",
+          phase: "implementing",
+          implementer: {
+            member: 0,
+            workspace: "worktree",
+            runtimeMode: "approval-required",
+            inheritMemberMemory: true,
+            followUps: 2,
+          },
+          activeThreadId: ThreadId.make("impl-wait-1"),
+          stageCount: 1,
+          revisionCount: 0,
+          discussionRoundCount: 1,
+          createdAt: "2026-06-01T10:00:00.000Z",
+          updatedAt: "2026-06-01T10:05:00.000Z",
+        },
+        zhResolver,
+      );
+      expect(waitingDisplayZh?.tone).toBe("warning");
+      expect(waitingDisplayZh?.title).toBe("自动驾驶 · 等待你处理");
+      expect(waitingDisplayZh?.badge).toBe("等待中");
+      expect(waitingDisplayZh?.canPause).toBe(true);
+      expect(waitingDisplayZh?.canStop).toBe(true);
+      expect(waitingDisplayZh?.canResume).toBe(false);
     } finally {
       initializeGT({ defaultLocale: "en" });
     }

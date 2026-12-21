@@ -13183,6 +13183,11 @@
   "d31e109dcd660868": "Piloto automático · Detenido",
   "8b4e6c416f6c1800": "El piloto automático se detuvo. Inicia una nueva ejecución cuando estés listo.",
   "7eeb68990e9b9f86": "Detenido",
+  "06a9b3b3b009121a": [
+    "Los archivos adjuntos no dejan presupuesto de caracteres dentro del límite de entrada de ",
+    ["maxInput"],
+    " caracteres y el mensaje no se envió."
+  ],
   "7fe4484ce984feb3": [
     "El turno actual y los archivos adjuntos superan el límite de entrada de ",
     ["maxInput"],
@@ -13202,10 +13207,40 @@
   "7f562d0c657276f4": ["La entrada supera el límite de ", ["limit"], " caracteres y no se envió."],
   "42bd946d0ebdd241": "La entrada supera el límite de la discusión.",
   "5ec68e99dabbb8e0": "El contexto seleccionado supera el límite de la discusión.",
+  "164cb206be312d63": [
+    "Demasiados archivos adjuntos (",
+    ["count"],
+    " / máx. ",
+    ["max"],
+    ") y el mensaje no se envió."
+  ],
+  "3729e5d9cd0697d5": [
+    "Puedes adjuntar hasta ",
+    ["max"],
+    " archivos por mensaje o respuesta a una pregunta."
+  ],
+  "cb3f981cbc22f2cd": [
+    "Las imágenes superan el límite total de ",
+    ["limitMiB"],
+    " MiB (",
+    ["actualMiB"],
+    " MiB) y no se enviaron."
+  ],
+  "8a343094a2f62f14": [
+    "Las imágenes pueden sumar hasta ",
+    ["limitMiB"],
+    " MiB por mensaje o respuesta a una pregunta. Usa imágenes más pequeñas o envía menos a la vez."
+  ],
   "31d130a8ff496c91": [
     "El historial congelado de la discusión supera el límite de archivos adjuntos de ",
     ["limitMiB"],
     " MiB."
+  ],
+  "a0da59dc412471b1": "Los archivos adjuntos superan el límite de la discusión.",
+  "3f825848408caa42": [
+    "La sincronización de contexto con presupuesto superó el límite de entrada de ",
+    ["maxInput"],
+    " caracteres."
   ],
   "4d3b2155cbacb41d": "La pregunta supera el límite de entrada.",
   "5e37f23600811988": "Las respuestas de los demás miembros superan el límite de entrada. No se reenvió nada.",

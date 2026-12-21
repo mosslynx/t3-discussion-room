@@ -24340,6 +24340,11 @@
   "d31e109dcd660868": "Pilote automatique · Arrêté",
   "8b4e6c416f6c1800": "Le pilote automatique a été arrêté. Lancez une nouvelle exécution lorsque vous êtes prêt.",
   "7eeb68990e9b9f86": "Arrêté",
+  "06a9b3b3b009121a": [
+    "Les pièces jointes ne laissent aucun budget de caractères dans la limite de saisie de ",
+    ["maxInput"],
+    " caractères et le message n’a pas été envoyé."
+  ],
   "7fe4484ce984feb3": [
     "Le tour actuel et les pièces jointes dépassent la limite de saisie de ",
     ["maxInput"],
@@ -24363,10 +24368,40 @@
   ],
   "42bd946d0ebdd241": "La saisie dépasse la limite de la discussion.",
   "5ec68e99dabbb8e0": "Le contexte sélectionné dépasse la limite de la discussion.",
+  "164cb206be312d63": [
+    "Trop de pièces jointes (",
+    ["count"],
+    " / ",
+    ["max"],
+    " max.) et le message n’a pas été envoyé."
+  ],
+  "3729e5d9cd0697d5": [
+    "Vous pouvez joindre jusqu’à ",
+    ["max"],
+    " fichiers par message ou réponse à une question."
+  ],
+  "cb3f981cbc22f2cd": [
+    "Les images dépassent la limite totale de ",
+    ["limitMiB"],
+    " Mio (",
+    ["actualMiB"],
+    " Mio) et n’ont pas été envoyées."
+  ],
+  "8a343094a2f62f14": [
+    "Les images peuvent atteindre un total de ",
+    ["limitMiB"],
+    " Mio par message ou réponse à une question. Utilisez des images plus petites ou envoyez-en moins à la fois."
+  ],
   "31d130a8ff496c91": [
     "L’historique figé de la discussion dépasse la limite de pièce jointe de ",
     ["limitMiB"],
     " Mio."
+  ],
+  "a0da59dc412471b1": "Les pièces jointes dépassent la limite de la discussion.",
+  "3f825848408caa42": [
+    "Le rattrapage budgété du contexte a dépassé la limite de saisie de ",
+    ["maxInput"],
+    " caractères."
   ],
   "4d3b2155cbacb41d": "La question dépasse la limite de saisie.",
   "5e37f23600811988": "Les réponses des autres membres dépassent la limite de saisie. Rien n’a été transféré.",

@@ -104,7 +104,8 @@ export function DiscussionAutopilotStatusBar({
   }
   const countersLabel = counterSegments.length > 0 ? counterSegments.join(" · ") : null;
 
-  const isRunningOrWaiting = record.status === "running" || record.status === "waiting_on_user";
+  const isWaitingOnUser = record.status === "waiting_on_user";
+  const isRunningOrWaiting = record.status === "running" || isWaitingOnUser;
   const showOpenThread = record.activeThreadId !== undefined && onOpenThread !== undefined;
   const showEditRule = canMutate && display.canEditRule && onEditRule !== undefined;
   const showPause = canMutate && display.canPause && onPause !== undefined;
@@ -148,7 +149,7 @@ export function DiscussionAutopilotStatusBar({
               {showOpenThread ? (
                 <Button
                   size="xs"
-                  variant="ghost"
+                  variant={isWaitingOnUser ? "default" : "ghost"}
                   onClick={() => onOpenThread(record.activeThreadId!)}
                 >
                   <T>Open thread</T>
@@ -207,7 +208,9 @@ export function DiscussionAutopilotStatusBar({
                 className={
                   record.status === "delivered" && record.deliverySummary
                     ? "max-h-36 overflow-y-auto whitespace-pre-wrap wrap-anywhere text-foreground/90"
-                    : "wrap-anywhere text-muted-foreground"
+                    : isWaitingOnUser
+                      ? "wrap-anywhere text-foreground"
+                      : "wrap-anywhere text-muted-foreground"
                 }
               >
                 {display.description}
