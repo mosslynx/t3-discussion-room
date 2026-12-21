@@ -18,6 +18,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import {
   DISCUSSION_READ_MAX_CHARS,
   DISCUSSION_READ_MAX_LIMIT,
+  DiscussionReadAutopilot,
   DiscussionReadResult,
   DiscussionReadView,
 } from "./discussionRead.ts";
@@ -129,4 +130,37 @@ const DiscussionReadTool = Tool.make("t3_discussion_read", {
   .annotate(Tool.Idempotent, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWhileWorkflowsOff);
 
-export const WorkflowToolkit = Toolkit.make(WorkflowTool, DiscussionReadTool);
+const DiscussionAutopilotPauseTool = Tool.make("t3_discussion_autopilot_pause", {
+  description:
+    "Pause or emergency-stop an active multi-agent discussion autopilot by `runId`. Read/pause/stop only: cannot start, resume, or change autopilot rules.",
+  parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    runId: TrimmedNonEmptyString,
+    mode: Schema.optional(Schema.Literals(["pause", "stop"])),
+    reason: Schema.optional(TrimmedNonEmptyString),
+  }),
+  success: Schema.Struct({
+    runId: Schema.String,
+    action: Schema.Literals(["pause", "stop"]),
+    autopilot: Schema.NullOr(DiscussionReadAutopilot),
+  }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return" as const,
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    Workflows.Workflows,
+    ThreadManagementService.ThreadManagementService,
+  ],
+})
+  .annotate(Tool.Title, "Pause or stop discussion autopilot")
+  .annotate(Tool.Strict, true)
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWhileWorkflowsOff);
+
+export const WorkflowToolkit = Toolkit.make(
+  WorkflowTool,
+  DiscussionReadTool,
+  DiscussionAutopilotPauseTool,
+);

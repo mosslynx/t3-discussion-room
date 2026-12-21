@@ -26,6 +26,10 @@ import {
   type WorkflowStore,
 } from "./WorkflowStore.ts";
 
+export const DISCUSSION_AUTOPILOT_AUTH_KEY_PREFIX = "discussion-autopilot:auth:";
+export const DISCUSSION_AUTOPILOT_INTENT_KEY_PREFIX = "discussion-autopilot:intent:";
+export const DISCUSSION_AUTOPILOT_STOP_KEY_PREFIX = "discussion-autopilot:stop:";
+
 export const RESERVED_WORKFLOW_STORE_KEY_PREFIXES = [
   STAGE_REVISION_RUN_AUTH_PREFIX,
   "discussion-impl:idempotency:",
@@ -34,6 +38,9 @@ export const RESERVED_WORKFLOW_STORE_KEY_PREFIXES = [
   "discussion-stage-review-auth:",
   "discussion-stage-review-stop:",
   "discussion-stage-review-autorevise:",
+  DISCUSSION_AUTOPILOT_AUTH_KEY_PREFIX,
+  DISCUSSION_AUTOPILOT_INTENT_KEY_PREFIX,
+  DISCUSSION_AUTOPILOT_STOP_KEY_PREFIX,
 ] as const;
 
 export const isReservedWorkflowStoreKey = (key: string): boolean =>

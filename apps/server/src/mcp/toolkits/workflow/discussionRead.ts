@@ -1,6 +1,8 @@
 import {
   DISCUSSION_PASS,
   DISCUSSION_WORKFLOW,
+  DiscussionAutopilotPhase,
+  DiscussionAutopilotStatus,
   DiscussionMessage,
   DiscussionRoundSummary,
   NonNegativeInt,
@@ -8,6 +10,7 @@ import {
   WorkflowRunStatus,
   discussionMessageStep,
   discussionScope,
+  resolveDiscussionAutopilot,
   resolveDiscussionRoster,
   type DiscussionParticipant,
   type WorkflowRunDetail,
@@ -94,12 +97,30 @@ export const DiscussionReadStep = Schema.Struct({
 });
 export type DiscussionReadStep = typeof DiscussionReadStep.Type;
 
+export const DiscussionReadAutopilot = Schema.Struct({
+  autopilotId: Schema.String,
+  status: DiscussionAutopilotStatus,
+  phase: DiscussionAutopilotPhase,
+  stageCount: NonNegativeInt,
+  revisionCount: NonNegativeInt,
+  discussionRoundCount: NonNegativeInt,
+  activeThreadId: Schema.optional(Schema.String),
+  activeReviewId: Schema.optional(Schema.String),
+  pauseRule: Schema.optional(Schema.String),
+  pauseReason: Schema.optional(Schema.String),
+  pauseEvidence: Schema.optional(Schema.String),
+  pauseTriggered: Schema.optional(Schema.Boolean),
+  deliverySummary: Schema.optional(Schema.String),
+});
+export type DiscussionReadAutopilot = typeof DiscussionReadAutopilot.Type;
+
 export const DiscussionReadResult = Schema.Struct({
   runId: Schema.String,
   title: Schema.String,
   status: WorkflowRunStatus,
   project: Schema.String,
   participants: Schema.Array(DiscussionReadParticipant),
+  autopilot: Schema.optional(DiscussionReadAutopilot),
   view: DiscussionReadView,
   totalPublicTurns: NonNegativeInt,
   turns: Schema.Array(DiscussionReadTurn),
@@ -110,6 +131,35 @@ export const DiscussionReadResult = Schema.Struct({
   note: Schema.optional(Schema.String),
 });
 export type DiscussionReadResult = typeof DiscussionReadResult.Type;
+
+const AUTOPILOT_READ_FIELD_MAX_CHARS = 1_000;
+
+export function summarizePublicAutopilot(
+  detail: WorkflowRunDetail,
+): DiscussionReadAutopilot | undefined {
+  const autopilot = resolveDiscussionAutopilot(detail.steps);
+  if (autopilot === null) return undefined;
+  const clip = (text: string) => sliceText(text, 0, AUTOPILOT_READ_FIELD_MAX_CHARS).text;
+  return {
+    autopilotId: autopilot.autopilotId,
+    status: autopilot.status,
+    phase: autopilot.phase,
+    stageCount: autopilot.stageCount,
+    revisionCount: autopilot.revisionCount,
+    discussionRoundCount: autopilot.discussionRoundCount,
+    ...(autopilot.activeThreadId === undefined ? {} : { activeThreadId: autopilot.activeThreadId }),
+    ...(autopilot.activeReviewId === undefined ? {} : { activeReviewId: autopilot.activeReviewId }),
+    ...(autopilot.pauseRule === undefined ? {} : { pauseRule: clip(autopilot.pauseRule) }),
+    ...(autopilot.pauseReason === undefined ? {} : { pauseReason: clip(autopilot.pauseReason) }),
+    ...(autopilot.pauseEvidence === undefined
+      ? {}
+      : { pauseEvidence: clip(autopilot.pauseEvidence) }),
+    ...(autopilot.pauseTriggered === undefined ? {} : { pauseTriggered: autopilot.pauseTriggered }),
+    ...(autopilot.deliverySummary === undefined
+      ? {}
+      : { deliverySummary: clip(autopilot.deliverySummary) }),
+  };
+}
 
 export interface DiscussionReadParams {
   readonly runId: string;
@@ -368,7 +418,10 @@ function extractChatTurns(
 
     sources.set(discussionMessageStep(turn), {
       step: discussionMessageStep(turn),
-      author: message.reviewTarget?.stageReviewId !== undefined ? "system" : "user",
+      author:
+        message.reviewTarget?.stageReviewId !== undefined || message.autopilotTurn !== undefined
+          ? "system"
+          : "user",
       text: message.question,
     });
 
@@ -761,12 +814,14 @@ export const readPublicDiscussion = Effect.fn("WorkflowToolkit.readPublicDiscuss
       : "Multi-agent discussion";
 
   const view: DiscussionReadView = input.view ?? "public";
+  const autopilot = summarizePublicAutopilot(detail);
   const base = fitEnvelopeTitle({
     runId: detail.run.runId,
     title,
     status: detail.run.status,
     project: detail.discussion.project,
     participants,
+    ...(autopilot === undefined ? {} : { autopilot }),
     view,
     totalPublicTurns: publicTurns.length,
   });

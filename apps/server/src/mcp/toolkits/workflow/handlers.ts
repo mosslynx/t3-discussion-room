@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Workflows from "../../../workflows/Workflows.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
-import { readPublicDiscussion } from "./discussionRead.ts";
+import { readPublicDiscussion, summarizePublicAutopilot } from "./discussionRead.ts";
 import { WORKFLOW_READ_ACTIONS, WorkflowToolkit } from "./tools.ts";
 
 const invalid = (message: string) =>
@@ -92,6 +92,17 @@ export const layer = McpToolAccess.toLayer(WorkflowToolkit, {
           const runId = yield* required(input.runId, "runId");
           const turn = yield* required(input.turn, "turn");
           const action = yield* required(input.change, "change");
+          if (
+            action._tag === "startAutopilot" ||
+            action._tag === "resumeAutopilot" ||
+            action._tag === "updateAutopilotRule"
+          ) {
+            return yield* new OrchestratorMcpFailure({
+              code: "capability_denied",
+              message:
+                "MCP tools may only read, pause, or stop discussion autopilot. Starting, resuming, or changing autopilot rules requires an authenticated user session.",
+            });
+          }
           yield* workflows.updateDiscussion({ runId, turn, action }).pipe(Effect.mapError(refused));
           if (action._tag === "delete") return {};
           return yield* workflows.get(runId).pipe(Effect.mapError(refused));
@@ -168,5 +179,40 @@ export const layer = McpToolAccess.toLayer(WorkflowToolkit, {
       const detail = yield* workflows.get(input.runId).pipe(Effect.mapError(refused));
       return yield* readPublicDiscussion(detail, input);
     }),
+  ),
+  t3_discussion_autopilot_pause: McpToolAccess.writes(
+    (input) =>
+      Effect.gen(function* () {
+        yield* workflowsOn;
+        const workflows = yield* Workflows.Workflows;
+        const mode = input.mode ?? "pause";
+        yield* workflows
+          .updateDiscussion({
+            runId: input.runId,
+            turn: 0,
+            action:
+              mode === "stop"
+                ? {
+                    _tag: "stopAutopilot",
+                    ...(input.reason === undefined ? {} : { reason: input.reason }),
+                  }
+                : {
+                    _tag: "pauseAutopilot",
+                    ...(input.reason === undefined ? {} : { reason: input.reason }),
+                  },
+          })
+          .pipe(Effect.mapError(refused));
+        const detail = yield* workflows.get(input.runId).pipe(Effect.mapError(refused));
+        return {
+          runId: input.runId,
+          action: mode,
+          autopilot: summarizePublicAutopilot(detail) ?? null,
+        };
+      }),
+    {
+      linkedCallers: {
+        refused: "pause or stop discussion autopilot on this environment",
+      },
+    },
   ),
 });

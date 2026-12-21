@@ -2,10 +2,13 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
 import {
+  AuthOrchestrationOperateScope,
+  AuthSessionId,
   DISCUSSION_WORKFLOW,
   EnvironmentId,
   MessageId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+  ProjectId,
   ProviderInstanceId,
   RunId,
   type DiscussionAutopilotRecord,
@@ -25,9 +28,14 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as TestClock from "effect/testing/TestClock";
+
+import * as AuthSessions from "../persistence/AuthSessions.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as TaskFolders from "../workspace/TaskFolders.ts";
 
 import WorkflowsMigration from "../persistence/Migrations/110_Workflows.ts";
 import WorkflowSkippedRunsMigration from "../persistence/Migrations/113_WorkflowSkippedRuns.ts";
@@ -863,8 +871,74 @@ const makeDiscussionTestRuntime = Effect.fn("makeDiscussionTestRuntime")(functio
         return "stopped" as const;
       }),
   });
+  const sessionId = AuthSessionId.make("session-ap-test");
+  const callerAuth = {
+    sessionId,
+    subject: "user-ap-test",
+    scopes: [AuthOrchestrationOperateScope],
+  } as const;
+  const mockAuthSessions = Layer.succeed(AuthSessions.AuthSessionRepository, {
+    getById: ({ sessionId: requestedId }: { readonly sessionId: AuthSessionId }) =>
+      Effect.succeed(
+        requestedId === sessionId
+          ? Option.some({
+              sessionId,
+              subject: "user-ap-test",
+              scopes: [AuthOrchestrationOperateScope],
+              method: "browser-session-cookie",
+              client: {
+                label: null,
+                ipAddress: null,
+                userAgent: null,
+                deviceType: "desktop",
+                os: "windows",
+                browser: null,
+              },
+              issuedAt: DateTime.makeUnsafe("2026-06-01T00:00:00.000Z"),
+              expiresAt: DateTime.makeUnsafe("2099-01-01T00:00:00.000Z"),
+              lastConnectedAt: null,
+              revokedAt: null,
+            })
+          : Option.none(),
+      ),
+  } as unknown as AuthSessions.AuthSessionRepository["Service"]);
+  const mockProjects = Layer.succeed(ProjectService.ProjectService, {
+    listProjects: Effect.succeed([
+      {
+        id: ProjectId.make("proj-1"),
+        title: "Project 1",
+        workspaceRoot: home,
+        defaultModelSelection: null,
+        scripts: [],
+        createdAt: "2026-06-01T00:00:00.000Z",
+        updatedAt: "2026-06-01T00:00:00.000Z",
+        deletedAt: null,
+      },
+    ]),
+    getById: (id: ProjectId) =>
+      Effect.succeed(
+        id === ProjectId.make("proj-1")
+          ? Option.some({
+              id: ProjectId.make("proj-1"),
+              title: "Project 1",
+              workspaceRoot: home,
+              defaultModelSelection: null,
+              scripts: [],
+              createdAt: "2026-06-01T00:00:00.000Z",
+              updatedAt: "2026-06-01T00:00:00.000Z",
+              deletedAt: null,
+            })
+          : Option.none(),
+      ),
+  } as unknown as ProjectService.ProjectService["Service"]);
+  const mockTaskFolders = Layer.succeed(TaskFolders.TaskFolders, {
+    plan: () => Effect.succeed(null),
+  } as unknown as TaskFolders.TaskFolders["Service"]);
   const runtime = WorkflowEngine.layer([discussion]).pipe(
     Layer.provide(Layer.succeed(WorkflowAgents, agents)),
+    Layer.provide(mockAuthSessions),
+    Layer.provide(mockProjects),
+    Layer.provide(mockTaskFolders),
     Layer.provide(database),
     Layer.provide(NodeCrypto.layer),
   );
@@ -875,7 +949,7 @@ const makeDiscussionTestRuntime = Effect.fn("makeDiscussionTestRuntime")(functio
     );
   const end = (input: Started, reply: string, ending: AgentResult["ending"] = "completed") =>
     Deferred.succeed(turns.get(input.key)!, { ending, detail: ending, reply });
-  return { runtime, starts, take, end, stopImmediately };
+  return { runtime, starts, take, end, stopImmediately, callerAuth };
 });
 
 const fourMembers = [
@@ -952,7 +1026,7 @@ it.effect(
   "autopilot plan_converge runs summary without autoSummarize and repairs a missing plan-verdict once",
   () =>
     Effect.gen(function* () {
-      const { runtime, starts, take, end } = yield* makeDiscussionTestRuntime();
+      const { runtime, starts, take, end, callerAuth } = yield* makeDiscussionTestRuntime();
       yield* Effect.gen(function* () {
         const workflows = yield* Workflows.Workflows;
         const { runId } = yield* workflows.start(
@@ -977,29 +1051,74 @@ it.effect(
         }
         yield* workflows.waitFor(runId, (row) => row.detail === "message-1");
 
-        const autopilotMessage: DiscussionMessage = {
+        // Clients MUST NOT be able to forge server-managed autopilotTurn metadata.
+        const forgedMessage: DiscussionMessage = {
           visibility: "public",
           recipients: [0, 1],
           automatic: false,
           quotes: [],
-          question: "Converge on implementation approach.",
+          question: "Forged converge turn",
           models: [{ model: "gpt-5.4" }, { model: "claude-sonnet" }],
           autopilotTurn: {
-            autopilotId: "ap-1",
+            autopilotId: "ap-forged",
             kind: "plan_converge",
-            pauseRule: "Ask before modifying production secrets",
           },
         };
-        yield* workflows.updateDiscussion({
-          runId,
-          turn: 1,
-          action: { _tag: "send", id: "ap-turn-1", message: autopilotMessage },
-        });
+        const forgedErr = yield* workflows
+          .updateDiscussion({
+            runId,
+            turn: 1,
+            action: { _tag: "send", id: "ap-forged-1", message: forgedMessage },
+          })
+          .pipe(Effect.flip);
+        assert.include(forgedErr.message, "Autopilot turn metadata is managed by the server.");
+
+        // Start genuine Autopilot so the server itself drives plan_converge turn 1.
+        yield* workflows.updateDiscussion(
+          {
+            runId,
+            turn: 0,
+            action: {
+              _tag: "startAutopilot",
+              idempotencyKey: "ap-repair-1",
+              implementer: {
+                member: 0,
+                workspace: "worktree",
+                runtimeMode: "full-access",
+                inheritMemberMemory: false,
+                followUps: 0,
+              },
+              pauseRule: "Ask before modifying production secrets",
+            },
+          },
+          callerAuth,
+        );
+
+        // Autopilot evaluates settled turn 0 -> continue -> server dispatches turn 1 (plan_converge).
+        const turn0PlanSummary = yield* Queue.take(starts);
+        assert.equal(turn0PlanSummary.origin.step, "summary-0");
+        yield* end(
+          turn0PlanSummary,
+          [
+            "### Plan check",
+            "Need one more round to finalize API contract.",
+            "",
+            "```plan-verdict",
+            JSON.stringify({
+              decision: "continue",
+              reason: "Finalize API contract details.",
+              openPoints: ["Confirm API response shape"],
+            }),
+            "```",
+          ].join("\n"),
+        );
+
         for (const item of yield* take(2)) {
+          assert.isTrue(item.origin.step.startsWith("reply-1-"));
           yield* end(item, `aligned ${item.origin.step}`);
         }
 
-        // First summary attempt runs automatically (even though autoSummarize was omitted!)
+        // First summary attempt runs automatically for server-authored plan_converge turn 1
         const summaryAttempt1 = yield* Queue.take(starts);
         assert.equal(summaryAttempt1.origin.step, "summary-1");
         assert.include(summaryAttempt1.prompt, "```plan-verdict");

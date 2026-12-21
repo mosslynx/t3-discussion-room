@@ -1036,3 +1036,148 @@ it.effect("t3_discussion_read never exposes a private opening turn's question vi
     expect(JSON.stringify(afterPublicTurn)).not.toContain(secretOpening);
   }),
 );
+
+it.effect("MCP autopilot tools are strictly read and pause/stop-only", () =>
+  Effect.gen(function* () {
+    const participants = makeParticipants(["Alice", "Bob"]);
+    const autopilotStep = makeStep("autopilot-0", {
+      autopilotId: "ap-1",
+      status: "running",
+      phase: "implementing",
+      implementer: {
+        member: 0,
+        workspace: "worktree",
+        runtimeMode: "full-access",
+        inheritMemberMemory: true,
+        followUps: 2,
+      },
+      pauseRule: "Pause before touching production DB",
+      stageCount: 1,
+      revisionCount: 0,
+      discussionRoundCount: 2,
+      createdAt: "2026-12-21T00:00:00.000Z",
+      updatedAt: "2026-12-21T00:00:00.000Z",
+    });
+    const detail = {
+      run: {
+        ...makeRun("disc-ap"),
+        workflow: DISCUSSION_WORKFLOW,
+        title: "Autopilot room",
+        status: "waiting" as const,
+      },
+      discussion: {
+        project: "project:core",
+        baseRef: "main",
+        question: "Build feature",
+        mode: "chat" as const,
+        chat: { visibility: "public" as const, recipients: [0, 1], automatic: false, quotes: [] },
+        participants,
+      },
+      references: [],
+      questions: [],
+      steps: [autopilotStep],
+    } satisfies WorkflowRunDetail;
+
+    const updates: DiscussionAction[] = [];
+    const callPause = (input: WorkflowCallInput) =>
+      Effect.gen(function* () {
+        const toolkit = yield* WorkflowToolkit;
+        return yield* toolkit.handle("t3_discussion_autopilot_pause", input).pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((parts) => parts.at(-1)?.result),
+        );
+      });
+
+    const env = handlersWith(
+      {
+        get: () => Effect.succeed(detail),
+        updateDiscussion: (input) =>
+          Effect.sync(() => {
+            updates.push(input);
+          }),
+      },
+      { workflows: true },
+    );
+
+    const readRes = (yield* callDiscussionRead({ runId: "disc-ap" }).pipe(
+      Effect.provide(env),
+    )) as DiscussionReadResult;
+    expect(readRes.autopilot).toMatchObject({
+      autopilotId: "ap-1",
+      status: "running",
+      phase: "implementing",
+      stageCount: 1,
+      pauseRule: "Pause before touching production DB",
+    });
+
+    const pauseRes = yield* callPause({ runId: "disc-ap", reason: "Check tests" }).pipe(
+      Effect.provide(env),
+    );
+    expect(pauseRes).toMatchObject({ runId: "disc-ap", action: "pause" });
+
+    const stopRes = yield* callPause({
+      runId: "disc-ap",
+      mode: "stop",
+      reason: "Emergency stop",
+    }).pipe(Effect.provide(env));
+    expect(stopRes).toMatchObject({ runId: "disc-ap", action: "stop" });
+
+    // t3_workflow refuses startAutopilot / resumeAutopilot / updateAutopilotRule
+    const startRefused = yield* call({
+      action: "updateDiscussion",
+      runId: "disc-ap",
+      turn: 0,
+      change: {
+        _tag: "startAutopilot",
+        idempotencyKey: "k1",
+        implementer: {
+          workspace: "worktree",
+          runtimeMode: "full-access",
+          inheritMemberMemory: false,
+          followUps: 2,
+        },
+      },
+    }).pipe(Effect.provide(env));
+    const resumeRefused = yield* call({
+      action: "updateDiscussion",
+      runId: "disc-ap",
+      turn: 0,
+      change: { _tag: "resumeAutopilot", idempotencyKey: "k2" },
+    }).pipe(Effect.provide(env));
+    const ruleRefused = yield* call({
+      action: "updateDiscussion",
+      runId: "disc-ap",
+      turn: 0,
+      change: { _tag: "updateAutopilotRule", pauseRule: null },
+    }).pipe(Effect.provide(env));
+    expect(startRefused).toMatchObject({ code: "capability_denied" });
+    expect(resumeRefused).toMatchObject({ code: "capability_denied" });
+    expect(ruleRefused).toMatchObject({ code: "capability_denied" });
+
+    // Read-only client cannot pause/stop
+    const roRefused = yield* callPause({ runId: "disc-ap" }).pipe(
+      Effect.provide(
+        handlersWith(
+          {
+            get: () => Effect.succeed(detail),
+            updateDiscussion: (input) =>
+              Effect.sync(() => {
+                updates.push(input);
+              }),
+          },
+          {
+            workflows: true,
+            client: { sessionId: "ro-1", label: "Reader", access: "read-only" },
+          },
+        ),
+      ),
+    );
+    expect(roRefused).toMatchObject({ code: "capability_denied" });
+
+    expect(updates).toEqual([
+      { runId: "disc-ap", turn: 0, action: { _tag: "pauseAutopilot", reason: "Check tests" } },
+      { runId: "disc-ap", turn: 0, action: { _tag: "stopAutopilot", reason: "Emergency stop" } },
+    ]);
+  }),
+);

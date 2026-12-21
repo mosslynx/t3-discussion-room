@@ -350,6 +350,7 @@ export class WorkflowStore extends Context.Service<
     ) => Effect.Effect<void>;
     readonly discussionExecutionId: (runId: string) => Effect.Effect<string>;
     readonly activeStageReviewDiscussionRunIds: Effect.Effect<ReadonlyArray<string>>;
+    readonly activeAutopilotDiscussionRunIds: Effect.Effect<ReadonlyArray<string>>;
     readonly deleteDiscussion: (runId: string) => Effect.Effect<void>;
     /** What the run is about from now on, in place of anything it said before. */
     readonly runSubject: (runId: string, subject: ReferenceInput) => Effect.Effect<void>;
@@ -702,7 +703,7 @@ export const make = Effect.gen(function* () {
     );
   // Avoid acquiring another transaction for every unrelated workflow step.
   const discussionStep = (name: string) =>
-    /^(?:message|reply|summary|review|delivery|first|second)-\d/.test(name);
+    /^(?:message|reply|summary|review|delivery|autopilot|first|second)-\d/.test(name);
   const stepChange =
     (runId: string, name: string) =>
     <A, E>(effect: Effect.Effect<A, E>) =>
@@ -1517,6 +1518,27 @@ export const make = Effect.gen(function* () {
               AND s2.name GLOB 'stage-review-[0-9]*'
               AND json_extract(s2.result_json, '$.reviewId') = json_extract(s.result_json, '$.reviewId')
               AND CAST(SUBSTR(s2.name, 14) AS INTEGER) > CAST(SUBSTR(s.name, 14) AS INTEGER)
+          )
+      `.pipe(Effect.orDie);
+      return rows.map((row) => row.run_id);
+    }),
+    activeAutopilotDiscussionRunIds: Effect.gen(function* () {
+      const rows = yield* sql<{ run_id: string }>`
+        SELECT DISTINCT r.run_id
+        FROM workflow_runs r
+        INNER JOIN workflow_steps s ON s.run_id = r.run_id
+        WHERE r.workflow = ${DISCUSSION_WORKFLOW}
+          AND r.ended_at IS NULL
+          AND s.status = 'completed'
+          AND s.name GLOB 'autopilot-[0-9]*'
+          AND json_extract(s.result_json, '$.status') IN ('running', 'waiting_on_user')
+          AND NOT EXISTS (
+            SELECT 1
+            FROM workflow_steps s2
+            WHERE s2.run_id = s.run_id
+              AND s2.status = 'completed'
+              AND s2.name GLOB 'autopilot-[0-9]*'
+              AND CAST(SUBSTR(s2.name, 11) AS INTEGER) > CAST(SUBSTR(s.name, 11) AS INTEGER)
           )
       `.pipe(Effect.orDie);
       return rows.map((row) => row.run_id);
