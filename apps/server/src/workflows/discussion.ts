@@ -1673,6 +1673,12 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
                     maxRetries: 1,
                   }
                 : undefined;
+          const stampEvaluatedPauseRule = (
+            parsed: DiscussionRoundSummary | null,
+          ): DiscussionRoundSummary | null =>
+            parsed === null || !isAutopilotTurn
+              ? parsed
+              : { ...parsed, evaluatedPauseRule: autopilotPauseRule };
           yield* summarizeDiscussion(
             name,
             {
@@ -1683,13 +1689,15 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
                 : {}),
             },
             (reply) =>
-              requiresStageVerdict
-                ? parseStageReviewSummaryResult(reply, by)
-                : requiresPlanVerdict
-                  ? parsePlanVerdictSummaryResult(reply, by)
-                  : unwrapMarkdownFence(reply)
-                    ? parseDiscussionSummaryResult(reply, by)
-                    : null,
+              stampEvaluatedPauseRule(
+                requiresStageVerdict
+                  ? parseStageReviewSummaryResult(reply, by)
+                  : requiresPlanVerdict
+                    ? parsePlanVerdictSummaryResult(reply, by)
+                    : unwrapMarkdownFence(reply)
+                      ? parseDiscussionSummaryResult(reply, by)
+                      : null,
+              ),
             summaryRepair,
           );
         }

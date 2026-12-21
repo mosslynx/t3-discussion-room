@@ -120,6 +120,9 @@ const REAUDITABLE_FINAL_DELIVERY_STOP_REASONS: ReadonlySet<DiscussionStageReview
     "verdict_unavailable",
   ]);
 
+const USER_CONFIRMABLE_FINAL_DELIVERY_PAUSE_REASONS: ReadonlySet<DiscussionStageReviewAutoStopReason> =
+  new Set<DiscussionStageReviewAutoStopReason>(["pause_rule_triggered", "needs_human"]);
+
 export type AutopilotFinalDeliveryAction = "deliver" | "re_audit" | "advance" | "pause";
 
 export type AutopilotFinalDeliveryRejectionCode =
@@ -166,6 +169,7 @@ export interface AutopilotFinalDeliveryAcceptanceInput {
   readonly actualSnapshotOid?: string | null | undefined;
   readonly singleSelfReview: boolean;
   readonly validIndependentReviewCount: number;
+  readonly confirmedPauseReasons?: ReadonlyArray<DiscussionStageReviewAutoStopReason> | undefined;
   readonly hasNewerImplementationRun?: boolean | undefined;
   readonly hasNewerPublicDiscussion?: boolean | undefined;
   readonly hasLiveCohortWork?: boolean | undefined;
@@ -192,6 +196,7 @@ export function isAutopilotGoalCompleted(input: {
   if (verdict?.decision !== "pass") return false;
   if (verdict.goalCompleted === false) return false;
   if (report?.status === "partial" || report?.status === "blocked") return false;
+  if (report?.goalCompleted === false) return false;
   if (report?.remainingStages !== undefined && report.remainingStages.length > 0) return false;
   if (isFinalAudit) {
     return verdict.goalCompleted === true;
@@ -265,8 +270,13 @@ export function evaluateAutopilotFinalDeliveryAcceptance(
         "New public discussion requirements arrived after this final audit; re-align before delivery.",
     };
   }
+  const isUserConfirmedPause =
+    review.autoStopReason !== undefined &&
+    USER_CONFIRMABLE_FINAL_DELIVERY_PAUSE_REASONS.has(review.autoStopReason) &&
+    input.confirmedPauseReasons?.includes(review.autoStopReason) === true;
   if (
     review.autoStopReason !== undefined &&
+    !isUserConfirmedPause &&
     UNSAFE_AUTOPILOT_FINAL_DELIVERY_STOP_REASONS.has(review.autoStopReason)
   ) {
     const code: AutopilotFinalDeliveryRejectionCode =
@@ -365,6 +375,15 @@ export function evaluateAutopilotFinalDeliveryAcceptance(
       code: "contradictory_completion_evidence",
       reason:
         "Stage report still lists remaining stages despite a passing verdict; finish remaining stages before delivery.",
+    };
+  }
+  if (review.report?.goalCompleted === false) {
+    return {
+      accepted: false,
+      action: "re_audit",
+      code: "contradictory_completion_evidence",
+      reason:
+        "Stage report indicated goalCompleted: false despite a passing final-audit verdict; clarify or re-audit before delivery.",
     };
   }
   if (review.verdict.goalCompleted === false) {

@@ -755,14 +755,26 @@ export function assembleDiscussionImplementationPrompt(input: {
     ),
   );
   const trailingRef = input.trailingReference?.trim() ?? "";
+  const stripTrailingRef = (text: string): string => {
+    if (!trailingRef) return text;
+    return text.includes(trailingRef) ? text.replaceAll(trailingRef, "").trimEnd() : text;
+  };
   if (input.stageReview === undefined) {
+    const bodyForTail =
+      trailingRef && input.baseText.includes(trailingRef)
+        ? stripTrailingRef(input.baseText)
+        : input.baseText;
     return fitDiscussionPromptWithTail({
-      body: input.baseText,
+      body: bodyForTail,
       tail: trailingRef || undefined,
       maxChars,
     });
   }
-  const baseHasPauseRule = containsAutopilotPauseRuleBlock(input.baseText);
+  const baseBody =
+    trailingRef && input.baseText.includes(trailingRef)
+      ? stripTrailingRef(input.baseText)
+      : input.baseText;
+  const baseHasPauseRule = containsAutopilotPauseRuleBlock(baseBody);
   const stageNoteWithoutRule = formatStageReviewPromptNote(
     input.stageReview,
     input.autopilot ? { ...input.autopilot, omitPauseRule: true } : undefined,
@@ -772,13 +784,13 @@ export function assembleDiscussionImplementationPrompt(input: {
 
   if (baseHasPauseRule) {
     const tailWithoutRule = buildTail(stageNoteWithoutRule);
-    if (input.baseText.length + 2 + tailWithoutRule.length <= maxChars) {
-      return `${input.baseText}\n\n${tailWithoutRule}`;
+    if (baseBody.length + 2 + tailWithoutRule.length <= maxChars) {
+      return `${baseBody}\n\n${tailWithoutRule}`;
     }
     // Truncation is required: strip any embedded pause-rule block from the body and keep it once
     // inside the protected tail so truncation never cuts it out or duplicates it.
     if (input.autopilot?.pauseRule?.trim()) {
-      const strippedBody = input.baseText.replace(EMBEDDED_PAUSE_RULE_BLOCK_RE, "").trimEnd();
+      const strippedBody = baseBody.replace(EMBEDDED_PAUSE_RULE_BLOCK_RE, "").trimEnd();
       return fitDiscussionPromptWithTail({
         body: strippedBody,
         tail: buildTail(stageNoteWithRule),
@@ -786,14 +798,14 @@ export function assembleDiscussionImplementationPrompt(input: {
       });
     }
     return fitDiscussionPromptWithTail({
-      body: input.baseText,
+      body: baseBody,
       tail: tailWithoutRule,
       maxChars,
     });
   }
 
   return fitDiscussionPromptWithTail({
-    body: input.baseText,
+    body: baseBody,
     tail: buildTail(stageNoteWithRule),
     maxChars,
   });
@@ -2746,6 +2758,7 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
     readonly steps: ReadonlyArray<StepRow>;
     readonly automatedOrigin?: boolean | undefined;
     readonly autopilot?: StageReviewPromptAutopilotOptions | undefined;
+    readonly trailingReference?: string | undefined;
     readonly autoContinueGuard?: LaunchDiscussionImplementationAutoContinueGuard | undefined;
     readonly idempotencyStore?: DiscussionImplementationIdempotencyStore;
     readonly linkImplementation: (
@@ -2829,11 +2842,6 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
     const basePromptText = normalizeImplementationPromptText(input.text, input.useSwarm);
     const stageOutputSchema =
       input.stageReview !== undefined ? DISCUSSION_STAGE_REPORT_OUTPUT_SCHEMA : undefined;
-    const promptText = assembleDiscussionImplementationPrompt({
-      baseText: basePromptText,
-      stageReview: input.stageReview,
-      autopilot: params.autopilot,
-    });
     const messageOrigin =
       params.automatedOrigin === true
         ? ({ createdBy: "system", creationSource: "server" } as const)
@@ -2871,6 +2879,20 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
       environmentId,
       runId: input.runId,
       discussionTitle: publicDiscussionTitle,
+    });
+    const freshDiscussionRecord = messageContext?.records.find(
+      (item) => item.kind === "discussion" && "runId" in item && item.runId === input.runId,
+    );
+    const freshTrailingReference =
+      params.trailingReference?.trim() ||
+      (params.autopilot !== undefined && freshDiscussionRecord !== undefined
+        ? formatComposerContextReference(freshDiscussionRecord)
+        : undefined);
+    const promptText = assembleDiscussionImplementationPrompt({
+      baseText: basePromptText,
+      stageReview: input.stageReview,
+      autopilot: params.autopilot,
+      trailingReference: freshTrailingReference,
     });
 
     const recordLinkForThread = Effect.fnUntraced(function* (

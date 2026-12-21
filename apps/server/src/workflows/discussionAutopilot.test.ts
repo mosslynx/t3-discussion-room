@@ -1309,6 +1309,7 @@ it.effect(
         const summaryStep = detail.steps.find((step) => step.name === "summary-1");
         assert.equal(summaryStep?.status, "completed");
         expect(summaryStep?.result).toMatchObject({
+          evaluatedPauseRule: "Ask before modifying production secrets",
           planVerdict: {
             decision: "ready",
             reason: "Design is ready for implementation.",
@@ -1538,6 +1539,21 @@ describe("P0-2 unified final-delivery acceptance and goal completion", () => {
         isFinalAudit: true,
       }),
     ).toBe(false);
+    // R2 P0-1: report.goalCompleted === false + verdict.goalCompleted === true (even with remainingStages omitted) is contradictory
+    expect(
+      isAutopilotGoalCompleted({
+        report: { ...baseReport, goalCompleted: false },
+        verdict: { ...passVerdict, goalCompleted: true },
+        isFinalAudit: true,
+      }),
+    ).toBe(false);
+    expect(
+      isAutopilotGoalCompleted({
+        report: { ...baseReport, goalCompleted: false },
+        verdict: { ...passVerdict, goalCompleted: true },
+        isFinalAudit: false,
+      }),
+    ).toBe(false);
 
     expect(
       isAutopilotGoalCompleted({
@@ -1567,6 +1583,39 @@ describe("P0-2 unified final-delivery acceptance and goal completion", () => {
         isFinalAudit: true,
       }),
     ).toMatchObject({ _tag: "final_audit" });
+
+    expect(
+      decideAutopilot(validAutopilot, {
+        phase: "implementing",
+        reviewId: "review-final",
+        report: { ...baseReport, goalCompleted: false },
+        verdict: { ...passVerdict, goalCompleted: true },
+        snapshotOid: snapSha,
+        actualCompareBase: baseSha,
+        singleSelfReview: false,
+        validIndependentReviewCount: 2,
+        isFinalAudit: true,
+      }),
+    ).toMatchObject({ _tag: "final_audit" });
+
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        autopilot: validAutopilot,
+        review: {
+          ...validReview,
+          report: { ...baseReport, goalCompleted: false },
+          verdict: { ...passVerdict, goalCompleted: true },
+        },
+        actualCompareBase: baseSha,
+        actualSnapshotOid: snapSha,
+        singleSelfReview: false,
+        validIndependentReviewCount: 2,
+      }),
+    ).toMatchObject({
+      accepted: false,
+      action: "re_audit",
+      code: "contradictory_completion_evidence",
+    });
 
     expect(
       decideAutopilot(validAutopilot, {
@@ -1709,11 +1758,73 @@ describe("P0-2 unified final-delivery acceptance and goal completion", () => {
         hasLiveCohortWork: true,
       }),
     ).toMatchObject({ accepted: false, action: "pause", code: "live_cohort_work" });
+
+    // R2 P1-2: confirmedPauseReasons permits user-confirmed pause_rule_triggered / needs_human on valid final audit
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        ...baseInput,
+        review: { ...validReview, autoStopReason: "pause_rule_triggered" },
+        confirmedPauseReasons: ["pause_rule_triggered"],
+      }),
+    ).toEqual({ accepted: true, action: "deliver" });
+
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        ...baseInput,
+        review: { ...validReview, autoStopReason: "needs_human" },
+        confirmedPauseReasons: ["needs_human"],
+      }),
+    ).toEqual({ accepted: true, action: "deliver" });
+
+    // Without confirmation, pause_rule_triggered / needs_human still pause
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        ...baseInput,
+        review: { ...validReview, autoStopReason: "pause_rule_triggered" },
+      }),
+    ).toMatchObject({ accepted: false, action: "pause", code: "unsafe_stop_reason" });
+
+    // confirmedPauseReasons MUST NEVER bypass single_self_review, incomplete_coverage, verdict_unavailable, or report_blocked
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        ...baseInput,
+        review: { ...validReview, autoStopReason: "single_self_review" },
+        confirmedPauseReasons: ["single_self_review", "pause_rule_triggered"],
+      }),
+    ).toMatchObject({ accepted: false, action: "re_audit", code: "single_self_review" });
+
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        ...baseInput,
+        review: { ...validReview, autoStopReason: "verdict_unavailable" },
+        confirmedPauseReasons: ["verdict_unavailable"],
+      }),
+    ).toMatchObject({ accepted: false, action: "re_audit", code: "unsafe_stop_reason" });
+
+    // Even with confirmed pause_rule_triggered, missing independent coverage or wrong compareBase still blocks delivery
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        ...baseInput,
+        review: { ...validReview, autoStopReason: "pause_rule_triggered" },
+        confirmedPauseReasons: ["pause_rule_triggered"],
+        actualCompareBase: otherSha,
+      }),
+    ).toMatchObject({ accepted: false, action: "re_audit", code: "compare_base_mismatch" });
+
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        ...baseInput,
+        review: { ...validReview, autoStopReason: "pause_rule_triggered" },
+        confirmedPauseReasons: ["pause_rule_triggered"],
+        singleSelfReview: true,
+        validIndependentReviewCount: 0,
+      }),
+    ).toMatchObject({ accepted: false, action: "re_audit", code: "single_self_review" });
   });
 });
 
 describe("P2-2 final prompt budgeting and single pauseRule injection", () => {
-  it("budgets kickoff + stage-report tail strictly within maxChars and injects pauseRule exactly once", () => {
+  it("budgets 120k kickoff + stage-report tail + trailingReference strictly within maxChars without losing reference or duplicating pauseRule", () => {
     const pauseRule = "Ask me before altering auth tables";
     const kickoff = formatAutopilotKickoffPrompt({
       discussionRef: { environmentId: ENV_LOCAL, runId: "run-p2-2" },
@@ -1721,12 +1832,14 @@ describe("P2-2 final prompt budgeting and single pauseRule injection", () => {
       originalQuestion: "Build the feature completely.",
       planSummaryMarkdown: "P".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS),
       pauseRule,
+      includeTrailingReference: false,
     });
 
     const assembled = assembleDiscussionImplementationPrompt({
       baseText: kickoff.text,
       stageReview: { stage: "Stage 1", focus: "Core wiring" },
       autopilot: { allowAutonomousMilestones: true, pauseRule },
+      trailingReference: kickoff.trailingReference,
     });
 
     expect(assembled.length).toBeLessThanOrEqual(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
@@ -1734,6 +1847,27 @@ describe("P2-2 final prompt budgeting and single pauseRule injection", () => {
     expect(assembled).toContain("[Discussion Autopilot stage review enabled: Stage 1]");
     expect(assembled.match(/<trusted_user_pause_rule>/g)?.length).toBe(1);
     expect(assembled).toContain(pauseRule);
+    expect(assembled).toContain(kickoff.trailingReference);
+    expect(assembled.split(kickoff.trailingReference).length - 1).toBe(1);
+
+    // Even when a caller kept the default embedded trailing reference on a 120k prompt, passing trailingReference deduplicates & preserves it
+    const embeddedKickoff = formatAutopilotKickoffPrompt({
+      discussionRef: { environmentId: ENV_LOCAL, runId: "run-p2-2-embedded" },
+      discussionTitle: "Embedded budget",
+      originalQuestion: "Build the feature completely.",
+      planSummaryMarkdown: "Q".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS),
+      pauseRule,
+    });
+    const embeddedAssembled = assembleDiscussionImplementationPrompt({
+      baseText: embeddedKickoff.text,
+      stageReview: { stage: "Stage 1" },
+      autopilot: { allowAutonomousMilestones: true, pauseRule },
+      trailingReference: embeddedKickoff.trailingReference,
+    });
+    expect(embeddedAssembled.length).toBeLessThanOrEqual(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+    expect(embeddedAssembled).toContain(embeddedKickoff.trailingReference);
+    expect(embeddedAssembled.split(embeddedKickoff.trailingReference).length - 1).toBe(1);
+    expect(embeddedAssembled.match(/<trusted_user_pause_rule>/g)?.length).toBe(1);
 
     const smallKickoff = formatAutopilotKickoffPrompt({
       discussionRef: { environmentId: ENV_LOCAL, runId: "run-p2-2-small" },
@@ -1741,15 +1875,19 @@ describe("P2-2 final prompt budgeting and single pauseRule injection", () => {
       originalQuestion: "Build feature Y.",
       planSummaryMarkdown: "Short plan.",
       pauseRule,
+      includeTrailingReference: false,
     });
     const smallAssembled = assembleDiscussionImplementationPrompt({
       baseText: smallKickoff.text,
       stageReview: { stage: "Stage 1" },
       autopilot: { allowAutonomousMilestones: true, pauseRule },
+      trailingReference: smallKickoff.trailingReference,
     });
     expect(smallAssembled.length).toBeLessThanOrEqual(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
     expect(smallAssembled.match(/<trusted_user_pause_rule>/g)?.length).toBe(1);
     expect(smallAssembled).toContain("t3_submit_output");
+    expect(smallAssembled).toContain(smallKickoff.trailingReference);
+    expect(smallAssembled.split(smallKickoff.trailingReference).length - 1).toBe(1);
   });
 });
 
@@ -2015,5 +2153,208 @@ it.effect(
       if (Result.isFailure(settled)) {
         expect(settled.failure.reason).toContain("settled by the user");
       }
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "R2 P2-2 fresh launchDiscussionImplementation preserves trailingReference, stage note, and single pauseRule on 120k kickoff",
+  () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("proj-1");
+      const modelSelection = { instanceId: PROVIDER_A, model: "gpt-5.4" } as const;
+      const pauseRule = "Ask me before touching billing";
+      const kickoff = formatAutopilotKickoffPrompt({
+        discussionRef: { environmentId: ENV_LOCAL, runId: "run-ap-fresh" },
+        discussionTitle: "Fresh 120k kickoff",
+        originalQuestion: "Deliver the full feature end-to-end.",
+        planSummaryMarkdown: "Z".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS),
+        pauseRule,
+        includeTrailingReference: false,
+      });
+      const launchedTexts: string[] = [];
+
+      const mockThreads = Layer.succeed(ThreadManagement.ThreadManagementService, {
+        getThreadShell: () => Effect.succeed(null),
+      } as never);
+      const mockLaunches = Layer.succeed(ThreadLaunch.ThreadLaunchService, {
+        checkWorktreeBase: () => Effect.void,
+        launch: (input: {
+          readonly threadId: ThreadId;
+          readonly initialMessage?: { readonly messageId: MessageId; readonly text: string };
+        }) => {
+          if (input.initialMessage) launchedTexts.push(input.initialMessage.text);
+          return Effect.succeed({
+            threadId: input.threadId,
+            projection: {
+              thread: { id: input.threadId },
+              runs: [
+                {
+                  id: RunId.make("run:fresh:1"),
+                  userMessageId: input.initialMessage?.messageId,
+                  contextHandoffId: null,
+                },
+              ],
+              messages: [],
+              contextTransfers: [],
+              contextHandoffs: [],
+            },
+          } as never);
+        },
+      } as never);
+      const mockProjects = Layer.succeed(ProjectService.ProjectService, {
+        getById: () => Effect.succeedSome({ id: projectId, workspaceRoot: "/repo" } as never),
+      } as never);
+
+      yield* launchDiscussionImplementation({
+        input: {
+          idempotencyKey: "fresh-120k-kickoff",
+          runId: "run-ap-fresh",
+          turn: 1,
+          titleSeed: "Fresh 120k kickoff",
+          text: kickoff.text,
+          context: kickoff.context,
+          modelSelection,
+          runtimeMode: "full-access",
+          workspace: "worktree",
+          stageReview: { stage: "Stage 1" },
+        },
+        discussion: {
+          project: projectId,
+          baseRef: "a".repeat(40),
+          question: "Deliver the full feature end-to-end.",
+          mode: "chat",
+          participants: fourMembers.slice(0, 2),
+        },
+        discussionTitle: "Fresh 120k kickoff",
+        steps: [],
+        automatedOrigin: true,
+        autopilot: { allowAutonomousMilestones: true, pauseRule },
+        trailingReference: kickoff.trailingReference,
+        linkImplementation: () => Effect.void,
+      }).pipe(
+        Effect.provide(Layer.mergeAll(mockThreads, mockLaunches, mockProjects, NodeCrypto.layer)),
+      );
+
+      expect(launchedTexts).toHaveLength(1);
+      const sent = launchedTexts[0]!;
+      expect(sent.length).toBeLessThanOrEqual(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
+      expect(sent).toContain("t3_submit_output");
+      expect(sent).toContain(kickoff.trailingReference);
+      expect(sent.split(kickoff.trailingReference).length - 1).toBe(1);
+      expect(sent.match(/<trusted_user_pause_rule>/g)?.length).toBe(1);
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "R2 P1-7 stamps evaluatedPauseRule: null at summary start even if pauseRule changes mid-flight",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, take, end, callerAuth } = yield* makeDiscussionTestRuntime();
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const { runId } = yield* workflows.start(
+          DISCUSSION_WORKFLOW,
+          {
+            project: "proj-1",
+            baseRef: "e".repeat(40),
+            question: "Design feature Z",
+            mode: "chat",
+            participants: fourMembers.slice(0, 2),
+            chat: {
+              visibility: "public",
+              recipients: [0, 1],
+              automatic: false,
+              quotes: [],
+            },
+          },
+          { idempotencyKey: "evaluated-pause-rule-null" },
+        );
+        for (const item of yield* take(2)) {
+          yield* end(item, `initial ${item.origin.step}`);
+        }
+        yield* workflows.waitFor(runId, (row) => row.detail === "message-1");
+        yield* workflows.updateDiscussion(
+          {
+            runId,
+            turn: 0,
+            action: {
+              _tag: "startAutopilot",
+              idempotencyKey: "ap-null-rule-1",
+              implementer: {
+                member: 0,
+                workspace: "worktree",
+                runtimeMode: "full-access",
+                inheritMemberMemory: false,
+                followUps: 0,
+              },
+            },
+          },
+          callerAuth,
+        );
+        const turn0PlanSummary = yield* Queue.take(starts);
+        assert.equal(turn0PlanSummary.origin.step, "summary-0");
+        yield* end(
+          turn0PlanSummary,
+          [
+            "Need one more round.",
+            "",
+            "```plan-verdict",
+            JSON.stringify({
+              decision: "continue",
+              reason: "Confirm edge cases.",
+              openPoints: ["Confirm edge cases"],
+            }),
+            "```",
+          ].join("\n"),
+        );
+        for (const item of yield* take(2)) {
+          assert.isTrue(item.origin.step.startsWith("reply-1-"));
+          yield* end(item, `reply ${item.origin.step}`);
+        }
+        const summaryStart = yield* Queue.take(starts);
+        assert.equal(summaryStart.origin.step, "summary-1");
+        // Mutating pauseRule after summarization started must NOT retroactively change evaluatedPauseRule.
+        yield* workflows.updateDiscussion(
+          {
+            runId,
+            turn: 0,
+            action: {
+              _tag: "updateAutopilotRule",
+              pauseRule: "Ask before touching billing",
+            },
+          },
+          callerAuth,
+        );
+        yield* end(
+          summaryStart,
+          [
+            "Needs confirmation.",
+            "",
+            "```plan-verdict",
+            JSON.stringify({
+              decision: "needs_human",
+              reason: "Waiting on product choice.",
+              openPoints: [],
+            }),
+            "```",
+          ].join("\n"),
+        );
+        yield* workflows.waitFor(runId, (row) => row.detail === "message-2");
+        const detail = yield* workflows.get(runId);
+        const summaryStep = detail.steps.find((step) => step.name === "summary-1");
+        expect(summaryStep?.result).toMatchObject({
+          evaluatedPauseRule: null,
+          planVerdict: {
+            decision: "needs_human",
+            reason: "Waiting on product choice.",
+            openPoints: [],
+          },
+        });
+        yield* workflows.cancel(runId);
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("10 seconds"))),
+      );
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
