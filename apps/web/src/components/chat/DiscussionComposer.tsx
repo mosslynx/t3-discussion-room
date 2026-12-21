@@ -30,7 +30,7 @@ import {
   deriveDiscussionStageReviewDisplay,
   formatDiscussionStageReviewStage,
   isDiscussionAutopilotActive,
-  resolveDiscussionAutopilot,
+  resolveDiscussionAutopilotWithSeq,
   resolveDiscussionStageReviewRearmPlan,
   resolveDiscussionStageReviewRerunPlan,
   resolveStageReviewReplyProgress,
@@ -1522,8 +1522,10 @@ export function DiscussionComposer({
     openImplementFromTitleMenuStable,
     run,
   ]);
-  const autopilotRecord =
-    supportsDiscussionAutopilot && data ? resolveDiscussionAutopilot(data.steps) : null;
+  const autopilotState =
+    supportsDiscussionAutopilot && data ? resolveDiscussionAutopilotWithSeq(data.steps) : null;
+  const autopilotRecord = autopilotState?.record ?? null;
+  const autopilotSeq = autopilotState?.seq ?? null;
   const autopilotDisplay = deriveDiscussionAutopilotDisplay(autopilotRecord, m);
   const canMutateAutopilot =
     supportsDiscussionAutopilot &&
@@ -1563,6 +1565,8 @@ export function DiscussionComposer({
     const outcome = await resumeDiscussionAutopilot({
       environmentId,
       runId: run.runId,
+      expectedAutopilotId: autopilotRecord?.autopilotId,
+      expectedPausedSeq: autopilotSeq ?? undefined,
       onUpdated: refresh,
     });
     setMutatingAutopilot(false);
@@ -2920,6 +2924,7 @@ export function DiscussionComposer({
           options={options}
           pickerOptions={pickerOptions}
           autopilotRecord={autopilotRecord}
+          autopilotSeq={autopilotSeq}
           initialRuntimeMode={compatibleRuntimeMode}
           onOpenProviderSetup={onOpenProviderSetup}
           onUpdated={refresh}

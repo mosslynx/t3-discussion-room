@@ -1553,6 +1553,8 @@ export async function resumeDiscussionAutopilot(input: {
   readonly runId: string;
   readonly idempotencyKey?: string | undefined;
   readonly pauseRule?: string | null | undefined;
+  readonly expectedAutopilotId?: string | undefined;
+  readonly expectedPausedSeq?: number | undefined;
   readonly onUpdated?: (() => void) | undefined;
   readonly reportToast?: boolean | undefined;
 }): Promise<DiscussionAutopilotCommandResult> {
@@ -1588,6 +1590,12 @@ export async function resumeDiscussionAutopilot(input: {
           _tag: "resumeAutopilot",
           idempotencyKey: input.idempotencyKey ?? randomUUID(),
           ...(normalizedRule !== undefined ? { pauseRule: normalizedRule } : {}),
+          ...(input.expectedAutopilotId !== undefined
+            ? { expectedAutopilotId: input.expectedAutopilotId }
+            : {}),
+          ...(input.expectedPausedSeq !== undefined
+            ? { expectedPausedSeq: input.expectedPausedSeq }
+            : {}),
         },
       },
     },

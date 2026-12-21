@@ -5,7 +5,7 @@ import {
   clampDiscussionFollowUps,
   deriveDiscussionAutopilotDisplay,
   deriveDiscussionStageReviewDisplay,
-  resolveDiscussionAutopilot,
+  resolveDiscussionAutopilotWithSeq,
   stageReviewNeedsOverride,
   stageReviewAcceptance,
   discussionBranchSummaries,
@@ -1500,8 +1500,10 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     serverConfig?.environment.capabilities.discussionStageReviewRerun === true;
   const supportsDiscussionAutopilot =
     serverConfig?.environment.capabilities.discussionAutopilot === true;
-  const autopilotRecord =
-    supportsDiscussionAutopilot && data ? resolveDiscussionAutopilot(data.steps) : null;
+  const autopilotState =
+    supportsDiscussionAutopilot && data ? resolveDiscussionAutopilotWithSeq(data.steps) : null;
+  const autopilotRecord = autopilotState?.record ?? null;
+  const autopilotSeq = autopilotState?.seq ?? null;
   const autopilotDisplay = deriveDiscussionAutopilotDisplay(autopilotRecord, m);
   const canMutateAutopilot = Boolean(
     supportsDiscussionAutopilot &&
@@ -2894,7 +2896,10 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       ? await resumeDiscussionAutopilot({
           environmentId,
           runId: run.runId,
+          idempotencyKey: autopilotDraft.idempotencyKey,
           pauseRule: trimmed ? trimmed : null,
+          expectedAutopilotId: autopilotRecord?.autopilotId,
+          expectedPausedSeq: autopilotSeq ?? undefined,
           resolve: m,
         })
       : await updateDiscussionAutopilotRule({
@@ -2935,6 +2940,8 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     const result = await resumeDiscussionAutopilot({
       environmentId,
       runId: run.runId,
+      expectedAutopilotId: autopilotRecord?.autopilotId,
+      expectedPausedSeq: autopilotSeq ?? undefined,
       resolve: m,
     });
     setMutatingAutopilot(false);

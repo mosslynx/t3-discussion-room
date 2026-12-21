@@ -1,5 +1,6 @@
 import {
   canUseDiscussionSwarmToggle,
+  resolveDiscussionAutopilotWithSeq,
   resolveDiscussionMemberMemoryEligibility,
 } from "@t3tools/client-runtime/discussion";
 import {
@@ -86,6 +87,7 @@ export interface DiscussionAutopilotDialogProps {
   readonly options: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>;
   readonly pickerOptions: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>;
   readonly autopilotRecord: DiscussionAutopilotRecord | null;
+  readonly autopilotSeq?: number | null | undefined;
   readonly initialRuntimeMode: RuntimeMode;
   readonly onOpenProviderSetup?: ((instanceId: ProviderInstanceId) => void) | undefined;
   readonly onUpdated?: (() => void) | undefined;
@@ -112,6 +114,8 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
   const environment = useEnvironment(props.environmentId);
   const managedPolicy = useManagedPolicy(props.environmentId);
   const existing = props.autopilotRecord;
+  const resolvedAutopilotSeq =
+    props.autopilotSeq ?? resolveDiscussionAutopilotWithSeq(props.steps)?.seq ?? null;
   const isEditingLiveRule =
     existing !== null &&
     (existing.status === "running" ||
@@ -299,11 +303,18 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
     setSubmitting(true);
     setError(null);
     const trimmed = pauseRule.trim();
+    const resumeIdempotencyKey = andResume ? (pendingIdempotencyKey ?? randomUUID()) : undefined;
+    if (andResume && resumeIdempotencyKey !== undefined && pendingIdempotencyKey === null) {
+      setPendingIdempotencyKey(resumeIdempotencyKey);
+    }
     const outcome = andResume
       ? await resumeDiscussionAutopilot({
           environmentId: props.environmentId,
           runId: props.runId,
+          idempotencyKey: resumeIdempotencyKey,
           pauseRule: trimmed ? trimmed : null,
+          expectedAutopilotId: existing?.autopilotId,
+          expectedPausedSeq: resolvedAutopilotSeq ?? undefined,
           onUpdated: props.onUpdated,
           reportToast: false,
         })
@@ -318,6 +329,7 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
       if (!outcome.cancelled && outcome.error) setError(outcome.error);
       return;
     }
+    setPendingIdempotencyKey(null);
     props.onClose();
   };
 

@@ -14,6 +14,7 @@ import {
   resolveDiscussionMemberMemoryEligibility,
   resolveDiscussionPublicTitle,
   resolveDiscussionStageReviewForThread,
+  resolveDiscussionAutopilotWithSeq,
   resolveStageReviewActiveStepThreadRefs,
   type DiscussionImplementationThreadShell,
   type DiscussionStageReviewRecord,
@@ -33,6 +34,7 @@ import {
   DISCUSSION_ARCHIVED_TAG,
   DISCUSSION_PASS,
   DISCUSSION_WORKFLOW,
+  discussionAutopilotStep,
   discussionImplStep,
   discussionMessageStep,
   discussionReplyStep,
@@ -4432,10 +4434,60 @@ describe("discussion member memory inheritance UI & dispatch", () => {
       );
       expect(waitingDisplayZh?.tone).toBe("warning");
       expect(waitingDisplayZh?.title).toBe("自动驾驶 · 等待你处理");
+      expect(waitingDisplayZh?.description).toBe("需要你的审批或回复后，自动驾驶才能继续。");
       expect(waitingDisplayZh?.badge).toBe("等待中");
       expect(waitingDisplayZh?.canPause).toBe(true);
       expect(waitingDisplayZh?.canStop).toBe(true);
       expect(waitingDisplayZh?.canResume).toBe(false);
+
+      const waitingCustomDisplayZh = deriveDiscussionAutopilotDisplay(
+        {
+          autopilotId: "autopilot:wait-1",
+          status: "waiting_on_user",
+          phase: "implementing",
+          implementer: {
+            member: 0,
+            workspace: "worktree",
+            runtimeMode: "approval-required",
+            inheritMemberMemory: true,
+            followUps: 2,
+          },
+          pauseReason: "Custom approval prompt from thread",
+          stageCount: 1,
+          revisionCount: 0,
+          discussionRoundCount: 1,
+          createdAt: "2026-06-01T10:00:00.000Z",
+          updatedAt: "2026-06-01T10:05:00.000Z",
+        },
+        zhResolver,
+      );
+      expect(waitingCustomDisplayZh?.description).toBe("Custom approval prompt from thread");
+
+      const resolvedWithSeq = resolveDiscussionAutopilotWithSeq([
+        {
+          name: discussionAutopilotStep(4),
+          status: "completed",
+          result: {
+            autopilotId: "autopilot:paused-seq",
+            status: "paused",
+            phase: "implementing",
+            implementer: {
+              member: 0,
+              workspace: "worktree",
+              runtimeMode: "full-access",
+              inheritMemberMemory: true,
+              followUps: 2,
+            },
+            stageCount: 1,
+            revisionCount: 0,
+            discussionRoundCount: 1,
+            createdAt: "2026-06-01T10:00:00.000Z",
+            updatedAt: "2026-06-01T10:05:00.000Z",
+          },
+        },
+      ]);
+      expect(resolvedWithSeq?.seq).toBe(4);
+      expect(resolvedWithSeq?.record.autopilotId).toBe("autopilot:paused-seq");
     } finally {
       initializeGT({ defaultLocale: "en" });
     }

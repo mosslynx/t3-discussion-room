@@ -13,6 +13,7 @@ import {
   ProviderInstanceId,
   RunId,
   ThreadId,
+  discussionAutopilotStep,
   discussionDeliveryStep,
   discussionStageReviewStep,
   type DiscussionAutopilotRecord,
@@ -4547,6 +4548,67 @@ it("DiscussionAutopilotStatusBar renders live status, evidence, delivery summary
     expect(onStop).toHaveBeenCalledTimes(1);
   }
 
+  // 2c. P2-1 waiting_on_user in non-English locale: default localized copy when pauseReason is omitted, verbatim when set.
+  {
+    const waitingDefaultRecord: DiscussionAutopilotRecord = {
+      autopilotId: "autopilot:1",
+      status: "waiting_on_user",
+      phase: "implementing",
+      implementer: baseImplementer,
+      activeThreadId: ThreadId.make("impl-auto-wait-zh"),
+      stageCount: 1,
+      revisionCount: 0,
+      discussionRoundCount: 1,
+      createdAt: "2026-06-01T10:00:00.000Z",
+      updatedAt: "2026-06-01T10:06:00.000Z",
+    };
+
+    await using _screen = await render(
+      <DiscussionAutopilotStatusBar
+        record={waitingDefaultRecord}
+        canMutate={false}
+        canStopActive={false}
+        mutating={false}
+        onOpenThread={vi.fn()}
+      />,
+      { locale: "zh" },
+    );
+
+    await expect.element(page.getByText("自动驾驶 · 等待你处理")).toBeVisible();
+    await expect.element(page.getByText("等待中")).toBeVisible();
+    await expect.element(page.getByText("需要你的审批或回复后，自动驾驶才能继续。")).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "打开会话" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "暂停" })).not.toBeInTheDocument();
+  }
+
+  {
+    const waitingCustomRecord: DiscussionAutopilotRecord = {
+      autopilotId: "autopilot:1",
+      status: "waiting_on_user",
+      phase: "implementing",
+      implementer: baseImplementer,
+      pauseReason: "Custom pending approval reason",
+      stageCount: 1,
+      revisionCount: 0,
+      discussionRoundCount: 1,
+      createdAt: "2026-06-01T10:00:00.000Z",
+      updatedAt: "2026-06-01T10:06:00.000Z",
+    };
+
+    await using _screen = await render(
+      <DiscussionAutopilotStatusBar
+        record={waitingCustomRecord}
+        canMutate={false}
+        canStopActive={false}
+        mutating={false}
+      />,
+      { locale: "zh" },
+    );
+
+    await expect.element(page.getByText("自动驾驶 · 等待你处理")).toBeVisible();
+    await expect.element(page.getByText("Custom pending approval reason")).toBeVisible();
+  }
+
   // 3. Delivered state + Guest read-only gating: shows deliverySummary, hides all mutation buttons for guests.
   {
     const deliveredRecord: DiscussionAutopilotRecord = {
@@ -4581,6 +4643,12 @@ it("DiscussionAutopilotStatusBar renders live status, evidence, delivery summary
 });
 
 it("DiscussionAutopilotDialog configures start options with approval-required warning and live pauseRule editing", async () => {
+  using stack = new DisposableStack();
+  const style = document.createElement("style");
+  style.textContent = appCss;
+  document.head.append(style);
+  stack.defer(() => style.remove());
+
   const autopilotPresentationAtom = Atom.make({
     entry: {
       id: environmentId,
@@ -4670,8 +4738,22 @@ it("DiscussionAutopilotDialog configures start options with approval-required wa
     await expect.element(page.getByRole("button", { name: "Start Autopilot" })).toBeVisible();
   }
 
-  // 2. Live Edit Rule mode on a paused autopilot: pre-fills pauseRule and exposes Update rule + Save & resume.
+  // 2. Live Edit Rule mode on a paused autopilot: pre-fills pauseRule and Save & resume passes expectedAutopilotId + expectedPausedSeq.
   {
+    const sessionStateAtom = Atom.make(
+      AsyncResult.success({
+        authenticated: true,
+        sessionId: "sess-1",
+        scopes: [AuthOrchestrationOperateScope, AuthFilesystemReadScope],
+      } as never),
+    );
+    using _sessionSpy = vi
+      .spyOn(environmentSession, "sessionStateAtom")
+      .mockReturnValue(sessionStateAtom);
+    using updateDiscussionSpy = vi
+      .spyOn(serverEnvironment.updateDiscussion, "run")
+      .mockImplementation(() => Effect.void);
+
     const pausedRecord: DiscussionAutopilotRecord = {
       autopilotId: "autopilot:live",
       status: "paused",
@@ -4690,6 +4772,7 @@ it("DiscussionAutopilotDialog configures start options with approval-required wa
       createdAt: "2026-06-01T10:00:00.000Z",
       updatedAt: "2026-06-01T10:02:00.000Z",
     };
+    const pausedStep = completedStep(discussionAutopilotStep(4), null, pausedRecord);
 
     await using _screen = await render(
       <ToastProvider timeout={0}>
@@ -4699,7 +4782,7 @@ it("DiscussionAutopilotDialog configures start options with approval-required wa
             gitCwd="/repo"
             runId="run-autopilot-edit"
             discussionInput={discussion}
-            steps={[]}
+            steps={[pausedStep]}
             members={discussion.participants}
             activeMemberIndices={[0, 1]}
             selections={[
@@ -4711,6 +4794,7 @@ it("DiscussionAutopilotDialog configures start options with approval-required wa
             options={options}
             pickerOptions={options}
             autopilotRecord={pausedRecord}
+            autopilotSeq={4}
             initialRuntimeMode="full-access"
             onClose={vi.fn()}
           />
@@ -4724,7 +4808,17 @@ it("DiscussionAutopilotDialog configures start options with approval-required wa
       .element(page.getByLabelText("Pause and ask me when…"))
       .toHaveValue("Ask before deleting files");
     await expect.element(page.getByRole("button", { name: "Update rule" })).toBeVisible();
-    await expect.element(page.getByRole("button", { name: "Save & resume" })).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Save & resume" }));
+    await expect.poll(() => updateDiscussionSpy.mock.calls.length).toBe(1);
+    expect(updateDiscussionSpy.mock.calls[0]?.[1]?.input).toMatchObject({
+      runId: "run-autopilot-edit",
+      action: {
+        _tag: "resumeAutopilot",
+        pauseRule: "Ask before deleting files",
+        expectedAutopilotId: "autopilot:live",
+        expectedPausedSeq: 4,
+      },
+    });
   }
 });
 

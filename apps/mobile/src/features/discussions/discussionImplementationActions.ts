@@ -663,6 +663,8 @@ export async function resumeDiscussionAutopilot(input: {
   readonly runId: string;
   readonly idempotencyKey?: string | undefined;
   readonly pauseRule?: string | null | undefined;
+  readonly expectedAutopilotId?: string | undefined;
+  readonly expectedPausedSeq?: number | undefined;
   readonly resolve: M;
 }): Promise<
   | { readonly ok: true }
@@ -693,6 +695,12 @@ export async function resumeDiscussionAutopilot(input: {
           _tag: "resumeAutopilot",
           idempotencyKey: input.idempotencyKey ?? uuidv4(),
           ...(normalizedRule !== undefined ? { pauseRule: normalizedRule } : {}),
+          ...(input.expectedAutopilotId !== undefined
+            ? { expectedAutopilotId: input.expectedAutopilotId }
+            : {}),
+          ...(input.expectedPausedSeq !== undefined
+            ? { expectedPausedSeq: input.expectedPausedSeq }
+            : {}),
         },
       },
     },
