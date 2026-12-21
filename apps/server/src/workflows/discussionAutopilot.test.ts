@@ -165,17 +165,24 @@ describe("decideAutopilot", () => {
     });
 
     expect(
-      decideAutopilot(deepRoundRecord, {
-        phase: "discussing",
-        turn: 13,
-        planVerdict: {
-          decision: "needs_human",
-          reason: "Pause rule matched: requires production API credentials.",
-          openPoints: [],
-          pauseTriggered: true,
-          pauseEvidence: "Pause before touching production credentials",
+      decideAutopilot(
+        makeAutopilotRecord({
+          phase: "discussing",
+          discussionRoundCount: 12,
+          pauseRule: "Pause before touching production credentials",
+        }),
+        {
+          phase: "discussing",
+          turn: 13,
+          planVerdict: {
+            decision: "needs_human",
+            reason: "Pause rule matched: requires production API credentials.",
+            openPoints: [],
+            pauseTriggered: true,
+            pauseEvidence: "Pause before touching production credentials",
+          },
         },
-      }),
+      ),
     ).toEqual({
       _tag: "pause",
       reason: "Pause rule matched: requires production API credentials.",
@@ -338,8 +345,11 @@ describe("decideAutopilot", () => {
     ).toMatchObject({ _tag: "advance" });
   });
 
-  it("pauses immediately on pauseTriggered (verdict or report), blocked report, stale thread, or non-running record", () => {
-    const record = makeAutopilotRecord({ phase: "implementing" });
+  it("pauses immediately on pauseTriggered (verdict or report) when a pauseRule is configured, blocked report, stale thread, or non-running record", () => {
+    const record = makeAutopilotRecord({
+      phase: "implementing",
+      pauseRule: "Ask before changing database schema or using prod secrets",
+    });
 
     expect(
       decideAutopilot(record, {
@@ -392,6 +402,134 @@ describe("decideAutopilot", () => {
       reason: "Manual pause",
       pauseTriggered: false,
     });
+  });
+
+  it("ignores stray pauseTriggered when user left pauseRule blank while still pausing on needs_human", () => {
+    const noRuleDiscussing = makeAutopilotRecord({ phase: "discussing" });
+    const noRuleImplementing = makeAutopilotRecord({ phase: "implementing" });
+
+    // Stray pauseTriggered alongside ready/pass MUST NOT pause when pauseRule is blank
+    expect(
+      decideAutopilot(noRuleDiscussing, {
+        phase: "discussing",
+        turn: 1,
+        planVerdict: {
+          decision: "ready",
+          reason: "Plan is ready.",
+          openPoints: [],
+          pauseTriggered: true,
+          pauseEvidence: "Hallucinated rule",
+        },
+      }),
+    ).toEqual({
+      _tag: "launch_implementation",
+      reason: "Plan is ready.",
+      openPoints: [],
+    });
+
+    expect(
+      decideAutopilot(noRuleDiscussing, {
+        phase: "discussing",
+        turn: 1,
+        planVerdict: {
+          decision: "needs_human",
+          reason: "Need external OAuth credentials.",
+          openPoints: [],
+          pauseTriggered: true,
+          pauseEvidence: "Hallucinated rule",
+        },
+      }),
+    ).toEqual({
+      _tag: "pause",
+      reason: "Need external OAuth credentials.",
+      pauseTriggered: false,
+    });
+
+    expect(
+      decideAutopilot(noRuleImplementing, {
+        phase: "implementing",
+        report: { ...baseReport, goalCompleted: true, pauseTriggered: true },
+        verdict: { ...passVerdict, goalCompleted: true, pauseTriggered: true },
+        singleSelfReview: false,
+        validIndependentReviewCount: 2,
+        isFinalAudit: true,
+      }),
+    ).toMatchObject({ _tag: "deliver" });
+
+    expect(
+      decideAutopilot(noRuleImplementing, {
+        phase: "implementing",
+        report: baseReport,
+        verdict: {
+          decision: "needs_human",
+          reason: "Need product choice.",
+          blockers: [],
+          pauseTriggered: true,
+          pauseEvidence: "Hallucinated rule",
+        },
+        singleSelfReview: false,
+        validIndependentReviewCount: 2,
+        isFinalAudit: false,
+      }),
+    ).toEqual({
+      _tag: "pause",
+      reason: "Need product choice.",
+      pauseTriggered: false,
+    });
+
+    // evaluateStageReviewVerdict with hasPauseRule: false also ignores stray pauseTriggered
+    expect(
+      evaluateStageReviewVerdict({
+        report: { ...baseReport, pauseTriggered: true },
+        verdict: { ...passVerdict, pauseTriggered: true },
+        singleSelfReview: false,
+        autoRevisionCount: 0,
+        maxAutoRevisions: 3,
+        stale: false,
+        autopilotMode: true,
+        hasPauseRule: false,
+      }),
+    ).toEqual({ outcome: "await_human" });
+
+    expect(
+      evaluateStageReviewVerdict({
+        report: baseReport,
+        verdict: {
+          decision: "needs_human",
+          reason: "Need external key.",
+          blockers: [],
+          pauseTriggered: true,
+        },
+        singleSelfReview: false,
+        autoRevisionCount: 0,
+        maxAutoRevisions: 3,
+        stale: false,
+        autopilotMode: true,
+        hasPauseRule: false,
+      }),
+    ).toEqual({ outcome: "await_human", autoStopReason: "needs_human" });
+
+    // Summary prompts omit pauseTriggered / pauseEvidence when no pauseRule is active
+    const planPromptNoRule = buildDiscussionSummaryPrompt({
+      question: "Converge",
+      replies: [{ author: "Codex", pass: 0, text: "Ready." }],
+      planVerdict: { hostLanguageSample: "Build X" },
+    });
+    expect(planPromptNoRule).not.toContain("pauseTriggered");
+    expect(planPromptNoRule).not.toContain("pauseEvidence");
+
+    const stagePromptNoRule = buildDiscussionSummaryPrompt({
+      question: "Review",
+      replies: [{ author: "Claude", pass: 0, text: "Looks good." }],
+      stageVerdict: {
+        hostLanguageSample: "Build X",
+        requiresVerdict: true,
+        autopilotMode: true,
+        isFinalAudit: true,
+      },
+    });
+    expect(stagePromptNoRule).not.toContain("pauseTriggered");
+    expect(stagePromptNoRule).not.toContain("pauseEvidence");
   });
 });
 

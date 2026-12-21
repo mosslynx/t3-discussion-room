@@ -53,9 +53,8 @@ import {
   verifyDiscussionReviewMemberSync,
 } from "./discussionImplementation.ts";
 import {
-  FINAL_AUDIT_VERDICT_FORMAT_REPAIR_PROMPT,
-  PLAN_VERDICT_FORMAT_REPAIR_PROMPT,
-  STAGE_VERDICT_FORMAT_REPAIR_PROMPT,
+  formatPlanVerdictRepairPrompt,
+  formatStageVerdictRepairPrompt,
   parsePlanVerdictSummaryResult,
 } from "./discussionAutopilot.ts";
 import {
@@ -1599,6 +1598,7 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
             stageVerdictContext,
             planVerdictContext,
           );
+          const hasPauseRule = Boolean(autopilotPauseRule);
           const summaryRepair =
             requiresStageVerdict && isAutopilotTurn
               ? {
@@ -1607,9 +1607,7 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
                     parsed !== null &&
                     "stageVerdict" in parsed &&
                     parsed.stageVerdict !== undefined,
-                  prompt: isFinalAuditTurn
-                    ? FINAL_AUDIT_VERDICT_FORMAT_REPAIR_PROMPT
-                    : STAGE_VERDICT_FORMAT_REPAIR_PROMPT,
+                  prompt: formatStageVerdictRepairPrompt(isFinalAuditTurn, hasPauseRule),
                   maxRetries: 1,
                 }
               : requiresPlanVerdict
@@ -1619,7 +1617,7 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
                       parsed !== null &&
                       "planVerdict" in parsed &&
                       parsed.planVerdict !== undefined,
-                    prompt: PLAN_VERDICT_FORMAT_REPAIR_PROMPT,
+                    prompt: formatPlanVerdictRepairPrompt(hasPauseRule),
                     maxRetries: 1,
                   }
                 : undefined;

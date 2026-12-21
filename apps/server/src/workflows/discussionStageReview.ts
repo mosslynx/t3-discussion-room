@@ -154,9 +154,14 @@ export function evaluateStageReviewVerdict(input: {
   readonly stale: boolean;
   readonly autopilotMode?: boolean | undefined;
   readonly isFinalAudit?: boolean | undefined;
+  readonly hasPauseRule?: boolean | undefined;
 }): StageReviewVerdictEvaluation {
   if (input.autopilotMode === true) {
-    if (input.verdict?.pauseTriggered === true || input.report?.pauseTriggered === true) {
+    const hasPauseRule = input.hasPauseRule !== false;
+    if (
+      hasPauseRule &&
+      (input.verdict?.pauseTriggered === true || input.report?.pauseTriggered === true)
+    ) {
       return { outcome: "await_human", autoStopReason: "pause_rule_triggered" };
     }
     if (input.report?.status === "blocked") {

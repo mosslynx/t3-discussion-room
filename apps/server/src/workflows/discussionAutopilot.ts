@@ -32,23 +32,37 @@ const MAX_PLAN_VERDICT_OPEN_POINT_CHARS = 400;
 const MAX_PLAN_VERDICT_PAUSE_EVIDENCE_CHARS = 600;
 const MAX_DELIVERY_SUMMARY_CHARS = 2_000;
 
-export const PLAN_VERDICT_FORMAT_REPAIR_PROMPT = [
-  "Your previous summary did not include a valid trailing ```plan-verdict JSON block.",
-  "Do not call tools or inspect files. Keep your Markdown summary concise and end with EXACTLY ONE fenced JSON block tagged ```plan-verdict (and no other verdict blocks) with this exact schema:",
-  '{"decision":"ready"|"continue"|"needs_human","reason":"1-2 sentence rationale","openPoints":["concise open point"],"pauseTriggered":false,"pauseEvidence":"optional quote when pauseTriggered is true"}',
-].join("\n");
+export function formatPlanVerdictRepairPrompt(hasPauseRule = false): string {
+  const schema = hasPauseRule
+    ? '{"decision":"ready"|"continue"|"needs_human","reason":"1-2 sentence rationale","openPoints":["concise open point"],"pauseTriggered":false,"pauseEvidence":"optional quote when pauseTriggered is true"}'
+    : '{"decision":"ready"|"continue"|"needs_human","reason":"1-2 sentence rationale","openPoints":["concise open point"]}';
+  return [
+    "Your previous summary did not include a valid trailing ```plan-verdict JSON block.",
+    "Do not call tools or inspect files. Keep your Markdown summary concise and end with EXACTLY ONE fenced JSON block tagged ```plan-verdict (and no other verdict blocks) with this exact schema:",
+    schema,
+  ].join("\n");
+}
 
-export const STAGE_VERDICT_FORMAT_REPAIR_PROMPT = [
-  "Your previous summary did not include a valid trailing ```stage-verdict JSON block.",
-  "Do not call tools or inspect files. Keep your Markdown summary concise and end with EXACTLY ONE fenced JSON block tagged ```stage-verdict (and no other verdict blocks) with this exact schema:",
-  '{"decision":"pass"|"revise"|"needs_human","reason":"1-2 sentence rationale","blockers":["concise blocker (empty if pass, 1+ if revise)"],"goalCompleted":false,"pauseTriggered":false,"pauseEvidence":"optional quote when pauseTriggered is true"}',
-].join("\n");
+export function formatStageVerdictRepairPrompt(
+  isFinalAudit: boolean,
+  hasPauseRule = false,
+): string {
+  const goalSchema = isFinalAudit ? "true|false" : "false";
+  const schema = hasPauseRule
+    ? `{"decision":"pass"|"revise"|"needs_human","reason":"1-2 sentence rationale","blockers":["concise blocker (empty if pass, 1+ if revise)"],"goalCompleted":${goalSchema},"pauseTriggered":false,"pauseEvidence":"optional quote when pauseTriggered is true"}`
+    : `{"decision":"pass"|"revise"|"needs_human","reason":"1-2 sentence rationale","blockers":["concise blocker (empty if pass, 1+ if revise)"],"goalCompleted":${goalSchema}}`;
+  return [
+    isFinalAudit
+      ? "Your previous final-audit summary did not include a valid trailing ```stage-verdict JSON block."
+      : "Your previous summary did not include a valid trailing ```stage-verdict JSON block.",
+    "Do not call tools or inspect files. Keep your Markdown summary concise and end with EXACTLY ONE fenced JSON block tagged ```stage-verdict (and no other verdict blocks) with this exact schema:",
+    schema,
+  ].join("\n");
+}
 
-export const FINAL_AUDIT_VERDICT_FORMAT_REPAIR_PROMPT = [
-  "Your previous final-audit summary did not include a valid trailing ```stage-verdict JSON block.",
-  "Do not call tools or inspect files. Keep your Markdown summary concise and end with EXACTLY ONE fenced JSON block tagged ```stage-verdict (and no other verdict blocks) with this exact schema:",
-  '{"decision":"pass"|"revise"|"needs_human","reason":"1-2 sentence rationale","blockers":["concise blocker (empty if pass, 1+ if revise)"],"goalCompleted":true|false,"pauseTriggered":false,"pauseEvidence":"optional quote when pauseTriggered is true"}',
-].join("\n");
+export const PLAN_VERDICT_FORMAT_REPAIR_PROMPT = formatPlanVerdictRepairPrompt(true);
+export const STAGE_VERDICT_FORMAT_REPAIR_PROMPT = formatStageVerdictRepairPrompt(false, true);
+export const FINAL_AUDIT_VERDICT_FORMAT_REPAIR_PROMPT = formatStageVerdictRepairPrompt(true, true);
 
 export type AutopilotObservation =
   | {
@@ -171,11 +185,13 @@ export function decideAutopilot(
   record: DiscussionAutopilotRecord,
   observation: AutopilotObservation,
 ): AutopilotDecision {
+  const hasPauseRule = Boolean(record.pauseRule?.trim());
+
   if (record.status !== "running") {
     return {
       _tag: "pause",
       reason: record.pauseReason ?? `Autopilot is ${record.status}.`,
-      pauseTriggered: record.pauseTriggered === true,
+      pauseTriggered: hasPauseRule && record.pauseTriggered === true,
       ...(record.pauseEvidence === undefined ? {} : { pauseEvidence: record.pauseEvidence }),
     };
   }
@@ -189,14 +205,15 @@ export function decideAutopilot(
         pauseTriggered: false,
       };
     }
-    if (planVerdict.pauseTriggered === true || planVerdict.decision === "needs_human") {
+    const ruleTriggered = hasPauseRule && planVerdict.pauseTriggered === true;
+    if (ruleTriggered || planVerdict.decision === "needs_human") {
       return {
         _tag: "pause",
         reason: planVerdict.reason,
-        pauseTriggered: planVerdict.pauseTriggered === true,
-        ...(planVerdict.pauseEvidence === undefined
-          ? {}
-          : { pauseEvidence: planVerdict.pauseEvidence }),
+        pauseTriggered: ruleTriggered,
+        ...(ruleTriggered && planVerdict.pauseEvidence !== undefined
+          ? { pauseEvidence: planVerdict.pauseEvidence }
+          : {}),
       };
     }
     if (planVerdict.decision === "ready") {
@@ -214,9 +231,10 @@ export function decideAutopilot(
   }
 
   if (
-    observation.verdict?.pauseTriggered === true ||
-    observation.report?.pauseTriggered === true ||
-    observation.stopReason === "pause_rule_triggered"
+    hasPauseRule &&
+    (observation.verdict?.pauseTriggered === true ||
+      observation.report?.pauseTriggered === true ||
+      observation.stopReason === "pause_rule_triggered")
   ) {
     const pauseEvidence =
       observation.verdict?.pauseEvidence ??
@@ -263,7 +281,9 @@ export function decideAutopilot(
       _tag: "pause",
       reason: verdict.reason,
       pauseTriggered: false,
-      ...(verdict.pauseEvidence === undefined ? {} : { pauseEvidence: verdict.pauseEvidence }),
+      ...(hasPauseRule && verdict.pauseEvidence !== undefined
+        ? { pauseEvidence: verdict.pauseEvidence }
+        : {}),
     };
   }
 
