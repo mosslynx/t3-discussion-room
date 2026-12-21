@@ -821,6 +821,36 @@ describe("discussion implementation & review workflow contracts", () => {
     expect(structuredFailure.actualChars).toBe(145_230);
     expect(structuredFailure.limitChars).toBe(118_000);
     expect(structuredFailure.maxInputChars).toBe(120_000);
+
+    const attachmentFailure = decodeDeliveryMemberRecord({
+      mode: "failed_pre_send",
+      reason: "You can attach up to 8 files per message or question response.",
+      reasonCode: "attachment_limit_exceeded",
+      attachmentCount: 10,
+      maxAttachments: 8,
+      totalImageBytes: 90 * 1024 * 1024,
+      maxTotalImageBytes: 80 * 1024 * 1024,
+      historyFileBytes: 60 * 1024 * 1024,
+      maxHistoryFileBytes: 50 * 1024 * 1024,
+    });
+    expect(attachmentFailure.attachmentCount).toBe(10);
+    expect(attachmentFailure.maxAttachments).toBe(8);
+    expect(attachmentFailure.totalImageBytes).toBe(90 * 1024 * 1024);
+    expect(attachmentFailure.maxTotalImageBytes).toBe(80 * 1024 * 1024);
+    expect(attachmentFailure.historyFileBytes).toBe(60 * 1024 * 1024);
+    expect(attachmentFailure.maxHistoryFileBytes).toBe(50 * 1024 * 1024);
+
+    const { verdict: _verdict, ...withoutVerdict } = highRevisionRecord;
+    const userApprovedReview = decodeStageReviewRecord({
+      ...withoutVerdict,
+      autoStopReason: "verdict_unavailable",
+      userApprovedContinuation: true,
+      userApprovedAt: "2026-12-21T10:06:00.000Z",
+    });
+    expect(userApprovedReview.verdict).toBeUndefined();
+    expect(userApprovedReview.userApprovedContinuation).toBe(true);
+    expect(userApprovedReview.userApprovedAt).toBe("2026-12-21T10:06:00.000Z");
+
     expect(
       Option.isNone(
         decodeDeliveryMemberRecordOption({

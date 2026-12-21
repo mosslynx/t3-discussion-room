@@ -7169,12 +7169,20 @@ export function deriveDiscussionAutopilotDisplay(
   };
 }
 
+const LEGACY_NO_CHAR_BUDGET_RE =
+  /^Attachments leave no character budget within the ([\d,]+)-character input limit and the message was not sent\.$/;
 const LEGACY_BUDGET_INPUT_LIMIT_RE =
   /^Current turn and attachments exceed the ([\d,]+)-character input limit \(([\d,]+) \/ ([\d,]+) available chars\) and were not sent\.$/;
+const LEGACY_BUDGET_CATCHUP_LIMIT_RE =
+  /^Budgeted catch-up exceeded the ([\d,]+)-character input limit\.$/;
 const LEGACY_EXPANSION_INPUT_LIMIT_RE =
   /^Input exceeds the ([\d,]+)-character limit \(([\d,]+) chars after expansion\) and was not sent\.$/;
 const LEGACY_HISTORY_ATTACHMENT_LIMIT_RE =
   /^Frozen discussion history exceeds the ([\d,]+) MiB file attachment limit\.$/;
+const LEGACY_MAX_ATTACHMENTS_RE =
+  /^You can attach up to ([\d,]+) files per message or question response\.$/;
+const LEGACY_MAX_IMAGE_BYTES_RE =
+  /^Images can total up to ([\d,]+) MiB per message or question response\. Use smaller images or send fewer at once\.$/;
 
 function parseFormattedNonNegativeInt(raw: string | undefined): number | null {
   if (!raw) return null;
@@ -7184,6 +7192,14 @@ function parseFormattedNonNegativeInt(raw: string | undefined): number | null {
 
 function formatGroupedInt(value: number): string {
   return value.toLocaleString("en-US");
+}
+
+function formatMiBInt(bytes: number): number {
+  return Math.max(1, Math.round(bytes / (1024 * 1024)));
+}
+
+function formatMiBDecimal(bytes: number): string {
+  return (bytes / (1024 * 1024)).toFixed(1);
 }
 
 export interface FormatDiscussionPreSendFailureInput {
@@ -7201,6 +7217,11 @@ export function formatDiscussionPreSendFailureReason(
       const maxInput = delivery.maxInputChars ?? delivery.limitChars;
       const limit = delivery.limitChars;
       const actual = delivery.actualChars ?? delivery.originalChars;
+      if (limit === 0 && maxInput !== undefined) {
+        return resolve(
+          msg`Attachments leave no character budget within the ${{ maxInput: formatGroupedInt(maxInput) }}-character input limit and the message was not sent.`,
+        );
+      }
       if (
         actual !== undefined &&
         limit !== undefined &&
@@ -7226,13 +7247,60 @@ export function formatDiscussionPreSendFailureReason(
     if (delivery.reasonCode === "context_limit_exceeded") {
       return resolve(msg("The selected context exceeds the discussion limit."));
     }
+    if (delivery.reasonCode === "attachment_limit_exceeded") {
+      if (delivery.maxAttachments !== undefined) {
+        if (delivery.attachmentCount !== undefined) {
+          return resolve(
+            msg`Too many attachments (${{ count: formatGroupedInt(delivery.attachmentCount) }} / ${{ max: formatGroupedInt(delivery.maxAttachments) }} max) and the message was not sent.`,
+          );
+        }
+        return resolve(
+          msg`You can attach up to ${{ max: formatGroupedInt(delivery.maxAttachments) }} files per message or question response.`,
+        );
+      }
+      if (delivery.maxTotalImageBytes !== undefined) {
+        const limitMiB = formatMiBInt(delivery.maxTotalImageBytes);
+        if (delivery.totalImageBytes !== undefined) {
+          return resolve(
+            msg`Images exceed the ${{ limitMiB: formatGroupedInt(limitMiB) }} MiB total limit (${{ actualMiB: formatMiBDecimal(delivery.totalImageBytes) }} MiB) and were not sent.`,
+          );
+        }
+        return resolve(
+          msg`Images can total up to ${{ limitMiB: formatGroupedInt(limitMiB) }} MiB per message or question response. Use smaller images or send fewer at once.`,
+        );
+      }
+      if (delivery.maxHistoryFileBytes !== undefined) {
+        const limitMiB = formatMiBInt(delivery.maxHistoryFileBytes);
+        return resolve(
+          msg`Frozen discussion history exceeds the ${{ limitMiB: formatGroupedInt(limitMiB) }} MiB file attachment limit.`,
+        );
+      }
+    }
   }
 
   const rawDetail =
     input.detail?.trim() ||
     (delivery?.mode === "failed_pre_send" ? delivery.reason?.trim() : undefined) ||
     "";
-  if (!rawDetail) return null;
+  if (!rawDetail) {
+    if (
+      delivery?.mode === "failed_pre_send" &&
+      delivery.reasonCode === "attachment_limit_exceeded"
+    ) {
+      return resolve(msg("Attachments exceed the discussion limit."));
+    }
+    return null;
+  }
+
+  const noBudgetMatch = LEGACY_NO_CHAR_BUDGET_RE.exec(rawDetail);
+  if (noBudgetMatch) {
+    const maxInput = parseFormattedNonNegativeInt(noBudgetMatch[1]);
+    if (maxInput !== null) {
+      return resolve(
+        msg`Attachments leave no character budget within the ${{ maxInput: formatGroupedInt(maxInput) }}-character input limit and the message was not sent.`,
+      );
+    }
+  }
 
   const budgetMatch = LEGACY_BUDGET_INPUT_LIMIT_RE.exec(rawDetail);
   if (budgetMatch) {
@@ -7242,6 +7310,16 @@ export function formatDiscussionPreSendFailureReason(
     if (maxInput !== null && actual !== null && limit !== null) {
       return resolve(
         msg`Current turn and attachments exceed the ${{ maxInput: formatGroupedInt(maxInput) }}-character input limit (${{ actual: formatGroupedInt(actual) }} / ${{ limit: formatGroupedInt(limit) }} available chars) and were not sent.`,
+      );
+    }
+  }
+
+  const catchupLimitMatch = LEGACY_BUDGET_CATCHUP_LIMIT_RE.exec(rawDetail);
+  if (catchupLimitMatch) {
+    const maxInput = parseFormattedNonNegativeInt(catchupLimitMatch[1]);
+    if (maxInput !== null) {
+      return resolve(
+        msg`Budgeted catch-up exceeded the ${{ maxInput: formatGroupedInt(maxInput) }}-character input limit.`,
       );
     }
   }
@@ -7263,6 +7341,26 @@ export function formatDiscussionPreSendFailureReason(
     if (limitMiB !== null) {
       return resolve(
         msg`Frozen discussion history exceeds the ${{ limitMiB: formatGroupedInt(limitMiB) }} MiB file attachment limit.`,
+      );
+    }
+  }
+
+  const maxAttachmentsMatch = LEGACY_MAX_ATTACHMENTS_RE.exec(rawDetail);
+  if (maxAttachmentsMatch) {
+    const max = parseFormattedNonNegativeInt(maxAttachmentsMatch[1]);
+    if (max !== null) {
+      return resolve(
+        msg`You can attach up to ${{ max: formatGroupedInt(max) }} files per message or question response.`,
+      );
+    }
+  }
+
+  const maxImageBytesMatch = LEGACY_MAX_IMAGE_BYTES_RE.exec(rawDetail);
+  if (maxImageBytesMatch) {
+    const limitMiB = parseFormattedNonNegativeInt(maxImageBytesMatch[1]);
+    if (limitMiB !== null) {
+      return resolve(
+        msg`Images can total up to ${{ limitMiB: formatGroupedInt(limitMiB) }} MiB per message or question response. Use smaller images or send fewer at once.`,
       );
     }
   }

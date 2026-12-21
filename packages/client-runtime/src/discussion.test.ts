@@ -2572,6 +2572,22 @@ describe("client-runtime discussion logic", () => {
       canPause: true,
       canResume: false,
       canStop: true,
+      canEditRule: true,
+    });
+    expect(
+      deriveDiscussionAutopilotDisplay({
+        ...baseRecord,
+        status: "waiting_on_user",
+      }),
+    ).toMatchObject({
+      tone: "warning",
+      title: "Autopilot · Waiting on you",
+      description: "An approval or user response is needed before Autopilot can continue.",
+      badge: "Waiting",
+      canPause: true,
+      canResume: false,
+      canStop: true,
+      canEditRule: true,
     });
 
     expect(
@@ -2677,6 +2693,51 @@ describe("client-runtime discussion logic", () => {
       if (english === "The selected context exceeds the discussion limit.") {
         return "所选上下文超过讨论上限。" as typeof english;
       }
+      if (english.startsWith("Attachments leave no character budget within the ")) {
+        return english
+          .replace("Attachments leave no character budget within the ", "附件耗尽了 ")
+          .replace(
+            "-character input limit and the message was not sent.",
+            " 字符输入上限内的可用空间，消息未发送。",
+          ) as typeof english;
+      }
+      if (english.startsWith("Budgeted catch-up exceeded the ")) {
+        return english
+          .replace("Budgeted catch-up exceeded the ", "压缩后的追赶上下文超过 ")
+          .replace("-character input limit.", " 字符输入上限。") as typeof english;
+      }
+      if (english.startsWith("Too many attachments (")) {
+        return english
+          .replace("Too many attachments (", "附件过多（")
+          .replace(
+            " max) and the message was not sent.",
+            " 上限），消息未发送。",
+          ) as typeof english;
+      }
+      if (english.startsWith("You can attach up to ")) {
+        return english
+          .replace("You can attach up to ", "每条消息最多附加 ")
+          .replace(" files per message or question response.", " 个文件。") as typeof english;
+      }
+      if (english.startsWith("Images exceed the ")) {
+        return english
+          .replace("Images exceed the ", "图片超过 ")
+          .replace(" MiB total limit (", " MiB 总上限（")
+          .replace(" MiB) and were not sent.", " MiB），未发送。") as typeof english;
+      }
+      if (english.startsWith("Images can total up to ")) {
+        return english
+          .replace("Images can total up to ", "图片总大小最多 ")
+          .replace(
+            " MiB per message or question response. Use smaller images or send fewer at once.",
+            " MiB。",
+          ) as typeof english;
+      }
+      if (english.startsWith("Frozen discussion history exceeds the ")) {
+        return english
+          .replace("Frozen discussion history exceeds the ", "历史讨论附件超过 ")
+          .replace(" MiB file attachment limit.", " MiB 文件大小上限。") as typeof english;
+      }
       return english;
     };
 
@@ -2759,6 +2820,97 @@ describe("client-runtime discussion logic", () => {
         resolve: zhResolve,
       }),
     ).toBe("输入超过 120,000 字符上限（125,000 字符），未发送。");
+
+    // Structured zero-budget, attachment count, total image bytes, and history file limits.
+    expect(
+      formatDiscussionPreSendFailureReason(
+        {
+          memberDelivery: {
+            mode: "failed_pre_send",
+            originalChars: 130_000,
+            reasonCode: "input_limit_exceeded",
+            limitChars: 0,
+            maxInputChars: 120_000,
+          },
+        },
+        zhResolve,
+      ),
+    ).toBe("附件耗尽了 120,000 字符输入上限内的可用空间，消息未发送。");
+    expect(
+      formatDiscussionPreSendFailureReason(
+        {
+          memberDelivery: {
+            mode: "failed_pre_send",
+            reasonCode: "attachment_limit_exceeded",
+            attachmentCount: 10,
+            maxAttachments: 8,
+          },
+        },
+        zhResolve,
+      ),
+    ).toBe("附件过多（10 / 8 上限），消息未发送。");
+    expect(
+      formatDiscussionPreSendFailureReason(
+        {
+          memberDelivery: {
+            mode: "failed_pre_send",
+            reasonCode: "attachment_limit_exceeded",
+            totalImageBytes: 90 * 1024 * 1024,
+            maxTotalImageBytes: 80 * 1024 * 1024,
+          },
+        },
+        zhResolve,
+      ),
+    ).toBe("图片超过 80 MiB 总上限（90.0 MiB），未发送。");
+    expect(
+      formatDiscussionPreSendFailureReason(
+        {
+          memberDelivery: {
+            mode: "failed_pre_send",
+            reasonCode: "attachment_limit_exceeded",
+            historyFileBytes: 60 * 1024 * 1024,
+            maxHistoryFileBytes: 50 * 1024 * 1024,
+          },
+        },
+        zhResolve,
+      ),
+    ).toBe("历史讨论附件超过 50 MiB 文件大小上限。");
+
+    // Legacy persisted English strings for zero-budget, catch-up limit, and attachment limits.
+    expect(
+      formatDiscussionPreSendFailureReason(
+        {
+          detail:
+            "Attachments leave no character budget within the 120,000-character input limit and the message was not sent.",
+        },
+        zhResolve,
+      ),
+    ).toBe("附件耗尽了 120,000 字符输入上限内的可用空间，消息未发送。");
+    expect(
+      formatDiscussionPreSendFailureReason(
+        {
+          detail: "Budgeted catch-up exceeded the 120,000-character input limit.",
+        },
+        zhResolve,
+      ),
+    ).toBe("压缩后的追赶上下文超过 120,000 字符输入上限。");
+    expect(
+      formatDiscussionPreSendFailureReason(
+        {
+          detail: "You can attach up to 8 files per message or question response.",
+        },
+        zhResolve,
+      ),
+    ).toBe("每条消息最多附加 8 个文件。");
+    expect(
+      formatDiscussionPreSendFailureReason(
+        {
+          detail:
+            "Images can total up to 80 MiB per message or question response. Use smaller images or send fewer at once.",
+        },
+        zhResolve,
+      ),
+    ).toBe("图片总大小最多 80 MiB。");
 
     // Unknown error strings fall back verbatim without mangling.
     expect(

@@ -6,6 +6,8 @@ import {
   buildDiscussionAutopilotCollectReportPrompt,
   buildDiscussionAutopilotFinalAuditQuestion,
   buildDiscussionAutopilotKickoffPrompt,
+  containsAutopilotPauseRuleBlock,
+  fitDiscussionPromptWithTail,
   formatAutopilotPauseRuleBlock,
 } from "./discussionAutopilotPrompt.ts";
 
@@ -108,5 +110,53 @@ describe("discussionAutopilotPrompt", () => {
     expect(audit).toContain("1234567890ab");
     expect(audit).toContain("Codex on feat/autopilot");
     expect(audit).toContain("<trusted_user_pause_rule>");
+  });
+
+  it("reserves exact tail budget for stage-report notes and avoids duplicate pause rules", () => {
+    const stageTail = `Stage instructions\n${formatAutopilotPauseRuleBlock("Pause before schema drop")!}`;
+    const kickoff = buildDiscussionAutopilotKickoffPrompt({
+      discussionRef: { environmentId: ENV_LOCAL, runId: "run-ap-tail" },
+      discussionTitle: "Tail budget",
+      originalQuestion: "KEEP_ORIGINAL_GOAL",
+      planSummaryMarkdown: "P".repeat(4_000),
+      pauseRule: "Pause before schema drop",
+      includePauseRule: false,
+      maxChars: 2_000,
+      reservedTailChars: stageTail.length + 2,
+    });
+
+    expect(containsAutopilotPauseRuleBlock(kickoff.text)).toBe(false);
+    const finalKickoff = fitDiscussionPromptWithTail({
+      body: kickoff.text,
+      tail: stageTail,
+      maxChars: 2_000,
+    });
+    expect(finalKickoff.length).toBeLessThanOrEqual(2_000);
+    expect(finalKickoff).toContain("KEEP_ORIGINAL_GOAL");
+    expect(finalKickoff.endsWith(stageTail)).toBe(true);
+    expect(finalKickoff.match(/<trusted_user_pause_rule>/g)).toHaveLength(1);
+
+    const advance = buildDiscussionAutopilotAdvancePrompt({
+      runId: "run-ap-tail",
+      reviewTurn: 4,
+      stageNumber: 2,
+      completedStage: "Stage 1",
+      originalQuestion: "KEEP_ADVANCE_GOAL",
+      reviewSummaryMarkdown: "R".repeat(4_000),
+      pauseRule: "Pause before schema drop",
+      includePauseRule: false,
+      maxChars: 2_000,
+      reservedTailChars: stageTail.length + 2,
+    });
+    expect(containsAutopilotPauseRuleBlock(advance)).toBe(false);
+    const finalAdvance = fitDiscussionPromptWithTail({
+      body: advance,
+      tail: stageTail,
+      maxChars: 2_000,
+    });
+    expect(finalAdvance.length).toBeLessThanOrEqual(2_000);
+    expect(finalAdvance).toContain("KEEP_ADVANCE_GOAL");
+    expect(finalAdvance.endsWith(stageTail)).toBe(true);
+    expect(finalAdvance.match(/<trusted_user_pause_rule>/g)).toHaveLength(1);
   });
 });

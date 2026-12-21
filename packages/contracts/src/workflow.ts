@@ -2,6 +2,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import {
+  IsoDateTime,
   NonNegativeInt,
   RunId,
   ThreadId,
@@ -488,6 +489,8 @@ export const DiscussionStageReviewRecord = Schema.Struct({
   stale: Schema.optionalKey(Schema.Boolean),
   resolution: Schema.optionalKey(DiscussionStageReviewResolution),
   continuedByIdempotencyKey: Schema.optionalKey(TrimmedNonEmptyString),
+  userApprovedContinuation: Schema.optionalKey(Schema.Boolean),
+  userApprovedAt: Schema.optionalKey(IsoDateTime),
   createdAt: Schema.String,
   updatedAt: Schema.String,
 });
@@ -623,6 +626,12 @@ export const DiscussionDeliveryMemberRecord = Schema.Struct({
   actualChars: Schema.optionalKey(NonNegativeInt),
   limitChars: Schema.optionalKey(NonNegativeInt),
   maxInputChars: Schema.optionalKey(NonNegativeInt),
+  attachmentCount: Schema.optionalKey(NonNegativeInt),
+  maxAttachments: Schema.optionalKey(NonNegativeInt),
+  totalImageBytes: Schema.optionalKey(NonNegativeInt),
+  maxTotalImageBytes: Schema.optionalKey(NonNegativeInt),
+  historyFileBytes: Schema.optionalKey(NonNegativeInt),
+  maxHistoryFileBytes: Schema.optionalKey(NonNegativeInt),
 });
 export type DiscussionDeliveryMemberRecord = typeof DiscussionDeliveryMemberRecord.Type;
 
