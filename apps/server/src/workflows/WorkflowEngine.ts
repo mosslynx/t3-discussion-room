@@ -130,10 +130,12 @@ import {
   evaluateStageReviewVerdict,
   formatStageReviewAutoRevisePrompt,
   freezeDiscussionStageReviewSnapshot,
+  stageReviewTitle,
   nowIsoTimestamp,
   sanitizeStageReportForPublicDisplay,
 } from "./discussionStageReview.ts";
 import {
+  discussionReviewCoverage,
   discussionSummaryAgent,
   discussionSummaryTarget,
   type DiscussionSummaryQuote,
@@ -1951,14 +1953,20 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         problem: "Wait for this turn to finish before summarizing.",
       });
     const replies: DiscussionSummaryReply[] = [];
+    const completedReviewers = new Set<number>();
+    const failures = new Map<number, string>();
     for (const step of steps) {
-      if (step.status !== "completed" || !step.result_json || !step.name.startsWith(prefix))
-        continue;
+      if (!step.name.startsWith(prefix)) continue;
       const match = /^(\d+)-(\d+)$/.exec(step.name.slice(prefix.length));
       if (!match || !audience.includes(Number(match[2]))) continue;
+      if (step.status === "failed") failures.set(Number(match[2]), step.detail ?? "review failed");
+      if (step.status !== "completed" || !step.result_json) continue;
       const author = roster.participants[Number(match[2])]?.name;
       const text = WorkflowStore.jsonValue(step.result_json);
-      if (author && isSummaryReply(text)) replies.push({ author, pass: Number(match[1]), text });
+      if (author && isSummaryReply(text)) {
+        completedReviewers.add(Number(match[2]));
+        replies.push({ author, pass: Number(match[1]), text });
+      }
     }
     if (!replies.length)
       return yield* new WorkflowInputError({
@@ -1985,6 +1993,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     const published = new Set<string>();
     const stepByName = new Map(steps.map((step) => [step.name, step] as const));
     let quoted: DiscussionSummaryQuote[] = [];
+    let hostLanguageSample = input.chat?.visibility === "public" ? input.question : "";
     for (let currentTurn = 0; currentTurn <= turn; currentTurn++) {
       const currentPost = stepByName.get(discussionMessageStep(currentTurn));
       const currentMessage: DiscussionMessage | undefined =
@@ -1999,6 +2008,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       ].filter((id) => sources.has(id));
       const currentMessageName = discussionMessageStep(currentTurn);
       if (currentMessage.visibility === "public") {
+        if (!currentMessage.reviewTarget?.stageReviewId && currentMessage.question.trim())
+          hostLanguageSample = currentMessage.question;
         published.add(currentMessageName);
         for (const id of selections) published.add(id);
       }
@@ -2033,6 +2044,21 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       selected,
       replies,
       quoted,
+      message.reviewTarget
+        ? {
+            requiresVerdict: false,
+            hostLanguageSample: message.reviewTarget.stageReviewId ? hostLanguageSample : undefined,
+            coverage: discussionReviewCoverage(
+              message,
+              message.members ?? input.participants,
+              completedReviewers,
+              failures,
+            ),
+            stage: message.reviewTarget.stage,
+            focus: message.reviewTarget.focus,
+            reportStatus: message.reviewTarget.report?.status,
+          }
+        : undefined,
     );
     // A background step must never become the run's active agent wait on resume.
     const attempt = yield* store.stepStarted(runId, name, "step", "replace");
@@ -2131,6 +2157,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         stamped.reviewTarget.frozenBranch !== undefined ||
         stamped.reviewTarget.frozenDirty !== undefined ||
         stamped.reviewTarget.report !== undefined ||
+        stamped.reviewTarget.screenshotImport !== undefined ||
         stamped.reviewTarget.requiresVerdict !== undefined ||
         stamped.reviewTarget.skippedOutsideRootScreenshotCount !== undefined)
     ) {
@@ -4234,6 +4261,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             readonly disabledAutoStopReason?: DiscussionStageReviewAutoStopReason | undefined;
             readonly report: DiscussionStageReport;
             readonly attachments: ReadonlyArray<ChatAttachment>;
+            readonly screenshotImport: DiscussionReviewTarget["screenshotImport"];
             readonly skippedOutsideRootScreenshotCount: number;
             readonly implCwd: string | null;
             readonly fromPersistedRecovery: boolean;
@@ -4345,6 +4373,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 : { disabledAutoStopReason: recoveredDisabledStop }),
               report: sanitizeStageReportForPublicDisplay(record.report),
               attachments: record.preparedAttachments ?? [],
+              screenshotImport: record.screenshotImport,
               skippedOutsideRootScreenshotCount: record.skippedOutsideRootScreenshotCount ?? 0,
               implCwd: null,
               fromPersistedRecovery: true,
@@ -4418,9 +4447,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             if (waited.timedOut || waited.run === null) return;
 
             const finalRun = waited.resultRun ?? waited.run;
-            if (waited.run.status !== "completed" || finalRun.status !== "completed") {
-              const endedStatus =
-                finalRun.status !== "completed" ? finalRun.status : waited.run.status;
+            // A failed quota-limited run can have a completed recovery. Freeze verifies its lineage.
+            if (finalRun.status !== "completed") {
+              const endedStatus = finalRun.status;
               const stoppedByStatus = endedStatus === "interrupted" || endedStatus === "cancelled";
               const message = stoppedByStatus
                 ? "Implementation stopped before submitting a stage report. You can still review the changes manually."
@@ -4434,7 +4463,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               return;
             }
 
-            const rawOutput = waited.run.output?.value ?? finalRun.output?.value;
+            const rawOutput = finalRun.output?.value ?? waited.run.output?.value;
             const decodedReport = decodeStageReport(rawOutput);
             if (Option.isNone(decodedReport)) {
               yield* failArmed(
@@ -4563,10 +4592,11 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               snapshotRef: frozen.snapshotRef,
               branch: frozen.branch,
               dirty: frozen.dirty,
-              alreadyStale: frozen.alreadyStale || freezeAuthStale,
+              alreadyStale: freezeAuthStale,
               ...(disabledAutoStopReason === undefined ? {} : { disabledAutoStopReason }),
               report: sanitizeStageReportForPublicDisplay(decodedReport.value),
               attachments: frozen.attachments,
+              screenshotImport: frozen.screenshotImport,
               skippedOutsideRootScreenshotCount: frozen.skippedOutsideRootScreenshotCount,
               implCwd: frozen.implCwd,
               fromPersistedRecovery: false,
@@ -4762,6 +4792,21 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                     return "sent" as const;
                   }
                 }
+                // Older servers could persist a stale fallback checkpoint before publishing it.
+                if (
+                  current.preparedTurn !== undefined &&
+                  (current.stale === true || !current.snapshotOid)
+                ) {
+                  yield* recordStageReviewLocked(runId, {
+                    ...current,
+                    status: "failed",
+                    reasonCode: current.stale ? "newer_run_started" : "workspace_unavailable",
+                    reason:
+                      "Could not confirm the saved snapshot belongs to the final implementation. Start a new review.",
+                    updatedAt: yield* nowIsoTimestamp,
+                  });
+                  return "abort" as const;
+                }
                 if (row.status === "paused") {
                   yield* recordStageReviewLocked(runId, {
                     ...current,
@@ -4807,11 +4852,17 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 // Persist frozen snapshot and chosen turn BEFORE signalling so a post-signal crash
                 // recovers the exact turn, snapshot, and attachments without re-reading disk.
                 const now = yield* nowIsoTimestamp;
-                let activeRecord = current;
+                const activeRecord = {
+                  ...current,
+                  stage: stageReviewTitle(current.stage, preparedPayload.report),
+                  ...(preparedPayload.screenshotImport
+                    ? { screenshotImport: preparedPayload.screenshotImport }
+                    : {}),
+                };
                 if (current.preparedTurn !== turn) {
-                  activeRecord = {
-                    ...current,
-                    status: "armed",
+                  const preparedRecord = {
+                    ...activeRecord,
+                    status: "armed" as const,
                     settledRunId: preparedPayload.settledRunId,
                     preparedTurn: turn,
                     preparedBranch: preparedPayload.branch,
@@ -4834,7 +4885,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                       : { autoStopReason: preparedPayload.disabledAutoStopReason }),
                     updatedAt: now,
                   };
-                  yield* recordStageReviewLocked(runId, activeRecord);
+                  yield* recordStageReviewLocked(runId, preparedRecord);
                   keepPersistedForRestart = true;
                 }
                 const { models, runtimeMode } = latestDiscussionMessageDefaults(
@@ -4863,6 +4914,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                   frozenBranch: preparedPayload.branch,
                   frozenDirty: preparedPayload.dirty,
                   report: preparedPayload.report,
+                  ...(activeRecord.screenshotImport
+                    ? { screenshotImport: activeRecord.screenshotImport }
+                    : {}),
                   ...(requiresVerdict ? { requiresVerdict: true } : {}),
                   ...(preparedPayload.skippedOutsideRootScreenshotCount > 0
                     ? {
@@ -4915,7 +4969,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                     consumed?.message.materials?.attachments.map((item) => item.id) ??
                     sent.success.retainedAttachmentIds;
                   yield* recordStageReviewLocked(runId, {
-                    ...current,
+                    ...activeRecord,
                     status: "reviewing",
                     settledRunId: preparedPayload.settledRunId,
                     reviewTurn: actualTurn,
@@ -4940,7 +4994,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                   return "sent" as const;
                 }
                 yield* recordStageReviewLocked(runId, {
-                  ...current,
+                  ...activeRecord,
                   status: "reviewing",
                   settledRunId: preparedPayload.settledRunId,
                   reviewTurn: turn,

@@ -25,6 +25,9 @@ import {
   deriveDiscussionStageReviewDisplay,
   formatDiscussionStageReviewReason,
   formatDiscussionStageReviewSkippedScreenshots,
+  formatDiscussionScreenshotImport,
+  stageReviewAcceptance,
+  stageReviewNeedsOverride,
 } from "@t3tools/client-runtime/discussion";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
@@ -634,6 +637,11 @@ function DiscussionStageHandoffCard({
           </div>
         ) : null}
 
+        {reviewTarget.screenshotImport ? (
+          <p className="text-2xs text-muted-foreground">
+            {formatDiscussionScreenshotImport(reviewTarget, m)}
+          </p>
+        ) : null}
         {skippedOutsideRootScreenshots > 0 ? (
           <p
             data-discussion-stage-skipped-screenshots={skippedOutsideRootScreenshots}
@@ -715,8 +723,14 @@ function DiscussionStageReviewConfirmationBar({
         disabled={busy}
         onClick={() => onAccept(stageReview)}
       >
-        <CheckIcon aria-hidden />
-        <T>Accept current result</T>
+        {stageReviewNeedsOverride(stageReview) ? (
+          <T>Accept anyway</T>
+        ) : (
+          <>
+            <CheckIcon aria-hidden />
+            <T>Accept current result</T>
+          </>
+        )}
       </Button>
     ) : null;
     return (
@@ -795,14 +809,18 @@ function DiscussionStageReviewConfirmationBar({
         data-discussion-stage-review-settled={stageReview.reviewId}
         className="flex items-center gap-2 rounded-lg border border-border/50 bg-muted/20 px-3 py-1.5 text-xs text-muted-foreground"
       >
-        <CheckIcon className="size-3.5 shrink-0 text-success" aria-hidden />
+        {stageReviewNeedsOverride(stageReview) ? (
+          <AlertTriangleIcon className="size-3.5 shrink-0 text-warning" aria-hidden />
+        ) : (
+          <CheckIcon className="size-3.5 shrink-0 text-success" aria-hidden />
+        )}
         <span>
           {autoContinued ? (
             <T>Automatically sent blockers back for revision.</T>
           ) : stageReview.resolution === "continued" ? (
             <T>Revisions sent back to implementation.</T>
           ) : (
-            <T>Stage result accepted.</T>
+            stageReviewAcceptance(stageReview, m)
           )}
         </span>
       </div>

@@ -2,6 +2,7 @@ import {
   DISCUSSION_NEW_PARAM,
   MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS,
   discussionRunProjectId,
+  effectiveDiscussionReviewTurns,
   discussionTurnSummary,
   isDiscussionPublicTurn,
   selectDiscussionSearchParam,
@@ -77,13 +78,14 @@ export function collectLatestReviewedTurnByThreadId(
   steps: ReadonlyArray<Pick<WorkflowStep, "name" | "status" | "result">>,
 ): ReadonlyMap<ThreadId, number> {
   const latestByThreadId = new Map<ThreadId, number>();
+  const effective = effectiveDiscussionReviewTurns(steps);
   for (const step of steps) {
     const match = /^review-(\d+)$/.exec(step.name);
     if (!match || step.status !== "completed") continue;
     const turn = Number(match[1]);
     if (!Number.isSafeInteger(turn)) continue;
     const snapshot = resolveDiscussionReviewSnapshot([step], turn);
-    if (snapshot === null) continue;
+    if (snapshot === null || snapshot.reviewed === false || !effective.has(turn)) continue;
     const prev = latestByThreadId.get(snapshot.threadId);
     if (prev === undefined || turn > prev) {
       latestByThreadId.set(snapshot.threadId, turn);

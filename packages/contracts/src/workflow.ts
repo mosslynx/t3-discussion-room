@@ -314,6 +314,11 @@ export const DiscussionStageReviewReasonCode = Schema.Literals([
 ]);
 export type DiscussionStageReviewReasonCode = typeof DiscussionStageReviewReasonCode.Type;
 
+const DiscussionScreenshotImport = Schema.Struct({
+  submitted: NonNegativeInt,
+  imported: NonNegativeInt,
+});
+
 export const DiscussionStageReviewRecord = Schema.Struct({
   reviewId: TrimmedNonEmptyString,
   rootReviewId: Schema.optionalKey(TrimmedNonEmptyString),
@@ -341,6 +346,7 @@ export const DiscussionStageReviewRecord = Schema.Struct({
   snapshotOid: Schema.optionalKey(Schema.NullOr(Schema.String)),
   snapshotRef: Schema.optionalKey(Schema.NullOr(Schema.String)),
   report: Schema.optionalKey(DiscussionStageReport),
+  screenshotImport: Schema.optionalKey(DiscussionScreenshotImport),
   screenshotAttachmentIds: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
   skippedOutsideRootScreenshotCount: Schema.optionalKey(NonNegativeInt),
   verdict: Schema.optionalKey(DiscussionStageVerdict),
@@ -365,6 +371,7 @@ export const DiscussionReviewTarget = Schema.Struct({
   frozenBranch: Schema.optionalKey(Schema.NullOr(Schema.String)),
   frozenDirty: Schema.optionalKey(Schema.Boolean),
   report: Schema.optionalKey(DiscussionStageReport),
+  screenshotImport: Schema.optionalKey(DiscussionScreenshotImport),
   requiresVerdict: Schema.optionalKey(Schema.Boolean),
   skippedOutsideRootScreenshotCount: Schema.optionalKey(NonNegativeInt),
 });
@@ -443,6 +450,7 @@ export const DiscussionMemberSyncStatus = Schema.Literals([
 export type DiscussionMemberSyncStatus = typeof DiscussionMemberSyncStatus.Type;
 
 export const DiscussionReviewSnapshot = Schema.Struct({
+  reviewed: Schema.optionalKey(Schema.Boolean),
   threadId: ThreadId,
   targetOid: Schema.NullOr(Schema.String),
   compareBase: Schema.NullOr(Schema.String),

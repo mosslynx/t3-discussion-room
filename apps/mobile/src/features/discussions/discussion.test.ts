@@ -5,6 +5,7 @@ import {
   discussionMembers,
   formatDiscussionStageReviewAutoStopReason,
   formatDiscussionStageReviewSkippedScreenshots,
+  stageReviewAcceptance,
   MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS,
   resolveDiscussionLinkableImplementations,
   resolveDiscussionMemberMemoryEligibility,
@@ -2917,7 +2918,11 @@ describe("rounds timeline collapsible processes and jump resolution", () => {
       memberSync: { "0": "synced", "1": "skipped_dirty", "2": "failed" },
       createdAt: "2026-06-01T10:05:00.000Z",
     };
-    const stepsWithReview = [...readyOnlySteps, makeStep(discussionReviewStep(1), reviewSnapshot)];
+    const stepsWithReview = [
+      ...readyOnlySteps,
+      makeStep(discussionReviewStep(1), reviewSnapshot),
+      makeStep("reply-1-0-0", "Reviewed"),
+    ];
     expect(
       isDiscussionImplementationReviewed(resolvedReadyOnly.implementations[0]!, stepsWithReview),
     ).toBe(true);
@@ -4186,6 +4191,20 @@ describe("discussion member memory inheritance UI & dispatch", () => {
     expect(limitReached.title).toContain("2/2");
     expect(limitReached.title).toContain("1 blocker remains");
     expect(limitReached.verdictBlockers).toEqual(["Fix crash"]);
+    const accepted = { ...baseRecord, status: "completed", resolution: "accepted" } as const;
+    expect(
+      stageReviewAcceptance({
+        ...accepted,
+        verdict: { decision: "revise", reason: "Fix", blockers: ["Fix crash"] },
+      }),
+    ).toContain("Unresolved blockers: 1");
+    expect(stageReviewAcceptance({ ...accepted, stale: true })).toContain("outdated snapshot");
+    expect(
+      stageReviewAcceptance({
+        ...accepted,
+        verdict: { decision: "pass", reason: "Done", blockers: [] },
+      }),
+    ).toContain("Review passed");
 
     expect(
       appendMissingStageVerdictBlockers("Summary notes.", ["Fix crash", "Guard empty state"]),

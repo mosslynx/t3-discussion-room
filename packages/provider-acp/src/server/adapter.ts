@@ -3515,20 +3515,21 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         const lastTurnRoute = yield* Ref.make<{
           readonly threadId: ThreadId;
           readonly providerThreadId: ProviderThreadId;
+          readonly sourceRunId: ProviderAdapter.ProviderAdapterTurnInput["runId"];
         } | null>(null);
         const wakeBuffer = yield* Ref.make<Array<EffectAcpSchema.SessionNotification>>([]);
+        type WakeReport = BackgroundWorkReport & {
+          readonly sourceRunId?: ActiveAcpTurn["input"]["runId"] | undefined;
+        };
         const noWakeReports = {
-          reports: new Map<string, BackgroundWorkReport>(),
+          reports: new Map<string, WakeReport>(),
           offered: new Set<string>(),
         };
         const wakeReports = yield* Ref.make<{
-          readonly reports: ReadonlyMap<string, BackgroundWorkReport>;
+          readonly reports: ReadonlyMap<string, WakeReport>;
           readonly offered: ReadonlySet<string>;
         }>(noWakeReports);
-        const recordWakeReport = Effect.fnUntraced(function* (
-          key: string,
-          report: BackgroundWorkReport,
-        ) {
+        const recordWakeReport = Effect.fnUntraced(function* (key: string, report: WakeReport) {
           const context = yield* Ref.get(activeTurn);
           if (context !== null && !context.promptSettled && !context.finalized) return;
           yield* Ref.update(wakeReports, ({ reports, offered }) => ({
@@ -7748,7 +7749,12 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           );
           if (Option.isNone(pending)) return false;
           const { route, generation, reports } = pending.value;
-          const notification = backgroundWorkNotification([...reports.values()]);
+          const events = [...reports.values()];
+          const notification = backgroundWorkNotification(events);
+          // Detached work can outlive a later user turn. Mixed owners cannot prove a single source.
+          const owners = new Set(events.map((event) => event.sourceRunId ?? route.sourceRunId));
+          const sourceRunId =
+            owners.size > 1 ? undefined : (events[0]?.sourceRunId ?? route.sourceRunId);
           yield* Effect.logInfo("orchestration-v2.acp-wake-turn-detected", {
             driver,
             providerSessionId: input.providerSessionId,
@@ -7766,6 +7772,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           yield* continuationRequests.offer({
             threadId: route.threadId,
             providerThreadId: route.providerThreadId,
+            ...(sourceRunId === undefined ? {} : { sourceRunId }),
             driver,
             detail: null,
             ...(notification === null ? {} : { notification }),
@@ -9482,6 +9489,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             );
           if (known !== undefined && acpSubagentStatusBlocksTurnSettlement(known.task.status)) {
             yield* recordWakeReport(notice.childSessionId, {
+              sourceRunId: known.task.runId ?? undefined,
               kind: "subagent",
               label: known.task.title ?? known.task.prompt,
               outcome: notice.status,
@@ -10420,6 +10428,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     ) {
                       yield* recordWakeReport(mutation.taskId, {
                         ...mutation.report,
+                        sourceRunId: context?.input.runId,
                         outcome: mutation.status,
                       });
                     }
@@ -12866,6 +12875,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             yield* Ref.set(lastTurnRoute, {
               threadId: turnInput.threadId,
               providerThreadId: turnInput.providerThread.id,
+              sourceRunId: turnInput.runId,
             });
             yield* Ref.set(suppressPostSettleMonitorPrompt, false);
             yield* Ref.set(handledBackgroundTaskIdsInActiveTurn, new Set());

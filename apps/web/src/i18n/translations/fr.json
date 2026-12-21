@@ -14032,6 +14032,7 @@
     ["max"],
     ")"
   ],
+  "57db4498cf01a96c": ["Modifications demandées · ", ["stage"]],
   "38b3aeb2886c0491": ["Révision automatique arrêtée · ", ["stage"]],
   "37a9d2c065ab0888": "Consultez le résumé ci-dessus, puis modifiez et renvoyez des révisions à l'implémentation ou acceptez cette étape.",
   "05be2d903cc2bf90": "Consultez les réponses ci-dessus, puis modifiez et renvoyez des révisions à l'implémentation ou acceptez cette étape.",
@@ -14047,6 +14048,20 @@
   "562de827aa13afb1": "Le fil d'implémentation a changé ou était occupé avant l'envoi des révisions automatiques. Vérifiez son état actuel manuellement.",
   "935267d95eb2c75a": "Une nouvelle activité est arrivée dans cette discussion avant l'envoi des révisions automatiques. Consultez les derniers messages manuellement.",
   "b882b5843e9613a8": "Impossible d'envoyer les révisions automatiques au fil d'implémentation. Révisez et envoyez les modifications manuellement.",
+  "a982e237d893946a": ["Captures envoyées : ", ["submitted"], " · Importées : ", ["imported"]],
+  "6ec01967322d1c1c": [
+    "Autres captures ignorées pour erreur de lecture, fichier non valide, doublon ou dépassement de taille : ",
+    ["count"],
+    "."
+  ],
+  "240766225cf27a5b": "Résultat accepté malgré un instantané obsolète.",
+  "7b143baba04ef88a": [
+    "Résultat accepté malgré les modifications demandées. Points bloquants non résolus : ",
+    ["count"],
+    "."
+  ],
+  "5228ac2788807060": "Revue validée et résultat accepté.",
+  "f52ffb66c715a024": "Résultat de l’étape accepté.",
   "dd192dae7949b691": "1 capture d'écran hors du worktree d'implémentation a été ignorée. Enregistrez les captures dans le worktree d'implémentation pour les inclure.",
   "669a87e946e56ac9": [
     ["count"],
@@ -24616,10 +24631,10 @@
   "9aa9092d1aaaa64d": "Rapport d'implémentation non fiable · Instantané figé",
   "7221f7fe4447b8f7": "Rapport d'implémentation non fiable",
   "86c5b69ecbc499d9": "Modifier et envoyer des corrections…",
+  "d7c4edaf77e2c14d": "Accepter quand même",
   "17792352148bc54d": "Accepter le résultat actuel",
   "beba1f66f1ef66c7": "Les blocages ont été automatiquement renvoyés pour révision.",
   "8aaab50d5e5eaad3": "Corrections renvoyées vers l'implémentation.",
-  "3c7f457c6e557678": "Résultat de l'étape accepté.",
   "df20d45c44c1d604": "Respond",
   "0ab0d3e5c2a063ab": "Open",
   "d2ed95abcf0adbb2": "Reopen & review",

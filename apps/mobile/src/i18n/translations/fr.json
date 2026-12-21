@@ -4768,6 +4768,20 @@
   "562de827aa13afb1": "Le fil d'implémentation a changé ou était occupé avant l'envoi des révisions automatiques. Vérifiez son état actuel manuellement.",
   "935267d95eb2c75a": "Une nouvelle activité est arrivée dans cette discussion avant l'envoi des révisions automatiques. Consultez les derniers messages manuellement.",
   "b882b5843e9613a8": "Impossible d'envoyer les révisions automatiques au fil d'implémentation. Révisez et envoyez les modifications manuellement.",
+  "a982e237d893946a": ["Captures envoyées : ", ["submitted"], " · Importées : ", ["imported"]],
+  "6ec01967322d1c1c": [
+    "Autres captures ignorées pour erreur de lecture, fichier non valide, doublon ou dépassement de taille : ",
+    ["count"],
+    "."
+  ],
+  "240766225cf27a5b": "Résultat accepté malgré un instantané obsolète.",
+  "7b143baba04ef88a": [
+    "Résultat accepté malgré les modifications demandées. Points bloquants non résolus : ",
+    ["count"],
+    "."
+  ],
+  "5228ac2788807060": "Revue validée et résultat accepté.",
+  "f52ffb66c715a024": "Résultat de l’étape accepté.",
   "dd192dae7949b691": "1 capture d'écran hors du worktree d'implémentation a été ignorée. Enregistrez les captures dans le worktree d'implémentation pour les inclure.",
   "669a87e946e56ac9": [
     ["count"],
@@ -12857,6 +12871,7 @@
   "97f4f14d865d23f3": "Sends only these follow-up instructions to the linked thread.",
   "c3be8d36d9aedd77": "Updating members…",
   "4d61d13c3031c184": "Wait for the current round to finish before changing members.",
+  "3780600eaf8a9e82": "Accepter quand même",
   "d3eb4cc2490b1de1": "Reopen this discussion to continue messaging.",
   "378da0e44ec94070": "Resume this discussion before sending a message.",
   "f56c7277c4a9ad74": "Restore the removed member above to message this channel.",
@@ -12977,6 +12992,7 @@
     ["max"],
     ")"
   ],
+  "57db4498cf01a96c": ["Modifications demandées · ", ["stage"]],
   "38b3aeb2886c0491": ["Révision automatique arrêtée · ", ["stage"]],
   "37a9d2c065ab0888": "Consultez le résumé ci-dessus, puis modifiez et renvoyez des révisions à l'implémentation ou acceptez cette étape.",
   "05be2d903cc2bf90": "Consultez les réponses ci-dessus, puis modifiez et renvoyez des révisions à l'implémentation ou acceptez cette étape.",

@@ -238,6 +238,15 @@ export type ThreadContextRecord = typeof ThreadContextRecord.Type;
 export const DiscussionContextRecord = Schema.Struct({
   ...recordBase,
   kind: Schema.Literal("discussion"),
+  implementationSource: Schema.optionalKey(
+    Schema.Struct({
+      turn: NonNegativeInt,
+      previousTurn: Schema.optionalKey(NonNegativeInt),
+      reviewId: Schema.optionalKey(TrimmedNonEmptyString),
+      reviewTurn: Schema.optionalKey(NonNegativeInt),
+      snapshot: Schema.optionalKey(TrimmedNonEmptyString),
+    }),
+  ),
   environmentId: EnvironmentId,
   runId: TrimmedNonEmptyString.check(Schema.isMaxLength(255)),
   title: ContextLabel,

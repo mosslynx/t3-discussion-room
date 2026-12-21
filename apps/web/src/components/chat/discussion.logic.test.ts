@@ -3829,7 +3829,13 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
     };
     const reviewSteps: WorkflowStep[] = [
       step(discussionReviewStep(1), null, snapshot1),
+      step("reply-1-0-0", "reviewer", "Reviewed"),
       step(discussionReviewStep(3), null, snapshot2),
+      step("reply-3-0-0", "reviewer", "Reviewed"),
+      step(discussionReviewStep(5), null, { ...snapshot2, reviewed: false }),
+      step("reply-5-0-0", "reviewer", "Partial reply before stop"),
+      step(discussionReviewStep(6), null, snapshot2),
+      step("reply-6-0-0", "reviewer", "[[PASS]]"),
       {
         ...step(discussionReviewStep(4), null, { ...snapshot1, threadId: implB }),
         status: "running",

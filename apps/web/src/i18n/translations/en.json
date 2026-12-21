@@ -13736,6 +13736,7 @@
     " blockers remain"
   ],
   "0d9a8f9aa45e1801": ["Auto-revision limit reached (", ["current"], "/", ["max"], ")"],
+  "57db4498cf01a96c": ["Revisions requested · ", ["stage"]],
   "38b3aeb2886c0491": ["Auto-revise stopped · ", ["stage"]],
   "37a9d2c065ab0888": "Review the summary above, then edit and send revisions back to implementation or accept this stage.",
   "05be2d903cc2bf90": "Review the replies above, then edit and send revisions back to implementation or accept this stage.",
@@ -13751,6 +13752,20 @@
   "562de827aa13afb1": "The implementation thread changed or became busy before automatic revisions could be sent. Check the latest thread state manually.",
   "935267d95eb2c75a": "New activity arrived in this discussion before automatic revisions could be sent. Review the latest messages manually.",
   "b882b5843e9613a8": "Could not send automatic revisions back to the implementation thread. Review and send revisions manually.",
+  "a982e237d893946a": ["Screenshots submitted: ", ["submitted"], " · Imported: ", ["imported"]],
+  "6ec01967322d1c1c": [
+    "Skipped ",
+    ["count"],
+    " more due to read errors, invalid files, duplicates or size limits."
+  ],
+  "240766225cf27a5b": "Accepted despite an outdated snapshot.",
+  "7b143baba04ef88a": [
+    "Accepted despite requested revisions. Unresolved blockers: ",
+    ["count"],
+    "."
+  ],
+  "5228ac2788807060": "Review passed and result accepted.",
+  "f52ffb66c715a024": "Stage result accepted.",
   "dd192dae7949b691": "Skipped 1 screenshot outside the implementation worktree. Save screenshots inside the implementation worktree to include them.",
   "669a87e946e56ac9": [
     "Skipped ",
@@ -24193,10 +24208,10 @@
   "9aa9092d1aaaa64d": "Untrusted implementation report · Frozen snapshot",
   "7221f7fe4447b8f7": "Untrusted implementation report",
   "86c5b69ecbc499d9": "Edit & send revisions…",
+  "d7c4edaf77e2c14d": "Accept anyway",
   "17792352148bc54d": "Accept current result",
   "beba1f66f1ef66c7": "Automatically sent blockers back for revision.",
   "8aaab50d5e5eaad3": "Revisions sent back to implementation.",
-  "3c7f457c6e557678": "Stage result accepted.",
   "df20d45c44c1d604": "Respond",
   "0ab0d3e5c2a063ab": "Open",
   "d2ed95abcf0adbb2": "Reopen & review",

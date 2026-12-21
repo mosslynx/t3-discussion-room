@@ -4570,6 +4570,26 @@
   "562de827aa13afb1": "자동 수정을 보내기 전에 구현 스레드가 변경되었거나 실행 중 상태가 되었습니다. 최신 스레드 상태를 수동으로 확인하세요.",
   "935267d95eb2c75a": "자동 수정을 보내기 전에 이 토론에 새 활동이 생겼습니다. 최신 메시지를 수동으로 확인하세요.",
   "b882b5843e9613a8": "구현 스레드로 자동 수정 요청을 보낼 수 없었습니다. 수동으로 확인하고 수정 요청을 보내세요.",
+  "a982e237d893946a": [
+    "제출한 스크린샷 ",
+    ["submitted"],
+    "장 · 가져온 스크린샷 ",
+    ["imported"],
+    "장"
+  ],
+  "6ec01967322d1c1c": [
+    "읽기 오류, 잘못된 파일, 중복 또는 크기 제한으로 ",
+    ["count"],
+    "장을 더 건너뛰었습니다."
+  ],
+  "240766225cf27a5b": "오래된 스냅샷인데도 결과를 수락했습니다.",
+  "7b143baba04ef88a": [
+    "수정 요청이 있지만 결과를 수락했습니다. 미해결 차단 문제는 ",
+    ["count"],
+    "건입니다."
+  ],
+  "5228ac2788807060": "검토를 통과하여 결과를 수락했습니다.",
+  "f52ffb66c715a024": "단계 결과를 수락했습니다.",
   "dd192dae7949b691": "구현 워크트리 외부의 스크린샷 1장을 건너뛰었습니다. 포함하려면 구현 워크트리 내부에 저장하세요.",
   "669a87e946e56ac9": [
     "구현 워크트리 외부의 스크린샷 ",
@@ -11917,6 +11937,7 @@
   "97f4f14d865d23f3": "Sends only these follow-up instructions to the linked thread.",
   "c3be8d36d9aedd77": "Updating members…",
   "4d61d13c3031c184": "Wait for the current round to finish before changing members.",
+  "3780600eaf8a9e82": "그래도 수락",
   "d3eb4cc2490b1de1": "Reopen this discussion to continue messaging.",
   "378da0e44ec94070": "Resume this discussion before sending a message.",
   "f56c7277c4a9ad74": "Restore the removed member above to message this channel.",
@@ -12019,6 +12040,7 @@
     "개 남음"
   ],
   "0d9a8f9aa45e1801": ["자동 수정 한도 도달(", ["current"], "/", ["max"], ")"],
+  "57db4498cf01a96c": ["수정 요청됨 · ", ["stage"]],
   "38b3aeb2886c0491": ["자동 수정 중지됨 · ", ["stage"]],
   "37a9d2c065ab0888": "위 요약을 확인한 뒤 수정 요청을 편집해 구현 스레드로 보내거나 이 단계를 수락하세요.",
   "05be2d903cc2bf90": "위 응답을 확인한 뒤 수정 요청을 편집해 구현 스레드로 보내거나 이 단계를 수락하세요.",

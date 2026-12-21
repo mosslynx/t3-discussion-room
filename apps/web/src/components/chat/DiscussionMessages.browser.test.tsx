@@ -4126,6 +4126,7 @@ it("renders DiscussionStageHandoffCard and ConfirmationBar with stale warning an
         frozenTargetOid: "f".repeat(40),
         frozenBranch: "feat/stage-review",
         frozenDirty: false,
+        screenshotImport: { submitted: 4, imported: 0 },
         report: stageRecord.report,
       },
     }),
@@ -4231,7 +4232,8 @@ it("renders DiscussionStageHandoffCard and ConfirmationBar with stale warning an
   expect(onEditRevisions.mock.calls[0]?.[0]?.reviewId).toBe(reviewId);
   expect(onEditRevisions.mock.calls[0]?.[1]).toContain("Polish button spacing");
 
-  await userEvent.click(screen.getByRole("button", { name: "Accept current result" }));
+  await expect.element(screen.getByText(/Screenshots submitted: 4 · Imported: 0/)).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Accept anyway" }));
   expect(onAccept).toHaveBeenCalledTimes(1);
   expect(onAccept.mock.calls[0]?.[0]?.reviewId).toBe(reviewId);
 

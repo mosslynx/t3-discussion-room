@@ -4735,6 +4735,25 @@
   "562de827aa13afb1": "O thread de implementação mudou ou ficou ocupado antes que revisões automáticas fossem enviadas. Verifique o estado mais recente manualmente.",
   "935267d95eb2c75a": "Houve nova atividade nesta discussão antes que revisões automáticas fossem enviadas. Revise as mensagens mais recentes manualmente.",
   "b882b5843e9613a8": "Não foi possível enviar revisões automáticas ao thread de implementação. Revise e envie correções manualmente.",
+  "a982e237d893946a": [
+    "Capturas de tela enviadas: ",
+    ["submitted"],
+    " · Importadas: ",
+    ["imported"]
+  ],
+  "6ec01967322d1c1c": [
+    "Mais ",
+    ["count"],
+    " capturas foram ignoradas por erros de leitura, arquivos inválidos, duplicatas ou limites de tamanho."
+  ],
+  "240766225cf27a5b": "Resultado aceito apesar do snapshot desatualizado.",
+  "7b143baba04ef88a": [
+    "Resultado aceito apesar das alterações solicitadas. Bloqueios pendentes: ",
+    ["count"],
+    "."
+  ],
+  "5228ac2788807060": "Revisão aprovada e resultado aceito.",
+  "f52ffb66c715a024": "Resultado da etapa aceito.",
   "dd192dae7949b691": "1 captura de tela fora do worktree de implementação foi ignorada. Salve capturas dentro do worktree de implementação para incluí-las.",
   "669a87e946e56ac9": [
     ["count"],
@@ -12794,6 +12813,7 @@
   "97f4f14d865d23f3": "Sends only these follow-up instructions to the linked thread.",
   "c3be8d36d9aedd77": "Updating members…",
   "4d61d13c3031c184": "Wait for the current round to finish before changing members.",
+  "3780600eaf8a9e82": "Aceitar mesmo assim",
   "d3eb4cc2490b1de1": "Reopen this discussion to continue messaging.",
   "378da0e44ec94070": "Resume this discussion before sending a message.",
   "f56c7277c4a9ad74": "Restore the removed member above to message this channel.",
@@ -12902,6 +12922,7 @@
     " bloqueios"
   ],
   "0d9a8f9aa45e1801": ["Limite de revisões automáticas atingido (", ["current"], "/", ["max"], ")"],
+  "57db4498cf01a96c": ["Alterações solicitadas · ", ["stage"]],
   "38b3aeb2886c0491": ["Revisão automática interrompida · ", ["stage"]],
   "37a9d2c065ab0888": "Revise o resumo acima e depois edite e envie revisões de volta à implementação ou aceite esta etapa.",
   "05be2d903cc2bf90": "Revise as respostas acima e depois edite e envie revisões de volta à implementação ou aceite esta etapa.",

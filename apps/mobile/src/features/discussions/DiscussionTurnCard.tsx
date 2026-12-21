@@ -8,6 +8,7 @@ import {
   discussionTurnSummary,
   discussionTurnTimestamp,
   formatDiscussionStageReviewSkippedScreenshots,
+  formatDiscussionScreenshotImport,
   isDiscussionTurnRunning,
   type DiscussionLinkableImplementation,
 } from "@t3tools/client-runtime/discussion";
@@ -487,6 +488,11 @@ export function DiscussionTurnPromptRow(props: DiscussionTurnPromptRowProps) {
               (attachment) => attachment.type === "image",
             )}
           />
+          {message.reviewTarget.screenshotImport ? (
+            <Text className="text-2xs text-foreground-secondary">
+              {formatDiscussionScreenshotImport(message.reviewTarget, m)}
+            </Text>
+          ) : null}
           {(message.reviewTarget.skippedOutsideRootScreenshotCount ?? 0) > 0 ? (
             <View className="flex-row items-start gap-1.5 rounded-xl border border-warning-border bg-warning px-2.5 py-1.5">
               <SymbolView
@@ -1361,6 +1367,7 @@ export interface DiscussionTurnSummaryRowProps {
   readonly canImplement?: boolean;
   readonly hasLiveImplementation?: boolean;
   readonly stageReviewSettled?: boolean;
+  readonly acceptance?: { readonly text: string; readonly warning: boolean } | undefined;
   readonly canStageReview?: boolean;
   readonly canReopenForReview?: boolean;
   readonly turnImplementations?: ReadonlyArray<DiscussionLinkableImplementation>;
@@ -1437,10 +1444,20 @@ export function DiscussionTurnSummaryRow(props: DiscussionTurnSummaryRowProps) {
 
   const hasSummaryOrChips =
     summaryState.status !== null || showManualSummarize || showManualImplement;
-  if (!hasSummaryOrChips && turnImplementations.length === 0) return null;
+  if (!hasSummaryOrChips && turnImplementations.length === 0 && !props.acceptance) return null;
 
   return (
     <View>
+      {props.acceptance ? (
+        <Text
+          className={cn(
+            "px-3.5 py-2 text-xs",
+            props.acceptance.warning ? "text-warning-foreground" : "text-foreground-secondary",
+          )}
+        >
+          {props.acceptance.text}
+        </Text>
+      ) : null}
       {summaryState.status !== null ? (
         <DiscussionSummaryCard
           flush

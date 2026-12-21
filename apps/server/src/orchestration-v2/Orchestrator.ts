@@ -9008,7 +9008,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         anchor === undefined ||
         anchor.status !== "completed" ||
         implementationAnchor === undefined ||
-        implementationAnchor.status !== "completed" ||
         hasBusyOrQueuedRun ||
         hasInterferenceSinceAnchor ||
         hasPendingUserMessage ||

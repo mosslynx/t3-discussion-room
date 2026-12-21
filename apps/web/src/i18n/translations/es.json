@@ -13956,6 +13956,7 @@
     ["max"],
     ")"
   ],
+  "57db4498cf01a96c": ["Cambios solicitados · ", ["stage"]],
   "38b3aeb2886c0491": ["Revisión automática detenida · ", ["stage"]],
   "37a9d2c065ab0888": "Revisa el resumen anterior y luego edita y envía correcciones a la implementación o acepta esta etapa.",
   "05be2d903cc2bf90": "Revisa las respuestas anteriores y luego edita y envía correcciones a la implementación o acepta esta etapa.",
@@ -13971,6 +13972,20 @@
   "562de827aa13afb1": "El hilo de implementación cambió o estuvo ocupado antes de enviar las revisiones automáticas. Comprueba el estado actual manualmente.",
   "935267d95eb2c75a": "Llegó nueva actividad a esta discusión antes de enviar las revisiones automáticas. Revisa los últimos mensajes manualmente.",
   "b882b5843e9613a8": "No se pudieron enviar revisiones automáticas al hilo de implementación. Revisa y envía correcciones manualmente.",
+  "a982e237d893946a": ["Capturas enviadas: ", ["submitted"], " · Importadas: ", ["imported"]],
+  "6ec01967322d1c1c": [
+    "Se omitieron otras ",
+    ["count"],
+    " por errores de lectura, archivos no válidos, duplicados o límites de tamaño."
+  ],
+  "240766225cf27a5b": "Resultado aceptado pese a que la instantánea está desactualizada.",
+  "7b143baba04ef88a": [
+    "Resultado aceptado pese a los cambios solicitados. Bloqueos pendientes: ",
+    ["count"],
+    "."
+  ],
+  "5228ac2788807060": "Revisión aprobada y resultado aceptado.",
+  "f52ffb66c715a024": "Resultado de la etapa aceptado.",
   "dd192dae7949b691": "Se omitió 1 captura fuera del worktree de implementación. Guarda las capturas dentro del worktree de implementación para incluirlas.",
   "669a87e946e56ac9": [
     "Se omitieron ",
@@ -24505,10 +24520,10 @@
   "9aa9092d1aaaa64d": "Informe de implementación no confiable · Instantánea congelada",
   "7221f7fe4447b8f7": "Informe de implementación no confiable",
   "86c5b69ecbc499d9": "Editar y enviar correcciones…",
+  "d7c4edaf77e2c14d": "Aceptar de todos modos",
   "17792352148bc54d": "Aceptar resultado actual",
   "beba1f66f1ef66c7": "Se enviaron automáticamente los bloqueos para su corrección.",
   "8aaab50d5e5eaad3": "Correcciones enviadas de vuelta a la implementación.",
-  "3c7f457c6e557678": "Resultado de fase aceptado.",
   "df20d45c44c1d604": "Respond",
   "0ab0d3e5c2a063ab": "Open",
   "d2ed95abcf0adbb2": "Reopen & review",

@@ -6222,6 +6222,60 @@ export function formatDiscussionStageReviewAutoStopReason(
   }
 }
 
+export function effectiveDiscussionReviewTurns(
+  steps: ReadonlyArray<Pick<WorkflowStep, "name" | "status" | "result">>,
+): ReadonlySet<number> {
+  const valid = new Set<number>();
+  for (const step of steps) {
+    const match = /^reply-(\d+)-\d+-\d+$/.exec(step.name);
+    if (match && step.status === "completed" && isDiscussionValidReplyText(step.result))
+      valid.add(Number(match[1]));
+  }
+  for (const review of resolveDiscussionStageReviews(steps)) {
+    if (
+      review.reviewTurn !== undefined &&
+      (review.status === "failed" || review.status === "cancelled" || review.status === "reviewing")
+    ) {
+      valid.delete(review.reviewTurn);
+    }
+  }
+  return valid;
+}
+
+export function formatDiscussionScreenshotImport(
+  target: DiscussionReviewTarget,
+  resolve: M = mSource,
+) {
+  if (!target.screenshotImport) return null;
+  const { submitted, imported } = target.screenshotImport;
+  const count = submitted - imported - (target.skippedOutsideRootScreenshotCount ?? 0);
+  const summary = resolve(msg`Screenshots submitted: ${{ submitted }} · Imported: ${{ imported }}`);
+  return count > 0
+    ? [
+        summary,
+        resolve(
+          msg`Skipped ${{ count }} more due to read errors, invalid files, duplicates or size limits.`,
+        ),
+      ].join(" ")
+    : summary;
+}
+
+export function stageReviewNeedsOverride(record: DiscussionStageReviewRecord) {
+  return record.stale === true || record.verdict?.decision === "revise";
+}
+
+export function stageReviewAcceptance(record: DiscussionStageReviewRecord, resolve: M = mSource) {
+  if (record.stale) return resolve(msg("Accepted despite an outdated snapshot."));
+  if (record.verdict?.decision === "revise") {
+    return resolve(
+      msg`Accepted despite requested revisions. Unresolved blockers: ${{ count: record.verdict.blockers.length }}.`,
+    );
+  }
+  if (record.verdict?.decision === "pass")
+    return resolve(msg("Review passed and result accepted."));
+  return resolve(msg("Stage result accepted."));
+}
+
 export function formatDiscussionStageReviewSkippedScreenshots(
   count: number,
   resolve: M = mSource,
@@ -6592,6 +6646,17 @@ export function deriveDiscussionStageReviewDisplay(input: {
         description:
           record.verdict?.reason ??
           formatDiscussionStageReviewAutoStopReason("revision_limit_reached", resolve),
+        verdictBlockers,
+        isAutoReviseChain,
+        isDispatchingAutoRevision: false,
+        stopActionLabel: resolve(msg("End handoff")),
+      };
+    }
+    if (record.verdict?.decision === "revise" && record.autoStopReason === undefined) {
+      return {
+        tone: "warning",
+        title: resolve(msg`Revisions requested · ${{ stage }}`),
+        description: record.verdict.reason,
         verdictBlockers,
         isAutoReviseChain,
         isDispatchingAutoRevision: false,

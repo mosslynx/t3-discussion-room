@@ -51,7 +51,11 @@ import WorkflowRunTagIndexMigration from "../persistence/Migrations/123_Workflow
 import WorkflowRunResultPreviewsMigration from "../persistence/Migrations/131_WorkflowRunResultPreviews.ts";
 import { type AgentResult, WorkflowAgentError, WorkflowAgents } from "./WorkflowAgents.ts";
 import { discussionMessageProblem, discussionTitle } from "./discussionMessage.ts";
-import { buildDiscussionSummaryPrompt, parseDiscussionSummaryResult } from "./discussionSummary.ts";
+import {
+  buildDiscussionSummaryPrompt,
+  discussionReviewCoverage,
+  parseDiscussionSummaryResult,
+} from "./discussionSummary.ts";
 import * as WorkflowEngine from "./WorkflowEngine.ts";
 import * as WorkflowRuntime from "./WorkflowRuntime.ts";
 import * as Workflows from "./Workflows.ts";
@@ -174,7 +178,11 @@ it.effect(
       const { fileSystem, at, runtime } = yield* setup({
         wrap: (fileSystem) => ({
           ...fileSystem,
-          watch: () => Stream.fromQueue(changed),
+          watch: (_, options) =>
+            Stream.suspend(() => {
+              options?.onReady?.();
+              return Stream.fromQueue(changed);
+            }),
         }),
       });
       const writeOutside = (name: string, contents: string) =>
@@ -751,8 +759,12 @@ const discussionRuntime = Effect.fn("discussionRuntime")(function* (
       Effect.forEach(Array.from({ length: count }), () => Queue.take(starts)),
       (values) => values.toSorted((a, b) => a.origin.step.localeCompare(b.origin.step)),
     );
-  const end = (input: Started, reply: string, ending: AgentResult["ending"] = "completed") =>
-    Deferred.succeed(turns.get(input.key)!, { ending, reply, detail: ending });
+  const end = (
+    input: Started,
+    reply: string,
+    ending: AgentResult["ending"] = "completed",
+    failure?: Pick<AgentResult, "detail" | "failureClass">,
+  ) => Deferred.succeed(turns.get(input.key)!, { ending, reply, detail: ending, ...failure });
   const db = <A, E>(query: (sql: SqlClient.SqlClient) => Effect.Effect<A, E>) =>
     Effect.flatMap(SqlClient.SqlClient, query).pipe(Effect.provide(database));
   return {
@@ -2687,6 +2699,23 @@ it.effect(
         models: fourModels,
         question: "review the game",
       } as const;
+      const coverage = discussionReviewCoverage(
+        basePost,
+        fourMembers,
+        new Set([0, 1, 3]),
+        new Map([[2, "403 Insufficient user quota"]]),
+      );
+      const prompt = buildDiscussionSummaryPrompt({
+        question: "Stage review",
+        replies: [],
+        stageVerdict: { coverage, hostLanguageSample: "检查游戏" },
+      });
+      assert.include(prompt, '"invited":4,"completed":3');
+      assert.include(
+        prompt,
+        '"name":"Antigravity","status":"missing","reason":"quota or billing limit"',
+      );
+      assert.include(prompt, "Never claim unanimous approval");
       yield* Effect.gen(function* () {
         const { runId, ready, send, update, cancel } = yield* openChat(
           basePost,
@@ -2755,12 +2784,18 @@ it.effect(
         yield* send(2, { ...basePost, question: "round 3", followUps: 2 });
         const turn2Pass0 = yield* take(4);
         yield* end(turn2Pass0[1]!, "only healthy");
-        for (const failedMember of [turn2Pass0[0]!, turn2Pass0[2]!, turn2Pass0[3]!]) {
-          yield* end(failedMember, "", "failed");
-        }
-        for (const retry of yield* take(3)) {
-          yield* end(retry, "", "failed");
-        }
+        yield* end(turn2Pass0[0]!, "", "failed", { detail: "403 Insufficient user quota" });
+        yield* end(turn2Pass0[2]!, "", "failed", {
+          failureClass: "usage_limit",
+          detail: "try later",
+        });
+        yield* end(turn2Pass0[3]!, "", "failed", {
+          failureClass: "transport_error",
+          detail: "connection lost",
+        });
+        const transientRetry = yield* Queue.take(starts);
+        assert.equal(transientRetry.origin.step, "reply-2-0-3");
+        yield* end(transientRetry, "", "failed");
         yield* ready(3);
         assert.equal(yield* Queue.size(starts), 0);
 

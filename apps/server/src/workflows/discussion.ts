@@ -16,6 +16,8 @@ import {
   DiscussionSummaryModel,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   resolveDiscussionReviewSnapshot,
+  resolveDiscussionStageReviews,
+  type DiscussionReviewSnapshot,
   type RuntimeMode,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -37,6 +39,7 @@ import {
   discussionTitle,
 } from "./discussionMessage.ts";
 import {
+  discussionReviewCoverage,
   discussionSummaryAgent,
   discussionSummaryTarget,
   type DiscussionSummaryReply,
@@ -308,6 +311,20 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
       ? (yield* run.store.steps(run.runId)).map((step) => [step.name, step] as const)
       : [],
   );
+  const cancelledReviews = new Set(
+    resolveDiscussionStageReviews(
+      Array.from(recorded.values(), (step) => ({
+        name: step.name,
+        status: step.status,
+        result:
+          step.name.startsWith("stage-review-") && step.result_json
+            ? jsonValue(step.result_json)
+            : null,
+      })),
+    )
+      .filter((review) => review.status === "cancelled" || review.status === "failed")
+      .map((review) => review.reviewId),
+  );
   // Rebuilt from journaled turns on replay. A private thread never serves public or independent turns.
   const threads = new Map<string, DiscussionBranch>();
   const history: { scope: string; entry: Spoken }[] = [];
@@ -322,6 +339,7 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
   const reviewBaselineKey = (turnScope: string, threadId: string) => `${turnScope}\0${threadId}`;
   const scopePreviousReviewOid = new Map<string, string>();
   let message = first;
+  let hostLanguageSample = first.visibility === "public" ? first.question : "";
   for (let turn = 0; ; turn++) {
     const turnMembers = message.members ?? initialMembers;
     const turnRemoved = message.removedMembers ?? [];
@@ -337,6 +355,9 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
       if (problem) return yield* stop(problem);
     }
     const { visibility, question, quotes, models } = message;
+    if (visibility === "public" && !message.reviewTarget?.stageReviewId && question.trim()) {
+      hostLanguageSample = question;
+    }
     const turnRuntimeMode = message.runtimeMode ?? defaultRuntimeMode ?? "approval-required";
     const audience = discussionAudienceOf(message, turnMembers.length);
     const scope = discussionScope(message, turnMembers.length);
@@ -377,6 +398,7 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
           null);
     let stopped = false;
     let preparedReview: PreparedDiscussionReviewPayload | null = null;
+    let reviewSnapshot: DiscussionReviewSnapshot | null = null;
     if (turn < replayUntil) {
       const savedStep = recorded.get(discussionReviewStep(turn));
       const savedSnapshot = savedStep
@@ -392,19 +414,9 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
           )
         : null;
       if (savedSnapshot !== null) {
-        if (!isolated && savedSnapshot.targetOid !== null) {
+        reviewSnapshot = savedSnapshot;
+        if (!isolated && savedSnapshot.targetOid !== null)
           scopeBaseRef.set(scope, savedSnapshot.targetOid);
-          scopePreviousReviewOid.set(
-            reviewBaselineKey(scope, savedSnapshot.threadId),
-            savedSnapshot.targetOid,
-          );
-        }
-        if (!isolated) {
-          history.push({
-            scope,
-            entry: { author: "system", text: formatDiscussionReviewHistoryMarker(savedSnapshot) },
-          });
-        }
       }
     } else if (message.reviewTarget !== undefined && !message.shareOnly && speakers.length > 0) {
       const reviewTarget = message.reviewTarget;
@@ -467,11 +479,10 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
               reviewTarget,
               recipients: reviewRecipients,
             });
-            yield* run.store.recordDiscussionChange(
-              run.runId,
-              discussionReviewStep(turn),
-              prepared.snapshot,
-            );
+            yield* run.store.recordDiscussionChange(run.runId, discussionReviewStep(turn), {
+              ...prepared.snapshot,
+              reviewed: false,
+            });
             return {
               snapshot: prepared.snapshot,
               historyMarker: prepared.historyMarker,
@@ -509,19 +520,9 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
               },
             };
           }
-          if (!isolated && preparedReview.snapshot.targetOid !== null) {
-            scopeBaseRef.set(scope, preparedReview.snapshot.targetOid);
-            scopePreviousReviewOid.set(
-              reviewBaselineKey(scope, preparedReview.snapshot.threadId),
-              preparedReview.snapshot.targetOid,
-            );
-          }
-          if (!isolated) {
-            history.push({
-              scope,
-              entry: { author: "system", text: preparedReview.historyMarker },
-            });
-          }
+          reviewSnapshot = preparedReview.snapshot;
+          if (!isolated && reviewSnapshot.targetOid !== null)
+            scopeBaseRef.set(scope, reviewSnapshot.targetOid);
         } else if (reviewTarget.stageReviewId !== undefined) {
           // Automated stage reviews must fail closed rather than collecting blind reviews without
           // the frozen snapshot or untrusted report when the implementation thread became unavailable.
@@ -548,6 +549,8 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
       (a, b) => turnMembers[b]!.name.length - turnMembers[a]!.name.length,
     );
     const summaryReplies: DiscussionSummaryReply[] = [];
+    const completedReviewers = new Set<number>();
+    const failures = new Map<number, string>();
     for (let pass = 0; !message.shareOnly && speakers.length; pass++) {
       const plans = speakers.map((member) => {
         const key = `${branchScope}/${member}`;
@@ -727,13 +730,17 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
           });
         }
         if (answer.outcome === "failed" || !answer.value.trim()) {
-          if (answer.outcome === "failed" && answer.stopped) stopped = true;
+          if (answer.outcome === "failed") {
+            if (answer.stopped) stopped = true;
+            failures.set(member, "reason" in answer ? answer.reason : "review failed");
+          }
           complete = false;
           failed.add(member);
           continue;
         }
         succeeded++;
         const entry = { member, author: turnMembers[member]!.name, text: answer.value };
+        if (message.reviewTarget && isSummaryReply(entry.text)) completedReviewers.add(member);
         if (message.autoSummarize !== undefined && isSummaryReply(entry.text))
           summaryReplies.push({ author: entry.author, pass, text: entry.text });
         if (pass && message.followUps && answer.value.trim() === DISCUSSION_PASS) {
@@ -813,13 +820,6 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
       if (nextSpeaker === null || turnMembers[nextSpeaker] === undefined) break;
       speakers = [nextSpeaker];
     }
-    if (turn + 1 < replayUntil) {
-      const saved = recorded.get(discussionMessageStep(turn + 1));
-      const decoded = saved?.result_json ? decodeMessage(saved.result_json) : Option.none();
-      if (Option.isNone(decoded)) return yield* stop("This discussion is missing a message.");
-      message = decoded.value;
-      continue;
-    }
     const choice = message.autoSummarize;
     const requiresStageVerdict = message.reviewTarget?.requiresVerdict === true;
     if (
@@ -871,8 +871,18 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
         );
         if (target) {
           const summaryQuotes = post.quotes.map(({ author, text }) => ({ author, text }));
-          const stageVerdictContext = requiresStageVerdict
+          const stageVerdictContext = message.reviewTarget
             ? {
+                coverage: discussionReviewCoverage(
+                  message,
+                  turnMembers,
+                  completedReviewers,
+                  failures,
+                ),
+                hostLanguageSample: message.reviewTarget.stageReviewId
+                  ? hostLanguageSample
+                  : undefined,
+                requiresVerdict: requiresStageVerdict,
                 stage: message.reviewTarget?.stage,
                 focus: message.reviewTarget?.focus,
                 reportStatus: message.reviewTarget?.report?.status,
@@ -904,6 +914,59 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
           );
         }
       }
+    }
+    if (!isolated && message.reviewTarget) {
+      const snapshot = reviewSnapshot;
+      const stageReviewId = message.reviewTarget.stageReviewId;
+      let reviewed = false;
+      if (snapshot !== null) {
+        if (turn < replayUntil) {
+          reviewed =
+            snapshot.reviewed !== false &&
+            completedReviewers.size > 0 &&
+            (stageReviewId === undefined || !cancelledReviews.has(stageReviewId)) &&
+            !(yield* run.store.marked(run.runId, discussionStopKey(turn)));
+        } else {
+          reviewed = yield* Activity.make({
+            name: `discussion/review-result/${turn}`,
+            success: Schema.Boolean,
+            execute: Effect.gen(function* () {
+              const valid =
+                !stopped &&
+                completedReviewers.size > 0 &&
+                !(yield* run.store.marked(run.runId, discussionStopKey(turn)));
+              yield* run.store.stepResult(
+                run.runId,
+                discussionReviewStep(turn),
+                { ...snapshot, reviewed: valid },
+                undefined,
+                true,
+              );
+              return valid;
+            }),
+          });
+        }
+      }
+      if (reviewed && snapshot && snapshot.targetOid !== null) {
+        scopePreviousReviewOid.set(reviewBaselineKey(scope, snapshot.threadId), snapshot.targetOid);
+      }
+      history.push({
+        scope,
+        entry: {
+          author: "system",
+          text:
+            reviewed && snapshot
+              ? formatDiscussionReviewHistoryMarker(snapshot)
+              : `Review turn ${turn} was cancelled or incomplete. No formal review conclusion was reached. This is historical context only. Do not resume the review.`,
+        },
+      });
+    }
+    if (turn + 1 < replayUntil) {
+      const saved = recorded.get(discussionMessageStep(turn + 1));
+      const decoded = saved?.result_json ? decodeMessage(saved.result_json) : Option.none();
+      if (Option.isNone(decoded)) return yield* stop("This discussion is missing a message.");
+      message = decoded.value;
+      continue;
     }
     const next = yield* wait(discussionMessageStep(turn + 1), { returns: DiscussionMessage });
     if (Option.isNone(next)) return;

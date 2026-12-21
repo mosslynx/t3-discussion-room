@@ -127,70 +127,40 @@ export function collectImplementationRunCohort(input: {
   readonly implementationRunId?: RunId | undefined;
   readonly settledRunId?: RunId | undefined;
 }): ReadonlySet<RunId> {
+  const root = input.implementationRunId ?? input.settledRunId;
   const cohort = new Set<RunId>();
-  if (input.implementationRunId !== undefined) cohort.add(input.implementationRunId);
-  if (input.settledRunId !== undefined) cohort.add(input.settledRunId);
-  const messagesByRun = new Map<
-    RunId,
-    Array<
-      Pick<
-        OrchestrationV2ConversationMessage,
-        "role" | "runId" | "delegatedCompletion" | "notification" | "createdBy"
-      >
-    >
-  >();
-  for (const message of input.messages ?? []) {
-    if (message.role !== "user" || message.runId === null) continue;
-    const list = messagesByRun.get(message.runId);
-    if (list) list.push(message);
-    else messagesByRun.set(message.runId, [message]);
+  if (root === undefined) return cohort;
+  // Restart and quota recovery inherit any work still pending from the interrupted run.
+  const recoveryParents = new Map<RunId, RunId>();
+  const children = new Map<RunId, RunId[]>();
+  const link = (parent: RunId | undefined, child: RunId) => {
+    if (parent === undefined) return;
+    const list = children.get(parent);
+    if (list) list.push(child);
+    else children.set(parent, [child]);
+  };
+  for (const run of input.runs) {
+    const parent = run.restartContinuationOfRunId ?? run.usageLimitContinuationOfRunId;
+    if (parent !== undefined) recoveryParents.set(run.id, parent);
+    link(parent, run.id);
   }
-  let grew = true;
-  while (grew) {
-    grew = false;
-    for (const run of input.runs) {
-      if (cohort.has(run.id)) {
-        if (
-          run.restartContinuationOfRunId !== undefined &&
-          !cohort.has(run.restartContinuationOfRunId)
-        ) {
-          cohort.add(run.restartContinuationOfRunId);
-          grew = true;
-        }
-        if (
-          run.usageLimitContinuationOfRunId !== undefined &&
-          !cohort.has(run.usageLimitContinuationOfRunId)
-        ) {
-          cohort.add(run.usageLimitContinuationOfRunId);
-          grew = true;
-        }
-        for (const msg of messagesByRun.get(run.id) ?? []) {
-          const parentId =
-            msg.delegatedCompletion?.parentRunId ??
-            (msg.createdBy !== "user" ? msg.notification?.sourceRunId : undefined);
-          if (parentId !== undefined && !cohort.has(parentId)) {
-            cohort.add(parentId);
-            grew = true;
-          }
-        }
-        continue;
-      }
-      const isAutoContinuation =
-        (run.restartContinuationOfRunId !== undefined &&
-          cohort.has(run.restartContinuationOfRunId)) ||
-        (run.usageLimitContinuationOfRunId !== undefined &&
-          cohort.has(run.usageLimitContinuationOfRunId));
-      const isSystemDelegatedWake = (messagesByRun.get(run.id) ?? []).some((msg) => {
-        const parentId =
-          msg.delegatedCompletion?.parentRunId ??
-          (msg.createdBy !== "user" ? msg.notification?.sourceRunId : undefined);
-        return parentId !== undefined && cohort.has(parentId);
-      });
-      if (isAutoContinuation || isSystemDelegatedWake) {
-        cohort.add(run.id);
-        grew = true;
-      }
-    }
+  for (const message of input.messages ?? []) {
+    if (message.role !== "user" || message.runId === null || message.createdBy === "user") continue;
+    link(
+      message.delegatedCompletion?.parentRunId ?? message.notification?.sourceRunId,
+      message.runId,
+    );
+  }
+  // A waiter result alone never establishes ancestry.
+  for (
+    let id: RunId | undefined = root;
+    id !== undefined && !cohort.has(id);
+    id = recoveryParents.get(id)
+  ) {
+    cohort.add(id);
+  }
+  for (const parent of cohort) {
+    for (const child of children.get(parent) ?? []) cohort.add(child);
   }
   return cohort;
 }
@@ -231,8 +201,25 @@ export function hasIndependentRunOrUserSteerSinceAnchor(input: {
 }): boolean {
   const cohort = collectImplementationRunCohort(input);
   if (cohort.size === 0) return false;
+  if (input.settledRunId !== undefined && !cohort.has(input.settledRunId)) return true;
   const cohortRuns = input.runs.filter((run) => cohort.has(run.id));
-  if (cohortRuns.length === 0) return false;
+  const root = input.implementationRunId ?? input.settledRunId;
+  if (
+    !cohortRuns.some((run) => run.id === root) ||
+    (input.settledRunId !== undefined && !cohortRuns.some((run) => run.id === input.settledRunId))
+  )
+    return true;
+  if (input.settledRunId !== undefined) {
+    const origin = cohortRuns.find((run) => run.id === root);
+    if (
+      origin?.status !== "completed" &&
+      !cohortRuns.some(
+        (run) =>
+          run.restartContinuationOfRunId === root || run.usageLimitContinuationOfRunId === root,
+      )
+    )
+      return true;
+  }
 
   let earliestCohortRun = cohortRuns[0]!;
   for (let i = 1; i < cohortRuns.length; i += 1) {

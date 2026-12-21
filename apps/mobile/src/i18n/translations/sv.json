@@ -4704,6 +4704,20 @@
   "562de827aa13afb1": "Implementationstråden ändrades eller blev upptagen innan automatiska ändringar kunde skickas. Kontrollera trådstatusen manuellt.",
   "935267d95eb2c75a": "Ny aktivitet kom in i denna diskussion innan automatiska ändringar kunde skickas. Granska de senaste meddelandena manuellt.",
   "b882b5843e9613a8": "Det gick inte att skicka automatiska ändringar tillbaka till implementationstråden. Granska och skicka ändringar manuellt.",
+  "a982e237d893946a": ["Inskickade skärmbilder: ", ["submitted"], " · Importerade: ", ["imported"]],
+  "6ec01967322d1c1c": [
+    "Ytterligare ",
+    ["count"],
+    " hoppades över på grund av läsfel, ogiltiga filer, dubbletter eller storleksgränser."
+  ],
+  "240766225cf27a5b": "Resultatet accepterades trots att ögonblicksbilden är inaktuell.",
+  "7b143baba04ef88a": [
+    "Resultatet accepterades trots begärda ändringar. Kvarstående blockerande problem: ",
+    ["count"],
+    "."
+  ],
+  "5228ac2788807060": "Granskningen är godkänd och resultatet har accepterats.",
+  "f52ffb66c715a024": "Etappens resultat har accepterats.",
   "dd192dae7949b691": "Hoppade över 1 skärmdump utanför implementationens worktree. Spara skärmdumpar i implementationens worktree för att inkludera dem.",
   "669a87e946e56ac9": [
     "Hoppade över ",
@@ -12698,6 +12712,7 @@
   "97f4f14d865d23f3": "Sends only these follow-up instructions to the linked thread.",
   "c3be8d36d9aedd77": "Updating members…",
   "4d61d13c3031c184": "Wait for the current round to finish before changing members.",
+  "3780600eaf8a9e82": "Godkänn ändå",
   "d3eb4cc2490b1de1": "Reopen this discussion to continue messaging.",
   "378da0e44ec94070": "Resume this discussion before sending a message.",
   "f56c7277c4a9ad74": "Restore the removed member above to message this channel.",
@@ -12806,6 +12821,7 @@
     " blockerare kvarstår"
   ],
   "0d9a8f9aa45e1801": ["Gräns för automatiska ändringar nådd (", ["current"], "/", ["max"], ")"],
+  "57db4498cf01a96c": ["Ändringar begärda · ", ["stage"]],
   "38b3aeb2886c0491": ["Automatisk ändring stoppad · ", ["stage"]],
   "37a9d2c065ab0888": "Granska sammanfattningen ovan och redigera och skicka ändringar tillbaka till implementationen eller acceptera steget.",
   "05be2d903cc2bf90": "Granska svaren ovan och redigera och skicka ändringar tillbaka till implementationen eller acceptera steget.",

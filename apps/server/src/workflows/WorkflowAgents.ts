@@ -1,5 +1,6 @@
 import {
   DiscussionMaterials,
+  OrchestrationV2ProviderFailureClass,
   getProviderAttachmentLimitError,
   type ModelSelection,
   type OrchestrationV2ThreadLaunchWorkspaceStrategy,
@@ -87,6 +88,7 @@ export const AgentResult = Schema.Struct({
    * again; `failed` is the turn dying underneath the agent.
    */
   ending: Schema.Literals(["completed", "failed", "stopped"]),
+  failureClass: Schema.optionalKey(OrchestrationV2ProviderFailureClass),
   detail: Schema.String,
   reply: Schema.String,
   /** What the agent submitted against the output schema, when it did. */

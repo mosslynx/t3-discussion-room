@@ -123,6 +123,7 @@ describe("ProviderContinuationService", () => {
         threadId,
         providerThreadId,
         driver,
+        sourceRunId: RunId.make("origin"),
         detail: "Delegated task completed.",
         notification,
         delivery: "message_text",
@@ -134,7 +135,10 @@ describe("ProviderContinuationService", () => {
       assert.isDefined(message);
       assert.equal(message.creationSource, "server");
       assert.equal(message.text, "Delegated task completed.");
-      assert.deepEqual(message.notification, notification);
+      assert.deepEqual(message.notification, {
+        ...notification,
+        sourceRunId: RunId.make("origin"),
+      });
     }).pipe(Effect.provide(harnessLayer("continuation-message-text")), Effect.scoped),
   );
 

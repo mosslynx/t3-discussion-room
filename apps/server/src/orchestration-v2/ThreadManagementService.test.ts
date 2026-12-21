@@ -1820,6 +1820,45 @@ it.effect(
           },
         ],
       });
+      // A provider wake can finish work begun by a delegated completion on the same thread.
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`${threadId}:r8-background`),
+        threadId,
+        messageId: MessageId.make(`${threadId}:m8-background`),
+        text: "Background activity updated",
+        notification: {
+          source: { kind: "background_task" },
+          sourceRunId: r7CleanW.id,
+          outcome: "updated",
+          summary: "Background activity updated",
+        },
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      });
+      const r8 = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make(`${threadId}:r8:done`),
+            type: "run.updated",
+            threadId,
+            runId: r8.id,
+            occurredAt: now,
+            payload: { ...r8, status: "completed", startedAt: now, completedAt: now },
+          },
+        ],
+      });
+      const settled = yield* threads.waitForThread({
+        projectId,
+        threadId,
+        runId: r6CleanA.id,
+        untilDelegatedWorkSettled: true,
+        timeoutMs: 1000,
+      });
+      expect(settled.resultRun?.id).toBe(r8.id);
       const cleanWakeOk = yield* threads.sendToThread({
         projectId,
         threadId,
@@ -1831,7 +1870,7 @@ it.effect(
         createdBy: "system",
         creationSource: "server",
         requireIdleAfterRun: {
-          afterRunId: r7CleanW.id,
+          afterRunId: r8.id,
           implementationRunId: r6CleanA.id,
           expectedProjectId: projectId,
           expectedRuntimeMode: "full-access",

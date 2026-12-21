@@ -4,6 +4,8 @@ import {
   canUseDiscussionSwarmToggle,
   clampDiscussionFollowUps,
   deriveDiscussionStageReviewDisplay,
+  stageReviewNeedsOverride,
+  stageReviewAcceptance,
   discussionBranchSummaries,
   discussionDisplayTitle,
   discussionIndependentPriorRoundCount,
@@ -1480,6 +1482,10 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         resolve: m,
       })
     : null;
+  const acceptLabel =
+    activeStageReview && stageReviewNeedsOverride(activeStageReview)
+      ? gt`Accept anyway`
+      : gt`Accept`;
   const latestFailedStageReview = stageReviewIndex?.latestFailed ?? null;
   const stageReviewsByTurn =
     stageReviewIndex?.byTurn ?? new Map<number, ReadonlyArray<DiscussionStageReviewRecord>>();
@@ -3494,6 +3500,14 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         canImplement={canImplementTurn}
         hasLiveImplementation={hasLiveImplementation}
         stageReviewSettled={turnStageReview !== null && turnStageReview.status !== "failed"}
+        acceptance={
+          turnStageReview?.status === "completed" && turnStageReview.resolution === "accepted"
+            ? {
+                text: stageReviewAcceptance(turnStageReview, m),
+                warning: stageReviewNeedsOverride(turnStageReview),
+              }
+            : undefined
+        }
         canStageReview={canStageReview}
         canReopenForReview={canReopenForReview}
         turnImplementations={resolvedImplementations.byTurn.get(row.turn.turn)}
@@ -3932,7 +3946,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                         {canUpdate ? (
                           <Pressable
                             accessibilityRole="button"
-                            accessibilityLabel={gt`Accept`}
+                            accessibilityLabel={acceptLabel}
                             disabled={mutatingStageReview}
                             hitSlop={4}
                             onPress={() => {
@@ -3944,7 +3958,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                             }`}
                           >
                             <Text className="font-t3-semibold text-xs text-primary-foreground">
-                              {gt`Accept`}
+                              {acceptLabel}
                             </Text>
                           </Pressable>
                         ) : null}
@@ -4004,7 +4018,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                         {canUpdate ? (
                           <Pressable
                             accessibilityRole="button"
-                            accessibilityLabel={gt`Accept`}
+                            accessibilityLabel={acceptLabel}
                             disabled={mutatingStageReview}
                             hitSlop={4}
                             onPress={() => {
@@ -4016,7 +4030,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                             }`}
                           >
                             <Text className="font-t3-medium text-xs text-foreground">
-                              {gt`Accept`}
+                              {acceptLabel}
                             </Text>
                           </Pressable>
                         ) : null}

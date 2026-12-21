@@ -52,7 +52,11 @@ import {
 } from "@t3tools/contracts";
 import { delegatedTaskProgress } from "@t3tools/provider-core/server/subagentProjection";
 import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
-import { latestUnheldRun, runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
+import {
+  collectImplementationRunCohort,
+  latestUnheldRun,
+  runRanAfter,
+} from "@t3tools/shared/orchestrationV2ThreadError";
 import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as Clock from "effect/Clock";
@@ -1381,10 +1385,7 @@ const make = Effect.gen(function* () {
         ["runs", "messages", "subagents", "providerThreads"],
         { messageRoles: ["user"], monitorNotificationsOnly: true },
       );
-      // A run's work is its own tasks and the wakes they lead to, not what a message sent to the
-      // thread after it started: that would hold it until the whole queue drains. A later run
-      // counts when it continues a counted run or wakes for one. Notifications without a source
-      // run still count when they start a run on their own.
+      // Keep named waits scoped to the same proven descendants as review and dispatch.
       const laterRuns = all.runs
         .filter((run) => input.runId !== undefined && run.ordinal > anchorRun.ordinal)
         .toSorted((a, b) => a.ordinal - b.ordinal);
@@ -1395,41 +1396,16 @@ const make = Effect.gen(function* () {
               messageRoles: ["user"],
               messageRunIds: laterRuns.map((run) => run.id),
             })).messages;
-      const messagesByRun = Map.groupBy(laterMessages, (message) => message.runId);
-      const dropped = new Set<RunId>();
-      // Work an earlier run left open is that run's, unless the answering run continues it.
-      if (input.runId !== undefined) {
-        const runsById = new Map(all.runs.map((run) => [run.id, run]));
-        const continued = new Set<RunId>();
-        for (
-          let ancestor = anchorRun.restartContinuationOfRunId;
-          ancestor !== undefined && !continued.has(ancestor);
-          ancestor = runsById.get(ancestor)?.restartContinuationOfRunId
-        ) {
-          continued.add(ancestor);
-        }
-        for (const run of all.runs) {
-          if (run.ordinal < anchorRun.ordinal && !continued.has(run.id)) dropped.add(run.id);
-        }
-      }
-      for (const run of laterRuns) {
-        if (run.restartContinuationOfRunId !== undefined) {
-          if (dropped.has(run.restartContinuationOfRunId)) dropped.add(run.id);
-          continue;
-        }
-        const own = messagesByRun.get(run.id) ?? [];
-        const wakes = own.flatMap((message) => {
-          if (message.delegatedCompletion !== undefined) {
-            return [message.delegatedCompletion.parentRunId];
-          }
-          const sourceRunId = message.notification?.sourceRunId;
-          return sourceRunId === undefined ? [] : [sourceRunId];
-        });
-        if (wakes.some((parentRunId) => !dropped.has(parentRunId))) continue;
-        if (wakes.length > 0 || own.some((message) => message.notification === undefined))
-          dropped.add(run.id);
-      }
-      const kept = (runId: RunId | null | undefined) => runId == null || !dropped.has(runId);
+      const cohort =
+        input.runId === undefined
+          ? null
+          : collectImplementationRunCohort({
+              runs: all.runs,
+              messages: laterMessages,
+              implementationRunId: anchorRun.id,
+            });
+      const kept = (runId: RunId | null | undefined) =>
+        runId == null || cohort === null || cohort.has(runId);
       const records = {
         ...all,
         runs: all.runs.filter((run) => kept(run.id)),
@@ -1454,7 +1430,7 @@ const make = Effect.gen(function* () {
       // the result on, as that check does.
       const resultRun = progress.resultRun;
       const pending =
-        dropped.size === 0
+        records.runs.length === all.runs.length
           ? yield* orchestrator
               .delegatedTaskResultPending(input.threadId)
               .pipe(Effect.mapError(loadError))

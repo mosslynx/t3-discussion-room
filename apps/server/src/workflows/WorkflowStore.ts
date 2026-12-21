@@ -675,7 +675,8 @@ export const make = Effect.gen(function* () {
       effect.pipe(Effect.tap(() => Effect.flatMap(now, (at) => touchDiscussion(runId, at)))),
     );
   // Avoid acquiring another transaction for every unrelated workflow step.
-  const discussionStep = (name: string) => /^(?:message|reply|summary|first|second)-\d/.test(name);
+  const discussionStep = (name: string) =>
+    /^(?:message|reply|summary|review|first|second)-\d/.test(name);
   const stepChange =
     (runId: string, name: string) =>
     <A, E>(effect: Effect.Effect<A, E>) =>

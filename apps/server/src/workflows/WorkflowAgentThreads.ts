@@ -528,8 +528,13 @@ const make = Effect.gen(function* () {
             .pipe(Effect.option);
           const error = Option.getOrUndefined(records)?.turnItems.findLast(
             (item) => item.type === "error",
-          )?.failure.message;
-          return { ending, detail: error ? `${run.status}: ${error}` : run.status, reply: "" };
+          )?.failure;
+          return {
+            ending,
+            ...(error ? { failureClass: error.class } : {}),
+            detail: error ? `${run.status}: ${error.message}` : run.status,
+            reply: "",
+          };
         }
         const records = yield* threads
           .getThreadRecords(threadId, ["messages", "turnItems", "providerTurns"], {

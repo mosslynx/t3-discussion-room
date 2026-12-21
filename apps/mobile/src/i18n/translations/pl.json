@@ -4880,6 +4880,25 @@
   "562de827aa13afb1": "Wątek implementacji uległ zmianie lub był zajęty przed wysłaniem automatycznych poprawek. Sprawdź stan wątku ręcznie.",
   "935267d95eb2c75a": "W tej dyskusji pojawiła się nowa aktywność przed wysłaniem automatycznych poprawek. Sprawdź najnowsze wiadomości ręcznie.",
   "b882b5843e9613a8": "Nie udało się wysłać automatycznych poprawek do wątku implementacji. Przejrzyj i wyślij poprawki ręcznie.",
+  "a982e237d893946a": [
+    "Przesłane zrzuty ekranu: ",
+    ["submitted"],
+    " · Zaimportowane: ",
+    ["imported"]
+  ],
+  "6ec01967322d1c1c": [
+    "Pominięto kolejne zrzuty (",
+    ["count"],
+    ") z powodu błędów odczytu, nieprawidłowych plików, duplikatów lub limitów rozmiaru."
+  ],
+  "240766225cf27a5b": "Zaakceptowano wynik mimo nieaktualnej migawki.",
+  "7b143baba04ef88a": [
+    "Zaakceptowano wynik mimo prośby o poprawki. Nierozwiązane problemy blokujące: ",
+    ["count"],
+    "."
+  ],
+  "5228ac2788807060": "Weryfikacja zakończona pomyślnie, wynik zaakceptowany.",
+  "f52ffb66c715a024": "Zaakceptowano wynik etapu.",
   "dd192dae7949b691": "Pominięto 1 zrzut ekranu spoza worktree implementacji. Zapisz zrzuty w worktree implementacji, aby je dołączyć.",
   "669a87e946e56ac9": [
     "Pominięto zrzuty ekranu spoza worktree implementacji: ",
@@ -13827,6 +13846,7 @@
   "97f4f14d865d23f3": "Sends only these follow-up instructions to the linked thread.",
   "c3be8d36d9aedd77": "Updating members…",
   "4d61d13c3031c184": "Wait for the current round to finish before changing members.",
+  "3780600eaf8a9e82": "Zaakceptuj mimo to",
   "d3eb4cc2490b1de1": "Reopen this discussion to continue messaging.",
   "378da0e44ec94070": "Resume this discussion before sending a message.",
   "f56c7277c4a9ad74": "Restore the removed member above to message this channel.",
@@ -13942,6 +13962,7 @@
     ["max"],
     ")"
   ],
+  "57db4498cf01a96c": ["Poproszono o poprawki · ", ["stage"]],
   "38b3aeb2886c0491": ["Automatyczne poprawki zatrzymane · ", ["stage"]],
   "37a9d2c065ab0888": "Przejrzyj powyższe podsumowanie, a następnie edytuj i wyślij poprawki do implementacji lub zaakceptuj ten etap.",
   "05be2d903cc2bf90": "Przejrzyj powyższe odpowiedzi, a następnie edytuj i wyślij poprawki do implementacji lub zaakceptuj ten etap.",

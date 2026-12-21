@@ -4661,6 +4661,20 @@
   "562de827aa13afb1": "The implementation thread changed or became busy before automatic revisions could be sent. Check the latest thread state manually.",
   "935267d95eb2c75a": "New activity arrived in this discussion before automatic revisions could be sent. Review the latest messages manually.",
   "b882b5843e9613a8": "Could not send automatic revisions back to the implementation thread. Review and send revisions manually.",
+  "a982e237d893946a": ["Screenshots submitted: ", ["submitted"], " · Imported: ", ["imported"]],
+  "6ec01967322d1c1c": [
+    "Skipped ",
+    ["count"],
+    " more due to read errors, invalid files, duplicates or size limits."
+  ],
+  "240766225cf27a5b": "Accepted despite an outdated snapshot.",
+  "7b143baba04ef88a": [
+    "Accepted despite requested revisions. Unresolved blockers: ",
+    ["count"],
+    "."
+  ],
+  "5228ac2788807060": "Review passed and result accepted.",
+  "f52ffb66c715a024": "Stage result accepted.",
   "dd192dae7949b691": "Skipped 1 screenshot outside the implementation worktree. Save screenshots inside the implementation worktree to include them.",
   "669a87e946e56ac9": [
     "Skipped ",
@@ -12601,6 +12615,7 @@
   "97f4f14d865d23f3": "Sends only these follow-up instructions to the linked thread.",
   "c3be8d36d9aedd77": "Updating members…",
   "4d61d13c3031c184": "Wait for the current round to finish before changing members.",
+  "3780600eaf8a9e82": "Accept anyway",
   "d3eb4cc2490b1de1": "Reopen this discussion to continue messaging.",
   "378da0e44ec94070": "Resume this discussion before sending a message.",
   "f56c7277c4a9ad74": "Restore the removed member above to message this channel.",
@@ -12709,6 +12724,7 @@
     " blockers remain"
   ],
   "0d9a8f9aa45e1801": ["Auto-revision limit reached (", ["current"], "/", ["max"], ")"],
+  "57db4498cf01a96c": ["Revisions requested · ", ["stage"]],
   "38b3aeb2886c0491": ["Auto-revise stopped · ", ["stage"]],
   "37a9d2c065ab0888": "Review the summary above, then edit and send revisions back to implementation or accept this stage.",
   "05be2d903cc2bf90": "Review the replies above, then edit and send revisions back to implementation or accept this stage.",

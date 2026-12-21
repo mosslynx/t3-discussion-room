@@ -3,6 +3,7 @@ import {
   canUseDiscussionSwarmToggle,
   clampDiscussionFollowUps,
   discussionDefaultSummaryMember,
+  effectiveDiscussionReviewTurns,
   discussionDisplayTitle,
   discussionMentions,
   discussionMessageAudience,
@@ -2080,13 +2081,20 @@ export function isDiscussionImplementationReviewed(
   steps: ReadonlyArray<Pick<WorkflowStep, "name" | "status" | "result">>,
 ): boolean {
   const linkedTime = Date.parse(impl.link.linkedAt);
+  const effective = effectiveDiscussionReviewTurns(steps);
   for (const step of steps) {
     const match = /^review-(\d+)$/.exec(step.name);
     if (!match || step.status !== "completed") continue;
     const reviewTurn = Number(match[1]);
     if (!Number.isSafeInteger(reviewTurn)) continue;
     const snapshot = resolveDiscussionReviewSnapshot([step], reviewTurn);
-    if (snapshot === null || snapshot.threadId !== impl.link.threadId) continue;
+    if (
+      snapshot === null ||
+      snapshot.threadId !== impl.link.threadId ||
+      snapshot.reviewed === false ||
+      !effective.has(reviewTurn)
+    )
+      continue;
     const reviewedTime = Date.parse(snapshot.createdAt);
     if (
       reviewTurn > impl.link.turn ||

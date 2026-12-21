@@ -16,6 +16,7 @@ import {
   DISCUSSION_WORKFLOW,
   EnvironmentId,
   MessageId,
+  type OrchestrationMessageContext,
   NodeId,
   ProjectId,
   ProviderInstanceId,
@@ -45,7 +46,10 @@ import {
   type Project,
   type VcsError,
 } from "@t3tools/contracts";
-import { discussionContextRecord } from "@t3tools/shared/composerContextReferences";
+import {
+  discussionContextRecord,
+  projectComposerContextForProvider,
+} from "@t3tools/shared/composerContextReferences";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Digest from "effect/crypto/Digest";
@@ -104,6 +108,7 @@ import {
   DISCUSSION_IMPL_BASELINE_KEY_PREFIX,
   DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX,
   DISCUSSION_REVIEW_MAX_PROMPT_BYTES,
+  formatUntrustedStageReportSection,
   cleanupDiscussionReviewRefs,
   discussionImplementationDerivedIds,
   discussionImplementationRequestFingerprint,
@@ -1823,11 +1828,43 @@ it.layer(layerGitEnv)("discussionImplementation", (it) => {
           expect(turn11Start!.prompt).not.toContain("after-crash.ts");
           expect(turn11Start!.prompt).toContain("NOT synced (failed");
           expect(turn11Start!.prompt).not.toContain("Your cwd is synced");
-          yield* finish(turn11Start!.key, "retry verified");
+          yield* workflows.updateDiscussion({ runId, turn: 11, action: { _tag: "stop" } });
+          yield* finish(turn11Start!.key, "reply committed concurrently with stop");
           yield* workflows.waitFor(
             runId,
             (run) => run.status === "waiting" && run.detail === "message-12",
           );
+          const stopped = resolveDiscussionReviewSnapshot((yield* workflows.get(runId)).steps, 11);
+          expect(stopped?.reviewed).toBe(false);
+          yield* workflows.updateDiscussion({
+            runId,
+            turn: 12,
+            action: {
+              _tag: "send",
+              id: "review-after-stop",
+              message: {
+                visibility: "public",
+                quotes: [],
+                reviewTarget: { threadId: implThreadId },
+                recipients: [0],
+                automatic: false,
+                models: [
+                  { model: "gpt-5.4" },
+                  { model: "gemini-4-neon" },
+                  { model: "claude-sonnet-4-6" },
+                  { model: "gemini-2.5-pro" },
+                ],
+                question: "Check changes since last completed review",
+              },
+            },
+          });
+          const [nextReview] = yield* takeStarts(1);
+          expect(nextReview!.prompt).toContain("No formal review conclusion");
+          expect(nextReview!.prompt).toContain(
+            `incremental since last review): ${shaV4.slice(0, 7)}`,
+          );
+          yield* finish(nextReview!.key, "verified");
+          yield* workflows.waitFor(runId, (row) => row.detail === "message-13");
         }).pipe(Effect.provide(engineLayer));
       }),
   );
@@ -4201,6 +4238,31 @@ it.live(
         expect(dirtyRoot.reason).toContain("uncommitted changes");
       }
 
+      const chineseReport = {
+        ...validReport,
+        stage: "阶段验收",
+        completed: Array.from({ length: 7 }, (_, i) => "完成" + i + "改".repeat(200)),
+        verification: Array.from({ length: 7 }, (_, i) => "验证" + i + "测".repeat(145)),
+        deviations: ["偏差甲", "偏差乙", "偏差丙"],
+        openQuestions: ["待决甲", "待决乙", "待决丙"],
+      };
+      const formatted = formatUntrustedStageReportSection(chineseReport);
+      for (const item of [
+        ...chineseReport.verification,
+        ...chineseReport.openQuestions,
+        ...chineseReport.deviations,
+      ]) {
+        expect(formatted).toContain(item);
+      }
+      const bounded = formatUntrustedStageReportSection({
+        ...chineseReport,
+        completed: ["🚀".repeat(4000), "第二项"],
+      });
+      expect(bounded).toContain("2 items omitted");
+      expect(bounded).toContain("验证6");
+      expect(bounded).not.toContain("\uFFFD");
+      expect(Buffer.byteLength(bounded)).toBeLessThanOrEqual(10 * 1024);
+
       // Dirty isolated worktree freezes a checkpoint ref, and subsequent live edits do NOT leak into frozen review.
       yield* fs.writeFileString(
         NodePath.join(implDir, "src", "app.ts"),
@@ -4233,6 +4295,7 @@ it.live(
       expect(frozenWt.attachments.map((item) => item.name)).toEqual(["phase1-proof.png"]);
       expect(frozenWt.attachments[0]?.id.startsWith("pending-")).toBe(true);
       expect(frozenWt.skippedOutsideRootScreenshotCount).toBe(1);
+      expect(frozenWt.screenshotImport).toEqual({ submitted: 4, imported: 1 });
 
       // Verify screenshot ingestion directly rejects non-allowlisted root even for valid PNG.
       const rejectedOutside = yield* ingestStageReviewScreenshots({
@@ -4356,6 +4419,16 @@ it.live(
             }),
         } as unknown as ThreadManagement.ThreadManagementService["Service"]),
       );
+      const staleIsolated = yield* freezeDiscussionStageReviewSnapshot({
+        runId: "run-stage-snap",
+        reviewId: "stage-review:isolated-newer",
+        discussionProject: PROJ_A,
+        threadId: implWorktreeThreadId,
+        implementationRunId: boundRunId,
+        settledRunId: boundRunId,
+        report: validReport,
+      }).pipe(Effect.provide(rootWithNewerRunServices));
+      expect(staleIsolated).toMatchObject({ ok: false, reasonCode: "newer_run_started" });
       const sharedRootNewerRun = yield* freezeDiscussionStageReviewSnapshot({
         runId: "run-stage-snap",
         reviewId: "stage-review:root-newer",
@@ -4423,6 +4496,7 @@ it.live(
       const waitDeferredByRunId = new Map<RunId, Deferred.Deferred<OrchestrationV2Run>>();
       const capturedOutputSchemas: Array<unknown> = [];
       const capturedSendModes: Array<unknown> = [];
+      let sentText = "";
       let failAfterNextSendPersist = false;
       let nextRunSeq = 1;
 
@@ -4469,9 +4543,15 @@ it.live(
           readonly threadId: ThreadId;
           readonly messageId: MessageId;
           readonly mode?: string;
+          readonly context?: OrchestrationMessageContext;
+          readonly text: string;
           readonly outputSchema?: Readonly<Record<string, unknown>>;
         }) =>
           Effect.gen(function* () {
+            sentText = projectComposerContextForProvider({
+              text: input.text,
+              records: input.context?.records ?? [],
+            });
             capturedOutputSchemas.push(input.outputSchema);
             capturedSendModes.push(input.mode);
             const run = makeMockRun(input.threadId, input.messageId, input.outputSchema);
@@ -4610,6 +4690,9 @@ it.live(
             mockThreads,
             mockLaunches,
             mockTaskFolders,
+            Layer.succeed(ServerEnvironment.ServerEnvironment, {
+              getEnvironmentId: Effect.succeed(ENV_ID),
+            } as unknown as ServerEnvironment.ServerEnvironment["Service"]),
           ),
         ),
       );
@@ -4714,7 +4797,7 @@ it.live(
             member: 0,
             inheritMemberMemory: false,
             useSwarm: false,
-            stageReview: { stage: "Phase 1", focus: "Verify layout", followUps: 0 },
+            stageReview: { focus: "Verify layout", followUps: 0 },
           });
           expect(launched.implementationRunId).toBeDefined();
           expect(launched.stageReviewId).toBeDefined();
@@ -4814,6 +4897,7 @@ it.live(
           expect(awaitingRecord?.status).toBe("awaiting_confirmation");
           expect(awaitingRecord?.stale).toBe(false);
           expect(awaitingRecord?.reviewTurn).toBe(1);
+          expect(awaitingRecord?.stage).toBe("Phase 1");
           expect(awaitingRecord?.report?.completed).toEqual(["Built Phase 1 core"]);
 
           // Send revisions via continueThreadId + resolveStageReviewId + new Phase 2 stageReview.
@@ -4833,6 +4917,16 @@ it.live(
           expect(continued.threadId).toBe(launched.threadId);
           expect(continued.stageReviewId).toBeDefined();
           expect(continued.stageReviewId).not.toBe(awaitingRecord!.reviewId);
+          expect(sentText).toContain(
+            JSON.stringify({
+              turn: 1,
+              previousTurn: 0,
+              reviewId: awaitingRecord!.reviewId,
+              reviewTurn: 1,
+              snapshot: awaitingRecord!.snapshotOid!.slice(0, 7),
+            }),
+          );
+          expect(sentText).toMatch(/t3_discussion_read\(.*"turn":1\}\)/);
           expect(capturedSendModes.at(-1)).toBe("queue");
 
           const afterContinue = yield* workflows.get(runId);
@@ -5881,6 +5975,47 @@ it.live(
               completedAt: DateTime.makeUnsafe("2026-06-02T10:01:00.000Z"),
             })),
           );
+
+          // Recovery must not publish the fallback snapshot saved by an older server.
+          const outdatedId = "stage-review:stale-recovery";
+          const changes = yield* PubSub.subscribe(workflowStore.changes);
+          yield* workflowStore.recordDiscussionChange(
+            runId,
+            discussionStageReviewStep(
+              nextDiscussionStageReviewSeq(yield* workflowStore.steps(runId)),
+            ),
+            yield* encodeStageReviewRecord({
+              reviewId: outdatedId,
+              threadId: implThreadId,
+              implementationRunId: runsByThread.get(implThreadId)![0]!.id,
+              stage: "Older snapshot",
+              followUps: 0,
+              status: "armed",
+              preparedTurn: 1,
+              stale: true,
+              snapshotOid: implHead,
+              report: {
+                stage: "Older snapshot",
+                status: "ready_for_review",
+                completed: ["Done"],
+                verification: ["Checked"],
+              },
+              createdAt: "2026-06-02T10:01:01.000Z",
+              updatedAt: "2026-06-02T10:01:01.000Z",
+            }),
+          );
+          yield* workflows.sweep;
+          const savedReview = Effect.map(workflows.get(runId), (detail) =>
+            resolveDiscussionStageReviews(detail.steps).find(
+              (item) => item.reviewId === outdatedId,
+            ),
+          );
+          while ((yield* savedReview)?.status === "armed") yield* PubSub.take(changes);
+          expect(yield* savedReview).toMatchObject({
+            status: "failed",
+            reasonCode: "newer_run_started",
+          });
+          expect(yield* Queue.size(starts)).toBe(0);
 
           // P2-R9: persisted preparedAttachments + snapshotRef cleaned directly on
           // cancelStageReview BEFORE any watcher exists AND when impl thread was already deleted.
@@ -7922,7 +8057,7 @@ it.live(
             Effect.sync(() => {
               if (
                 migrateAfterSnapshot &&
-                fields.includes("checkpoints") &&
+                fields.includes("attempts") &&
                 id === ThreadId.make("thread-worktree-root-moved")
               ) {
                 migrateAfterSnapshot = false;
@@ -8106,7 +8241,7 @@ it.live(
             {
               project: PROJ_A,
               baseRef: baseSha,
-              question: "Design V2 auto-revise stage review",
+              question: "请检查本阶段的交付质量",
               mode: "chat",
               chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
               participants: [
@@ -8222,6 +8357,8 @@ it.live(
           const s1 = yield* Queue.take(starts);
           expect(s1.origin.step).toBe(discussionSummaryStep(1));
           expect(s1.prompt).toContain("```stage-verdict");
+          expect(s1.prompt).toContain('"hostLanguageSample":"请检查本阶段的交付质量"');
+          expect(s1.prompt).toContain("stage-verdict.blockers");
           yield* Deferred.succeed(turns.get(s1.key)!, {
             ending: "completed",
             detail: "",
@@ -8269,6 +8406,8 @@ it.live(
           );
           const msg1 = msg1Step?.result as DiscussionMessage;
           expect(msg1.reviewTarget?.skippedOutsideRootScreenshotCount).toBe(1);
+          expect(msg1.reviewTarget?.screenshotImport).toEqual({ submitted: 1, imported: 0 });
+          expect(childArmed!.r0.screenshotImport).toEqual({ submitted: 1, imported: 0 });
           expect(msg1.reviewTarget?.report?.screenshots).toBeUndefined();
 
           // Verify summary-1 stripped the stage-verdict block from markdown and persisted stageVerdict!
@@ -9451,6 +9590,64 @@ it.live(
             startedAt: DateTime.makeUnsafe("2026-06-01T10:21:25.000Z"),
             completedAt: DateTime.makeUnsafe("2026-06-01T10:21:30.000Z"),
           } as unknown as OrchestrationV2Run;
+          const chain = [runA, runU, runW].map((run, i) => ({ ...run, ordinal: 6 + i }));
+          const wakes = [runU, runW].map(
+            (run, i) =>
+              ({
+                role: "user",
+                createdBy: "agent",
+                runId: run.id,
+                notification: { source: { kind: "background_task" }, sourceRunId: chain[i]!.id },
+              }) as unknown as OrchestrationV2ConversationMessage,
+          );
+          const anchor = { implementationRunId: runA.id, settledRunId: runW.id };
+          expect(detectNewerRunInRecords(chain, anchor, { messages: wakes })).toBe(false);
+          const limited = { ...runA, status: "failed" as const };
+          const resumed = { ...runU, usageLimitContinuationOfRunId: limited.id };
+          expect(
+            detectNewerRunInRecords([limited, resumed, runW], anchor, { messages: [wakes[1]!] }),
+          ).toBe(false);
+          expect(detectNewerRunInRecords([limited, runU, runW], anchor, { messages: wakes })).toBe(
+            true,
+          );
+          expect(
+            detectNewerRunInRecords(
+              [
+                { ...runA, status: "cancelled" },
+                { ...runU, restartContinuationOfRunId: runA.id },
+                runW,
+              ],
+              anchor,
+              { messages: [wakes[1]!] },
+            ),
+          ).toBe(false);
+          expect(
+            detectNewerRunInRecords(chain, anchor, {
+              messages: [
+                wakes[0]!,
+                {
+                  ...wakes[1]!,
+                  notification: {
+                    source: { kind: "background_task" },
+                    outcome: "updated",
+                    summary: "Unknown origin",
+                  },
+                },
+              ],
+            }),
+          ).toBe(true);
+          expect(
+            detectNewerRunInRecords(chain, anchor, {
+              messages: [
+                ...wakes,
+                {
+                  role: "user",
+                  createdBy: "user",
+                  runId: runU.id,
+                } as OrchestrationV2ConversationMessage,
+              ],
+            }),
+          ).toBe(true);
           const wakeMsgW = {
             id: MessageId.make("r5-msg-w"),
             role: "user",
@@ -11538,7 +11735,7 @@ it.live(
             filter?: { readonly messageIds?: ReadonlyArray<MessageId> },
           ) =>
             Effect.gen(function* () {
-              if (failFreezeRecordsOnce && fields?.includes("checkpoints")) {
+              if (failFreezeRecordsOnce && fields?.includes("attempts")) {
                 failFreezeRecordsOnce = false;
                 if (onFreezeTransientHit !== null) {
                   yield* Deferred.succeed(onFreezeTransientHit, undefined);

@@ -680,12 +680,20 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
     let problem = turn.failed === undefined ? "" : `the agent could not be started: ${turn.failed}`;
     let stopped = false;
     let died = false;
+    let retryable = true;
     for (let correction = 0; turn.failed === undefined; correction++) {
       const result = yield* ended(turn, startedAt, round, correction);
       if (result.ending !== "completed") {
         stopped = result.ending === "stopped";
         died = result.ending === "failed";
-        problem = `the agent's turn was ${stopped ? "stopped" : "cut short"}: ${result.detail}`;
+        retryable =
+          result.failureClass !== "usage_limit" &&
+          result.failureClass !== "permission_error" &&
+          !/\b(?:insufficient (?:user )?(?:quota|credits?|balance)|insufficient_quota|billing (?:disabled|hard limit)|quota (?:exceeded|exhausted)|payment required|403\s+forbidden)\b/i.test(
+            result.detail,
+          );
+        const category = !retryable && result.failureClass ? `[${result.failureClass}] ` : "";
+        problem = `the agent's turn was ${stopped ? "stopped" : "cut short"}: ${category}${result.detail}`;
         break;
       }
       if (decodeOutput === undefined) {
@@ -751,7 +759,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
     // or on the same thread for a step that continues one, since only that thread has its project.
     // Anything else is not tried again behind a person's back: one they stopped, one that never
     // started, or one that did its work and would not give its result, which may have acted.
-    if (!summary && round % 2 === 0 && died && !lingers) {
+    if (!summary && round % 2 === 0 && died && retryable && !lingers) {
       // A provider can accept a fork locally but reject its first turn remotely.
       if (fork && !fallback && !turn.usedForkFallback) fallback = fork.forkFallback;
       else if (chatTurn) attemptThread = threadOf(turn);
