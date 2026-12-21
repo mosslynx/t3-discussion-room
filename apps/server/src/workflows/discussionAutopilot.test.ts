@@ -5,6 +5,7 @@ import {
   DISCUSSION_WORKFLOW,
   EnvironmentId,
   MessageId,
+  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ProviderInstanceId,
   RunId,
   type DiscussionAutopilotRecord,
@@ -37,6 +38,7 @@ import WorkflowRunSubjectMigration from "../persistence/Migrations/119_WorkflowR
 import WorkflowOpenedRunReceiptsMigration from "../persistence/Migrations/122_WorkflowOpenedRunReceipts.ts";
 import WorkflowRunTagIndexMigration from "../persistence/Migrations/123_WorkflowRunTagIndex.ts";
 import WorkflowRunResultPreviewsMigration from "../persistence/Migrations/131_WorkflowRunResultPreviews.ts";
+import { ServerConfig } from "../config.ts";
 import { discussion } from "./discussion.ts";
 import {
   decideAutopilot,
@@ -50,8 +52,12 @@ import {
   formatTrustedPauseRuleBlock,
   parsePlanVerdictSummaryResult,
 } from "./discussionAutopilot.ts";
+import { buildBudgetedDiscussionCatchUpPrompt } from "./discussionHistoryBudget.ts";
 import { formatStageReviewPromptNote } from "./discussionImplementation.ts";
-import { evaluateStageReviewVerdict } from "./discussionStageReview.ts";
+import {
+  cloneRetainedStageReviewScreenshots,
+  evaluateStageReviewVerdict,
+} from "./discussionStageReview.ts";
 import {
   buildDiscussionSummaryPrompt,
   discussionReviewCoverage,
@@ -1033,6 +1039,152 @@ it.effect(
             openPoints: [],
           },
         });
+        yield* workflows.cancel(runId);
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("1 second"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+const ONE_PIXEL_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+  "base64",
+);
+
+it.effect(
+  "cloneRetainedStageReviewScreenshots preserves sanitized original filenames and rejects traversal",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const attachmentsDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-clone-screenshots-",
+      });
+      const id1 = "workflow-abc12345-1111-4111-8111-111111111111-png";
+      const id2 = "workflow-abc12345-2222-4222-8222-222222222222-png";
+      const id3 = "workflow-abc12345-3333-4333-8333-333333333333-png";
+      const id4 = "workflow-abc12345-4444-4444-8444-444444444444-png";
+      for (const id of [id1, id2, id3, id4]) {
+        yield* fileSystem.writeFile(path.join(attachmentsDir, `${id}.png`), ONE_PIXEL_PNG);
+      }
+
+      const cloned = yield* cloneRetainedStageReviewScreenshots([
+        { id: id1, name: "shelf.png" },
+        { id: id2, name: "nested/dir/bookmark.png" },
+        { id: id3, name: "../../etc/passwd" },
+        id4,
+      ]).pipe(
+        Effect.provideService(ServerConfig, {
+          attachmentsDir,
+        } as ServerConfig["Service"]),
+      );
+
+      expect(cloned).toHaveLength(4);
+      expect(cloned[0]?.name).toBe("shelf.png");
+      expect(cloned[1]?.name).toBe("bookmark.png");
+      expect(cloned[2]?.name).toBe(`${id3}.png`);
+      expect(cloned[3]?.name).toBe(`${id4}.png`);
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "pre-send input-limit failures emit structured reasonCode and char counts in budget helper and discussion delivery step",
+  () =>
+    Effect.gen(function* () {
+      const zeroBudget = buildBudgetedDiscussionCatchUpPrompt({
+        allowedScope: "public",
+        priorRecords: [],
+        currentTurn: 0,
+        currentEntries: [{ author: "user", text: "Hello" }],
+        currentQuoted: [],
+        reviewPrefix: null,
+        isStageReview: false,
+        isolated: false,
+        includeHistory: false,
+        pass: 0,
+        followUps: undefined,
+        summariesByTurn: new Map(),
+        historyDocument: null,
+        historyAttachmentName: null,
+        maxBriefChars: 0,
+      });
+      expect(zeroBudget).toMatchObject({
+        ok: false,
+        reasonCode: "input_limit_exceeded",
+        limitChars: 0,
+        maxInputChars: PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+      });
+
+      const overBudget = buildBudgetedDiscussionCatchUpPrompt({
+        allowedScope: "public",
+        priorRecords: [],
+        currentTurn: 0,
+        currentEntries: [{ author: "user", text: "X".repeat(500) }],
+        currentQuoted: [],
+        reviewPrefix: null,
+        isStageReview: false,
+        isolated: false,
+        includeHistory: false,
+        pass: 0,
+        followUps: undefined,
+        summariesByTurn: new Map(),
+        historyDocument: null,
+        historyAttachmentName: null,
+        maxBriefChars: 200,
+      });
+      expect(overBudget).toMatchObject({
+        ok: false,
+        reasonCode: "input_limit_exceeded",
+        limitChars: 200,
+        maxInputChars: PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+      });
+      if (!overBudget.ok) {
+        expect(overBudget.actualChars).toBeGreaterThan(200);
+      }
+
+      const { runtime } = yield* makeDiscussionTestRuntime();
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+        const { runId } = yield* workflows.start(
+          DISCUSSION_WORKFLOW,
+          {
+            project: "proj-1",
+            baseRef: "c".repeat(40),
+            question: "Y".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS - 50),
+            mode: "chat",
+            participants: fourMembers.slice(0, 2),
+            chat: {
+              visibility: "public",
+              recipients: [0, 1],
+              automatic: false,
+              quotes: [],
+            },
+          },
+          { idempotencyKey: "structured-pre-send-input-limit" },
+        );
+        yield* workflows.waitFor(runId, (row) => row.detail === "message-1");
+        const detail = yield* workflows.get(runId);
+        const deliveryStep = detail.steps.find((step) => step.name === "delivery-0");
+        expect(deliveryStep?.status).toBe("completed");
+        expect(deliveryStep?.result).toMatchObject({
+          turn: 0,
+          members: {
+            "0": {
+              mode: "failed_pre_send",
+              reasonCode: "input_limit_exceeded",
+              limitChars: PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+              maxInputChars: PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+            },
+          },
+        });
+        const member0 = (
+          deliveryStep?.result as {
+            readonly members?: Record<string, { readonly actualChars?: number }>;
+          } | null
+        )?.members?.["0"];
+        expect(member0?.actualChars).toBeGreaterThan(PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
         yield* workflows.cancel(runId);
       }).pipe(
         Effect.provide(runtime),

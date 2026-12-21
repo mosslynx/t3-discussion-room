@@ -23,6 +23,7 @@ import {
   resolveDiscussionReviewSnapshot,
   resolveDiscussionStageReviews,
   type ChatFileAttachment,
+  type DiscussionDeliveryFailureReasonCode,
   type DiscussionDeliveryMemberRecord,
   type DiscussionReviewSnapshot,
   type RuntimeMode,
@@ -971,12 +972,14 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
             attachmentsDir,
           });
           const rawTooLong = rawTotalChars > PROVIDER_SEND_TURN_MAX_INPUT_CHARS;
-          const rawAttachmentLimit = raw.materials
-            ? (getProviderAttachmentLimitError(raw.materials.attachments) ??
-              (!isMaterials(raw.materials)
-                ? "The selected context exceeds the discussion limit."
-                : undefined))
+          const rawAttachmentError = raw.materials
+            ? getProviderAttachmentLimitError(raw.materials.attachments)
             : undefined;
+          const rawContextError =
+            raw.materials && rawAttachmentError === undefined && !isMaterials(raw.materials)
+              ? "The selected context exceeds the discussion limit."
+              : undefined;
+          const rawAttachmentLimit = rawAttachmentError ?? rawContextError;
           if (!rawTooLong && rawAttachmentLimit === undefined) {
             const delivery: DiscussionDeliveryMemberRecord = {
               mode: "full",
@@ -997,7 +1000,15 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
 
           const shouldRecordSpecialDelivery =
             !hasStartedThread || turnDeliveryPasses[`${pass}:${plan.member}`] === undefined;
-          const failOrReconnectPreSend = (reason: string) => {
+          const failOrReconnectPreSend = (
+            reason: string,
+            meta?: {
+              readonly reasonCode?: DiscussionDeliveryFailureReasonCode | undefined;
+              readonly actualChars?: number | undefined;
+              readonly limitChars?: number | undefined;
+              readonly maxInputChars?: number | undefined;
+            },
+          ) => {
             if (existingStep !== undefined) {
               // Step already started (or may have already persisted a deterministic turn before
               // stepThread committed, or already dispatched retry round 1): never bypass journal
@@ -1016,6 +1027,10 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
               mode: "failed_pre_send",
               originalChars: rawTotalChars,
               reason,
+              ...(meta?.reasonCode === undefined ? {} : { reasonCode: meta.reasonCode }),
+              ...(meta?.actualChars === undefined ? {} : { actualChars: meta.actualChars }),
+              ...(meta?.limitChars === undefined ? {} : { limitChars: meta.limitChars }),
+              ...(meta?.maxInputChars === undefined ? {} : { maxInputChars: meta.maxInputChars }),
             };
             recordMemberDelivery(plan.member, delivery, true);
             preparedPlans.push({ kind: "failed_pre_send", reason, delivery });
@@ -1078,10 +1093,25 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
             raw.materials.attachments.length > (currentTurnMaterials?.attachments.length ?? 0);
 
           if (priorRecords.length === 0 && !hasHistoricalAttachments) {
-            failOrReconnectPreSend(
-              rawAttachmentLimit ??
+            if (rawAttachmentError !== undefined) {
+              failOrReconnectPreSend(rawAttachmentError, {
+                reasonCode: "attachment_limit_exceeded",
+              });
+            } else if (rawContextError !== undefined) {
+              failOrReconnectPreSend(rawContextError, {
+                reasonCode: "context_limit_exceeded",
+              });
+            } else {
+              failOrReconnectPreSend(
                 `Input exceeds the ${PROVIDER_SEND_TURN_MAX_INPUT_CHARS.toLocaleString("en-US")}-character limit (${rawTotalChars.toLocaleString("en-US")} chars after expansion) and was not sent.`,
-            );
+                {
+                  reasonCode: "input_limit_exceeded",
+                  actualChars: rawTotalChars,
+                  limitChars: PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+                  maxInputChars: PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+                },
+              );
+            }
             continue;
           }
 
@@ -1097,7 +1127,10 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
               : null;
 
           let historyAttachment: ChatFileAttachment | null = null;
-          let attachmentFailureReason: string | null = null;
+          let attachmentFailure: {
+            readonly reason: string;
+            readonly reasonCode?: DiscussionDeliveryFailureReasonCode | undefined;
+          } | null = null;
           if (historyDocument !== null) {
             const writeResult = yield* Activity.make({
               name: `discussion/history-attachment/${turn}/${pass}/${plan.member}`,
@@ -1112,13 +1145,23 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
             });
             if (writeResult.kind === "written") {
               historyAttachment = writeResult.attachment;
-            } else if (writeResult.kind === "too_large" || writeResult.kind === "write_failed") {
-              attachmentFailureReason = writeResult.reason;
+            } else if (writeResult.kind === "too_large") {
+              attachmentFailure = {
+                reason: writeResult.reason,
+                reasonCode: "attachment_limit_exceeded",
+              };
+            } else if (writeResult.kind === "write_failed") {
+              attachmentFailure = { reason: writeResult.reason };
             }
           }
 
-          if (attachmentFailureReason !== null) {
-            failOrReconnectPreSend(attachmentFailureReason);
+          if (attachmentFailure !== null) {
+            failOrReconnectPreSend(
+              attachmentFailure.reason,
+              attachmentFailure.reasonCode === undefined
+                ? undefined
+                : { reasonCode: attachmentFailure.reasonCode },
+            );
             continue;
           }
 
@@ -1126,14 +1169,25 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
             ...(currentTurnMaterials ? [currentTurnMaterials] : []),
             ...(historyAttachment ? [{ attachments: [historyAttachment] }] : []),
           ]);
-          const catchUpAttachmentLimit = catchUpMaterials
-            ? (getProviderAttachmentLimitError(catchUpMaterials.attachments) ??
-              (!isMaterials(catchUpMaterials)
-                ? "The selected context exceeds the discussion limit."
-                : undefined))
+          const catchUpAttachmentError = catchUpMaterials
+            ? getProviderAttachmentLimitError(catchUpMaterials.attachments)
             : undefined;
-          if (catchUpAttachmentLimit !== undefined) {
-            failOrReconnectPreSend(catchUpAttachmentLimit);
+          const catchUpContextError =
+            catchUpMaterials &&
+            catchUpAttachmentError === undefined &&
+            !isMaterials(catchUpMaterials)
+              ? "The selected context exceeds the discussion limit."
+              : undefined;
+          if (catchUpAttachmentError !== undefined) {
+            failOrReconnectPreSend(catchUpAttachmentError, {
+              reasonCode: "attachment_limit_exceeded",
+            });
+            continue;
+          }
+          if (catchUpContextError !== undefined) {
+            failOrReconnectPreSend(catchUpContextError, {
+              reasonCode: "context_limit_exceeded",
+            });
             continue;
           }
 
@@ -1166,11 +1220,24 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
           });
           const finalTotalChars = budgeted.ok ? measureCatchUpBrief(budgeted.brief) : 0;
           if (!budgeted.ok || finalTotalChars > PROVIDER_SEND_TURN_MAX_INPUT_CHARS) {
-            failOrReconnectPreSend(
-              budgeted.ok
-                ? `Input exceeds the ${PROVIDER_SEND_TURN_MAX_INPUT_CHARS.toLocaleString("en-US")}-character limit (${finalTotalChars.toLocaleString("en-US")} chars after expansion) and was not sent.`
-                : budgeted.reason,
-            );
+            if (!budgeted.ok) {
+              failOrReconnectPreSend(budgeted.reason, {
+                reasonCode: budgeted.reasonCode,
+                actualChars: budgeted.actualChars,
+                limitChars: budgeted.limitChars,
+                maxInputChars: budgeted.maxInputChars,
+              });
+            } else {
+              failOrReconnectPreSend(
+                `Input exceeds the ${PROVIDER_SEND_TURN_MAX_INPUT_CHARS.toLocaleString("en-US")}-character limit (${finalTotalChars.toLocaleString("en-US")} chars after expansion) and was not sent.`,
+                {
+                  reasonCode: "input_limit_exceeded",
+                  actualChars: finalTotalChars,
+                  limitChars: PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+                  maxInputChars: PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+                },
+              );
+            }
             continue;
           }
 

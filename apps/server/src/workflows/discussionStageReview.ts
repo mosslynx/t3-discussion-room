@@ -431,6 +431,45 @@ export const cleanupPendingStageReviewAttachments = Effect.fn(
   }
 });
 
+export type RetainedStageReviewScreenshotInput =
+  | string
+  | {
+      readonly id: string;
+      readonly name?: string | undefined;
+    };
+
+function sanitizeRetainedScreenshotDisplayName(
+  rawName: string | undefined,
+  ext: string,
+): string | null {
+  if (typeof rawName !== "string") return null;
+  const withoutControls = rawName.replace(/[\p{Cc}\p{Cf}]+/gu, "").trim();
+  if (!withoutControls || /(?:^|[\\/])\.\.(?:$|[\\/])/.test(withoutControls)) {
+    return null;
+  }
+  const leaf =
+    withoutControls
+      .split(/[\\/]+/)
+      .filter(Boolean)
+      .at(-1)
+      ?.trim() ?? "";
+  const cleaned = leaf.replace(/[<>:"|?*]/g, "").trim();
+  if (!cleaned || cleaned === "." || cleaned === ".." || cleaned.includes("..")) {
+    return null;
+  }
+  const parsedExt = NodePath.extname(cleaned);
+  const normalizedExt = parsedExt.toLowerCase();
+  const allowedExtsForMime = ext === ".jpg" ? new Set([".jpg", ".jpeg"]) : new Set([ext]);
+  const rawStem = parsedExt ? cleaned.slice(0, -parsedExt.length) : cleaned;
+  const stem = rawStem
+    .replace(/^\.+|\.+$/g, "")
+    .trim()
+    .slice(0, 100);
+  if (!stem) return null;
+  const safeExt = allowedExtsForMime.has(normalizedExt) ? normalizedExt : ext;
+  return `${stem}${safeExt}`;
+}
+
 /**
  * Clones already-retained stage review screenshots into fresh `pending-...` attachments so
  * `rerunStageReview` can pass them through `sendDiscussion` -> `retainMaterials` without weakening
@@ -439,17 +478,19 @@ export const cleanupPendingStageReviewAttachments = Effect.fn(
 export const cloneRetainedStageReviewScreenshots = Effect.fn(
   "DiscussionStageReview.cloneRetainedScreenshots",
 )(function* (
-  attachmentIds: ReadonlyArray<string>,
+  attachmentsInput: ReadonlyArray<RetainedStageReviewScreenshotInput>,
 ): Effect.fn.Return<ReadonlyArray<ChatAttachment>> {
-  if (attachmentIds.length === 0) return [];
+  if (attachmentsInput.length === 0) return [];
   const configOption = yield* Effect.serviceOption(ServerConfig);
   if (Option.isNone(configOption)) return [];
   const { attachmentsDir } = configOption.value;
 
   const attachments: ChatAttachment[] = [];
   const seen = new Set<string>();
-  for (const attachmentId of attachmentIds.slice(0, DISCUSSION_STAGE_REVIEW_MAX_SCREENSHOTS)) {
-    const trimmed = attachmentId.trim();
+  for (const entry of attachmentsInput.slice(0, DISCUSSION_STAGE_REVIEW_MAX_SCREENSHOTS)) {
+    const rawId = typeof entry === "string" ? entry : entry.id;
+    const rawName = typeof entry === "string" ? undefined : entry.name;
+    const trimmed = rawId.trim();
     if (!trimmed || seen.has(trimmed)) continue;
     seen.add(trimmed);
     const sourcePath = resolveAttachmentPathById({ attachmentsDir, attachmentId: trimmed });
@@ -468,10 +509,12 @@ export const cloneRetainedStageReviewScreenshots = Effect.fn(
         if (!ext) return null;
         NodeFS.mkdirSync(attachmentsDir, { recursive: true });
         const id = createPendingAttachmentId(ext);
+        const fallbackName = `${NodePath.basename(sourcePath, NodePath.extname(sourcePath)).slice(0, 100) || "screenshot"}${ext}`;
+        const name = sanitizeRetainedScreenshotDisplayName(rawName, ext) ?? fallbackName;
         const attachment: ChatAttachment = {
           type: "image",
           id,
-          name: `${NodePath.basename(sourcePath, NodePath.extname(sourcePath)).slice(0, 100) || "screenshot"}${ext}`,
+          name,
           mimeType,
           sizeBytes: bytes.byteLength,
         };

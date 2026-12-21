@@ -5,6 +5,7 @@ import {
   type ChatAttachment,
   ChatFileAttachment,
   DISCUSSION_PASS,
+  type DiscussionDeliveryFailureReasonCode,
   type DiscussionMaterials,
   DiscussionStageVerdictDecision,
   NonNegativeInt,
@@ -353,6 +354,10 @@ export type BudgetedDiscussionCatchUpResult =
   | {
       readonly ok: false;
       readonly reason: string;
+      readonly reasonCode: DiscussionDeliveryFailureReasonCode;
+      readonly actualChars?: number | undefined;
+      readonly limitChars?: number | undefined;
+      readonly maxInputChars?: number | undefined;
     };
 
 /**
@@ -367,6 +372,9 @@ export function buildBudgetedDiscussionCatchUpPrompt(
     return {
       ok: false,
       reason: `Attachments leave no character budget within the ${PROVIDER_SEND_TURN_MAX_INPUT_CHARS.toLocaleString("en-US")}-character input limit and the message was not sent.`,
+      reasonCode: "input_limit_exceeded",
+      limitChars: 0,
+      maxInputChars: PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
     };
   }
   const measure = input.measureBriefChars ?? ((brief: string) => brief.length);
@@ -450,6 +458,10 @@ export function buildBudgetedDiscussionCatchUpPrompt(
     return {
       ok: false,
       reason: `Current turn and attachments exceed the ${PROVIDER_SEND_TURN_MAX_INPUT_CHARS.toLocaleString("en-US")}-character input limit (${minimalLen.toLocaleString("en-US")} / ${maxChars.toLocaleString("en-US")} available chars) and were not sent.`,
+      reasonCode: "input_limit_exceeded",
+      actualChars: minimalLen,
+      limitChars: maxChars,
+      maxInputChars: PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
     };
   }
 
@@ -781,10 +793,15 @@ export function buildBudgetedDiscussionCatchUpPrompt(
     if (keptSummaries.length === 0) delete contextPayload.recentSummaries;
   }
   const finalBrief = assemble(contextPayload);
-  if (measure(finalBrief) > maxChars) {
+  const finalLen = measure(finalBrief);
+  if (finalLen > maxChars) {
     return {
       ok: false,
       reason: `Budgeted catch-up exceeded the ${PROVIDER_SEND_TURN_MAX_INPUT_CHARS.toLocaleString("en-US")}-character input limit.`,
+      reasonCode: "input_limit_exceeded",
+      actualChars: finalLen,
+      limitChars: maxChars,
+      maxInputChars: PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
     };
   }
 
