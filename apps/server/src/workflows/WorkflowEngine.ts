@@ -372,6 +372,11 @@ const AutopilotAuthRecord = Schema.Struct({
   updatedAt: Schema.String,
 });
 type AutopilotAuthRecord = typeof AutopilotAuthRecord.Type;
+const AutopilotStopThreadRun = Schema.Struct({
+  threadId: ThreadId,
+  runId: RunId,
+});
+type AutopilotStopThreadRun = typeof AutopilotStopThreadRun.Type;
 const AutopilotStopRecord = Schema.Struct({
   runId: Schema.String,
   autopilotId: Schema.String,
@@ -383,10 +388,25 @@ const AutopilotStopRecord = Schema.Struct({
   targetReviewIds: Schema.optionalKey(Schema.Array(Schema.String)),
   targetThreadIds: Schema.optionalKey(Schema.Array(ThreadId)),
   targetRunIds: Schema.optionalKey(Schema.Array(RunId)),
+  targetThreadRuns: Schema.optionalKey(Schema.Array(AutopilotStopThreadRun)),
   ownedReviewTurns: Schema.optionalKey(Schema.Array(Schema.Number)),
   pendingIntentKeys: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 type AutopilotStopRecord = typeof AutopilotStopRecord.Type;
+const mergeAutopilotStopThreadRuns = (
+  existing: ReadonlyArray<AutopilotStopThreadRun> | undefined,
+  additions: ReadonlyArray<AutopilotStopThreadRun>,
+): Array<AutopilotStopThreadRun> => {
+  const seen = new Set<string>();
+  const merged: Array<AutopilotStopThreadRun> = [];
+  for (const item of [...(existing ?? []), ...additions]) {
+    const key = `${item.threadId}\0${item.runId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(item);
+  }
+  return merged;
+};
 const AutopilotPendingIntent = Schema.Struct({
   runId: Schema.String,
   autopilotId: Schema.String,
@@ -657,28 +677,6 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   const autopilotPlanSummaryAttempted = new Set<string>();
   const inFlightAutopilotDispatches = new Map<string, number>();
   const autopilotDispatchKey = (runId: string, autopilotId: string) => `${runId}:${autopilotId}`;
-  const trackAutopilotDispatch = <A, E, R>(
-    runId: string,
-    autopilotId: string,
-    effect: Effect.Effect<A, E, R>,
-  ): Effect.Effect<A, E, R> => {
-    const key = autopilotDispatchKey(runId, autopilotId);
-    return Effect.acquireUseRelease(
-      Effect.sync(() => {
-        inFlightAutopilotDispatches.set(key, (inFlightAutopilotDispatches.get(key) ?? 0) + 1);
-      }),
-      () => effect,
-      () =>
-        Effect.sync(() => {
-          const next = (inFlightAutopilotDispatches.get(key) ?? 1) - 1;
-          if (next <= 0) {
-            inFlightAutopilotDispatches.delete(key);
-          } else {
-            inFlightAutopilotDispatches.set(key, next);
-          }
-        }),
-    );
-  };
   const stageReviewCohortCache = new Map<
     string,
     {
@@ -3384,11 +3382,18 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         targetThreadIds.add(current.activeThreadId);
       }
       const targetRunIds = new Set<RunId>();
+      const targetThreadRunsList: Array<AutopilotStopThreadRun> = [];
       const ownedReviewTurns = new Set<number>();
       for (const rev of ownedReviews) {
         targetThreadIds.add(rev.threadId);
-        if (rev.implementationRunId !== undefined) targetRunIds.add(rev.implementationRunId);
-        if (rev.settledRunId !== undefined) targetRunIds.add(rev.settledRunId);
+        if (rev.implementationRunId !== undefined) {
+          targetRunIds.add(rev.implementationRunId);
+          targetThreadRunsList.push({ threadId: rev.threadId, runId: rev.implementationRunId });
+        }
+        if (rev.settledRunId !== undefined) {
+          targetRunIds.add(rev.settledRunId);
+          targetThreadRunsList.push({ threadId: rev.threadId, runId: rev.settledRunId });
+        }
       }
       for (const rev of activeOwnedReviews) {
         if (rev.reviewTurn !== undefined) ownedReviewTurns.add(rev.reviewTurn);
@@ -3403,8 +3408,16 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         pendingIntentKeys.push(key);
         targetThreadIds.add(intent.threadId);
         targetRunIds.add(intent.afterRunId);
-        if (intent.implementationRunId !== undefined) targetRunIds.add(intent.implementationRunId);
+        targetThreadRunsList.push({ threadId: intent.threadId, runId: intent.afterRunId });
+        if (intent.implementationRunId !== undefined) {
+          targetRunIds.add(intent.implementationRunId);
+          targetThreadRunsList.push({
+            threadId: intent.threadId,
+            runId: intent.implementationRunId,
+          });
+        }
       }
+      const targetThreadRuns = mergeAutopilotStopThreadRuns(undefined, targetThreadRunsList);
       const stopRecord: AutopilotStopRecord = existingStop ?? {
         runId,
         autopilotId: current.autopilotId,
@@ -3416,6 +3429,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         targetReviewIds: ownedReviews.map((item) => item.reviewId),
         targetThreadIds: [...targetThreadIds],
         targetRunIds: [...targetRunIds],
+        targetThreadRuns,
         ownedReviewTurns: [...ownedReviewTurns],
         pendingIntentKeys,
       };
@@ -3598,7 +3612,19 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     if (Option.isSome(threadManagement)) {
       const targetThreads = new Set<ThreadId>(stopRecord.targetThreadIds ?? []);
       if (stopRecord.activeThreadId !== undefined) targetThreads.add(stopRecord.activeThreadId);
+      const hasPerThreadAnchors = stopRecord.targetThreadRuns !== undefined;
+      const expectedRunsByThread = new Map<ThreadId, Set<RunId>>();
+      if (stopRecord.targetThreadRuns !== undefined) {
+        for (const pair of stopRecord.targetThreadRuns) {
+          targetThreads.add(pair.threadId);
+          const set = expectedRunsByThread.get(pair.threadId) ?? new Set<RunId>();
+          set.add(pair.runId);
+          expectedRunsByThread.set(pair.threadId, set);
+        }
+      }
       const scopedAnchorRunIds = new Set<RunId>(stopRecord.targetRunIds ?? []);
+      const foundLegacyAnchorRunIds = new Set<RunId>();
+      let hadMissingOrDeletedThread = false;
 
       for (const threadId of targetThreads) {
         const shellResult = yield* Effect.result(
@@ -3607,30 +3633,54 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
         );
         if (Result.isFailure(shellResult)) {
-          if (!isProjectionThreadNotFoundCause(shellResult.failure)) allClean = false;
+          if (isProjectionThreadNotFoundCause(shellResult.failure)) {
+            hadMissingOrDeletedThread = true;
+          } else {
+            allClean = false;
+          }
           continue;
         }
         const shell = shellResult.success;
-        if (shell === null || shell.deletedAt !== null) continue;
+        if (shell === null || shell.deletedAt !== null) {
+          hadMissingOrDeletedThread = true;
+          continue;
+        }
         const recordsResult = yield* Effect.result(
           threadManagement.value
             .getThreadRecords(threadId, ["runs", "messages"])
             .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
         );
         if (Result.isFailure(recordsResult)) {
-          if (!isProjectionThreadNotFoundCause(recordsResult.failure)) allClean = false;
+          if (isProjectionThreadNotFoundCause(recordsResult.failure)) {
+            hadMissingOrDeletedThread = true;
+          } else {
+            allClean = false;
+          }
           continue;
         }
         const runs = recordsResult.success.runs ?? [];
         const messages = recordsResult.success.messages ?? [];
-        const threadAnchorRuns = runs.filter((run) => scopedAnchorRunIds.has(run.id));
-        // Never widen scope to all runs on a reused thread when anchor runs cannot be resolved.
-        if (threadAnchorRuns.length === 0) {
-          if (scopedAnchorRunIds.size > 0) {
-            // An anchor run recorded on this stop marker is not yet visible in projection; retry.
-            allClean = false;
+        let threadAnchorRuns: ReadonlyArray<(typeof runs)[number]>;
+        if (hasPerThreadAnchors) {
+          const expectedOnThisThread = expectedRunsByThread.get(threadId);
+          if (expectedOnThisThread === undefined || expectedOnThisThread.size === 0) {
+            continue;
           }
-          continue;
+          threadAnchorRuns = runs.filter((run) => expectedOnThisThread.has(run.id));
+          const foundOnThisThread = new Set(threadAnchorRuns.map((run) => run.id));
+          for (const expectedRunId of expectedOnThisThread) {
+            if (!foundOnThisThread.has(expectedRunId)) {
+              // At least one anchor run expected on this thread is not yet visible in projection; retry.
+              allClean = false;
+              break;
+            }
+          }
+          if (threadAnchorRuns.length === 0) continue;
+        } else {
+          threadAnchorRuns = runs.filter((run) => scopedAnchorRunIds.has(run.id));
+          for (const anchor of threadAnchorRuns) foundLegacyAnchorRunIds.add(anchor.id);
+          // Never widen scope to all runs on a reused thread when anchor runs cannot be resolved.
+          if (threadAnchorRuns.length === 0) continue;
         }
         const cohortIds = new Set<RunId>();
         for (const anchor of threadAnchorRuns) {
@@ -3702,6 +3752,15 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           }
         }
       }
+
+      if (!hasPerThreadAnchors && scopedAnchorRunIds.size > 0 && !hadMissingOrDeletedThread) {
+        for (const expectedRunId of scopedAnchorRunIds) {
+          if (!foundLegacyAnchorRunIds.has(expectedRunId)) {
+            allClean = false;
+            break;
+          }
+        }
+      }
     }
 
     const hasInFlightDispatch =
@@ -3717,11 +3776,18 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           // Only clear cleanupPending if no newer target runs/threads were recorded mid-cleanup.
           const currentThreads = new Set(currentStop.targetThreadIds ?? []);
           const currentRuns = new Set(currentStop.targetRunIds ?? []);
+          const currentPairs = new Set(
+            (currentStop.targetThreadRuns ?? []).map((item) => `${item.threadId}\0${item.runId}`),
+          );
           const handledThreads = new Set(stopRecord.targetThreadIds ?? []);
           const handledRuns = new Set(stopRecord.targetRunIds ?? []);
+          const handledPairs = new Set(
+            (stopRecord.targetThreadRuns ?? []).map((item) => `${item.threadId}\0${item.runId}`),
+          );
           const hasUnseenTargets =
             [...currentThreads].some((id) => !handledThreads.has(id)) ||
-            [...currentRuns].some((id) => !handledRuns.has(id));
+            [...currentRuns].some((id) => !handledRuns.has(id)) ||
+            [...currentPairs].some((pair) => !handledPairs.has(pair));
           if (hasUnseenTargets) return;
           yield* keyValues
             .set(
@@ -3735,6 +3801,34 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       );
     }
   });
+  const trackAutopilotDispatch = <A, E, R>(
+    runId: string,
+    autopilotId: string,
+    effect: Effect.Effect<A, E, R>,
+  ): Effect.Effect<A, E, R> => {
+    const key = autopilotDispatchKey(runId, autopilotId);
+    return Effect.acquireUseRelease(
+      Effect.sync(() => {
+        inFlightAutopilotDispatches.set(key, (inFlightAutopilotDispatches.get(key) ?? 0) + 1);
+      }),
+      () => effect,
+      () =>
+        Effect.gen(function* () {
+          const next = (inFlightAutopilotDispatches.get(key) ?? 1) - 1;
+          if (next <= 0) {
+            inFlightAutopilotDispatches.delete(key);
+            const stop = yield* readAutopilotStop(runId, autopilotId).pipe(
+              Effect.orElseSucceed(() => undefined),
+            );
+            if (stop !== undefined && stop.cleanupPending === true) {
+              yield* executeScopedAutopilotStopCleanup(stop).pipe(Effect.ignore);
+            }
+          } else {
+            inFlightAutopilotDispatches.set(key, next);
+          }
+        }),
+    );
+  };
   const inspectReviewIndependentCoverage = (
     steps: ReadonlyArray<WorkflowStore.StepRow>,
     review: DiscussionStageReviewRecord,
@@ -3808,6 +3902,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             params.targetRunId === undefined
               ? [...(existing.targetRunIds ?? [])]
               : [...new Set([...(existing.targetRunIds ?? []), params.targetRunId])];
+          const mergedThreadRuns =
+            params.targetRunId === undefined
+              ? existing.targetThreadRuns
+              : mergeAutopilotStopThreadRuns(existing.targetThreadRuns, [
+                  { threadId: params.threadId, runId: params.targetRunId },
+                ]);
           yield* keyValues
             .set(
               autopilotStopKey(params.runId, params.autopilotId),
@@ -3817,6 +3917,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                   cleanupPending: true,
                   targetThreadIds: mergedThreads,
                   targetRunIds: mergedRuns,
+                  ...(mergedThreadRuns === undefined ? {} : { targetThreadRuns: mergedThreadRuns }),
                 }),
               ),
             )
@@ -3876,7 +3977,11 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           });
         }
       }
-      if (allClean) {
+      if (
+        allClean &&
+        (inFlightAutopilotDispatches.get(autopilotDispatchKey(params.runId, params.autopilotId)) ??
+          0) === 0
+      ) {
         const latestStop = yield* readAutopilotStop(params.runId, params.autopilotId);
         if (latestStop !== undefined && latestStop.cleanupPending === true) {
           yield* executeScopedAutopilotStopCleanup(latestStop);
@@ -4989,10 +5094,52 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       };
     });
 
+    const trackedBody =
+      initialIntent.autopilotId === undefined
+        ? body
+        : trackAutopilotDispatch(
+            initialIntent.runId,
+            initialIntent.autopilotId,
+            body.pipe(
+              Effect.onInterrupt(() =>
+                Effect.gen(function* () {
+                  const postInterruptStop = yield* readAutopilotStop(
+                    initialIntent.runId,
+                    initialIntent.autopilotId!,
+                  );
+                  if (postInterruptStop === undefined) return;
+                  const landedRecords = Option.isSome(threadManagement)
+                    ? yield* threadManagement.value
+                        .getThreadRecords(initialIntent.threadId, ["runs", "messages"], {
+                          messageIds: [initialIntent.messageId],
+                        })
+                        .pipe(
+                          Effect.provideService(SqlClient.SafeIntegers, false),
+                          Effect.orElseSucceed(() => null),
+                        )
+                    : null;
+                  const landedRun =
+                    landedRecords === null
+                      ? undefined
+                      : resolveRunByMessageId(landedRecords, initialIntent.messageId);
+                  if (landedRun !== undefined) {
+                    yield* interruptRunawayAutopilotRun({
+                      runId: initialIntent.runId,
+                      autopilotId: initialIntent.autopilotId!,
+                      threadId: initialIntent.threadId,
+                      targetRunId: landedRun.id,
+                      reason: postInterruptStop.reason,
+                    });
+                  }
+                }).pipe(Effect.ignore),
+              ),
+            ),
+          );
+
     if (options?.nonBlocking) {
       const locked = yield* stageReviewArmLocks.tryWithLock(
         initialIntent.runId,
-        discussionImplLaunches.tryWithLock(launchLockKey, body),
+        discussionImplLaunches.tryWithLock(launchLockKey, trackedBody),
       );
       if (Option.isNone(locked) || Option.isNone(locked.value)) {
         return { state: "pending" as const };
@@ -5001,7 +5148,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     }
     return yield* stageReviewArmLocks.withLock(
       initialIntent.runId,
-      discussionImplLaunches.withLock(launchLockKey, body),
+      discussionImplLaunches.withLock(launchLockKey, trackedBody),
     );
   });
   const cancelActiveStageReviewsLocked = Effect.fn("WorkflowEngine.cancelActiveStageReviewsLocked")(
@@ -7920,16 +8067,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                                   }).pipe(Effect.ignore),
                             ),
                           );
-                          const sentCollect =
-                            record.autopilotId === undefined
-                              ? yield* sendCollectEffect
-                              : yield* trackAutopilotDispatch(
-                                  runId,
-                                  record.autopilotId,
-                                  sendCollectEffect,
-                                );
-                          if (sentCollect.ok) {
-                            if (record.autopilotId !== undefined) {
+                          const dispatchCollect = Effect.gen(function* () {
+                            const sentCollect = yield* sendCollectEffect;
+                            if (sentCollect.ok && record.autopilotId !== undefined) {
                               const postCollectStop = yield* readAutopilotStop(
                                 runId,
                                 record.autopilotId,
@@ -7944,6 +8084,17 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                                 });
                               }
                             }
+                            return sentCollect;
+                          });
+                          const sentCollect =
+                            record.autopilotId === undefined
+                              ? yield* dispatchCollect
+                              : yield* trackAutopilotDispatch(
+                                  runId,
+                                  record.autopilotId,
+                                  dispatchCollect,
+                                );
+                          if (sentCollect.ok) {
                             return;
                           }
                           if (sentCollect.retryable) {
@@ -10349,284 +10500,286 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       },
     };
     const targetLaunchThreadId = continueThreadId ?? derivedIds.threadId;
-    const launchedResult = yield* Effect.result(
-      trackAutopilotDispatch(
-        runId,
-        autopilotId,
-        launchDiscussionImplementation({
-          input: launchInput,
-          discussion: launchContext.discussion,
-          discussionTitle: launchContext.title,
-          steps: launchContext.steps,
-          automatedOrigin: true,
-          autopilot: {
-            allowAutonomousMilestones: true,
-            ...(launchContext.autopilot.pauseRule === undefined
-              ? {}
-              : { pauseRule: launchContext.autopilot.pauseRule }),
-          },
-          trailingReference: kickoff.trailingReference,
-          ...(autoContinueGuard === undefined ? {} : { autoContinueGuard }),
-          idempotencyStore: {
-            read: (key) =>
-              keyValues.get(key).pipe(
-                Effect.map((raw) => {
-                  if (raw === undefined) return undefined;
-                  try {
-                    const parsed = JSON.parse(raw);
-                    return typeof parsed === "string" ? parsed : raw;
-                  } catch {
-                    return raw;
-                  }
-                }),
-                Effect.provideService(SqlClient.SafeIntegers, false),
-              ),
-            write: (key, fingerprint) =>
-              keyValues
-                .set(key, WorkflowStore.jsonText(fingerprint))
-                .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
-            delete: (key) =>
-              keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
-          },
-          linkImplementation: (link) =>
-            discussionUpdates.withLock(
-              runId,
-              Effect.gen(function* () {
-                const implSteps = yield* store.steps(runId);
-                const existing = resolveDiscussionImplementations(
-                  implSteps
-                    .filter((step) => step.name.startsWith("impl-"))
-                    .map(({ name, status, result_json }) => ({
-                      name,
-                      status,
-                      result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
-                    })),
-                );
-                if (
-                  existing.some(
-                    (item) => item.threadId === link.threadId && item.turn === link.turn,
-                  )
-                ) {
-                  return;
-                }
-                yield* store.recordDiscussionChange(
-                  runId,
-                  discussionImplStep(nextDiscussionImplementationSeq(implSteps)),
-                  link,
-                );
-              }),
-            ),
-        }).pipe(
-          Effect.provideService(Digest.Digest, digest),
-          provideDiscussionImplServices,
-          Effect.onInterrupt(() =>
-            Effect.gen(function* () {
-              const postInterruptStop = yield* readAutopilotStop(runId, autopilotId);
-              if (postInterruptStop === undefined) return;
-              const landedRecords = Option.isSome(threadManagement)
-                ? yield* threadManagement.value
-                    .getThreadRecords(targetLaunchThreadId, ["runs", "messages"], {
-                      messageIds: [derivedIds.messageId],
-                    })
-                    .pipe(
-                      Effect.provideService(SqlClient.SafeIntegers, false),
-                      Effect.orElseSucceed(() => null),
-                    )
-                : null;
-              const landedRun =
-                landedRecords === null
-                  ? undefined
-                  : resolveRunByMessageId(landedRecords, derivedIds.messageId);
-              if (landedRun !== undefined) {
-                yield* interruptRunawayAutopilotRun({
-                  runId,
-                  autopilotId,
-                  threadId: targetLaunchThreadId,
-                  targetRunId: landedRun.id,
-                  reason: postInterruptStop.reason,
-                });
-              }
-            }).pipe(Effect.ignore),
-          ),
-        ),
-      ),
-    );
-    if (Result.isFailure(launchedResult)) {
-      if (launchedResult.failure.retryable === true) {
-        return { state: "pending" as const };
-      }
-      yield* discussionUpdates.withLock(
-        runId,
-        pauseAutopilotIfActiveLocked(runId, autopilotId, {
-          reason: `Autopilot paused: could not launch implementation (${launchedResult.failure.reason}).`,
-          pausedAtTurn: intent.sourceTurn,
-        }),
-      );
-      return { state: "done" as const };
-    }
-    const launched = launchedResult.success;
-    const launchedImplRunId = launched.implementationRunId;
-    if (launchedImplRunId === undefined || launched.linkError !== undefined) {
-      const postLaunchStop = yield* readAutopilotStop(runId, autopilotId);
-      if (postLaunchStop !== undefined) {
-        yield* keyValues
-          .delete(intentKey)
-          .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
-        yield* interruptRunawayAutopilotRun({
-          runId,
-          autopilotId,
-          threadId: launched.threadId,
-          ...(launchedImplRunId === undefined ? {} : { targetRunId: launchedImplRunId }),
-          reason: postLaunchStop.reason,
-        });
-        return { state: "done" as const };
-      }
-      yield* discussionUpdates.withLock(
-        runId,
-        pauseAutopilotIfActiveLocked(runId, autopilotId, {
-          reason: `Autopilot paused: ${launched.linkError ?? "implementation run could not be tracked."}`,
-          pausedAtTurn: intent.sourceTurn,
-        }),
-      );
-      return { state: "done" as const };
-    }
-
-    // Tri-state worktree binding: `null` ONLY for explicit root; `undefined` while async worktree
-    // preparation is pending; non-empty string once bound on the run or existing continued thread.
-    let expectedWorktreePath: string | null | undefined =
-      auth.workspace === "root" ? null : undefined;
-    if (
-      expectedWorktreePath === undefined &&
-      auth.workspace === "worktree" &&
-      Option.isSome(threadManagement)
-    ) {
-      const launchedRecords = yield* threadManagement.value
-        .getThreadRecords(launched.threadId, ["runs"])
-        .pipe(
-          Effect.provideService(SqlClient.SafeIntegers, false),
-          Effect.orElseSucceed(() => null),
-        );
-      const matchedRun = launchedRecords?.runs.find(
-        (candidate) => candidate.id === launchedImplRunId,
-      );
-      if (
-        typeof matchedRun?.boundWorktreePath === "string" &&
-        matchedRun.boundWorktreePath.trim().length > 0
-      ) {
-        expectedWorktreePath = matchedRun.boundWorktreePath;
-      } else if (
-        continueThreadId !== undefined &&
-        typeof launchedRecords?.thread.worktreePath === "string" &&
-        launchedRecords.thread.worktreePath.trim().length > 0
-      ) {
-        expectedWorktreePath = launchedRecords.thread.worktreePath;
-      }
-    }
-
-    const armed = yield* discussionUpdates.withLock(
+    return yield* trackAutopilotDispatch(
       runId,
+      autopilotId,
       Effect.gen(function* () {
-        const stopRecord = yield* readAutopilotStop(runId, autopilotId);
-        if (stopRecord !== undefined) {
-          yield* keyValues
-            .delete(intentKey)
-            .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
-          return { kind: "stopped" as const, reason: stopRecord.reason };
-        }
-        const steps = yield* store.steps(runId);
-        const autopilot = autopilotOf(steps);
-        if (
-          autopilot === null ||
-          autopilot.autopilotId !== autopilotId ||
-          autopilot.status !== "running"
-        ) {
-          yield* keyValues
-            .delete(intentKey)
-            .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
-          return { kind: "inactive" as const };
-        }
-        const now = yield* nowIsoTimestamp;
-        const existingReviews = stageReviewsOf(steps);
-        const existingReview = existingReviews.find((item) => item.reviewId === stageReviewId);
-        const batchSteps: Array<{ readonly name: string; readonly change: Schema.Json }> = [];
-        const kvSets: Array<{ readonly key: string; readonly valueJson: string }> = [];
-        if (existingReview === undefined) {
-          const authRecord: StageReviewAutoAuthRecord = {
+        const launchedResult = yield* Effect.result(
+          launchDiscussionImplementation({
+            input: launchInput,
+            discussion: launchContext.discussion,
+            discussionTitle: launchContext.title,
+            steps: launchContext.steps,
+            automatedOrigin: true,
+            autopilot: {
+              allowAutonomousMilestones: true,
+              ...(launchContext.autopilot.pauseRule === undefined
+                ? {}
+                : { pauseRule: launchContext.autopilot.pauseRule }),
+            },
+            trailingReference: kickoff.trailingReference,
+            ...(autoContinueGuard === undefined ? {} : { autoContinueGuard }),
+            idempotencyStore: {
+              read: (key) =>
+                keyValues.get(key).pipe(
+                  Effect.map((raw) => {
+                    if (raw === undefined) return undefined;
+                    try {
+                      const parsed = JSON.parse(raw);
+                      return typeof parsed === "string" ? parsed : raw;
+                    } catch {
+                      return raw;
+                    }
+                  }),
+                  Effect.provideService(SqlClient.SafeIntegers, false),
+                ),
+              write: (key, fingerprint) =>
+                keyValues
+                  .set(key, WorkflowStore.jsonText(fingerprint))
+                  .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+              delete: (key) =>
+                keyValues.delete(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+            },
+            linkImplementation: (link) =>
+              discussionUpdates.withLock(
+                runId,
+                Effect.gen(function* () {
+                  const implSteps = yield* store.steps(runId);
+                  const existing = resolveDiscussionImplementations(
+                    implSteps
+                      .filter((step) => step.name.startsWith("impl-"))
+                      .map(({ name, status, result_json }) => ({
+                        name,
+                        status,
+                        result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
+                      })),
+                  );
+                  if (
+                    existing.some(
+                      (item) => item.threadId === link.threadId && item.turn === link.turn,
+                    )
+                  ) {
+                    return;
+                  }
+                  yield* store.recordDiscussionChange(
+                    runId,
+                    discussionImplStep(nextDiscussionImplementationSeq(implSteps)),
+                    link,
+                  );
+                }),
+              ),
+          }).pipe(
+            Effect.provideService(Digest.Digest, digest),
+            provideDiscussionImplServices,
+            Effect.onInterrupt(() =>
+              Effect.gen(function* () {
+                const postInterruptStop = yield* readAutopilotStop(runId, autopilotId);
+                if (postInterruptStop === undefined) return;
+                const landedRecords = Option.isSome(threadManagement)
+                  ? yield* threadManagement.value
+                      .getThreadRecords(targetLaunchThreadId, ["runs", "messages"], {
+                        messageIds: [derivedIds.messageId],
+                      })
+                      .pipe(
+                        Effect.provideService(SqlClient.SafeIntegers, false),
+                        Effect.orElseSucceed(() => null),
+                      )
+                  : null;
+                const landedRun =
+                  landedRecords === null
+                    ? undefined
+                    : resolveRunByMessageId(landedRecords, derivedIds.messageId);
+                if (landedRun !== undefined) {
+                  yield* interruptRunawayAutopilotRun({
+                    runId,
+                    autopilotId,
+                    threadId: targetLaunchThreadId,
+                    targetRunId: landedRun.id,
+                    reason: postInterruptStop.reason,
+                  });
+                }
+              }).pipe(Effect.ignore),
+            ),
+          ),
+        );
+        if (Result.isFailure(launchedResult)) {
+          if (launchedResult.failure.retryable === true) {
+            return { state: "pending" as const };
+          }
+          yield* discussionUpdates.withLock(
             runId,
-            rootReviewId: stageReviewId,
-            autopilotId,
-            discussionExecutionId: launchContext.executionId,
-            project: auth.project,
-            threadId: launched.threadId,
-            workspace: auth.workspace,
-            ...(expectedWorktreePath === undefined ? {} : { expectedWorktreePath }),
-            expectedWorkspaceRoot: auth.workspaceRoot,
-            modelSelection: auth.resolvedModelSelection,
-            runtimeMode: auth.implementer.runtimeMode,
-            interactionMode: "default",
-            maxAutoRevisions: 0,
-            authSessionId: auth.authSessionId,
-            authSubject: auth.authSubject,
-            ...(auth.resolvedLabel === undefined ? {} : { label: auth.resolvedLabel }),
-            ...(auth.resolvedMember === undefined ? {} : { member: auth.resolvedMember }),
-            createdAt: now,
-          };
-          kvSets.push({
-            key: stageReviewAuthKey(runId, stageReviewId),
-            valueJson: WorkflowStore.jsonText(encodeStageReviewAutoAuth(authRecord)),
-          });
-          batchSteps.push({
-            name: discussionStageReviewStep(nextDiscussionStageReviewSeq(steps)),
-            change: encodeStageReviewRecord({
-              reviewId: stageReviewId,
-              rootReviewId: stageReviewId,
+            pauseAutopilotIfActiveLocked(runId, autopilotId, {
+              reason: `Autopilot paused: could not launch implementation (${launchedResult.failure.reason}).`,
+              pausedAtTurn: intent.sourceTurn,
+            }),
+          );
+          return { state: "done" as const };
+        }
+        const launched = launchedResult.success;
+        const launchedImplRunId = launched.implementationRunId;
+        if (launchedImplRunId === undefined || launched.linkError !== undefined) {
+          const postLaunchStop = yield* readAutopilotStop(runId, autopilotId);
+          if (postLaunchStop !== undefined) {
+            yield* keyValues
+              .delete(intentKey)
+              .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
+            yield* interruptRunawayAutopilotRun({
+              runId,
               autopilotId,
               threadId: launched.threadId,
-              implementationRunId: launchedImplRunId,
-              stage: stageName,
-              followUps: autopilot.implementer.followUps,
-              maxAutoRevisions: 0,
-              autoRevisionCount: 0,
-              discussionExecutionId: launchContext.executionId,
-              status: "armed",
-              createdAt: now,
-              updatedAt: now,
+              ...(launchedImplRunId === undefined ? {} : { targetRunId: launchedImplRunId }),
+              reason: postLaunchStop.reason,
+            });
+            return { state: "done" as const };
+          }
+          yield* discussionUpdates.withLock(
+            runId,
+            pauseAutopilotIfActiveLocked(runId, autopilotId, {
+              reason: `Autopilot paused: ${launched.linkError ?? "implementation run could not be tracked."}`,
+              pausedAtTurn: intent.sourceTurn,
             }),
-          });
+          );
+          return { state: "done" as const };
         }
-        batchSteps.push({
-          name: discussionAutopilotStep(nextDiscussionAutopilotSeq(steps)),
-          change: encodeAutopilotRecord({
-            ...autopilot,
-            phase: "implementing",
-            activeThreadId: launched.threadId,
-            activeReviewId: stageReviewId,
-            stageCount: stageNumber,
-            revisionCount: 0,
-            updatedAt: now,
+
+        // Tri-state worktree binding: `null` ONLY for explicit root; `undefined` while async worktree
+        // preparation is pending; non-empty string once bound on the run or existing continued thread.
+        let expectedWorktreePath: string | null | undefined =
+          auth.workspace === "root" ? null : undefined;
+        if (
+          expectedWorktreePath === undefined &&
+          auth.workspace === "worktree" &&
+          Option.isSome(threadManagement)
+        ) {
+          const launchedRecords = yield* threadManagement.value
+            .getThreadRecords(launched.threadId, ["runs"])
+            .pipe(
+              Effect.provideService(SqlClient.SafeIntegers, false),
+              Effect.orElseSucceed(() => null),
+            );
+          const matchedRun = launchedRecords?.runs.find(
+            (candidate) => candidate.id === launchedImplRunId,
+          );
+          if (
+            typeof matchedRun?.boundWorktreePath === "string" &&
+            matchedRun.boundWorktreePath.trim().length > 0
+          ) {
+            expectedWorktreePath = matchedRun.boundWorktreePath;
+          } else if (
+            continueThreadId !== undefined &&
+            typeof launchedRecords?.thread.worktreePath === "string" &&
+            launchedRecords.thread.worktreePath.trim().length > 0
+          ) {
+            expectedWorktreePath = launchedRecords.thread.worktreePath;
+          }
+        }
+
+        const armed = yield* discussionUpdates.withLock(
+          runId,
+          Effect.gen(function* () {
+            const stopRecord = yield* readAutopilotStop(runId, autopilotId);
+            if (stopRecord !== undefined) {
+              yield* keyValues
+                .delete(intentKey)
+                .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
+              return { kind: "stopped" as const, reason: stopRecord.reason };
+            }
+            const steps = yield* store.steps(runId);
+            const autopilot = autopilotOf(steps);
+            if (
+              autopilot === null ||
+              autopilot.autopilotId !== autopilotId ||
+              autopilot.status !== "running"
+            ) {
+              yield* keyValues
+                .delete(intentKey)
+                .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
+              return { kind: "inactive" as const };
+            }
+            const now = yield* nowIsoTimestamp;
+            const existingReviews = stageReviewsOf(steps);
+            const existingReview = existingReviews.find((item) => item.reviewId === stageReviewId);
+            const batchSteps: Array<{ readonly name: string; readonly change: Schema.Json }> = [];
+            const kvSets: Array<{ readonly key: string; readonly valueJson: string }> = [];
+            if (existingReview === undefined) {
+              const authRecord: StageReviewAutoAuthRecord = {
+                runId,
+                rootReviewId: stageReviewId,
+                autopilotId,
+                discussionExecutionId: launchContext.executionId,
+                project: auth.project,
+                threadId: launched.threadId,
+                workspace: auth.workspace,
+                ...(expectedWorktreePath === undefined ? {} : { expectedWorktreePath }),
+                expectedWorkspaceRoot: auth.workspaceRoot,
+                modelSelection: auth.resolvedModelSelection,
+                runtimeMode: auth.implementer.runtimeMode,
+                interactionMode: "default",
+                maxAutoRevisions: 0,
+                authSessionId: auth.authSessionId,
+                authSubject: auth.authSubject,
+                ...(auth.resolvedLabel === undefined ? {} : { label: auth.resolvedLabel }),
+                ...(auth.resolvedMember === undefined ? {} : { member: auth.resolvedMember }),
+                createdAt: now,
+              };
+              kvSets.push({
+                key: stageReviewAuthKey(runId, stageReviewId),
+                valueJson: WorkflowStore.jsonText(encodeStageReviewAutoAuth(authRecord)),
+              });
+              batchSteps.push({
+                name: discussionStageReviewStep(nextDiscussionStageReviewSeq(steps)),
+                change: encodeStageReviewRecord({
+                  reviewId: stageReviewId,
+                  rootReviewId: stageReviewId,
+                  autopilotId,
+                  threadId: launched.threadId,
+                  implementationRunId: launchedImplRunId,
+                  stage: stageName,
+                  followUps: autopilot.implementer.followUps,
+                  maxAutoRevisions: 0,
+                  autoRevisionCount: 0,
+                  discussionExecutionId: launchContext.executionId,
+                  status: "armed",
+                  createdAt: now,
+                  updatedAt: now,
+                }),
+              });
+            }
+            batchSteps.push({
+              name: discussionAutopilotStep(nextDiscussionAutopilotSeq(steps)),
+              change: encodeAutopilotRecord({
+                ...autopilot,
+                phase: "implementing",
+                activeThreadId: launched.threadId,
+                activeReviewId: stageReviewId,
+                stageCount: stageNumber,
+                revisionCount: 0,
+                updatedAt: now,
+              }),
+            });
+            yield* store.recordDiscussionBatch(runId, batchSteps, {
+              ...(kvSets.length > 0 ? { sets: kvSets } : {}),
+              deletes: [intentKey],
+            });
+            return { kind: "armed" as const, reviewId: stageReviewId };
           }),
-        });
-        yield* store.recordDiscussionBatch(runId, batchSteps, {
-          ...(kvSets.length > 0 ? { sets: kvSets } : {}),
-          deletes: [intentKey],
-        });
-        return { kind: "armed" as const, reviewId: stageReviewId };
+        );
+        if (armed.kind === "stopped") {
+          yield* interruptRunawayAutopilotRun({
+            runId,
+            autopilotId,
+            threadId: launched.threadId,
+            targetRunId: launchedImplRunId,
+            reason: armed.reason,
+          });
+          return { state: "done" as const };
+        }
+        return {
+          state: "done" as const,
+          ...(armed.kind === "armed" ? { watchReview: { runId, reviewId: armed.reviewId } } : {}),
+        };
       }),
     );
-    if (armed.kind === "stopped") {
-      yield* interruptRunawayAutopilotRun({
-        runId,
-        autopilotId,
-        threadId: launched.threadId,
-        targetRunId: launchedImplRunId,
-        reason: armed.reason,
-      });
-      return { state: "done" as const };
-    }
-    return {
-      state: "done" as const,
-      ...(armed.kind === "armed" ? { watchReview: { runId, reviewId: armed.reviewId } } : {}),
-    };
   });
   const reconcileAutopilotStep = Effect.fn("WorkflowEngine.reconcileAutopilotStep")(function* (
     runId: string,
@@ -11271,16 +11424,19 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           step.status === "completed" &&
           step.result_json !== null,
       );
+      const userClearedRuleOnResumedTurn =
+        snapshotPauseRule === null && auth?.resumedFromTurn === targetPublicTurn;
       const summaryRuleMismatch =
-        snapshotPauseRule !== null &&
+        !userClearedRuleOnResumedTurn &&
         latestPublic.summary !== undefined &&
-        latestPublic.summary.evaluatedPauseRule !== snapshotPauseRule;
-      const summaryInvalidatedByRule =
-        snapshotPauseRule !== null &&
-        (summaryRuleMismatch ||
-          (summaryStepRow?.ended_at != null &&
-            auth?.ruleUpdatedAt !== undefined &&
-            summaryStepRow.ended_at < auth.ruleUpdatedAt));
+        (latestPublic.summary.evaluatedPauseRule ?? null) !== snapshotPauseRule;
+      const summaryTimestampInvalidated =
+        !userClearedRuleOnResumedTurn &&
+        summaryStepRow?.ended_at != null &&
+        auth?.ruleUpdatedAt !== undefined &&
+        summaryStepRow.ended_at < auth.ruleUpdatedAt &&
+        (snapshotPauseRule !== null || latestPublic.summary?.planVerdict?.pauseTriggered === true);
+      const summaryInvalidatedByRule = summaryRuleMismatch || summaryTimestampInvalidated;
       if (summaryInvalidatedByRule) {
         autopilotPlanSummaryAttempted.delete(`${runId}:${autopilotId}:${targetPublicTurn}`);
       }

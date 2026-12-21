@@ -18362,6 +18362,10 @@ it.live(
           readonly parentRunIds?: ReadonlyArray<RunId>;
         }>();
         let failInterruptOnceForRunId: RunId | null = null;
+        let sendGate: {
+          readonly started: Deferred.Deferred<ThreadId>;
+          readonly release: Deferred.Deferred<void>;
+        } | null = null;
         let runSeq = 0;
 
         const makeRun = (
@@ -18522,6 +18526,16 @@ it.live(
             readonly outputSchema?: Readonly<Record<string, unknown>>;
           }) =>
             Effect.gen(function* () {
+              const activeSendGate = sendGate;
+              if (activeSendGate !== null) {
+                sendGate = null;
+                yield* Effect.uninterruptible(
+                  Effect.gen(function* () {
+                    yield* Deferred.succeed(activeSendGate.started, input.threadId);
+                    yield* Deferred.await(activeSendGate.release);
+                  }),
+                );
+              }
               const shell = threads.get(input.threadId)!;
               const workspace = shell.worktreePath === null ? "root" : "worktree";
               const run = makeRun(input.threadId, input.messageId, workspace, input.outputSchema);
@@ -19439,6 +19453,267 @@ it.live(
             yield* finishAgent(item, "Recovered after stopped round");
           }
           yield* workflows.cancel(runEmpty);
+
+          // 4. Verifier R2 Fix 1: Multi-thread & multi-run `targetThreadRuns` cleanupPending semantics:
+          //    4a) Surviving secondary thread with zero expected runs MUST NOT deadlock cleanupPending: true.
+          //    4b) Single thread with 2 expected runs where only 1 is projected MUST keep cleanupPending: true
+          //        until the 2nd run appears and is interrupted.
+          yield* Queue.clear(interruptEventsQueue);
+          yield* Queue.clear(stoppedDelegatedQueue);
+          const threadMultiA = ThreadId.make("thread:r2:multi-a");
+          const threadMultiB = ThreadId.make("thread:r2:multi-b");
+          const runMultiA1 = makeRun(threadMultiA, MessageId.make("msg:r2:multi-a1"), "worktree");
+          const runMultiA2 = makeRun(threadMultiA, MessageId.make("msg:r2:multi-a2"), "worktree");
+          threads.set(
+            threadMultiA,
+            makeThreadShell({
+              id: threadMultiA,
+              projectId: ProjectId.make(PROJ_A),
+              title: "Multi A",
+              branch: "feat/r2",
+              worktreePath: implDir,
+            }),
+          );
+          threads.set(
+            threadMultiB,
+            makeThreadShell({
+              id: threadMultiB,
+              projectId: ProjectId.make(PROJ_A),
+              title: "Multi B",
+              branch: "feat/r2",
+              worktreePath: implDir,
+            }),
+          );
+          runsByThread.set(threadMultiA, [runMultiA1]);
+          runsByThread.set(threadMultiB, []);
+
+          const multiStopKeyA = `${StepServices.DISCUSSION_AUTOPILOT_STOP_KEY_PREFIX}${runRoot1}:ap-multi-a`;
+          yield* kv
+            .set(
+              multiStopKeyA,
+              JSON.stringify({
+                runId: runRoot1,
+                autopilotId: "ap-multi-a",
+                stoppedAt: "2026-06-01T10:00:00.000Z",
+                reason: "Multi-thread stop",
+                cleanupPending: true,
+                targetThreadIds: [threadMultiA, threadMultiB],
+                targetRunIds: [runMultiA1.id],
+                targetThreadRuns: [{ threadId: threadMultiA, runId: runMultiA1.id }],
+              }),
+            )
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+          yield* workflows.sweep;
+          const multiIntA = yield* Queue.take(interruptEventsQueue);
+          expect(multiIntA.threadId).toBe(threadMultiA);
+          expect(multiIntA.runId).toBe(runMultiA1.id);
+          const multiStopAfterA = yield* kv
+            .get(multiStopKeyA)
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+          expect(JSON.parse(multiStopAfterA!).cleanupPending).toBe(false);
+
+          yield* Queue.clear(interruptEventsQueue);
+          const multiStopKeyB = `${StepServices.DISCUSSION_AUTOPILOT_STOP_KEY_PREFIX}${runRoot1}:ap-multi-b`;
+          yield* kv
+            .set(
+              multiStopKeyB,
+              JSON.stringify({
+                runId: runRoot1,
+                autopilotId: "ap-multi-b",
+                stoppedAt: "2026-06-01T10:00:00.000Z",
+                reason: "Multi-run partial projection stop",
+                cleanupPending: true,
+                targetThreadIds: [threadMultiA],
+                targetRunIds: [runMultiA1.id, runMultiA2.id],
+                targetThreadRuns: [
+                  { threadId: threadMultiA, runId: runMultiA1.id },
+                  { threadId: threadMultiA, runId: runMultiA2.id },
+                ],
+              }),
+            )
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+          yield* workflows.sweep;
+          const partialInt1 = yield* Queue.take(interruptEventsQueue);
+          expect(partialInt1.runId).toBe(runMultiA1.id);
+          const multiStopPartial = yield* kv
+            .get(multiStopKeyB)
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+          // runMultiA2 not yet projected -> MUST stay cleanupPending: true!
+          expect(JSON.parse(multiStopPartial!).cleanupPending).toBe(true);
+
+          // Now project runMultiA2 -> sweep interrupts runMultiA2 and clears cleanupPending: false!
+          runsByThread.set(threadMultiA, [runMultiA1, runMultiA2]);
+          yield* Queue.clear(interruptEventsQueue);
+          yield* workflows.sweep;
+          const partialSweepInts = [
+            yield* Queue.take(interruptEventsQueue),
+            yield* Queue.take(interruptEventsQueue),
+          ];
+          expect(partialSweepInts.some((ev) => ev.runId === runMultiA2.id)).toBe(true);
+          const multiStopComplete = yield* kv
+            .get(multiStopKeyB)
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+          expect(JSON.parse(multiStopComplete!).cleanupPending).toBe(false);
+
+          // 5. Verifier R2 Fix 3 & Fix 2: mid-summary pauseRule clear re-runs summary-1 under null;
+          //    stop during gated collect_report keeps cleanupPending: true until release clears it.
+          yield* Queue.clear(starts);
+          yield* Queue.clear(runStartedQueue);
+          yield* Queue.clear(interruptEventsQueue);
+          yield* Queue.clear(stoppedDelegatedQueue);
+          const { runId: runClearRule } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: baseSha,
+              question: "Mid-summary rule clear and revise stop tracking",
+              mode: "chat",
+              participants: [...twoMembers],
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+            },
+            { idempotencyKey: "r2-clear-rule-and-revise-stop" },
+          );
+          for (const item of yield* takeSorted(2)) {
+            yield* finishAgent(item, "Initial thoughts");
+          }
+          yield* workflows.waitFor(runClearRule, (row) => row.detail === "message-1");
+          yield* workflows.updateDiscussion(
+            {
+              runId: runClearRule,
+              turn: 0,
+              action: {
+                _tag: "startAutopilot",
+                idempotencyKey: "r2-clear-ap-1",
+                pauseRule: "Pause before dropping table",
+                implementer: {
+                  member: 0,
+                  workspace: "worktree",
+                  runtimeMode: "full-access",
+                  inheritMemberMemory: false,
+                  followUps: 0,
+                },
+              },
+            },
+            callerAuth,
+          );
+          const sumClear0 = yield* Queue.take(starts);
+          yield* finishAgent(
+            sumClear0,
+            "Continue\n```plan-verdict\n" +
+              JSON.stringify({
+                decision: "continue",
+                reason: "Refine schema plan.",
+                openPoints: ["Confirm migration"],
+              }) +
+              "\n```",
+          );
+          for (const item of yield* takeSorted(2)) {
+            yield* finishAgent(item, "Schema plan confirmed");
+          }
+          const sumClear1Stale = yield* Queue.take(starts);
+          expect(sumClear1Stale.origin.step).toBe(discussionSummaryStep(1));
+          // Clear pauseRule mid-summary while discussion.ts is still summarizing under the old rule!
+          yield* workflows.updateDiscussion(
+            {
+              runId: runClearRule,
+              turn: 1,
+              action: { _tag: "updateAutopilotRule", pauseRule: null },
+            },
+            callerAuth,
+          );
+          yield* finishAgent(
+            sumClear1Stale,
+            "Stale rule trigger\n```plan-verdict\n" +
+              JSON.stringify({
+                decision: "needs_human",
+                reason: "Matched deleted drop-table rule.",
+                openPoints: [],
+                pauseTriggered: true,
+                pauseEvidence: "DROP TABLE legacy",
+              }) +
+              "\n```",
+          );
+          // Hook 1 MUST detect evaluatedPauseRule ("Pause before dropping table") !== null and re-run summary-1!
+          const sumClear1Fresh = yield* Queue.take(starts);
+          expect(sumClear1Fresh.origin.step).toBe(discussionSummaryStep(1));
+          expect(sumClear1Fresh.prompt).not.toContain('"pauseTriggered":true|false');
+          yield* finishAgent(
+            sumClear1Fresh,
+            "Ready\n```plan-verdict\n" +
+              JSON.stringify({
+                decision: "ready",
+                reason: "Proceed to implementation.",
+                openPoints: [],
+              }) +
+              "\n```",
+          );
+          const implClear1 = yield* Queue.take(runStartedQueue);
+          const refreshedClearSum = (yield* workflows.get(runClearRule)).steps.find(
+            (s) => s.name === discussionSummaryStep(1),
+          );
+          expect(
+            (refreshedClearSum?.result as { readonly evaluatedPauseRule?: string | null } | null)
+              ?.evaluatedPauseRule,
+          ).toBeNull();
+
+          // Now exercise Fix 2: gate `sendToThread` during `collect_report` (unlocked, wrapped in `trackAutopilotDispatch`)!
+          const collectGateStarted = yield* Deferred.make<ThreadId>();
+          const collectGateRelease = yield* Deferred.make<void>();
+          sendGate = { started: collectGateStarted, release: collectGateRelease };
+          yield* completeRun(implClear1.threadId, implClear1.run.id);
+          const gatedCollectThread = yield* Deferred.await(collectGateStarted);
+          expect(gatedCollectThread).toBe(implClear1.threadId);
+          const apClearId = resolveDiscussionAutopilot(
+            (yield* workflows.get(runClearRule)).steps,
+          )!.autopilotId;
+          // Stop while `collect_report` is mid-flight inside `trackAutopilotDispatch` -> Phase 2 MUST keep cleanupPending: true!
+          yield* Queue.clear(interruptEventsQueue);
+          yield* Queue.clear(stoppedDelegatedQueue);
+          yield* workflows.updateDiscussion({
+            runId: runClearRule,
+            turn: 1,
+            action: { _tag: "stopAutopilot", reason: "Stop during collect_report dispatch" },
+          });
+          const stopDuringCollectRaw = yield* kv
+            .get(`${StepServices.DISCUSSION_AUTOPILOT_STOP_KEY_PREFIX}${runClearRule}:${apClearId}`)
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+          expect(JSON.parse(stopDuringCollectRaw!).cleanupPending).toBe(true);
+
+          // Release the gated send -> runaway collect run is recorded + interrupted AND trackAutopilotDispatch
+          // release immediately runs executeScopedAutopilotStopCleanup to clear cleanupPending: false without sweep!
+          yield* Queue.clear(interruptEventsQueue);
+          yield* Queue.clear(stoppedDelegatedQueue);
+          yield* Deferred.succeed(collectGateRelease, undefined);
+          const runawayCollect = yield* Queue.take(runStartedQueue);
+          expect(runawayCollect.kind).toBe("send");
+          const runawayInt = yield* Queue.take(interruptEventsQueue);
+          expect(runawayInt.threadId).toBe(implClear1.threadId);
+          expect(runawayInt.runId).toBe(runawayCollect.run.id);
+          // 1st delegated stop from interruptRunawayAutopilotRun, 2nd from trackAutopilotDispatch release cleanup.
+          yield* Queue.take(stoppedDelegatedQueue);
+          yield* Queue.take(stoppedDelegatedQueue);
+          const clearedStopAfterRelease = yield* Effect.repeat(
+            Effect.yieldNow.pipe(
+              Effect.andThen(
+                kv
+                  .get(
+                    `${StepServices.DISCUSSION_AUTOPILOT_STOP_KEY_PREFIX}${runClearRule}:${apClearId}`,
+                  )
+                  .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+              ),
+            ),
+            {
+              until: (raw) => raw !== undefined && JSON.parse(raw).cleanupPending === false,
+            },
+          );
+          expect(clearedStopAfterRelease).toBeDefined();
+          expect(JSON.parse(clearedStopAfterRelease!).cleanupPending).toBe(false);
+          expect(JSON.parse(clearedStopAfterRelease!).targetThreadRuns).toEqual(
+            expect.arrayContaining([
+              { threadId: implClear1.threadId, runId: runawayCollect.run.id },
+            ]),
+          );
+          yield* workflows.cancel(runClearRule);
         }).pipe(
           Effect.provide(
             Layer.mergeAll(
