@@ -1,7 +1,13 @@
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-import { NonNegativeInt, RunId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import {
+  NonNegativeInt,
+  RunId,
+  ThreadId,
+  TrimmedNonEmptyString,
+  TrimmedString,
+} from "./baseSchemas.ts";
 import { ChatAttachment, PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "./chatAttachment.ts";
 import { OrchestrationMessageContext } from "./composerContext.ts";
 import { IssueRef } from "./issue.ts";
@@ -156,6 +162,8 @@ export const DISCUSSION_STAGE_REVIEW_MAX_SCREENSHOTS = 4;
 export const DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS = [0, 2, 4] as const;
 export const DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS = 2;
 export const DISCUSSION_STAGE_REVIEW_MAX_AUTO_REVISIONS_PRESETS = [0, 1, 2, 3] as const;
+export const MAX_DISCUSSION_STAGE_REVIEW_AUTO_REVISIONS = 50;
+export const DISCUSSION_AUTOPILOT_MAX_PAUSE_RULE_CHARS = 4_000;
 
 export const DiscussionStageReviewFollowUps = Schema.Literals(
   DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS,
@@ -168,6 +176,92 @@ export const DiscussionStageReviewMaxAutoRevisions = Schema.Literals(
 export type DiscussionStageReviewMaxAutoRevisions =
   typeof DiscussionStageReviewMaxAutoRevisions.Type;
 
+export const DiscussionStageReviewActionKind = Schema.Literals([
+  "revise",
+  "advance",
+  "collect_report",
+]);
+export type DiscussionStageReviewActionKind = typeof DiscussionStageReviewActionKind.Type;
+
+export const DiscussionAutopilotPauseRule = TrimmedNonEmptyString.check(
+  Schema.isMaxLength(DISCUSSION_AUTOPILOT_MAX_PAUSE_RULE_CHARS),
+);
+export type DiscussionAutopilotPauseRule = typeof DiscussionAutopilotPauseRule.Type;
+
+const DiscussionAutopilotPauseRuleInput = TrimmedString.check(
+  Schema.isMaxLength(DISCUSSION_AUTOPILOT_MAX_PAUSE_RULE_CHARS),
+);
+
+export const DiscussionAutopilotStatus = Schema.Literals([
+  "running",
+  "waiting_on_user",
+  "paused",
+  "stopped",
+  "delivered",
+]);
+export type DiscussionAutopilotStatus = typeof DiscussionAutopilotStatus.Type;
+
+export const DiscussionAutopilotPhase = Schema.Literals(["discussing", "implementing"]);
+export type DiscussionAutopilotPhase = typeof DiscussionAutopilotPhase.Type;
+
+export const DiscussionAutopilotImplementerConfig = Schema.Struct({
+  member: Schema.optionalKey(NonNegativeInt),
+  modelSelection: Schema.optionalKey(ModelSelection),
+  workspace: Schema.Literals(["worktree", "root"]),
+  runtimeMode: RuntimeMode,
+  inheritMemberMemory: Schema.Boolean,
+  followUps: DiscussionStageReviewFollowUps,
+  useSwarm: Schema.optionalKey(Schema.Boolean),
+});
+export type DiscussionAutopilotImplementerConfig = typeof DiscussionAutopilotImplementerConfig.Type;
+
+export const DiscussionPlanVerdictDecision = Schema.Literals(["ready", "continue", "needs_human"]);
+export type DiscussionPlanVerdictDecision = typeof DiscussionPlanVerdictDecision.Type;
+
+export const DiscussionPlanVerdict = Schema.Struct({
+  decision: DiscussionPlanVerdictDecision,
+  reason: TrimmedNonEmptyString,
+  openPoints: Schema.Array(TrimmedNonEmptyString).check(Schema.isMaxLength(20)),
+  pauseTriggered: Schema.optionalKey(Schema.Boolean),
+  pauseEvidence: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type DiscussionPlanVerdict = typeof DiscussionPlanVerdict.Type;
+
+export const DiscussionAutopilotTurnKind = Schema.Literals([
+  "plan_converge",
+  "stage_review",
+  "final_audit",
+]);
+export type DiscussionAutopilotTurnKind = typeof DiscussionAutopilotTurnKind.Type;
+
+export const DiscussionAutopilotTurn = Schema.Struct({
+  autopilotId: TrimmedNonEmptyString,
+  kind: DiscussionAutopilotTurnKind,
+  pauseRule: Schema.optionalKey(DiscussionAutopilotPauseRule),
+});
+export type DiscussionAutopilotTurn = typeof DiscussionAutopilotTurn.Type;
+
+export const DiscussionAutopilotRecord = Schema.Struct({
+  autopilotId: TrimmedNonEmptyString,
+  status: DiscussionAutopilotStatus,
+  phase: DiscussionAutopilotPhase,
+  implementer: DiscussionAutopilotImplementerConfig,
+  pauseRule: Schema.optionalKey(DiscussionAutopilotPauseRule),
+  initialBaseRef: Schema.optionalKey(TrimmedNonEmptyString),
+  activeThreadId: Schema.optionalKey(ThreadId),
+  activeReviewId: Schema.optionalKey(TrimmedNonEmptyString),
+  stageCount: NonNegativeInt,
+  revisionCount: NonNegativeInt,
+  discussionRoundCount: NonNegativeInt,
+  pauseReason: Schema.optionalKey(TrimmedNonEmptyString),
+  pauseEvidence: Schema.optionalKey(TrimmedNonEmptyString),
+  pauseTriggered: Schema.optionalKey(Schema.Boolean),
+  deliverySummary: Schema.optionalKey(TrimmedNonEmptyString),
+  createdAt: Schema.String,
+  updatedAt: Schema.String,
+});
+export type DiscussionAutopilotRecord = typeof DiscussionAutopilotRecord.Type;
+
 export const DiscussionStageVerdictDecision = Schema.Literals(["pass", "revise", "needs_human"]);
 export type DiscussionStageVerdictDecision = typeof DiscussionStageVerdictDecision.Type;
 
@@ -175,12 +269,16 @@ export const DiscussionStageVerdict = Schema.Struct({
   decision: DiscussionStageVerdictDecision,
   reason: TrimmedNonEmptyString,
   blockers: Schema.Array(TrimmedNonEmptyString).check(Schema.isMaxLength(20)),
+  pauseTriggered: Schema.optionalKey(Schema.Boolean),
+  pauseEvidence: Schema.optionalKey(TrimmedNonEmptyString),
+  goalCompleted: Schema.optionalKey(Schema.Boolean),
 });
 export type DiscussionStageVerdict = typeof DiscussionStageVerdict.Type;
 
 export const DiscussionStageReviewAutoStopReason = Schema.Literals([
   "verdict_unavailable",
   "needs_human",
+  "pause_rule_triggered",
   "partial_passed",
   "report_blocked",
   "revision_limit_reached",
@@ -222,6 +320,11 @@ export const DiscussionStageReport = Schema.Struct({
       Schema.isMaxLength(DISCUSSION_STAGE_REVIEW_MAX_SCREENSHOTS),
     ),
   ),
+  goalCompleted: Schema.optionalKey(Schema.Boolean),
+  remainingStages: Schema.optionalKey(
+    Schema.Array(TrimmedNonEmptyString).check(Schema.isMaxLength(20)),
+  ),
+  pauseTriggered: Schema.optionalKey(Schema.Boolean),
 });
 export type DiscussionStageReport = typeof DiscussionStageReport.Type;
 
@@ -271,6 +374,23 @@ export const DISCUSSION_STAGE_REPORT_OUTPUT_SCHEMA: Readonly<Record<string, Sche
       items: { type: "string", minLength: 1 },
       description:
         "Optional absolute paths to up to 4 local visual verification screenshots (.png/.jpg/.webp). Save screenshots inside the implementation worktree/workspace directory (prefer an ignored directory inside it); paths outside the workspace are skipped for security.",
+    },
+    goalCompleted: {
+      type: "boolean",
+      description:
+        "Optional. Set true when the entire overall discussion goal is complete and ready for final audit/delivery; omit or set false when additional stages remain.",
+    },
+    remainingStages: {
+      type: "array",
+      maxItems: 20,
+      items: { type: "string", minLength: 1 },
+      description:
+        "Optional concise list of remaining stages or milestones still to be completed after this stage (empty when all stages are done).",
+    },
+    pauseTriggered: {
+      type: "boolean",
+      description:
+        "Optional. Set true only when an explicit trusted user pause rule matched during this stage and needs user confirmation before continuing.",
     },
   },
 };
@@ -335,8 +455,18 @@ export const DiscussionStageReviewRecord = Schema.Struct({
       maximum: MAX_DISCUSSION_FOLLOW_UPS,
     }),
   ),
-  maxAutoRevisions: Schema.optionalKey(DiscussionStageReviewMaxAutoRevisions),
+  maxAutoRevisions: Schema.optionalKey(
+    NonNegativeInt.check(
+      Schema.isBetween({
+        minimum: 0,
+        maximum: MAX_DISCUSSION_STAGE_REVIEW_AUTO_REVISIONS,
+      }),
+    ),
+  ),
   autoRevisionCount: Schema.optionalKey(NonNegativeInt),
+  autopilotId: Schema.optionalKey(TrimmedNonEmptyString),
+  isFinalAudit: Schema.optionalKey(Schema.Boolean),
+  actionKind: Schema.optionalKey(DiscussionStageReviewActionKind),
   discussionExecutionId: Schema.optionalKey(TrimmedNonEmptyString),
   status: DiscussionStageReviewStatus,
   reviewTurn: Schema.optionalKey(NonNegativeInt),
@@ -366,6 +496,8 @@ export type DiscussionStageReviewRecord = typeof DiscussionStageReviewRecord.Typ
 export const DiscussionReviewTarget = Schema.Struct({
   threadId: ThreadId,
   stageReviewId: Schema.optionalKey(TrimmedNonEmptyString),
+  autopilotId: Schema.optionalKey(TrimmedNonEmptyString),
+  isFinalAudit: Schema.optionalKey(Schema.Boolean),
   stage: Schema.optionalKey(TrimmedNonEmptyString),
   focus: Schema.optionalKey(TrimmedNonEmptyString),
   frozenTargetOid: Schema.optionalKey(Schema.NullOr(Schema.String)),
@@ -506,13 +638,59 @@ export function resolveDiscussionMemberDelivery(
 export const discussionImplStep = (seq: number) => `impl-${seq}`;
 export const discussionReviewStep = (turn: number) => `review-${turn}`;
 export const discussionStageReviewStep = (seq: number) => `stage-review-${seq}`;
+export const discussionAutopilotStep = (seq: number) => `autopilot-${seq}`;
 export const discussionDeliveryStep = (turn: number) => `delivery-${turn}`;
 
 const decodeImplementationLink = Schema.decodeUnknownOption(DiscussionImplementationLink);
 const decodeImplementationUnlink = Schema.decodeUnknownOption(DiscussionImplementationUnlink);
 const decodeReviewSnapshot = Schema.decodeUnknownOption(DiscussionReviewSnapshot);
 const decodeStageReviewRecord = Schema.decodeUnknownOption(DiscussionStageReviewRecord);
+const decodeAutopilotRecord = Schema.decodeUnknownOption(DiscussionAutopilotRecord);
 const decodeTurnDelivery = Schema.decodeUnknownOption(DiscussionTurnDelivery);
+
+export function nextDiscussionAutopilotSeq(
+  steps: ReadonlyArray<Pick<DiscussionStep, "name">>,
+): number {
+  let nextStepSeq = 0;
+  for (const step of steps) {
+    const match = /^autopilot-(\d+)$/.exec(step.name);
+    if (!match) continue;
+    const seq = Number(match[1]);
+    if (!Number.isSafeInteger(seq)) continue;
+    nextStepSeq = Math.max(nextStepSeq, seq + 1);
+  }
+  return nextStepSeq;
+}
+
+export function resolveDiscussionAutopilot(
+  steps: ReadonlyArray<DiscussionStep>,
+): DiscussionAutopilotRecord | null {
+  let latest: DiscussionAutopilotRecord | null = null;
+  let latestSeq = -1;
+  for (const step of steps) {
+    const match = /^autopilot-(\d+)$/.exec(step.name);
+    if (!match || step.status !== "completed") continue;
+    const seq = Number(match[1]);
+    if (!Number.isSafeInteger(seq) || seq < latestSeq) continue;
+    const decoded = decodeAutopilotRecord(step.result);
+    if (Option.isNone(decoded)) continue;
+    latestSeq = seq;
+    latest = decoded.value;
+  }
+  return latest;
+}
+
+export function isDiscussionAutopilotActive(
+  record: Pick<DiscussionAutopilotRecord, "status"> | null | undefined,
+): boolean {
+  return record?.status === "running" || record?.status === "waiting_on_user";
+}
+
+export function isDiscussionAutopilotTerminal(
+  record: Pick<DiscussionAutopilotRecord, "status"> | null | undefined,
+): boolean {
+  return record?.status === "stopped" || record?.status === "delivered";
+}
 
 export function resolveDiscussionTurnDeliveries(
   steps: ReadonlyArray<DiscussionStep>,
@@ -805,6 +983,7 @@ export const DiscussionMessage = Schema.Struct({
   members: Schema.optionalKey(Schema.Array(DiscussionParticipant)),
   removedMembers: Schema.optionalKey(Schema.Array(NonNegativeInt)),
   reviewTarget: Schema.optionalKey(DiscussionReviewTarget),
+  autopilotTurn: Schema.optionalKey(DiscussionAutopilotTurn),
 });
 export type DiscussionMessage = typeof DiscussionMessage.Type;
 export const discussionMessageStep = (turn: number) => `message-${turn}`;
@@ -890,6 +1069,7 @@ export const DiscussionRoundSummary = Schema.Struct({
   decisions: Schema.Array(TrimmedNonEmptyString),
   markdown: Schema.optionalKey(Schema.String),
   stageVerdict: Schema.optionalKey(DiscussionStageVerdict),
+  planVerdict: Schema.optionalKey(DiscussionPlanVerdict),
 });
 export type DiscussionRoundSummary = typeof DiscussionRoundSummary.Type;
 
@@ -964,6 +1144,24 @@ export const DiscussionAction = Schema.Struct({
     Schema.TaggedStruct("rerunStageReview", {
       reviewId: TrimmedNonEmptyString,
       idempotencyKey: TrimmedNonEmptyString,
+    }),
+    Schema.TaggedStruct("startAutopilot", {
+      idempotencyKey: TrimmedNonEmptyString,
+      implementer: DiscussionAutopilotImplementerConfig,
+      pauseRule: Schema.optionalKey(DiscussionAutopilotPauseRuleInput),
+    }),
+    Schema.TaggedStruct("pauseAutopilot", {
+      reason: Schema.optionalKey(TrimmedString),
+    }),
+    Schema.TaggedStruct("resumeAutopilot", {
+      idempotencyKey: TrimmedNonEmptyString,
+      pauseRule: Schema.optionalKey(Schema.NullOr(DiscussionAutopilotPauseRuleInput)),
+    }),
+    Schema.TaggedStruct("stopAutopilot", {
+      reason: Schema.optionalKey(TrimmedString),
+    }),
+    Schema.TaggedStruct("updateAutopilotRule", {
+      pauseRule: Schema.optionalKey(Schema.NullOr(DiscussionAutopilotPauseRuleInput)),
     }),
   ]),
 });

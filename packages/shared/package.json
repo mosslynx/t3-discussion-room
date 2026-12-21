@@ -805,6 +805,10 @@
     "./discussionLinks": {
       "types": "./src/discussionLinks.ts",
       "import": "./src/discussionLinks.ts"
+    },
+    "./discussionAutopilotPrompt": {
+      "types": "./src/discussionAutopilotPrompt.ts",
+      "import": "./src/discussionAutopilotPrompt.ts"
     }
   },
   "scripts": {

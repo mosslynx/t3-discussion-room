@@ -50,8 +50,10 @@ import {
   clampDiscussionFollowUps,
   collectSidebarDiscussions,
   createDiscussionDraftQuote,
+  deriveDiscussionAutopilotDisplay,
   deriveDiscussionStageReviewDisplay,
   discussionActiveMemberSummaries,
+  discussionAutopilotStep,
   discussionBranchContext,
   discussionBranchSummaries,
   discussionCollapsibleProcessState,
@@ -111,11 +113,13 @@ import {
   isScratchDiscussionProject,
   isTypingLeadingDiscussionMention,
   mergeSidebarSearchResults,
+  nextDiscussionAutopilotSeq,
   nextDiscussionMemberName,
   parseDiscussionMemberMentionHref,
   parseDiscussionSearchParam,
   partitionSidebarDiscussionGroups,
   removeDiscussionDraftQuote,
+  resolveDiscussionAutopilot,
   resolveDiscussionPublicTitle,
   resolveDiscussionLinkableImplementations,
   resolveDiscussionMemberDelivery,
@@ -2493,5 +2497,160 @@ describe("client-runtime discussion logic", () => {
       run14,
     );
     expect(pickedForThread?.reviewId).toBe("stage-review:cancelled-b");
+  });
+
+  it("derives autopilot display across states, supports pause_rule_triggered, and clamps high auto-revision records on manual re-arm", () => {
+    expect(deriveDiscussionAutopilotDisplay(null)).toBeNull();
+    expect(formatDiscussionStageReviewAutoStopReason("pause_rule_triggered")).toContain(
+      "custom pause rule matched",
+    );
+
+    const implementer = {
+      member: 0,
+      modelSelection: codex,
+      workspace: "worktree" as const,
+      runtimeMode: "full-access" as const,
+      inheritMemberMemory: true,
+      followUps: 2 as const,
+    };
+    const baseRecord = {
+      autopilotId: "ap-1",
+      status: "running" as const,
+      phase: "discussing" as const,
+      implementer,
+      stageCount: 0,
+      revisionCount: 0,
+      discussionRoundCount: 0,
+      createdAt: "2026-12-21T10:00:00.000Z",
+      updatedAt: "2026-12-21T10:00:00.000Z",
+    };
+
+    expect(deriveDiscussionAutopilotDisplay(baseRecord)).toMatchObject({
+      tone: "info",
+      title: "Autopilot · Discussing",
+      badge: "Discussing",
+      canPause: true,
+      canResume: false,
+      canStop: true,
+      canStart: false,
+      canEditRule: true,
+    });
+    expect(
+      deriveDiscussionAutopilotDisplay({ ...baseRecord, discussionRoundCount: 3 }),
+    ).toMatchObject({
+      badge: "Round 3",
+    });
+
+    expect(
+      deriveDiscussionAutopilotDisplay({
+        ...baseRecord,
+        phase: "implementing",
+        stageCount: 2,
+        revisionCount: 4,
+      }),
+    ).toMatchObject({
+      tone: "info",
+      title: "Autopilot · Implementing",
+      badge: "Stage 2 · Rev 4",
+      canPause: true,
+      canResume: false,
+      canStop: true,
+    });
+
+    expect(
+      deriveDiscussionAutopilotDisplay({
+        ...baseRecord,
+        status: "waiting_on_user",
+        pauseReason: "Approval required for shell command.",
+      }),
+    ).toMatchObject({
+      tone: "warning",
+      title: "Autopilot · Waiting on you",
+      description: "Approval required for shell command.",
+      badge: "Waiting",
+      canPause: true,
+      canResume: false,
+      canStop: true,
+    });
+
+    expect(
+      deriveDiscussionAutopilotDisplay({
+        ...baseRecord,
+        status: "paused",
+        pauseTriggered: true,
+        pauseReason: "Schema migration matched pause rule.",
+      }),
+    ).toMatchObject({
+      tone: "warning",
+      title: "Autopilot · Paused",
+      description: "Schema migration matched pause rule.",
+      badge: "Rule matched",
+      canPause: false,
+      canResume: true,
+      canStop: true,
+      canStart: false,
+      canEditRule: true,
+    });
+
+    expect(
+      deriveDiscussionAutopilotDisplay({
+        ...baseRecord,
+        status: "delivered",
+        phase: "implementing",
+        deliverySummary: "Completed all 3 stages and passed final audit.",
+      }),
+    ).toMatchObject({
+      tone: "success",
+      title: "Autopilot · Delivered",
+      description: "Completed all 3 stages and passed final audit.",
+      badge: "Delivered",
+      canPause: false,
+      canResume: false,
+      canStop: false,
+      canStart: true,
+      canEditRule: false,
+    });
+
+    expect(
+      deriveDiscussionAutopilotDisplay({
+        ...baseRecord,
+        status: "stopped",
+      }),
+    ).toMatchObject({
+      tone: "default",
+      title: "Autopilot · Stopped",
+      badge: "Stopped",
+      canPause: false,
+      canResume: false,
+      canStop: false,
+      canStart: true,
+      canEditRule: false,
+    });
+
+    const autopilotSteps = [
+      makeStep(discussionAutopilotStep(0), null, baseRecord),
+      makeStep(discussionAutopilotStep(1), null, { ...baseRecord, status: "paused" }),
+    ];
+    expect(nextDiscussionAutopilotSeq(autopilotSteps)).toBe(2);
+    expect(resolveDiscussionAutopilot(autopilotSteps)?.status).toBe("paused");
+
+    const rearmClamped = resolveDiscussionStageReviewRearmPlan({
+      record: {
+        reviewId: "stage-review:high-cap",
+        threadId: ThreadId.make("t-impl"),
+        stage: "Stage 1",
+        followUps: 2,
+        maxAutoRevisions: 12,
+        status: "failed",
+        reasonCode: "missing_stage_report",
+        createdAt: "2026-12-21T10:00:00.000Z",
+        updatedAt: "2026-12-21T10:01:00.000Z",
+      },
+      isWorking: false,
+      discussionEnded: false,
+      supportsStageReview: true,
+      supportsAutoRevise: true,
+    });
+    expect(rearmClamped?.request.maxAutoRevisions).toBe(3);
   });
 });

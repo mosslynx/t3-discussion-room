@@ -3,32 +3,46 @@ import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import { ThreadId, RunId } from "./baseSchemas.ts";
+import { clientRpcRequiredScopes } from "./clientRpcPermissions.ts";
+import { AuthOrchestrationOperateScope } from "./auth.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
+import { WS_METHODS } from "./rpc.ts";
 import {
+  DISCUSSION_AUTOPILOT_MAX_PAUSE_RULE_CHARS,
   DISCUSSION_STAGE_REPORT_OUTPUT_SCHEMA,
   DiscussionAction,
+  DiscussionAutopilotRecord,
   DiscussionImplementationInheritanceMode,
   DiscussionImplementationLink,
   DiscussionInput,
   DiscussionMessage,
+  DiscussionPlanVerdict,
   DiscussionReviewSnapshot,
+  DiscussionRoundSummary,
   DiscussionStageReport,
+  DiscussionStageReviewActionKind,
   DiscussionStageReviewRecord,
   DiscussionStageReviewRequest,
   MAX_DISCUSSION_FOLLOW_UPS,
+  MAX_DISCUSSION_STAGE_REVIEW_AUTO_REVISIONS,
   MIN_DISCUSSION_FOLLOW_UPS,
   WorkflowStartDiscussionImplementationInput,
   WorkflowStartDiscussionImplementationResult,
+  discussionAutopilotStep,
   discussionImplStep,
   discussionReviewStep,
   discussionStageReviewStep,
   indexDiscussionStageReviews,
   indexDiscussionStageReviewsByTurn,
+  isDiscussionAutopilotActive,
+  isDiscussionAutopilotTerminal,
   isDiscussionStageReviewActive,
   isDiscussionValidReplyText,
+  nextDiscussionAutopilotSeq,
   nextDiscussionImplementationSeq,
   nextDiscussionStageReviewSeq,
   resolveActiveDiscussionStageReview,
+  resolveDiscussionAutopilot,
   resolveDiscussionImplementationThreads,
   resolveDiscussionImplementations,
   resolveDiscussionReviewSnapshot,
@@ -43,6 +57,16 @@ const decodeMessage = Schema.decodeSync(DiscussionMessage);
 const decodeMessageOption = Schema.decodeUnknownOption(DiscussionMessage);
 const decodeSnapshot = Schema.decodeSync(DiscussionReviewSnapshot);
 const decodeSnapshotOption = Schema.decodeUnknownOption(DiscussionReviewSnapshot);
+
+const decodeAutopilotRecord = Schema.decodeSync(DiscussionAutopilotRecord);
+const decodeAutopilotOption = Schema.decodeUnknownOption(DiscussionAutopilotRecord);
+const decodePlanVerdict = Schema.decodeSync(DiscussionPlanVerdict);
+const decodeSummary = Schema.decodeSync(DiscussionRoundSummary);
+const decodeStageReport = Schema.decodeSync(DiscussionStageReport);
+const decodeActionKind = Schema.decodeSync(DiscussionStageReviewActionKind);
+const decodeStageReviewRecord = Schema.decodeSync(DiscussionStageReviewRecord);
+const decodeStageReviewRecordOption = Schema.decodeUnknownOption(DiscussionStageReviewRecord);
+const decodeActionOption = Schema.decodeUnknownOption(DiscussionAction);
 
 describe("discussion implementation & review workflow contracts", () => {
   it("decodes linkImplementation actions, reviewTarget messages, and review snapshots", () => {
@@ -572,5 +596,204 @@ describe("discussion implementation & review workflow contracts", () => {
     expect(isDiscussionValidReplyText("Looks good")).toBe(true);
     expect(isDiscussionValidReplyText("   ")).toBe(false);
     expect(isDiscussionValidReplyText("[[PASS]]")).toBe(false);
+  });
+
+  it("decodes discussion autopilot contracts, actions, relaxed record bounds, and step resolvers", () => {
+    expect(decodeActionKind("revise")).toBe("revise");
+    expect(decodeActionKind("advance")).toBe("advance");
+    expect(decodeActionKind("collect_report")).toBe("collect_report");
+
+    // Record maxAutoRevisions accepts up to 50 while request stays strictly 0..3.
+    const highRevisionRecord = decodeStageReviewRecord({
+      reviewId: "stage-review:ap-1",
+      threadId: "thread-impl-1",
+      stage: "Stage 1",
+      followUps: 2,
+      maxAutoRevisions: MAX_DISCUSSION_STAGE_REVIEW_AUTO_REVISIONS,
+      autoRevisionCount: 8,
+      autopilotId: "ap-1",
+      isFinalAudit: true,
+      actionKind: "advance",
+      status: "awaiting_confirmation",
+      verdict: {
+        decision: "needs_human",
+        reason: "Pause rule matched",
+        blockers: [],
+        pauseTriggered: true,
+        pauseEvidence: "Migration touches production schema",
+        goalCompleted: false,
+      },
+      autoStopReason: "pause_rule_triggered",
+      createdAt: "2026-12-21T10:00:00.000Z",
+      updatedAt: "2026-12-21T10:05:00.000Z",
+    });
+    expect(highRevisionRecord.maxAutoRevisions).toBe(50);
+    expect(highRevisionRecord.autoStopReason).toBe("pause_rule_triggered");
+    expect(highRevisionRecord.verdict?.pauseTriggered).toBe(true);
+    expect(highRevisionRecord.verdict?.pauseEvidence).toBe("Migration touches production schema");
+    expect(highRevisionRecord.verdict?.goalCompleted).toBe(false);
+    expect(
+      Option.isNone(
+        decodeStageReviewRecordOption({
+          ...highRevisionRecord,
+          maxAutoRevisions: MAX_DISCUSSION_STAGE_REVIEW_AUTO_REVISIONS + 1,
+        }),
+      ),
+    ).toBe(true);
+
+    // Stage report optional autopilot fields stay optional in both schema and output JSON schema.
+    expect(DISCUSSION_STAGE_REPORT_OUTPUT_SCHEMA.required).toEqual([
+      "stage",
+      "status",
+      "completed",
+      "verification",
+    ]);
+    const report = decodeStageReport({
+      stage: "Phase 2",
+      status: "ready_for_review",
+      completed: ["Implemented state machine"],
+      verification: ["vp test run passed"],
+      goalCompleted: true,
+      remainingStages: [],
+      pauseTriggered: false,
+    });
+    expect(report.goalCompleted).toBe(true);
+    expect(report.remainingStages).toEqual([]);
+    expect(report.pauseTriggered).toBe(false);
+
+    const planVerdict = decodePlanVerdict({
+      decision: "continue",
+      reason: "Clarify retry semantics",
+      openPoints: ["Confirm crash recovery order"],
+      pauseTriggered: false,
+    });
+    const summary = decodeSummary({
+      model: "gpt-5.4",
+      headline: "Plan convergence",
+      conclusions: [],
+      disagreements: [],
+      decisions: [],
+      planVerdict,
+    });
+    expect(summary.planVerdict).toEqual(planVerdict);
+
+    const autopilotMsg = decodeMessage({
+      visibility: "public",
+      recipients: [0, 1],
+      automatic: true,
+      quotes: [],
+      question: "Converge open points",
+      models: [{ model: "gpt-5.4" }, { model: "gemini-4-neon" }],
+      reviewTarget: {
+        threadId: "thread-impl-1",
+        autopilotId: "ap-1",
+        isFinalAudit: true,
+      },
+      autopilotTurn: {
+        autopilotId: "ap-1",
+        kind: "final_audit",
+        pauseRule: "Pause before deleting tables",
+      },
+    });
+    expect(autopilotMsg.reviewTarget?.autopilotId).toBe("ap-1");
+    expect(autopilotMsg.reviewTarget?.isFinalAudit).toBe(true);
+    expect(autopilotMsg.autopilotTurn).toEqual({
+      autopilotId: "ap-1",
+      kind: "final_audit",
+      pauseRule: "Pause before deleting tables",
+    });
+
+    const implementer = {
+      member: 0,
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-5.4",
+      },
+      workspace: "worktree" as const,
+      runtimeMode: "full-access" as const,
+      inheritMemberMemory: true,
+      followUps: 2 as const,
+      useSwarm: false,
+    };
+
+    const record0 = decodeAutopilotRecord({
+      autopilotId: "ap-1",
+      status: "running",
+      phase: "discussing",
+      implementer,
+      pauseRule: "Ask before touching auth",
+      initialBaseRef: "a".repeat(40),
+      stageCount: 0,
+      revisionCount: 0,
+      discussionRoundCount: 1,
+      createdAt: "2026-12-21T10:00:00.000Z",
+      updatedAt: "2026-12-21T10:00:00.000Z",
+    });
+    const record1 = decodeAutopilotRecord({
+      ...record0,
+      status: "delivered",
+      phase: "implementing",
+      activeThreadId: "thread-impl-1",
+      activeReviewId: "stage-review:ap-2",
+      stageCount: 2,
+      revisionCount: 1,
+      deliverySummary: "All stages verified and delivered.",
+      updatedAt: "2026-12-21T10:30:00.000Z",
+    });
+
+    expect(isDiscussionAutopilotActive(record0)).toBe(true);
+    expect(isDiscussionAutopilotTerminal(record0)).toBe(false);
+    expect(isDiscussionAutopilotActive(record1)).toBe(false);
+    expect(isDiscussionAutopilotTerminal(record1)).toBe(true);
+    expect(
+      Option.isNone(
+        decodeAutopilotOption({
+          ...record0,
+          pauseRule: "x".repeat(DISCUSSION_AUTOPILOT_MAX_PAUSE_RULE_CHARS + 1),
+        }),
+      ),
+    ).toBe(true);
+
+    const autopilotSteps = [
+      { name: discussionAutopilotStep(1), status: "completed", result: record1 },
+      { name: discussionAutopilotStep(0), status: "completed", result: record0 },
+      { name: discussionAutopilotStep(2), status: "failed", result: { bad: true } },
+    ];
+    expect(nextDiscussionAutopilotSeq(autopilotSteps)).toBe(3);
+    expect(resolveDiscussionAutopilot(autopilotSteps)).toEqual(record1);
+    expect(resolveDiscussionAutopilot([])).toBeNull();
+
+    for (const action of [
+      {
+        _tag: "startAutopilot",
+        idempotencyKey: "ap-start-1",
+        implementer,
+        pauseRule: "  Ask before billing changes  ",
+      },
+      { _tag: "pauseAutopilot", reason: "Taking a quick look" },
+      { _tag: "resumeAutopilot", idempotencyKey: "ap-resume-1", pauseRule: null },
+      { _tag: "stopAutopilot", reason: "Emergency stop" },
+      { _tag: "updateAutopilotRule", pauseRule: null },
+      { _tag: "updateAutopilotRule", pauseRule: "Ask before deploy" },
+    ]) {
+      expect(Option.isSome(decodeActionOption({ runId: "run-1", turn: 0, action }))).toBe(true);
+    }
+
+    expect(
+      Option.isNone(
+        decodeActionOption({
+          runId: "run-1",
+          turn: 0,
+          action: {
+            _tag: "updateAutopilotRule",
+            pauseRule: "x".repeat(DISCUSSION_AUTOPILOT_MAX_PAUSE_RULE_CHARS + 1),
+          },
+        }),
+      ),
+    ).toBe(true);
+
+    expect(clientRpcRequiredScopes(WS_METHODS.workflowsUpdateDiscussion, undefined)).toEqual([
+      AuthOrchestrationOperateScope,
+    ]);
   });
 });

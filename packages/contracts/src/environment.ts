@@ -120,6 +120,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   discussionStageAutoRevise: Schema.optionalKey(Schema.Boolean),
   /** Serves `rerunStageReview` on `workflows.updateDiscussion` to re-review frozen stage snapshots. */
   discussionStageReviewRerun: Schema.optionalKey(Schema.Boolean),
+  /** Serves autonomous multi-stage Discussion Autopilot orchestration. */
+  discussionAutopilot: Schema.optionalKey(Schema.Boolean),
   vcsBranchStatus: Schema.optionalKey(Schema.Boolean),
   /** Every protocol-2 server sends this; older mobile builds still read it. */
   inlineMessageContext: Schema.optionalKey(Schema.Boolean),

@@ -3,22 +3,35 @@ import type { M } from "gt-i18n";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
+  DISCUSSION_AUTOPILOT_MAX_PAUSE_RULE_CHARS,
   DISCUSSION_FOLLOW_UPS,
   DISCUSSION_PASS,
   DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
   DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS,
   DISCUSSION_STAGE_REVIEW_MAX_AUTO_REVISIONS_PRESETS,
   DISCUSSION_WORKFLOW,
+  DiscussionAutopilotImplementerConfig,
+  DiscussionAutopilotPauseRule,
+  DiscussionAutopilotPhase,
+  DiscussionAutopilotRecord,
+  DiscussionAutopilotStatus,
+  DiscussionAutopilotTurn,
+  DiscussionAutopilotTurnKind,
   DiscussionMessage,
+  DiscussionPlanVerdict,
+  DiscussionPlanVerdictDecision,
   DiscussionRoundSummary,
+  DiscussionStageReviewActionKind,
   DiscussionStageReviewRecord,
   EnvironmentId,
   MAX_DISCUSSION_FOLLOW_UPS,
+  MAX_DISCUSSION_STAGE_REVIEW_AUTO_REVISIONS,
   MIN_DISCUSSION_FOLLOW_UPS,
   ProjectId,
   RunId,
   ThreadId,
   discussionAudienceOf,
+  discussionAutopilotStep,
   discussionDeliveryStep,
   discussionMessageStep,
   discussionProjectTag,
@@ -28,10 +41,14 @@ import {
   indexDiscussionStageReviews,
   indexDiscussionStageReviewsByTurn,
   isDiscussionArchived,
+  isDiscussionAutopilotActive,
+  isDiscussionAutopilotTerminal,
   isDiscussionPinned,
   isDiscussionStageReviewActive,
   isDiscussionValidReplyText,
+  nextDiscussionAutopilotSeq,
   resolveActiveDiscussionStageReview,
+  resolveDiscussionAutopilot,
   resolveDiscussionImplementationThreads,
   resolveDiscussionImplementations,
   resolveDiscussionRoster,
@@ -5964,15 +5981,32 @@ export function findDiscussionSourceFromMessages(
 }
 
 export {
+  DISCUSSION_AUTOPILOT_MAX_PAUSE_RULE_CHARS,
   DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
   DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS,
   DISCUSSION_STAGE_REVIEW_MAX_AUTO_REVISIONS_PRESETS,
+  DiscussionAutopilotImplementerConfig,
+  DiscussionAutopilotPauseRule,
+  DiscussionAutopilotPhase,
+  DiscussionAutopilotRecord,
+  DiscussionAutopilotStatus,
+  DiscussionAutopilotTurn,
+  DiscussionAutopilotTurnKind,
+  DiscussionPlanVerdict,
+  DiscussionPlanVerdictDecision,
+  DiscussionStageReviewActionKind,
+  MAX_DISCUSSION_STAGE_REVIEW_AUTO_REVISIONS,
+  discussionAutopilotStep,
   discussionDeliveryStep,
   indexDiscussionStageReviews,
   indexDiscussionStageReviewsByTurn,
+  isDiscussionAutopilotActive,
+  isDiscussionAutopilotTerminal,
   isDiscussionStageReviewActive,
   isDiscussionValidReplyText,
+  nextDiscussionAutopilotSeq,
   resolveActiveDiscussionStageReview,
+  resolveDiscussionAutopilot,
   resolveDiscussionStageReviewByTurn,
   resolveDiscussionStageReviewForThread,
   resolveDiscussionStageReviews,
@@ -6191,6 +6225,12 @@ export function formatDiscussionStageReviewAutoStopReason(
       return resolve(
         msg(
           "Reviewers flagged trade-offs or disagreements that need your decision before continuing.",
+        ),
+      );
+    case "pause_rule_triggered":
+      return resolve(
+        msg(
+          "Paused because your custom pause rule matched. Review the details and resume when ready.",
         ),
       );
     case "partial_passed":
@@ -6833,15 +6873,21 @@ export function resolveDiscussionStageReviewRearmPlan(input: {
     record.followUps === 0 || record.followUps === 2 || record.followUps === 4
       ? record.followUps
       : DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS;
+  const maxAutoRevisions: DiscussionStageReviewMaxAutoRevisions | undefined =
+    record.maxAutoRevisions === undefined ||
+    record.maxAutoRevisions <= 0 ||
+    !input.supportsAutoRevise
+      ? undefined
+      : record.maxAutoRevisions === 1 ||
+          record.maxAutoRevisions === 2 ||
+          record.maxAutoRevisions === 3
+        ? record.maxAutoRevisions
+        : 3;
   const request: DiscussionStageReviewRequest = {
     ...(!isDefaultDiscussionStageReviewStage(record.stage) ? { stage: record.stage.trim() } : {}),
     ...(record.focus !== undefined ? { focus: record.focus } : {}),
     followUps,
-    ...(record.maxAutoRevisions !== undefined &&
-    record.maxAutoRevisions > 0 &&
-    input.supportsAutoRevise
-      ? { maxAutoRevisions: record.maxAutoRevisions }
-      : {}),
+    ...(maxAutoRevisions !== undefined ? { maxAutoRevisions } : {}),
   };
 
   if (input.isWorking) {
@@ -6984,6 +7030,141 @@ export function formatDiscussionDeliveryTooltip(
   return resolve(
     msg("Sent core context with visible catch-up history attached as discussion-history.md."),
   );
+}
+
+export type DiscussionAutopilotDisplayTone = "info" | "success" | "warning" | "default";
+
+export interface DiscussionAutopilotDisplay {
+  readonly tone: DiscussionAutopilotDisplayTone;
+  readonly title: string;
+  readonly description?: string | undefined;
+  readonly badge: string;
+  readonly canPause: boolean;
+  readonly canResume: boolean;
+  readonly canStop: boolean;
+  readonly canStart: boolean;
+  readonly canEditRule: boolean;
+}
+
+export function deriveDiscussionAutopilotDisplay(
+  record: DiscussionAutopilotRecord | null | undefined,
+  resolve: M = mSource,
+): DiscussionAutopilotDisplay | null {
+  if (!record) return null;
+
+  if (record.status === "running") {
+    if (record.phase === "discussing") {
+      const badge =
+        record.discussionRoundCount > 0
+          ? resolve(msg`Round ${{ count: record.discussionRoundCount }}`)
+          : resolve(msg({ context: "discussion autopilot status badge" })`Discussing`);
+      return {
+        tone: "info",
+        title: resolve(msg("Autopilot · Discussing")),
+        description: resolve(
+          msg("Discussing and converging on a plan before launching implementation automatically."),
+        ),
+        badge,
+        canPause: true,
+        canResume: false,
+        canStop: true,
+        canStart: false,
+        canEditRule: true,
+      };
+    }
+
+    const badge =
+      record.stageCount > 0 && record.revisionCount > 0
+        ? resolve(
+            msg`Stage ${{ stage: record.stageCount }} · Rev ${{ revision: record.revisionCount }}`,
+          )
+        : record.stageCount > 0
+          ? resolve(msg`Stage ${{ stage: record.stageCount }}`)
+          : resolve(msg({ context: "discussion autopilot status badge" })`Implementing`);
+    return {
+      tone: "info",
+      title: resolve(msg("Autopilot · Implementing")),
+      description: resolve(msg("Implementing, reviewing, and advancing stages autonomously.")),
+      badge,
+      canPause: true,
+      canResume: false,
+      canStop: true,
+      canStart: false,
+      canEditRule: true,
+    };
+  }
+
+  if (record.status === "waiting_on_user") {
+    return {
+      tone: "warning",
+      title: resolve(msg("Autopilot · Waiting on you")),
+      description:
+        record.pauseReason ??
+        resolve(msg("An approval or user response is needed before Autopilot can continue.")),
+      badge: resolve(msg({ context: "discussion autopilot status badge" })`Waiting`),
+      canPause: true,
+      canResume: false,
+      canStop: true,
+      canStart: false,
+      canEditRule: true,
+    };
+  }
+
+  if (record.status === "paused") {
+    const description =
+      record.pauseReason ??
+      (record.pauseTriggered === true
+        ? resolve(
+            msg(
+              "Paused because your custom pause rule matched. Review the details and resume when ready.",
+            ),
+          )
+        : resolve(msg("Autopilot is paused. Resume to continue or stop to end this run.")));
+    return {
+      tone: "warning",
+      title: resolve(msg("Autopilot · Paused")),
+      description,
+      badge:
+        record.pauseTriggered === true
+          ? resolve(msg({ context: "discussion autopilot status badge" })`Rule matched`)
+          : resolve(msg({ context: "discussion autopilot status badge" })`Paused`),
+      canPause: false,
+      canResume: true,
+      canStop: true,
+      canStart: false,
+      canEditRule: true,
+    };
+  }
+
+  if (record.status === "delivered") {
+    return {
+      tone: "success",
+      title: resolve(msg("Autopilot · Delivered")),
+      description:
+        record.deliverySummary ??
+        resolve(msg("Final independent audit passed and Autopilot completed delivery.")),
+      badge: resolve(msg({ context: "discussion autopilot status badge" })`Delivered`),
+      canPause: false,
+      canResume: false,
+      canStop: false,
+      canStart: true,
+      canEditRule: false,
+    };
+  }
+
+  return {
+    tone: "default",
+    title: resolve(msg("Autopilot · Stopped")),
+    description:
+      record.pauseReason ??
+      resolve(msg("Autopilot was stopped. Start a new run when you are ready.")),
+    badge: resolve(msg({ context: "discussion autopilot status badge" })`Stopped`),
+    canPause: false,
+    canResume: false,
+    canStop: false,
+    canStart: true,
+    canEditRule: false,
+  };
 }
 
 export function resolveDiscussionMissingReplyReason(input: {
