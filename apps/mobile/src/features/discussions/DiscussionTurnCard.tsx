@@ -9,6 +9,7 @@ import {
   discussionTurnTimestamp,
   formatDiscussionStageReviewSkippedScreenshots,
   formatDiscussionScreenshotImport,
+  isDefaultDiscussionStageReviewStage,
   isDiscussionTurnRunning,
   type DiscussionLinkableImplementation,
 } from "@t3tools/client-runtime/discussion";
@@ -337,8 +338,9 @@ export function DiscussionTurnPromptRow(props: DiscussionTurnPromptRowProps) {
         <View className="mx-3 gap-2 rounded-2xl border border-border bg-grouped-card px-3.5 py-3">
           <View className="flex-row flex-wrap items-center gap-1.5">
             <Text className="font-t3-semibold text-xs text-foreground">
-              {message.reviewTarget.stage
-                ? gt`Stage review · ${{ stage: message.reviewTarget.stage }}`
+              {message.reviewTarget.stage &&
+              !isDefaultDiscussionStageReviewStage(message.reviewTarget.stage)
+                ? gt`Stage review · ${{ stage: message.reviewTarget.stage.trim() }}`
                 : gt`Stage review`}
             </Text>
             {message.reviewTarget.report ? (

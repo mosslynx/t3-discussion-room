@@ -2868,7 +2868,10 @@ export function discussionOutlineTurns(
       automatic: message.automatic,
       title: discussionOutlineTurnTitle(message.question, 36, participants),
       ...(message.reviewTarget?.stageReviewId
-        ? { stageReviewStage: message.reviewTarget.stage?.trim() || null }
+        ? {
+            stageReviewStage:
+              message.reviewTarget.stage?.trim() || DEFAULT_DISCUSSION_STAGE_REVIEW_STAGE,
+          }
         : {}),
       rowId: discussionMessageStep(turn),
       replies: outlineReplies,
@@ -6449,6 +6452,22 @@ export function appendMissingStageVerdictBlockers(
   return `${truncateDiscussionSummaryText(base, availableForBase)}\n\n${fallbackBlock}`;
 }
 
+// Sentinel written by the server when the user leaves the stage name empty.
+export const DEFAULT_DISCUSSION_STAGE_REVIEW_STAGE = "Stage review";
+
+export function isDefaultDiscussionStageReviewStage(stage: string | null | undefined): boolean {
+  const trimmed = stage?.trim() ?? "";
+  return trimmed.length === 0 || trimmed === DEFAULT_DISCUSSION_STAGE_REVIEW_STAGE;
+}
+
+export function formatDiscussionStageReviewStage(
+  stage: string | null | undefined,
+  resolve: M = mSource,
+): string {
+  const trimmed = stage?.trim() ?? "";
+  return isDefaultDiscussionStageReviewStage(trimmed) ? resolve(msg("Stage review")) : trimmed;
+}
+
 export function deriveDiscussionStageReviewDisplay(input: {
   readonly record: DiscussionStageReviewRecord;
   readonly progress?: StageReviewReplyProgress | null | undefined;
@@ -6458,7 +6477,7 @@ export function deriveDiscussionStageReviewDisplay(input: {
 }): DiscussionStageReviewDisplay {
   const resolve = input.resolve ?? mSource;
   const { record, progress } = input;
-  const stage = record.stage;
+  const stage = formatDiscussionStageReviewStage(record.stage, resolve);
   const maxAuto = record.maxAutoRevisions ?? 0;
   const autoCount = record.autoRevisionCount ?? 0;
   const isAutoReviseChain = maxAuto > 0;
@@ -6701,7 +6720,9 @@ export function deriveDiscussionStageReviewDisplay(input: {
     title:
       record.status === "failed"
         ? resolve(msg`Auto-review skipped · ${{ stage }}`)
-        : resolve(msg`Stage review · ${{ stage }}`),
+        : isDefaultDiscussionStageReviewStage(record.stage)
+          ? resolve(msg("Stage review"))
+          : resolve(msg`Stage review · ${{ stage }}`),
     description: formatDiscussionStageReviewReason(record, resolve),
     verdictBlockers: [],
     isAutoReviseChain,

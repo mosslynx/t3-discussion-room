@@ -28,6 +28,8 @@ import {
   type WorkflowRun,
   type WorkflowStep,
 } from "@t3tools/contracts";
+import { mSource } from "gt-i18n";
+import type { M } from "gt-i18n";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -44,6 +46,7 @@ import {
   clampDiscussionFollowUps,
   collectSidebarDiscussions,
   createDiscussionDraftQuote,
+  deriveDiscussionStageReviewDisplay,
   discussionActiveMemberSummaries,
   discussionBranchContext,
   discussionBranchSummaries,
@@ -93,6 +96,7 @@ import {
   formatDiscussionQueuedScope,
   formatDiscussionQuotedSourcesQuestion,
   formatDiscussionReplyToQuestion,
+  formatDiscussionStageReviewStage,
   groupSidebarProjectEntries,
   independentTurnState,
   isDiscussionPublicTurn,
@@ -2073,5 +2077,47 @@ describe("client-runtime discussion logic", () => {
     );
     expect(timeline[0]?.replies).toHaveLength(17);
     expect(timeline[0]?.replies.at(-1)?.name).toBe("reply-0-15-0");
+  });
+
+  it("localizes the default Stage review sentinel instead of leaking English", () => {
+    const resolve: M = (encodedMsg, options) => {
+      const english = mSource(encodedMsg, options);
+      return (english === "Stage review" ? "阶段审查" : english) as typeof english;
+    };
+    expect(formatDiscussionStageReviewStage("Stage review", resolve)).toBe("阶段审查");
+    expect(formatDiscussionStageReviewStage("   ", resolve)).toBe("阶段审查");
+    expect(formatDiscussionStageReviewStage("Phase 1", resolve)).toBe("Phase 1");
+
+    const armed = deriveDiscussionStageReviewDisplay({
+      record: {
+        reviewId: "stage-review:r0",
+        rootReviewId: "stage-review:r0",
+        threadId: ThreadId.make("t-impl"),
+        stage: "Stage review",
+        followUps: 2,
+        maxAutoRevisions: 2,
+        autoRevisionCount: 0,
+        status: "armed",
+        createdAt: "2026-06-01T10:00:00.000Z",
+        updatedAt: "2026-06-01T10:00:00.000Z",
+      },
+      resolve,
+    });
+    expect(armed.title).toBe("Waiting for implementation · 阶段审查 (up to 2 auto-revisions)");
+
+    const cancelled = deriveDiscussionStageReviewDisplay({
+      record: {
+        reviewId: "stage-review:r0",
+        rootReviewId: "stage-review:r0",
+        threadId: ThreadId.make("t-impl"),
+        stage: "Stage review",
+        followUps: 2,
+        status: "cancelled",
+        createdAt: "2026-06-01T10:00:00.000Z",
+        updatedAt: "2026-06-01T10:00:00.000Z",
+      },
+      resolve,
+    });
+    expect(cancelled.title).toBe("阶段审查");
   });
 });

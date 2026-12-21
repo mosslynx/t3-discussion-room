@@ -26,6 +26,7 @@ import {
   formatDiscussionStageReviewReason,
   formatDiscussionStageReviewSkippedScreenshots,
   formatDiscussionScreenshotImport,
+  isDefaultDiscussionStageReviewStage,
   stageReviewAcceptance,
   stageReviewNeedsOverride,
 } from "@t3tools/client-runtime/discussion";
@@ -457,7 +458,9 @@ function DiscussionStageHandoffCard({
   const reviewTarget = message.reviewTarget;
   if (!reviewTarget?.stageReviewId) return null;
   const report = reviewTarget.report;
-  const stageLabel = reviewTarget.stage?.trim() || gt`Stage review`;
+  const customStageLabel = isDefaultDiscussionStageReviewStage(reviewTarget.stage)
+    ? null
+    : (reviewTarget.stage?.trim() ?? null);
   const branchLabel = reviewTarget.frozenBranch ?? turnReviewSnapshot?.branch ?? null;
   const shortSha =
     (reviewTarget.frozenTargetOid ?? turnReviewSnapshot?.targetOid)?.slice(0, 7) ?? null;
@@ -492,9 +495,11 @@ function DiscussionStageHandoffCard({
           <span className="font-medium text-foreground">
             <T>Stage review</T>
           </span>
-          <Badge size="sm" variant="secondary" className="max-w-44">
-            <span className="truncate">{stageLabel}</span>
-          </Badge>
+          {customStageLabel ? (
+            <Badge size="sm" variant="secondary" className="max-w-44">
+              <span className="truncate">{customStageLabel}</span>
+            </Badge>
+          ) : null}
           {reportStatusBadge ? (
             <Badge size="sm" variant={reportStatusBadge.variant}>
               {reportStatusBadge.label}

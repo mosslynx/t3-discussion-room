@@ -27,6 +27,7 @@ import {
 } from "@t3tools/contracts";
 import {
   deriveDiscussionStageReviewDisplay,
+  formatDiscussionStageReviewStage,
   resolveStageReviewReplyProgress,
 } from "@t3tools/client-runtime/discussion";
 import { useRouter } from "@tanstack/react-router";
@@ -2270,7 +2271,10 @@ export function DiscussionComposer({
             title:
               queuedStageReviewId !== null
                 ? gt`Queued stage review · ${{
-                    stage: queuedDiscussion.message.reviewTarget?.stage ?? gt`Stage review`,
+                    stage: formatDiscussionStageReviewStage(
+                      queuedDiscussion.message.reviewTarget?.stage,
+                      m,
+                    ),
                   }}`
                 : formatDiscussionQueuedScope(queuedDiscussion.message, members, m),
             description:

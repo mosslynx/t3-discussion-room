@@ -1,3 +1,4 @@
+import { isDefaultDiscussionStageReviewStage } from "@t3tools/client-runtime/discussion";
 import { discussionSummaryStep, type DiscussionInput, type WorkflowStep } from "@t3tools/contracts";
 import { T, useGT, useMessages } from "gt-react";
 import {
@@ -176,7 +177,9 @@ export function DiscussionTimelineNav({
                     <span className="flex w-full min-w-0 items-center gap-1.5">
                       <span className="min-w-0 flex-1 truncate font-medium leading-4" dir="auto">
                         {item.stageReviewStage
-                          ? gt`Stage review · ${{ stage: item.stageReviewStage }}`
+                          ? isDefaultDiscussionStageReviewStage(item.stageReviewStage)
+                            ? gt`Stage review`
+                            : gt`Stage review · ${{ stage: item.stageReviewStage }}`
                           : item.title}
                       </span>
                       {!formattedTimestamp && scopeBadge ? (
