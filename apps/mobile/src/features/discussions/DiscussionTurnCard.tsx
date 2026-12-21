@@ -8,6 +8,7 @@ import {
   discussionTurnSummary,
   discussionTurnTimestamp,
   formatDiscussionDeliveryBadge,
+  formatDiscussionPreSendFailureReason,
   formatDiscussionStageReviewSkippedScreenshots,
   formatDiscussionScreenshotImport,
   isDefaultDiscussionStageReviewStage,
@@ -970,6 +971,7 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
           turnStopReason: props.turnStopReason,
           runEnded: props.runEnded,
           runDetail: props.runDetail,
+          resolve: m,
         })
       : null;
   const isPending =
@@ -1274,7 +1276,10 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
             />
           ) : null}
           <Text className="text-sm text-danger-foreground">
-            {step.detail?.trim() || gt`This member failed to reply.`}
+            {formatDiscussionPreSendFailureReason(
+              { memberDelivery: props.delivery, detail: step.detail },
+              m,
+            ) ?? gt`This member failed to reply.`}
           </Text>
           {replyTimestampLabel ? (
             <Text className="text-3xs tabular-nums text-foreground-tertiary">

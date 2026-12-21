@@ -13057,6 +13057,36 @@
   "d31e109dcd660868": "Autopilot · Stoppad",
   "8b4e6c416f6c1800": "Autopiloten stoppades. Starta en ny körning när du är redo.",
   "7eeb68990e9b9f86": "Stoppad",
+  "7fe4484ce984feb3": [
+    "Aktuell tur och bilagor överskrider inmatningsgränsen på ",
+    ["maxInput"],
+    " tecken (",
+    ["actual"],
+    " / ",
+    ["limit"],
+    " tillgängliga tecken) och skickades inte."
+  ],
+  "e58a887ac11b86d7": [
+    "Inmatningen överskrider gränsen på ",
+    ["limit"],
+    " tecken (",
+    ["actual"],
+    " tecken) och skickades inte."
+  ],
+  "7f562d0c657276f4": [
+    "Inmatningen överskrider gränsen på ",
+    ["limit"],
+    " tecken och skickades inte."
+  ],
+  "42bd946d0ebdd241": "Inmatningen överskrider diskussionsgränsen.",
+  "5ec68e99dabbb8e0": "Den valda kontexten överskrider diskussionsgränsen.",
+  "31d130a8ff496c91": [
+    "Den låsta diskussionshistoriken överskrider filbilagegränsen på ",
+    ["limitMiB"],
+    " MiB."
+  ],
+  "4d3b2155cbacb41d": "Frågan överskrider inmatningsgränsen.",
+  "5e37f23600811988": "Övriga medlemmars svar överskrider inmatningsgränsen. Inget vidarebefordrades.",
   "af6335c65b840811": "Etappgranskning",
   "aacb369c54982516": ["Granskningsfokus: ", ["focus"]],
   "f65edcbdf432c929": "Open floor",

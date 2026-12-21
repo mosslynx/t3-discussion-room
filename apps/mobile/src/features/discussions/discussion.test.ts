@@ -3,8 +3,10 @@ import {
   deriveDiscussionStageReviewDisplay,
   discussionMemberAccent,
   discussionMembers,
+  formatDiscussionPreSendFailureReason,
   formatDiscussionStageReviewAutoStopReason,
   formatDiscussionStageReviewSkippedScreenshots,
+  resolveDiscussionMissingReplyReason,
   stageReviewAcceptance,
   MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS,
   resolveDiscussionLinkableImplementations,
@@ -62,8 +64,10 @@ import {
 } from "@t3tools/contracts";
 import type { NavigationState, PartialState } from "@react-navigation/native";
 import * as DateTime from "effect/DateTime";
-import { mSource } from "gt-react-native";
+import { getMessages, mSource } from "gt-react-native";
+import { initializeGT } from "gt-react-native/testing";
 import { describe, expect, it, vi } from "vite-plus/test";
+import zhCatalog from "../../i18n/translations/zh.json";
 
 import type { ModelOption } from "../../lib/modelOptions";
 import type { DiscussionModelPickerSession } from "./contracts";
@@ -4326,5 +4330,62 @@ describe("discussion member memory inheritance UI & dispatch", () => {
     );
     expect(formatDiscussionStageReviewSkippedScreenshots(1)).toContain("1 screenshot");
     expect(formatDiscussionStageReviewSkippedScreenshots(3)).toContain("3 screenshots");
+  });
+
+  it("localizes pre-send input-limit failures in Chinese and English and keeps unknown raw details", async () => {
+    const structuredDelivery = {
+      mode: "failed_pre_send" as const,
+      reasonCode: "input_limit_exceeded" as const,
+      maxInputChars: 120_000,
+      actualChars: 145_000,
+      limitChars: 100_000,
+      reason:
+        "Current turn and attachments exceed the 120,000-character input limit (145,000 / 100,000 available chars) and were not sent.",
+    };
+
+    try {
+      initializeGT({
+        defaultLocale: "en",
+        locale: "zh",
+        translations: { zh: zhCatalog },
+      });
+      const zhResolver = await getMessages();
+
+      expect(
+        resolveDiscussionMissingReplyReason({
+          memberDelivery: structuredDelivery,
+          runEnded: false,
+          resolve: zhResolver,
+        }),
+      ).toBe(
+        "当前消息及附件超出了 120,000 字符输入上限（145,000 / 可用 100,000 字符），因此未发送。",
+      );
+
+      expect(
+        formatDiscussionPreSendFailureReason(
+          {
+            detail:
+              "Input exceeds the 120,000-character limit (140,000 chars after expansion) and was not sent.",
+          },
+          zhResolver,
+        ),
+      ).toBe("输入内容超出了 120,000 字符上限（共 140,000 字符），因此未发送。");
+
+      expect(
+        formatDiscussionPreSendFailureReason({ detail: "Upstream rate limit 429" }, zhResolver),
+      ).toBe("Upstream rate limit 429");
+    } finally {
+      initializeGT({ defaultLocale: "en" });
+    }
+
+    expect(
+      resolveDiscussionMissingReplyReason({
+        memberDelivery: structuredDelivery,
+        runEnded: false,
+        resolve: mSource,
+      }),
+    ).toBe(
+      "Current turn and attachments exceed the 120,000-character input limit (145,000 / 100,000 available chars) and were not sent.",
+    );
   });
 });

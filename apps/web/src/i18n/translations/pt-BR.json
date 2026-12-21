@@ -24230,6 +24230,36 @@
   "d31e109dcd660868": "Piloto automático · Parado",
   "8b4e6c416f6c1800": "O piloto automático foi parado. Inicie uma nova execução quando estiver pronto.",
   "7eeb68990e9b9f86": "Parado",
+  "7fe4484ce984feb3": [
+    "O turno atual e os anexos excedem o limite de entrada de ",
+    ["maxInput"],
+    " caracteres (",
+    ["actual"],
+    " / ",
+    ["limit"],
+    " caracteres disponíveis) e não foram enviados."
+  ],
+  "e58a887ac11b86d7": [
+    "A entrada excede o limite de ",
+    ["limit"],
+    " caracteres (",
+    ["actual"],
+    " caracteres) e não foi enviada."
+  ],
+  "7f562d0c657276f4": [
+    "A entrada excede o limite de ",
+    ["limit"],
+    " caracteres e não foi enviada."
+  ],
+  "42bd946d0ebdd241": "A entrada excede o limite da discussão.",
+  "5ec68e99dabbb8e0": "O contexto selecionado excede o limite da discussão.",
+  "31d130a8ff496c91": [
+    "O histórico congelado da discussão excede o limite de anexo de arquivo de ",
+    ["limitMiB"],
+    " MiB."
+  ],
+  "4d3b2155cbacb41d": "A pergunta excede o limite de entrada.",
+  "5e37f23600811988": "As respostas dos outros membros excedem o limite de entrada. Nada foi encaminhado.",
   "50a6b63656458dae": "Livre",
   "b73b5c977e149972": "Resumindo…",
   "844f581f32518746": ["Respondendo a ", ["name"]],

@@ -13,6 +13,7 @@ import {
   ProviderInstanceId,
   RunId,
   ThreadId,
+  discussionDeliveryStep,
   discussionStageReviewStep,
   type DiscussionAutopilotRecord,
   type DiscussionInput,
@@ -4679,5 +4680,129 @@ it("DiscussionAutopilotDialog configures start options with approval-required wa
       .toHaveValue("Ask before deleting files");
     await expect.element(page.getByRole("button", { name: "Update rule" })).toBeVisible();
     await expect.element(page.getByRole("button", { name: "Save & resume" })).toBeVisible();
+  }
+});
+
+it("localizes pre-send input-limit failures in Chinese and English and falls back to raw unknown errors", async () => {
+  const models: ReadonlyArray<ModelSelection> = [
+    { instanceId: agyInstanceId, model: "gemini-4-neon" },
+    { instanceId: codexInstanceId, model: "gpt-5.4" },
+  ];
+  const discussion: DiscussionInput = {
+    project: "project-1",
+    baseRef: "a".repeat(40),
+    question: "Audit large payload",
+    mode: "chat",
+    chat: {
+      visibility: "public",
+      recipients: [0, 1],
+      automatic: false,
+      quotes: [],
+    },
+    participants: [
+      { name: "Antigravity", instanceId: agyInstanceId, model: "gemini-4-neon" },
+      { name: "Codex", instanceId: codexInstanceId, model: "gpt-5.4" },
+    ],
+  };
+
+  const makeFailureFixture = (steps: WorkflowStep[]) => {
+    const data: WorkflowRunDetail = {
+      run: {
+        runId: "run-presend-i18n",
+        workflow: DISCUSSION_WORKFLOW,
+        version: 1,
+        title: "Pre-send localization",
+        status: "waiting",
+        detail: "message-1",
+        result: null,
+        pauses: 0,
+        retired: false,
+        resumesAt: null,
+        parentRunId: null,
+        parentStep: null,
+        startedAt: "2026-06-01T10:00:00.000Z",
+        updatedAt: "2026-06-01T10:01:00.000Z",
+        endedAt: null,
+      },
+      steps,
+      references: [],
+      questions: [],
+      discussion,
+    };
+    const allTimeline = discussionTimeline(discussion, steps);
+    const sources = discussionSources(allTimeline, discussion.participants);
+    return { data, allTimeline, sources, models };
+  };
+
+  // 1. Structured failed_pre_send (missing reply step) + legacy English failed step detail in zh & en.
+  const structuredSteps: WorkflowStep[] = [
+    completedStep(discussionDeliveryStep(0), null, {
+      turn: 0,
+      members: {
+        "0": {
+          mode: "failed_pre_send",
+          reasonCode: "input_limit_exceeded",
+          maxInputChars: 120_000,
+          actualChars: 145_000,
+          limitChars: 100_000,
+          reason:
+            "Current turn and attachments exceed the 120,000-character input limit (145,000 / 100,000 available chars) and were not sent.",
+        },
+      },
+    }),
+    {
+      ...completedStep("reply-0-0-1", "t-codex-0", null),
+      status: "failed",
+      detail:
+        "Input exceeds the 120,000-character limit (140,000 chars after expansion) and was not sent.",
+    },
+  ];
+  const structuredFixture = makeFailureFixture(structuredSteps);
+
+  {
+    await using screen = await render(renderView(structuredFixture, null), { locale: "zh" });
+    await expect
+      .element(
+        screen.getByText(
+          "当前消息及附件超出了 120,000 字符输入上限（145,000 / 可用 100,000 字符），因此未发送。",
+        ),
+      )
+      .toBeVisible();
+    await expect
+      .element(screen.getByText("输入内容超出了 120,000 字符上限（共 140,000 字符），因此未发送。"))
+      .toBeVisible();
+  }
+
+  {
+    await using screen = await render(renderView(structuredFixture, null), { locale: "en" });
+    await expect
+      .element(
+        screen.getByText(
+          "Current turn and attachments exceed the 120,000-character input limit (145,000 / 100,000 available chars) and were not sent.",
+        ),
+      )
+      .toBeVisible();
+    await expect
+      .element(
+        screen.getByText(
+          "Input exceeds the 120,000-character limit (140,000 chars) and was not sent.",
+        ),
+      )
+      .toBeVisible();
+  }
+
+  // 2. Unknown raw failure detail falls back verbatim in non-English locales.
+  const unknownFixture = makeFailureFixture([
+    completedStep("reply-0-0-0", "t-agy-0", "Antigravity succeeded"),
+    {
+      ...completedStep("reply-0-0-1", "t-codex-0", null),
+      status: "failed",
+      detail: "Upstream rate limit 429",
+    },
+  ]);
+
+  {
+    await using screen = await render(renderView(unknownFixture, null), { locale: "zh" });
+    await expect.element(screen.getByText("Upstream rate limit 429")).toBeVisible();
   }
 });

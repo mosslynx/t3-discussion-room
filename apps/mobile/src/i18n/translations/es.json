@@ -13183,6 +13183,32 @@
   "d31e109dcd660868": "Piloto automático · Detenido",
   "8b4e6c416f6c1800": "El piloto automático se detuvo. Inicia una nueva ejecución cuando estés listo.",
   "7eeb68990e9b9f86": "Detenido",
+  "7fe4484ce984feb3": [
+    "El turno actual y los archivos adjuntos superan el límite de entrada de ",
+    ["maxInput"],
+    " caracteres (",
+    ["actual"],
+    " / ",
+    ["limit"],
+    " caracteres disponibles) y no se enviaron."
+  ],
+  "e58a887ac11b86d7": [
+    "La entrada supera el límite de ",
+    ["limit"],
+    " caracteres (",
+    ["actual"],
+    " caracteres) y no se envió."
+  ],
+  "7f562d0c657276f4": ["La entrada supera el límite de ", ["limit"], " caracteres y no se envió."],
+  "42bd946d0ebdd241": "La entrada supera el límite de la discusión.",
+  "5ec68e99dabbb8e0": "El contexto seleccionado supera el límite de la discusión.",
+  "31d130a8ff496c91": [
+    "El historial congelado de la discusión supera el límite de archivos adjuntos de ",
+    ["limitMiB"],
+    " MiB."
+  ],
+  "4d3b2155cbacb41d": "La pregunta supera el límite de entrada.",
+  "5e37f23600811988": "Las respuestas de los demás miembros superan el límite de entrada. No se reenvió nada.",
   "af6335c65b840811": "Revisión de fase",
   "aacb369c54982516": ["Enfoque de revisión: ", ["focus"]],
   "f65edcbdf432c929": "Open floor",

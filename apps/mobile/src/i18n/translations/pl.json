@@ -14202,6 +14202,36 @@
   "d31e109dcd660868": "Autopilot · Zatrzymany",
   "8b4e6c416f6c1800": "Autopilot został zatrzymany. Rozpocznij nowe uruchomienie, gdy będziesz gotowy.",
   "7eeb68990e9b9f86": "Zatrzymany",
+  "7fe4484ce984feb3": [
+    "Bieżąca tura i załączniki przekraczają limit ",
+    ["maxInput"],
+    " znaków (",
+    ["actual"],
+    " / ",
+    ["limit"],
+    " dostępnych znaków) i nie zostały wysłane."
+  ],
+  "e58a887ac11b86d7": [
+    "Dane wejściowe przekraczają limit ",
+    ["limit"],
+    " znaków (",
+    ["actual"],
+    " znaków) i nie zostały wysłane."
+  ],
+  "7f562d0c657276f4": [
+    "Dane wejściowe przekraczają limit ",
+    ["limit"],
+    " znaków i nie zostały wysłane."
+  ],
+  "42bd946d0ebdd241": "Dane wejściowe przekraczają limit dyskusji.",
+  "5ec68e99dabbb8e0": "Wybrany kontekst przekracza limit dyskusji.",
+  "31d130a8ff496c91": [
+    "Zamrożona historia dyskusji przekracza limit załącznika pliku wynoszący ",
+    ["limitMiB"],
+    " MiB."
+  ],
+  "4d3b2155cbacb41d": "Pytanie przekracza limit danych wejściowych.",
+  "5e37f23600811988": "Odpowiedzi pozostałych członków przekraczają limit danych wejściowych. Nic nie zostało przekazane.",
   "af6335c65b840811": "Przegląd etapu",
   "aacb369c54982516": ["Zakres przeglądu: ", ["focus"]],
   "f65edcbdf432c929": "Open floor",

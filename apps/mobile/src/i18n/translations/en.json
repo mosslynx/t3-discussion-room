@@ -12960,6 +12960,32 @@
   "d31e109dcd660868": "Autopilot · Stopped",
   "8b4e6c416f6c1800": "Autopilot was stopped. Start a new run when you are ready.",
   "7eeb68990e9b9f86": "Stopped",
+  "7fe4484ce984feb3": [
+    "Current turn and attachments exceed the ",
+    ["maxInput"],
+    "-character input limit (",
+    ["actual"],
+    " / ",
+    ["limit"],
+    " available chars) and were not sent."
+  ],
+  "e58a887ac11b86d7": [
+    "Input exceeds the ",
+    ["limit"],
+    "-character limit (",
+    ["actual"],
+    " chars) and was not sent."
+  ],
+  "7f562d0c657276f4": ["Input exceeds the ", ["limit"], "-character limit and was not sent."],
+  "42bd946d0ebdd241": "Input exceeds the discussion limit.",
+  "5ec68e99dabbb8e0": "The selected context exceeds the discussion limit.",
+  "31d130a8ff496c91": [
+    "Frozen discussion history exceeds the ",
+    ["limitMiB"],
+    " MiB file attachment limit."
+  ],
+  "4d3b2155cbacb41d": "The question exceeds the input limit.",
+  "5e37f23600811988": "The peer answers exceed the input limit. Nothing was forwarded.",
   "af6335c65b840811": "Stage review",
   "aacb369c54982516": ["Review focus: ", ["focus"]],
   "f65edcbdf432c929": "Open floor",

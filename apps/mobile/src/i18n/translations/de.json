@@ -13219,6 +13219,36 @@
   "d31e109dcd660868": "Autopilot · Gestoppt",
   "8b4e6c416f6c1800": "Autopilot wurde gestoppt. Starte einen neuen Lauf, wenn du bereit bist.",
   "7eeb68990e9b9f86": "Gestoppt",
+  "7fe4484ce984feb3": [
+    "Der aktuelle Beitrag und Anhänge überschreiten das Eingabelimit von ",
+    ["maxInput"],
+    " Zeichen (",
+    ["actual"],
+    " / ",
+    ["limit"],
+    " verfügbare Zeichen) und wurden nicht gesendet."
+  ],
+  "e58a887ac11b86d7": [
+    "Die Eingabe überschreitet das Limit von ",
+    ["limit"],
+    " Zeichen (",
+    ["actual"],
+    " Zeichen) und wurde nicht gesendet."
+  ],
+  "7f562d0c657276f4": [
+    "Die Eingabe überschreitet das Limit von ",
+    ["limit"],
+    " Zeichen und wurde nicht gesendet."
+  ],
+  "42bd946d0ebdd241": "Die Eingabe überschreitet das Diskussionslimit.",
+  "5ec68e99dabbb8e0": "Der ausgewählte Kontext überschreitet das Diskussionslimit.",
+  "31d130a8ff496c91": [
+    "Der eingefrorene Diskussionsverlauf überschreitet das Dateianhangslimit von ",
+    ["limitMiB"],
+    " MiB."
+  ],
+  "4d3b2155cbacb41d": "Die Frage überschreitet das Eingabelimit.",
+  "5e37f23600811988": "Die Antworten der anderen Mitglieder überschreiten das Eingabelimit. Nichts wurde weitergeleitet.",
   "af6335c65b840811": "Phasenprüfung",
   "aacb369c54982516": ["Prüfschwerpunkt: ", ["focus"]],
   "f65edcbdf432c929": "Open floor",

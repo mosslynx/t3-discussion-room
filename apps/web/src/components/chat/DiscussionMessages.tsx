@@ -25,6 +25,7 @@ import {
   deriveDiscussionStageReviewDisplay,
   formatDiscussionDeliveryBadge,
   formatDiscussionDeliveryTooltip,
+  formatDiscussionPreSendFailureReason,
   formatDiscussionStageReviewReason,
   formatDiscussionStageReviewSkippedScreenshots,
   formatDiscussionScreenshotImport,
@@ -2650,13 +2651,17 @@ export function DiscussionMessages({
                           step?.status === "failed"
                             ? stoppedStep
                               ? null
-                              : (step.detail ?? gt`Failed`)
+                              : (formatDiscussionPreSendFailureReason(
+                                  { memberDelivery, detail: step.detail },
+                                  m,
+                                ) ?? gt`Failed`)
                             : !step
                               ? resolveDiscussionMissingReplyReason({
                                   memberDelivery,
                                   turnStopReason: turnDelivery?.stopReason,
                                   runEnded: data.run.endedAt !== null,
                                   runDetail: data.run.detail,
+                                  resolve: m,
                                 })
                               : null;
                         const statusFallback = (

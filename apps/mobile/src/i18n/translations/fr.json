@@ -13228,6 +13228,36 @@
   "d31e109dcd660868": "Pilote automatique · Arrêté",
   "8b4e6c416f6c1800": "Le pilote automatique a été arrêté. Lancez une nouvelle exécution lorsque vous êtes prêt.",
   "7eeb68990e9b9f86": "Arrêté",
+  "7fe4484ce984feb3": [
+    "Le tour actuel et les pièces jointes dépassent la limite de saisie de ",
+    ["maxInput"],
+    " caractères (",
+    ["actual"],
+    " / ",
+    ["limit"],
+    " caractères disponibles) et n’ont pas été envoyés."
+  ],
+  "e58a887ac11b86d7": [
+    "La saisie dépasse la limite de ",
+    ["limit"],
+    " caractères (",
+    ["actual"],
+    " caractères) et n’a pas été envoyée."
+  ],
+  "7f562d0c657276f4": [
+    "La saisie dépasse la limite de ",
+    ["limit"],
+    " caractères et n’a pas été envoyée."
+  ],
+  "42bd946d0ebdd241": "La saisie dépasse la limite de la discussion.",
+  "5ec68e99dabbb8e0": "Le contexte sélectionné dépasse la limite de la discussion.",
+  "31d130a8ff496c91": [
+    "L’historique figé de la discussion dépasse la limite de pièce jointe de ",
+    ["limitMiB"],
+    " Mio."
+  ],
+  "4d3b2155cbacb41d": "La question dépasse la limite de saisie.",
+  "5e37f23600811988": "Les réponses des autres membres dépassent la limite de saisie. Rien n’a été transféré.",
   "af6335c65b840811": "Revue d'étape",
   "aacb369c54982516": ["Axe de revue : ", ["focus"]],
   "f65edcbdf432c929": "Open floor",
