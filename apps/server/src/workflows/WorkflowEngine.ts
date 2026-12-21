@@ -3210,10 +3210,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       const now = yield* nowIsoTimestamp;
       const existingAuth = yield* readAutopilotAuth(runId, autopilotId);
       const kvSets: Array<{ readonly key: string; readonly valueJson: string }> = [];
-      if (
-        existingAuth !== undefined &&
-        (params.pausedAtTurn !== undefined || params.pausedAtReviewId !== undefined)
-      ) {
+      if (existingAuth !== undefined) {
         const {
           pausedAtTurn: _oldTurn,
           pausedAtReviewId: _oldReviewId,
@@ -6246,11 +6243,74 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               if (!current || current.status !== "reviewing") return;
               const now = yield* nowIsoTimestamp;
               const kvSets: Array<{ readonly key: string; readonly valueJson: string }> = [];
-              if (
-                liveAutopilot !== null &&
-                liveAutopilot.autopilotId === autopilotId &&
-                liveAutopilot.status === "paused"
-              ) {
+              const batchSteps: Array<{ readonly name: string; readonly change: Schema.Json }> = [];
+              const currentAp = autopilotOf(steps);
+              const isPausedHere =
+                currentAp !== null &&
+                currentAp.autopilotId === autopilotId &&
+                currentAp.status === "paused";
+              let settledStopReason: DiscussionStageReviewAutoStopReason | undefined;
+              if (isPausedHere) {
+                const hasPauseRule = Boolean(currentAp.pauseRule?.trim());
+                const ruleTriggered =
+                  hasPauseRule &&
+                  (inspection.summaryVerdict?.pauseTriggered === true ||
+                    current.report?.pauseTriggered === true);
+                const reportBlocked = current.report?.status === "blocked";
+                const needsHuman = inspection.summaryVerdict?.decision === "needs_human";
+                const verdictUnavailable = inspection.summaryVerdict === undefined;
+                settledStopReason = ruleTriggered
+                  ? "pause_rule_triggered"
+                  : reportBlocked
+                    ? "report_blocked"
+                    : needsHuman
+                      ? "needs_human"
+                      : verdictUnavailable
+                        ? "verdict_unavailable"
+                        : inspection.singleSelfReview
+                          ? "single_self_review"
+                          : undefined;
+                if (settledStopReason !== undefined) {
+                  const surfacedReason = ruleTriggered
+                    ? (inspection.summaryVerdict?.reason ??
+                      "User pause rule was triggered during implementation.")
+                    : reportBlocked
+                      ? (inspection.summaryVerdict?.reason ??
+                        current.report?.openQuestions?.[0] ??
+                        "Implementer reported status blocked.")
+                      : needsHuman
+                        ? (inspection.summaryVerdict?.reason ??
+                          "Stage review requires human input before continuing.")
+                        : verdictUnavailable
+                          ? "Stage review summary did not produce a valid verdict."
+                          : "Stage review requires at least one independent reviewer.";
+                  const surfacedEvidence = ruleTriggered
+                    ? (inspection.summaryVerdict?.pauseEvidence ??
+                      current.report?.openQuestions?.[0] ??
+                      current.report?.deviations?.[0])
+                    : hasPauseRule
+                      ? inspection.summaryVerdict?.pauseEvidence
+                      : undefined;
+                  const {
+                    pauseReason: _prevReason,
+                    pauseEvidence: _prevEvidence,
+                    pauseTriggered: _prevTriggered,
+                    ...basePausedAp
+                  } = currentAp;
+                  batchSteps.push({
+                    name: discussionAutopilotStep(nextDiscussionAutopilotSeq(steps)),
+                    change: encodeAutopilotRecord({
+                      ...basePausedAp,
+                      status: "paused",
+                      pauseReason: surfacedReason.trim() || "Autopilot paused.",
+                      pauseTriggered: ruleTriggered,
+                      ...(surfacedEvidence?.trim()
+                        ? { pauseEvidence: surfacedEvidence.trim() }
+                        : {}),
+                      updatedAt: now,
+                    }),
+                  });
+                }
                 const existingAuth = yield* readAutopilotAuth(runId, autopilotId);
                 if (existingAuth !== undefined) {
                   const {
@@ -6272,26 +6332,26 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                   });
                 }
               }
+              batchSteps.unshift({
+                name: discussionStageReviewStep(nextDiscussionStageReviewSeq(steps)),
+                change: encodeStageReviewRecord({
+                  ...current,
+                  status: "awaiting_confirmation",
+                  stale: current.stale === true || stale,
+                  ...(inspection.summaryVerdict === undefined
+                    ? {}
+                    : { verdict: inspection.summaryVerdict }),
+                  ...(settledStopReason === undefined ? {} : { autoStopReason: settledStopReason }),
+                  ...(current.screenshotAttachmentIds === undefined &&
+                  inspection.retainedAttachmentIds.length > 0
+                    ? { screenshotAttachmentIds: inspection.retainedAttachmentIds }
+                    : {}),
+                  updatedAt: now,
+                }),
+              });
               yield* store.recordDiscussionBatch(
                 runId,
-                [
-                  {
-                    name: discussionStageReviewStep(nextDiscussionStageReviewSeq(steps)),
-                    change: encodeStageReviewRecord({
-                      ...current,
-                      status: "awaiting_confirmation",
-                      stale: current.stale === true || stale,
-                      ...(inspection.summaryVerdict === undefined
-                        ? {}
-                        : { verdict: inspection.summaryVerdict }),
-                      ...(current.screenshotAttachmentIds === undefined &&
-                      inspection.retainedAttachmentIds.length > 0
-                        ? { screenshotAttachmentIds: inspection.retainedAttachmentIds }
-                        : {}),
-                      updatedAt: now,
-                    }),
-                  },
-                ],
+                batchSteps,
                 kvSets.length > 0 ? { sets: kvSets } : undefined,
               );
             }),
@@ -9682,6 +9742,18 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
             return { state: "done" as const };
           }
+          // Re-check pauseRule and pending public user input before dispatching a convergence turn.
+          const pauseRuleChanged =
+            intent.expectedPauseRule !== undefined &&
+            (autopilot.pauseRule ?? null) !== intent.expectedPauseRule;
+          const pendingPublic = yield* hasPendingPublicMail(runId, discussion.value, steps);
+          if (pauseRuleChanged || pendingPublic) {
+            yield* keyValues
+              .delete(intentKey)
+              .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
+            clearAutopilotPlanSummaryAttempts(runId, autopilotId);
+            return { state: "pending" as const };
+          }
           const address = { runId, wait: discussionMessageStep(targetTurn) };
           const waiting = yield* store.waitAt(address);
           if (!waiting && !(yield* store.discussionCanQueue(runId, targetTurn))) {
@@ -12116,22 +12188,25 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             problem: "Discussion Autopilot has already finished.",
           });
         }
-        const decodedDisc =
-          row.input_json !== null
-            ? decodeDiscussion(WorkflowStore.jsonValue(row.input_json))
-            : Option.none();
-        const pausedAtTurn =
-          current.phase === "discussing" && Option.isSome(decodedDisc)
-            ? projectPublicDiscussionTurns(decodedDisc.value, steps).latestPublicTurn?.turn
+        const activeImplReview =
+          current.phase === "implementing" && current.activeReviewId !== undefined
+            ? stageReviewsOf(steps).find((item) => item.reviewId === current.activeReviewId)
+            : undefined;
+        // Never stamp pausedAtTurn on a manual discussing pause (so resuming never bypasses an
+        // unseen pauseRule/needs_human verdict), and only stamp pausedAtReviewId when the active
+        // stage review has already settled (in-flight reviews stamp it upon settlement).
+        const settledPausedReviewId =
+          activeImplReview !== undefined &&
+          activeImplReview.status !== "armed" &&
+          activeImplReview.status !== "reviewing"
+            ? activeImplReview.reviewId
             : undefined;
         yield* pauseAutopilotIfActiveLocked(runId, current.autopilotId, {
           reason: action.reason?.trim() || "Paused by user.",
           pauseTriggered: false,
-          ...(current.phase === "implementing" && current.activeReviewId !== undefined
-            ? { pausedAtReviewId: current.activeReviewId }
-            : pausedAtTurn === undefined
-              ? {}
-              : { pausedAtTurn }),
+          ...(settledPausedReviewId === undefined
+            ? {}
+            : { pausedAtReviewId: settledPausedReviewId }),
         });
         clearAutopilotPlanSummaryAttempts(runId, current.autopilotId);
         yield* interruptAutopilotWatcher(runId);
@@ -13826,6 +13901,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     for (const autopilotPrefix of [
       DISCUSSION_AUTOPILOT_AUTH_KEY_PREFIX,
       DISCUSSION_AUTOPILOT_INTENT_KEY_PREFIX,
+      DISCUSSION_AUTOPILOT_RESUME_KEY_PREFIX,
       DISCUSSION_AUTOPILOT_STOP_KEY_PREFIX,
     ]) {
       const entries = yield* keyValues

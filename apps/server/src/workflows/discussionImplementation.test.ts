@@ -17789,14 +17789,51 @@ it.live(
           const sumFreshAfterRule = yield* Queue.take(starts);
           expect(sumFreshAfterRule.origin.step).toBe("summary-0");
           expect(sumFreshAfterRule.prompt).toContain("Pause before touching DB");
+          // Manual pause during discussing followed by resume MUST NOT bypass an unseen pauseRule trigger!
           yield* finishAgent(
             sumFreshAfterRule,
+            "Rule matched\n```plan-verdict\n" +
+              JSON.stringify({
+                decision: "needs_human",
+                reason: "Plan touches DB schema, matching pause rule.",
+                openPoints: ["Confirm DB migration"],
+                pauseTriggered: true,
+                pauseEvidence: "ALTER TABLE users",
+              }) +
+              "\n```",
+          );
+          const pausedByRuleAfterManualResume = yield* waitForAutopilotStatus(
+            runMain,
+            (ap) => ap?.status === "paused",
+          );
+          expect(pausedByRuleAfterManualResume?.pauseTriggered).toBe(true);
+          expect(pausedByRuleAfterManualResume?.pauseEvidence).toBe("ALTER TABLE users");
+
+          // Now user explicitly approves and resumes past the seen pauseRule trigger (clearing rule) -> converges & launches!
+          yield* workflows.updateDiscussion(
+            {
+              runId: runMain,
+              turn: 0,
+              action: {
+                _tag: "resumeAutopilot",
+                idempotencyKey: "resume-after-seen-rule",
+                pauseRule: null,
+              },
+            },
+            callerAuth,
+          );
+          for (const item of yield* takeSorted(2)) {
+            yield* finishAgent(item, "DB migration confirmed; ready to implement.");
+          }
+          const sumAfterRuleApproval = yield* Queue.take(starts);
+          expect(sumAfterRuleApproval.origin.step).toBe("summary-1");
+          yield* finishAgent(
+            sumAfterRuleApproval,
             "Fresh ready\n```plan-verdict\n" +
               JSON.stringify({
                 decision: "ready",
-                reason: "No DB touched, ready.",
+                reason: "Confirmed and ready.",
                 openPoints: [],
-                pauseTriggered: false,
               }) +
               "\n```",
           );
@@ -17903,7 +17940,7 @@ it.live(
           });
           const stage2Replies = yield* takeSorted(2);
           yield* workflows.signal(
-            { runId: runMain, wait: discussionMessageStep(3) },
+            { runId: runMain, wait: discussionMessageStep(4) },
             {
               question: "Also add an extra public requirement before continuing",
               visibility: "public",
@@ -17912,7 +17949,7 @@ it.live(
               quotes: [],
               models: twoMembers.map(({ model }) => ({ model })),
             },
-            { id: "r1-p1-public-3" },
+            { id: "r1-p1-public-4" },
           );
           for (const item of stage2Replies) {
             yield* finishAgent(item, "Stage 2 looks fine");
@@ -17928,7 +17965,7 @@ it.live(
             yield* finishAgent(item, "We will include the extra public requirement");
           }
           const sumRealign = yield* Queue.take(starts);
-          expect(sumRealign.origin.step).toBe("summary-3");
+          expect(sumRealign.origin.step).toBe("summary-4");
           failShellOnceForThread = impl1.threadId;
           yield* finishAgent(
             sumRealign,
