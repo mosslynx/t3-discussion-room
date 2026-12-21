@@ -36,6 +36,7 @@ import {
   nextDiscussionStageReviewSeq,
   resolveActiveDiscussionStageReview,
   resolveDiscussionAutopilot,
+  resolveDiscussionAutopilotWithSeq,
   resolveDiscussionImplementations,
   resolveDiscussionReviewSnapshot,
   resolveDiscussionStageReviewByTurn,
@@ -18289,6 +18290,1155 @@ it.live(
             )?.status,
           ).toBe("armed");
           yield* workflows.cancel(deliveredRun);
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              engineLayer,
+              database,
+              mockProjects,
+              mockThreads,
+              mockLaunches,
+              mockTaskFolders,
+              mockWorktreeRestore,
+              mockAuthSessions,
+              mockEnv,
+              WorkflowStore.layer.pipe(Layer.provide(database)),
+              StepServices.layerKeyValues.pipe(Layer.provide(database)),
+            ),
+          ),
+        );
+      }),
+    ).pipe(Effect.provide(layerGitEnv)),
+);
+
+it.live(
+  "discussionAutopilot Astra R2: review-step evidence, original-run cohort anchor, persist-first scoped stop, confirmed final-audit pause delivery, recovered needs_human surfacing, manual-pause deferral, private-chat non-blocking revise, root cleanupPending occupancy, cross-instance resume guard, and evaluatedPauseRule",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-autopilot-r2-" });
+        const repoDir = NodePath.join(root, "repo");
+        const implDir = NodePath.join(root, "wt-r2");
+        yield* fs.makeDirectory(repoDir, { recursive: true });
+        yield* runGit(repoDir, ["init", "-b", "main"]);
+        yield* runGit(repoDir, ["config", "user.name", "Test User"]);
+        yield* runGit(repoDir, ["config", "user.email", "test@example.com"]);
+        yield* fs.writeFileString(NodePath.join(repoDir, "app.ts"), "export const v = 0;\n");
+        yield* runGit(repoDir, ["add", "."]);
+        yield* runGit(repoDir, ["commit", "-m", "init"]);
+        const baseSha = (yield* runGit(repoDir, ["rev-parse", "HEAD"])).trim();
+        yield* runGit(repoDir, ["worktree", "add", "-b", "feat/r2", implDir, "HEAD"]);
+        yield* fs.writeFileString(NodePath.join(implDir, "app.ts"), "export const v = 1;\n");
+        yield* runGit(implDir, ["add", "."]);
+        yield* runGit(implDir, ["commit", "-m", "stage 1"]);
+
+        const threads = new Map<ThreadId, OrchestrationV2ThreadShell>();
+        const runsByThread = new Map<ThreadId, Array<OrchestrationV2Run>>();
+        const messagesByThread = new Map<ThreadId, Array<OrchestrationV2ConversationMessage>>();
+        const subagentsByThread = new Map<
+          ThreadId,
+          Array<{
+            readonly id: string;
+            readonly runId: RunId | null;
+            readonly status: "running" | "completed";
+          }>
+        >();
+        const waitDeferredByRunId = new Map<RunId, Deferred.Deferred<OrchestrationV2Run>>();
+        const waitSliceQueue = yield* Queue.unbounded<void>();
+        const waitEnteredQueue = yield* Queue.unbounded<RunId>();
+        const runStartedQueue = yield* Queue.unbounded<{
+          readonly threadId: ThreadId;
+          readonly run: OrchestrationV2Run;
+          readonly messageId: MessageId;
+          readonly kind: "launch" | "send";
+        }>();
+        const interruptEventsQueue = yield* Queue.unbounded<{
+          readonly threadId: ThreadId;
+          readonly runId?: RunId;
+        }>();
+        const stoppedDelegatedQueue = yield* Queue.unbounded<{
+          readonly threadId: ThreadId;
+          readonly parentRunIds?: ReadonlyArray<RunId>;
+        }>();
+        let failInterruptOnceForRunId: RunId | null = null;
+        let runSeq = 0;
+
+        const makeRun = (
+          threadId: ThreadId,
+          messageId: MessageId,
+          workspace: "worktree" | "root",
+          outputSchema?: Readonly<Record<string, unknown>>,
+        ): OrchestrationV2Run => {
+          runSeq += 1;
+          const id = RunId.make(`run:r2:${runSeq}`);
+          return {
+            id,
+            threadId,
+            ordinal: runSeq,
+            providerInstanceId: PROVIDER_A,
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            providerThreadId: ProviderThreadId.make(`pt:${id}`),
+            userMessageId: messageId,
+            rootNodeId: NodeId.make(`node:${id}`),
+            activeAttemptId: null,
+            status: "running",
+            queuePosition: null,
+            requestedAt: NOW,
+            startedAt: NOW,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+            boundWorktreePath: workspace === "root" ? null : implDir,
+            boundWorkspaceRoot: repoDir,
+            ...(outputSchema === undefined ? {} : { outputSchema }),
+          } as unknown as OrchestrationV2Run;
+        };
+
+        const completeRun = (threadId: ThreadId, runId: RunId, output?: DiscussionStageReport) =>
+          Effect.gen(function* () {
+            const list = runsByThread.get(threadId) ?? [];
+            let updated: OrchestrationV2Run | undefined;
+            const next = list.map((candidate) => {
+              if (candidate.id !== runId) return candidate;
+              updated = {
+                ...candidate,
+                status: "completed" as const,
+                completedAt: NOW,
+                ...(output === undefined ? {} : { output: { value: output } }),
+              } as unknown as OrchestrationV2Run;
+              return updated;
+            });
+            runsByThread.set(threadId, next);
+            const shell = threads.get(threadId);
+            if (shell !== undefined) {
+              threads.set(threadId, {
+                ...shell,
+                activeRunId: null,
+                status: "idle",
+                updatedAt: DateTime.makeUnsafe(
+                  `2026-06-01T10:${String(Math.min(59, runSeq + 1)).padStart(2, "0")}:00.000Z`,
+                ),
+              });
+            }
+            const deferred = waitDeferredByRunId.get(runId);
+            if (deferred && updated) {
+              yield* Deferred.succeed(deferred, updated);
+            }
+          });
+
+        const sessionId = AuthSessionId.make("session-r2");
+        const callerAuth = {
+          sessionId,
+          subject: "user-r2",
+          scopes: [AuthOrchestrationOperateScope],
+        } as const;
+        const mockAuthSessions = Layer.succeed(AuthSessions.AuthSessionRepository, {
+          getById: ({ sessionId: requestedId }: { readonly sessionId: AuthSessionId }) =>
+            Effect.succeed(
+              requestedId === sessionId
+                ? Option.some({
+                    sessionId,
+                    subject: "user-r2",
+                    scopes: [AuthOrchestrationOperateScope],
+                    method: "browser-session-cookie",
+                    client: {
+                      label: null,
+                      ipAddress: null,
+                      userAgent: null,
+                      deviceType: "desktop",
+                      os: "windows",
+                      browser: null,
+                    },
+                    issuedAt: DateTime.makeUnsafe("2026-06-01T00:00:00.000Z"),
+                    expiresAt: DateTime.makeUnsafe("2099-01-01T00:00:00.000Z"),
+                    lastConnectedAt: null,
+                    revokedAt: null,
+                  })
+                : Option.none(),
+            ),
+        } as unknown as AuthSessions.AuthSessionRepository["Service"]);
+
+        const mockProjects = Layer.succeed(ProjectService.ProjectService, {
+          listProjects: Effect.succeed([makeProject(PROJ_A, repoDir)]),
+          getById: (id: ProjectId) =>
+            Effect.succeed(
+              id === PROJ_A ? Option.some(makeProject(PROJ_A, repoDir)) : Option.none(),
+            ),
+        } as unknown as ProjectService.ProjectService["Service"]);
+
+        const mockWorktreeRestore = Layer.succeed(ThreadWorktreeRestore, {
+          restore: () => Effect.void,
+          restoreLeased: () => Effect.void,
+          markSetupPending: () => Effect.void,
+          pendingSetup: () => Effect.undefined,
+          setupState: () => Effect.succeed("clear" as const),
+          setupDone: () => Effect.void,
+          runSetupOnce: (_wt, setup) => setup,
+        });
+
+        const mockThreads = Layer.succeed(ThreadManagement.ThreadManagementService, {
+          getThreadShell: (id: ThreadId) => Effect.succeed(threads.get(id) ?? null),
+          getThreadRecords: (
+            id: ThreadId,
+            fields?: ReadonlyArray<string>,
+            filter?: { readonly messageIds?: ReadonlyArray<MessageId> },
+          ) =>
+            Effect.sync(() => {
+              const allMessages = messagesByThread.get(id) ?? [];
+              const filteredMessages =
+                filter?.messageIds !== undefined
+                  ? allMessages.filter((message) => filter.messageIds!.includes(message.id))
+                  : allMessages;
+              const shell = threads.get(id)!;
+              return {
+                thread: shell,
+                runs: runsByThread.get(id) ?? [],
+                attempts: [],
+                checkpoints: [],
+                ...(fields === undefined || fields.includes("messages")
+                  ? { messages: filteredMessages }
+                  : {}),
+                subagents: subagentsByThread.get(id) ?? [],
+                providerThreads: [
+                  {
+                    id: shell.activeProviderThreadId,
+                    appThreadId: id,
+                    providerInstanceId: PROVIDER_A,
+                    pendingBackgroundTasks: [],
+                  },
+                ],
+                turnItems: [],
+                contextTransfers: [],
+                contextHandoffs: [],
+              };
+            }),
+          sendToThread: (input: {
+            readonly projectId: ProjectId;
+            readonly commandId: CommandId;
+            readonly threadId: ThreadId;
+            readonly messageId: MessageId;
+            readonly text: string;
+            readonly outputSchema?: Readonly<Record<string, unknown>>;
+          }) =>
+            Effect.gen(function* () {
+              const shell = threads.get(input.threadId)!;
+              const workspace = shell.worktreePath === null ? "root" : "worktree";
+              const run = makeRun(input.threadId, input.messageId, workspace, input.outputSchema);
+              const msg = {
+                id: input.messageId,
+                threadId: input.threadId,
+                runId: run.id,
+                nodeId: null,
+                role: "user",
+                createdBy: "system",
+                creationSource: "server",
+                text: input.text,
+                attachments: [],
+                streaming: false,
+                createdAt: NOW,
+                updatedAt: NOW,
+              } as unknown as OrchestrationV2ConversationMessage;
+              runsByThread.set(input.threadId, [...(runsByThread.get(input.threadId) ?? []), run]);
+              messagesByThread.set(input.threadId, [
+                ...(messagesByThread.get(input.threadId) ?? []),
+                msg,
+              ]);
+              threads.set(input.threadId, {
+                ...shell,
+                latestRunId: run.id,
+                activeRunId: run.id,
+                status: "running",
+                itemCount: shell.itemCount + 1,
+                updatedAt: DateTime.makeUnsafe(
+                  `2026-06-01T10:00:${String(Math.min(59, runSeq)).padStart(2, "0")}.000Z`,
+                ),
+              });
+              waitDeferredByRunId.set(run.id, yield* Deferred.make<OrchestrationV2Run>());
+              yield* Queue.offer(runStartedQueue, {
+                threadId: input.threadId,
+                run,
+                messageId: input.messageId,
+                kind: "send",
+              });
+              return { run, delivery: "started" as const };
+            }),
+          waitForThread: (input: {
+            readonly threadId: ThreadId;
+            readonly runId?: RunId;
+            readonly untilOutput?: boolean;
+          }) =>
+            Effect.gen(function* () {
+              const current = (runsByThread.get(input.threadId) ?? []).find(
+                (r) => r.id === input.runId,
+              );
+              if (input.untilOutput === true) {
+                return {
+                  threadId: input.threadId,
+                  run: current ?? null,
+                  resultRun: current ?? undefined,
+                  timedOut: current?.output === undefined,
+                };
+              }
+              const deferred = input.runId ? waitDeferredByRunId.get(input.runId) : undefined;
+              if (!deferred) {
+                return { threadId: input.threadId, run: current ?? null, timedOut: false };
+              }
+              if (input.runId !== undefined) {
+                yield* Queue.offer(waitEnteredQueue, input.runId);
+              }
+              const outcome = yield* Effect.raceFirst(
+                Deferred.await(deferred).pipe(
+                  Effect.map((settled) => ({ kind: "settled" as const, run: settled })),
+                ),
+                Queue.take(waitSliceQueue).pipe(Effect.as({ kind: "slice" as const })),
+              );
+              if (outcome.kind === "slice") {
+                return { threadId: input.threadId, run: current ?? null, timedOut: true };
+              }
+              return {
+                threadId: input.threadId,
+                run: outcome.run,
+                resultRun: outcome.run,
+                timedOut: false,
+              };
+            }),
+          interruptThread: (input: { readonly threadId: ThreadId; readonly runId?: RunId }) =>
+            Effect.gen(function* () {
+              if (input.runId !== undefined && failInterruptOnceForRunId === input.runId) {
+                failInterruptOnceForRunId = null;
+                return yield* new OrchestratorProjectionError({
+                  threadId: input.threadId,
+                  cause: new Error("transient interrupt failure"),
+                });
+              }
+              yield* Queue.offer(interruptEventsQueue, {
+                threadId: input.threadId,
+                ...(input.runId === undefined ? {} : { runId: input.runId }),
+              });
+              return { type: "no_active_run" as const };
+            }),
+          stopDelegatedTasks: (input: {
+            readonly threadId: ThreadId;
+            readonly parentRunIds?: ReadonlySet<RunId>;
+          }) =>
+            Queue.offer(stoppedDelegatedQueue, {
+              threadId: input.threadId,
+              ...(input.parentRunIds === undefined
+                ? {}
+                : { parentRunIds: [...input.parentRunIds] }),
+            }).pipe(Effect.asVoid),
+        } as unknown as ThreadManagement.ThreadManagementService["Service"]);
+
+        const mockLaunches = Layer.succeed(ThreadLaunch.ThreadLaunchService, {
+          checkWorktreeBase: () => Effect.void,
+          prepareRun: () => Effect.void,
+          retryPreparation: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
+          launch: (input: {
+            readonly threadId: ThreadId;
+            readonly projectId: ProjectId;
+            readonly title: string;
+            readonly workspaceStrategy: { readonly type: "worktree" | "root" };
+            readonly initialMessage: {
+              readonly messageId: MessageId;
+              readonly text: string;
+              readonly outputSchema?: Readonly<Record<string, unknown>>;
+            };
+          }) =>
+            Effect.gen(function* () {
+              const workspace = input.workspaceStrategy.type;
+              const run = makeRun(
+                input.threadId,
+                input.initialMessage.messageId,
+                workspace,
+                input.initialMessage.outputSchema,
+              );
+              const shell = {
+                ...makeThreadShell({
+                  id: input.threadId,
+                  projectId: input.projectId,
+                  title: input.title,
+                  branch: workspace === "root" ? "main" : "feat/r2",
+                  worktreePath: workspace === "root" ? null : implDir,
+                }),
+                latestRunId: run.id,
+                activeRunId: run.id,
+                status: "running" as const,
+                itemCount: 1,
+                updatedAt: DateTime.makeUnsafe("2026-06-01T10:00:01.000Z"),
+              };
+              threads.set(input.threadId, shell);
+              const msg = {
+                id: input.initialMessage.messageId,
+                threadId: input.threadId,
+                runId: run.id,
+                nodeId: null,
+                role: "user",
+                createdBy: "system",
+                creationSource: "server",
+                text: input.initialMessage.text,
+                attachments: [],
+                streaming: false,
+                createdAt: NOW,
+                updatedAt: NOW,
+              } as unknown as OrchestrationV2ConversationMessage;
+              runsByThread.set(input.threadId, [run]);
+              messagesByThread.set(input.threadId, [msg]);
+              waitDeferredByRunId.set(run.id, yield* Deferred.make<OrchestrationV2Run>());
+              yield* Queue.offer(runStartedQueue, {
+                threadId: input.threadId,
+                run,
+                messageId: input.initialMessage.messageId,
+                kind: "launch",
+              });
+              return {
+                threadId: input.threadId,
+                projection: {
+                  thread: shell,
+                  runs: [run],
+                  messages: [msg],
+                  contextTransfers: [],
+                  contextHandoffs: [],
+                },
+              };
+            }),
+        } as unknown as ThreadLaunch.ThreadLaunchService["Service"]);
+
+        const database = NodeSqliteClient.layer({
+          filename: NodePath.join(root, "autopilot-r2.sqlite"),
+        });
+        yield* Effect.provide(
+          WorkflowsMigration.pipe(
+            Effect.andThen(WorkflowSkippedRunsMigration),
+            Effect.andThen(WorkflowRunTagsMigration),
+            Effect.andThen(WorkflowMailSenderMigration),
+            Effect.andThen(WorkflowPoolsMigration),
+            Effect.andThen(WorkflowRunSubjectMigration),
+            Effect.andThen(WorkflowOpenedRunReceiptsMigration),
+            Effect.andThen(WorkflowRunTagIndexMigration),
+            Effect.andThen(WorkflowRunResultPreviewsMigration),
+          ),
+          database,
+        );
+
+        type Started = Parameters<WorkflowAgents["Service"]["start"]>[0];
+        const starts = yield* Queue.unbounded<Started>();
+        const turns = new Map<string, Deferred.Deferred<AgentResult>>();
+        const agentsLayer = Layer.succeed(
+          WorkflowAgents,
+          WorkflowAgents.of({
+            start: (input) =>
+              Effect.gen(function* () {
+                const deferred = yield* Deferred.make<AgentResult>();
+                turns.set(input.key, deferred);
+                yield* Queue.offer(starts, input);
+                return { threadId: input.thread ?? input.origin.step, turnId: input.key };
+              }),
+            result: ({ turnId }) => Deferred.await(turns.get(turnId)!),
+            interrupt: ({ turnId }) =>
+              Effect.gen(function* () {
+                if (turnId && turns.has(turnId)) {
+                  yield* Deferred.succeed(turns.get(turnId)!, {
+                    ending: "stopped",
+                    detail: "stopped",
+                    reply: "",
+                  });
+                }
+                return "stopped" as const;
+              }),
+          }),
+        );
+        const mockTaskFolders = Layer.succeed(TaskFolders.TaskFolders, {
+          plan: () => Effect.succeed(null),
+        } as unknown as TaskFolders.TaskFolders["Service"]);
+        const mockEnv = Layer.succeed(ServerEnvironment.ServerEnvironment, {
+          getEnvironmentId: Effect.succeed(ENV_ID),
+        } as unknown as ServerEnvironment.ServerEnvironment["Service"]);
+
+        const engineLayer = WorkflowEngine.layer([discussion]).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              agentsLayer,
+              database,
+              layerGitEnv,
+              mockProjects,
+              mockThreads,
+              mockLaunches,
+              mockTaskFolders,
+              mockWorktreeRestore,
+              mockAuthSessions,
+              mockEnv,
+            ),
+          ),
+        );
+
+        const takeSorted = (count: number) =>
+          Effect.map(
+            Effect.forEach(Array.from({ length: count }), () => Queue.take(starts)),
+            (items) => items.toSorted((a, b) => a.origin.step.localeCompare(b.origin.step)),
+          );
+        const finishAgent = (item: Started, reply: string) =>
+          Deferred.succeed(turns.get(item.key)!, {
+            ending: "completed",
+            detail: "completed",
+            reply,
+          });
+        const twoMembers = [
+          { name: "Codex", instanceId: PROVIDER_A, model: "gpt-5.4" },
+          { name: "Claude", instanceId: PROVIDER_A, model: "claude-sonnet" },
+        ] as const;
+
+        yield* Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          const workflowStore = yield* WorkflowStore.WorkflowStore;
+          const kv = yield* StepServices.KeyValues;
+          const waitForAutopilotStatus = (
+            targetRunId: string,
+            predicate: (ap: ReturnType<typeof resolveDiscussionAutopilot>) => boolean,
+          ) =>
+            Stream.concat(Stream.succeed(undefined), workflows.watch).pipe(
+              Stream.mapEffect(() => workflows.get(targetRunId)),
+              Stream.map((detail) => resolveDiscussionAutopilot(detail.steps)),
+              Stream.filter(predicate),
+              Stream.runHead,
+              Effect.map(Option.getOrNull),
+            );
+
+          // 1. P1-3 (manual pause defers collect_report without missing_stage_report), P2-1 (no English pauseReason on waiting_on_user),
+          //    P1-4 (private chat during review does NOT block revise), P1-2 (verdict_unavailable -> recovered needs_human pauses & surfaces;
+          //    confirmed final-audit pauseRule delivers on resume), P0-1 (review-step compareBase evidence), P0-2 (original implementationRunId cohort anchor)
+          const { runId: runA } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: baseSha,
+              question: "Exercise R2 core invariants",
+              mode: "chat",
+              participants: [...twoMembers],
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+            },
+            { idempotencyKey: "r2-run-a" },
+          );
+          for (const item of yield* takeSorted(2)) {
+            yield* finishAgent(item, "Initial plan ready");
+          }
+          yield* workflows.waitFor(runA, (row) => row.detail === "message-1");
+          yield* workflows.updateDiscussion(
+            {
+              runId: runA,
+              turn: 0,
+              action: {
+                _tag: "startAutopilot",
+                idempotencyKey: "r2-start-a",
+                pauseRule: "Pause before billing changes",
+                implementer: {
+                  member: 0,
+                  workspace: "worktree",
+                  runtimeMode: "full-access",
+                  inheritMemberMemory: false,
+                  followUps: 0,
+                },
+              },
+            },
+            callerAuth,
+          );
+          const sumA0 = yield* Queue.take(starts);
+          yield* finishAgent(
+            sumA0,
+            "Ready\n```plan-verdict\n" +
+              JSON.stringify({
+                decision: "ready",
+                reason: "Start Stage 1.",
+                openPoints: [],
+                pauseTriggered: false,
+              }) +
+              "\n```",
+          );
+          // P1-7: Verify summary-0 stamped `evaluatedPauseRule`!
+          const sumA0Step = (yield* workflows.get(runA)).steps.find(
+            (s) => s.name === discussionSummaryStep(0),
+          );
+          expect(
+            (sumA0Step?.result as { readonly evaluatedPauseRule?: string | null } | null)
+              ?.evaluatedPauseRule,
+          ).toBe("Pause before billing changes");
+
+          const implA1 = yield* Queue.take(runStartedQueue);
+          yield* Queue.take(waitEnteredQueue);
+
+          // P2-1: Trigger waiting_on_user -> pauseReason MUST be undefined (no hardcoded English string)!
+          threads.set(implA1.threadId, {
+            ...threads.get(implA1.threadId)!,
+            updatedAt: DateTime.makeUnsafe("2026-06-01T10:01:00.000Z"),
+            pendingRuntimeRequest: {
+              id: "req-r2-1",
+              kind: "approval",
+              createdAt: NOW,
+            } as unknown as OrchestrationV2ThreadShell["pendingRuntimeRequest"],
+          });
+          yield* Queue.offer(waitSliceQueue, undefined);
+          const waitingA = yield* waitForAutopilotStatus(
+            runA,
+            (ap) => ap?.status === "waiting_on_user",
+          );
+          expect(waitingA?.pauseReason).toBeUndefined();
+          yield* Queue.take(waitEnteredQueue);
+          threads.set(implA1.threadId, {
+            ...threads.get(implA1.threadId)!,
+            updatedAt: DateTime.makeUnsafe("2026-06-01T10:02:00.000Z"),
+            pendingRuntimeRequest: null,
+          });
+          yield* Queue.offer(waitSliceQueue, undefined);
+          yield* waitForAutopilotStatus(runA, (ap) => ap?.status === "running");
+
+          // P1-3: Pause manually BEFORE implA1 completes without a report -> MUST NOT fail missing_stage_report!
+          yield* workflows.updateDiscussion({
+            runId: runA,
+            turn: 0,
+            action: { _tag: "pauseAutopilot", reason: "Hold before report collection" },
+          });
+          yield* waitForAutopilotStatus(runA, (ap) => ap?.status === "paused");
+          yield* completeRun(implA1.threadId, implA1.run.id);
+
+          // P1-6: Stale expectedAutopilotId / expectedPausedSeq MUST fail closed!
+          const pausedEntry = resolveDiscussionAutopilotWithSeq(
+            (yield* workflows.get(runA)).steps,
+          )!;
+          const badIdErr = yield* Effect.flip(
+            workflows.updateDiscussion(
+              {
+                runId: runA,
+                turn: 0,
+                action: {
+                  _tag: "resumeAutopilot",
+                  idempotencyKey: "r2-bad-id",
+                  expectedAutopilotId: "wrong-ap-id",
+                },
+              },
+              callerAuth,
+            ),
+          );
+          expect(badIdErr.message).toContain("changed");
+          const badSeqErr = yield* Effect.flip(
+            workflows.updateDiscussion(
+              {
+                runId: runA,
+                turn: 0,
+                action: {
+                  _tag: "resumeAutopilot",
+                  idempotencyKey: "r2-bad-seq",
+                  expectedAutopilotId: pausedEntry.record.autopilotId,
+                  expectedPausedSeq: pausedEntry.seq + 5,
+                },
+              },
+              callerAuth,
+            ),
+          );
+          expect(badSeqErr.message).toContain("pause state changed");
+          // Stage review MUST still be armed (NOT failed missing_stage_report)!
+          expect(
+            resolveDiscussionStageReviews((yield* workflows.get(runA)).steps).at(-1)?.status,
+          ).toBe("armed");
+
+          // Resume with exact { expectedAutopilotId, expectedPausedSeq } -> dispatches collect_report!
+          yield* workflows.updateDiscussion(
+            {
+              runId: runA,
+              turn: 0,
+              action: {
+                _tag: "resumeAutopilot",
+                idempotencyKey: "r2-resume-collect",
+                expectedAutopilotId: pausedEntry.record.autopilotId,
+                expectedPausedSeq: pausedEntry.seq,
+              },
+            },
+            callerAuth,
+          );
+          const collectA1 = yield* Queue.take(runStartedQueue);
+          expect(collectA1.messageId.startsWith(STAGE_REVIEW_COLLECT_REPORT_MESSAGE_PREFIX)).toBe(
+            true,
+          );
+          yield* completeRun(collectA1.threadId, collectA1.run.id, {
+            stage: "Stage 1",
+            status: "ready_for_review",
+            completed: ["Stage 1 built"],
+            verification: ["Unit tests green"],
+          });
+
+          // P1-4: Send private side-chat during Stage 1 review, then request REVISE -> revise MUST succeed (NOT discussion_changed)!
+          const st1Replies = yield* takeSorted(2);
+          yield* workflows.signal(
+            { runId: runA, wait: discussionMessageStep(2) },
+            {
+              question: "Private side-chat during revise",
+              visibility: "single",
+              recipients: [0],
+              automatic: false,
+              quotes: [],
+              models: twoMembers.map(({ model }) => ({ model })),
+            },
+            { id: "r2-private-during-revise" },
+          );
+          for (const item of st1Replies) {
+            yield* finishAgent(item, "Found one bug to revise");
+          }
+          const sumSt1 = yield* Queue.take(starts);
+          yield* finishAgent(
+            sumSt1,
+            "Revise needed\n```stage-verdict\n" +
+              JSON.stringify({
+                decision: "revise",
+                reason: "Fix edge case.",
+                blockers: ["Edge case bug"],
+              }) +
+              "\n```",
+          );
+          // Finish the private side-chat turn 2 and verify revision run launched!
+          const privTurn2 = yield* Queue.take(starts);
+          yield* finishAgent(privTurn2, "Private ack");
+          const reviseA2 = yield* Queue.take(runStartedQueue);
+          expect(reviseA2.kind).toBe("send");
+          expect(reviseA2.threadId).toBe(implA1.threadId);
+
+          // P1-2: Complete reviseA2 with goalCompleted -> Stage 2 review omits verdict (`verdict_unavailable`),
+          //       then on Resume recovery returns a brand-new `needs_human` -> MUST pause and surface it!
+          yield* completeRun(reviseA2.threadId, reviseA2.run.id, {
+            stage: "Stage 1",
+            status: "ready_for_review",
+            completed: ["Fixed edge case and finished goal"],
+            verification: ["All green"],
+            goalCompleted: true,
+          });
+          for (const item of yield* takeSorted(2)) {
+            yield* finishAgent(item, "Stage 1 revision looks good");
+          }
+          const unavailSum1 = yield* Queue.take(starts);
+          yield* finishAgent(unavailSum1, "Prose only 1");
+          const unavailRepair1 = yield* Queue.take(starts);
+          yield* finishAgent(unavailRepair1, "Prose only 2");
+          yield* waitForAutopilotStatus(runA, (ap) => ap?.status === "paused");
+
+          // Resume past verdict_unavailable -> recovery surfaces brand-new `needs_human` -> MUST re-pause with reason!
+          yield* workflows.updateDiscussion(
+            {
+              runId: runA,
+              turn: 3,
+              action: { _tag: "resumeAutopilot", idempotencyKey: "r2-recover-needs-human" },
+            },
+            callerAuth,
+          );
+          const recNeedsHuman = yield* Queue.take(starts);
+          yield* finishAgent(
+            recNeedsHuman,
+            "Needs human\n```stage-verdict\n" +
+              JSON.stringify({
+                decision: "needs_human",
+                reason: "Clarify billing flag before final audit.",
+                blockers: [],
+                goalCompleted: true,
+              }) +
+              "\n```",
+          );
+          const pausedByRecoveredNeedsHuman = yield* waitForAutopilotStatus(
+            runA,
+            (ap) =>
+              ap?.status === "paused" && ap.pauseReason?.includes("Clarify billing flag") === true,
+          );
+          expect(pausedByRecoveredNeedsHuman?.status).toBe("paused");
+
+          // Now approve that surfaced needs_human -> continues implementation (`implA3`) -> Stage review passes -> triggers final_audit #1 (turn 5)!
+          yield* workflows.updateDiscussion(
+            {
+              runId: runA,
+              turn: 3,
+              action: { _tag: "resumeAutopilot", idempotencyKey: "r2-approve-needs-human" },
+            },
+            callerAuth,
+          );
+          const implA3 = yield* Queue.take(runStartedQueue);
+          expect(implA3.kind).toBe("send");
+          expect(implA3.threadId).toBe(implA1.threadId);
+          yield* completeRun(implA3.threadId, implA3.run.id, {
+            stage: "Stage 2",
+            status: "ready_for_review",
+            completed: ["Billing flag clarified and finalized"],
+            verification: ["All green"],
+            goalCompleted: true,
+          });
+          for (const item of yield* takeSorted(2)) {
+            yield* finishAgent(item, "Stage 2 verified complete");
+          }
+          const sumSt2Pass = yield* Queue.take(starts);
+          yield* finishAgent(
+            sumSt2Pass,
+            "Pass\n```stage-verdict\n" +
+              JSON.stringify({
+                decision: "pass",
+                reason: "Ready for final audit.",
+                blockers: [],
+                goalCompleted: true,
+              }) +
+              "\n```",
+          );
+
+          const audit1Replies = yield* takeSorted(2);
+          for (const item of audit1Replies) {
+            yield* finishAgent(item, "Final audit #1 looks great");
+          }
+          const audit1Sum = yield* Queue.take(starts);
+          yield* finishAgent(
+            audit1Sum,
+            "Final audit #1 passed with billing rule trigger\n```stage-verdict\n" +
+              JSON.stringify({
+                decision: "pass",
+                reason: "Billing change verified.",
+                blockers: [],
+                goalCompleted: true,
+                pauseTriggered: true,
+                pauseEvidence: "Updated billing config",
+              }) +
+              "\n```",
+          );
+          const pausedAtAudit1 = yield* waitForAutopilotStatus(
+            runA,
+            (ap) => ap?.status === "paused" && ap.pauseTriggered === true,
+          );
+          expect(pausedAtAudit1?.pauseEvidence).toBe("Updated billing config");
+
+          // P0-1: Overwrite sealed discussionReviewStep(5) with compareBase: null -> even when
+          //       pause_rule_triggered is user-confirmed on Resume, MUST NOT deliver and MUST re-audit!
+          const audit1ReviewStep = (yield* workflows.get(runA)).steps.find(
+            (s) => s.name === discussionReviewStep(5),
+          );
+          expect(audit1ReviewStep?.result).toBeDefined();
+          yield* workflowStore.stepResult(
+            runA,
+            discussionReviewStep(5),
+            {
+              ...(audit1ReviewStep!.result as Record<string, unknown>),
+              compareBase: null,
+              reviewed: true,
+            },
+            undefined,
+            true,
+          );
+          yield* workflows.updateDiscussion(
+            {
+              runId: runA,
+              turn: 5,
+              action: { _tag: "resumeAutopilot", idempotencyKey: "r2-resume-bad-comparebase" },
+            },
+            callerAuth,
+          );
+
+          // Final audit #2 (turn 6) auto-dispatched due to P0-1 compareBase: null!
+          // Return pass + goalCompleted: true + pauseTriggered: true -> pauses with pause_rule_triggered!
+          const audit2Replies = yield* takeSorted(2);
+          for (const item of audit2Replies) {
+            yield* finishAgent(item, "Final audit #2 verified against full diff");
+          }
+          const audit2Sum = yield* Queue.take(starts);
+          yield* finishAgent(
+            audit2Sum,
+            "Final audit passed with billing rule trigger\n```stage-verdict\n" +
+              JSON.stringify({
+                decision: "pass",
+                reason: "Billing change verified and ready for user sign-off.",
+                blockers: [],
+                goalCompleted: true,
+                pauseTriggered: true,
+                pauseEvidence: "Updated billing config",
+              }) +
+              "\n```",
+          );
+          const pausedAtFinalAudit = yield* waitForAutopilotStatus(
+            runA,
+            (ap) =>
+              ap?.status === "paused" &&
+              ap.pauseTriggered === true &&
+              ap.pauseReason?.includes("user sign-off") === true,
+          );
+          expect(pausedAtFinalAudit?.pauseEvidence).toBe("Updated billing config");
+
+          // P0-2 + P1-2: Attach a live subagent owned by the ORIGINAL `implA3.run.id`
+          //              AND resume -> delivery stays pending while subagent is running, then delivers cleanly
+          //              via confirmedPauseReasons once subagent finishes (NO infinite unsafe_stop_reason loop)!
+          subagentsByThread.set(implA1.threadId, [
+            { id: "sub-orig-1", runId: implA3.run.id, status: "running" },
+          ]);
+          yield* workflows.updateDiscussion(
+            {
+              runId: runA,
+              turn: 6,
+              action: { _tag: "resumeAutopilot", idempotencyKey: "r2-confirm-final-audit-pause" },
+            },
+            callerAuth,
+          );
+          subagentsByThread.set(implA1.threadId, [
+            { id: "sub-orig-1", runId: implA3.run.id, status: "completed" },
+          ]);
+          const deliveredA = yield* waitForAutopilotStatus(
+            runA,
+            (ap) => ap?.status === "delivered",
+          );
+          expect(deliveredA?.status).toBe("delivered");
+          yield* workflows.cancel(runA);
+
+          // 2. P0-3 + P1-1 + P1-5 + P1-6 + P1-7: Persist-first stop with transient interrupt failure -> cleanupPending stays true,
+          //    blocks new `root` autopilot, spares unrelated user run/delegation on same thread,
+          //    retries on `workflows.sweep` to clear cleanupPending, re-summarizes on evaluatedPauseRule mismatch without re-running replies,
+          //    and rejects cross-instance resume idempotencyKey!
+          yield* Queue.clear(starts);
+          yield* Queue.clear(interruptEventsQueue);
+          yield* Queue.clear(stoppedDelegatedQueue);
+          const { runId: runRoot1 } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: baseSha,
+              question: "Root persist-first stop test",
+              mode: "chat",
+              participants: [...twoMembers],
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+            },
+            { idempotencyKey: "r2-root-1" },
+          );
+          for (const item of yield* takeSorted(2)) {
+            yield* finishAgent(item, "Root plan ready");
+          }
+          yield* workflows.waitFor(runRoot1, (row) => row.detail === "message-1");
+          yield* workflows.updateDiscussion(
+            {
+              runId: runRoot1,
+              turn: 0,
+              action: {
+                _tag: "startAutopilot",
+                idempotencyKey: "r2-root-ap-1",
+                implementer: {
+                  member: 0,
+                  workspace: "root",
+                  runtimeMode: "full-access",
+                  inheritMemberMemory: false,
+                  followUps: 0,
+                },
+              },
+            },
+            callerAuth,
+          );
+          const sumR1 = yield* Queue.take(starts);
+          yield* finishAgent(
+            sumR1,
+            "Ready\n```plan-verdict\n" +
+              JSON.stringify({ decision: "ready", reason: "Go root.", openPoints: [] }) +
+              "\n```",
+          );
+          const rootImpl = yield* Queue.take(runStartedQueue);
+          // Pause & resume once to record a resume receipt for Autopilot 1 (`r2-cross-instance-key`).
+          yield* workflows.updateDiscussion({
+            runId: runRoot1,
+            turn: 0,
+            action: { _tag: "pauseAutopilot", reason: "Record receipt" },
+          });
+          yield* waitForAutopilotStatus(runRoot1, (ap) => ap?.status === "paused");
+          yield* workflows.updateDiscussion(
+            {
+              runId: runRoot1,
+              turn: 0,
+              action: { _tag: "resumeAutopilot", idempotencyKey: "r2-cross-instance-key" },
+            },
+            callerAuth,
+          );
+          yield* waitForAutopilotStatus(runRoot1, (ap) => ap?.status === "running");
+
+          // Add an UNRELATED active user run on the same thread -> P1-1 stop MUST NOT interrupt it!
+          const unrelatedRunId = RunId.make("run:r2:unrelated-user");
+          runsByThread.set(rootImpl.threadId, [
+            ...(runsByThread.get(rootImpl.threadId) ?? []),
+            {
+              ...rootImpl.run,
+              id: unrelatedRunId,
+              ordinal: 99,
+              userMessageId: MessageId.make("msg:unrelated-user"),
+              status: "running",
+            } as unknown as OrchestrationV2Run,
+          ]);
+
+          // Inject 1 transient interrupt failure on rootImpl.run.id -> Phase 1 still commits status="stopped" + cleanupPending=true!
+          failInterruptOnceForRunId = rootImpl.run.id;
+          const ap1Id = resolveDiscussionAutopilot(
+            (yield* workflows.get(runRoot1)).steps,
+          )!.autopilotId;
+          yield* workflows.updateDiscussion({
+            runId: runRoot1,
+            turn: 0,
+            action: { _tag: "stopAutopilot", reason: "Emergency stop with transient error" },
+          });
+          expect(resolveDiscussionAutopilot((yield* workflows.get(runRoot1)).steps)?.status).toBe(
+            "stopped",
+          );
+          const stopRawBeforeSweep = yield* kv
+            .get(`${StepServices.DISCUSSION_AUTOPILOT_STOP_KEY_PREFIX}${runRoot1}:${ap1Id}`)
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+          expect(JSON.parse(stopRawBeforeSweep!).cleanupPending).toBe(true);
+
+          // P1-5: While cleanupPending === true, starting a new `root` autopilot on the same project MUST be blocked!
+          const blockedByCleanupPending = yield* Effect.flip(
+            workflows.updateDiscussion(
+              {
+                runId: runRoot1,
+                turn: 0,
+                action: {
+                  _tag: "startAutopilot",
+                  idempotencyKey: "r2-root-ap-2",
+                  implementer: {
+                    member: 0,
+                    workspace: "root",
+                    runtimeMode: "full-access",
+                    inheritMemberMemory: false,
+                    followUps: 0,
+                  },
+                },
+              },
+              callerAuth,
+            ),
+          );
+          expect(blockedByCleanupPending.message).toContain("emergency stop cleanup");
+
+          // Run workflows.sweep -> retries scoped interrupt for rootImpl.run.id ONLY (NOT unrelatedRunId!), passes parentRunIds, clears cleanupPending!
+          yield* Queue.clear(interruptEventsQueue);
+          yield* Queue.clear(stoppedDelegatedQueue);
+          yield* workflows.sweep;
+          const retriedInterrupt = yield* Queue.take(interruptEventsQueue);
+          expect(retriedInterrupt.threadId).toBe(rootImpl.threadId);
+          expect(retriedInterrupt.runId).toBe(rootImpl.run.id);
+          const remainingInterrupts = yield* Queue.clear(interruptEventsQueue);
+          expect(Array.from(remainingInterrupts).some((ev) => ev.runId === unrelatedRunId)).toBe(
+            false,
+          );
+          const delegatedEvent = yield* Queue.take(stoppedDelegatedQueue);
+          expect(delegatedEvent.parentRunIds).toEqual([rootImpl.run.id]);
+          const stopRawAfterSweep = yield* kv
+            .get(`${StepServices.DISCUSSION_AUTOPILOT_STOP_KEY_PREFIX}${runRoot1}:${ap1Id}`)
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+          expect(JSON.parse(stopRawAfterSweep!).cleanupPending).toBe(false);
+
+          // P1-5 + P1-6 + P1-7: Start Autopilot 2 on the same discussion (`root` succeeds!) with a NEW `pauseRule`
+          // while `summary-0` has `evaluatedPauseRule: null` -> Hook 1 MUST re-run ONLY summary-0 (not member replies!),
+          // pause on the triggered rule, and reject replaying Autopilot 1's resume `idempotencyKey`!
+          yield* Queue.clear(starts);
+          yield* workflows.updateDiscussion(
+            {
+              runId: runRoot1,
+              turn: 0,
+              action: {
+                _tag: "startAutopilot",
+                idempotencyKey: "r2-root-ap-2",
+                pauseRule: "Pause before schema migration",
+                implementer: {
+                  member: 0,
+                  workspace: "root",
+                  runtimeMode: "full-access",
+                  inheritMemberMemory: false,
+                  followUps: 0,
+                },
+              },
+            },
+            callerAuth,
+          );
+          const resummarized = yield* Queue.take(starts);
+          expect(resummarized.origin.step).toBe(discussionSummaryStep(0));
+          yield* finishAgent(
+            resummarized,
+            "Triggered\n```plan-verdict\n" +
+              JSON.stringify({
+                decision: "ready",
+                reason: "Needs schema migration approval.",
+                openPoints: [],
+                pauseTriggered: true,
+                pauseEvidence: "Migration touches orders table",
+              }) +
+              "\n```",
+          );
+          const pausedAp2 = yield* waitForAutopilotStatus(
+            runRoot1,
+            (ap) => ap?.status === "paused" && ap.pauseTriggered === true,
+          );
+          expect(pausedAp2?.pauseEvidence).toBe("Migration touches orders table");
+          const crossInstanceErr = yield* Effect.flip(
+            workflows.updateDiscussion(
+              {
+                runId: runRoot1,
+                turn: 0,
+                action: { _tag: "resumeAutopilot", idempotencyKey: "r2-cross-instance-key" },
+              },
+              callerAuth,
+            ),
+          );
+          expect(crossInstanceErr.message).toContain("different Discussion Autopilot instance");
+          yield* workflows.cancel(runRoot1);
+
+          // 3. P1-3: Empty/stopped discussion turn -> startAutopilot pauses, then resumeAutopilot escapes by
+          //    dispatching the next `continue_discussion` turn instead of re-pausing forever!
+          yield* Queue.clear(starts);
+          const { runId: runEmpty } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: baseSha,
+              question: "Stopped turn escape test",
+              mode: "chat",
+              participants: [...twoMembers],
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+            },
+            { idempotencyKey: "r2-empty-turn" },
+          );
+          for (const item of yield* takeSorted(2)) {
+            yield* Deferred.succeed(turns.get(item.key)!, {
+              ending: "stopped",
+              detail: "stopped",
+              reply: "",
+            });
+          }
+          yield* workflows.waitFor(runEmpty, (row) => row.detail === "message-1");
+          yield* workflows.updateDiscussion(
+            {
+              runId: runEmpty,
+              turn: 0,
+              action: {
+                _tag: "startAutopilot",
+                idempotencyKey: "r2-empty-ap-1",
+                implementer: {
+                  member: 0,
+                  workspace: "worktree",
+                  runtimeMode: "full-access",
+                  inheritMemberMemory: false,
+                  followUps: 0,
+                },
+              },
+            },
+            callerAuth,
+          );
+          const pausedEmpty = yield* waitForAutopilotStatus(
+            runEmpty,
+            (ap) => ap?.status === "paused",
+          );
+          expect(pausedEmpty?.pauseReason).toContain("No discussion member produced");
+          yield* workflows.updateDiscussion(
+            {
+              runId: runEmpty,
+              turn: 0,
+              action: { _tag: "resumeAutopilot", idempotencyKey: "r2-empty-resume-escape" },
+            },
+            callerAuth,
+          );
+          const escapedReplies = yield* takeSorted(2);
+          expect(escapedReplies.every((item) => item.origin.step.startsWith("reply-1-"))).toBe(
+            true,
+          );
+          for (const item of escapedReplies) {
+            yield* finishAgent(item, "Recovered after stopped round");
+          }
+          yield* workflows.cancel(runEmpty);
         }).pipe(
           Effect.provide(
             Layer.mergeAll(

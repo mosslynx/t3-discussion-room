@@ -37,6 +37,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as AuthSessions from "../persistence/AuthSessions.ts";
@@ -2325,6 +2326,16 @@ it.effect(
           },
           callerAuth,
         );
+        // Pause autopilot before finishing summary-1 so we can inspect the exact snapshot stamped by
+        // discussion.ts before Hook 1 re-summarizes under the updated pauseRule on resume.
+        yield* workflows.updateDiscussion({
+          runId,
+          turn: 0,
+          action: {
+            _tag: "pauseAutopilot",
+            reason: "Inspect start-time evaluatedPauseRule snapshot",
+          },
+        });
         yield* end(
           summaryStart,
           [
@@ -2349,6 +2360,56 @@ it.effect(
             reason: "Waiting on product choice.",
             openPoints: [],
           },
+        });
+        // Resuming autopilot must detect evaluatedPauseRule (null) !== "Ask before touching billing"
+        // and re-run only summary-1 under the new pauseRule.
+        yield* workflows.updateDiscussion(
+          {
+            runId,
+            turn: 1,
+            action: {
+              _tag: "resumeAutopilot",
+              idempotencyKey: "ap-null-rule-resume-1",
+            },
+          },
+          callerAuth,
+        );
+        const reSummaryStart = yield* Queue.take(starts);
+        assert.equal(reSummaryStart.origin.step, "summary-1");
+        expect(reSummaryStart.prompt).toContain("Ask before touching billing");
+        yield* end(
+          reSummaryStart,
+          [
+            "Rule triggered.",
+            "",
+            "```plan-verdict",
+            JSON.stringify({
+              decision: "ready",
+              reason: "Billing change requires approval.",
+              openPoints: [],
+              pauseTriggered: true,
+              pauseEvidence: "Touches billing table",
+            }),
+            "```",
+          ].join("\n"),
+        );
+        const refreshedSummary = yield* Stream.concat(
+          Stream.succeed(undefined),
+          workflows.watch,
+        ).pipe(
+          Stream.mapEffect(() => workflows.get(runId)),
+          Stream.map((d) => d.steps.find((step) => step.name === "summary-1")),
+          Stream.filter(
+            (step) =>
+              step?.status === "completed" &&
+              (step.result as { readonly evaluatedPauseRule?: string | null } | null)
+                ?.evaluatedPauseRule === "Ask before touching billing",
+          ),
+          Stream.runHead,
+          Effect.map(Option.getOrNull),
+        );
+        expect(refreshedSummary?.result).toMatchObject({
+          evaluatedPauseRule: "Ask before touching billing",
         });
         yield* workflows.cancel(runId);
       }).pipe(

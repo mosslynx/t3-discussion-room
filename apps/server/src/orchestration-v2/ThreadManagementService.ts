@@ -628,6 +628,7 @@ export interface ThreadManagementServiceShape {
     readonly threadId: ThreadId;
     readonly commandId: CommandId;
     readonly reason?: string | undefined;
+    readonly parentRunIds?: ReadonlySet<RunId> | undefined;
   }) => Effect.Effect<
     void,
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
@@ -2202,11 +2203,15 @@ const make = Effect.gen(function* () {
     "ThreadManagementService.stopDelegatedTasks",
   )(function* (input) {
     const { subagents } = yield* orchestrator.getThreadRecords(input.threadId, ["subagents"]);
+    const scopedSubagents =
+      input.parentRunIds === undefined
+        ? subagents
+        : subagents.filter((task) => task.runId !== null && input.parentRunIds!.has(task.runId));
     const failures: Array<
       Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
     > = [];
     const activeChildThreadIds = new Set(
-      subagents.flatMap((task) =>
+      scopedSubagents.flatMap((task) =>
         task.origin === "app_owned" &&
         task.childThreadId !== null &&
         isOrchestrationV2WorkActive(task.status)
@@ -2215,7 +2220,7 @@ const make = Effect.gen(function* () {
       ),
     );
     const stoppedChildThreadIds = new Set<ThreadId>();
-    for (const task of subagents) {
+    for (const task of scopedSubagents) {
       if (task.origin !== "app_owned") continue;
       if (task.childThreadId === null) {
         // A task in a linked environment ends here; its follower then stops it there.
