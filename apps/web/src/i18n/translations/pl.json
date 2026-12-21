@@ -11521,6 +11521,15 @@
   "49414ffb9aed57ab": "Usuń z kolejki",
   "de5c52c3f47ff209": "Wysłane przez T3 Code",
   "ded43a280aed9f20": "Otwórz wątek",
+  "98dd70ee67990861": "Edytuj regułę",
+  "458ab15fd7fa1a2d": "Wstrzymaj",
+  "85f0584059bc66c8": "Wznów",
+  "dfe4b1bbc1cf57d8": "Zatrzymanie awaryjne",
+  "590feb09c4180665": "Zatrzymaj",
+  "ef2f7b518d8656ad": "Autopilot…",
+  "0dda11303ffd807e": "Dopasowany dowód:",
+  "42c84ab5dee814e2": "Reguła wstrzymania:",
+  "24d13d81cd9963da": "Reguła wstrzymania: Brak (działa autonomicznie do ukończenia)",
   "ff18557e12c5dcb5": "Could not remove implementation from discussion",
   "2f7a2baa2beaa012": "Nie udało się anulować przeglądu etapu",
   "e728aa788b5e2a1d": "Nie udało się ponownie włączyć automatycznego przeglądu etapu",
@@ -15112,6 +15121,7 @@
   "9c45142470d6c22f": "Przekazanie etapu zakończone.",
   "edf7bacada3dd400": "Nie udało się odczytać prawidłowego strukturalnego werdyktu z podsumowania rundy. Przejrzyj podsumowanie powyżej i zdecyduj ręcznie.",
   "ada8a0ab6654e971": "Recenzenci wskazali kompromisy lub rozbieżności wymagające Twojej decyzji przed kontynuacją.",
+  "a4dd4340184f3939": "Wstrzymano, ponieważ dopasowano Twoją niestandardową regułę wstrzymania. Przejrzyj szczegóły i wznów, gdy będziesz gotowy.",
   "71fdc71b0c6023ba": "Recenzenci nie znaleźli blokerów, ale implementacja zgłosiła częściowy postęp. Sprawdź pozostałe punkty przed akceptacją.",
   "0056282d71c11eda": "Implementacja zgłosiła blokadę i wymaga Twojej decyzji, aby kontynuować.",
   "490018036199aa8c": "Osiągnięto limit automatycznych poprawek, a blokery nadal pozostają otwarte. Przejrzyj powyższe blokery, aby kontynuować ręcznie.",
@@ -25880,6 +25890,28 @@
   "b355615798399629": "Przejrzyj migawkę ponownie",
   "53219dc15e8ba803": "Historia na żądanie",
   "6dcf64cdcf049fb9": "Wysłano podstawowy kontekst z widoczną historią do nadrobienia załączoną jako discussion-history.md.",
+  "fa352906c2aa9a04": ["Runda ", ["count"]],
+  "79e310ef78a22f1d": "Dyskusja",
+  "57e4f86b259daf01": "Autopilot · Dyskusja",
+  "f8edc1f7c5a44718": "Dyskusja i uzgadnianie planu przed automatycznym uruchomieniem implementacji.",
+  "3586e97bcd30462c": ["Etap ", ["stage"], " · Popr. ", ["revision"]],
+  "bfe85adc7e9e845b": ["Etap ", ["stage"]],
+  "c5a0756031c4b3a1": "Implementacja",
+  "039fa4fd8162bd28": "Autopilot · Implementacja",
+  "2db9cbd7db4eb3fb": "Autonomiczna implementacja, przegląd i przechodzenie do kolejnych etapów.",
+  "3a6608513b517908": "Autopilot · Oczekuje na Ciebie",
+  "f1b19b1aff358b0b": "Aby autopilot mógł kontynuować, wymagane jest zatwierdzenie lub Twoja odpowiedź.",
+  "f453c5c09e5cfa24": "Oczekiwanie",
+  "e9fba13156b12e19": "Autopilot jest wstrzymany. Wznów, aby kontynuować, lub zatrzymaj, aby zakończyć to uruchomienie.",
+  "9017992e3aed6fde": "Autopilot · Wstrzymany",
+  "1252b5afb39bae93": "Dopasowano regułę",
+  "111799a1a048b6ab": "Wstrzymany",
+  "71a476e54b5eb7d4": "Autopilot · Dostarczono",
+  "d1f6bb5f81d36b64": "Końcowy niezależny audyt zakończył się pomyślnie i autopilot ukończył dostarczenie.",
+  "2513cfb128bd7b4d": "Dostarczono",
+  "d31e109dcd660868": "Autopilot · Zatrzymany",
+  "8b4e6c416f6c1800": "Autopilot został zatrzymany. Rozpocznij nowe uruchomienie, gdy będziesz gotowy.",
+  "7eeb68990e9b9f86": "Zatrzymany",
   "50a6b63656458dae": "Swobodna",
   "b73b5c977e149972": "Podsumowywanie…",
   "844f581f32518746": ["Odpowiedź dla ", ["name"]],
@@ -25887,6 +25919,7 @@
   "5aaa678c8c0c2f54": "Znajdź w dyskusji",
   "7cc4885632947fc7": "Send revisions…",
   "1f40ad90cffb6de6": "Implement…",
+  "98b11dc71ab3f01f": "Edytuj regułę autopilota…",
   "77dbdb1f4b8a0e94": ["Usuń ", ["model"]],
   "6b88c296860e05ef": "Kto ma odpowiedzieć?",
   "66b4fe0871164f62": "Runda 1 · Niezależne odpowiedzi",
@@ -26044,6 +26077,14 @@
   "d11dc7784f4816af": "Układ wizualny, przypadki brzegowe, regresje…",
   "9888dd2741a03e2c": "Rundy uzupełniające dyskusji",
   "031d07b90f5bd2c9": [["count"], " rundy"],
+  "1514525565752a07": "Opcjonalnie: pozostaw puste, aby działać autonomicznie do ukończenia",
+  "b4bcc1eeec448662": "Zapisz i wznów",
+  "49565e102b8eb176": "Zaktualizuj regułę",
+  "ae366c03031024fe": "Uruchom autopilota",
+  "745a66996cc6ecff": "Edytuj regułę wstrzymania autopilota",
+  "42c9453d35bd2fd0": "Uruchom autopilota dyskusji",
+  "b331dddbb2563edb": "Zaktualizuj, kiedy autopilot ma się wstrzymać i poprosić o Twoje potwierdzenie.",
+  "f57f880ef0bb34bd": "Pozwól tej dyskusji autonomicznie uzgodnić plan, wdrożyć, sprawdzić, poprawić i dostarczyć wynik.",
   "503b24451e9b6bb7": "Maks. automatycznych poprawek",
   "6233baebde2e2902": [["count"], " razy"],
   "b390eb092140c92b": "Describe the revisions to send…",
@@ -26059,9 +26100,27 @@
   "c1eb18fae4987e6f": "The selected implementation thread is no longer active. Switch to New thread to dispatch.",
   "f4f7d1a8c1283e64": "This thread is running now. Your message will queue behind the current turn.",
   "89dc31c495d17f9a": "Implementer",
+  "bd372b7823fded96": "Bieżący obszar roboczy wymaga czystych commitów między etapami. Do nieprzerwanych uruchomień autopilota zalecany jest nowy worktree.",
+  "5ca9ab2f3929aacd": "W trybie nadzorowanym zatwierdzenia narzędzi wstrzymają autopilota i zaczekają na Ciebie.",
   "12b27bbe45e15858": "New worktree",
   "0fc9e475ddec7595": "Current workspace",
   "8cea88ae57499fb4": "Only available when implementing with a discussion member.",
+  "6ec98d4811cd0b00": [
+    "Przenosi publiczny kontekst dyskusji członka ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ", gdy tylko odpowie (z wyłączeniem czatów prywatnych)."
+  ],
+  "b5bfa541f5357887": [
+    "Przenosi publiczny kontekst dyskusji członka ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " do wątku z możliwością zapisu (z wyłączeniem czatów prywatnych)."
+  ],
   "db04bf1d5138c4c7": [
     {
       "i": 1,
@@ -26108,6 +26167,9 @@
   "ba0d9d1527487b9c": "Zakres przeglądu (opcjonalnie)",
   "12d913b23c3073e8": "Rundy uzupełniające dyskusji",
   "f561b65c0a07d61e": "Jedna runda",
+  "15981ae6ef5ed1e5": "Wstrzymaj i zapytaj mnie, gdy…",
+  "790a2d46570f6d11": "Pozostaw puste, aby przejść w pełni przez planowanie, implementację, przegląd i końcowy audyt.",
+  "cce309ec4b310808": "Zaktualizuj regułę",
   "20ea6ba8f17b44f7": "Maks. automatycznych poprawek",
   "fd8bf2bc96707c7c": "Bieżący obszar roboczy wymaga czystego commita przed automatycznym przeglądem. Niezatwierdzone zmiany lokalne przełączą na przegląd ręczny.",
   "87d0b7005cf0bc62": "Brief",
@@ -26144,6 +26206,11 @@
   "bed0c08e25559094": "Could not inherit member discussion memory. Public rounds remain readable via t3_discussion_read.",
   "0049adee1bf3f250": "Could not send follow-up to implementation thread.",
   "fa9222b02b17836f": "Follow-up sent, but could not update discussion link",
+  "8b202025a27678e1": "Nie udało się uruchomić autopilota.",
+  "ac5b1f55da5c31a0": "Nie udało się wstrzymać autopilota",
+  "c1738bffbc920f67": "Nie udało się wznowić autopilota",
+  "1d1c6d9202c5c0d5": "Nie udało się zatrzymać autopilota",
+  "681c956c44ab2caf": "Nie udało się zaktualizować reguły wstrzymania.",
   "a27568d6bdc63be2": "Question only",
   "36d74c277e0d004a": [["_gt_1"], " replies shared publicly"],
   "8629d87e66a1d01f": [["_gt_1"], " replies"],
@@ -26214,7 +26281,12 @@
       }
     ]
   ],
+  "d27e03fdea4f9a98": "Autopilot · Końcowy audyt",
+  "0687cd249386a317": "Autopilot · Przegląd etapu",
+  "8f053723940c3163": "Autopilot · Planowanie",
+  "5ffb2bf73fb3af3d": "Końcowy audyt",
   "5037e32116333c3e": "Przegląd etapu",
+  "40afb47e0dbc94b2": "Autopilot",
   "cdeb93b381fbf6eb": "Zakres przeglądu:",
   "496f4b9a48eba645": "Ukończono",
   "67893820e0d44133": "Weryfikacja",
@@ -26309,7 +26381,37 @@
       }
     ]
   ],
+  "020705f27fea0c97": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " etap"],
+        "few": [["count"], " etapy"],
+        "many": [["count"], " etapów"],
+        "other": [["count"], " etapu"]
+      }
+    ]
+  ],
+  "6a62ae024eef4e61": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " poprawka"],
+        "few": [["count"], " poprawki"],
+        "many": [["count"], " poprawek"],
+        "other": [["count"], " poprawki"]
+      }
+    ]
+  ],
   "72ee914c9f4daed0": "Dyskusja wielu agentów",
+  "58b8167017271424": "Edytuj regułę autopilota…",
+  "65b09bf61448db6f": "Autopilot dyskusji…",
+  "59ffb38c9078578e": "Wstrzymaj autopilota dyskusji",
+  "b5a83aae356b1df8": "Wznów autopilota dyskusji",
+  "6eb858079db12ecd": "Awaryjnie zatrzymaj autopilota dyskusji",
+  "58afa3ddf8356b0b": "Zatrzymaj autopilota dyskusji",
   "92709f8a21abd173": ["Usunąć dyskusję „", ["title"], "”?"],
   "93aab65f0545b4ae": "To trwale usunie tę dyskusję i jej zapis.",
   "de38e4afae7c1145": "Nie udało się usunąć dyskusji",

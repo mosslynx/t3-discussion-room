@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { part, plural, T, useGT } from "gt-react";
 import {
+  BotIcon,
   CheckIcon,
   ChevronDownIcon,
   LockKeyholeIcon,
@@ -384,6 +385,8 @@ export function DiscussionModeBar({
   onAutoSummarizeChange,
   onIncludeHistoryChange,
   onToggleShareOnly,
+  showAutopilotAction = false,
+  onOpenAutopilot,
 }: {
   readonly audience: Audience;
   readonly members: Members;
@@ -403,6 +406,8 @@ export function DiscussionModeBar({
   readonly onAutoSummarizeChange: (value: boolean) => void;
   readonly onIncludeHistoryChange: (value: boolean) => void;
   readonly onToggleShareOnly: () => void;
+  readonly showAutopilotAction?: boolean | undefined;
+  readonly onOpenAutopilot?: (() => void) | undefined;
 }) {
   const gt = useGT();
   const [followUpOpen, setFollowUpOpen] = useState(false);
@@ -667,6 +672,13 @@ export function DiscussionModeBar({
           onClick={onToggleShareOnly}
         >
           <T>Share only</T>
+        </Button>
+      ) : null}
+
+      {showAutopilotAction && onOpenAutopilot ? (
+        <Button size="xs" variant="ghost-muted" disabled={disabled} onClick={onOpenAutopilot}>
+          <BotIcon aria-hidden />
+          <T>Autopilot…</T>
         </Button>
       ) : null}
 

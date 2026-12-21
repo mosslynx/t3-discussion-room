@@ -10609,6 +10609,15 @@
   "49414ffb9aed57ab": "Aus der Warteschlange entfernen",
   "de5c52c3f47ff209": "Von T3 Code gesendet",
   "ded43a280aed9f20": "Thread öffnen",
+  "98dd70ee67990861": "Regel bearbeiten",
+  "458ab15fd7fa1a2d": "Pausieren",
+  "85f0584059bc66c8": "Fortsetzen",
+  "dfe4b1bbc1cf57d8": "Not-Aus",
+  "590feb09c4180665": "Stoppen",
+  "ef2f7b518d8656ad": "Autopilot…",
+  "0dda11303ffd807e": "Übereinstimmender Nachweis:",
+  "42c84ab5dee814e2": "Pausenregel:",
+  "24d13d81cd9963da": "Pausenregel: Keine (läuft autonom bis zum Abschluss)",
   "ff18557e12c5dcb5": "Could not remove implementation from discussion",
   "2f7a2baa2beaa012": "Phasenprüfung konnte nicht abgebrochen werden",
   "e728aa788b5e2a1d": "Automatische Phasenprüfung konnte nicht erneut aktiviert werden",
@@ -14099,6 +14108,7 @@
   "9c45142470d6c22f": "Phasenübergabe beendet.",
   "edf7bacada3dd400": "Aus der Rundenzusammenfassung konnte kein gültiges strukturiertes Urteil gelesen werden. Prüfe die Zusammenfassung oben und entscheide manuell.",
   "ada8a0ab6654e971": "Die Prüfenden haben Abwägungen oder Meinungsverschiedenheiten markiert, die deine Entscheidung erfordern.",
+  "a4dd4340184f3939": "Pausiert, da deine benutzerdefinierte Pausenregel zutraf. Prüfe die Details und setze fort, sobald du bereit bist.",
   "71fdc71b0c6023ba": "Die Prüfenden fanden keine Blocker, aber die Implementierung meldete nur teilweisen Fortschritt. Prüfe die offenen Punkte vor der Annahme.",
   "0056282d71c11eda": "Die Implementierung meldete eine Blockade und benötigt deine Rückmeldung, um fortzufahren.",
   "490018036199aa8c": "Das Limit für automatische Überarbeitungen wurde erreicht, es bestehen jedoch noch Blocker. Prüfe die Blocker oben und fahre manuell fort.",
@@ -24276,6 +24286,28 @@
   "b355615798399629": "Snapshot erneut prüfen",
   "53219dc15e8ba803": "Verlauf bei Bedarf",
   "6dcf64cdcf049fb9": "Kernkontext mit dem sichtbaren Nachholverlauf als discussion-history.md angehängt gesendet.",
+  "fa352906c2aa9a04": ["Runde ", ["count"]],
+  "79e310ef78a22f1d": "Diskutiert",
+  "57e4f86b259daf01": "Autopilot · Diskutiert",
+  "f8edc1f7c5a44718": "Diskutiert und einigt sich auf einen Plan, bevor die Implementierung automatisch gestartet wird.",
+  "3586e97bcd30462c": ["Phase ", ["stage"], " · Rev. ", ["revision"]],
+  "bfe85adc7e9e845b": ["Phase ", ["stage"]],
+  "c5a0756031c4b3a1": "Implementiert",
+  "039fa4fd8162bd28": "Autopilot · Implementiert",
+  "2db9cbd7db4eb3fb": "Implementiert, prüft und geht Phasen autonom weiter.",
+  "3a6608513b517908": "Autopilot · Wartet auf dich",
+  "f1b19b1aff358b0b": "Eine Genehmigung oder Antwort ist erforderlich, bevor der Autopilot fortfahren kann.",
+  "f453c5c09e5cfa24": "Wartend",
+  "e9fba13156b12e19": "Autopilot ist pausiert. Setze fort, um weiterzumachen, oder stoppe diesen Lauf.",
+  "9017992e3aed6fde": "Autopilot · Pausiert",
+  "1252b5afb39bae93": "Regel ausgelöst",
+  "111799a1a048b6ab": "Pausiert",
+  "71a476e54b5eb7d4": "Autopilot · Geliefert",
+  "d1f6bb5f81d36b64": "Die abschließende unabhängige Prüfung war erfolgreich und der Autopilot hat die Lieferung abgeschlossen.",
+  "2513cfb128bd7b4d": "Geliefert",
+  "d31e109dcd660868": "Autopilot · Gestoppt",
+  "8b4e6c416f6c1800": "Autopilot wurde gestoppt. Starte einen neuen Lauf, wenn du bereit bist.",
+  "7eeb68990e9b9f86": "Gestoppt",
   "50a6b63656458dae": "Frei",
   "b73b5c977e149972": "Wird zusammengefasst…",
   "844f581f32518746": ["Antwort an ", ["name"]],
@@ -24283,6 +24315,7 @@
   "5aaa678c8c0c2f54": "In der Diskussion suchen",
   "7cc4885632947fc7": "Send revisions…",
   "1f40ad90cffb6de6": "Implement…",
+  "98b11dc71ab3f01f": "Autopilot-Regel bearbeiten…",
   "77dbdb1f4b8a0e94": [["model"], " entfernen"],
   "6b88c296860e05ef": "Wer soll antworten?",
   "66b4fe0871164f62": "Runde 1 · Unabhängige Antworten",
@@ -24440,6 +24473,14 @@
   "d11dc7784f4816af": "Visuelles Layout, Grenzfälle, Regressionen…",
   "9888dd2741a03e2c": "Diskussions-Nachfragen",
   "031d07b90f5bd2c9": [["count"], " Runden"],
+  "1514525565752a07": "Optional: Leer lassen, um autonom bis zum Abschluss zu laufen",
+  "b4bcc1eeec448662": "Speichern & fortsetzen",
+  "49565e102b8eb176": "Regel aktualisieren",
+  "ae366c03031024fe": "Autopilot starten",
+  "745a66996cc6ecff": "Autopilot-Pausenregel bearbeiten",
+  "42c9453d35bd2fd0": "Diskussions-Autopilot starten",
+  "b331dddbb2563edb": "Lege fest, wann der Autopilot pausieren und um deine Bestätigung bitten soll.",
+  "f57f880ef0bb34bd": "Lass diese Diskussion autonom einen Plan ausarbeiten, implementieren, prüfen, überarbeiten und liefern.",
   "503b24451e9b6bb7": "Max. automatische Überarbeitungen",
   "6233baebde2e2902": [["count"], " Mal"],
   "b390eb092140c92b": "Describe the revisions to send…",
@@ -24455,9 +24496,27 @@
   "c1eb18fae4987e6f": "The selected implementation thread is no longer active. Switch to New thread to dispatch.",
   "f4f7d1a8c1283e64": "This thread is running now. Your message will queue behind the current turn.",
   "89dc31c495d17f9a": "Implementer",
+  "bd372b7823fded96": "Der aktuelle Arbeitsbereich erfordert saubere Commits zwischen Phasen. Nutze für unterbrechungsfreie Autopilot-Läufe bevorzugt einen neuen Worktree.",
+  "5ca9ab2f3929aacd": "Im Modus „Beaufsichtigt“ pausieren Tool-Genehmigungen den Autopiloten und warten auf dich.",
   "12b27bbe45e15858": "New worktree",
   "0fc9e475ddec7595": "Current workspace",
   "8cea88ae57499fb4": "Only available when implementing with a discussion member.",
+  "6ec98d4811cd0b00": [
+    "Übernimmt den öffentlichen Diskussionskontext von ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ", sobald eine Antwort vorliegt (private Chats ausgeschlossen)."
+  ],
+  "b5bfa541f5357887": [
+    "Übernimmt den öffentlichen Diskussionskontext von ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " in einen beschreibbaren Thread (private Chats ausgeschlossen)."
+  ],
   "db04bf1d5138c4c7": [
     {
       "i": 1,
@@ -24504,6 +24563,9 @@
   "ba0d9d1527487b9c": "Prüfschwerpunkt (optional)",
   "12d913b23c3073e8": "Diskussions-Nachfragen",
   "f561b65c0a07d61e": "Einzelrunde",
+  "15981ae6ef5ed1e5": "Pausieren und mich fragen, wenn…",
+  "790a2d46570f6d11": "Leer lassen, um Planung, Implementierung, Prüfung und Abschlussaudit vollständig durchlaufen zu lassen.",
+  "cce309ec4b310808": "Regel aktualisieren",
   "20ea6ba8f17b44f7": "Max. automatische Überarbeitungen",
   "fd8bf2bc96707c7c": "Der aktuelle Arbeitsbereich erfordert einen sauberen Commit für die Auto-Prüfung. Nicht committete lokale Änderungen fallen auf die manuelle Prüfung zurück.",
   "87d0b7005cf0bc62": "Brief",
@@ -24540,6 +24602,11 @@
   "bed0c08e25559094": "Could not inherit member discussion memory. Public rounds remain readable via t3_discussion_read.",
   "0049adee1bf3f250": "Could not send follow-up to implementation thread.",
   "fa9222b02b17836f": "Follow-up sent, but could not update discussion link",
+  "8b202025a27678e1": "Autopilot konnte nicht gestartet werden.",
+  "ac5b1f55da5c31a0": "Autopilot konnte nicht pausiert werden",
+  "c1738bffbc920f67": "Autopilot konnte nicht fortgesetzt werden",
+  "1d1c6d9202c5c0d5": "Autopilot konnte nicht gestoppt werden",
+  "681c956c44ab2caf": "Pausenregel konnte nicht aktualisiert werden.",
   "a27568d6bdc63be2": "Question only",
   "36d74c277e0d004a": [["_gt_1"], " replies shared publicly"],
   "8629d87e66a1d01f": [["_gt_1"], " replies"],
@@ -24602,7 +24669,12 @@
       }
     ]
   ],
+  "d27e03fdea4f9a98": "Autopilot · Abschlussaudit",
+  "0687cd249386a317": "Autopilot · Phasenprüfung",
+  "8f053723940c3163": "Autopilot · Planung",
+  "5ffb2bf73fb3af3d": "Abschlussaudit",
   "5037e32116333c3e": "Phasenprüfung",
+  "40afb47e0dbc94b2": "Autopilot",
   "cdeb93b381fbf6eb": "Prüfschwerpunkt:",
   "496f4b9a48eba645": "Abgeschlossen",
   "67893820e0d44133": "Überprüfung",
@@ -24693,7 +24765,33 @@
       }
     ]
   ],
+  "020705f27fea0c97": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " Phase"],
+        "other": [["count"], " Phasen"]
+      }
+    ]
+  ],
+  "6a62ae024eef4e61": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " Revision"],
+        "other": [["count"], " Revisionen"]
+      }
+    ]
+  ],
   "72ee914c9f4daed0": "Diskussion mit mehreren Agenten",
+  "58b8167017271424": "Autopilot-Regel bearbeiten…",
+  "65b09bf61448db6f": "Diskussions-Autopilot…",
+  "59ffb38c9078578e": "Diskussions-Autopilot pausieren",
+  "b5a83aae356b1df8": "Diskussions-Autopilot fortsetzen",
+  "6eb858079db12ecd": "Not-Aus für Diskussions-Autopilot",
+  "58afa3ddf8356b0b": "Diskussions-Autopilot stoppen",
   "92709f8a21abd173": ["Diskussion „", ["title"], "“ löschen?"],
   "93aab65f0545b4ae": "Dadurch werden diese Diskussion und ihr Verlauf dauerhaft gelöscht.",
   "de38e4afae7c1145": "Diskussion konnte nicht gelöscht werden",

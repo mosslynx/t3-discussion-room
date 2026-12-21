@@ -1,0 +1,832 @@
+import {
+  canUseDiscussionSwarmToggle,
+  resolveDiscussionMemberMemoryEligibility,
+} from "@t3tools/client-runtime/discussion";
+import {
+  DISCUSSION_AUTOPILOT_MAX_PAUSE_RULE_CHARS,
+  DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
+  DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS,
+  clampManagedRuntimeMode,
+  type DiscussionAutopilotImplementerConfig,
+  type DiscussionAutopilotRecord,
+  type DiscussionInput,
+  type DiscussionStageReviewFollowUps,
+  type EnvironmentId,
+  type ModelSelection,
+  type ProviderInstanceId,
+  type RuntimeMode,
+  type WorkflowStep,
+} from "@t3tools/contracts";
+import { createModelSelection } from "@t3tools/shared/model";
+import { T, useGT, useMessages, Var } from "gt-react";
+import {
+  AlertTriangleIcon,
+  BotIcon,
+  ChevronDownIcon,
+  FolderIcon,
+  GitBranchIcon,
+  InfoIcon,
+  UsersIcon,
+} from "lucide-react";
+import { useState } from "react";
+
+import { cn, randomUUID } from "../../lib/utils";
+import type { AppModelOption } from "../../modelSelection";
+import { isProviderInstancePickerReady, type ProviderInstanceEntry } from "../../providerInstances";
+import { useEnvironment } from "../../state/environments";
+import { useManagedPolicy } from "../../state/managedPolicy";
+import {
+  runtimeModeLimitsTarget,
+  useProviderRuntimeModeLimits,
+} from "../../state/runtimeModeLimits";
+import { getAntigravitySendBlockReason } from "../ChatView.logic";
+import { Badge } from "../ui/badge";
+import { Button } from "../ui/button";
+import { Checkbox } from "../ui/checkbox";
+import {
+  Dialog,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "../ui/dialog";
+import { PopoverTrigger } from "../ui/popover";
+import { Textarea } from "../ui/textarea";
+import { ComposerEffortColumn, ComposerModelTraitsFooter } from "./ComposerModelEffort";
+import { getComposerPromptInjectionState, getComposerProviderState } from "./composerProviderState";
+import {
+  resumeDiscussionAutopilot,
+  startDiscussionAutopilot,
+  updateDiscussionAutopilotRule,
+} from "./discussionLoopState";
+import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
+import { ProviderModelPicker } from "./ProviderModelPicker";
+import {
+  draftSupportedRuntimeModes,
+  resolveCompatibleRuntimeMode,
+  resolveRuntimeModeOption,
+  resolveRuntimeModeOptions,
+  runtimeModeDenial,
+} from "./runtimeModeConfig";
+import type { TraitsSelectionInput } from "./TraitsPicker";
+
+export interface DiscussionAutopilotDialogProps {
+  readonly environmentId: EnvironmentId;
+  readonly gitCwd: string | null;
+  readonly runId: string;
+  readonly discussionInput: DiscussionInput;
+  readonly steps: ReadonlyArray<WorkflowStep>;
+  readonly members: DiscussionInput["participants"];
+  readonly activeMemberIndices: ReadonlyArray<number>;
+  readonly selections: ReadonlyArray<ModelSelection>;
+  readonly providers: ReadonlyArray<ProviderInstanceEntry>;
+  readonly visibleProviders: ReadonlyArray<ProviderInstanceEntry>;
+  readonly options: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>;
+  readonly pickerOptions: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>;
+  readonly autopilotRecord: DiscussionAutopilotRecord | null;
+  readonly initialRuntimeMode: RuntimeMode;
+  readonly onOpenProviderSetup?: ((instanceId: ProviderInstanceId) => void) | undefined;
+  readonly onUpdated?: (() => void) | undefined;
+  readonly onClose: () => void;
+}
+
+function modelDisplayName(
+  selection: ModelSelection,
+  providers: ReadonlyArray<ProviderInstanceEntry>,
+  options: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>,
+): string {
+  const provider = providers.find((item) => item.instanceId === selection.instanceId);
+  return (
+    options.get(selection.instanceId)?.find((option) => option.slug === selection.model)?.name ??
+    provider?.models.find((option) => option.slug === selection.model)?.name ??
+    provider?.snapshot.models.find((option) => option.slug === selection.model)?.name ??
+    selection.model
+  );
+}
+
+export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps) {
+  const gt = useGT();
+  const m = useMessages();
+  const environment = useEnvironment(props.environmentId);
+  const managedPolicy = useManagedPolicy(props.environmentId);
+  const existing = props.autopilotRecord;
+  const isEditingLiveRule =
+    existing !== null &&
+    (existing.status === "running" ||
+      existing.status === "waiting_on_user" ||
+      existing.status === "paused");
+
+  const readyProviders = props.providers.filter(isProviderInstancePickerReady);
+  const firstReadyProvider = readyProviders[0] ?? null;
+  const fallbackModelForProvider = (provider: ProviderInstanceEntry): string =>
+    props.options.get(provider.instanceId)?.find((item) => !item.isUnavailable)?.slug ??
+    provider.models[0]?.slug ??
+    "";
+
+  const initialMemberIndex = (() => {
+    const previousMember = existing?.implementer.member;
+    if (
+      previousMember !== undefined &&
+      props.activeMemberIndices.includes(previousMember) &&
+      props.members[previousMember] !== undefined
+    ) {
+      return previousMember;
+    }
+    if (existing?.implementer.modelSelection && existing.implementer.member === undefined) {
+      return null;
+    }
+    const readyMember = props.activeMemberIndices.find((index) => {
+      const selection = props.selections[index];
+      const member = props.members[index];
+      const instanceId = selection?.instanceId ?? member?.instanceId;
+      return instanceId !== undefined && readyProviders.some((p) => p.instanceId === instanceId);
+    });
+    if (readyMember !== undefined) return readyMember;
+    return props.activeMemberIndices[0] ?? null;
+  })();
+
+  const [selectedMemberIndex, setSelectedMemberIndex] = useState<number | null>(initialMemberIndex);
+  const [customSelection, setCustomSelection] = useState<ModelSelection | null>(() => {
+    if (initialMemberIndex !== null) return null;
+    if (existing?.implementer.modelSelection) return existing.implementer.modelSelection;
+    if (!firstReadyProvider) return null;
+    const slug = fallbackModelForProvider(firstReadyProvider);
+    return slug ? { instanceId: firstReadyProvider.instanceId, model: slug } : null;
+  });
+  const [otherModelPickerOpen, setOtherModelPickerOpen] = useState(false);
+  const [workspace, setWorkspace] = useState<"worktree" | "root">(
+    existing?.implementer.workspace ?? "worktree",
+  );
+  const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>(
+    existing?.implementer.runtimeMode ?? props.initialRuntimeMode,
+  );
+  const [inheritMemberMemoryOverride, setInheritMemberMemoryOverride] = useState<boolean | null>(
+    existing ? existing.implementer.inheritMemberMemory : null,
+  );
+  const [followUps, setFollowUps] = useState<DiscussionStageReviewFollowUps>(
+    existing?.implementer.followUps ?? DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
+  );
+  const [useSwarm, setUseSwarm] = useState(existing?.implementer.useSwarm === true);
+  const [pauseRule, setPauseRule] = useState(existing?.pauseRule ?? "");
+  const [pendingIdempotencyKey, setPendingIdempotencyKey] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const invalidateIdempotencyKey = () => {
+    if (pendingIdempotencyKey !== null) setPendingIdempotencyKey(null);
+  };
+
+  const memberSelection =
+    selectedMemberIndex !== null
+      ? (props.selections[selectedMemberIndex] ??
+        (props.members[selectedMemberIndex]
+          ? {
+              instanceId: props.members[selectedMemberIndex]!.instanceId,
+              model: props.members[selectedMemberIndex]!.model,
+              ...(props.members[selectedMemberIndex]!.options
+                ? { options: props.members[selectedMemberIndex]!.options }
+                : {}),
+            }
+          : null))
+      : null;
+  const activeSelection = selectedMemberIndex !== null ? memberSelection : customSelection;
+  const activeProvider = activeSelection
+    ? (props.providers.find((item) => item.instanceId === activeSelection.instanceId) ?? null)
+    : null;
+  const activeDriverKind = activeProvider?.driverKind ?? null;
+  const showSwarmToggle = canUseDiscussionSwarmToggle(activeDriverKind, "new");
+  const effectiveUseSwarm = showSwarmToggle && useSwarm;
+  const supportsDiscussionMemberFork =
+    environment?.serverConfig?.environment.capabilities.discussionMemberFork === true;
+
+  const memberMemoryEligibility = supportsDiscussionMemberFork
+    ? resolveDiscussionMemberMemoryEligibility(props.discussionInput, props.steps)
+    : null;
+  const selectedMember =
+    selectedMemberIndex !== null ? props.members[selectedMemberIndex] : undefined;
+  const selectedMemberEligibility =
+    selectedMemberIndex !== null
+      ? (memberMemoryEligibility?.get(selectedMemberIndex) ?? null)
+      : null;
+  const canInheritSelectedMemberMemory =
+    supportsDiscussionMemberFork && selectedMember !== undefined;
+  const effectiveInheritMemberMemory = canInheritSelectedMemberMemory
+    ? (inheritMemberMemoryOverride ?? true)
+    : false;
+
+  const runtimeModeLimits = useProviderRuntimeModeLimits(
+    runtimeModeLimitsTarget(props.environmentId, activeProvider?.instanceId, props.gitCwd),
+  );
+  const { modes: supportedRuntimeModes, mode: providerCompatibleMode } =
+    resolveCompatibleRuntimeMode(
+      runtimeMode,
+      draftSupportedRuntimeModes(
+        activeProvider?.snapshot.supportedRuntimeModes,
+        activeSelection ? [activeSelection] : null,
+        props.providers.map((item) => item.snapshot),
+      ),
+    );
+  const resolvedRuntimeMode =
+    clampManagedRuntimeMode(managedPolicy, providerCompatibleMode, supportedRuntimeModes) ??
+    providerCompatibleMode;
+  const runtimeModeOptions = resolveRuntimeModeOptions(
+    supportedRuntimeModes,
+    managedPolicy,
+    m,
+    runtimeModeLimits,
+  );
+  const activeRuntimeDenial = runtimeModeDenial(managedPolicy, resolvedRuntimeMode, m);
+
+  const pickerAnchorProvider =
+    (selectedMemberIndex === null && activeProvider ? activeProvider : null) ??
+    firstReadyProvider ??
+    props.visibleProviders[0] ??
+    null;
+  const customTraits: TraitsSelectionInput | null =
+    selectedMemberIndex === null && customSelection && activeProvider
+      ? {
+          provider: activeProvider.driverKind,
+          instanceId: activeProvider.instanceId,
+          models: activeProvider.snapshot.models,
+          model: customSelection.model,
+          modelOptions: customSelection.options,
+          allowPromptInjectedEffort: false,
+          onModelOptionsChange: (nextOptions) => {
+            invalidateIdempotencyKey();
+            setCustomSelection({
+              instanceId: customSelection.instanceId,
+              model: customSelection.model,
+              ...(nextOptions && nextOptions.length > 0 ? { options: nextOptions } : {}),
+            });
+          },
+        }
+      : null;
+
+  const handleSelectMember = (memberIndex: number) => {
+    if (selectedMemberIndex !== memberIndex) {
+      setSelectedMemberIndex(memberIndex);
+      invalidateIdempotencyKey();
+    }
+    setError(null);
+    const member = props.members[memberIndex];
+    const provider = member
+      ? props.providers.find((item) => item.instanceId === member.instanceId)
+      : undefined;
+    if (!canUseDiscussionSwarmToggle(provider?.driverKind, "new")) {
+      setUseSwarm(false);
+    }
+  };
+
+  const handleSelectCustomModel = (instanceId: ProviderInstanceId, model: string) => {
+    setSelectedMemberIndex(null);
+    invalidateIdempotencyKey();
+    setCustomSelection((previous) =>
+      previous && previous.instanceId === instanceId && previous.model === model
+        ? previous
+        : { instanceId, model },
+    );
+    setError(null);
+    const provider = props.providers.find((item) => item.instanceId === instanceId);
+    if (!canUseDiscussionSwarmToggle(provider?.driverKind, "new")) {
+      setUseSwarm(false);
+    }
+  };
+
+  const handleUpdateRule = async (andResume: boolean) => {
+    if (submitting) return;
+    setSubmitting(true);
+    setError(null);
+    const trimmed = pauseRule.trim();
+    const outcome = andResume
+      ? await resumeDiscussionAutopilot({
+          environmentId: props.environmentId,
+          runId: props.runId,
+          pauseRule: trimmed ? trimmed : null,
+          onUpdated: props.onUpdated,
+          reportToast: false,
+        })
+      : await updateDiscussionAutopilotRule({
+          environmentId: props.environmentId,
+          runId: props.runId,
+          pauseRule: trimmed ? trimmed : null,
+          onUpdated: props.onUpdated,
+        });
+    setSubmitting(false);
+    if (!outcome.ok) {
+      if (!outcome.cancelled && outcome.error) setError(outcome.error);
+      return;
+    }
+    props.onClose();
+  };
+
+  const handleStart = async () => {
+    if (submitting) return;
+    if (!activeSelection || !activeProvider || !isProviderInstancePickerReady(activeProvider)) {
+      setError(gt`Choose an available model to implement with.`);
+      return;
+    }
+    const antigravityBlock = getAntigravitySendBlockReason(
+      activeProvider.snapshot,
+      activeSelection.model,
+      m,
+    );
+    if (antigravityBlock) {
+      setError(antigravityBlock);
+      return;
+    }
+    if (activeRuntimeDenial) {
+      setError(activeRuntimeDenial);
+      return;
+    }
+    const providerState = getComposerProviderState({
+      provider: activeProvider.driverKind,
+      model: activeSelection.model,
+      models: activeProvider.models,
+      modelOptions: activeSelection.options,
+      promptInjectionState: getComposerPromptInjectionState(""),
+    });
+    const effectiveModelSelection = createModelSelection(
+      activeSelection.instanceId,
+      activeSelection.model,
+      providerState.modelOptionsForDispatch,
+    );
+    const implementer: DiscussionAutopilotImplementerConfig = {
+      ...(selectedMemberIndex !== null ? { member: selectedMemberIndex } : {}),
+      modelSelection: effectiveModelSelection,
+      workspace,
+      runtimeMode: resolvedRuntimeMode,
+      inheritMemberMemory: effectiveInheritMemberMemory,
+      followUps,
+      ...(effectiveUseSwarm ? { useSwarm: true } : {}),
+    };
+    const idempotencyKey = pendingIdempotencyKey ?? randomUUID();
+    setPendingIdempotencyKey(idempotencyKey);
+    setSubmitting(true);
+    setError(null);
+    const outcome = await startDiscussionAutopilot({
+      environmentId: props.environmentId,
+      runId: props.runId,
+      idempotencyKey,
+      implementer,
+      pauseRule,
+      onUpdated: props.onUpdated,
+    });
+    setSubmitting(false);
+    if (!outcome.ok) {
+      if (!outcome.cancelled && outcome.error) setError(outcome.error);
+      return;
+    }
+    setPendingIdempotencyKey(null);
+    props.onClose();
+  };
+
+  const otherModelLabel =
+    selectedMemberIndex === null && customSelection
+      ? modelDisplayName(customSelection, props.providers, props.options)
+      : gt`Other model…`;
+
+  const existingImplementerLabel = (() => {
+    if (!existing) return null;
+    if (existing.implementer.member !== undefined) {
+      const member = props.members[existing.implementer.member];
+      if (member) return member.name;
+    }
+    if (existing.implementer.modelSelection) {
+      return modelDisplayName(existing.implementer.modelSelection, props.providers, props.options);
+    }
+    return null;
+  })();
+
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open && !submitting) props.onClose();
+      }}
+    >
+      <DialogPopup className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>
+            {isEditingLiveRule ? (
+              <T>Edit Autopilot pause rule</T>
+            ) : (
+              <T>Start Discussion Autopilot</T>
+            )}
+          </DialogTitle>
+          <DialogDescription>
+            {isEditingLiveRule ? (
+              <T>Update when Autopilot should pause and ask for your confirmation.</T>
+            ) : (
+              <T>
+                Let this discussion converge on a plan, implement, review, revise, and deliver
+                autonomously.
+              </T>
+            )}
+          </DialogDescription>
+        </DialogHeader>
+        <DialogPanel>
+          <div className="grid gap-4">
+            {isEditingLiveRule && existing ? (
+              <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border/60 bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
+                <BotIcon className="size-3.5 shrink-0 text-info" aria-hidden />
+                {existingImplementerLabel ? (
+                  <Badge size="sm" variant="secondary">
+                    {existingImplementerLabel}
+                  </Badge>
+                ) : null}
+                <Badge size="sm" variant="secondary">
+                  {existing.implementer.workspace === "worktree" ? (
+                    <T>New worktree</T>
+                  ) : (
+                    <T>Current workspace</T>
+                  )}
+                </Badge>
+                <Badge size="sm" variant="secondary">
+                  {resolveRuntimeModeOption(existing.implementer.runtimeMode, m).label}
+                </Badge>
+              </div>
+            ) : (
+              <>
+                <div className="grid gap-2">
+                  <span className="text-xs font-medium text-muted-foreground">
+                    <T>Implementer</T>
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {props.activeMemberIndices.map((memberIndex) => {
+                      const member = props.members[memberIndex];
+                      if (!member) return null;
+                      const provider = props.providers.find(
+                        (item) => item.instanceId === member.instanceId,
+                      );
+                      const selection = props.selections[memberIndex];
+                      const modelName = selection
+                        ? modelDisplayName(selection, props.providers, props.options)
+                        : member.model;
+                      const isSelected = selectedMemberIndex === memberIndex;
+                      const memberReady =
+                        provider !== undefined && isProviderInstancePickerReady(provider);
+                      return (
+                        <Button
+                          key={`${memberIndex}:${member.name}`}
+                          size="xs"
+                          variant={isSelected ? "secondary" : "outline"}
+                          disabled={submitting || !memberReady}
+                          aria-pressed={isSelected}
+                          title={`${member.name} · ${modelName}`}
+                          onClick={() => handleSelectMember(memberIndex)}
+                        >
+                          {provider ? (
+                            <ProviderInstanceIcon
+                              {...provider}
+                              className="size-3.5 shrink-0"
+                              iconClassName="size-3.5"
+                            />
+                          ) : null}
+                          <span className="max-w-36 truncate" dir="auto">
+                            {member.name}
+                          </span>
+                        </Button>
+                      );
+                    })}
+                    {pickerAnchorProvider ? (
+                      <ProviderModelPicker
+                        environmentId={props.environmentId}
+                        workspaceCwd={props.gitCwd}
+                        activeInstanceId={pickerAnchorProvider.instanceId}
+                        model={selectedMemberIndex === null ? (customSelection?.model ?? "") : ""}
+                        {...(selectedMemberIndex !== null ? { selectedModels: [] } : {})}
+                        instanceEntries={props.visibleProviders}
+                        modelOptionsByInstance={props.pickerOptions}
+                        lockedProvider={null}
+                        open={otherModelPickerOpen}
+                        onOpenChange={setOtherModelPickerOpen}
+                        disabled={submitting}
+                        onInstanceModelChange={(instanceId, model) => {
+                          handleSelectCustomModel(instanceId, model);
+                        }}
+                        {...(props.onOpenProviderSetup
+                          ? { onOpenProviderSetup: props.onOpenProviderSetup }
+                          : {})}
+                        popupSide="bottom"
+                        popupAlign="start"
+                        {...(customTraits
+                          ? {
+                              effortColumn: <ComposerEffortColumn traits={customTraits} />,
+                              footer: <ComposerModelTraitsFooter traits={customTraits} />,
+                            }
+                          : {})}
+                        trigger={
+                          <PopoverTrigger
+                            render={
+                              <Button
+                                size="xs"
+                                variant={selectedMemberIndex === null ? "secondary" : "outline"}
+                                disabled={submitting}
+                                aria-pressed={selectedMemberIndex === null}
+                              />
+                            }
+                          >
+                            {selectedMemberIndex === null && activeProvider ? (
+                              <ProviderInstanceIcon
+                                {...activeProvider}
+                                className="size-3.5 shrink-0"
+                                iconClassName="size-3.5"
+                              />
+                            ) : null}
+                            <span className="max-w-40 truncate" dir="auto">
+                              {otherModelLabel}
+                            </span>
+                            <ChevronDownIcon aria-hidden />
+                          </PopoverTrigger>
+                        }
+                      />
+                    ) : null}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div
+                    role="group"
+                    aria-label={gt`Workspace`}
+                    className="inline-flex items-center rounded-lg bg-muted/40 p-0.5 text-xs"
+                  >
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      aria-pressed={workspace === "worktree"}
+                      onClick={() => {
+                        if (workspace !== "worktree") {
+                          setWorkspace("worktree");
+                          invalidateIdempotencyKey();
+                        }
+                      }}
+                      className={cn(
+                        "inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md px-2.5 transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60",
+                        workspace === "worktree"
+                          ? "bg-background font-medium text-foreground shadow-xs"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      <GitBranchIcon className="size-3.5 shrink-0" aria-hidden />
+                      <T>New worktree</T>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      aria-pressed={workspace === "root"}
+                      onClick={() => {
+                        if (workspace !== "root") {
+                          setWorkspace("root");
+                          invalidateIdempotencyKey();
+                        }
+                      }}
+                      className={cn(
+                        "inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md px-2.5 transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60",
+                        workspace === "root"
+                          ? "bg-background font-medium text-foreground shadow-xs"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      <FolderIcon className="size-3.5 shrink-0" aria-hidden />
+                      <T>Current workspace</T>
+                    </button>
+                  </div>
+
+                  {showSwarmToggle ? (
+                    <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
+                      <Checkbox
+                        checked={effectiveUseSwarm}
+                        disabled={submitting}
+                        onCheckedChange={(checked) => {
+                          setUseSwarm(checked === true);
+                          invalidateIdempotencyKey();
+                        }}
+                      />
+                      <span className="inline-flex items-center gap-1 font-mono text-xs">
+                        <UsersIcon className="size-3.5 text-muted-foreground" aria-hidden />
+                        /swarm
+                      </span>
+                    </label>
+                  ) : null}
+                </div>
+
+                {workspace === "root" ? (
+                  <p className="flex items-start gap-1.5 text-2xs leading-relaxed text-warning">
+                    <AlertTriangleIcon className="mt-0.5 size-3 shrink-0" aria-hidden />
+                    <span>
+                      <T>
+                        Current workspace requires clean commits between stages. Prefer a new
+                        worktree for uninterrupted Autopilot runs.
+                      </T>
+                    </span>
+                  </p>
+                ) : null}
+
+                <div className="grid gap-1.5">
+                  <span className="text-xs font-medium text-muted-foreground">
+                    <T>Permissions</T>
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {runtimeModeOptions.map((option) => {
+                      const OptionIcon = option.icon;
+                      const selected = resolvedRuntimeMode === option.mode;
+                      return (
+                        <Button
+                          key={option.mode}
+                          size="xs"
+                          variant={selected ? "secondary" : "outline"}
+                          disabled={submitting || option.disabledReason !== undefined}
+                          aria-pressed={selected}
+                          title={option.disabledReason ?? option.description}
+                          onClick={() => {
+                            if (runtimeMode !== option.mode) {
+                              setRuntimeMode(option.mode);
+                              invalidateIdempotencyKey();
+                            }
+                            setError(null);
+                          }}
+                        >
+                          <OptionIcon aria-hidden />
+                          <span>{option.label}</span>
+                        </Button>
+                      );
+                    })}
+                  </div>
+                  {resolvedRuntimeMode === "approval-required" ? (
+                    <p
+                      data-discussion-autopilot-approval-note="true"
+                      className="flex items-start gap-1.5 rounded-lg border border-warning/35 bg-warning/8 px-2.5 py-1.5 text-2xs leading-relaxed text-warning"
+                    >
+                      <AlertTriangleIcon className="mt-0.5 size-3 shrink-0" aria-hidden />
+                      <span>
+                        <T>
+                          In supervised mode, tool approvals will pause Autopilot and wait for you.
+                        </T>
+                      </span>
+                    </p>
+                  ) : null}
+                </div>
+
+                {supportsDiscussionMemberFork ? (
+                  <div className="grid gap-1.5 rounded-lg border border-border/60 bg-muted/20 px-3 py-2.5">
+                    <label
+                      className={cn(
+                        "flex items-center gap-2 text-xs font-medium text-foreground",
+                        submitting || !canInheritSelectedMemberMemory
+                          ? "cursor-not-allowed text-muted-foreground"
+                          : "cursor-pointer",
+                      )}
+                    >
+                      <Checkbox
+                        checked={effectiveInheritMemberMemory}
+                        disabled={submitting || !canInheritSelectedMemberMemory}
+                        onCheckedChange={(checked) => {
+                          setInheritMemberMemoryOverride(checked === true);
+                          invalidateIdempotencyKey();
+                        }}
+                      />
+                      <span className="min-w-0 truncate" dir="auto">
+                        {selectedMember
+                          ? gt`Inherit ${{ member: selectedMember.name }}'s discussion memory`
+                          : gt`Inherit member's discussion memory`}
+                      </span>
+                    </label>
+                    <p className="ps-6 text-2xs leading-relaxed text-muted-foreground">
+                      {selectedMember === undefined ? (
+                        <T>Only available when implementing with a discussion member.</T>
+                      ) : effectiveInheritMemberMemory ? (
+                        selectedMemberEligibility?.eligible === false ? (
+                          <T>
+                            Carries <Var>{selectedMember.name}</Var>'s public discussion context
+                            once they reply (private chats excluded).
+                          </T>
+                        ) : (
+                          <T>
+                            Carries <Var>{selectedMember.name}</Var>'s public discussion context
+                            into a writable thread (private chats excluded).
+                          </T>
+                        )
+                      ) : (
+                        <T>
+                          Starts a fresh thread. Public rounds remain readable via{" "}
+                          <code className="font-mono">
+                            <Var>{"t3_discussion_read"}</Var>
+                          </code>
+                          .
+                        </T>
+                      )}
+                    </p>
+                  </div>
+                ) : null}
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-muted-foreground">
+                    <T>Discussion follow-ups</T>
+                  </span>
+                  <div
+                    role="group"
+                    aria-label={gt`Discussion follow-ups`}
+                    className="inline-flex items-center rounded-lg bg-muted/50 p-0.5 text-xs"
+                  >
+                    {DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS.map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        disabled={submitting}
+                        aria-pressed={followUps === preset}
+                        onClick={() => {
+                          setFollowUps(preset);
+                          invalidateIdempotencyKey();
+                        }}
+                        className={cn(
+                          "inline-flex h-6 cursor-pointer items-center rounded-md px-2.5 text-xs transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60",
+                          followUps === preset
+                            ? "bg-background font-medium text-foreground shadow-xs"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        {preset === 0 ? <T>Single pass</T> : gt`${{ count: preset }} rounds`}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </>
+            )}
+
+            <div className="grid gap-1.5">
+              <label
+                htmlFor="discussion-autopilot-pause-rule"
+                className="text-xs font-medium text-muted-foreground"
+              >
+                <T>Pause and ask me when…</T>
+              </label>
+              <Textarea
+                id="discussion-autopilot-pause-rule"
+                dir="auto"
+                rows={3}
+                maxLength={DISCUSSION_AUTOPILOT_MAX_PAUSE_RULE_CHARS}
+                disabled={submitting}
+                value={pauseRule}
+                placeholder={gt`Optional: leave blank to run autonomously to completion`}
+                onChange={(event) => {
+                  setPauseRule(event.target.value);
+                  invalidateIdempotencyKey();
+                  if (error) setError(null);
+                }}
+              />
+              <p className="flex items-start gap-1.5 text-2xs text-muted-foreground">
+                <InfoIcon className="mt-0.5 size-3 shrink-0" aria-hidden />
+                <span>
+                  <T>
+                    Leave blank to run all the way through planning, implementation, review, and
+                    final audit.
+                  </T>
+                </span>
+              </p>
+            </div>
+
+            {error ? (
+              <p role="alert" className="text-xs text-destructive">
+                {error}
+              </p>
+            ) : null}
+          </div>
+        </DialogPanel>
+        <DialogFooter>
+          <Button variant="ghost" disabled={submitting} onClick={props.onClose}>
+            <T>Cancel</T>
+          </Button>
+          {isEditingLiveRule ? (
+            existing?.status === "paused" ? (
+              <>
+                <Button
+                  variant="outline"
+                  disabled={submitting}
+                  onClick={() => void handleUpdateRule(false)}
+                >
+                  <T>Update rule</T>
+                </Button>
+                <Button disabled={submitting} onClick={() => void handleUpdateRule(true)}>
+                  {submitting ? gt`Saving…` : gt`Save & resume`}
+                </Button>
+              </>
+            ) : (
+              <Button disabled={submitting} onClick={() => void handleUpdateRule(false)}>
+                {submitting ? gt`Saving…` : gt`Update rule`}
+              </Button>
+            )
+          ) : (
+            <Button
+              disabled={submitting || !activeSelection || activeRuntimeDenial !== undefined}
+              onClick={() => void handleStart()}
+            >
+              {submitting ? gt`Starting…` : gt`Start Autopilot`}
+            </Button>
+          )}
+        </DialogFooter>
+      </DialogPopup>
+    </Dialog>
+  );
+}

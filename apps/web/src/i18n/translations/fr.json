@@ -10578,6 +10578,15 @@
   "49414ffb9aed57ab": "Retirer de la file d’attente",
   "de5c52c3f47ff209": "Envoyé par T3 Code",
   "ded43a280aed9f20": "Ouvrir le fil",
+  "98dd70ee67990861": "Modifier la règle",
+  "458ab15fd7fa1a2d": "Mettre en pause",
+  "85f0584059bc66c8": "Reprendre",
+  "dfe4b1bbc1cf57d8": "Arrêt d’urgence",
+  "590feb09c4180665": "Arrêter",
+  "ef2f7b518d8656ad": "Pilote automatique…",
+  "0dda11303ffd807e": "Preuve correspondante :",
+  "42c84ab5dee814e2": "Règle de pause :",
+  "24d13d81cd9963da": "Règle de pause : Aucune (s’exécute de manière autonome jusqu’au bout)",
   "ff18557e12c5dcb5": "Could not remove implementation from discussion",
   "2f7a2baa2beaa012": "Impossible d'annuler la revue d'étape",
   "e728aa788b5e2a1d": "Impossible de réactiver la revue automatique d'étape",
@@ -14043,6 +14052,7 @@
   "9c45142470d6c22f": "Passation d'étape terminée.",
   "edf7bacada3dd400": "Impossible de lire un verdict structuré valide depuis le résumé du tour. Consultez le résumé ci-dessus et décidez manuellement de la suite.",
   "ada8a0ab6654e971": "Les réviseurs ont signalé des compromis ou désaccords nécessitant votre décision avant de continuer.",
+  "a4dd4340184f3939": "En pause car votre règle de pause personnalisée s’est déclenchée. Vérifiez les détails et reprenez quand vous êtes prêt.",
   "71fdc71b0c6023ba": "Les réviseurs n'ont trouvé aucun blocage, mais l'implémentation signale un avancement partiel. Vérifiez les éléments restants avant d'accepter.",
   "0056282d71c11eda": "L'implémentation signale être bloquée et a besoin de votre intervention avant de continuer.",
   "490018036199aa8c": "La limite de révisions automatiques est atteinte avec des blocages encore ouverts. Consultez les blocages ci-dessus pour continuer manuellement.",
@@ -24308,6 +24318,28 @@
   "b355615798399629": "Réexaminer l'instantané",
   "53219dc15e8ba803": "Historique à la demande",
   "6dcf64cdcf049fb9": "Contexte principal envoyé avec l’historique visible à rattraper joint en tant que discussion-history.md.",
+  "fa352906c2aa9a04": ["Tour ", ["count"]],
+  "79e310ef78a22f1d": "Discussion",
+  "57e4f86b259daf01": "Pilote automatique · Discussion",
+  "f8edc1f7c5a44718": "Discussion et convergence vers un plan avant le lancement automatique de l’implémentation.",
+  "3586e97bcd30462c": ["Étape ", ["stage"], " · Rév. ", ["revision"]],
+  "bfe85adc7e9e845b": ["Étape ", ["stage"]],
+  "c5a0756031c4b3a1": "Implémentation",
+  "039fa4fd8162bd28": "Pilote automatique · Implémentation",
+  "2db9cbd7db4eb3fb": "Implémentation, revue et progression des étapes en toute autonomie.",
+  "3a6608513b517908": "Pilote automatique · En attente de vous",
+  "f1b19b1aff358b0b": "Une approbation ou une réponse de votre part est nécessaire avant que le pilote automatique puisse continuer.",
+  "f453c5c09e5cfa24": "En attente",
+  "e9fba13156b12e19": "Le pilote automatique est en pause. Reprenez pour continuer ou arrêtez pour terminer cette exécution.",
+  "9017992e3aed6fde": "Pilote automatique · En pause",
+  "1252b5afb39bae93": "Règle déclenchée",
+  "111799a1a048b6ab": "En pause",
+  "71a476e54b5eb7d4": "Pilote automatique · Livré",
+  "d1f6bb5f81d36b64": "L’audit indépendant final a réussi et le pilote automatique a terminé la livraison.",
+  "2513cfb128bd7b4d": "Livré",
+  "d31e109dcd660868": "Pilote automatique · Arrêté",
+  "8b4e6c416f6c1800": "Le pilote automatique a été arrêté. Lancez une nouvelle exécution lorsque vous êtes prêt.",
+  "7eeb68990e9b9f86": "Arrêté",
   "50a6b63656458dae": "Libre",
   "b73b5c977e149972": "Synthèse en cours…",
   "844f581f32518746": ["En réponse à ", ["name"]],
@@ -24315,6 +24347,7 @@
   "5aaa678c8c0c2f54": "Rechercher dans la discussion",
   "7cc4885632947fc7": "Send revisions…",
   "1f40ad90cffb6de6": "Implement…",
+  "98b11dc71ab3f01f": "Modifier la règle du pilote automatique…",
   "77dbdb1f4b8a0e94": ["Retirer ", ["model"]],
   "6b88c296860e05ef": "Qui doit répondre ?",
   "66b4fe0871164f62": "Tour 1 · Réponses indépendantes",
@@ -24472,6 +24505,14 @@
   "d11dc7784f4816af": "Mise en page visuelle, cas limites, régressions…",
   "9888dd2741a03e2c": "Relances de discussion",
   "031d07b90f5bd2c9": [["count"], " tours"],
+  "1514525565752a07": "Facultatif : laisser vide pour exécuter en autonomie jusqu’au bout",
+  "b4bcc1eeec448662": "Enregistrer et reprendre",
+  "49565e102b8eb176": "Mettre à jour la règle",
+  "ae366c03031024fe": "Démarrer le pilote automatique",
+  "745a66996cc6ecff": "Modifier la règle de pause du pilote automatique",
+  "42c9453d35bd2fd0": "Démarrer le pilote automatique de discussion",
+  "b331dddbb2563edb": "Définissez quand le pilote automatique doit se mettre en pause pour demander votre confirmation.",
+  "f57f880ef0bb34bd": "Laissez cette discussion converger vers un plan, implémenter, relire, réviser et livrer en toute autonomie.",
   "503b24451e9b6bb7": "Max. révisions auto",
   "6233baebde2e2902": [["count"], " fois"],
   "b390eb092140c92b": "Describe the revisions to send…",
@@ -24487,9 +24528,27 @@
   "c1eb18fae4987e6f": "The selected implementation thread is no longer active. Switch to New thread to dispatch.",
   "f4f7d1a8c1283e64": "This thread is running now. Your message will queue behind the current turn.",
   "89dc31c495d17f9a": "Implementer",
+  "bd372b7823fded96": "L’espace de travail actuel nécessite des commits propres entre les étapes. Préférez un nouveau worktree pour des exécutions ininterrompues du pilote automatique.",
+  "5ca9ab2f3929aacd": "En mode supervisé, les approbations d’outils mettront le pilote automatique en pause en attendant votre validation.",
   "12b27bbe45e15858": "New worktree",
   "0fc9e475ddec7595": "Current workspace",
   "8cea88ae57499fb4": "Only available when implementing with a discussion member.",
+  "6ec98d4811cd0b00": [
+    "Reprend le contexte public de discussion de ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " dès sa réponse (discussions privées exclues)."
+  ],
+  "b5bfa541f5357887": [
+    "Transfère le contexte public de discussion de ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " dans un fil modifiable (discussions privées exclues)."
+  ],
   "db04bf1d5138c4c7": [
     {
       "i": 1,
@@ -24536,6 +24595,9 @@
   "ba0d9d1527487b9c": "Axe de revue (facultatif)",
   "12d913b23c3073e8": "Relances de discussion",
   "f561b65c0a07d61e": "Tour unique",
+  "15981ae6ef5ed1e5": "Mettre en pause et me demander quand…",
+  "790a2d46570f6d11": "Laissez vide pour tout exécuter de la planification à l’implémentation, la revue et l’audit final.",
+  "cce309ec4b310808": "Mettre à jour la règle",
   "20ea6ba8f17b44f7": "Max. révisions auto",
   "fd8bf2bc96707c7c": "L'espace de travail actuel nécessite un commit propre avant la revue automatique. Les modifications locales non commitées basculeront vers une revue manuelle.",
   "87d0b7005cf0bc62": "Brief",
@@ -24572,6 +24634,11 @@
   "bed0c08e25559094": "Could not inherit member discussion memory. Public rounds remain readable via t3_discussion_read.",
   "0049adee1bf3f250": "Could not send follow-up to implementation thread.",
   "fa9222b02b17836f": "Follow-up sent, but could not update discussion link",
+  "8b202025a27678e1": "Impossible de démarrer le pilote automatique.",
+  "ac5b1f55da5c31a0": "Impossible de mettre le pilote automatique en pause",
+  "c1738bffbc920f67": "Impossible de reprendre le pilote automatique",
+  "1d1c6d9202c5c0d5": "Impossible d’arrêter le pilote automatique",
+  "681c956c44ab2caf": "Impossible de mettre à jour la règle de pause.",
   "a27568d6bdc63be2": "Question only",
   "36d74c277e0d004a": [["_gt_1"], " replies shared publicly"],
   "8629d87e66a1d01f": [["_gt_1"], " replies"],
@@ -24634,7 +24701,12 @@
       }
     ]
   ],
+  "d27e03fdea4f9a98": "Pilote automatique · Audit final",
+  "0687cd249386a317": "Pilote automatique · Revue d’étape",
+  "8f053723940c3163": "Pilote automatique · Planification",
+  "5ffb2bf73fb3af3d": "Audit final",
   "5037e32116333c3e": "Revue d'étape",
+  "40afb47e0dbc94b2": "Pilote automatique",
   "cdeb93b381fbf6eb": "Axe de revue :",
   "496f4b9a48eba645": "Terminé",
   "67893820e0d44133": "Vérification",
@@ -24725,7 +24797,33 @@
       }
     ]
   ],
+  "020705f27fea0c97": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " étape"],
+        "other": [["count"], " étapes"]
+      }
+    ]
+  ],
+  "6a62ae024eef4e61": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " révision"],
+        "other": [["count"], " révisions"]
+      }
+    ]
+  ],
   "72ee914c9f4daed0": "Discussion entre agents",
+  "58b8167017271424": "Modifier la règle du pilote automatique…",
+  "65b09bf61448db6f": "Pilote automatique de discussion…",
+  "59ffb38c9078578e": "Mettre en pause le pilote automatique de discussion",
+  "b5a83aae356b1df8": "Reprendre le pilote automatique de discussion",
+  "6eb858079db12ecd": "Arrêt d’urgence du pilote automatique de discussion",
+  "58afa3ddf8356b0b": "Arrêter le pilote automatique de discussion",
   "92709f8a21abd173": ["Supprimer la discussion « ", ["title"], " » ?"],
   "93aab65f0545b4ae": "Cette action supprime définitivement cette discussion et sa transcription.",
   "de38e4afae7c1145": "Impossible de supprimer la discussion",

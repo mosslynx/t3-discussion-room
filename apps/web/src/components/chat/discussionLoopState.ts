@@ -23,6 +23,7 @@ import {
   ThreadId,
   clampManagedRuntimeMode,
   resolveDiscussionImplementationThreads,
+  type DiscussionAutopilotImplementerConfig,
   type DiscussionImplementationInheritedFrom,
   type DiscussionStageReviewRequest,
   type ModelSelection,
@@ -69,6 +70,19 @@ export interface DiscussionImplementMenuController {
   readonly canImplement: boolean;
   readonly hasContinueTarget: boolean;
   readonly openImplement: () => void;
+}
+
+export interface DiscussionAutopilotMenuController {
+  readonly canConfigure: boolean;
+  readonly canEditRule: boolean;
+  readonly canPause: boolean;
+  readonly canResume: boolean;
+  readonly canStop: boolean;
+  readonly isActive: boolean;
+  readonly openConfig: () => void;
+  readonly pause: () => Promise<boolean>;
+  readonly resume: () => Promise<boolean>;
+  readonly stop: () => Promise<boolean>;
 }
 
 export interface RememberedDiscussionImplementationSource {
@@ -454,6 +468,53 @@ export function useDiscussionImplementController(
       runId ? (implementControllers.get(discussionScopeKey(environmentId, runId)) ?? null) : null,
     () =>
       runId ? (implementControllers.get(discussionScopeKey(environmentId, runId)) ?? null) : null,
+  );
+}
+
+const autopilotControllers = new Map<string, DiscussionAutopilotMenuController>();
+const autopilotControllerListeners = new Set<() => void>();
+
+function notifyAutopilotControllerListeners() {
+  for (const listener of autopilotControllerListeners) listener();
+}
+
+function subscribeAutopilotControllers(listener: () => void): () => void {
+  autopilotControllerListeners.add(listener);
+  return () => {
+    autopilotControllerListeners.delete(listener);
+  };
+}
+
+export function registerDiscussionAutopilotController(
+  environmentId: EnvironmentId,
+  runId: string,
+  controller: DiscussionAutopilotMenuController,
+): () => void {
+  const key = discussionScopeKey(environmentId, runId);
+  autopilotControllers.set(key, controller);
+  notifyAutopilotControllerListeners();
+  return () => {
+    if (autopilotControllers.get(key) === controller) {
+      autopilotControllers.delete(key);
+      notifyAutopilotControllerListeners();
+    }
+  };
+}
+
+export function useDiscussionAutopilotController(
+  environmentId: EnvironmentId | null,
+  runId: string | null,
+): DiscussionAutopilotMenuController | null {
+  return useSyncExternalStore(
+    subscribeAutopilotControllers,
+    () =>
+      environmentId && runId
+        ? (autopilotControllers.get(discussionScopeKey(environmentId, runId)) ?? null)
+        : null,
+    () =>
+      environmentId && runId
+        ? (autopilotControllers.get(discussionScopeKey(environmentId, runId)) ?? null)
+        : null,
   );
 }
 
@@ -1369,4 +1430,300 @@ export async function dispatchContinueDiscussionImplementation(input: {
     search: { discussionRoom: input.runId },
   });
   return { ok: true, threadId: input.threadId };
+}
+
+export type DiscussionAutopilotCommandResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly cancelled?: boolean; readonly error: string | null };
+
+export async function startDiscussionAutopilot(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly idempotencyKey: string;
+  readonly implementer: DiscussionAutopilotImplementerConfig;
+  readonly pauseRule?: string | undefined;
+  readonly onUpdated?: (() => void) | undefined;
+}): Promise<DiscussionAutopilotCommandResult> {
+  const m = await getMessages();
+  if (!readEnvironmentScope(input.environmentId, AuthOrchestrationOperateScope)) {
+    return {
+      ok: false,
+      error: m(msg("This connection cannot change threads or projects.")),
+    };
+  }
+  const trimmedRule = input.pauseRule?.trim();
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    serverEnvironment.updateDiscussion,
+    {
+      environmentId: input.environmentId,
+      input: {
+        runId: input.runId,
+        turn: 0,
+        action: {
+          _tag: "startAutopilot",
+          idempotencyKey: input.idempotencyKey,
+          implementer: input.implementer,
+          ...(trimmedRule ? { pauseRule: trimmedRule } : {}),
+        },
+      },
+    },
+    { reportFailure: false },
+  );
+  if (result._tag === "Success") {
+    appAtomRegistry.refresh(
+      serverEnvironment.workflowRun({
+        environmentId: input.environmentId,
+        input: { runId: input.runId },
+      }),
+    );
+    input.onUpdated?.();
+    return { ok: true };
+  }
+  if (isAtomCommandInterrupted(result)) {
+    return { ok: false, cancelled: true, error: null };
+  }
+  return {
+    ok: false,
+    error:
+      thrownErrorMessage(squashAtomCommandFailure(result), m) ??
+      m(msg("Could not start Autopilot.")),
+  };
+}
+
+export async function pauseDiscussionAutopilot(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly reason?: string | undefined;
+  readonly onUpdated?: (() => void) | undefined;
+}): Promise<boolean> {
+  const m = await getMessages();
+  if (!readEnvironmentScope(input.environmentId, AuthOrchestrationOperateScope)) {
+    toastManager.add(
+      stackedThreadToast({
+        type: "error",
+        title: m(msg("Could not pause Autopilot")),
+        description: m(msg("This connection cannot change threads or projects.")),
+      }),
+    );
+    return false;
+  }
+  const trimmedReason = input.reason?.trim();
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    serverEnvironment.updateDiscussion,
+    {
+      environmentId: input.environmentId,
+      input: {
+        runId: input.runId,
+        turn: 0,
+        action: {
+          _tag: "pauseAutopilot",
+          ...(trimmedReason ? { reason: trimmedReason } : {}),
+        },
+      },
+    },
+    { reportFailure: false },
+  );
+  if (result._tag === "Success") {
+    appAtomRegistry.refresh(
+      serverEnvironment.workflowRun({
+        environmentId: input.environmentId,
+        input: { runId: input.runId },
+      }),
+    );
+    input.onUpdated?.();
+    return true;
+  }
+  if (!isAtomCommandInterrupted(result)) {
+    toastManager.add(
+      stackedThreadToast({
+        type: "error",
+        title: m(msg("Could not pause Autopilot")),
+        description:
+          thrownErrorMessage(squashAtomCommandFailure(result), m) ?? m(msg("An error occurred.")),
+      }),
+    );
+  }
+  return false;
+}
+
+export async function resumeDiscussionAutopilot(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly idempotencyKey?: string | undefined;
+  readonly pauseRule?: string | null | undefined;
+  readonly onUpdated?: (() => void) | undefined;
+  readonly reportToast?: boolean | undefined;
+}): Promise<DiscussionAutopilotCommandResult> {
+  const m = await getMessages();
+  if (!readEnvironmentScope(input.environmentId, AuthOrchestrationOperateScope)) {
+    const error = m(msg("This connection cannot change threads or projects."));
+    if (input.reportToast !== false) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: m(msg("Could not resume Autopilot")),
+          description: error,
+        }),
+      );
+    }
+    return { ok: false, error };
+  }
+  const normalizedRule =
+    input.pauseRule === undefined
+      ? undefined
+      : input.pauseRule === null || input.pauseRule.trim().length === 0
+        ? null
+        : input.pauseRule.trim();
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    serverEnvironment.updateDiscussion,
+    {
+      environmentId: input.environmentId,
+      input: {
+        runId: input.runId,
+        turn: 0,
+        action: {
+          _tag: "resumeAutopilot",
+          idempotencyKey: input.idempotencyKey ?? randomUUID(),
+          ...(normalizedRule !== undefined ? { pauseRule: normalizedRule } : {}),
+        },
+      },
+    },
+    { reportFailure: false },
+  );
+  if (result._tag === "Success") {
+    appAtomRegistry.refresh(
+      serverEnvironment.workflowRun({
+        environmentId: input.environmentId,
+        input: { runId: input.runId },
+      }),
+    );
+    input.onUpdated?.();
+    return { ok: true };
+  }
+  if (isAtomCommandInterrupted(result)) {
+    return { ok: false, cancelled: true, error: null };
+  }
+  const error =
+    thrownErrorMessage(squashAtomCommandFailure(result), m) ?? m(msg("An error occurred."));
+  if (input.reportToast !== false) {
+    toastManager.add(
+      stackedThreadToast({
+        type: "error",
+        title: m(msg("Could not resume Autopilot")),
+        description: error,
+      }),
+    );
+  }
+  return { ok: false, error };
+}
+
+export async function stopDiscussionAutopilot(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly reason?: string | undefined;
+  readonly onUpdated?: (() => void) | undefined;
+}): Promise<boolean> {
+  const m = await getMessages();
+  if (!readEnvironmentScope(input.environmentId, AuthOrchestrationOperateScope)) {
+    toastManager.add(
+      stackedThreadToast({
+        type: "error",
+        title: m(msg("Could not stop Autopilot")),
+        description: m(msg("This connection cannot change threads or projects.")),
+      }),
+    );
+    return false;
+  }
+  const trimmedReason = input.reason?.trim();
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    serverEnvironment.updateDiscussion,
+    {
+      environmentId: input.environmentId,
+      input: {
+        runId: input.runId,
+        turn: 0,
+        action: {
+          _tag: "stopAutopilot",
+          ...(trimmedReason ? { reason: trimmedReason } : {}),
+        },
+      },
+    },
+    { reportFailure: false },
+  );
+  if (result._tag === "Success") {
+    appAtomRegistry.refresh(
+      serverEnvironment.workflowRun({
+        environmentId: input.environmentId,
+        input: { runId: input.runId },
+      }),
+    );
+    input.onUpdated?.();
+    return true;
+  }
+  if (!isAtomCommandInterrupted(result)) {
+    toastManager.add(
+      stackedThreadToast({
+        type: "error",
+        title: m(msg("Could not stop Autopilot")),
+        description:
+          thrownErrorMessage(squashAtomCommandFailure(result), m) ?? m(msg("An error occurred.")),
+      }),
+    );
+  }
+  return false;
+}
+
+export async function updateDiscussionAutopilotRule(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly pauseRule: string | null;
+  readonly onUpdated?: (() => void) | undefined;
+}): Promise<DiscussionAutopilotCommandResult> {
+  const m = await getMessages();
+  if (!readEnvironmentScope(input.environmentId, AuthOrchestrationOperateScope)) {
+    return {
+      ok: false,
+      error: m(msg("This connection cannot change threads or projects.")),
+    };
+  }
+  const trimmedRule = input.pauseRule?.trim();
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    serverEnvironment.updateDiscussion,
+    {
+      environmentId: input.environmentId,
+      input: {
+        runId: input.runId,
+        turn: 0,
+        action: {
+          _tag: "updateAutopilotRule",
+          pauseRule: trimmedRule ? trimmedRule : null,
+        },
+      },
+    },
+    { reportFailure: false },
+  );
+  if (result._tag === "Success") {
+    appAtomRegistry.refresh(
+      serverEnvironment.workflowRun({
+        environmentId: input.environmentId,
+        input: { runId: input.runId },
+      }),
+    );
+    input.onUpdated?.();
+    return { ok: true };
+  }
+  if (isAtomCommandInterrupted(result)) {
+    return { ok: false, cancelled: true, error: null };
+  }
+  return {
+    ok: false,
+    error:
+      thrownErrorMessage(squashAtomCommandFailure(result), m) ??
+      m(msg("Could not update pause rule.")),
+  };
 }

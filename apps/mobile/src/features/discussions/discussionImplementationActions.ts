@@ -9,6 +9,7 @@ import {
 import {
   AuthOrchestrationOperateScope,
   clampManagedRuntimeMode,
+  type DiscussionAutopilotImplementerConfig,
   type DiscussionImplementationInheritedFrom,
   type EnvironmentId,
   type ThreadId,
@@ -550,5 +551,270 @@ export async function resolveDiscussionStageReview(input: {
     error:
       thrownErrorMessage(squashAtomCommandFailure(result), input.resolve) ??
       input.resolve(msg("Could not update stage review.")),
+  };
+}
+
+export async function startDiscussionAutopilot(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly idempotencyKey: string;
+  readonly implementer: DiscussionAutopilotImplementerConfig;
+  readonly pauseRule?: string | undefined;
+  readonly resolve: M;
+}): Promise<
+  | { readonly ok: true }
+  | { readonly ok: false; readonly interrupted: boolean; readonly error: string | null }
+> {
+  if (!readEnvironmentScope(input.environmentId, AuthOrchestrationOperateScope)) {
+    return {
+      ok: false,
+      interrupted: false,
+      error: input.resolve(msg("You do not have permission to update this discussion.")),
+    };
+  }
+  const trimmedRule = input.pauseRule?.trim();
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    serverEnvironment.updateDiscussion,
+    {
+      environmentId: input.environmentId,
+      input: {
+        runId: input.runId,
+        turn: 0,
+        action: {
+          _tag: "startAutopilot",
+          idempotencyKey: input.idempotencyKey,
+          implementer: input.implementer,
+          ...(trimmedRule ? { pauseRule: trimmedRule } : {}),
+        },
+      },
+    },
+    { label: "discussion start autopilot", reportFailure: false },
+  );
+  if (result._tag === "Success") {
+    appAtomRegistry.refresh(
+      serverEnvironment.workflowRun({
+        environmentId: input.environmentId,
+        input: { runId: input.runId },
+      }),
+    );
+    return { ok: true };
+  }
+  if (isAtomCommandInterrupted(result)) {
+    return { ok: false, interrupted: true, error: null };
+  }
+  return {
+    ok: false,
+    interrupted: false,
+    error:
+      thrownErrorMessage(squashAtomCommandFailure(result), input.resolve) ??
+      input.resolve(msg("Could not start Autopilot.")),
+  };
+}
+
+export async function pauseDiscussionAutopilot(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly reason?: string | undefined;
+  readonly resolve: M;
+}): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: string }> {
+  if (!readEnvironmentScope(input.environmentId, AuthOrchestrationOperateScope)) {
+    return {
+      ok: false,
+      error: input.resolve(msg("You do not have permission to update this discussion.")),
+    };
+  }
+  const trimmedReason = input.reason?.trim();
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    serverEnvironment.updateDiscussion,
+    {
+      environmentId: input.environmentId,
+      input: {
+        runId: input.runId,
+        turn: 0,
+        action: {
+          _tag: "pauseAutopilot",
+          ...(trimmedReason ? { reason: trimmedReason } : {}),
+        },
+      },
+    },
+    { label: "discussion pause autopilot", reportFailure: false },
+  );
+  if (result._tag === "Success") {
+    appAtomRegistry.refresh(
+      serverEnvironment.workflowRun({
+        environmentId: input.environmentId,
+        input: { runId: input.runId },
+      }),
+    );
+    return { ok: true };
+  }
+  return {
+    ok: false,
+    error:
+      thrownErrorMessage(squashAtomCommandFailure(result), input.resolve) ??
+      input.resolve(msg("Could not pause Autopilot.")),
+  };
+}
+
+export async function resumeDiscussionAutopilot(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly idempotencyKey?: string | undefined;
+  readonly pauseRule?: string | null | undefined;
+  readonly resolve: M;
+}): Promise<
+  | { readonly ok: true }
+  | { readonly ok: false; readonly interrupted: boolean; readonly error: string | null }
+> {
+  if (!readEnvironmentScope(input.environmentId, AuthOrchestrationOperateScope)) {
+    return {
+      ok: false,
+      interrupted: false,
+      error: input.resolve(msg("You do not have permission to update this discussion.")),
+    };
+  }
+  const normalizedRule =
+    input.pauseRule === undefined
+      ? undefined
+      : input.pauseRule === null || input.pauseRule.trim().length === 0
+        ? null
+        : input.pauseRule.trim();
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    serverEnvironment.updateDiscussion,
+    {
+      environmentId: input.environmentId,
+      input: {
+        runId: input.runId,
+        turn: 0,
+        action: {
+          _tag: "resumeAutopilot",
+          idempotencyKey: input.idempotencyKey ?? uuidv4(),
+          ...(normalizedRule !== undefined ? { pauseRule: normalizedRule } : {}),
+        },
+      },
+    },
+    { label: "discussion resume autopilot", reportFailure: false },
+  );
+  if (result._tag === "Success") {
+    appAtomRegistry.refresh(
+      serverEnvironment.workflowRun({
+        environmentId: input.environmentId,
+        input: { runId: input.runId },
+      }),
+    );
+    return { ok: true };
+  }
+  if (isAtomCommandInterrupted(result)) {
+    return { ok: false, interrupted: true, error: null };
+  }
+  return {
+    ok: false,
+    interrupted: false,
+    error:
+      thrownErrorMessage(squashAtomCommandFailure(result), input.resolve) ??
+      input.resolve(msg("Could not resume Autopilot.")),
+  };
+}
+
+export async function stopDiscussionAutopilot(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly reason?: string | undefined;
+  readonly resolve: M;
+}): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: string }> {
+  if (!readEnvironmentScope(input.environmentId, AuthOrchestrationOperateScope)) {
+    return {
+      ok: false,
+      error: input.resolve(msg("You do not have permission to update this discussion.")),
+    };
+  }
+  const trimmedReason = input.reason?.trim();
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    serverEnvironment.updateDiscussion,
+    {
+      environmentId: input.environmentId,
+      input: {
+        runId: input.runId,
+        turn: 0,
+        action: {
+          _tag: "stopAutopilot",
+          ...(trimmedReason ? { reason: trimmedReason } : {}),
+        },
+      },
+    },
+    { label: "discussion stop autopilot", reportFailure: false },
+  );
+  if (result._tag === "Success") {
+    appAtomRegistry.refresh(
+      serverEnvironment.workflowRun({
+        environmentId: input.environmentId,
+        input: { runId: input.runId },
+      }),
+    );
+    return { ok: true };
+  }
+  return {
+    ok: false,
+    error:
+      thrownErrorMessage(squashAtomCommandFailure(result), input.resolve) ??
+      input.resolve(msg("Could not stop Autopilot.")),
+  };
+}
+
+export async function updateDiscussionAutopilotRule(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly pauseRule: string | null;
+  readonly resolve: M;
+}): Promise<
+  | { readonly ok: true }
+  | { readonly ok: false; readonly interrupted: boolean; readonly error: string | null }
+> {
+  if (!readEnvironmentScope(input.environmentId, AuthOrchestrationOperateScope)) {
+    return {
+      ok: false,
+      interrupted: false,
+      error: input.resolve(msg("You do not have permission to update this discussion.")),
+    };
+  }
+  const trimmedRule = input.pauseRule?.trim();
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    serverEnvironment.updateDiscussion,
+    {
+      environmentId: input.environmentId,
+      input: {
+        runId: input.runId,
+        turn: 0,
+        action: {
+          _tag: "updateAutopilotRule",
+          pauseRule: trimmedRule ? trimmedRule : null,
+        },
+      },
+    },
+    { label: "discussion update autopilot rule", reportFailure: false },
+  );
+  if (result._tag === "Success") {
+    appAtomRegistry.refresh(
+      serverEnvironment.workflowRun({
+        environmentId: input.environmentId,
+        input: { runId: input.runId },
+      }),
+    );
+    return { ok: true };
+  }
+  if (isAtomCommandInterrupted(result)) {
+    return { ok: false, interrupted: true, error: null };
+  }
+  return {
+    ok: false,
+    interrupted: false,
+    error:
+      thrownErrorMessage(squashAtomCommandFailure(result), input.resolve) ??
+      input.resolve(msg("Could not update pause rule.")),
   };
 }

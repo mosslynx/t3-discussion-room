@@ -3,7 +3,9 @@ import {
   appendMissingStageVerdictBlockers,
   canUseDiscussionSwarmToggle,
   clampDiscussionFollowUps,
+  deriveDiscussionAutopilotDisplay,
   deriveDiscussionStageReviewDisplay,
+  resolveDiscussionAutopilot,
   stageReviewNeedsOverride,
   stageReviewAcceptance,
   discussionBranchSummaries,
@@ -212,12 +214,21 @@ import {
   cancelDiscussionStageReview,
   deleteAndUnlinkDiscussionImplementation,
   dispatchDiscussionImplementation,
+  pauseDiscussionAutopilot,
   rearmDiscussionStageReview,
   reopenAndStageDiscussionReview,
   rerunDiscussionStageReview,
   resolveDiscussionStageReview,
+  resumeDiscussionAutopilot,
+  startDiscussionAutopilot,
+  stopDiscussionAutopilot,
   unlinkDiscussionImplementation,
+  updateDiscussionAutopilotRule,
 } from "./discussionImplementationActions";
+import {
+  DiscussionAutopilotSheet,
+  type DiscussionAutopilotDraft,
+} from "./DiscussionAutopilotSheet";
 import {
   DiscussionImplementSheet,
   type DiscussionImplementDraft,
@@ -1202,6 +1213,11 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const [implementSheetOpen, setImplementSheetOpen] = useState(false);
   const [implementSubmitting, setImplementSubmitting] = useState(false);
   const [implementError, setImplementError] = useState<string | null>(null);
+  const [autopilotDraft, setAutopilotDraft] = useState<DiscussionAutopilotDraft | null>(null);
+  const [autopilotSheetOpen, setAutopilotSheetOpen] = useState(false);
+  const [autopilotSubmitting, setAutopilotSubmitting] = useState(false);
+  const [autopilotError, setAutopilotError] = useState<string | null>(null);
+  const [mutatingAutopilot, setMutatingAutopilot] = useState(false);
   const [implementPendingLink, setImplementPendingLink] =
     useState<DiscussionImplementPendingLinkRetry | null>(null);
   const [consumedReviewStagedAt, setConsumedReviewStagedAt] = useState<number | null>(null);
@@ -1228,6 +1244,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     readonly dirty: boolean;
   } | null>(null);
   const reopenImplementSheetOnFocusRef = useRef(false);
+  const reopenAutopilotSheetOnFocusRef = useRef(false);
 
   const showCopyToast = (message: string) => {
     setCopyToast((previous) => ({ id: (previous?.id ?? 0) + 1, message }));
@@ -1275,15 +1292,23 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         reopenImplementSheetOnFocusRef.current = false;
         setImplementSheetOpen(true);
       }
+      if (reopenAutopilotSheetOnFocusRef.current) {
+        reopenAutopilotSheetOnFocusRef.current = false;
+        setAutopilotSheetOpen(true);
+      }
       return () => {
         cancelPendingDiscussionModelPicker(ownerKey);
       };
     }, [ownerKey]),
   );
 
-  useHardwareBack(sheetOpen || optionsSheetOpen || implementSheetOpen, () => {
+  useHardwareBack(sheetOpen || optionsSheetOpen || implementSheetOpen || autopilotSheetOpen, () => {
     cancelPendingDiscussionModelPicker(ownerKey);
-    if (implementSheetOpen) {
+    if (autopilotSheetOpen) {
+      if (!autopilotSubmitting) {
+        setAutopilotSheetOpen(false);
+      }
+    } else if (implementSheetOpen) {
       if (!implementSubmitting) {
         setImplementSheetOpen(false);
       }
@@ -1316,6 +1341,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       clearStagedDiscussionReview(environmentId, runId);
       cancelPendingDiscussionModelPicker(ownerKey);
       setImplementSheetOpen(false);
+      setAutopilotSheetOpen(false);
     }
     setAudience(next);
   };
@@ -1472,6 +1498,61 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     serverConfig?.environment.capabilities.discussionStageAutoRevise === true;
   const supportsDiscussionStageReviewRerun =
     serverConfig?.environment.capabilities.discussionStageReviewRerun === true;
+  const supportsDiscussionAutopilot =
+    serverConfig?.environment.capabilities.discussionAutopilot === true;
+  const autopilotRecord =
+    supportsDiscussionAutopilot && data ? resolveDiscussionAutopilot(data.steps) : null;
+  const autopilotDisplay = deriveDiscussionAutopilotDisplay(autopilotRecord, m);
+  const canMutateAutopilot = Boolean(
+    supportsDiscussionAutopilot &&
+    run &&
+    input?.mode === "chat" &&
+    !ended &&
+    run.status !== "paused" &&
+    canUpdate &&
+    canDeleteThread,
+  );
+  const canStopActiveAutopilot = Boolean(
+    supportsDiscussionAutopilot &&
+    run &&
+    input?.mode === "chat" &&
+    !ended &&
+    canUpdate &&
+    canDeleteThread,
+  );
+  const canConfigureAutopilot = Boolean(
+    canMutateAutopilot && audience === null && project !== null,
+  );
+  const autopilotSelectedModel =
+    autopilotDraft !== null
+      ? (autopilotDraft.customModelSelection ??
+        (autopilotDraft.selectedMemberIndex !== null
+          ? (selections[autopilotDraft.selectedMemberIndex] ?? null)
+          : null))
+      : null;
+  const autopilotRuntimeLimits = useEnvironmentQuery(
+    autopilotSheetOpen && autopilotSelectedModel && project?.workspaceRoot
+      ? serverEnvironment.providerRuntimeModeLimits({
+          environmentId,
+          input: { instanceId: autopilotSelectedModel.instanceId, cwd: project.workspaceRoot },
+        })
+      : null,
+  );
+  const autopilotProviderLimitsState: DiscussionProviderLimitsState =
+    !autopilotSheetOpen || !autopilotSelectedModel || !project?.workspaceRoot
+      ? { status: "idle" }
+      : autopilotRuntimeLimits.isPending
+        ? { status: "loading" }
+        : autopilotRuntimeLimits.error
+          ? { status: "error", error: autopilotRuntimeLimits.error }
+          : { status: "ready", limits: autopilotRuntimeLimits.data?.limits };
+  const autopilotRuntimeModeState = resolveDiscussionRuntimeModeState({
+    requestedMode: autopilotDraft?.runtimeMode ?? effectiveRuntimeMode,
+    selections: autopilotSelectedModel ? [autopilotSelectedModel] : [],
+    serverConfig,
+    providerLimitsState: autopilotProviderLimitsState,
+    resolve: m,
+  });
   const stageReviewIndex = data ? indexDiscussionStageReviews(data.steps) : null;
   const deliveriesByTurn = data ? resolveDiscussionTurnDeliveries(data.steps) : null;
   const activeStageReview = stageReviewIndex?.active ?? null;
@@ -2668,6 +2749,218 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     setImplementSheetOpen(true);
   };
 
+  const openAutopilotSheet = () => {
+    if (!canConfigureAutopilot || !run || !input) return;
+    const prev = autopilotRecord?.implementer;
+    const prevMember =
+      prev?.member !== undefined && activeMembers.includes(prev.member) && members[prev.member]
+        ? prev.member
+        : null;
+    const initialMemberIndex =
+      prevMember !== null
+        ? prevMember
+        : prev?.modelSelection && prev.member === undefined
+          ? null
+          : (activeMembers[0] ?? null);
+    setAutopilotDraft({
+      idempotencyKey: uuidv4(),
+      selectedMemberIndex: initialMemberIndex,
+      customModelSelection: initialMemberIndex === null ? (prev?.modelSelection ?? null) : null,
+      workspace: prev?.workspace ?? "worktree",
+      runtimeMode:
+        prev?.runtimeMode ??
+        projectDefaults.projectSettings.settings.defaultRuntimeMode ??
+        effectiveRuntimeMode,
+      inheritMemberMemory: prev?.inheritMemberMemory ?? true,
+      followUps: prev?.followUps ?? DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
+      useSwarm: prev?.useSwarm === true,
+      pauseRule: autopilotRecord?.pauseRule ?? "",
+    });
+    setAutopilotError(null);
+    setAutopilotSheetOpen(true);
+  };
+
+  const handleOpenAutopilotOtherModelPicker = () => {
+    if (!autopilotDraft) return;
+    const currentSelection =
+      autopilotDraft.customModelSelection ??
+      (autopilotDraft.selectedMemberIndex !== null
+        ? (selections[autopilotDraft.selectedMemberIndex] ?? null)
+        : null);
+    reopenAutopilotSheetOnFocusRef.current = true;
+    setAutopilotSheetOpen(false);
+    scheduleDiscussionModelPicker(ownerKey, () => {
+      openDiscussionModelPicker(navigation, {
+        ownerKey,
+        environmentId,
+        projectId: project?.id ?? null,
+        cwd: project?.workspaceRoot ?? null,
+        selectedModel: currentSelection,
+        runtimeMode: autopilotRuntimeModeState.effectiveMode,
+        onSelectModel: (selection) => {
+          const nextDriver =
+            providerForInstance(serverConfig, selection.instanceId)?.driver ?? null;
+          setAutopilotDraft((current) =>
+            current
+              ? {
+                  ...current,
+                  idempotencyKey: uuidv4(),
+                  selectedMemberIndex: null,
+                  customModelSelection: selection,
+                  useSwarm: canUseDiscussionSwarmToggle(nextDriver, "new")
+                    ? current.useSwarm
+                    : false,
+                }
+              : current,
+          );
+        },
+        onUpdateOptionSelections: (options) => {
+          setAutopilotDraft((current) => {
+            if (!current) return current;
+            const base =
+              current.customModelSelection ??
+              (current.selectedMemberIndex !== null
+                ? (selections[current.selectedMemberIndex] ?? null)
+                : null);
+            if (!base) return current;
+            return {
+              ...current,
+              idempotencyKey: uuidv4(),
+              selectedMemberIndex: null,
+              customModelSelection: { ...base, options },
+            };
+          });
+        },
+      });
+    });
+  };
+
+  const handleSubmitStartAutopilot = async () => {
+    if (!autopilotDraft || !run || autopilotSubmitting || !canMutateAutopilot) return;
+    const modelSelection =
+      autopilotDraft.customModelSelection ??
+      (autopilotDraft.selectedMemberIndex !== null
+        ? (selections[autopilotDraft.selectedMemberIndex] ?? null)
+        : null);
+    if (!modelSelection) {
+      setAutopilotError(gt`Choose an available model to implement with.`);
+      return;
+    }
+    if (autopilotRuntimeModeState.denialReason !== null) {
+      setAutopilotError(autopilotRuntimeModeState.denialReason);
+      return;
+    }
+    const driver = providerForInstance(serverConfig, modelSelection.instanceId)?.driver ?? null;
+    const useSwarm = canUseDiscussionSwarmToggle(driver, "new") && autopilotDraft.useSwarm;
+    const memberIndex =
+      autopilotDraft.customModelSelection === null ? autopilotDraft.selectedMemberIndex : null;
+    setAutopilotSubmitting(true);
+    setAutopilotError(null);
+    const result = await startDiscussionAutopilot({
+      environmentId,
+      runId: run.runId,
+      idempotencyKey: autopilotDraft.idempotencyKey,
+      implementer: {
+        ...(memberIndex !== null ? { member: memberIndex } : {}),
+        modelSelection,
+        workspace: autopilotDraft.workspace,
+        runtimeMode: autopilotRuntimeModeState.effectiveMode,
+        inheritMemberMemory:
+          supportsDiscussionMemberFork &&
+          memberIndex !== null &&
+          autopilotDraft.inheritMemberMemory,
+        followUps: autopilotDraft.followUps,
+        ...(useSwarm ? { useSwarm: true } : {}),
+      },
+      pauseRule: autopilotDraft.pauseRule,
+      resolve: m,
+    });
+    setAutopilotSubmitting(false);
+    if (!result.ok) {
+      if (!result.interrupted && result.error) setAutopilotError(result.error);
+      return;
+    }
+    setAutopilotSheetOpen(false);
+    setAutopilotDraft(null);
+    detail.refresh();
+  };
+
+  const handleSubmitUpdateAutopilotRule = async (andResume: boolean) => {
+    if (!autopilotDraft || !run || autopilotSubmitting || !canMutateAutopilot) return;
+    setAutopilotSubmitting(true);
+    setAutopilotError(null);
+    const trimmed = autopilotDraft.pauseRule.trim();
+    const result = andResume
+      ? await resumeDiscussionAutopilot({
+          environmentId,
+          runId: run.runId,
+          pauseRule: trimmed ? trimmed : null,
+          resolve: m,
+        })
+      : await updateDiscussionAutopilotRule({
+          environmentId,
+          runId: run.runId,
+          pauseRule: trimmed ? trimmed : null,
+          resolve: m,
+        });
+    setAutopilotSubmitting(false);
+    if (!result.ok) {
+      if (!result.interrupted && result.error) setAutopilotError(result.error);
+      return;
+    }
+    setAutopilotSheetOpen(false);
+    setAutopilotDraft(null);
+    detail.refresh();
+  };
+
+  const handlePauseAutopilot = async () => {
+    if (!run || !canMutateAutopilot || mutatingAutopilot) return;
+    setMutatingAutopilot(true);
+    const result = await pauseDiscussionAutopilot({
+      environmentId,
+      runId: run.runId,
+      resolve: m,
+    });
+    setMutatingAutopilot(false);
+    if (!result.ok) {
+      Dialog.alert(gt`Could not pause Autopilot`, result.error);
+      return;
+    }
+    detail.refresh();
+  };
+
+  const handleResumeAutopilot = async () => {
+    if (!run || !canMutateAutopilot || mutatingAutopilot) return;
+    setMutatingAutopilot(true);
+    const result = await resumeDiscussionAutopilot({
+      environmentId,
+      runId: run.runId,
+      resolve: m,
+    });
+    setMutatingAutopilot(false);
+    if (!result.ok && !result.interrupted && result.error) {
+      Dialog.alert(gt`Could not resume Autopilot`, result.error);
+      return;
+    }
+    detail.refresh();
+  };
+
+  const handleStopAutopilot = async () => {
+    if (!run || !canStopActiveAutopilot || mutatingAutopilot) return;
+    setMutatingAutopilot(true);
+    const result = await stopDiscussionAutopilot({
+      environmentId,
+      runId: run.runId,
+      resolve: m,
+    });
+    setMutatingAutopilot(false);
+    if (!result.ok) {
+      Dialog.alert(gt`Could not stop Autopilot`, result.error);
+      return;
+    }
+    detail.refresh();
+  };
+
   const handleCancelStageReview = async (review: DiscussionStageReviewRecord) => {
     if (!run || mutatingStageReview) return;
     setMutatingStageReview(true);
@@ -3371,6 +3664,17 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         },
       });
     }
+    if (canConfigureAutopilot) {
+      roomMenuItems.push({
+        id: "autopilot",
+        title: autopilotDisplay?.canEditRule ? gt`Edit Autopilot rule…` : gt`Autopilot…`,
+        icon: "bolt.circle",
+        onPress: () => {
+          void Haptics.selectionAsync();
+          openAutopilotSheet();
+        },
+      });
+    }
     roomMenuItems.push({
       id: "summarize-latest",
       title: gt`Summarize latest round`,
@@ -3989,6 +4293,272 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
             ) : null}
 
             {audience === null &&
+            supportsDiscussionAutopilot &&
+            autopilotRecord &&
+            autopilotDisplay ? (
+              <View
+                className={`mx-3.5 mt-2 gap-2 rounded-2xl border px-3.5 py-2.5 ${
+                  autopilotDisplay.tone === "warning"
+                    ? "border-warning-border bg-warning"
+                    : "border-border-subtle bg-grouped-card"
+                }`}
+              >
+                <View className="gap-1">
+                  <View className="flex-row flex-wrap items-center justify-between gap-2">
+                    <View className="min-w-0 flex-1 flex-row items-center gap-2">
+                      <View
+                        className={`size-2 shrink-0 rounded-full ${
+                          autopilotDisplay.tone === "warning"
+                            ? "bg-warning-foreground"
+                            : autopilotDisplay.tone === "success"
+                              ? "bg-adaptive-emerald-600-400"
+                              : autopilotDisplay.tone === "info"
+                                ? "bg-primary"
+                                : "bg-foreground-muted"
+                        }`}
+                      />
+                      <Text
+                        numberOfLines={1}
+                        className={`min-w-0 shrink font-t3-semibold text-xs ${
+                          autopilotDisplay.tone === "warning"
+                            ? "text-warning-foreground"
+                            : "text-foreground"
+                        }`}
+                      >
+                        {autopilotDisplay.title}
+                      </Text>
+                      <View className="shrink-0 rounded-full bg-card/80 px-2 py-0.5">
+                        <Text className="font-t3-medium text-2xs text-foreground-secondary">
+                          {autopilotDisplay.badge}
+                        </Text>
+                      </View>
+                    </View>
+                  </View>
+
+                  {autopilotRecord.discussionRoundCount > 0 ||
+                  autopilotRecord.stageCount > 0 ||
+                  autopilotRecord.revisionCount > 0 ? (
+                    <Text
+                      className={`text-2xs ${
+                        autopilotDisplay.tone === "warning"
+                          ? "text-warning-foreground"
+                          : "text-foreground-muted"
+                      }`}
+                    >
+                      {[
+                        autopilotRecord.discussionRoundCount > 0
+                          ? gt`${plural(
+                              { count: autopilotRecord.discussionRoundCount },
+                              {
+                                one: part`${{ count: autopilotRecord.discussionRoundCount }} round`,
+                                other: part`${{ count: autopilotRecord.discussionRoundCount }} rounds`,
+                              },
+                            )}`
+                          : null,
+                        autopilotRecord.stageCount > 0
+                          ? gt`${plural(
+                              { count: autopilotRecord.stageCount },
+                              {
+                                one: part`${{ count: autopilotRecord.stageCount }} stage`,
+                                other: part`${{ count: autopilotRecord.stageCount }} stages`,
+                              },
+                            )}`
+                          : null,
+                        autopilotRecord.revisionCount > 0
+                          ? gt`${plural(
+                              { count: autopilotRecord.revisionCount },
+                              {
+                                one: part`${{ count: autopilotRecord.revisionCount }} revision`,
+                                other: part`${{ count: autopilotRecord.revisionCount }} revisions`,
+                              },
+                            )}`
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </Text>
+                  ) : null}
+
+                  {autopilotDisplay.description ? (
+                    <Text
+                      className={`text-2xs leading-relaxed ${
+                        autopilotDisplay.tone === "warning"
+                          ? "text-warning-foreground"
+                          : autopilotRecord.status === "delivered" &&
+                              autopilotRecord.deliverySummary
+                            ? "text-foreground"
+                            : "text-foreground-muted"
+                      }`}
+                    >
+                      {autopilotDisplay.description}
+                    </Text>
+                  ) : null}
+
+                  {autopilotRecord.pauseEvidence ? (
+                    <View className="rounded-xl border border-warning-border bg-card/70 px-2.5 py-1.5">
+                      <Text className="text-2xs leading-relaxed text-foreground">
+                        {gt`Matched evidence: ${{ evidence: autopilotRecord.pauseEvidence }}`}
+                      </Text>
+                    </View>
+                  ) : null}
+
+                  {autopilotRecord.pauseRule ? (
+                    <Text
+                      className={`text-2xs ${
+                        autopilotDisplay.tone === "warning"
+                          ? "text-warning-foreground"
+                          : "text-foreground-muted"
+                      }`}
+                    >
+                      {gt`Pause rule: ${{ rule: autopilotRecord.pauseRule }}`}
+                    </Text>
+                  ) : autopilotDisplay.canEditRule ? (
+                    <Text
+                      className={`text-2xs ${
+                        autopilotDisplay.tone === "warning"
+                          ? "text-warning-foreground"
+                          : "text-foreground-muted"
+                      }`}
+                    >
+                      {gt`Pause rule: None (runs autonomously to completion)`}
+                    </Text>
+                  ) : null}
+                </View>
+
+                <View className="flex-row flex-wrap items-center gap-1.5">
+                  {autopilotRecord.activeThreadId ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={gt`Open thread`}
+                      hitSlop={4}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        if (autopilotRecord.activeThreadId) {
+                          handleOpenImplementationThread(autopilotRecord.activeThreadId);
+                        }
+                      }}
+                      className="h-8 items-center justify-center rounded-full border border-border bg-card px-3 active:opacity-75"
+                    >
+                      <Text className="font-t3-medium text-xs text-foreground">
+                        {gt`Open thread`}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  {canMutateAutopilot && autopilotDisplay.canPause ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={gt({
+                        context: "verb, pauses discussion autopilot",
+                      })`Pause`}
+                      disabled={mutatingAutopilot}
+                      hitSlop={4}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        void handlePauseAutopilot();
+                      }}
+                      className={`h-8 items-center justify-center rounded-full border border-border bg-card px-3 active:opacity-75 ${
+                        mutatingAutopilot ? "opacity-50" : ""
+                      }`}
+                    >
+                      <Text className="font-t3-medium text-xs text-foreground">
+                        {gt({ context: "verb, pauses discussion autopilot" })`Pause`}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  {canMutateAutopilot && autopilotDisplay.canResume ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={gt({
+                        context: "verb, resumes discussion autopilot",
+                      })`Resume`}
+                      disabled={mutatingAutopilot}
+                      hitSlop={4}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        void handleResumeAutopilot();
+                      }}
+                      className={`h-8 items-center justify-center rounded-full bg-primary px-3 active:opacity-75 ${
+                        mutatingAutopilot ? "opacity-50" : ""
+                      }`}
+                    >
+                      <Text className="font-t3-semibold text-xs text-primary-foreground">
+                        {gt({ context: "verb, resumes discussion autopilot" })`Resume`}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  {canConfigureAutopilot && autopilotDisplay.canEditRule ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={gt`Edit rule`}
+                      disabled={mutatingAutopilot}
+                      hitSlop={4}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        openAutopilotSheet();
+                      }}
+                      className={`h-8 items-center justify-center rounded-full border border-border bg-card px-3 active:opacity-75 ${
+                        mutatingAutopilot ? "opacity-50" : ""
+                      }`}
+                    >
+                      <Text className="font-t3-medium text-xs text-foreground-secondary">
+                        {gt`Edit rule`}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  {canStopActiveAutopilot && autopilotDisplay.canStop ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={
+                        autopilotRecord.status === "running" ||
+                        autopilotRecord.status === "waiting_on_user"
+                          ? gt`Emergency stop`
+                          : gt({ context: "verb, stops discussion autopilot" })`Stop`
+                      }
+                      disabled={mutatingAutopilot}
+                      hitSlop={4}
+                      onPress={() => {
+                        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+                        void handleStopAutopilot();
+                      }}
+                      className={`h-8 items-center justify-center rounded-full px-3 active:opacity-75 ${
+                        autopilotRecord.status === "running" ||
+                        autopilotRecord.status === "waiting_on_user"
+                          ? "bg-danger"
+                          : "border border-danger-border bg-danger"
+                      } ${mutatingAutopilot ? "opacity-50" : ""}`}
+                    >
+                      <Text className="font-t3-semibold text-xs text-danger-foreground">
+                        {autopilotRecord.status === "running" ||
+                        autopilotRecord.status === "waiting_on_user"
+                          ? gt`Emergency stop`
+                          : gt({ context: "verb, stops discussion autopilot" })`Stop`}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  {canConfigureAutopilot && autopilotDisplay.canStart ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={gt`Autopilot…`}
+                      disabled={mutatingAutopilot}
+                      hitSlop={4}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        openAutopilotSheet();
+                      }}
+                      className={`h-8 items-center justify-center rounded-full bg-primary px-3 active:opacity-75 ${
+                        mutatingAutopilot ? "opacity-50" : ""
+                      }`}
+                    >
+                      <Text className="font-t3-semibold text-xs text-primary-foreground">
+                        {gt`Autopilot…`}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              </View>
+            ) : null}
+
+            {audience === null &&
             activeStageReview &&
             activeStageReviewDisplay &&
             !ended &&
@@ -4514,6 +5084,39 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 onReviewImplementation={(impl) => void handleStageReviewForImplementation(impl)}
                 onRemoveImplementation={run && canUpdate ? handleRemoveImplementation : undefined}
                 onClose={() => setSheetOpen(false)}
+              />
+            ) : null}
+
+            {/* Autopilot native Sheet (Main room only) */}
+            {autopilotSheetOpen && autopilotDraft !== null && audience === null ? (
+              <DiscussionAutopilotSheet
+                draft={autopilotDraft}
+                autopilotRecord={autopilotRecord}
+                members={members}
+                activeMembers={activeMembers}
+                selections={selections}
+                serverConfig={serverConfig}
+                supportsMemberMemoryFork={supportsDiscussionMemberFork}
+                runtimeModeChoices={autopilotRuntimeModeState.choices}
+                effectiveRuntimeMode={autopilotRuntimeModeState.effectiveMode}
+                runtimeModeDenialReason={autopilotRuntimeModeState.denialReason}
+                submitting={autopilotSubmitting}
+                error={autopilotError}
+                onChangeDraft={(updater) => {
+                  const next = updater(autopilotDraft);
+                  setAutopilotDraft(
+                    next === autopilotDraft ? next : { ...next, idempotencyKey: uuidv4() },
+                  );
+                  if (autopilotError) setAutopilotError(null);
+                }}
+                onOpenOtherModelPicker={handleOpenAutopilotOtherModelPicker}
+                onSubmitStart={() => void handleSubmitStartAutopilot()}
+                onSubmitUpdateRule={(andResume) => void handleSubmitUpdateAutopilotRule(andResume)}
+                onClose={() => {
+                  if (!autopilotSubmitting) {
+                    setAutopilotSheetOpen(false);
+                  }
+                }}
               />
             ) : null}
 

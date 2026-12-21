@@ -84,7 +84,10 @@ import {
   LinkIcon,
   MessageSquareIcon,
   MessagesSquareIcon,
+  OctagonXIcon,
   PaletteIcon,
+  PauseIcon,
+  PlayIcon,
   RotateCcwIcon,
   SettingsIcon,
   MonitorIcon,
@@ -324,6 +327,7 @@ import {
   selectDiscussionSearchParam,
   type SidebarDiscussionItem,
 } from "./chat/discussion.logic";
+import { useDiscussionAutopilotController } from "./chat/discussionLoopState";
 import { ProjectFavicon } from "./ProjectFavicon";
 import { openProjectDiscussion } from "./sidebar/discussionNavigation";
 import { resolveNewDiscussionProjects } from "./sidebar/SidebarDiscussionsPanel";
@@ -1047,6 +1051,14 @@ function OpenCommandPaletteDialog(props: {
   const canUpdateActiveDiscussion = useAtomValue(
     serverEnvironment.updateDiscussion.permissionAtom(activeDiscussion?.environmentId ?? null),
   );
+  const activeDiscussionAutopilot = useDiscussionAutopilotController(
+    activeDiscussion?.environmentId ?? null,
+    activeDiscussion?.run.runId ?? null,
+  );
+  const activeDiscussionSupportsAutopilot =
+    activeDiscussion !== null &&
+    serverConfigs.get(activeDiscussion.environmentId)?.environment.capabilities
+      .discussionAutopilot === true;
   const currentProject = resolveCommandPaletteProject(
     projectByKey,
     currentProjectEnvironmentId,
@@ -1861,6 +1873,71 @@ function OpenCommandPaletteDialog(props: {
         );
       }
     };
+
+    if (activeDiscussionSupportsAutopilot && activeDiscussionAutopilot !== null) {
+      if (activeDiscussionAutopilot.canConfigure) {
+        actionItems.push({
+          kind: "action",
+          value: "action:discussion-autopilot-configure",
+          searchTerms: [
+            "discussion",
+            "autopilot",
+            "autonomous",
+            "pause rule",
+            activeDiscussionTitle,
+          ],
+          title: activeDiscussionAutopilot.canEditRule
+            ? gt`Edit Autopilot rule…`
+            : gt`Discussion Autopilot…`,
+          description: activeDiscussionTitle,
+          icon: <BotIcon className={ITEM_ICON_CLASS} />,
+          run: async () => {
+            activeDiscussionAutopilot.openConfig();
+          },
+        });
+      }
+      if (activeDiscussionAutopilot.canPause) {
+        actionItems.push({
+          kind: "action",
+          value: "action:discussion-autopilot-pause",
+          searchTerms: ["discussion", "autopilot", "pause", activeDiscussionTitle],
+          title: gt`Pause discussion Autopilot`,
+          description: activeDiscussionTitle,
+          icon: <PauseIcon className={ITEM_ICON_CLASS} />,
+          run: async () => {
+            await activeDiscussionAutopilot.pause();
+          },
+        });
+      }
+      if (activeDiscussionAutopilot.canResume) {
+        actionItems.push({
+          kind: "action",
+          value: "action:discussion-autopilot-resume",
+          searchTerms: ["discussion", "autopilot", "resume", "continue", activeDiscussionTitle],
+          title: gt`Resume discussion Autopilot`,
+          description: activeDiscussionTitle,
+          icon: <PlayIcon className={ITEM_ICON_CLASS} />,
+          run: async () => {
+            await activeDiscussionAutopilot.resume();
+          },
+        });
+      }
+      if (activeDiscussionAutopilot.canStop) {
+        actionItems.push({
+          kind: "action",
+          value: "action:discussion-autopilot-stop",
+          searchTerms: ["discussion", "autopilot", "stop", "emergency stop", activeDiscussionTitle],
+          title: activeDiscussionAutopilot.isActive
+            ? gt`Emergency stop discussion Autopilot`
+            : gt`Stop discussion Autopilot`,
+          description: activeDiscussionTitle,
+          icon: <OctagonXIcon className={ITEM_ICON_CLASS} />,
+          run: async () => {
+            await activeDiscussionAutopilot.stop();
+          },
+        });
+      }
+    }
 
     if (!activeDiscussionEnded) {
       actionItems.push({

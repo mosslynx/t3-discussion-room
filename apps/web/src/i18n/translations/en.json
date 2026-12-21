@@ -10344,6 +10344,15 @@
   "49414ffb9aed57ab": "Remove from queue",
   "de5c52c3f47ff209": "Sent by T3 Code",
   "ded43a280aed9f20": "Open thread",
+  "98dd70ee67990861": "Edit rule",
+  "458ab15fd7fa1a2d": "Pause",
+  "85f0584059bc66c8": "Resume",
+  "dfe4b1bbc1cf57d8": "Emergency stop",
+  "590feb09c4180665": "Stop",
+  "ef2f7b518d8656ad": "Autopilot…",
+  "0dda11303ffd807e": "Matched evidence:",
+  "42c84ab5dee814e2": "Pause rule:",
+  "24d13d81cd9963da": "Pause rule: None (runs autonomously to completion)",
   "ff18557e12c5dcb5": "Could not remove implementation from discussion",
   "2f7a2baa2beaa012": "Could not cancel stage review",
   "e728aa788b5e2a1d": "Could not re-arm automatic stage review",
@@ -13747,6 +13756,7 @@
   "9c45142470d6c22f": "Stage handoff ended.",
   "edf7bacada3dd400": "Could not read a valid structured verdict from the round summary. Review the summary above and decide the next step manually.",
   "ada8a0ab6654e971": "Reviewers flagged trade-offs or disagreements that need your decision before continuing.",
+  "a4dd4340184f3939": "Paused because your custom pause rule matched. Review the details and resume when ready.",
   "71fdc71b0c6023ba": "Reviewers found no blockers, but the implementation reported partial progress. Check the remaining items before accepting.",
   "0056282d71c11eda": "Implementation reported that it is blocked and needs your input before continuing.",
   "490018036199aa8c": "Reached the automatic revision limit with blocking issues still open. Review the blockers above to continue manually.",
@@ -23885,6 +23895,28 @@
   "b355615798399629": "Re-review snapshot",
   "53219dc15e8ba803": "On-demand history",
   "6dcf64cdcf049fb9": "Sent core context with visible catch-up history attached as discussion-history.md.",
+  "fa352906c2aa9a04": ["Round ", ["count"]],
+  "79e310ef78a22f1d": "Discussing",
+  "57e4f86b259daf01": "Autopilot · Discussing",
+  "f8edc1f7c5a44718": "Discussing and converging on a plan before launching implementation automatically.",
+  "3586e97bcd30462c": ["Stage ", ["stage"], " · Rev ", ["revision"]],
+  "bfe85adc7e9e845b": ["Stage ", ["stage"]],
+  "c5a0756031c4b3a1": "Implementing",
+  "039fa4fd8162bd28": "Autopilot · Implementing",
+  "2db9cbd7db4eb3fb": "Implementing, reviewing, and advancing stages autonomously.",
+  "3a6608513b517908": "Autopilot · Waiting on you",
+  "f1b19b1aff358b0b": "An approval or user response is needed before Autopilot can continue.",
+  "f453c5c09e5cfa24": "Waiting",
+  "e9fba13156b12e19": "Autopilot is paused. Resume to continue or stop to end this run.",
+  "9017992e3aed6fde": "Autopilot · Paused",
+  "1252b5afb39bae93": "Rule matched",
+  "111799a1a048b6ab": "Paused",
+  "71a476e54b5eb7d4": "Autopilot · Delivered",
+  "d1f6bb5f81d36b64": "Final independent audit passed and Autopilot completed delivery.",
+  "2513cfb128bd7b4d": "Delivered",
+  "d31e109dcd660868": "Autopilot · Stopped",
+  "8b4e6c416f6c1800": "Autopilot was stopped. Start a new run when you are ready.",
+  "7eeb68990e9b9f86": "Stopped",
   "50a6b63656458dae": "Open",
   "b73b5c977e149972": "Summarizing…",
   "844f581f32518746": ["Replying to ", ["name"]],
@@ -23892,6 +23924,7 @@
   "5aaa678c8c0c2f54": "Find in discussion",
   "7cc4885632947fc7": "Send revisions…",
   "1f40ad90cffb6de6": "Implement…",
+  "98b11dc71ab3f01f": "Edit Autopilot rule…",
   "77dbdb1f4b8a0e94": ["Remove ", ["model"]],
   "6b88c296860e05ef": "Who should respond?",
   "66b4fe0871164f62": "Round 1 · Independent answers",
@@ -24049,6 +24082,14 @@
   "d11dc7784f4816af": "Visual layout, edge cases, regressions…",
   "9888dd2741a03e2c": "Discussion follow-ups",
   "031d07b90f5bd2c9": [["count"], " rounds"],
+  "1514525565752a07": "Optional: leave blank to run autonomously to completion",
+  "b4bcc1eeec448662": "Save & resume",
+  "49565e102b8eb176": "Update rule",
+  "ae366c03031024fe": "Start Autopilot",
+  "745a66996cc6ecff": "Edit Autopilot pause rule",
+  "42c9453d35bd2fd0": "Start Discussion Autopilot",
+  "b331dddbb2563edb": "Update when Autopilot should pause and ask for your confirmation.",
+  "f57f880ef0bb34bd": "Let this discussion converge on a plan, implement, review, revise, and deliver autonomously.",
   "503b24451e9b6bb7": "Max auto-revisions",
   "6233baebde2e2902": [["count"], " times"],
   "b390eb092140c92b": "Describe the revisions to send…",
@@ -24064,9 +24105,27 @@
   "c1eb18fae4987e6f": "The selected implementation thread is no longer active. Switch to New thread to dispatch.",
   "f4f7d1a8c1283e64": "This thread is running now. Your message will queue behind the current turn.",
   "89dc31c495d17f9a": "Implementer",
+  "bd372b7823fded96": "Current workspace requires clean commits between stages. Prefer a new worktree for uninterrupted Autopilot runs.",
+  "5ca9ab2f3929aacd": "In supervised mode, tool approvals will pause Autopilot and wait for you.",
   "12b27bbe45e15858": "New worktree",
   "0fc9e475ddec7595": "Current workspace",
   "8cea88ae57499fb4": "Only available when implementing with a discussion member.",
+  "6ec98d4811cd0b00": [
+    "Carries ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    "'s public discussion context once they reply (private chats excluded)."
+  ],
+  "b5bfa541f5357887": [
+    "Carries ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    "'s public discussion context into a writable thread (private chats excluded)."
+  ],
   "db04bf1d5138c4c7": [
     {
       "i": 1,
@@ -24113,6 +24172,9 @@
   "ba0d9d1527487b9c": "Review focus (optional)",
   "12d913b23c3073e8": "Discussion follow-ups",
   "f561b65c0a07d61e": "Single pass",
+  "15981ae6ef5ed1e5": "Pause and ask me when…",
+  "790a2d46570f6d11": "Leave blank to run all the way through planning, implementation, review, and final audit.",
+  "cce309ec4b310808": "Update rule",
   "20ea6ba8f17b44f7": "Max auto-revisions",
   "fd8bf2bc96707c7c": "Current workspace requires a clean commit before auto-review. Uncommitted local edits will fall back to manual review.",
   "87d0b7005cf0bc62": "Brief",
@@ -24149,6 +24211,11 @@
   "bed0c08e25559094": "Could not inherit member discussion memory. Public rounds remain readable via t3_discussion_read.",
   "0049adee1bf3f250": "Could not send follow-up to implementation thread.",
   "fa9222b02b17836f": "Follow-up sent, but could not update discussion link",
+  "8b202025a27678e1": "Could not start Autopilot.",
+  "ac5b1f55da5c31a0": "Could not pause Autopilot",
+  "c1738bffbc920f67": "Could not resume Autopilot",
+  "1d1c6d9202c5c0d5": "Could not stop Autopilot",
+  "681c956c44ab2caf": "Could not update pause rule.",
   "a27568d6bdc63be2": "Question only",
   "36d74c277e0d004a": [["_gt_1"], " replies shared publicly"],
   "8629d87e66a1d01f": [["_gt_1"], " replies"],
@@ -24211,7 +24278,12 @@
       }
     ]
   ],
+  "d27e03fdea4f9a98": "Autopilot · Final audit",
+  "0687cd249386a317": "Autopilot · Stage review",
+  "8f053723940c3163": "Autopilot · Planning",
+  "5ffb2bf73fb3af3d": "Final audit",
   "5037e32116333c3e": "Stage review",
+  "40afb47e0dbc94b2": "Autopilot",
   "cdeb93b381fbf6eb": "Review focus:",
   "496f4b9a48eba645": "Completed",
   "67893820e0d44133": "Verification",
@@ -24302,7 +24374,33 @@
       }
     ]
   ],
+  "020705f27fea0c97": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " stage"],
+        "other": [["count"], " stages"]
+      }
+    ]
+  ],
+  "6a62ae024eef4e61": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " revision"],
+        "other": [["count"], " revisions"]
+      }
+    ]
+  ],
   "72ee914c9f4daed0": "Multi-agent discussion",
+  "58b8167017271424": "Edit Autopilot rule…",
+  "65b09bf61448db6f": "Discussion Autopilot…",
+  "59ffb38c9078578e": "Pause discussion Autopilot",
+  "b5a83aae356b1df8": "Resume discussion Autopilot",
+  "6eb858079db12ecd": "Emergency stop discussion Autopilot",
+  "58afa3ddf8356b0b": "Stop discussion Autopilot",
   "92709f8a21abd173": ["Delete discussion \"", ["title"], "\"?"],
   "93aab65f0545b4ae": "This permanently removes this discussion and its transcript.",
   "de38e4afae7c1145": "Could not delete discussion",

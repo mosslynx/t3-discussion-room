@@ -10466,6 +10466,15 @@
   "49414ffb9aed57ab": "Ta bort från kön",
   "de5c52c3f47ff209": "Skickat av T3 Code",
   "ded43a280aed9f20": "Öppna tråd",
+  "98dd70ee67990861": "Redigera regel",
+  "458ab15fd7fa1a2d": "Pausa",
+  "85f0584059bc66c8": "Återuppta",
+  "dfe4b1bbc1cf57d8": "Nödstopp",
+  "590feb09c4180665": "Stoppa",
+  "ef2f7b518d8656ad": "Autopilot…",
+  "0dda11303ffd807e": "Matchad evidens:",
+  "42c84ab5dee814e2": "Pausregel:",
+  "24d13d81cd9963da": "Pausregel: Ingen (kör autonomt tills klart)",
   "ff18557e12c5dcb5": "Could not remove implementation from discussion",
   "2f7a2baa2beaa012": "Kunde inte avbryta etappgranskningen",
   "e728aa788b5e2a1d": "Kunde inte återaktivera automatisk etappgranskning",
@@ -13891,6 +13900,7 @@
   "9c45142470d6c22f": "Etappöverlämning avslutad.",
   "edf7bacada3dd400": "Det gick inte att läsa ett giltigt strukturerat utlåtande från rundans sammanfattning. Granska sammanfattningen ovan och välj nästa steg manuellt.",
   "ada8a0ab6654e971": "Granskarna flaggade avvägningar eller oenigheter som kräver ditt beslut innan arbetet fortsätter.",
+  "a4dd4340184f3939": "Pausad eftersom din anpassade pausregel matchade. Granska detaljerna och återuppta när du är redo.",
   "71fdc71b0c6023ba": "Granskarna hittade inga blockerare, men implementationen rapporterade delvisa framsteg. Kontrollera återstående punkter innan du accepterar.",
   "0056282d71c11eda": "Implementationen rapporterade att den är blockerad och behöver din input innan den kan fortsätta.",
   "490018036199aa8c": "Gränsen för automatiska ändringar har nåtts med öppna blockerare kvar. Granska blockerarna ovan för att fortsätta manuellt.",
@@ -24026,6 +24036,28 @@
   "b355615798399629": "Granska ögonblicksbild igen",
   "53219dc15e8ba803": "Historik vid behov",
   "6dcf64cdcf049fb9": "Skickade kärnkontext med synlig ikapp-historik bifogad som discussion-history.md.",
+  "fa352906c2aa9a04": ["Omgång ", ["count"]],
+  "79e310ef78a22f1d": "Diskuterar",
+  "57e4f86b259daf01": "Autopilot · Diskuterar",
+  "f8edc1f7c5a44718": "Diskuterar och enas om en plan innan implementeringen startas automatiskt.",
+  "3586e97bcd30462c": ["Steg ", ["stage"], " · Rev. ", ["revision"]],
+  "bfe85adc7e9e845b": ["Steg ", ["stage"]],
+  "c5a0756031c4b3a1": "Implementerar",
+  "039fa4fd8162bd28": "Autopilot · Implementerar",
+  "2db9cbd7db4eb3fb": "Implementerar, granskar och går vidare mellan steg autonomt.",
+  "3a6608513b517908": "Autopilot · Väntar på dig",
+  "f1b19b1aff358b0b": "Ett godkännande eller svar från dig behövs innan autopiloten kan fortsätta.",
+  "f453c5c09e5cfa24": "Väntar",
+  "e9fba13156b12e19": "Autopiloten är pausad. Återuppta för att fortsätta eller stoppa för att avsluta körningen.",
+  "9017992e3aed6fde": "Autopilot · Pausad",
+  "1252b5afb39bae93": "Regel matchad",
+  "111799a1a048b6ab": "Pausad",
+  "71a476e54b5eb7d4": "Autopilot · Levererad",
+  "d1f6bb5f81d36b64": "Den slutliga oberoende granskningen godkändes och autopiloten slutförde leveransen.",
+  "2513cfb128bd7b4d": "Levererad",
+  "d31e109dcd660868": "Autopilot · Stoppad",
+  "8b4e6c416f6c1800": "Autopiloten stoppades. Starta en ny körning när du är redo.",
+  "7eeb68990e9b9f86": "Stoppad",
   "50a6b63656458dae": "Fri",
   "b73b5c977e149972": "Sammanfattar…",
   "844f581f32518746": ["Svarar ", ["name"]],
@@ -24033,6 +24065,7 @@
   "5aaa678c8c0c2f54": "Sök i diskussionen",
   "7cc4885632947fc7": "Send revisions…",
   "1f40ad90cffb6de6": "Implement…",
+  "98b11dc71ab3f01f": "Redigera autopilotregel…",
   "77dbdb1f4b8a0e94": ["Ta bort ", ["model"]],
   "6b88c296860e05ef": "Vem ska svara?",
   "66b4fe0871164f62": "Omgång 1 · Oberoende svar",
@@ -24190,6 +24223,14 @@
   "d11dc7784f4816af": "Visuell layout, kantfall, regressioner…",
   "9888dd2741a03e2c": "Uppföljningsrundor i diskussionen",
   "031d07b90f5bd2c9": [["count"], " rundor"],
+  "1514525565752a07": "Valfritt: lämna tomt för att köra autonomt tills klart",
+  "b4bcc1eeec448662": "Spara och återuppta",
+  "49565e102b8eb176": "Uppdatera regel",
+  "ae366c03031024fe": "Starta autopilot",
+  "745a66996cc6ecff": "Redigera autopilotens pausregel",
+  "42c9453d35bd2fd0": "Starta diskussionsautopilot",
+  "b331dddbb2563edb": "Uppdatera när autopiloten ska pausa och be om din bekräftelse.",
+  "f57f880ef0bb34bd": "Låt denna diskussion autonomt enas om en plan, implementera, granska, revidera och leverera.",
   "503b24451e9b6bb7": "Max automatiska ändringar",
   "6233baebde2e2902": [["count"], " gånger"],
   "b390eb092140c92b": "Describe the revisions to send…",
@@ -24205,9 +24246,27 @@
   "c1eb18fae4987e6f": "The selected implementation thread is no longer active. Switch to New thread to dispatch.",
   "f4f7d1a8c1283e64": "This thread is running now. Your message will queue behind the current turn.",
   "89dc31c495d17f9a": "Implementer",
+  "bd372b7823fded96": "Aktuell arbetsyta kräver rena commits mellan steg. Välj helst en ny worktree för oavbrutna autopilotkörningar.",
+  "5ca9ab2f3929aacd": "I övervakat läge pausar verktygsgodkännanden autopiloten och väntar på dig.",
   "12b27bbe45e15858": "New worktree",
   "0fc9e475ddec7595": "Current workspace",
   "8cea88ae57499fb4": "Only available when implementing with a discussion member.",
+  "6ec98d4811cd0b00": [
+    "Tar med den offentliga diskussionskontexten för ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " när svaret är klart (privata chattar exkluderas)."
+  ],
+  "b5bfa541f5357887": [
+    "Tar med den offentliga diskussionskontexten för ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " till en skrivbar tråd (privata chattar exkluderas)."
+  ],
   "db04bf1d5138c4c7": [
     {
       "i": 1,
@@ -24254,6 +24313,9 @@
   "ba0d9d1527487b9c": "Granskningsfokus (valfritt)",
   "12d913b23c3073e8": "Uppföljningsrundor i diskussionen",
   "f561b65c0a07d61e": "Enkel runda",
+  "15981ae6ef5ed1e5": "Pausa och fråga mig när…",
+  "790a2d46570f6d11": "Lämna tomt för att köra hela vägen genom planering, implementering, granskning och slutgranskning.",
+  "cce309ec4b310808": "Uppdatera regel",
   "20ea6ba8f17b44f7": "Max automatiska ändringar",
   "fd8bf2bc96707c7c": "Aktuell arbetsyta kräver en ren commit innan autogranskning. Ocommittade lokala ändringar faller tillbaka på manuell granskning.",
   "87d0b7005cf0bc62": "Brief",
@@ -24290,6 +24352,11 @@
   "bed0c08e25559094": "Could not inherit member discussion memory. Public rounds remain readable via t3_discussion_read.",
   "0049adee1bf3f250": "Could not send follow-up to implementation thread.",
   "fa9222b02b17836f": "Follow-up sent, but could not update discussion link",
+  "8b202025a27678e1": "Det gick inte att starta autopiloten.",
+  "ac5b1f55da5c31a0": "Det gick inte att pausa autopiloten",
+  "c1738bffbc920f67": "Det gick inte att återuppta autopiloten",
+  "1d1c6d9202c5c0d5": "Det gick inte att stoppa autopiloten",
+  "681c956c44ab2caf": "Det gick inte att uppdatera pausregeln.",
   "a27568d6bdc63be2": "Question only",
   "36d74c277e0d004a": [["_gt_1"], " replies shared publicly"],
   "8629d87e66a1d01f": [["_gt_1"], " replies"],
@@ -24352,7 +24419,12 @@
       }
     ]
   ],
+  "d27e03fdea4f9a98": "Autopilot · Slutgranskning",
+  "0687cd249386a317": "Autopilot · Steggranskning",
+  "8f053723940c3163": "Autopilot · Planering",
+  "5ffb2bf73fb3af3d": "Slutgranskning",
   "5037e32116333c3e": "Etappgranskning",
+  "40afb47e0dbc94b2": "Autopilot",
   "cdeb93b381fbf6eb": "Granskningsfokus:",
   "496f4b9a48eba645": "Slutfört",
   "67893820e0d44133": "Verifiering",
@@ -24443,7 +24515,33 @@
       }
     ]
   ],
+  "020705f27fea0c97": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " steg"],
+        "other": [["count"], " steg"]
+      }
+    ]
+  ],
+  "6a62ae024eef4e61": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " revision"],
+        "other": [["count"], " revisioner"]
+      }
+    ]
+  ],
   "72ee914c9f4daed0": "Diskussion med flera agenter",
+  "58b8167017271424": "Redigera autopilotregel…",
+  "65b09bf61448db6f": "Diskussionsautopilot…",
+  "59ffb38c9078578e": "Pausa diskussionsautopilot",
+  "b5a83aae356b1df8": "Återuppta diskussionsautopilot",
+  "6eb858079db12ecd": "Nödstoppa diskussionsautopilot",
+  "58afa3ddf8356b0b": "Stoppa diskussionsautopilot",
   "92709f8a21abd173": ["Ta bort diskussionen ”", ["title"], "”?"],
   "93aab65f0545b4ae": "Detta tar permanent bort diskussionen och dess historik.",
   "de38e4afae7c1145": "Kunde inte ta bort diskussionen",

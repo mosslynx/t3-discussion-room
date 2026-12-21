@@ -14,6 +14,7 @@ import {
   RunId,
   ThreadId,
   discussionStageReviewStep,
+  type DiscussionAutopilotRecord,
   type DiscussionInput,
   type DiscussionStageReviewRecord,
   type ModelSelection,
@@ -47,6 +48,8 @@ import {
   discussionViewItems,
   setDiscussionProcessOverrides,
 } from "./discussion.logic";
+import { DiscussionAutopilotDialog } from "./DiscussionAutopilotDialog";
+import { DiscussionAutopilotStatusBar } from "./DiscussionAutopilotStatusBar";
 import { DiscussionFindBar } from "./DiscussionFindBar";
 import { DiscussionImplementDialog } from "./DiscussionImplementDialog";
 import { DiscussionMessages } from "./DiscussionMessages";
@@ -4400,5 +4403,281 @@ it("shows opt-in Auto-review controls in DiscussionImplementDialog and disables 
         page.getByText("Another automatic stage review is already active in this discussion."),
       )
       .toBeVisible();
+  }
+});
+
+it("DiscussionAutopilotStatusBar renders live status, evidence, delivery summary, and gates guest mutations", async () => {
+  const baseImplementer = {
+    member: 0,
+    workspace: "worktree" as const,
+    runtimeMode: "full-access" as const,
+    inheritMemberMemory: true,
+    followUps: 2 as const,
+  };
+
+  // 1. Running state: shows status, counters, pause rule, Pause + Emergency stop + Edit rule.
+  {
+    const onPause = vi.fn();
+    const onStop = vi.fn();
+    const onEditRule = vi.fn();
+    const runningRecord: DiscussionAutopilotRecord = {
+      autopilotId: "autopilot:1",
+      status: "running",
+      phase: "implementing",
+      implementer: baseImplementer,
+      pauseRule: "Pause before touching production DB migrations",
+      activeThreadId: ThreadId.make("impl-auto-1"),
+      stageCount: 2,
+      revisionCount: 1,
+      discussionRoundCount: 3,
+      createdAt: "2026-06-01T10:00:00.000Z",
+      updatedAt: "2026-06-01T10:05:00.000Z",
+    };
+
+    await using _screen = await render(
+      <DiscussionAutopilotStatusBar
+        record={runningRecord}
+        canMutate
+        canStopActive
+        mutating={false}
+        onPause={onPause}
+        onStop={onStop}
+        onEditRule={onEditRule}
+      />,
+    );
+
+    await expect.element(page.getByText("Autopilot · Implementing")).toBeVisible();
+    await expect.element(page.getByText("Stage 2 · Rev 1")).toBeVisible();
+    await expect
+      .element(page.getByText(/Pause before touching production DB migrations/))
+      .toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Pause" }));
+    expect(onPause).toHaveBeenCalledTimes(1);
+    await userEvent.click(page.getByRole("button", { name: "Emergency stop" }));
+    expect(onStop).toHaveBeenCalledTimes(1);
+    await userEvent.click(page.getByRole("button", { name: "Edit rule" }));
+    expect(onEditRule).toHaveBeenCalledTimes(1);
+  }
+
+  // 2. Paused state with matched rule evidence: shows Resume + Stop + exact evidence.
+  {
+    const onResume = vi.fn();
+    const onStop = vi.fn();
+    const pausedRecord: DiscussionAutopilotRecord = {
+      autopilotId: "autopilot:1",
+      status: "paused",
+      phase: "implementing",
+      implementer: baseImplementer,
+      pauseRule: "Ask before editing auth middleware",
+      pauseReason: "Custom pause rule matched during stage review.",
+      pauseEvidence: "Diff modified apps/server/src/auth/middleware.ts",
+      pauseTriggered: true,
+      stageCount: 1,
+      revisionCount: 0,
+      discussionRoundCount: 1,
+      createdAt: "2026-06-01T10:00:00.000Z",
+      updatedAt: "2026-06-01T10:08:00.000Z",
+    };
+
+    await using _screen = await render(
+      <DiscussionAutopilotStatusBar
+        record={pausedRecord}
+        canMutate
+        canStopActive
+        mutating={false}
+        onResume={onResume}
+        onStop={onStop}
+      />,
+    );
+
+    await expect.element(page.getByText("Autopilot · Paused")).toBeVisible();
+    await expect.element(page.getByText("Rule matched")).toBeVisible();
+    await expect
+      .element(page.getByText(/Diff modified apps\/server\/src\/auth\/middleware\.ts/))
+      .toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Resume" }));
+    expect(onResume).toHaveBeenCalledTimes(1);
+    await userEvent.click(page.getByRole("button", { name: "Stop" }));
+    expect(onStop).toHaveBeenCalledTimes(1);
+  }
+
+  // 3. Delivered state + Guest read-only gating: shows deliverySummary, hides all mutation buttons for guests.
+  {
+    const deliveredRecord: DiscussionAutopilotRecord = {
+      autopilotId: "autopilot:1",
+      status: "delivered",
+      phase: "implementing",
+      implementer: baseImplementer,
+      deliverySummary: "All 3 stages implemented and verified by independent final audit.",
+      stageCount: 3,
+      revisionCount: 2,
+      discussionRoundCount: 2,
+      createdAt: "2026-06-01T10:00:00.000Z",
+      updatedAt: "2026-06-01T10:30:00.000Z",
+    };
+
+    await using _screen = await render(
+      <DiscussionAutopilotStatusBar
+        record={deliveredRecord}
+        canMutate={false}
+        canStopActive={false}
+        mutating={false}
+        onStart={vi.fn()}
+      />,
+    );
+
+    await expect.element(page.getByText("Autopilot · Delivered")).toBeVisible();
+    await expect
+      .element(page.getByText("All 3 stages implemented and verified by independent final audit."))
+      .toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Autopilot…" })).not.toBeInTheDocument();
+  }
+});
+
+it("DiscussionAutopilotDialog configures start options with approval-required warning and live pauseRule editing", async () => {
+  const autopilotPresentationAtom = Atom.make({
+    entry: {
+      id: environmentId,
+      enabled: true,
+      pinned: false,
+      target: { _tag: "PrimaryConnectionTarget" as const, label: "Local" },
+    },
+    connection: { phase: "connected" as const, error: null, traceId: null },
+    serverConfig: {
+      cwd: "/repo",
+      keybindingsConfigPath: "/repo/keybindings.json",
+      keybindings: [],
+      issues: [],
+      providers: providers.map((p) => p.snapshot),
+      availableEditors: [],
+      settings: DEFAULT_SERVER_SETTINGS,
+      environment: {
+        environmentId,
+        label: "Local",
+        platform: { os: "linux" as const, arch: "x64" },
+        serverVersion: "0.1.17",
+        capabilities: {
+          discussionMemberFork: true,
+          discussionAutopilot: true,
+        },
+      },
+    },
+  } as never) as unknown as ReturnType<typeof environmentPresentations.presentationAtom>;
+  using _presentationSpy = vi
+    .spyOn(environmentPresentations, "presentationAtom")
+    .mockImplementation(() => autopilotPresentationAtom);
+
+  const discussion: DiscussionInput = {
+    project: "project-1",
+    baseRef: "a".repeat(40),
+    question: "Build autopilot P0",
+    mode: "chat",
+    chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+    participants: [
+      { name: "Antigravity", instanceId: agyInstanceId, model: "gemini-4-neon" },
+      { name: "Codex", instanceId: codexInstanceId, model: "gpt-5.4" },
+    ],
+  };
+
+  // 1. Start mode: shows worktree default, supervised approval warning, and blank pauseRule placeholder.
+  {
+    await using _screen = await render(
+      <ToastProvider timeout={0}>
+        <SharedTooltipProvider>
+          <DiscussionAutopilotDialog
+            environmentId={environmentId}
+            gitCwd="/repo"
+            runId="run-autopilot-config"
+            discussionInput={discussion}
+            steps={[]}
+            members={discussion.participants}
+            activeMemberIndices={[0, 1]}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={providers}
+            visibleProviders={providers}
+            options={options}
+            pickerOptions={options}
+            autopilotRecord={null}
+            initialRuntimeMode="approval-required"
+            onClose={vi.fn()}
+          />
+        </SharedTooltipProvider>
+      </ToastProvider>,
+      { router: `/${environmentId}/host-thread?discussion=run-autopilot-config` },
+    );
+
+    await expect.element(page.getByText("Start Discussion Autopilot")).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "New worktree" }))
+      .toHaveAttribute("aria-pressed", "true");
+    await expect
+      .element(
+        page.getByText("In supervised mode, tool approvals will pause Autopilot and wait for you."),
+      )
+      .toBeVisible();
+    await expect
+      .element(page.getByPlaceholder("Optional: leave blank to run autonomously to completion"))
+      .toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Start Autopilot" })).toBeVisible();
+  }
+
+  // 2. Live Edit Rule mode on a paused autopilot: pre-fills pauseRule and exposes Update rule + Save & resume.
+  {
+    const pausedRecord: DiscussionAutopilotRecord = {
+      autopilotId: "autopilot:live",
+      status: "paused",
+      phase: "discussing",
+      implementer: {
+        member: 1,
+        workspace: "worktree",
+        runtimeMode: "full-access",
+        inheritMemberMemory: true,
+        followUps: 2,
+      },
+      pauseRule: "Ask before deleting files",
+      stageCount: 0,
+      revisionCount: 0,
+      discussionRoundCount: 1,
+      createdAt: "2026-06-01T10:00:00.000Z",
+      updatedAt: "2026-06-01T10:02:00.000Z",
+    };
+
+    await using _screen = await render(
+      <ToastProvider timeout={0}>
+        <SharedTooltipProvider>
+          <DiscussionAutopilotDialog
+            environmentId={environmentId}
+            gitCwd="/repo"
+            runId="run-autopilot-edit"
+            discussionInput={discussion}
+            steps={[]}
+            members={discussion.participants}
+            activeMemberIndices={[0, 1]}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={providers}
+            visibleProviders={providers}
+            options={options}
+            pickerOptions={options}
+            autopilotRecord={pausedRecord}
+            initialRuntimeMode="full-access"
+            onClose={vi.fn()}
+          />
+        </SharedTooltipProvider>
+      </ToastProvider>,
+      { router: `/${environmentId}/host-thread?discussion=run-autopilot-edit` },
+    );
+
+    await expect.element(page.getByText("Edit Autopilot pause rule")).toBeVisible();
+    await expect
+      .element(page.getByLabelText("Pause and ask me when…"))
+      .toHaveValue("Ask before deleting files");
+    await expect.element(page.getByRole("button", { name: "Update rule" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Save & resume" })).toBeVisible();
   }
 });

@@ -26,8 +26,11 @@ import {
   type WorkflowRunDetail,
 } from "@t3tools/contracts";
 import {
+  deriveDiscussionAutopilotDisplay,
   deriveDiscussionStageReviewDisplay,
   formatDiscussionStageReviewStage,
+  isDiscussionAutopilotActive,
+  resolveDiscussionAutopilot,
   resolveDiscussionStageReviewRearmPlan,
   resolveDiscussionStageReviewRerunPlan,
   resolveStageReviewReplyProgress,
@@ -136,6 +139,8 @@ import { toastManager } from "../ui/toast";
 import { hasAvailableCompactionProvider } from "./compaction.logic";
 import { ComposerControl } from "./ComposerControl";
 import { DiscussionAudience } from "./DiscussionAudience";
+import { DiscussionAutopilotDialog } from "./DiscussionAutopilotDialog";
+import { DiscussionAutopilotStatusBar } from "./DiscussionAutopilotStatusBar";
 import { DiscussionFindBar } from "./DiscussionFindBar";
 import {
   DiscussionImplementDialog,
@@ -216,14 +221,18 @@ import {
   cancelDiscussionStageReview,
   clearStagedDiscussionAudience,
   clearStagedDiscussionReview,
+  pauseDiscussionAutopilot,
   readStagedDiscussionAudience,
   readStagedDiscussionReview,
   rearmDiscussionStageReview,
+  registerDiscussionAutopilotController,
   registerDiscussionImplementController,
   rememberDiscussionImplementationSource,
   rerunDiscussionStageReview,
   resolveDiscussionStageReview,
+  resumeDiscussionAutopilot,
   stageDiscussionReviewAndOpen,
+  stopDiscussionAutopilot,
   unlinkDiscussionImplementation,
   useDiscussionImplementationShells,
   useStagedDiscussionAudience,
@@ -375,6 +384,8 @@ export function DiscussionComposer({
     environmentServerConfig?.environment.capabilities.discussionStageAutoRevise === true;
   const supportsDiscussionStageReviewRerun =
     environmentServerConfig?.environment.capabilities.discussionStageReviewRerun === true;
+  const supportsDiscussionAutopilot =
+    environmentServerConfig?.environment.capabilities.discussionAutopilot === true;
   const canResume = useAtomValue(serverEnvironment.resumeWorkflowRun.permissionAtom(environmentId));
   const start = useAtomCommand(serverEnvironment.startDiscussion, { reportFailure: false });
   const update = useAtomCommand(serverEnvironment.updateDiscussion, { reportFailure: false });
@@ -401,6 +412,8 @@ export function DiscussionComposer({
   const [activeTurn, setActiveTurn] = useState<number | null>(null);
   const [implementDialogRequest, setImplementDialogRequest] =
     useState<DiscussionImplementDialogRequest | null>(null);
+  const [autopilotDialogOpen, setAutopilotDialogOpen] = useState(false);
+  const [mutatingAutopilot, setMutatingAutopilot] = useState(false);
   const stagedReview = useStagedDiscussionReview(environmentId, run?.runId ?? null);
   const stagedAudience = useStagedDiscussionAudience(environmentId, run?.runId ?? runId);
   const implementationThreadsById = useDiscussionImplementationShells(
@@ -1115,6 +1128,9 @@ export function DiscussionComposer({
     if (value !== null && implementDialogRequest !== null) {
       setImplementDialogRequest(null);
     }
+    if (value !== null && autopilotDialogOpen) {
+      setAutopilotDialogOpen(false);
+    }
     setError(null);
     setShowScrollToBottom(false);
     setActiveTurn(null);
@@ -1505,6 +1521,106 @@ export function DiscussionComposer({
     hasContinueTarget,
     openImplementFromTitleMenuStable,
     run,
+  ]);
+  const autopilotRecord =
+    supportsDiscussionAutopilot && data ? resolveDiscussionAutopilot(data.steps) : null;
+  const autopilotDisplay = deriveDiscussionAutopilotDisplay(autopilotRecord, m);
+  const canMutateAutopilot =
+    supportsDiscussionAutopilot &&
+    !!run &&
+    !!input &&
+    input.mode === "chat" &&
+    !ended &&
+    run.status !== "paused" &&
+    canOperateThread &&
+    canUpdate;
+  const canStopActiveAutopilot =
+    supportsDiscussionAutopilot &&
+    !!run &&
+    !!input &&
+    input.mode === "chat" &&
+    !ended &&
+    canOperateThread &&
+    canUpdate;
+  const canConfigureAutopilot =
+    canMutateAutopilot &&
+    audience === null &&
+    (autopilotDisplay?.canEditRule === true || entries.length > 0);
+  const handlePauseAutopilot = async () => {
+    if (!run || !canMutateAutopilot || mutatingAutopilot) return false;
+    setMutatingAutopilot(true);
+    const ok = await pauseDiscussionAutopilot({
+      environmentId,
+      runId: run.runId,
+      onUpdated: refresh,
+    });
+    setMutatingAutopilot(false);
+    return ok;
+  };
+  const handleResumeAutopilot = async () => {
+    if (!run || !canMutateAutopilot || mutatingAutopilot) return false;
+    setMutatingAutopilot(true);
+    const outcome = await resumeDiscussionAutopilot({
+      environmentId,
+      runId: run.runId,
+      onUpdated: refresh,
+    });
+    setMutatingAutopilot(false);
+    return outcome.ok;
+  };
+  const handleStopAutopilot = async () => {
+    if (!run || !canStopActiveAutopilot || mutatingAutopilot) return false;
+    setMutatingAutopilot(true);
+    const ok = await stopDiscussionAutopilot({
+      environmentId,
+      runId: run.runId,
+      onUpdated: refresh,
+    });
+    setMutatingAutopilot(false);
+    return ok;
+  };
+  const openAutopilotConfigStable = useStableCallback(() => {
+    if (!canConfigureAutopilot) return;
+    setAutopilotDialogOpen(true);
+  });
+  const pauseAutopilotStable = useStableCallback(handlePauseAutopilot);
+  const resumeAutopilotStable = useStableCallback(handleResumeAutopilot);
+  const stopAutopilotStable = useStableCallback(handleStopAutopilot);
+  const autopilotControllerCanPause = canMutateAutopilot && autopilotDisplay?.canPause === true;
+  const autopilotControllerCanResume = canMutateAutopilot && autopilotDisplay?.canResume === true;
+  const autopilotControllerCanStop = canStopActiveAutopilot && autopilotDisplay?.canStop === true;
+  const autopilotControllerCanEditRule =
+    canMutateAutopilot && autopilotDisplay?.canEditRule === true;
+  const autopilotControllerIsActive = isDiscussionAutopilotActive(autopilotRecord);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers the active discussion's autopilot actions for DiscussionTitle and CommandPalette
+  useEffect(() => {
+    if (!run || !supportsDiscussionAutopilot) return;
+    return registerDiscussionAutopilotController(environmentId, run.runId, {
+      canConfigure: canConfigureAutopilot,
+      canEditRule: autopilotControllerCanEditRule,
+      canPause: autopilotControllerCanPause,
+      canResume: autopilotControllerCanResume,
+      canStop: autopilotControllerCanStop,
+      isActive: autopilotControllerIsActive,
+      openConfig: openAutopilotConfigStable,
+      pause: pauseAutopilotStable,
+      resume: resumeAutopilotStable,
+      stop: stopAutopilotStable,
+    });
+  }, [
+    autopilotControllerCanEditRule,
+    autopilotControllerCanPause,
+    autopilotControllerCanResume,
+    autopilotControllerCanStop,
+    autopilotControllerIsActive,
+    canConfigureAutopilot,
+    environmentId,
+    openAutopilotConfigStable,
+    pauseAutopilotStable,
+    resumeAutopilotStable,
+    run,
+    stopAutopilotStable,
+    supportsDiscussionAutopilot,
   ]);
   const rememberImplementationSource = (threadId: ThreadId) => {
     if (!run) return;
@@ -2789,6 +2905,27 @@ export function DiscussionComposer({
           onClose={() => setImplementDialogRequest(null)}
         />
       ) : null}
+      {autopilotDialogOpen && canConfigureAutopilot && run && input && data ? (
+        <DiscussionAutopilotDialog
+          environmentId={environmentId}
+          gitCwd={gitCwd ?? null}
+          runId={run.runId}
+          discussionInput={input}
+          steps={data.steps}
+          members={members}
+          activeMemberIndices={activeMemberIndices}
+          selections={selections}
+          providers={providers}
+          visibleProviders={visibleProviders}
+          options={options}
+          pickerOptions={pickerOptions}
+          autopilotRecord={autopilotRecord}
+          initialRuntimeMode={compatibleRuntimeMode}
+          onOpenProviderSetup={onOpenProviderSetup}
+          onUpdated={refresh}
+          onClose={() => setAutopilotDialogOpen(false)}
+        />
+      ) : null}
       {sideChatPickerOpen && canStartSideChat ? (
         <DiscussionSideChatDialog
           members={members}
@@ -2962,6 +3099,22 @@ export function DiscussionComposer({
       ) : null}
       {ended || run?.status === "paused" ? (
         <div className="chat-composer-lane w-full shrink-0">
+          {supportsDiscussionAutopilot && autopilotRecord && audience === null ? (
+            <div className="mx-auto w-full min-w-0 max-w-(--chat-content-max-width) pt-2">
+              <DiscussionAutopilotStatusBar
+                record={autopilotRecord}
+                canMutate={canMutateAutopilot}
+                canStopActive={canStopActiveAutopilot}
+                mutating={mutatingAutopilot}
+                onOpenThread={handleOpenImplementationThread}
+                onEditRule={canConfigureAutopilot ? () => setAutopilotDialogOpen(true) : undefined}
+                onPause={canMutateAutopilot ? () => void handlePauseAutopilot() : undefined}
+                onResume={canMutateAutopilot ? () => void handleResumeAutopilot() : undefined}
+                onStop={canStopActiveAutopilot ? () => void handleStopAutopilot() : undefined}
+                onStart={canConfigureAutopilot ? () => setAutopilotDialogOpen(true) : undefined}
+              />
+            </div>
+          ) : null}
           <div className="mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) flex-wrap items-center justify-between gap-3 py-4 text-sm text-muted-foreground">
             <span role="status" className="min-w-0 flex-1 truncate">
               {run?.detail ?? (ended ? gt`This discussion has ended` : gt`Stopped`)}
@@ -3067,6 +3220,22 @@ export function DiscussionComposer({
                 </div>
               ) : null}
               <div className="relative min-w-0">
+                {supportsDiscussionAutopilot && autopilotRecord && audience === null ? (
+                  <DiscussionAutopilotStatusBar
+                    record={autopilotRecord}
+                    canMutate={canMutateAutopilot}
+                    canStopActive={canStopActiveAutopilot}
+                    mutating={mutatingAutopilot}
+                    onOpenThread={handleOpenImplementationThread}
+                    onEditRule={
+                      canConfigureAutopilot ? () => setAutopilotDialogOpen(true) : undefined
+                    }
+                    onPause={canMutateAutopilot ? () => void handlePauseAutopilot() : undefined}
+                    onResume={canMutateAutopilot ? () => void handleResumeAutopilot() : undefined}
+                    onStop={canStopActiveAutopilot ? () => void handleStopAutopilot() : undefined}
+                    onStart={canConfigureAutopilot ? () => setAutopilotDialogOpen(true) : undefined}
+                  />
+                ) : null}
                 <div
                   ref={setDiscussionMenuAnchor}
                   aria-hidden="true"
@@ -3085,6 +3254,8 @@ export function DiscussionComposer({
                   speakers={speakers}
                   disabled={busy}
                   canUseMultiMemberModes={canUseMultiMemberModes}
+                  showAutopilotAction={canConfigureAutopilot && autopilotRecord === null}
+                  onOpenAutopilot={() => setAutopilotDialogOpen(true)}
                   onSelectGroup={() => {
                     if (effectiveResponse === "normal" || effectiveResponse === "free") return;
                     setResponse(canUseMultiMemberModes ? lastGroupResponse : "normal");

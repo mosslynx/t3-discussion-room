@@ -10501,6 +10501,15 @@
   "49414ffb9aed57ab": "Quitar de la cola",
   "de5c52c3f47ff209": "Enviado por T3 Code",
   "ded43a280aed9f20": "Abrir hilo",
+  "98dd70ee67990861": "Editar regla",
+  "458ab15fd7fa1a2d": "Pausar",
+  "85f0584059bc66c8": "Reanudar",
+  "dfe4b1bbc1cf57d8": "Parada de emergencia",
+  "590feb09c4180665": "Detener",
+  "ef2f7b518d8656ad": "Piloto automático…",
+  "0dda11303ffd807e": "Evidencia coincidente:",
+  "42c84ab5dee814e2": "Regla de pausa:",
+  "24d13d81cd9963da": "Regla de pausa: Ninguna (se ejecuta de forma autónoma hasta completarse)",
   "ff18557e12c5dcb5": "Could not remove implementation from discussion",
   "2f7a2baa2beaa012": "No se pudo cancelar la revisión de fase",
   "e728aa788b5e2a1d": "No se pudo reactivar la revisión automática de fase",
@@ -13967,6 +13976,7 @@
   "9c45142470d6c22f": "Transferencia de fase finalizada.",
   "edf7bacada3dd400": "No se pudo leer un veredicto estructurado válido del resumen de la ronda. Revisa el resumen anterior y decide el siguiente paso manualmente.",
   "ada8a0ab6654e971": "Los revisores señalaron compromisos o desacuerdos que requieren tu decisión antes de continuar.",
+  "a4dd4340184f3939": "En pausa porque se cumplió tu regla de pausa personalizada. Revisa los detalles y reanuda cuando estés listo.",
   "71fdc71b0c6023ba": "Los revisores no encontraron bloqueos, pero la implementación informó progreso parcial. Comprueba los puntos pendientes antes de aceptar.",
   "0056282d71c11eda": "La implementación informó que está bloqueada y necesita tu intervención antes de continuar.",
   "490018036199aa8c": "Se alcanzó el límite de revisiones automáticas y aún hay bloqueos abiertos. Revisa los bloqueos anteriores para continuar manualmente.",
@@ -24197,6 +24207,28 @@
   "b355615798399629": "Volver a revisar instantánea",
   "53219dc15e8ba803": "Historial bajo demanda",
   "6dcf64cdcf049fb9": "Se envió el contexto principal con el historial visible pendiente adjunto como discussion-history.md.",
+  "fa352906c2aa9a04": ["Ronda ", ["count"]],
+  "79e310ef78a22f1d": "Debatiendo",
+  "57e4f86b259daf01": "Piloto automático · Debatiendo",
+  "f8edc1f7c5a44718": "Debatiendo y consensuando un plan antes de iniciar la implementación automáticamente.",
+  "3586e97bcd30462c": ["Etapa ", ["stage"], " · Rev. ", ["revision"]],
+  "bfe85adc7e9e845b": ["Etapa ", ["stage"]],
+  "c5a0756031c4b3a1": "Implementando",
+  "039fa4fd8162bd28": "Piloto automático · Implementando",
+  "2db9cbd7db4eb3fb": "Implementando, revisando y avanzando etapas de forma autónoma.",
+  "3a6608513b517908": "Piloto automático · Esperando tu respuesta",
+  "f1b19b1aff358b0b": "Se necesita una aprobación o respuesta tuya antes de que el piloto automático pueda continuar.",
+  "f453c5c09e5cfa24": "Esperando",
+  "e9fba13156b12e19": "El piloto automático está en pausa. Reanuda para continuar o detén esta ejecución.",
+  "9017992e3aed6fde": "Piloto automático · En pausa",
+  "1252b5afb39bae93": "Regla activada",
+  "111799a1a048b6ab": "En pausa",
+  "71a476e54b5eb7d4": "Piloto automático · Entregado",
+  "d1f6bb5f81d36b64": "La auditoría independiente final se aprobó y el piloto automático completó la entrega.",
+  "2513cfb128bd7b4d": "Entregado",
+  "d31e109dcd660868": "Piloto automático · Detenido",
+  "8b4e6c416f6c1800": "El piloto automático se detuvo. Inicia una nueva ejecución cuando estés listo.",
+  "7eeb68990e9b9f86": "Detenido",
   "50a6b63656458dae": "Libre",
   "b73b5c977e149972": "Resumiendo…",
   "844f581f32518746": ["Respondiendo a ", ["name"]],
@@ -24204,6 +24236,7 @@
   "5aaa678c8c0c2f54": "Buscar en la discusión",
   "7cc4885632947fc7": "Send revisions…",
   "1f40ad90cffb6de6": "Implement…",
+  "98b11dc71ab3f01f": "Editar regla del piloto automático…",
   "77dbdb1f4b8a0e94": ["Quitar ", ["model"]],
   "6b88c296860e05ef": "¿Quién debe responder?",
   "66b4fe0871164f62": "Ronda 1 · Respuestas independientes",
@@ -24361,6 +24394,14 @@
   "d11dc7784f4816af": "Diseño visual, casos límite, regresiones…",
   "9888dd2741a03e2c": "Seguimientos de discusión",
   "031d07b90f5bd2c9": [["count"], " rondas"],
+  "1514525565752a07": "Opcional: déjalo vacío para ejecutar de forma autónoma hasta completarse",
+  "b4bcc1eeec448662": "Guardar y reanudar",
+  "49565e102b8eb176": "Actualizar regla",
+  "ae366c03031024fe": "Iniciar piloto automático",
+  "745a66996cc6ecff": "Editar regla de pausa del piloto automático",
+  "42c9453d35bd2fd0": "Iniciar piloto automático de discusión",
+  "b331dddbb2563edb": "Actualiza cuándo debe pausarse el piloto automático para pedir tu confirmación.",
+  "f57f880ef0bb34bd": "Deja que esta discusión acuerde un plan, implemente, revise, corrija y entregue de forma autónoma.",
   "503b24451e9b6bb7": "Máx. revisiones automáticas",
   "6233baebde2e2902": [["count"], " veces"],
   "b390eb092140c92b": "Describe the revisions to send…",
@@ -24376,9 +24417,27 @@
   "c1eb18fae4987e6f": "The selected implementation thread is no longer active. Switch to New thread to dispatch.",
   "f4f7d1a8c1283e64": "This thread is running now. Your message will queue behind the current turn.",
   "89dc31c495d17f9a": "Implementer",
+  "bd372b7823fded96": "El espacio de trabajo actual requiere commits limpios entre etapas. Prefiere un nuevo worktree para ejecuciones ininterrumpidas del piloto automático.",
+  "5ca9ab2f3929aacd": "En el modo supervisado, las aprobaciones de herramientas pausarán el piloto automático y esperarán tu confirmación.",
   "12b27bbe45e15858": "New worktree",
   "0fc9e475ddec7595": "Current workspace",
   "8cea88ae57499fb4": "Only available when implementing with a discussion member.",
+  "6ec98d4811cd0b00": [
+    "Conserva el contexto público de la discusión de ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " en cuanto responda (se excluyen los chats privados)."
+  ],
+  "b5bfa541f5357887": [
+    "Lleva el contexto público de la discusión de ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " a un hilo editable (se excluyen los chats privados)."
+  ],
   "db04bf1d5138c4c7": [
     {
       "i": 1,
@@ -24425,6 +24484,9 @@
   "ba0d9d1527487b9c": "Enfoque de revisión (opcional)",
   "12d913b23c3073e8": "Seguimientos de discusión",
   "f561b65c0a07d61e": "Una sola ronda",
+  "15981ae6ef5ed1e5": "Pausar y preguntarme cuando…",
+  "790a2d46570f6d11": "Déjalo vacío para ejecutar todo el flujo: planificación, implementación, revisión y auditoría final.",
+  "cce309ec4b310808": "Actualizar regla",
   "20ea6ba8f17b44f7": "Máx. revisiones automáticas",
   "fd8bf2bc96707c7c": "El espacio de trabajo actual requiere un commit limpio para la revisión automática. Los cambios locales sin confirmar volverán a la revisión manual.",
   "87d0b7005cf0bc62": "Brief",
@@ -24461,6 +24523,11 @@
   "bed0c08e25559094": "Could not inherit member discussion memory. Public rounds remain readable via t3_discussion_read.",
   "0049adee1bf3f250": "Could not send follow-up to implementation thread.",
   "fa9222b02b17836f": "Follow-up sent, but could not update discussion link",
+  "8b202025a27678e1": "No se pudo iniciar el piloto automático.",
+  "ac5b1f55da5c31a0": "No se pudo pausar el piloto automático",
+  "c1738bffbc920f67": "No se pudo reanudar el piloto automático",
+  "1d1c6d9202c5c0d5": "No se pudo detener el piloto automático",
+  "681c956c44ab2caf": "No se pudo actualizar la regla de pausa.",
   "a27568d6bdc63be2": "Question only",
   "36d74c277e0d004a": [["_gt_1"], " replies shared publicly"],
   "8629d87e66a1d01f": [["_gt_1"], " replies"],
@@ -24523,7 +24590,12 @@
       }
     ]
   ],
+  "d27e03fdea4f9a98": "Piloto automático · Auditoría final",
+  "0687cd249386a317": "Piloto automático · Revisión de etapa",
+  "8f053723940c3163": "Piloto automático · Planificación",
+  "5ffb2bf73fb3af3d": "Auditoría final",
   "5037e32116333c3e": "Revisión de fase",
+  "40afb47e0dbc94b2": "Piloto automático",
   "cdeb93b381fbf6eb": "Enfoque de revisión:",
   "496f4b9a48eba645": "Completado",
   "67893820e0d44133": "Verificación",
@@ -24614,7 +24686,33 @@
       }
     ]
   ],
+  "020705f27fea0c97": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " etapa"],
+        "other": [["count"], " etapas"]
+      }
+    ]
+  ],
+  "6a62ae024eef4e61": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " revisión"],
+        "other": [["count"], " revisiones"]
+      }
+    ]
+  ],
   "72ee914c9f4daed0": "Debate entre agentes",
+  "58b8167017271424": "Editar regla del piloto automático…",
+  "65b09bf61448db6f": "Piloto automático de discusión…",
+  "59ffb38c9078578e": "Pausar piloto automático de discusión",
+  "b5a83aae356b1df8": "Reanudar piloto automático de discusión",
+  "6eb858079db12ecd": "Parada de emergencia del piloto automático de discusión",
+  "58afa3ddf8356b0b": "Detener piloto automático de discusión",
   "92709f8a21abd173": ["¿Eliminar la discusión \"", ["title"], "\"?"],
   "93aab65f0545b4ae": "Esto elimina permanentemente esta discusión y su transcripción.",
   "de38e4afae7c1145": "No se pudo eliminar la discusión",

@@ -42,6 +42,7 @@ import {
   AlertCircleIcon,
   AlertTriangleIcon,
   ArrowRightIcon,
+  BotIcon,
   CheckCircle2Icon,
   Columns2Icon,
   GitBranchIcon,
@@ -215,6 +216,20 @@ function DiscussionUserBubble({
       )}
       dir="auto"
     >
+      {message.autopilotTurn ? (
+        <div className="mb-1.5 flex items-center gap-1.5">
+          <Badge size="sm" variant="info">
+            <BotIcon aria-hidden />
+            {message.autopilotTurn.kind === "final_audit" ? (
+              <T>Autopilot · Final audit</T>
+            ) : message.autopilotTurn.kind === "stage_review" ? (
+              <T>Autopilot · Stage review</T>
+            ) : (
+              <T>Autopilot · Planning</T>
+            )}
+          </Badge>
+        </div>
+      ) : null}
       {message.shares?.map((id) => {
         const source = byId.get(id);
         if (!source) return null;
@@ -498,8 +513,14 @@ function DiscussionStageHandoffCard({
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <GitBranchIcon className="size-3.5 shrink-0 text-info" aria-hidden />
           <span className="font-medium text-foreground">
-            <T>Stage review</T>
+            {reviewTarget.isFinalAudit === true ? <T>Final audit</T> : <T>Stage review</T>}
           </span>
+          {reviewTarget.autopilotId ? (
+            <Badge size="sm" variant="info">
+              <BotIcon aria-hidden />
+              <T>Autopilot</T>
+            </Badge>
+          ) : null}
           {customStageLabel ? (
             <Badge size="sm" variant="secondary" className="max-w-44">
               <span className="truncate">{customStageLabel}</span>

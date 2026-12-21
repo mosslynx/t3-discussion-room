@@ -20,6 +20,7 @@ import {
   ArchiveIcon,
   ArchiveRestoreIcon,
   ArrowUpRightIcon,
+  BotIcon,
   ChevronDownIcon,
   CopyIcon,
   FolderIcon,
@@ -76,7 +77,10 @@ import {
   discussionSearchParamValue,
   recentDiscussions,
 } from "./discussion.logic";
-import { useDiscussionImplementController } from "./discussionLoopState";
+import {
+  useDiscussionAutopilotController,
+  useDiscussionImplementController,
+} from "./discussionLoopState";
 
 export function DiscussionTitle({
   environmentId,
@@ -131,6 +135,7 @@ export function DiscussionTitle({
   const titleButtonRef = useRef<HTMLButtonElement>(null);
   const live = useEnvironmentQuery(serverEnvironment.workflowsLive({ environmentId, input: {} }));
   const implementController = useDiscussionImplementController(environmentId, runId);
+  const autopilotController = useDiscussionAutopilotController(environmentId, runId);
   const recent = recentDiscussions(live.data?.runs ?? [], project);
   const activeRun = runId
     ? (recent.find((run) => run.runId === runId) ??
@@ -360,6 +365,17 @@ export function DiscussionTitle({
           >
             <PlayIcon />
             {implementController.hasContinueTarget ? <T>Send revisions…</T> : <T>Implement…</T>}
+          </MenuItem>
+        ) : null}
+        {autopilotController?.canConfigure ? (
+          <MenuItem
+            onClick={() => {
+              setMenuOpen(false);
+              autopilotController.openConfig();
+            }}
+          >
+            <BotIcon />
+            {autopilotController.canEditRule ? <T>Edit Autopilot rule…</T> : <T>Autopilot…</T>}
           </MenuItem>
         ) : null}
         {runId ? (
