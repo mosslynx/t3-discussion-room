@@ -19779,6 +19779,13 @@ it.live(
         let mutateShellOnNextGetShellFor: ThreadId | null = null;
         let mutateShellSkipFirst = false;
         let runSeq = 0;
+        const acceptedCommands = new Set<string>();
+        const barrierThreads: Array<ThreadId> = [];
+        let failNextSend: Deferred.Deferred<void> | null = null;
+        let sendGate: {
+          readonly started: Deferred.Deferred<MessageId>;
+          readonly release: Deferred.Deferred<void>;
+        } | null = null;
 
         const makeRun = (
           threadId: ThreadId,
@@ -19968,47 +19975,75 @@ it.live(
             readonly text: string;
             readonly outputSchema?: Readonly<Record<string, unknown>>;
           }) =>
-            Effect.gen(function* () {
-              const shell = threads.get(input.threadId)!;
-              const workspace = shell.worktreePath === null ? "root" : "worktree";
-              const run = makeRun(input.threadId, input.messageId, workspace, input.outputSchema);
-              const msg = {
-                id: input.messageId,
-                threadId: input.threadId,
-                runId: run.id,
-                nodeId: null,
-                role: "user",
-                createdBy: "system",
-                creationSource: "server",
-                text: input.text,
-                attachments: [],
-                streaming: false,
-                createdAt: NOW,
-                updatedAt: NOW,
-              } as unknown as OrchestrationV2ConversationMessage;
-              runsByThread.set(input.threadId, [...(runsByThread.get(input.threadId) ?? []), run]);
-              messagesByThread.set(input.threadId, [
-                ...(messagesByThread.get(input.threadId) ?? []),
-                msg,
-              ]);
-              threads.set(input.threadId, {
-                ...shell,
-                latestRunId: run.id,
-                activeRunId: run.id,
-                status: "running",
-                itemCount: shell.itemCount + 1,
-                updatedAt: DateTime.makeUnsafe(
-                  `2026-06-01T10:00:${String(Math.min(59, runSeq)).padStart(2, "0")}.000Z`,
-                ),
-              });
-              waitDeferredByRunId.set(run.id, yield* Deferred.make<OrchestrationV2Run>());
-              yield* Queue.offer(runStartedQueue, {
-                threadId: input.threadId,
-                run,
-                messageId: input.messageId,
-                kind: "send",
-              });
-              return { run, delivery: "started" as const };
+            Effect.uninterruptible(
+              Effect.gen(function* () {
+                const failed = failNextSend;
+                if (failed !== null) {
+                  failNextSend = null;
+                  yield* Deferred.succeed(failed, undefined);
+                  return yield* new OrchestratorProjectionError({
+                    threadId: input.threadId,
+                    cause: new Error("transient send failure"),
+                  });
+                }
+                const gate = sendGate;
+                if (gate !== null) {
+                  sendGate = null;
+                  yield* Deferred.succeed(gate.started, input.messageId);
+                  yield* Deferred.await(gate.release);
+                }
+                acceptedCommands.add(input.commandId);
+                const shell = threads.get(input.threadId)!;
+                const workspace = shell.worktreePath === null ? "root" : "worktree";
+                const run = makeRun(input.threadId, input.messageId, workspace, input.outputSchema);
+                const msg = {
+                  id: input.messageId,
+                  threadId: input.threadId,
+                  runId: run.id,
+                  nodeId: null,
+                  role: "user",
+                  createdBy: "system",
+                  creationSource: "server",
+                  text: input.text,
+                  attachments: [],
+                  streaming: false,
+                  createdAt: NOW,
+                  updatedAt: NOW,
+                } as unknown as OrchestrationV2ConversationMessage;
+                runsByThread.set(input.threadId, [
+                  ...(runsByThread.get(input.threadId) ?? []),
+                  run,
+                ]);
+                messagesByThread.set(input.threadId, [
+                  ...(messagesByThread.get(input.threadId) ?? []),
+                  msg,
+                ]);
+                threads.set(input.threadId, {
+                  ...shell,
+                  latestRunId: run.id,
+                  activeRunId: run.id,
+                  status: "running",
+                  itemCount: shell.itemCount + 1,
+                  updatedAt: DateTime.makeUnsafe(
+                    `2026-06-01T10:00:${String(Math.min(59, runSeq)).padStart(2, "0")}.000Z`,
+                  ),
+                });
+                waitDeferredByRunId.set(run.id, yield* Deferred.make<OrchestrationV2Run>());
+                yield* Queue.offer(runStartedQueue, {
+                  threadId: input.threadId,
+                  run,
+                  messageId: input.messageId,
+                  kind: "send",
+                });
+                return { run, delivery: "started" as const };
+              }),
+            ),
+          commandReceiptExists: (commandId: CommandId) =>
+            Effect.sync(() => acceptedCommands.has(commandId)),
+          withThreadCommandLock: <A, E, R>(threadId: ThreadId, effect: Effect.Effect<A, E, R>) =>
+            Effect.suspend(() => {
+              barrierThreads.push(threadId);
+              return effect;
             }),
           waitForThread: (input: {
             readonly threadId: ThreadId;
@@ -20052,6 +20087,7 @@ it.live(
           prepareRun: () => Effect.void,
           retryPreparation: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
           launch: (input: {
+            readonly commandId: CommandId;
             readonly threadId: ThreadId;
             readonly projectId: ProjectId;
             readonly title: string;
@@ -20070,6 +20106,7 @@ it.live(
                   yield* Deferred.succeed(gate.started, input.threadId);
                   yield* Deferred.await(gate.release);
                 }
+                acceptedCommands.add(input.commandId);
                 const workspace = input.workspaceStrategy.type;
                 const run = makeRun(
                   input.threadId,
@@ -20695,6 +20732,8 @@ it.live(
           );
           expect(deliveredRules?.status).toBe("delivered");
           expect(mutateShellOnNextGetShellFor).toBeNull();
+          // R4 P1-2: delivery checks and the delivered write ran under the impl thread's command lock.
+          expect(barrierThreads).toContain(implRules1.threadId);
           yield* workflows.cancel(runRules);
 
           // 3. Verifier #52 P1-2 edge cases:
@@ -20923,6 +20962,393 @@ it.live(
             resolveDiscussionAutopilot((yield* workflows.get(runEdge)).steps)?.status,
           ).not.toBe("delivered");
           yield* workflows.cancel(runEdge);
+
+          // 4. Astra R4: P1-1 rule change voids a pending revise intent, P1-6 failed refresh keeps the
+          //    old summary, P1-3 stop never waits on an unlocked send, P0-1 receipts gate pending
+          //    dispatches, P0-2 stop markers outlive deleted discussions and hold root, P1-5 re-pin.
+          const pollKv = (key: string, until: (raw: string | undefined) => boolean) =>
+            Effect.repeat(
+              Effect.yieldNow.pipe(
+                Effect.andThen(
+                  kv.get(key).pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+                ),
+              ),
+              { until },
+            );
+          const takeInterruptFor = (runIdToFind: RunId) =>
+            Effect.repeat(Queue.take(interruptEventsQueue), {
+              until: (event) => event.runId === runIdToFind,
+            });
+          const summaryStepOf = (steps: ReadonlyArray<{ readonly name: string }>, turn: number) =>
+            steps.find((step) => step.name === discussionSummaryStep(turn)) as
+              | { readonly status: string; readonly result: unknown }
+              | undefined;
+          yield* Queue.clear(starts);
+          yield* Queue.clear(runStartedQueue);
+          const { runId: runR4 } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: baseSha,
+              question: "Verify Astra R4 fixes",
+              mode: "chat",
+              participants: [...twoMembers],
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+            },
+            { idempotencyKey: "r4-main" },
+          );
+          for (const item of yield* takeSorted(2)) yield* finishAgent(item, "R4 plan ready");
+          yield* workflows.waitFor(runR4, (row) => row.detail === "message-1");
+          yield* workflows.updateDiscussion(
+            {
+              runId: runR4,
+              turn: 0,
+              action: {
+                _tag: "startAutopilot",
+                idempotencyKey: "r4-ap",
+                pauseRule: "R4 rule A",
+                implementer: {
+                  member: 0,
+                  workspace: "worktree",
+                  runtimeMode: "full-access",
+                  inheritMemberMemory: false,
+                  followUps: 0,
+                },
+              },
+            },
+            callerAuth,
+          );
+          const r4ApId = resolveDiscussionAutopilot(
+            (yield* workflows.get(runR4)).steps,
+          )!.autopilotId;
+          const r4StopKey = `${StepServices.DISCUSSION_AUTOPILOT_STOP_KEY_PREFIX}${runR4}:${r4ApId}`;
+          const r4PlanSum = yield* Queue.take(starts);
+          yield* finishAgent(
+            r4PlanSum,
+            "Ready\n```plan-verdict\n" +
+              JSON.stringify({ decision: "ready", reason: "Go.", openPoints: [] }) +
+              "\n```",
+          );
+          const implR4 = yield* Queue.take(runStartedQueue);
+          yield* completeRun(implR4.threadId, implR4.run.id, {
+            stage: "Stage 1",
+            status: "ready_for_review",
+            completed: ["Built the feature"],
+            verification: ["Tests pass"],
+            goalCompleted: false,
+          });
+          for (const item of yield* takeSorted(2))
+            yield* finishAgent(item, "Stage 1 needs a guard");
+          const r4Sum1 = yield* Queue.take(starts);
+          expect(r4Sum1.origin.step).toBe(discussionSummaryStep(1));
+          const r4SendFailed = yield* Deferred.make<void>();
+          failNextSend = r4SendFailed;
+          yield* finishAgent(
+            r4Sum1,
+            "Revise under rule A\n```stage-verdict\n" +
+              JSON.stringify({
+                decision: "revise",
+                reason: "Missing guard.",
+                blockers: ["Missing guard"],
+              }) +
+              "\n```",
+          );
+          // 4a: the revise send fails retryably, then the rule changes before the retry.
+          yield* Deferred.await(r4SendFailed);
+          yield* workflows.updateDiscussion(
+            {
+              runId: runR4,
+              turn: 1,
+              action: { _tag: "updateAutopilotRule", pauseRule: "R4 rule B" },
+            },
+            callerAuth,
+          );
+          const r4Refresh1 = yield* Queue.take(starts);
+          expect(r4Refresh1.origin.step).toBe(discussionSummaryStep(1));
+          expect(r4Refresh1.prompt).toContain("R4 rule B");
+          expect(yield* Queue.size(runStartedQueue)).toBe(0);
+          const keptDuringRefresh = summaryStepOf((yield* workflows.get(runR4)).steps, 1);
+          expect(keptDuringRefresh?.status).toBe("completed");
+          expect(JSON.stringify(keptDuringRefresh?.result)).toContain("Missing guard.");
+          // P1-6: a provider failure keeps the old summary-1 and retries the refresh.
+          yield* Deferred.succeed(turns.get(r4Refresh1.key)!, {
+            ending: "failed",
+            detail: "provider down",
+            reply: "",
+          });
+          const r4Refresh2 = yield* Queue.take(starts);
+          expect(r4Refresh2.origin.step).toBe(discussionSummaryStep(1));
+          expect(r4Refresh2.prompt).toContain("R4 rule B");
+          const keptAfterFailure = summaryStepOf((yield* workflows.get(runR4)).steps, 1);
+          expect(keptAfterFailure?.status).toBe("completed");
+          expect(JSON.stringify(keptAfterFailure?.result)).toContain("Missing guard.");
+          expect(yield* Queue.size(runStartedQueue)).toBe(0);
+
+          // 4b: the rule-B revise send blocks outside the discussion lock; stop must not wait on it.
+          const r4GateStarted = yield* Deferred.make<MessageId>();
+          const r4GateRelease = yield* Deferred.make<void>();
+          sendGate = { started: r4GateStarted, release: r4GateRelease };
+          yield* finishAgent(
+            r4Refresh2,
+            "Revise under rule B\n```stage-verdict\n" +
+              JSON.stringify({
+                decision: "revise",
+                reason: "Missing guard under rule B.",
+                blockers: ["Missing guard"],
+              }) +
+              "\n```",
+          );
+          const gatedReviseMessageId = yield* Deferred.await(r4GateStarted);
+          yield* Queue.clear(interruptEventsQueue);
+          const r4StopFiber = yield* Effect.forkScoped(
+            workflows.updateDiscussion({
+              runId: runR4,
+              turn: 1,
+              action: { _tag: "stopAutopilot", reason: "R4 emergency stop mid-send" },
+            }),
+          );
+          yield* waitForAutopilotStatus(runR4, (ap) => ap?.status === "stopped");
+          const stopWhileSending = JSON.parse(
+            (yield* kv.get(r4StopKey).pipe(Effect.provideService(SqlClient.SafeIntegers, false)))!,
+          );
+          expect(stopWhileSending.cleanupPending).toBe(true);
+          yield* Deferred.succeed(r4GateRelease, undefined);
+          const r4Runaway = yield* Queue.take(runStartedQueue);
+          expect(r4Runaway.messageId).toBe(gatedReviseMessageId);
+          yield* takeInterruptFor(r4Runaway.run.id);
+          yield* Fiber.join(r4StopFiber);
+          yield* pollKv(
+            r4StopKey,
+            (raw) => raw !== undefined && JSON.parse(raw).cleanupPending === false,
+          );
+
+          // 4c: a dispatch whose command was accepted but has not projected stays pending; one with no
+          //     receipt resolves at once.
+          const r4DispatchPrefix = `${StepServices.DISCUSSION_AUTOPILOT_DISPATCH_KEY_PREFIX}${runR4}:${r4ApId}:`;
+          const writeR4Dispatch = (
+            dispatchId: string,
+            messageId: MessageId,
+            commandId: CommandId,
+          ) =>
+            kv
+              .set(
+                `${r4DispatchPrefix}${dispatchId}`,
+                JSON.stringify({
+                  dispatchId,
+                  kind: "auto_revise",
+                  runId: runR4,
+                  autopilotId: r4ApId,
+                  projectId: PROJ_A,
+                  workspace: "worktree",
+                  targetThreadId: implR4.threadId,
+                  deterministicMessageId: messageId,
+                  commandId,
+                  createdAt: NOW_ISO,
+                }),
+              )
+              .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+          const reopenR4Cleanup = Effect.gen(function* () {
+            const current = JSON.parse(
+              (yield* kv
+                .get(r4StopKey)
+                .pipe(Effect.provideService(SqlClient.SafeIntegers, false)))!,
+            );
+            yield* kv
+              .set(r4StopKey, JSON.stringify({ ...current, cleanupPending: true }))
+              .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+          });
+          const projectLaggingRun = (messageId: MessageId) =>
+            Effect.sync(() => {
+              const run = makeRun(implR4.threadId, messageId, "worktree");
+              runsByThread.set(implR4.threadId, [
+                ...(runsByThread.get(implR4.threadId) ?? []),
+                run,
+              ]);
+              messagesByThread.set(implR4.threadId, [
+                ...(messagesByThread.get(implR4.threadId) ?? []),
+                {
+                  id: messageId,
+                  threadId: implR4.threadId,
+                  runId: run.id,
+                  nodeId: null,
+                  role: "user",
+                  createdBy: "system",
+                  creationSource: "server",
+                  text: "Lagging accepted dispatch",
+                  attachments: [],
+                  streaming: false,
+                  createdAt: NOW,
+                  updatedAt: NOW,
+                } as unknown as OrchestrationV2ConversationMessage,
+              ]);
+              return run;
+            });
+          const laggingCommand = CommandId.make("command:r4:lagging-accepted");
+          const laggingMessage = MessageId.make("message:r4:lagging-accepted");
+          acceptedCommands.add(laggingCommand);
+          yield* writeR4Dispatch("r4-lagging", laggingMessage, laggingCommand);
+          yield* writeR4Dispatch(
+            "r4-never-sent",
+            MessageId.make("message:r4:never-sent"),
+            CommandId.make("command:r4:never-sent"),
+          );
+          yield* reopenR4Cleanup;
+          yield* workflows.updateDiscussion({
+            runId: runR4,
+            turn: 1,
+            action: { _tag: "stopAutopilot" },
+          });
+          const stopWithLagging = JSON.parse(
+            (yield* kv.get(r4StopKey).pipe(Effect.provideService(SqlClient.SafeIntegers, false)))!,
+          );
+          expect(stopWithLagging.cleanupPending).toBe(true);
+          expect(
+            (stopWithLagging.pendingDispatches as ReadonlyArray<{ dispatchId: string }>).map(
+              (pd) => pd.dispatchId,
+            ),
+          ).toEqual(["r4-lagging"]);
+          yield* Queue.clear(interruptEventsQueue);
+          const laggingRun = yield* projectLaggingRun(laggingMessage);
+          yield* workflows.updateDiscussion({
+            runId: runR4,
+            turn: 1,
+            action: { _tag: "stopAutopilot" },
+          });
+          yield* takeInterruptFor(laggingRun.id);
+          yield* pollKv(
+            r4StopKey,
+            (raw) => raw !== undefined && JSON.parse(raw).cleanupPending === false,
+          );
+
+          // 4d: deleting the discussion keeps a still-cleaning stop marker (and its dispatch) until the
+          //     recovery sweep finishes cleanup, then drops the orphaned marker.
+          const laggingCommand2 = CommandId.make("command:r4:lagging-accepted-2");
+          const laggingMessage2 = MessageId.make("message:r4:lagging-accepted-2");
+          acceptedCommands.add(laggingCommand2);
+          yield* writeR4Dispatch("r4-lagging-2", laggingMessage2, laggingCommand2);
+          yield* reopenR4Cleanup;
+          yield* workflows.updateDiscussion({
+            runId: runR4,
+            turn: 1,
+            action: { _tag: "stopAutopilot" },
+          });
+          yield* workflows.updateDiscussion({ runId: runR4, turn: 1, action: { _tag: "delete" } });
+          const stopAfterDelete = JSON.parse(
+            (yield* kv.get(r4StopKey).pipe(Effect.provideService(SqlClient.SafeIntegers, false)))!,
+          );
+          expect(stopAfterDelete.cleanupPending).toBe(true);
+          expect(
+            yield* kv
+              .get(`${StepServices.DISCUSSION_AUTOPILOT_AUTH_KEY_PREFIX}${runR4}:${r4ApId}`)
+              .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+          ).toBeUndefined();
+          yield* Queue.clear(interruptEventsQueue);
+          const laggingRun2 = yield* projectLaggingRun(laggingMessage2);
+          yield* takeInterruptFor(laggingRun2.id);
+          yield* pollKv(r4StopKey, (raw) => raw === undefined);
+
+          // 4e: an orphaned root stop marker (its discussion already gone) blocks a root autopilot on
+          //     the same workspace until the recovery sweep finishes and drops it.
+          const orphanStopKey = `${StepServices.DISCUSSION_AUTOPILOT_STOP_KEY_PREFIX}run:r4:deleted-root:ap:r4:orphan`;
+          yield* kv
+            .set(
+              orphanStopKey,
+              JSON.stringify({
+                runId: "run:r4:deleted-root",
+                autopilotId: "ap:r4:orphan",
+                stoppedAt: NOW_ISO,
+                reason: "Orphaned stop",
+                cleanupPending: true,
+                discussionProject: PROJ_A,
+                workspace: "root",
+                workspaceRoot: repoDir,
+              }),
+            )
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+          yield* Queue.clear(starts);
+          yield* Queue.clear(runStartedQueue);
+          const { runId: runR4Root } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: baseSha,
+              question: "Verify R4 orphan root occupancy and OID re-pin",
+              mode: "chat",
+              participants: [...twoMembers],
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+            },
+            { idempotencyKey: "r4-root" },
+          );
+          for (const item of yield* takeSorted(2)) yield* finishAgent(item, "R4 root ready");
+          yield* workflows.waitFor(runR4Root, (row) => row.detail === "message-1");
+          const startRootAction = (idempotencyKey: string) => ({
+            runId: runR4Root,
+            turn: 0,
+            action: {
+              _tag: "startAutopilot" as const,
+              idempotencyKey,
+              implementer: {
+                member: 0,
+                workspace: "root" as const,
+                runtimeMode: "full-access" as const,
+                inheritMemberMemory: false,
+                followUps: 0 as const,
+              },
+            },
+          });
+          const blockedByOrphan = yield* Effect.flip(
+            workflows.updateDiscussion(startRootAction("r4-root-blocked"), callerAuth),
+          );
+          expect(blockedByOrphan.message).toContain("still finishing emergency stop cleanup");
+          yield* pollKv(orphanStopKey, (raw) => raw === undefined);
+          yield* workflows.updateDiscussion(startRootAction("r4-root-start"), callerAuth);
+
+          // 4f: tamper the stored baseline to a nonexistent 40-hex OID; the first launch re-pins HEAD.
+          const fakeOid = "0123456789abcdef0123456789abcdef01234567";
+          const rootDetail = yield* workflows.get(runR4Root);
+          const rootAp = resolveDiscussionAutopilot(rootDetail.steps)!;
+          const nextApSeq =
+            Math.max(
+              0,
+              ...rootDetail.steps
+                .map((step) => /^autopilot-(\d+)$/.exec(step.name)?.[1])
+                .filter((seq): seq is string => seq !== undefined)
+                .map(Number),
+            ) + 1;
+          yield* workflowStore.recordDiscussionChange(runR4Root, `autopilot-${nextApSeq}`, {
+            ...rootAp,
+            initialBaseRef: fakeOid,
+          });
+          const rootAuthKey = `${StepServices.DISCUSSION_AUTOPILOT_AUTH_KEY_PREFIX}${runR4Root}:${rootAp.autopilotId}`;
+          const rootAuth = JSON.parse(
+            (yield* kv
+              .get(rootAuthKey)
+              .pipe(Effect.provideService(SqlClient.SafeIntegers, false)))!,
+          );
+          yield* kv
+            .set(rootAuthKey, JSON.stringify({ ...rootAuth, initialBaseRef: fakeOid }))
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+          expect(
+            resolveDiscussionAutopilot((yield* workflows.get(runR4Root)).steps)?.initialBaseRef,
+          ).toBe(fakeOid);
+          const r4RootPlan = yield* Queue.take(starts);
+          yield* finishAgent(
+            r4RootPlan,
+            "Ready\n```plan-verdict\n" +
+              JSON.stringify({ decision: "ready", reason: "Go.", openPoints: [] }) +
+              "\n```",
+          );
+          const r4RootLaunch = yield* Queue.take(runStartedQueue);
+          expect(r4RootLaunch.kind).toBe("launch");
+          expect(
+            resolveDiscussionAutopilot((yield* workflows.get(runR4Root)).steps)?.initialBaseRef,
+          ).toBe(baseSha);
+          yield* workflows.updateDiscussion({
+            runId: runR4Root,
+            turn: 0,
+            action: { _tag: "stopAutopilot", reason: "R4 done" },
+          });
+          yield* workflows.cancel(runR4Root);
         }).pipe(
           Effect.provide(
             Layer.mergeAll(

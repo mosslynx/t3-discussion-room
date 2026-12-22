@@ -582,6 +582,18 @@ export interface ThreadManagementServiceShape {
   }) => Effect.Effect<boolean>;
   /** Receipt replays start no work; skip enablement checks with the same command id so settings cannot reject accepted retries. */
   readonly hasReceipt: (commandId: CommandId) => Effect.Effect<boolean>;
+  /** Like hasReceipt, but fails when receipts cannot be read, so an unknown answer never reads as "never accepted". */
+  readonly commandReceiptExists?: (
+    commandId: CommandId,
+  ) => Effect.Effect<boolean, CommandReceiptStore.CommandReceiptStoreV2Error>;
+  /**
+   * Runs `effect` holding the thread's command lock, so no message, run start, or wake on that
+   * thread commits meanwhile. Not reentrant: never dispatch to the same thread inside it.
+   */
+  readonly withThreadCommandLock?: <A, E, R>(
+    threadId: ThreadId,
+    effect: Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E, R>;
   readonly waitForThread: (
     input: ThreadManagementWaitInput,
   ) => Effect.Effect<ThreadManagementWaitResult, ThreadManagementError>;
@@ -2303,6 +2315,14 @@ const make = Effect.gen(function* () {
                 ownedChildRunIds.has(childTask.runId),
             );
           if (!hasLiveScopedTask && !hasOwnedGrandchildren) return;
+          if (hasLiveScopedTask && ownedChildRunIds.size === 0) {
+            // The live task's child run has not projected yet: fail so a scoped stop retries
+            // instead of widening to the whole child thread or reporting clean.
+            return yield* new Orchestrator.OrchestratorProjectionError({
+              threadId,
+              cause: "Active delegated task has no projected child run yet.",
+            });
+          }
           if (hasLiveScopedTask && ownedChildRunIds.size > 0) {
             const liveOwnedRuns = child.runs.filter(
               (run) =>
@@ -2555,6 +2575,18 @@ const make = Effect.gen(function* () {
     assertProviderInstanceEnabled,
     isProviderInstanceEnabledForProject,
     hasReceipt,
+    commandReceiptExists: Effect.fn("ThreadManagementService.commandReceiptExists")(
+      function* (commandId) {
+        return Option.isSome(yield* receipts.getByCommandId(commandId));
+      },
+    ),
+    withThreadCommandLock: Effect.fn("ThreadManagementService.withThreadCommandLock")(function* <
+      A,
+      E,
+      R,
+    >(threadId: ThreadId, effect: Effect.Effect<A, E, R>) {
+      return yield* threadDispatch.withLock(threadId, effect);
+    }),
     waitForThread,
     settleAfterRun,
     settleThread,

@@ -4183,6 +4183,56 @@ it.effect(
       const afterChildB = yield* orchestrator.getThreadProjection(childThreadB);
       const liveOwnedAfter = afterChildB.runs.find((r) => r.id === task2ChildRun.id)!;
       expect(liveOwnedAfter.status).not.toBe("running");
+
+      // A live scoped task whose child run has not projected yet must fail the scoped stop (so
+      // autopilot cleanup retries) instead of widening to the child thread or reporting clean.
+      const unprojectedChildId = ThreadId.make("thread:thread-management:scoped-stop-unprojected");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("scoped:unprojected:create"),
+        threadId: unprojectedChildId,
+        projectId,
+        title: "Unprojected child",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("scoped:task3:live-unprojected"),
+            type: "subagent.updated",
+            threadId: parentId,
+            runId: parentRun1.id,
+            occurredAt: now,
+            payload: {
+              ...task2,
+              id: `${task2.id}:unprojected` as typeof task2.id,
+              prompt: "Live task without a projected child run",
+              childThreadId: unprojectedChildId,
+              status: "running",
+              updatedAt: now,
+            },
+          },
+        ],
+      });
+      const unresolved = yield* Effect.flip(
+        threads.stopDelegatedTasks({
+          threadId: parentId,
+          commandId: CommandId.make("scoped:stop-delegated:unprojected"),
+          reason: "Autopilot emergency stop",
+          parentRunIds: new Set([parentRun1.id]),
+        }),
+      );
+      expect(unresolved._tag).toBe("OrchestratorProjectionError");
+      const userRunAfterRetry = (yield* orchestrator.getThreadProjection(childThreadA)).runs.find(
+        (r) => r.id === userFollowUpRun.id,
+      )!;
+      expect(userRunAfterRetry.status).toBe("running");
     }).pipe(Effect.provide(layer));
   },
 );
