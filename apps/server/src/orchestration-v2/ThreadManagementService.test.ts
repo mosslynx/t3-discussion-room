@@ -4018,3 +4018,171 @@ it.effect(
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.effect(
+  "stopDelegatedTasks with parentRunIds spares new user runs on reused child threads while stopping live owned delegated runs",
+  () => {
+    const projectId = ProjectId.make("project:thread-management:scoped-stop");
+    const parentId = ThreadId.make("thread:thread-management:scoped-stop-parent");
+    const layer = makeLayer();
+
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const now = yield* DateTime.now;
+
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("scoped:parent:create"),
+        threadId: parentId,
+        projectId,
+        title: "Scoped Parent",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("scoped:parent:run1"),
+        threadId: parentId,
+        messageId: MessageId.make("scoped:parent:run1"),
+        text: "Run 1 delegates two child tasks",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const parentRun1 = (yield* orchestrator.getThreadProjection(parentId)).runs[0]!;
+
+      // Task 1: completes on childThreadA, after which the user starts a fresh unrelated run on childThreadA.
+      yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make("scoped:delegate:1"),
+        parentThreadId: parentId,
+        parentRunId: parentRun1.id,
+        parentNodeId: parentRun1.rootNodeId!,
+        task: "Completed child task",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        completionWake: "always",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      // Task 2: stays running on childThreadB and MUST be stopped by scoped parentRunIds.
+      yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make("scoped:delegate:2"),
+        parentThreadId: parentId,
+        parentRunId: parentRun1.id,
+        parentNodeId: parentRun1.rootNodeId!,
+        task: "Live child task",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        completionWake: "always",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const parentSubagents = (yield* orchestrator.getThreadProjection(parentId)).subagents;
+      const task1 = parentSubagents.find((t) => t.prompt === "Completed child task")!;
+      const task2 = parentSubagents.find((t) => t.prompt === "Live child task")!;
+      const childThreadA = task1.childThreadId!;
+      const childThreadB = task2.childThreadId!;
+
+      // Complete Task 1 and its child run cleanly.
+      const task1ChildRun = (yield* orchestrator.getThreadProjection(childThreadA)).runs[0]!;
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("scoped:childA:complete"),
+            type: "run.updated",
+            threadId: childThreadA,
+            runId: task1ChildRun.id,
+            occurredAt: now,
+            payload: { ...task1ChildRun, status: "completed", startedAt: now, completedAt: now },
+          },
+          {
+            id: EventId.make("scoped:task1:complete"),
+            type: "subagent.updated",
+            threadId: parentId,
+            runId: parentRun1.id,
+            occurredAt: now,
+            payload: {
+              ...task1,
+              status: "completed",
+              result: "Done",
+              completedAt: now,
+              updatedAt: now,
+            },
+          },
+        ],
+      });
+
+      // User starts an independent follow-up run on reused childThreadA (NOT owned by task1!).
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("scoped:childA:user-followup"),
+        threadId: childThreadA,
+        messageId: MessageId.make("scoped:childA:user-followup"),
+        text: "Unrelated user follow-up on reused child thread",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const userFollowUpRun = (yield* orchestrator.getThreadProjection(childThreadA)).runs.find(
+        (r) => r.id !== task1ChildRun.id,
+      )!;
+      expect(userFollowUpRun.delegatedTaskId).not.toBe(task1.id);
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("scoped:childA:user-running"),
+            type: "run.updated",
+            threadId: childThreadA,
+            runId: userFollowUpRun.id,
+            occurredAt: now,
+            payload: { ...userFollowUpRun, status: "running", startedAt: now },
+          },
+        ],
+      });
+
+      // Mark Task 2's child run as running.
+      const task2ChildRun = (yield* orchestrator.getThreadProjection(childThreadB)).runs[0]!;
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("scoped:childB:running"),
+            type: "run.updated",
+            threadId: childThreadB,
+            runId: task2ChildRun.id,
+            occurredAt: now,
+            payload: { ...task2ChildRun, status: "running", startedAt: now },
+          },
+        ],
+      });
+
+      // Scoped stop for parentRun1 MUST stop live Task 2 on childThreadB while sparing userFollowUpRun on childThreadA!
+      yield* threads.stopDelegatedTasks({
+        threadId: parentId,
+        commandId: CommandId.make("scoped:stop-delegated"),
+        reason: "Autopilot emergency stop",
+        parentRunIds: new Set([parentRun1.id]),
+      });
+
+      const afterChildA = yield* orchestrator.getThreadProjection(childThreadA);
+      const userRunAfter = afterChildA.runs.find((r) => r.id === userFollowUpRun.id)!;
+      expect(userRunAfter.status).toBe("running");
+
+      const afterChildB = yield* orchestrator.getThreadProjection(childThreadB);
+      const liveOwnedAfter = afterChildB.runs.find((r) => r.id === task2ChildRun.id)!;
+      expect(liveOwnedAfter.status).not.toBe("running");
+    }).pipe(Effect.provide(layer));
+  },
+);

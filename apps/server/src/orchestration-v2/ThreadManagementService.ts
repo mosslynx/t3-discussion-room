@@ -2203,13 +2203,148 @@ const make = Effect.gen(function* () {
     "ThreadManagementService.stopDelegatedTasks",
   )(function* (input) {
     const { subagents } = yield* orchestrator.getThreadRecords(input.threadId, ["subagents"]);
-    const scopedSubagents =
-      input.parentRunIds === undefined
-        ? subagents
-        : subagents.filter((task) => task.runId !== null && input.parentRunIds!.has(task.runId));
+    const isScopedByParentRuns = input.parentRunIds !== undefined;
+    const scopedSubagents = isScopedByParentRuns
+      ? subagents.filter(
+          (task) =>
+            task.runId !== null && input.parentRunIds!.has(task.runId) && task.createdBy !== "user",
+        )
+      : subagents;
     const failures: Array<
       Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
     > = [];
+    if (isScopedByParentRuns) {
+      const scopedTasksByChildThread = new Map<ThreadId, Array<(typeof scopedSubagents)[number]>>();
+      for (const task of scopedSubagents) {
+        if (task.origin !== "app_owned") continue;
+        if (task.childThreadId === null) {
+          if (task.remoteChild === undefined || !isOrchestrationV2WorkActive(task.status)) continue;
+          const commandId = CommandId.make(`${input.commandId}:stop:${task.id}`);
+          yield* (input.remoteDispatch ?? dispatch)(
+            task.result === null
+              ? {
+                  type: "delegated_task.remote.complete",
+                  commandId,
+                  parentThreadId: input.threadId,
+                  taskId: task.id,
+                  status: "interrupted",
+                  result:
+                    input.reason === undefined
+                      ? "Stopped with its parent."
+                      : `Stopped with its parent: ${input.reason}`,
+                }
+              : {
+                  type: "delegated_task.remote.stop",
+                  commandId,
+                  parentThreadId: input.threadId,
+                  taskId: task.id,
+                },
+          ).pipe(
+            Effect.catch((error) =>
+              Effect.logWarning("Unable to stop a delegated task", {
+                parentThreadId: input.threadId,
+                taskId: task.id,
+                error,
+              }).pipe(Effect.andThen(Effect.sync(() => failures.push(error)))),
+            ),
+          );
+          continue;
+        }
+        const existing = scopedTasksByChildThread.get(task.childThreadId) ?? [];
+        existing.push(task);
+        scopedTasksByChildThread.set(task.childThreadId, existing);
+      }
+
+      for (const [threadId, tasksOnChild] of scopedTasksByChildThread) {
+        const scopedTaskIds = new Set(tasksOnChild.map((task) => task.id));
+        const hasLiveScopedTask = tasksOnChild.some((task) =>
+          isOrchestrationV2WorkActive(task.status),
+        );
+        yield* Effect.gen(function* () {
+          const child = yield* orchestrator.getThreadRecords(threadId, ["runs", "subagents"]);
+          if (child.thread.deletedAt !== null) return;
+          // Resolve only runs on this child thread actually owned by the scoped delegated tasks
+          // (including restart/usage-limit continuations) so later user runs on reused threads stay untouched.
+          const ownedChildRunIds = new Set<RunId>();
+          for (const run of child.runs) {
+            if (
+              (run.delegatedTaskId !== undefined && scopedTaskIds.has(run.delegatedTaskId)) ||
+              (run.delegatedTaskId === undefined &&
+                run.ordinal === 1 &&
+                child.thread.forkedFrom !== null &&
+                child.thread.forkedFrom.type === "node" &&
+                scopedTaskIds.has(child.thread.forkedFrom.nodeId))
+            ) {
+              ownedChildRunIds.add(run.id);
+            }
+          }
+          let expanded = true;
+          while (expanded) {
+            expanded = false;
+            for (const run of child.runs) {
+              if (ownedChildRunIds.has(run.id)) continue;
+              if (
+                (run.restartContinuationOfRunId !== undefined &&
+                  ownedChildRunIds.has(run.restartContinuationOfRunId)) ||
+                (run.usageLimitContinuationOfRunId !== undefined &&
+                  ownedChildRunIds.has(run.usageLimitContinuationOfRunId))
+              ) {
+                ownedChildRunIds.add(run.id);
+                expanded = true;
+              }
+            }
+          }
+          const hasOwnedGrandchildren =
+            ownedChildRunIds.size > 0 &&
+            child.subagents.some(
+              (childTask) =>
+                childTask.origin === "app_owned" &&
+                childTask.runId !== null &&
+                ownedChildRunIds.has(childTask.runId),
+            );
+          if (!hasLiveScopedTask && !hasOwnedGrandchildren) return;
+          if (hasLiveScopedTask && ownedChildRunIds.size > 0) {
+            const liveOwnedRuns = child.runs.filter(
+              (run) =>
+                ownedChildRunIds.has(run.id) &&
+                (run.status === "preparing" ||
+                  run.status === "starting" ||
+                  run.status === "running" ||
+                  run.status === "queued" ||
+                  run.status === "waiting"),
+            );
+            for (const run of liveOwnedRuns) {
+              yield* orchestrator.interruptRunFollowingRestart({
+                type: "run.interrupt",
+                commandId: CommandId.make(`${input.commandId}:stop:${threadId}:${run.id}`),
+                threadId,
+                runId: run.id,
+                ...(input.reason === undefined ? {} : { reason: input.reason }),
+              });
+            }
+          }
+          if (hasOwnedGrandchildren) {
+            yield* stopDelegatedTasks({
+              threadId,
+              commandId: input.commandId,
+              reason: input.reason,
+              parentRunIds: ownedChildRunIds,
+            });
+          }
+        }).pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("Unable to stop a delegated task", {
+              parentThreadId: input.threadId,
+              threadId,
+              error,
+            }).pipe(Effect.andThen(Effect.sync(() => failures.push(error)))),
+          ),
+        );
+      }
+      if (failures[0] !== undefined) return yield* failures[0];
+      return;
+    }
+
     const activeChildThreadIds = new Set(
       scopedSubagents.flatMap((task) =>
         task.origin === "app_owned" &&
