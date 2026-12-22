@@ -1975,20 +1975,44 @@ describe("P0-2 unified final-delivery acceptance and goal completion", () => {
     });
   });
 
-  it("R3 P1-5 validates 40-hex Git commit OIDs and pauses on missing or non-OID initialBaseRef instead of looping re_audit", () => {
+  it("R3/R4 P1-5 validates 40-hex SHA-1 and 64-hex SHA-256 Git commit OIDs and pauses on missing or non-OID initialBaseRef instead of looping re_audit", () => {
+    const sha256Base = "b".repeat(64);
+    const sha256Snap = "c".repeat(64);
     expect(isGitCommitOid("a".repeat(40))).toBe(true);
     expect(isGitCommitOid("ABCDEF0123456789abcdef0123456789ABCDEF01")).toBe(true);
     expect(isGitCommitOid(` ${"f".repeat(40)} `)).toBe(true);
+    expect(isGitCommitOid(sha256Base)).toBe(true);
+    expect(isGitCommitOid("0123456789abcdefABCDEF01234567890123456789abcdefABCDEF0123456789")).toBe(
+      true,
+    );
+    expect(isGitCommitOid(` ${sha256Snap} `)).toBe(true);
     expect(isGitCommitOid("main")).toBe(false);
     expect(isGitCommitOid("HEAD")).toBe(false);
     expect(isGitCommitOid("refs/heads/main")).toBe(false);
     expect(isGitCommitOid("a".repeat(7))).toBe(false);
     expect(isGitCommitOid("a".repeat(39))).toBe(false);
     expect(isGitCommitOid("a".repeat(41))).toBe(false);
+    expect(isGitCommitOid("a".repeat(63))).toBe(false);
+    expect(isGitCommitOid("a".repeat(65))).toBe(false);
     expect(isGitCommitOid("g".repeat(40))).toBe(false);
+    expect(isGitCommitOid("g".repeat(64))).toBe(false);
     expect(isGitCommitOid("")).toBe(false);
     expect(isGitCommitOid(null)).toBe(false);
     expect(isGitCommitOid(undefined)).toBe(false);
+
+    // 64-hex SHA-256 Git repository commit OIDs are accepted for final delivery
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        autopilot: { ...validAutopilot, initialBaseRef: sha256Base },
+        review: { ...validReview, preparedCompareBase: sha256Base, snapshotOid: sha256Snap },
+        expectedReviewId: "review-final",
+        expectedRunId: settledRunId,
+        actualCompareBase: sha256Base.toUpperCase(),
+        actualSnapshotOid: sha256Snap,
+        singleSelfReview: false,
+        validIndependentReviewCount: 2,
+      }),
+    ).toEqual({ accepted: true, action: "deliver" });
 
     // Non-OID branch name initialBaseRef pauses cleanly even if compareBase matches "main"
     expect(

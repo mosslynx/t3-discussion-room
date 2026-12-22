@@ -33,7 +33,7 @@ const MAX_PLAN_VERDICT_OPEN_POINTS = 20;
 const MAX_PLAN_VERDICT_OPEN_POINT_CHARS = 400;
 const MAX_PLAN_VERDICT_PAUSE_EVIDENCE_CHARS = 600;
 const MAX_DELIVERY_SUMMARY_CHARS = 2_000;
-const GIT_COMMIT_OID_PATTERN = /^[0-9a-f]{40}$/i;
+const GIT_COMMIT_OID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
 export function isGitCommitOid(value: string | null | undefined): value is string {
   return typeof value === "string" && GIT_COMMIT_OID_PATTERN.test(value.trim());
