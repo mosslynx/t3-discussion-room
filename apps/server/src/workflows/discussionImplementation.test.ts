@@ -90,8 +90,10 @@ import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import {
   DiscussionPublicPortableContext,
+  OrchestratorCommandPreviouslyRejectedError,
   OrchestratorProjectionError,
   OrchestratorRequireIdleMismatchError,
+  REQUIRE_IDLE_AFTER_RUN_MISMATCH_MARKER,
 } from "../orchestration-v2/Orchestrator.ts";
 import { ProjectionStoreThreadNotFoundError } from "../orchestration-v2/ProjectionStore.ts";
 import { checkOutput } from "../orchestration-v2/runOutput.ts";
@@ -19782,6 +19784,13 @@ it.live(
         const receiptStatuses = new Map<string, "accepted" | "rejected">();
         const barrierThreads: Array<ThreadId> = [];
         let failNextSend: Deferred.Deferred<void> | null = null;
+        let rejectNextSendWithRequireIdle: ((commandId: CommandId) => Effect.Effect<void>) | null =
+          null;
+        let failNextGetThreadRecordsFor: ThreadId | null = null;
+        let failNextReceiptStatusFor: CommandId | null = null;
+        let replayedRejectedCommandCount = 0;
+        let unknownReceiptStatusCount = 0;
+        let transientRecheckFailureCount = 0;
         let sendGate: {
           readonly started: Deferred.Deferred<MessageId>;
           readonly release: Deferred.Deferred<void>;
@@ -19938,34 +19947,46 @@ it.live(
             fields?: ReadonlyArray<string>,
             filter?: { readonly messageIds?: ReadonlyArray<MessageId> },
           ) =>
-            Effect.sync(() => {
-              const allMessages = messagesByThread.get(id) ?? [];
-              const filteredMessages =
-                filter?.messageIds !== undefined
-                  ? allMessages.filter((message) => filter.messageIds!.includes(message.id))
-                  : allMessages;
-              const shell = threads.get(id)!;
-              return {
-                thread: shell,
-                runs: runsByThread.get(id) ?? [],
-                attempts: [],
-                checkpoints: [],
-                ...(fields === undefined || fields.includes("messages")
-                  ? { messages: filteredMessages }
-                  : {}),
-                subagents: [],
-                providerThreads: [
-                  {
-                    id: shell.activeProviderThreadId,
-                    appThreadId: id,
-                    providerInstanceId: PROVIDER_A,
-                    pendingBackgroundTasks: [],
-                  },
-                ],
-                turnItems: [],
-                contextTransfers: [],
-                contextHandoffs: [],
-              };
+            Effect.suspend(() => {
+              if (failNextGetThreadRecordsFor === id) {
+                failNextGetThreadRecordsFor = null;
+                transientRecheckFailureCount += 1;
+                return Effect.fail(
+                  new OrchestratorProjectionError({
+                    threadId: id,
+                    cause: new Error("transient cohort re-check failure"),
+                  }),
+                );
+              }
+              return Effect.sync(() => {
+                const allMessages = messagesByThread.get(id) ?? [];
+                const filteredMessages =
+                  filter?.messageIds !== undefined
+                    ? allMessages.filter((message) => filter.messageIds!.includes(message.id))
+                    : allMessages;
+                const shell = threads.get(id)!;
+                return {
+                  thread: shell,
+                  runs: runsByThread.get(id) ?? [],
+                  attempts: [],
+                  checkpoints: [],
+                  ...(fields === undefined || fields.includes("messages")
+                    ? { messages: filteredMessages }
+                    : {}),
+                  subagents: [],
+                  providerThreads: [
+                    {
+                      id: shell.activeProviderThreadId,
+                      appThreadId: id,
+                      providerInstanceId: PROVIDER_A,
+                      pendingBackgroundTasks: [],
+                    },
+                  ],
+                  turnItems: [],
+                  contextTransfers: [],
+                  contextHandoffs: [],
+                };
+              });
             }),
           sendToThread: (input: {
             readonly projectId: ProjectId;
@@ -19984,6 +20005,27 @@ it.live(
                   return yield* new OrchestratorProjectionError({
                     threadId: input.threadId,
                     cause: new Error("transient send failure"),
+                  });
+                }
+                if (receiptStatuses.get(input.commandId) === "rejected") {
+                  replayedRejectedCommandCount += 1;
+                  return yield* new OrchestratorCommandPreviouslyRejectedError({
+                    commandId: input.commandId,
+                    commandType: "message.dispatch",
+                    detail: `${REQUIRE_IDLE_AFTER_RUN_MISMATCH_MARKER} Replayed rejected collect_report receipt.`,
+                  });
+                }
+                const rejectOnce = rejectNextSendWithRequireIdle;
+                if (rejectOnce !== null) {
+                  rejectNextSendWithRequireIdle = null;
+                  receiptStatuses.set(input.commandId, "rejected");
+                  yield* rejectOnce(input.commandId);
+                  return yield* new OrchestratorRequireIdleMismatchError({
+                    commandId: input.commandId,
+                    commandType: "message.dispatch",
+                    threadId: input.threadId,
+                    reason:
+                      "Thread is no longer idle at the expected run for automatic stage revision.",
                   });
                 }
                 const gate = sendGate;
@@ -20039,7 +20081,14 @@ it.live(
               }),
             ),
           commandReceiptStatus: (commandId: CommandId) =>
-            Effect.sync(() => receiptStatuses.get(commandId) ?? ("missing" as const)),
+            Effect.sync(() => {
+              if (failNextReceiptStatusFor === commandId) {
+                failNextReceiptStatusFor = null;
+                unknownReceiptStatusCount += 1;
+                return "unknown" as const;
+              }
+              return receiptStatuses.get(commandId) ?? ("missing" as const);
+            }),
           withThreadCommandLock: <A, E, R>(threadId: ThreadId, effect: Effect.Effect<A, E, R>) =>
             Effect.suspend(() => {
               barrierThreads.push(threadId);
@@ -21498,6 +21547,401 @@ it.live(
             `${StepServices.DISCUSSION_AUTOPILOT_STOP_KEY_PREFIX}${runR4Root}:${rootAp.autopilotId}`,
             (raw) => raw === undefined,
           );
+
+          // 4i: resuming a failed missing_stage_report review after a late-arriving stage report
+          //     lands on the cohort re-arms and enters review directly without an extra revision turn.
+          yield* Queue.clear(starts);
+          yield* Queue.clear(runStartedQueue);
+          const { runId: runLateReport } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: baseSha,
+              question: "Verify late stage report recovery on resume",
+              mode: "chat",
+              participants: [...twoMembers],
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+            },
+            { idempotencyKey: "r4-late-report-resume" },
+          );
+          for (const item of yield* takeSorted(2)) yield* finishAgent(item, "Late report plan");
+          yield* workflows.waitFor(runLateReport, (row) => row.detail === "message-1");
+          yield* workflows.updateDiscussion(
+            {
+              runId: runLateReport,
+              turn: 0,
+              action: {
+                _tag: "startAutopilot",
+                idempotencyKey: "r4-late-report-start",
+                implementer: {
+                  member: 0,
+                  workspace: "worktree",
+                  runtimeMode: "full-access",
+                  inheritMemberMemory: false,
+                  followUps: 0,
+                },
+              },
+            },
+            callerAuth,
+          );
+          const latePlanSum = yield* Queue.take(starts);
+          yield* finishAgent(
+            latePlanSum,
+            "Ready\n```plan-verdict\n" +
+              JSON.stringify({ decision: "ready", reason: "Go.", openPoints: [] }) +
+              "\n```",
+          );
+          const lateImpl = yield* Queue.take(runStartedQueue);
+          yield* completeRun(lateImpl.threadId, lateImpl.run.id);
+          const lateCol1 = yield* Queue.take(runStartedQueue);
+          yield* completeRun(lateCol1.threadId, lateCol1.run.id);
+          const lateCol2 = yield* Queue.take(runStartedQueue);
+          yield* completeRun(lateCol2.threadId, lateCol2.run.id);
+          yield* waitForAutopilotStatus(runLateReport, (ap) => ap?.status === "paused");
+          const failedLateRev = resolveDiscussionStageReviews(
+            (yield* workflows.get(runLateReport)).steps,
+          ).at(-1);
+          expect(failedLateRev?.status).toBe("failed");
+          expect(failedLateRev?.reasonCode).toBe("missing_stage_report");
+
+          // Late t3_submit_output lands on the original implementation run while Autopilot is paused.
+          yield* completeRun(lateImpl.threadId, lateImpl.run.id, {
+            stage: "Stage 1",
+            status: "ready_for_review",
+            completed: ["Late report submitted after retry"],
+            verification: ["Tests green"],
+            goalCompleted: false,
+            remainingStages: ["Stage 2"],
+          });
+          yield* workflows.updateDiscussion(
+            {
+              runId: runLateReport,
+              turn: 0,
+              action: { _tag: "resumeAutopilot", idempotencyKey: "r4-late-report-resume-click" },
+            },
+            callerAuth,
+          );
+          // Re-arms the same review and dispatches directly to discussion reviewers (no extra impl turn).
+          const lateReviewers = yield* takeSorted(2);
+          expect(lateReviewers).toHaveLength(2);
+          expect(yield* Queue.size(runStartedQueue)).toBe(0);
+          const reviewingLateRev = resolveDiscussionStageReviews(
+            (yield* workflows.get(runLateReport)).steps,
+          ).find((rev) => rev.reviewId === failedLateRev?.reviewId);
+          expect(reviewingLateRev?.status).toBe("reviewing");
+          for (const item of lateReviewers)
+            yield* finishAgent(item, "Stage 1 late report looks good");
+          yield* workflows.updateDiscussion({
+            runId: runLateReport,
+            turn: 1,
+            action: { _tag: "stopAutopilot" },
+          });
+
+          // 4j: resuming a failed missing_stage_report review (collect attempts exhausted) while
+          //     live cohort work is still running with no report yet keeps the resume marker until
+          //     the cohort settles, then dispatches implementation continuation if still reportless.
+          yield* Queue.clear(starts);
+          yield* Queue.clear(runStartedQueue);
+          const { runId: runLiveNoReport } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: baseSha,
+              question: "Verify resume while live cohort ends without report",
+              mode: "chat",
+              participants: [...twoMembers],
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+            },
+            { idempotencyKey: "r4-live-no-report-resume" },
+          );
+          for (const item of yield* takeSorted(2)) yield* finishAgent(item, "Live no-report plan");
+          yield* workflows.waitFor(runLiveNoReport, (row) => row.detail === "message-1");
+          yield* workflows.updateDiscussion(
+            {
+              runId: runLiveNoReport,
+              turn: 0,
+              action: {
+                _tag: "startAutopilot",
+                idempotencyKey: "r4-live-no-report-start",
+                implementer: {
+                  member: 0,
+                  workspace: "worktree",
+                  runtimeMode: "full-access",
+                  inheritMemberMemory: false,
+                  followUps: 0,
+                },
+              },
+            },
+            callerAuth,
+          );
+          const livePlanSum = yield* Queue.take(starts);
+          yield* finishAgent(
+            livePlanSum,
+            "Ready\n```plan-verdict\n" +
+              JSON.stringify({ decision: "ready", reason: "Go.", openPoints: [] }) +
+              "\n```",
+          );
+          const liveImpl = yield* Queue.take(runStartedQueue);
+          yield* completeRun(liveImpl.threadId, liveImpl.run.id);
+          const liveCol1 = yield* Queue.take(runStartedQueue);
+          yield* completeRun(liveCol1.threadId, liveCol1.run.id);
+          const liveCol2 = yield* Queue.take(runStartedQueue);
+          yield* completeRun(liveCol2.threadId, liveCol2.run.id);
+          yield* waitForAutopilotStatus(runLiveNoReport, (ap) => ap?.status === "paused");
+          const liveFailedRev = resolveDiscussionStageReviews(
+            (yield* workflows.get(runLiveNoReport)).steps,
+          ).at(-1);
+          expect(liveFailedRev?.status).toBe("failed");
+          expect(liveFailedRev?.reasonCode).toBe("missing_stage_report");
+
+          // Attach an active background-task continuation run belonging to liveImpl's cohort.
+          const liveContinuationRunId = RunId.make(`run:live-cohort:${++runSeq}`);
+          const liveContinuationMsgId = MessageId.make(`msg:live-cohort:${runSeq}`);
+          const liveRuns = runsByThread.get(liveImpl.threadId) ?? [];
+          runsByThread.set(liveImpl.threadId, [
+            ...liveRuns,
+            {
+              id: liveContinuationRunId,
+              threadId: liveImpl.threadId,
+              ordinal: runSeq,
+              status: "running",
+              startedAt: NOW,
+              completedAt: null,
+              boundWorktreePath: liveImpl.run.boundWorktreePath,
+              boundWorkspaceRoot: liveImpl.run.boundWorkspaceRoot,
+              modelSelection: liveImpl.run.modelSelection,
+            } as unknown as OrchestrationV2Run,
+          ]);
+          messagesByThread.set(liveImpl.threadId, [
+            ...(messagesByThread.get(liveImpl.threadId) ?? []),
+            {
+              id: liveContinuationMsgId,
+              threadId: liveImpl.threadId,
+              runId: liveContinuationRunId,
+              role: "user",
+              createdBy: "agent",
+              text: "Background task completed.",
+              notification: {
+                source: { kind: "background_task" },
+                sourceRunId: liveImpl.run.id,
+                outcome: "updated",
+                summary: "Background activity updated",
+              },
+            } as unknown as OrchestrationV2ConversationMessage,
+          ]);
+          const liveShell = threads.get(liveImpl.threadId);
+          if (liveShell !== undefined) {
+            threads.set(liveImpl.threadId, {
+              ...liveShell,
+              activeRunId: liveContinuationRunId,
+              latestRunId: liveContinuationRunId,
+              status: "running",
+              pendingRuntimeRequest: {
+                id: "req:live-cohort-approval",
+              } as unknown as OrchestrationV2ThreadShell["pendingRuntimeRequest"],
+              updatedAt: DateTime.makeUnsafe(
+                `2026-06-01T10:${String(Math.min(59, runSeq + 1)).padStart(2, "0")}:00.000Z`,
+              ),
+            });
+          }
+
+          yield* workflows.updateDiscussion(
+            {
+              runId: runLiveNoReport,
+              turn: 0,
+              action: { _tag: "resumeAutopilot", idempotencyKey: "r4-live-no-report-resume-click" },
+            },
+            callerAuth,
+          );
+          yield* waitForAutopilotStatus(runLiveNoReport, (ap) => ap?.status === "waiting_on_user");
+          // Still waiting on the live cohort run: review stays failed (not re-armed) and no send yet.
+          expect(
+            resolveDiscussionStageReviews((yield* workflows.get(runLiveNoReport)).steps).find(
+              (rev) => rev.reviewId === liveFailedRev?.reviewId,
+            )?.status,
+          ).toBe("failed");
+          expect(yield* Queue.size(runStartedQueue)).toBe(0);
+
+          // Editing pauseRule while in waiting_on_user MUST keep the pending resume intent so
+          // clearing the request and settling without a report still continues automatically.
+          yield* workflows.updateDiscussion(
+            {
+              runId: runLiveNoReport,
+              turn: 0,
+              action: { _tag: "updateAutopilotRule", pauseRule: "Live wait updated rule" },
+            },
+            callerAuth,
+          );
+          expect(
+            resolveDiscussionAutopilot((yield* workflows.get(runLiveNoReport)).steps)?.status,
+          ).toBe("waiting_on_user");
+
+          // Clear pending runtime request and complete the live cohort run WITHOUT a stage report
+          // -> Autopilot must automatically dispatch implementation continuation instead of pausing!
+          const liveShellBeforeComplete = threads.get(liveImpl.threadId);
+          if (liveShellBeforeComplete !== undefined) {
+            threads.set(liveImpl.threadId, {
+              ...liveShellBeforeComplete,
+              pendingRuntimeRequest: null,
+            });
+          }
+          yield* completeRun(liveImpl.threadId, liveContinuationRunId);
+          const resumedContinuationSend = yield* Queue.take(runStartedQueue);
+          expect(resumedContinuationSend.kind).toBe("send");
+          expect(resumedContinuationSend.threadId).toBe(liveImpl.threadId);
+          expect(resumedContinuationSend.run.id).not.toBe(liveContinuationRunId);
+          const nextRevAfterLive = resolveDiscussionStageReviews(
+            (yield* workflows.get(runLiveNoReport)).steps,
+          ).at(-1);
+          expect(nextRevAfterLive?.status).toBe("armed");
+          expect(nextRevAfterLive?.reviewId).not.toBe(liveFailedRev?.reviewId);
+          yield* workflows.updateDiscussion({
+            runId: runLiveNoReport,
+            turn: 0,
+            action: { _tag: "stopAutopilot" },
+          });
+
+          // 4k: when collect_report is rejected by requireIdleAfterRun because a cohort wake
+          //     started mid-flight, re-check defers failure and advances the collect command epoch
+          //     so retrying after the wake settles without a report uses a fresh commandId instead
+          //     of replaying the permanently rejected receipt.
+          yield* Queue.clear(starts);
+          yield* Queue.clear(runStartedQueue);
+          const { runId: runCollectEpoch } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: baseSha,
+              question: "Verify collect_report epoch advances after cohort wake rejection",
+              mode: "chat",
+              participants: [...twoMembers],
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+            },
+            { idempotencyKey: "r4-collect-epoch" },
+          );
+          for (const item of yield* takeSorted(2))
+            yield* finishAgent(item, "Collect epoch plan ready");
+          yield* workflows.waitFor(runCollectEpoch, (row) => row.detail === "message-1");
+          yield* workflows.updateDiscussion(
+            {
+              runId: runCollectEpoch,
+              turn: 0,
+              action: {
+                _tag: "startAutopilot",
+                idempotencyKey: "r4-collect-epoch-start",
+                implementer: {
+                  member: 0,
+                  workspace: "worktree",
+                  runtimeMode: "full-access",
+                  inheritMemberMemory: false,
+                  followUps: 0,
+                },
+              },
+            },
+            callerAuth,
+          );
+          const epochPlanSum = yield* Queue.take(starts);
+          yield* finishAgent(
+            epochPlanSum,
+            "Ready\n```plan-verdict\n" +
+              JSON.stringify({ decision: "ready", reason: "Go.", openPoints: [] }) +
+              "\n```",
+          );
+          const epochImpl = yield* Queue.take(runStartedQueue);
+          const epochWakeRunId = RunId.make(`run:epoch-cohort-wake:${++runSeq}`);
+          const epochWakeOrdinal = runSeq;
+          const epochWakeMsgId = MessageId.make(`msg:epoch-cohort-wake:${runSeq}`);
+          const epochWakeDeferred = yield* Deferred.make<OrchestrationV2Run>();
+          waitDeferredByRunId.set(epochWakeRunId, epochWakeDeferred);
+          const epochRejectedDeferred = yield* Deferred.make<CommandId>();
+          rejectNextSendWithRequireIdle = (rejectedCmdId) => {
+            const currentRuns = runsByThread.get(epochImpl.threadId) ?? [];
+            runsByThread.set(epochImpl.threadId, [
+              ...currentRuns,
+              {
+                id: epochWakeRunId,
+                threadId: epochImpl.threadId,
+                ordinal: epochWakeOrdinal,
+                status: "running",
+                startedAt: NOW,
+                completedAt: null,
+                boundWorktreePath: epochImpl.run.boundWorktreePath,
+                boundWorkspaceRoot: epochImpl.run.boundWorkspaceRoot,
+                modelSelection: epochImpl.run.modelSelection,
+              } as unknown as OrchestrationV2Run,
+            ]);
+            messagesByThread.set(epochImpl.threadId, [
+              ...(messagesByThread.get(epochImpl.threadId) ?? []),
+              {
+                id: epochWakeMsgId,
+                threadId: epochImpl.threadId,
+                runId: epochWakeRunId,
+                role: "user",
+                createdBy: "agent",
+                text: "Background task completed.",
+                notification: {
+                  source: { kind: "background_task" },
+                  sourceRunId: epochImpl.run.id,
+                  outcome: "updated",
+                  summary: "Background activity updated",
+                },
+              } as unknown as OrchestrationV2ConversationMessage,
+            ]);
+            const wakeShell = threads.get(epochImpl.threadId);
+            if (wakeShell !== undefined) {
+              threads.set(epochImpl.threadId, {
+                ...wakeShell,
+                activeRunId: epochWakeRunId,
+                latestRunId: epochWakeRunId,
+                status: "running",
+                updatedAt: DateTime.makeUnsafe(
+                  `2026-06-01T10:${String(Math.min(59, runSeq + 1)).padStart(2, "0")}:00.000Z`,
+                ),
+              });
+            }
+            failNextGetThreadRecordsFor = epochImpl.threadId;
+            failNextReceiptStatusFor = rejectedCmdId;
+            return Deferred.succeed(epochRejectedDeferred, rejectedCmdId).pipe(Effect.asVoid);
+          };
+          // Complete impl without report -> collect_report #1 hits requireIdleAfterRun rejection
+          // because epochWakeRunId started mid-flight. The immediate cohort re-check also suffers
+          // a transient read failure (R5 P2-1), so watchStageReview must stay armed (not pause)
+          // while preserving the persisted epoch-0 anchor (epochImpl.run.id).
+          yield* completeRun(epochImpl.threadId, epochImpl.run.id);
+          const rejectedCollectCmdId = yield* Deferred.await(epochRejectedDeferred);
+          expect(String(rejectedCollectCmdId)).toContain(":1");
+          expect(
+            resolveDiscussionAutopilot((yield* workflows.get(runCollectEpoch)).steps)?.status,
+          ).toBe("running");
+
+          // Complete epochWakeRunId WITHOUT a report -> next tick replays the permanently rejected
+          // epoch-0 commandId against latestCohortRun=epochWakeRunId. The first receipt lookup
+          // returns "unknown" (R5 P2-2), keeping epoch 0 and its persisted anchor; the next replay
+          // sees "rejected" + (epochWakeRunId !== epochImpl.run.id), advances to :r1, and succeeds!
+          yield* completeRun(epochImpl.threadId, epochWakeRunId);
+          const retriedCollect = yield* Queue.take(runStartedQueue);
+          expect(retriedCollect.kind).toBe("send");
+          expect(retriedCollect.threadId).toBe(epochImpl.threadId);
+          expect(transientRecheckFailureCount).toBe(1);
+          expect(unknownReceiptStatusCount).toBe(1);
+          expect(replayedRejectedCommandCount).toBeGreaterThanOrEqual(2);
+          expect(receiptStatuses.get(`${rejectedCollectCmdId}:r1`)).toBe("accepted");
+          yield* completeRun(retriedCollect.threadId, retriedCollect.run.id, {
+            stage: "Stage 1",
+            status: "ready_for_review",
+            completed: ["Submitted via retried collect_report"],
+            verification: ["Tests green"],
+            goalCompleted: false,
+            remainingStages: ["Stage 2"],
+          });
+          const epochReviewers = yield* takeSorted(2);
+          expect(epochReviewers).toHaveLength(2);
+          for (const item of epochReviewers) yield* finishAgent(item, "Epoch collect review ok");
+          yield* workflows.updateDiscussion({
+            runId: runCollectEpoch,
+            turn: 1,
+            action: { _tag: "stopAutopilot" },
+          });
         }).pipe(
           Effect.provide(
             Layer.mergeAll(

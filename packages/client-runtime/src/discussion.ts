@@ -7161,6 +7161,7 @@ export function formatDiscussionAutopilotPauseReason(
           "Implementation stopped before submitting a stage report. Resume to continue or review the changes manually.",
         ),
       );
+    case "Implementation finished without submitting a structured stage report. You can still review the changes manually.":
     case "Implementation finished without submitting a stage report. You can still review the changes manually.":
       return resolve(
         msg(

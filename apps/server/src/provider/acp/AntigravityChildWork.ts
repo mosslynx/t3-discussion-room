@@ -14,6 +14,7 @@ import type {
   AcpSubagentTranscriptEntry,
 } from "@t3tools/provider-acp/server/adapter";
 import type { AcpToolCallState } from "@t3tools/provider-acp/server/runtimeModel";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -1887,25 +1888,51 @@ export const readAntigravityExecutedModel = Effect.fn("readAntigravityExecutedMo
   },
 );
 
+const ANTIGRAVITY_PENDING_API_RETRY_WINDOW_MS = 2 * 60_000;
+const ANTIGRAVITY_API_RETRY_ATTEMPT = /^API error \(attempt \d+\):/u;
+const ANTIGRAVITY_NON_RETRYABLE_API_ERROR =
+  /\b(?:QUOTA_EXHAUSTED|PERMISSION_DENIED|VALIDATION_REQUIRED|INVALID_THINKING_SIGNATURE|INLINE_MEDIA_BUDGET_EXCEEDED)\b|mediaresolve: request inline media budget exceeded|Invalid `signature` in `thinking` block|thinking\.signature: Field required/u;
+const ANTIGRAVITY_TRANSIENT_API_RETRY_ERROR =
+  /\b(?:stream reading error|unexpected EOF|EOF|stream idle timeout|context deadline exceeded|connection reset|forcibly closed|broken pipe|i\/o timeout|TLS handshake timeout|connection refused|network is unreachable|no such host|use of closed network connection|temporarily unavailable|RESOURCE_EXHAUSTED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|OVERLOADED)\b|(?:\bcode\s+|\bError\s+)(?:429|5\d\d)\b/iu;
+
+function isAntigravityPendingApiRetryStep(step: TranscriptStep, nowMillis: number): boolean {
+  if (step.type !== "ERROR_MESSAGE") return false;
+  if (step.source !== undefined && step.source !== "SYSTEM") return false;
+  if (typeof step.error !== "string" || !ANTIGRAVITY_API_RETRY_ATTEMPT.test(step.error)) {
+    return false;
+  }
+  if (ANTIGRAVITY_NON_RETRYABLE_API_ERROR.test(step.error)) return false;
+  if (!ANTIGRAVITY_TRANSIENT_API_RETRY_ERROR.test(step.error)) return false;
+  const stepAt = parseTranscriptTimestamp(step.created_at);
+  if (stepAt === undefined) return false;
+  const ageMillis = nowMillis - DateTime.toEpochMillis(stepAt);
+  return ageMillis >= -30_000 && ageMillis <= ANTIGRAVITY_PENDING_API_RETRY_WINDOW_MS;
+}
+
 /**
- * True when `agy` has a high-priority wake queued in the session's inbox or already dequeued as
- * the trailing `SYSTEM_MESSAGE` step in `transcript.jsonl` with no `PLANNER_RESPONSE` yet.
+ * True when `agy` has a high-priority wake queued in the session's inbox, already dequeued as
+ * the trailing `SYSTEM_MESSAGE` step in `transcript.jsonl` with no `PLANNER_RESPONSE` yet, or
+ * recorded a fresh transient `API error (attempt N)` step while retrying internally.
  * Fails closed when records are missing, linked, or unreadable.
  */
 export const readAntigravityPendingReply = Effect.fn("readAntigravityPendingReply")(
   function* (input: { readonly profileDirectory: string; readonly sessionId: string }) {
     if (!NATIVE_ID.test(input.sessionId)) return false;
+    const nowMillis = yield* Clock.currentTimeMillis;
     const read = async (): Promise<boolean> => {
       const profileRoot = await antigravityProfileRoot(input.profileDirectory);
       if (profileRoot === undefined) return false;
       if (await hasUnreadWakingInboxMessage(profileRoot, input.sessionId)) return true;
       const lastStep = await readLastTranscriptLine(profileRoot, input.sessionId);
-      if (lastStep === undefined || lastStep.type !== "SYSTEM_MESSAGE") return false;
-      return (
-        lastStep.content === undefined ||
-        lastStep.content.includes(`priority=${HIGH_PRIORITY_MESSAGE}`) ||
-        !lastStep.content.includes(`priority=${LOW_PRIORITY_MESSAGE}`)
-      );
+      if (lastStep === undefined) return false;
+      if (lastStep.type === "SYSTEM_MESSAGE") {
+        return (
+          lastStep.content === undefined ||
+          lastStep.content.includes(`priority=${HIGH_PRIORITY_MESSAGE}`) ||
+          !lastStep.content.includes(`priority=${LOW_PRIORITY_MESSAGE}`)
+        );
+      }
+      return isAntigravityPendingApiRetryStep(lastStep, nowMillis);
     };
     return yield* Effect.tryPromise({
       try: read,

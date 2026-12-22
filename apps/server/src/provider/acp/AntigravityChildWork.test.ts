@@ -2,6 +2,7 @@ import * as NodeURL from "node:url";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -903,6 +904,74 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
         yield* fs.symlink(external, transcriptPath);
         expect(yield* pending()).toBe(false);
       }),
+  );
+
+  it.effect(
+    "treats fresh transient API retry ERROR_MESSAGE steps as pending replies but not quota or stale errors",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-pending-retry-" });
+        const writeTranscript = (line: Record<string, unknown>) => {
+          const file = path.join(
+            profile,
+            "antigravity-acp",
+            "brain",
+            ROOT,
+            ".system_generated",
+            "logs",
+            "transcript.jsonl",
+          );
+          return fs
+            .makeDirectory(path.dirname(file), { recursive: true })
+            .pipe(Effect.andThen(fs.writeFileString(file, `${JSON.stringify(line)}\n`)));
+        };
+        const pending = () =>
+          readAntigravityPendingReply({ profileDirectory: profile, sessionId: ROOT });
+        const now = yield* DateTime.now;
+
+        yield* writeTranscript({
+          step_index: 1,
+          source: "SYSTEM",
+          type: "ERROR_MESSAGE",
+          status: "DONE",
+          error: "API error (attempt 1): stream reading error: unexpected EOF",
+          created_at: DateTime.formatIso(DateTime.subtract(now, { seconds: 3 })),
+        });
+        expect(yield* pending()).toBe(true);
+
+        yield* writeTranscript({
+          step_index: 2,
+          source: "SYSTEM",
+          type: "ERROR_MESSAGE",
+          status: "DONE",
+          error:
+            'API error (attempt 2): request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": wsasend: An existing connection was forcibly closed by the remote host.',
+          created_at: DateTime.formatIso(DateTime.subtract(now, { seconds: 5 })),
+        });
+        expect(yield* pending()).toBe(true);
+
+        yield* writeTranscript({
+          step_index: 3,
+          source: "SYSTEM",
+          type: "ERROR_MESSAGE",
+          status: "DONE",
+          error: "API error (attempt 1): RESOURCE_EXHAUSTED reason:QUOTA_EXHAUSTED",
+          created_at: DateTime.formatIso(DateTime.subtract(now, { seconds: 3 })),
+        });
+        expect(yield* pending()).toBe(false);
+
+        yield* writeTranscript({
+          step_index: 4,
+          source: "SYSTEM",
+          type: "ERROR_MESSAGE",
+          status: "DONE",
+          error: "API error (attempt 1): stream reading error: unexpected EOF",
+          created_at: DateTime.formatIso(DateTime.subtract(now, { minutes: 3 })),
+        });
+        expect(yield* pending()).toBe(false);
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it("maps Antigravity child transcript steps into standard thinking, tool, user, assistant, and error entries", () => {

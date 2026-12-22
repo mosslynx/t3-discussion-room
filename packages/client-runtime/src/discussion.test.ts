@@ -2642,6 +2642,12 @@ describe("client-runtime discussion logic", () => {
       ) {
         return "实现在提交阶段报告前失败。点继续以恢复，或手动发起审查。" as typeof english;
       }
+      if (
+        english ===
+        "Implementation finished without submitting a stage report. Resume to continue or review the changes manually."
+      ) {
+        return "实现已结束但未提交阶段报告。点继续以恢复，或手动发起审查。" as typeof english;
+      }
       if (english === "Paused by you.") return "已由你暂停。" as typeof english;
       return english;
     };
@@ -2656,6 +2662,12 @@ describe("client-runtime discussion logic", () => {
         zhAutopilotResolve,
       ),
     ).toBe("实现在提交阶段报告前失败。点继续以恢复，或手动发起审查。");
+    expect(
+      formatDiscussionAutopilotPauseReason(
+        "Implementation finished without submitting a structured stage report. You can still review the changes manually.",
+        zhAutopilotResolve,
+      ),
+    ).toBe("实现已结束但未提交阶段报告。点继续以恢复，或手动发起审查。");
     expect(formatDiscussionAutopilotPauseReason("Paused by user.", zhAutopilotResolve)).toBe(
       "已由你暂停。",
     );

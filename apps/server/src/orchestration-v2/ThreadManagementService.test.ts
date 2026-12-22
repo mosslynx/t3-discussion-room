@@ -1,9 +1,10 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { expect, it } from "@effect/vitest";
+import { expect, it, vi } from "@effect/vitest";
 import {
   AuthOrchestrationOperateScope,
   AuthSessionId,
+  CheckpointScopeId,
   CommandId,
   ContextHandoffId,
   EnvironmentId,
@@ -1181,29 +1182,117 @@ it.effect(
         ],
       });
 
-      // Exact idle match -> succeeds, starts run 2 immediately, AND preserves snoozedUntil!
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      // Drain r1's earlier provider-turn.start so checkpoint.capture becomes claimable on housekeeping.
+      const claimedPriorTurn = yield* outbox.claimNext({
+        lane: "turns",
+        workerId: "test-turn-worker",
+      });
+      if (Option.isSome(claimedPriorTurn)) {
+        yield* outbox.succeed({
+          effectId: claimedPriorTurn.value.id,
+          workerId: "test-turn-worker",
+        });
+      }
+      // In-flight turn-end checkpoint capture for r1 MUST be awaited outside the thread lock
+      // instead of rejecting requireIdleAfterRun with OrchestratorRequireIdleMismatchError.
+      const outboxCaptureEffectId = `effect:checkpoint.capture:${r1.id}`;
+      yield* outbox.enqueue([
+        {
+          id: outboxCaptureEffectId,
+          commandId: CommandId.make(`command:${outboxCaptureEffectId}`),
+          threadId,
+          request: {
+            type: "checkpoint.capture",
+            runId: r1.id,
+            scopeId: CheckpointScopeId.make(`${threadId}:scope:root`),
+          },
+        },
+      ]);
+
+      // Exact idle match -> transient capture read errors (both pre-lock and under-lock) MUST
+      // fail with retryable OrchestratorRequireIdleReadError without committing or recording
+      // a rejected receipt, then retrying the same commandId awaits capture settle and succeeds.
       const autoOkCommandId = CommandId.make(`${threadId}:auto-ok`);
-      const ok = yield* threads.sendToThread({
+      const autoOkInput = {
         projectId,
         threadId,
         commandId: autoOkCommandId,
         messageId: MessageId.make(`${threadId}:auto-m-ok`),
         text: "Auto revise ok",
         attachments: [],
-        mode: "auto",
-        createdBy: "system",
-        creationSource: "server",
+        mode: "auto" as const,
+        createdBy: "system" as const,
+        creationSource: "server" as const,
         requireIdleAfterRun: {
           afterRunId: r1.id,
           expectedProjectId: projectId,
-          expectedRuntimeMode: "full-access",
-          expectedInteractionMode: "default",
+          expectedRuntimeMode: "full-access" as const,
+          expectedInteractionMode: "default" as const,
           expectedWorktreePath: null,
           expectedWorkspaceRoot: rootDirA,
           expectedModelSelection: modelSelection,
           expectedAuthSessionId: activeSessionId,
         },
+      };
+      const originalOutboxGet = outbox.get;
+      const outboxGetSpy = vi.spyOn(outbox, "get");
+      // 1) Pre-lock capture check fails transiently -> retryable OrchestratorRequireIdleReadError.
+      outboxGetSpy.mockImplementationOnce((effectId) =>
+        Effect.fail(
+          new EffectOutbox.EffectOutboxError({
+            operation: "get",
+            effectId,
+            cause: new Error("transient pre-lock capture read error"),
+          }),
+        ),
+      );
+      const preLockCaptureReadFailure = yield* Effect.flip(threads.sendToThread(autoOkInput));
+      expect(preLockCaptureReadFailure._tag).toBe("OrchestratorRequireIdleReadError");
+      expect((yield* orchestrator.getThreadProjection(threadId)).runs).toHaveLength(1);
+
+      // 2) Under-lock capture check fails transiently after holdRunAwaitingCapture swallows error ->
+      //    guarded dispatch still refuses with retryable OrchestratorRequireIdleReadError instead of
+      //    committing before capture settles.
+      let captureChecks = 0;
+      outboxGetSpy.mockImplementation((effectId) => {
+        if (effectId === outboxCaptureEffectId) {
+          captureChecks += 1;
+          if (captureChecks === 1) return Effect.succeedNone;
+          if (captureChecks <= 3) {
+            return Effect.fail(
+              new EffectOutbox.EffectOutboxError({
+                operation: "get",
+                effectId,
+                cause: new Error("transient under-lock capture read error"),
+              }),
+            );
+          }
+        }
+        return originalOutboxGet(effectId);
       });
+      const underLockCaptureReadFailure = yield* Effect.flip(threads.sendToThread(autoOkInput));
+      expect(underLockCaptureReadFailure._tag).toBe("OrchestratorRequireIdleReadError");
+      expect(captureChecks).toBe(3);
+      expect((yield* orchestrator.getThreadProjection(threadId)).runs).toHaveLength(1);
+      outboxGetSpy.mockRestore();
+
+      const sendFiber = yield* threads.sendToThread(autoOkInput).pipe(Effect.forkChild);
+      yield* Effect.yieldNow;
+      expect(sendFiber.pollUnsafe()).toBeUndefined();
+      const claimedCapture = yield* outbox.claimNext({
+        lane: "housekeeping",
+        workerId: "test-checkpoint-worker",
+      });
+      expect(Option.isSome(claimedCapture)).toBe(true);
+      if (Option.isSome(claimedCapture)) {
+        expect(claimedCapture.value.id).toBe(outboxCaptureEffectId);
+        yield* outbox.succeed({
+          effectId: claimedCapture.value.id,
+          workerId: "test-checkpoint-worker",
+        });
+      }
+      const ok = yield* Fiber.join(sendFiber);
       expect(ok.delivery).toBe("started");
       const afterProjection = yield* orchestrator.getThreadProjection(threadId);
       expect(afterProjection.runs).toHaveLength(2);

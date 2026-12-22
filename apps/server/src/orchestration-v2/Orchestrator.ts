@@ -4296,6 +4296,64 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     (effect) => Effect.ignore(effect),
   );
 
+  const isCheckpointCapturePendingOrFail = Effect.fn(
+    "Orchestrator.isCheckpointCapturePendingOrFail",
+  )(function* (
+    command: Extract<DispatchCommand, { readonly type: "message.dispatch" }>,
+    run: OrchestrationV2Run,
+  ) {
+    if (run.status !== "completed" || run.checkpointId !== null) return false;
+    return yield* effectOutbox.get(`effect:checkpoint.capture:${run.id}`).pipe(
+      Effect.map(
+        Option.exists((effect) => effect.status === "pending" || effect.status === "running"),
+      ),
+      Effect.mapError(
+        (cause) =>
+          new OrchestratorRequireIdleReadError({
+            commandId: command.commandId,
+            commandType: command.type,
+            threadId: command.threadId,
+            cause,
+          }),
+      ),
+    );
+  });
+
+  const awaitRequiredIdleCapture = Effect.fn("Orchestrator.awaitRequiredIdleCapture")(function* (
+    command: Extract<DispatchCommand, { readonly type: "message.dispatch" }>,
+  ) {
+    const records = yield* projectionStore.getThreadRecords(command.threadId, ["runs"]).pipe(
+      Effect.catch((cause) =>
+        isProjectionThreadNotFoundCause(cause)
+          ? Effect.succeed(null)
+          : Effect.fail(
+              new OrchestratorRequireIdleReadError({
+                commandId: command.commandId,
+                commandType: command.type,
+                threadId: command.threadId,
+                cause,
+              }),
+            ),
+      ),
+    );
+    if (records === null) return;
+    const latest = latestStartedRun(records.runs);
+    if (latest === undefined || !(yield* isCheckpointCapturePendingOrFail(command, latest))) {
+      return;
+    }
+    yield* effectOutbox.awaitSettled(`effect:checkpoint.capture:${latest.id}`).pipe(
+      Effect.mapError(
+        (cause) =>
+          new OrchestratorRequireIdleReadError({
+            commandId: command.commandId,
+            commandType: command.type,
+            threadId: command.threadId,
+            cause,
+          }),
+      ),
+    );
+  });
+
   const awaitActiveSteerDelivery = Effect.fn("Orchestrator.awaitActiveSteerDelivery")(
     function* (
       threadId: ThreadId,
@@ -8969,6 +9027,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           commandId: command.commandId,
           commandType: command.type,
           cause: "requireIdleAfterRun is reserved for server-initiated immediate dispatches.",
+        });
+      }
+      const latestRunForGuard = latestStartedRun(projection.runs);
+      if (
+        latestRunForGuard !== undefined &&
+        (yield* isCheckpointCapturePendingOrFail(command, latestRunForGuard))
+      ) {
+        return yield* new OrchestratorRequireIdleReadError({
+          commandId: command.commandId,
+          commandType: command.type,
+          threadId: command.threadId,
+          cause: new Error(`Checkpoint capture for run ${latestRunForGuard.id} is still settling.`),
         });
       }
       const anchor = projection.runs.find((run) => run.id === guard.afterRunId);
@@ -20123,6 +20193,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.sourcePoint.type === "latest_stable"
     ) {
       yield* awaitLatestRunCapture(command.sourceThreadId);
+    }
+    // requireIdleAfterRun checks the latest run under lock, where holdRunAwaitingCapture keeps
+    // a just-completed run in `waiting` until turn-end checkpoint capture settles.
+    if (command.type === "message.dispatch" && command.requireIdleAfterRun !== undefined) {
+      yield* awaitRequiredIdleCapture(command);
     }
     if (
       command.type === "message.dispatch" &&

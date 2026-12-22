@@ -111,6 +111,7 @@ import {
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import {
   collectImplementationRunCohort,
+  hasIndependentRunOrUserSteerSinceAnchor,
   stageReviewCollectReportMessageId,
 } from "@t3tools/shared/orchestrationV2ThreadError";
 import { isProjectionThreadNotFoundCause } from "../orchestration-v2/Orchestrator.ts";
@@ -262,6 +263,7 @@ const DISCUSSION_STAGE_REVIEW_INTENT_KEY_PREFIX = "discussion-stage-review-inten
 const DISCUSSION_STAGE_REVIEW_AUTH_KEY_PREFIX = "discussion-stage-review-auth:";
 const DISCUSSION_STAGE_REVIEW_STOP_KEY_PREFIX = "discussion-stage-review-stop:";
 const DISCUSSION_STAGE_REVIEW_AUTOREVISE_KEY_PREFIX = "discussion-stage-review-autorevise:";
+const DISCUSSION_STAGE_REVIEW_COLLECT_EPOCH_KEY_PREFIX = "discussion-stage-review-collect-epoch:";
 
 const StageReviewLaunchIntent = Schema.Struct({
   runId: Schema.String,
@@ -740,6 +742,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         readonly decodedReport: DiscussionStageReport | undefined;
         readonly hasLiveBackgroundWork: boolean;
         readonly hasLiveCohortWork: boolean;
+        readonly hasIndependentInterference: boolean;
         readonly hasPendingUserRequest: boolean;
         readonly collectAttemptsDispatched: number;
         readonly activeCollectRun: OrchestrationV2Run | undefined;
@@ -2925,6 +2928,43 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     `${DISCUSSION_STAGE_REVIEW_STOP_KEY_PREFIX}${runId}:${rootReviewId}`;
   const stageReviewAutoReviseKey = (runId: string, parentReviewId: string) =>
     `${DISCUSSION_STAGE_REVIEW_AUTOREVISE_KEY_PREFIX}${runId}:${parentReviewId}`;
+  const stageReviewCollectEpochKey = (runId: string, reviewId: string, attempt: number) =>
+    `${DISCUSSION_STAGE_REVIEW_COLLECT_EPOCH_KEY_PREFIX}${runId}:${reviewId}:${attempt}`;
+  type StageReviewCollectEpochState = {
+    readonly epoch: number;
+    readonly dispatchedAfterRunId?: RunId | undefined;
+  };
+  const parseStageReviewCollectEpochState = (
+    raw: string | undefined,
+  ): StageReviewCollectEpochState => {
+    if (raw === undefined) return { epoch: 0 };
+    const trimmed = raw.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number.parseInt(trimmed, 10);
+      return { epoch: Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0 };
+    }
+    try {
+      const parsed = JSON.parse(trimmed) as {
+        readonly epoch?: unknown;
+        readonly dispatchedAfterRunId?: unknown;
+      };
+      const epoch =
+        typeof parsed?.epoch === "number" && Number.isSafeInteger(parsed.epoch) && parsed.epoch > 0
+          ? parsed.epoch
+          : 0;
+      const dispatchedAfterRunId =
+        typeof parsed?.dispatchedAfterRunId === "string" &&
+        parsed.dispatchedAfterRunId.trim().length > 0
+          ? RunId.make(parsed.dispatchedAfterRunId)
+          : undefined;
+      return {
+        epoch,
+        ...(dispatchedAfterRunId === undefined ? {} : { dispatchedAfterRunId }),
+      };
+    } catch {
+      return { epoch: 0 };
+    }
+  };
   const readStageReviewChainStop = (runId: string, rootReviewId: string) =>
     keyValues.get(stageReviewStopKey(runId, rootReviewId)).pipe(
       Effect.provideService(SqlClient.SafeIntegers, false),
@@ -4482,7 +4522,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             params.threadId,
             ["runs", "messages", "subagents", "providerThreads", "turnItems", "runtimeRequests"],
             {
-              turnItemTypes: ["command_execution", "dynamic_tool", "subagent"],
+              turnItemTypes: ["command_execution", "dynamic_tool", "subagent", "user_message"],
               runtimeRequestStatuses: ["pending"],
             },
           )
@@ -4607,6 +4647,13 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         }
       }
 
+      const hasIndependentInterference = hasIndependentRunOrUserSteerSinceAnchor({
+        runs,
+        messages,
+        turnItems,
+        implementationRunId: params.implementationRunId,
+      });
+
       const result = {
         ok: true as const,
         thread: shell,
@@ -4618,6 +4665,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         decodedReport,
         hasLiveBackgroundWork,
         hasLiveCohortWork: activeCohortRuns.length > 0 || hasLiveBackgroundWork,
+        hasIndependentInterference,
         hasPendingUserRequest,
         collectAttemptsDispatched,
         activeCollectRun,
@@ -8806,9 +8854,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             }
             if (Option.isNone(decodedReport) && cohortState.decodedReport !== undefined) {
               decodedReport = Option.some(cohortState.decodedReport);
-              if (cohortState.reportRun !== undefined) {
-                finalRun = cohortState.reportRun;
-              }
+              finalRun = cohortState.latestCompletedCohortRun ?? cohortState.reportRun ?? finalRun;
             }
 
             // A failed quota-limited run can have a completed recovery. Freeze verifies its lineage.
@@ -8828,13 +8874,19 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             }
 
             // When settled with no output yet, wait one clean late-output slice and re-check cohort.
-            if (Option.isNone(decodedReport) && finalRun.outputSchema !== undefined) {
+            // A continuation run (e.g. background-task wake) has no outputSchema of its own, yet
+            // t3_submit_output writes onto the cohort's schema-bearing implementation run.
+            const outputSchemaRun =
+              finalRun.outputSchema !== undefined
+                ? finalRun
+                : cohortState.cohortRuns.findLast((run) => run.outputSchema !== undefined);
+            if (Option.isNone(decodedReport) && outputSchemaRun !== undefined) {
               const lateResult = yield* Effect.result(
                 threadManagement.value
                   .waitForThread({
                     projectId: availability.projectId,
                     threadId: record.threadId,
-                    runId: finalRun.id,
+                    runId: outputSchemaRun.id,
                     timeoutMs: STAGE_REVIEW_LATE_OUTPUT_SLICE_MS,
                     untilOutput: true,
                   })
@@ -8847,7 +8899,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 );
                 if (Option.isSome(lateReport)) {
                   decodedReport = lateReport;
-                  finalRun = lateResult.success.resultRun ?? lateResult.success.run;
+                  const settledLateRun = lateResult.success.resultRun ?? lateResult.success.run;
+                  finalRun =
+                    cohortState.latestCompletedCohortRun !== undefined &&
+                    cohortState.latestCompletedCohortRun.ordinal >= settledLateRun.ordinal
+                      ? cohortState.latestCompletedCohortRun
+                      : settledLateRun;
                 }
               }
               if (Option.isNone(decodedReport)) {
@@ -8855,6 +8912,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                   threadId: record.threadId,
                   implementationRunId,
                   reviewId,
+                  skipCache: true,
                 });
                 if (!cohortState.ok) {
                   if (cohortState.kind === "thread_gone") {
@@ -8874,9 +8932,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 }
                 if (cohortState.decodedReport !== undefined) {
                   decodedReport = Option.some(cohortState.decodedReport);
-                  if (cohortState.reportRun !== undefined) {
-                    finalRun = cohortState.reportRun;
-                  }
+                  finalRun =
+                    cohortState.latestCompletedCohortRun ?? cohortState.reportRun ?? finalRun;
                 }
               }
             }
@@ -9024,11 +9081,56 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                           reviewId,
                           attempt: nextAttempt,
                         });
-                        const collectCmdId = CommandId.make(
-                          `command:stage-review:collect:${reviewId}:${nextAttempt}`,
+                        const collectEpochKey = stageReviewCollectEpochKey(
+                          runId,
+                          reviewId,
+                          nextAttempt,
                         );
+                        const collectEpochRawResult = yield* Effect.result(
+                          keyValues
+                            .get(collectEpochKey)
+                            .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+                        );
+                        if (Result.isFailure(collectEpochRawResult)) {
+                          yield* Effect.sleep(STAGE_REVIEW_RECOVERY_EVERY);
+                          return;
+                        }
+                        const collectEpochState = parseStageReviewCollectEpochState(
+                          collectEpochRawResult.success,
+                        );
+                        const collectEpoch = collectEpochState.epoch;
+                        const collectCmdId = CommandId.make(
+                          collectEpoch === 0
+                            ? `command:stage-review:collect:${reviewId}:${nextAttempt}`
+                            : `command:stage-review:collect:${reviewId}:${nextAttempt}:r${collectEpoch}`,
+                        );
+                        const collectDispatchId =
+                          collectEpoch === 0
+                            ? `collect:${reviewId}:${nextAttempt}`
+                            : `collect:${reviewId}:${nextAttempt}:r${collectEpoch}`;
+                        const collectAfterRunId = (cohortState.latestCompletedCohortRun ?? finalRun)
+                          .id;
+                        const collectAnchorRunId =
+                          collectEpochState.dispatchedAfterRunId ?? collectAfterRunId;
                         const latestCtx = yield* readArmedContext;
                         if (latestCtx !== null && "discussion" in latestCtx) {
+                          if (collectEpochState.dispatchedAfterRunId === undefined) {
+                            const savedCollectAnchor = yield* Effect.result(
+                              keyValues
+                                .set(
+                                  collectEpochKey,
+                                  WorkflowStore.jsonText({
+                                    epoch: collectEpoch,
+                                    dispatchedAfterRunId: collectAnchorRunId,
+                                  }),
+                                )
+                                .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+                            );
+                            if (Result.isFailure(savedCollectAnchor)) {
+                              yield* Effect.sleep(STAGE_REVIEW_RECOVERY_EVERY);
+                              return;
+                            }
+                          }
                           const sendCollectEffect = sendStageReviewAutoRevisionMessage({
                             runId,
                             discussionTitle: resolveDiscussionPublicTitle({
@@ -9045,7 +9147,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                               attempt: nextAttempt,
                               pauseRule: liveAp?.pauseRule,
                             }),
-                            afterRunId: (cohortState.latestCompletedCohortRun ?? finalRun).id,
+                            afterRunId: collectAfterRunId,
                             implementationRunId,
                             expectedProjectId: ProjectId.make(existingAuth.project),
                             expectedRuntimeMode: existingAuth.runtimeMode,
@@ -9064,7 +9166,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                               const persisted = yield* discussionUpdates.withLock(
                                 runId,
                                 persistAutopilotPendingDispatchLocked({
-                                  dispatchId: `collect:${reviewId}:${nextAttempt}`,
+                                  dispatchId: collectDispatchId,
                                   kind: "collect_report",
                                   runId,
                                   autopilotId: record.autopilotId,
@@ -9187,6 +9289,73 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                           }
                           if (sentCollect.retryable) {
                             yield* Effect.sleep(STAGE_REVIEW_RECOVERY_EVERY);
+                            return;
+                          }
+                          if (sentCollect.autoStopReason === "cancelled_by_user") {
+                            return;
+                          }
+                          // A late cohort continuation run or t3_submit_output can land while
+                          // collect_report is being dispatched; re-check before declaring failure.
+                          const recheckedAfterCollectReject = yield* inspectStageReviewCohortState({
+                            threadId: record.threadId,
+                            implementationRunId,
+                            reviewId,
+                            skipCache: true,
+                          });
+                          if (!recheckedAfterCollectReject.ok) {
+                            if (recheckedAfterCollectReject.kind === "thread_gone") {
+                              yield* failArmed(
+                                "Implementation thread was deleted or archived.",
+                                "cancelled",
+                                "thread_deleted_or_archived",
+                                finalRun.id,
+                              );
+                              return;
+                            }
+                            yield* Effect.sleep(STAGE_REVIEW_RECOVERY_EVERY);
+                            return;
+                          }
+                          if (recheckedAfterCollectReject.decodedReport !== undefined) {
+                            return;
+                          }
+                          const cohortProgressed =
+                            sentCollect.autoStopReason !== "authorization_changed" &&
+                            !recheckedAfterCollectReject.hasIndependentInterference &&
+                            (recheckedAfterCollectReject.hasLiveCohortWork ||
+                              (recheckedAfterCollectReject.latestCohortRun !== undefined &&
+                                recheckedAfterCollectReject.latestCohortRun.id !==
+                                  collectAnchorRunId));
+                          if (cohortProgressed) {
+                            if (
+                              recheckedAfterCollectReject.collectAttemptsDispatched < nextAttempt
+                            ) {
+                              const receiptStatus =
+                                threadManagement.value.commandReceiptStatus === undefined
+                                  ? ("rejected" as const)
+                                  : yield* threadManagement.value
+                                      .commandReceiptStatus(collectCmdId)
+                                      .pipe(
+                                        Effect.provideService(SqlClient.SafeIntegers, false),
+                                        Effect.orElseSucceed(() => "unknown" as const),
+                                      );
+                              if (receiptStatus === "rejected" || receiptStatus === "missing") {
+                                const savedNextEpoch = yield* Effect.result(
+                                  keyValues
+                                    .set(
+                                      collectEpochKey,
+                                      WorkflowStore.jsonText({ epoch: collectEpoch + 1 }),
+                                    )
+                                    .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+                                );
+                                if (Result.isFailure(savedNextEpoch)) {
+                                  yield* Effect.sleep(STAGE_REVIEW_RECOVERY_EVERY);
+                                  return;
+                                }
+                                return;
+                              }
+                              yield* Effect.sleep(STAGE_REVIEW_RECOVERY_EVERY);
+                              return;
+                            }
                             return;
                           }
                         }
@@ -12488,10 +12657,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           readonly userApprovedContinuation?: boolean | undefined;
           readonly expectedPauseRule?: string | null | undefined;
           readonly expectedSummaryKey?: string | null | undefined;
+          readonly afterRunIdOverride?: RunId | undefined;
           readonly promptVerdictFallback: DiscussionStageVerdict;
           readonly summaryNote: string;
         }) {
-          if (afterRunId === undefined || parentAuth === undefined) {
+          const targetAfterRunId = params.afterRunIdOverride ?? afterRunId;
+          if (targetAfterRunId === undefined || parentAuth === undefined) {
             yield* discussionUpdates.withLock(
               runId,
               pauseAutopilotIfActiveLocked(runId, autopilotId, {
@@ -12561,7 +12732,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             stageNumber: nextStageNumber,
             discussionExecutionId: executionId,
             threadId: resumedReview.threadId,
-            afterRunId,
+            afterRunId: targetAfterRunId,
             ...(resumedReview.implementationRunId === undefined
               ? {}
               : { implementationRunId: resumedReview.implementationRunId }),
@@ -12883,6 +13054,215 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           });
         }
 
+        let resumeAfterRunIdOverride: RunId | undefined;
+        if (
+          resumedReview.status === "failed" &&
+          resumedReview.reasonCode === "missing_stage_report" &&
+          resumedReview.isFinalAudit !== true &&
+          resumedReview.implementationRunId !== undefined &&
+          parentAuth !== undefined
+        ) {
+          const recoveryCohort = yield* inspectStageReviewCohortState({
+            threadId: resumedReview.threadId,
+            implementationRunId: resumedReview.implementationRunId,
+            reviewId: resumedReview.reviewId,
+            skipCache: true,
+          });
+          if (!recoveryCohort.ok) {
+            if (recoveryCohort.kind === "transient_error") {
+              return { state: "pending" as const };
+            }
+            yield* clearResumedMarker;
+            yield* discussionUpdates.withLock(
+              runId,
+              pauseAutopilotIfActiveLocked(runId, autopilotId, {
+                reason:
+                  resumedReview.reason ??
+                  "Autopilot paused: implementation thread is no longer available.",
+                pausedAtReviewId: resumedReview.reviewId,
+              }),
+            );
+            return { state: "done" as const };
+          }
+          if (!recoveryCohort.hasIndependentInterference) {
+            // Keep resumedFromReviewId while live cohort work is still running with no report yet:
+            // once it settles, we either re-arm directly (if a report landed) or fall through to
+            // implementation continuation without forcing a second Resume click.
+            if (recoveryCohort.decodedReport === undefined && recoveryCohort.hasLiveCohortWork) {
+              yield* discussionUpdates.withLock(
+                runId,
+                syncAutopilotWaitingOnUserLocked(
+                  runId,
+                  autopilotId,
+                  recoveryCohort.hasPendingUserRequest,
+                ),
+              );
+              return { state: "pending" as const };
+            }
+            if (recoveryCohort.decodedReport === undefined) {
+              yield* discussionUpdates.withLock(
+                runId,
+                syncAutopilotWaitingOnUserLocked(runId, autopilotId, false),
+              );
+              if (recoveryCohort.latestCompletedCohortRun !== undefined) {
+                resumeAfterRunIdOverride = recoveryCohort.latestCompletedCohortRun.id;
+              }
+            }
+          }
+          if (
+            !recoveryCohort.hasIndependentInterference &&
+            recoveryCohort.decodedReport !== undefined
+          ) {
+            const validatedRecovery = yield* Effect.result(
+              validateDiscussionImplementationThread({
+                discussionProject: parentAuth.project,
+                threadId: resumedReview.threadId,
+              }).pipe(provideDiscussionImplServices),
+            );
+            if (Result.isFailure(validatedRecovery)) {
+              if (validatedRecovery.failure.retryable === true) {
+                return { state: "pending" as const };
+              }
+              yield* clearResumedMarker;
+              yield* discussionUpdates.withLock(
+                runId,
+                pauseAutopilotIfActiveLocked(runId, autopilotId, {
+                  reason: "Autopilot paused: implementation thread is no longer available.",
+                  pausedAtReviewId: resumedReview.reviewId,
+                }),
+              );
+              return { state: "done" as const };
+            }
+            const threadShell = validatedRecovery.success.thread;
+            let expectedWorktreePath = parentAuth.expectedWorktreePath;
+            if (expectedWorktreePath === undefined) {
+              if (parentAuth.workspace === "root") {
+                expectedWorktreePath = null;
+              } else {
+                const anchorRun = recoveryCohort.cohortRuns.find(
+                  (candidate) => candidate.id === resumedReview.implementationRunId,
+                );
+                if (
+                  typeof anchorRun?.boundWorktreePath === "string" &&
+                  anchorRun.boundWorktreePath.trim().length > 0 &&
+                  anchorRun.boundWorktreePath === threadShell.worktreePath
+                ) {
+                  expectedWorktreePath = anchorRun.boundWorktreePath;
+                }
+              }
+            }
+            const workspaceAndModelMatch =
+              expectedWorktreePath !== undefined &&
+              parentAuth.expectedWorkspaceRoot !== undefined &&
+              threadShell.projectId === parentAuth.project &&
+              threadShell.worktreePath === expectedWorktreePath &&
+              validatedRecovery.success.project?.workspaceRoot ===
+                parentAuth.expectedWorkspaceRoot &&
+              threadShell.runtimeMode === parentAuth.runtimeMode &&
+              threadShell.interactionMode === parentAuth.interactionMode &&
+              modelSelectionsEqual(threadShell.modelSelection, parentAuth.modelSelection);
+            if (!workspaceAndModelMatch || expectedWorktreePath === undefined) {
+              yield* clearResumedMarker;
+              yield* discussionUpdates.withLock(
+                runId,
+                pauseAutopilotIfActiveLocked(runId, autopilotId, {
+                  reason: "Autopilot paused: implementation workspace or model changed.",
+                  pausedAtReviewId: resumedReview.reviewId,
+                }),
+              );
+              return { state: "done" as const };
+            }
+            const verifiedWorktreePath = expectedWorktreePath;
+            const { disabledAutoStopReason: _dr, disabledReason: _dm, ...cleanAuth } = parentAuth;
+            const rearmed = yield* discussionUpdates.withLock(
+              runId,
+              Effect.gen(function* () {
+                if ((yield* store.run(runId)) === undefined) return false;
+                const latestSteps = yield* store.steps(runId);
+                const curAp = autopilotOf(latestSteps);
+                const curRev = stageReviewsOf(latestSteps).find(
+                  (item) => item.reviewId === resumedReview.reviewId,
+                );
+                if (
+                  curAp === null ||
+                  curAp.autopilotId !== autopilotId ||
+                  !isDiscussionAutopilotActive(curAp) ||
+                  curRev === undefined ||
+                  curRev.status !== "failed" ||
+                  curRev.reasonCode !== "missing_stage_report"
+                ) {
+                  return false;
+                }
+                const now = yield* nowIsoTimestamp;
+                const latestAuth = yield* readAutopilotAuth(runId, autopilotId);
+                const nextKvSets: Array<{ readonly key: string; readonly valueJson: string }> = [
+                  {
+                    key: stageReviewAuthKey(runId, rootId),
+                    valueJson: WorkflowStore.jsonText(
+                      encodeStageReviewAutoAuth({
+                        ...cleanAuth,
+                        rootReviewId: rootId,
+                        autopilotId,
+                        expectedWorktreePath: verifiedWorktreePath,
+                        authSessionId: auth.authSessionId,
+                        authSubject: auth.authSubject,
+                        createdAt: now,
+                      }),
+                    ),
+                  },
+                ];
+                if (latestAuth !== undefined && latestAuth.resumedFromReviewId !== undefined) {
+                  const {
+                    resumedFromReviewId: _clrRev,
+                    resumedSeq: _clrSeq,
+                    resumedPauseRule: _clrRule,
+                    resumedSummaryKey: _clrSum,
+                    ...restAuth
+                  } = latestAuth;
+                  nextKvSets.push({
+                    key: autopilotAuthKey(runId, autopilotId),
+                    valueJson: WorkflowStore.jsonText(
+                      encodeAutopilotAuth({ ...restAuth, updatedAt: now }),
+                    ),
+                  });
+                }
+                const {
+                  reason: _prevReason,
+                  reasonCode: _prevReasonCode,
+                  settledRunId: _prevSettledRunId,
+                  verdict: _prevVerdict,
+                  autoStopReason: _prevAutoStopReason,
+                  ...baseRev
+                } = curRev;
+                const rearmedReview: DiscussionStageReviewRecord = {
+                  ...baseRev,
+                  status: "armed",
+                  updatedAt: now,
+                };
+                const seq = nextDiscussionStageReviewSeq(latestSteps);
+                yield* store.recordDiscussionBatch(
+                  runId,
+                  [
+                    {
+                      name: discussionStageReviewStep(seq),
+                      change: encodeStageReviewRecord(rearmedReview),
+                    },
+                  ],
+                  { sets: nextKvSets },
+                );
+                return true;
+              }),
+            );
+            if (!rearmed) {
+              return { state: "done" as const };
+            }
+            return {
+              state: "pending" as const,
+              watchReview: { runId, reviewId: resumedReview.reviewId },
+            };
+          }
+        }
+
         yield* clearResumedMarker;
         if (resumedReview.status === "failed" || resumedReview.status === "cancelled") {
           if (
@@ -12903,13 +13283,16 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           if (resumedReview.isFinalAudit === true && hasReusableSnapshot) {
             return yield* dispatchFinalAuditRetry("retry");
           }
-          if (afterRunId !== undefined && parentAuth !== undefined) {
+          if ((resumeAfterRunIdOverride ?? afterRunId) !== undefined && parentAuth !== undefined) {
             const failureNote =
               resumedReview.reason?.trim() ||
               "The previous stage review failed before finishing; verify implementation and submit a valid stage report.";
             return yield* dispatchResumeImplementationFollowUp({
               isAdvance: false,
               userApprovedContinuation: true,
+              ...(resumeAfterRunIdOverride === undefined
+                ? {}
+                : { afterRunIdOverride: resumeAfterRunIdOverride }),
               promptVerdictFallback: {
                 decision: "revise",
                 reason: failureNote,
@@ -14772,6 +15155,14 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 (activeRevForRule.status === "awaiting_confirmation" &&
                   activeRevForRule.autoStopReason === "verdict_unavailable" &&
                   revDecodedSumForRule?.stageVerdict === undefined));
+            const keepPendingMissingReportResume =
+              isDiscussionAutopilotActive(current) &&
+              existingAuth.resumedFromReviewId !== undefined &&
+              existingAuth.resumedFromReviewId === current.activeReviewId &&
+              activeRevForRule !== undefined &&
+              activeRevForRule.status === "failed" &&
+              activeRevForRule.reasonCode === "missing_stage_report" &&
+              activeRevForRule.isFinalAudit !== true;
             const {
               pausedAtTurn: _pt,
               pausedAtReviewId: _pr,
@@ -14790,6 +15181,15 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 ? {
                     pausedAtReviewId: existingAuth.pausedAtReviewId,
                     pausedPauseRule: nextPauseRule ?? null,
+                  }
+                : {}),
+              ...(keepPendingMissingReportResume && existingAuth.resumedFromReviewId !== undefined
+                ? {
+                    resumedFromReviewId: existingAuth.resumedFromReviewId,
+                    ...(existingAuth.resumedSeq === undefined
+                      ? {}
+                      : { resumedSeq: existingAuth.resumedSeq }),
+                    resumedPauseRule: nextPauseRule ?? null,
                   }
                 : {}),
               ruleUpdatedAt: now,
@@ -16432,6 +16832,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       .list(`${DISCUSSION_STAGE_REVIEW_AUTH_KEY_PREFIX}${row.run_id}:`)
       .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
     for (const entry of autoAuthEntries) {
+      yield* keyValues.delete(entry.key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+    }
+    const collectEpochEntries = yield* keyValues
+      .list(`${DISCUSSION_STAGE_REVIEW_COLLECT_EPOCH_KEY_PREFIX}${row.run_id}:`)
+      .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+    for (const entry of collectEpochEntries) {
       yield* keyValues.delete(entry.key).pipe(Effect.provideService(SqlClient.SafeIntegers, false));
     }
     const chainStopEntries = yield* keyValues
