@@ -20215,6 +20215,7 @@ it.live(
 
         yield* Effect.gen(function* () {
           const workflows = yield* Workflows.Workflows;
+          const workflowStore = yield* WorkflowStore.WorkflowStore;
           const kv = yield* StepServices.KeyValues;
           const waitForAutopilotStatus = (
             targetRunId: string,
@@ -20695,6 +20696,233 @@ it.live(
           expect(deliveredRules?.status).toBe("delivered");
           expect(mutateShellOnNextGetShellFor).toBeNull();
           yield* workflows.cancel(runRules);
+
+          // 3. Verifier #52 P1-2 edge cases:
+          //    3a) updateAutopilotRule while paused on failed review keeps pausedAtReviewId so Resume recovers.
+          //    3b) Manual summary replacement before Resume invalidates resumedSummaryKey and dispatches revise.
+          //    3c) resummarize_stale_rule returning `revise` updates review verdict and dispatches revise (never delivers).
+          yield* Queue.clear(starts);
+          yield* Queue.clear(runStartedQueue);
+          const { runId: runEdge } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: baseSha,
+              question: "Verify #52 P1-2 edge cases",
+              mode: "chat",
+              participants: [...twoMembers],
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+            },
+            { idempotencyKey: "r3-p12-edge" },
+          );
+          for (const item of yield* takeSorted(2)) yield* finishAgent(item, "Edge plan ready");
+          yield* workflows.waitFor(runEdge, (row) => row.detail === "message-1");
+          yield* workflows.updateDiscussion(
+            {
+              runId: runEdge,
+              turn: 0,
+              action: {
+                _tag: "startAutopilot",
+                idempotencyKey: "r3-ap-edge",
+                pauseRule: "Edge rule 1",
+                implementer: {
+                  member: 0,
+                  workspace: "worktree",
+                  runtimeMode: "full-access",
+                  inheritMemberMemory: false,
+                  followUps: 0,
+                },
+              },
+            },
+            callerAuth,
+          );
+          const sumEdge0 = yield* Queue.take(starts);
+          yield* finishAgent(
+            sumEdge0,
+            "Ready\n```plan-verdict\n" +
+              JSON.stringify({ decision: "ready", reason: "Go.", openPoints: [] }) +
+              "\n```",
+          );
+          // 3a: Complete impl + 2 collect_report attempts without report -> failed missing_stage_report -> paused.
+          const implEdge1 = yield* Queue.take(runStartedQueue);
+          yield* completeRun(implEdge1.threadId, implEdge1.run.id);
+          const col1 = yield* Queue.take(runStartedQueue);
+          yield* completeRun(col1.threadId, col1.run.id);
+          const col2 = yield* Queue.take(runStartedQueue);
+          yield* completeRun(col2.threadId, col2.run.id);
+          yield* waitForAutopilotStatus(runEdge, (ap) => ap?.status === "paused");
+          expect(
+            resolveDiscussionStageReviews((yield* workflows.get(runEdge)).steps).at(-1)?.status,
+          ).toBe("failed");
+          // Update pauseRule while paused on failed review, then Resume -> MUST recover (NOT bounce back to paused)!
+          yield* workflows.updateDiscussion(
+            {
+              runId: runEdge,
+              turn: 0,
+              action: { _tag: "updateAutopilotRule", pauseRule: "Edge rule 2" },
+            },
+            callerAuth,
+          );
+          yield* workflows.updateDiscussion(
+            {
+              runId: runEdge,
+              turn: 0,
+              action: { _tag: "resumeAutopilot", idempotencyKey: "r3-edge-resume-failed" },
+            },
+            callerAuth,
+          );
+          const implEdge2 = yield* Queue.take(runStartedQueue);
+          expect(implEdge2.kind).toBe("send");
+
+          // 3b: Complete implEdge2 -> Stage 1 review pauses on Edge rule 2 -> replace summary-1 with `revise`
+          //     before clicking Resume -> MUST detect summaryKey mismatch and dispatch revise (implEdge3)!
+          yield* completeRun(implEdge2.threadId, implEdge2.run.id, {
+            stage: "Stage 1",
+            status: "ready_for_review",
+            completed: ["Stage 1 done"],
+            verification: ["Tests green"],
+            goalCompleted: true,
+          });
+          for (const item of yield* takeSorted(2)) yield* finishAgent(item, "Stage 1 reviewed");
+          const sumEdge1 = yield* Queue.take(starts);
+          yield* finishAgent(
+            sumEdge1,
+            "Paused by Edge rule 2\n```stage-verdict\n" +
+              JSON.stringify({
+                decision: "pass",
+                reason: "Matched Edge rule 2.",
+                blockers: [],
+                goalCompleted: true,
+                pauseTriggered: true,
+                pauseEvidence: "Matched Edge rule 2",
+              }) +
+              "\n```",
+          );
+          yield* waitForAutopilotStatus(runEdge, (ap) => ap?.status === "paused");
+          // Simulate a manual summary rerun replacing summary-1 with a `revise` verdict before Resume!
+          const origEdgeSum1 = (yield* workflows.get(runEdge)).steps.find(
+            (s) => s.name === discussionSummaryStep(1),
+          );
+          yield* workflowStore.stepResult(
+            runEdge,
+            discussionSummaryStep(1),
+            {
+              ...(origEdgeSum1!.result as Record<string, unknown>),
+              evaluatedPauseRule: "Edge rule 2",
+              stageVerdict: {
+                decision: "revise",
+                reason: "Manual summary rerun found late blocker.",
+                blockers: ["Late blocker"],
+              },
+            },
+            undefined,
+            true,
+          );
+          yield* workflows.updateDiscussion(
+            {
+              runId: runEdge,
+              turn: 1,
+              action: { _tag: "resumeAutopilot", idempotencyKey: "r3-edge-resume-replaced-sum" },
+            },
+            callerAuth,
+          );
+          const implEdge3 = yield* Queue.take(runStartedQueue);
+          expect(implEdge3.kind).toBe("send");
+
+          // 3c: Complete implEdge3 -> Stage 1 pass -> Final Audit pauses with pass+pauseTriggered -> tamper
+          //     summary-3 evaluatedPauseRule to stale "Old rule" so resummarize_stale_rule runs on Resume and
+          //     returns `revise` -> MUST dispatch revise (implEdge4) instead of delivering stale `pass`!
+          yield* completeRun(implEdge3.threadId, implEdge3.run.id, {
+            stage: "Stage 1",
+            status: "ready_for_review",
+            completed: ["Fixed late blocker"],
+            verification: ["All green"],
+            goalCompleted: true,
+          });
+          for (const item of yield* takeSorted(2)) yield* finishAgent(item, "Stage 1 pass");
+          const sumEdge2 = yield* Queue.take(starts);
+          yield* finishAgent(
+            sumEdge2,
+            "Pass\n```stage-verdict\n" +
+              JSON.stringify({
+                decision: "pass",
+                reason: "Ready for final audit.",
+                blockers: [],
+                goalCompleted: true,
+              }) +
+              "\n```",
+          );
+          for (const item of yield* takeSorted(2)) yield* finishAgent(item, "Final audit replies");
+          const sumEdge3 = yield* Queue.take(starts);
+          yield* finishAgent(
+            sumEdge3,
+            "Final audit paused on Edge rule 2\n```stage-verdict\n" +
+              JSON.stringify({
+                decision: "pass",
+                reason: "Matched Edge rule 2 at final audit.",
+                blockers: [],
+                goalCompleted: true,
+                pauseTriggered: true,
+                pauseEvidence: "Final audit rule match",
+              }) +
+              "\n```",
+          );
+          yield* waitForAutopilotStatus(runEdge, (ap) => ap?.status === "paused");
+          // Stamp stale evaluatedPauseRule on summary-3 (keeping same rule on autopilot) so Resume triggers
+          // resummarize_stale_rule inside commitAutopilotFinalDeliveryOrRecover!
+          const origEdgeSum3 = (yield* workflows.get(runEdge)).steps.find(
+            (s) => s.name === discussionSummaryStep(3),
+          );
+          const edgeApId = resolveDiscussionAutopilot(
+            (yield* workflows.get(runEdge)).steps,
+          )!.autopilotId;
+          const edgeAuthKey = `${StepServices.DISCUSSION_AUTOPILOT_AUTH_KEY_PREFIX}${runEdge}:${edgeApId}`;
+          yield* workflowStore.stepResult(
+            runEdge,
+            discussionSummaryStep(3),
+            {
+              ...(origEdgeSum3!.result as Record<string, unknown>),
+              evaluatedPauseRule: "Stale earlier rule",
+            },
+            undefined,
+            true,
+          );
+          // Re-sync pausedSummaryKey to the tampered summary-3 so Resume enters commitAutopilotFinalDeliveryOrRecover
+          // and exercises resummarize_stale_rule directly!
+          const edgeAuthRaw = yield* kv
+            .get(edgeAuthKey)
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+          const parsedEdgeAuth = JSON.parse(edgeAuthRaw!);
+          delete parsedEdgeAuth.pausedSummaryKey;
+          yield* kv
+            .set(edgeAuthKey, JSON.stringify(parsedEdgeAuth))
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+          yield* workflows.updateDiscussion(
+            {
+              runId: runEdge,
+              turn: 3,
+              action: { _tag: "resumeAutopilot", idempotencyKey: "r3-edge-resummarize-revise" },
+            },
+            callerAuth,
+          );
+          const refreshedFinalSum = yield* Queue.take(starts);
+          expect(refreshedFinalSum.origin.step).toBe(discussionSummaryStep(3));
+          yield* finishAgent(
+            refreshedFinalSum,
+            "Refreshed verdict requires revision\n```stage-verdict\n" +
+              JSON.stringify({
+                decision: "revise",
+                reason: "Refreshed audit caught missing migration guard.",
+                blockers: ["Missing migration guard"],
+              }) +
+              "\n```",
+          );
+          const implEdge4 = yield* Queue.take(runStartedQueue);
+          expect(implEdge4.kind).toBe("send");
+          expect(
+            resolveDiscussionAutopilot((yield* workflows.get(runEdge)).steps)?.status,
+          ).not.toBe("delivered");
+          yield* workflows.cancel(runEdge);
         }).pipe(
           Effect.provide(
             Layer.mergeAll(

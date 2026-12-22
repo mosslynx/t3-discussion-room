@@ -6266,6 +6266,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         const apAuth = yield* readAutopilotAuth(runId, autopilotId);
         // P1-2: Verify the final-audit summary was evaluated under the live pauseRule before delivering.
         const livePauseRule = currentAp.pauseRule ?? null;
+        let liveReviewSummaryVerdict: DiscussionStageVerdict | undefined;
         if (current.reviewTurn !== undefined) {
           const sumStep = steps.find(
             (step) =>
@@ -6279,6 +6280,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                   decodeRoundSummary(WorkflowStore.jsonValue(sumStep.result_json)),
                 )
               : undefined;
+          if (decodedSum?.stageVerdict !== undefined) {
+            liveReviewSummaryVerdict = decodedSum.stageVerdict;
+          }
           const userClearedConfirmedPause =
             params.fromResume === true &&
             livePauseRule === null &&
@@ -6336,7 +6340,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         const actualCompareBase = verifiedReviewEvidence ? reviewSnapshot.compareBase : null;
         const parentAuth = yield* readStageReviewAutoAuth(runId, stageReviewRootId(current));
         const coverage = inspectReviewIndependentCoverage(steps, current, parentAuth);
-        const effectiveVerdict = params.verdict ?? current.verdict;
+        const effectiveVerdict = liveReviewSummaryVerdict ?? params.verdict ?? current.verdict;
         const acceptance = evaluateAutopilotFinalDeliveryAcceptance({
           autopilot: effectiveAp,
           review: {
@@ -6622,54 +6626,88 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         lockedOutcome.pauseRule,
         { forceRerun: true },
       );
-      // If refreshing under the new pauseRule triggers a pause condition, surface & pause immediately!
-      if (refreshedVerdict !== undefined) {
-        const hasPauseRule = Boolean(lockedOutcome.pauseRule?.trim());
-        const shouldPauseOnFreshVerdict =
-          refreshedVerdict.decision === "needs_human" ||
-          (hasPauseRule && refreshedVerdict.pauseTriggered === true);
-        if (shouldPauseOnFreshVerdict) {
-          yield* discussionUpdates.withLock(
-            runId,
-            Effect.gen(function* () {
-              const latestSteps = yield* store.steps(runId);
-              const curRev = stageReviewsOf(latestSteps).find((item) => item.reviewId === reviewId);
-              const curAp = autopilotOf(latestSteps);
-              if (
-                curRev === undefined ||
-                curAp === null ||
-                curAp.autopilotId !== autopilotId ||
-                curAp.status !== "running"
-              ) {
-                return;
-              }
-              const stopReason: DiscussionStageReviewAutoStopReason =
-                hasPauseRule && refreshedVerdict.pauseTriggered === true
-                  ? "pause_rule_triggered"
-                  : "needs_human";
-              yield* recordStageReviewLocked(runId, {
-                ...curRev,
-                status: "awaiting_confirmation",
-                verdict: refreshedVerdict,
-                autoStopReason: stopReason,
-                updatedAt: yield* nowIsoTimestamp,
-              });
-              yield* pauseAutopilotIfActiveLocked(runId, autopilotId, {
-                reason:
-                  refreshedVerdict.reason ||
-                  (stopReason === "pause_rule_triggered"
-                    ? "User pause rule was triggered during final audit."
-                    : "Final audit requires human input before delivery."),
-                pauseTriggered: stopReason === "pause_rule_triggered",
-                pauseEvidence: refreshedVerdict.pauseEvidence,
-                pausedAtReviewId: reviewId,
-              });
-            }),
-          );
-          return { state: "done" as const };
-        }
+      if (refreshedVerdict === undefined) {
+        yield* discussionUpdates.withLock(
+          runId,
+          Effect.gen(function* () {
+            const latestSteps = yield* store.steps(runId);
+            const curRev = stageReviewsOf(latestSteps).find((item) => item.reviewId === reviewId);
+            const curAp = autopilotOf(latestSteps);
+            if (
+              curRev === undefined ||
+              curAp === null ||
+              curAp.autopilotId !== autopilotId ||
+              curAp.status !== "running"
+            ) {
+              return;
+            }
+            const { verdict: _staleVerdict, ...baseRev } = curRev;
+            yield* recordStageReviewLocked(runId, {
+              ...baseRev,
+              status: "awaiting_confirmation",
+              autoStopReason: "verdict_unavailable",
+              updatedAt: yield* nowIsoTimestamp,
+            });
+            yield* pauseAutopilotIfActiveLocked(runId, autopilotId, {
+              reason:
+                "Autopilot paused: refreshed final-audit summary did not produce a valid stage verdict.",
+              pausedAtReviewId: reviewId,
+            });
+          }),
+        );
+        return { state: "done" as const };
       }
-      return { state: "pending" as const };
+      const hasPauseRule = Boolean(lockedOutcome.pauseRule?.trim());
+      const shouldPauseOnFreshVerdict =
+        refreshedVerdict.decision === "needs_human" ||
+        (hasPauseRule && refreshedVerdict.pauseTriggered === true);
+      yield* discussionUpdates.withLock(
+        runId,
+        Effect.gen(function* () {
+          const latestSteps = yield* store.steps(runId);
+          const curRev = stageReviewsOf(latestSteps).find((item) => item.reviewId === reviewId);
+          const curAp = autopilotOf(latestSteps);
+          if (
+            curRev === undefined ||
+            curAp === null ||
+            curAp.autopilotId !== autopilotId ||
+            curAp.status !== "running"
+          ) {
+            return;
+          }
+          if (shouldPauseOnFreshVerdict) {
+            const stopReason: DiscussionStageReviewAutoStopReason =
+              hasPauseRule && refreshedVerdict.pauseTriggered === true
+                ? "pause_rule_triggered"
+                : "needs_human";
+            yield* recordStageReviewLocked(runId, {
+              ...curRev,
+              status: "awaiting_confirmation",
+              verdict: refreshedVerdict,
+              autoStopReason: stopReason,
+              updatedAt: yield* nowIsoTimestamp,
+            });
+            yield* pauseAutopilotIfActiveLocked(runId, autopilotId, {
+              reason:
+                refreshedVerdict.reason ||
+                (stopReason === "pause_rule_triggered"
+                  ? "User pause rule was triggered during final audit."
+                  : "Final audit requires human input before delivery."),
+              pauseTriggered: stopReason === "pause_rule_triggered",
+              pauseEvidence: refreshedVerdict.pauseEvidence,
+              pausedAtReviewId: reviewId,
+            });
+          } else {
+            const { autoStopReason: _clearedStop, ...baseRev } = curRev;
+            yield* recordStageReviewLocked(runId, {
+              ...baseRev,
+              verdict: refreshedVerdict,
+              updatedAt: yield* nowIsoTimestamp,
+            });
+          }
+        }),
+      );
+      return { state: shouldPauseOnFreshVerdict ? ("done" as const) : ("pending" as const) };
     }
     if (lockedOutcome.outcome === "re_audit") {
       return yield* executeAutopilotFinalAuditIntent(runId, autopilotId);
@@ -11982,6 +12020,41 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         });
 
         if (resumedReview.status === "awaiting_confirmation") {
+          const livePauseRule = autopilot.pauseRule ?? null;
+          const currentReviewSummaryKey = yield* computeSummaryStepKey(
+            steps,
+            resumedReview.reviewTurn,
+          );
+          const ruleMatchesReviewConfirmation =
+            auth.resumedPauseRule === undefined ||
+            auth.resumedPauseRule === livePauseRule ||
+            (livePauseRule === null && resumedReview.autoStopReason === "pause_rule_triggered");
+          const summaryMatchesReviewConfirmation =
+            auth.resumedSummaryKey === undefined ||
+            auth.resumedSummaryKey === currentReviewSummaryKey;
+          if (!ruleMatchesReviewConfirmation || !summaryMatchesReviewConfirmation) {
+            yield* clearResumedMarker;
+            yield* discussionUpdates.withLock(
+              runId,
+              Effect.gen(function* () {
+                const latestSteps = yield* store.steps(runId);
+                const curRev = stageReviewsOf(latestSteps).find(
+                  (item) => item.reviewId === resumedReview.reviewId,
+                );
+                if (curRev === undefined || curRev.status !== "awaiting_confirmation") return;
+                const { verdict: _staleVerdict, autoStopReason: _staleStop, ...baseRev } = curRev;
+                yield* recordStageReviewLocked(runId, {
+                  ...baseRev,
+                  status: "reviewing",
+                  updatedAt: yield* nowIsoTimestamp,
+                });
+              }),
+            );
+            return {
+              state: "pending" as const,
+              watchReview: { runId, reviewId: resumedReview.reviewId },
+            };
+          }
           let resumedVerdict = resumedReview.verdict;
           const isFinalAudit = resumedReview.isFinalAudit === true;
           if (
@@ -13737,11 +13810,41 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             latestPublicTurn !== undefined &&
             existingAuth?.pausedAtTurn !== undefined &&
             existingAuth.pausedAtTurn === latestPublicTurn;
+          const isSummarylessPausedReview = (
+            rev: DiscussionStageReviewRecord | undefined,
+          ): boolean => {
+            if (rev === undefined) return false;
+            if (rev.status === "failed" || rev.status === "cancelled") return true;
+            if (
+              rev.status !== "awaiting_confirmation" ||
+              rev.autoStopReason !== "verdict_unavailable"
+            ) {
+              return false;
+            }
+            if (rev.reviewTurn === undefined) return true;
+            const sumStep = steps.find(
+              (step) =>
+                step.name === discussionSummaryStep(rev.reviewTurn!) &&
+                step.status === "completed" &&
+                step.result_json !== null,
+            );
+            const decodedSum =
+              sumStep?.result_json != null
+                ? Option.getOrUndefined(
+                    decodeRoundSummary(WorkflowStore.jsonValue(sumStep.result_json)),
+                  )
+                : undefined;
+            return decodedSum?.stageVerdict === undefined;
+          };
+          const activeRevForResume =
+            current.activeReviewId === undefined
+              ? undefined
+              : stageReviewsOf(steps).find((item) => item.reviewId === current.activeReviewId);
           const pausedReviewMatchesActive =
-            !introducedNewPauseRuleOnResume &&
-            pausedRuleStillMatchesCurrent &&
             existingAuth?.pausedAtReviewId !== undefined &&
-            current.activeReviewId === existingAuth.pausedAtReviewId;
+            current.activeReviewId === existingAuth.pausedAtReviewId &&
+            (isSummarylessPausedReview(activeRevForResume) ||
+              (!introducedNewPauseRuleOnResume && pausedRuleStillMatchesCurrent));
           const preservedInitialBaseRef = isGitCommitOid(current.initialBaseRef)
             ? current.initialBaseRef
             : isGitCommitOid(existingAuth?.initialBaseRef)
@@ -14004,6 +14107,34 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         let updatedAuth: AutopilotAuthRecord | undefined;
         if (existingAuth !== undefined) {
           if (ruleChanged) {
+            const activeRevForRule =
+              current.activeReviewId === undefined
+                ? undefined
+                : stageReviewsOf(steps).find((item) => item.reviewId === current.activeReviewId);
+            const revSumStepForRule =
+              activeRevForRule?.reviewTurn === undefined
+                ? undefined
+                : steps.find(
+                    (step) =>
+                      step.name === discussionSummaryStep(activeRevForRule.reviewTurn!) &&
+                      step.status === "completed" &&
+                      step.result_json !== null,
+                  );
+            const revDecodedSumForRule =
+              revSumStepForRule?.result_json != null
+                ? Option.getOrUndefined(
+                    decodeRoundSummary(WorkflowStore.jsonValue(revSumStepForRule.result_json)),
+                  )
+                : undefined;
+            const keepSummarylessPausedReview =
+              existingAuth.pausedAtReviewId !== undefined &&
+              existingAuth.pausedAtReviewId === current.activeReviewId &&
+              activeRevForRule !== undefined &&
+              (activeRevForRule.status === "failed" ||
+                activeRevForRule.status === "cancelled" ||
+                (activeRevForRule.status === "awaiting_confirmation" &&
+                  activeRevForRule.autoStopReason === "verdict_unavailable" &&
+                  revDecodedSumForRule?.stageVerdict === undefined));
             const {
               pausedAtTurn: _pt,
               pausedAtReviewId: _pr,
@@ -14015,7 +14146,17 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               resumedSummaryKey: _rsk,
               ...restAuth
             } = existingAuth;
-            updatedAuth = { ...restAuth, ruleUpdatedAt: now, updatedAt: now };
+            updatedAuth = {
+              ...restAuth,
+              ...(keepSummarylessPausedReview && existingAuth.pausedAtReviewId !== undefined
+                ? {
+                    pausedAtReviewId: existingAuth.pausedAtReviewId,
+                    pausedPauseRule: nextPauseRule ?? null,
+                  }
+                : {}),
+              ruleUpdatedAt: now,
+              updatedAt: now,
+            };
           } else {
             updatedAuth = { ...existingAuth, ruleUpdatedAt: now, updatedAt: now };
           }
