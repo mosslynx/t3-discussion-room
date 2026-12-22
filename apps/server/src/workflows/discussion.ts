@@ -152,7 +152,6 @@ export const discussion = workflow(
               model: { instanceId, model },
               runtimeMode: runtimeMode ?? "approval-required",
               discussion: true,
-              timeout: "10 minutes",
             }),
             (answer) => ({ author: name, answer }),
           ),
@@ -205,7 +204,6 @@ export const discussion = workflow(
             agent.try(`second-${index}`, {
               brief,
               thread: { threadId },
-              timeout: "10 minutes",
             }),
             (answer) => ({ author, threadId, answer }),
           ),
@@ -1393,7 +1391,6 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
                       : {}),
                     model,
                     runtimeMode: turnRuntimeMode,
-                    timeout: "10 minutes",
                     ...(message.reviewTarget?.stageReviewId !== undefined
                       ? { stageReviewThreadId: message.reviewTarget.threadId }
                       : {}),
@@ -1683,7 +1680,6 @@ const conversation = Effect.fn("Discussion.conversation")(function* (
             name,
             {
               ...options,
-              timeout: "10 minutes",
               ...(message.reviewTarget?.stageReviewId !== undefined
                 ? { stageReviewThreadId: message.reviewTarget.threadId }
                 : {}),

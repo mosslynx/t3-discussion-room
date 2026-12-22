@@ -1813,6 +1813,9 @@ it.effect(
         assert.equal(pass1.origin.step, "reply-0-1-0");
         assert.isAtMost(pass1.prompt.length, PROVIDER_SEND_TURN_MAX_INPUT_CHARS);
         yield* end(pass1, "Handled oversized peer reply cleanly.");
+        const pass2 = yield* Queue.take(starts);
+        assert.equal(pass2.origin.step, "reply-0-2-1");
+        yield* end(pass2, "[[PASS]]");
         yield* chat.ready(1);
         const detail = yield* workflows.get(chat.runId);
         const pass1Step = detail.steps.find((step) => step.name === "reply-0-1-0");
@@ -1954,7 +1957,7 @@ it.effect(
       assert.isNotNull(boundRow?.thread_id);
 
       // Deliver a retryable provider failure for round 0 before Scope 2 boots so watchTurn
-      // immediately receives the failure on reconnect (never racing the 10m TestClock timeout).
+      // immediately receives the failure on reconnect.
       yield* end(m2, "partial", "failed", { detail: "transient provider error" });
 
       // Restart against the same DB: verify round-1 retry STILL receives budgeted input (<= 120k),
@@ -4394,40 +4397,68 @@ it.effect("discussion never publishes incomplete, ambiguous or oversized rounds"
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
-it.effect("discussion withholds round one when a participant times out or dies twice", () =>
-  Effect.gen(function* () {
-    const { runtime, starts, take, end } = yield* discussionRuntime();
-    yield* Effect.gen(function* () {
-      const workflows = yield* Workflows.Workflows;
-      for (const failure of ["timeout", "failed"]) {
+it.effect(
+  "discussion waits past 10 minutes for slow participants and withholds round one when a participant dies twice",
+  () =>
+    Effect.gen(function* () {
+      const { runtime, starts, take, end } = yield* discussionRuntime();
+      yield* Effect.gen(function* () {
+        const workflows = yield* Workflows.Workflows;
+
+        const slowRun = yield* workflows.start("discussion", discussionInput, {
+          idempotencyKey: "slow-participant",
+        });
+        const slowFirst = yield* take(3);
+        yield* end(slowFirst[0]!, "A");
+        yield* end(slowFirst[1]!, "B");
+        yield* TestClock.adjust("15 minutes");
+        yield* Effect.yieldNow;
+        const slowMidRun = yield* workflows.get(slowRun.runId);
+        assert.equal(slowMidRun.steps.find((step) => step.name === "first-2")?.status, "running");
+        assert.notEqual(slowMidRun.run.status, "stopped");
+        assert.equal(yield* Queue.size(starts), 0);
+
+        yield* end(slowFirst[2]!, "C after 15m");
+        const slowSecond = yield* take(3);
+        yield* end(slowSecond[0]!, `round2 ${slowSecond[0]!.origin.step}`);
+        yield* end(slowSecond[1]!, `round2 ${slowSecond[1]!.origin.step}`);
+        yield* TestClock.adjust("15 minutes");
+        yield* Effect.yieldNow;
+        const slowRound2Mid = yield* workflows.get(slowRun.runId);
+        assert.equal(
+          slowRound2Mid.steps.find((step) => step.name === "second-2")?.status,
+          "running",
+        );
+        yield* end(slowSecond[2]!, `round2 ${slowSecond[2]!.origin.step}`);
+        const completed = yield* workflows.waitFor(
+          slowRun.runId,
+          (row) => row.status === "completed",
+        );
+        assert.equal(completed.status, "completed");
+        assert.equal(yield* Queue.size(starts), 0);
+
         const { runId } = yield* workflows.start("discussion", discussionInput, {
-          idempotencyKey: failure,
+          idempotencyKey: "failed",
         });
         const first = yield* take(3);
         yield* end(first[0]!, "A");
         yield* end(first[1]!, "B");
-        if (failure === "failed") {
-          yield* end(first[2]!, "partial", "failed");
-          const retry = yield* Queue.take(starts);
-          assert.equal(retry.origin.step, first[2]!.origin.step);
-          assert.equal(retry.prompt, first[2]!.prompt);
-          assert.isTrue(retry.launch?.discussion);
-          yield* end(retry, "partial again", "failed");
-        }
+        yield* end(first[2]!, "partial", "failed");
+        const retry = yield* Queue.take(starts);
+        assert.equal(retry.origin.step, first[2]!.origin.step);
+        assert.equal(retry.prompt, first[2]!.prompt);
+        assert.isTrue(retry.launch?.discussion);
+        yield* end(retry, "partial again", "failed");
         const stopped = yield* workflows.waitFor(runId, (row) => row.status === "stopped");
         assert.include(stopped.detail ?? "", "MiniMax Code failed in round one");
-        assert.include(
-          stopped.detail ?? "",
-          failure === "failed" ? "cut short" : "not done after 10m",
-        );
+        assert.include(stopped.detail ?? "", "cut short");
         assert.equal(yield* Queue.size(starts), 0);
-      }
-    }).pipe(
-      Effect.provide(runtime),
-      Effect.scoped,
-      Effect.raceFirst(Effect.forever(TestClock.adjust("10 seconds"))),
-    );
-  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+      }).pipe(
+        Effect.provide(runtime),
+        Effect.scoped,
+        Effect.raceFirst(Effect.forever(TestClock.adjust("10 seconds"))),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
 it.effect(

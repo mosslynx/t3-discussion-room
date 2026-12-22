@@ -33,6 +33,11 @@ const MAX_PLAN_VERDICT_OPEN_POINTS = 20;
 const MAX_PLAN_VERDICT_OPEN_POINT_CHARS = 400;
 const MAX_PLAN_VERDICT_PAUSE_EVIDENCE_CHARS = 600;
 const MAX_DELIVERY_SUMMARY_CHARS = 2_000;
+const GIT_COMMIT_OID_PATTERN = /^[0-9a-f]{40}$/i;
+
+export function isGitCommitOid(value: string | null | undefined): value is string {
+  return typeof value === "string" && GIT_COMMIT_OID_PATTERN.test(value.trim());
+}
 
 export function formatPlanVerdictRepairPrompt(hasPauseRule = false): string {
   const schema = hasPauseRule
@@ -132,11 +137,13 @@ export type AutopilotFinalDeliveryRejectionCode =
   | "run_mismatch"
   | "not_final_audit"
   | "verdict_not_pass"
+  | "confirmed_needs_human_recheck"
   | "contradictory_completion_evidence"
   | "missing_final_goal_completed"
   | "unsafe_stop_reason"
   | "stale_snapshot"
   | "missing_snapshot"
+  | "missing_initial_base_oid"
   | "compare_base_mismatch"
   | "single_self_review"
   | "insufficient_independent_reviews"
@@ -335,12 +342,21 @@ export function evaluateAutopilotFinalDeliveryAcceptance(
     };
   }
   const initialBaseRef = autopilot.initialBaseRef?.trim() || null;
+  if (!isGitCommitOid(initialBaseRef)) {
+    return {
+      accepted: false,
+      action: "pause",
+      code: "missing_initial_base_oid",
+      reason:
+        "Autopilot is missing a verified initial Git commit OID baseline; pause and verify the baseline before delivery.",
+    };
+  }
   const compareBase =
     (input.actualCompareBase !== undefined
       ? input.actualCompareBase
       : review.preparedCompareBase
     )?.trim() || null;
-  if (initialBaseRef === null || compareBase === null || compareBase !== initialBaseRef) {
+  if (compareBase === null || compareBase.toLowerCase() !== initialBaseRef.toLowerCase()) {
     return {
       accepted: false,
       action: "re_audit",
@@ -350,6 +366,20 @@ export function evaluateAutopilotFinalDeliveryAcceptance(
     };
   }
   if (review.verdict?.decision !== "pass") {
+    const confirmedNeedsHuman =
+      review.verdict?.decision === "needs_human" &&
+      (input.confirmedPauseReasons?.includes("needs_human") === true ||
+        (review.autoStopReason === "pause_rule_triggered" &&
+          input.confirmedPauseReasons?.includes("pause_rule_triggered") === true));
+    if (confirmedNeedsHuman) {
+      return {
+        accepted: false,
+        action: "re_audit",
+        code: "confirmed_needs_human_recheck",
+        reason:
+          "User confirmed the final-audit human-confirmation pause point; run a follow-up clarification or fresh independent final audit so delivery is backed by a passing verdict.",
+      };
+    }
     return {
       accepted: false,
       action: "pause",
@@ -673,13 +703,13 @@ export function decideAutopilot(
   }
 
   if (observation.isFinalAudit) {
-    const effectiveBaseRef = record.initialBaseRef?.trim() || "baseline";
+    const initialBaseRef = record.initialBaseRef?.trim() || undefined;
     const acceptance = evaluateAutopilotFinalDeliveryAcceptance({
       autopilot: {
         autopilotId: record.autopilotId,
         status: record.status,
         ...(record.activeReviewId === undefined ? {} : { activeReviewId: record.activeReviewId }),
-        initialBaseRef: effectiveBaseRef,
+        ...(initialBaseRef === undefined ? {} : { initialBaseRef }),
       },
       review: {
         reviewId: observation.reviewId ?? record.activeReviewId ?? "final-audit",
@@ -694,7 +724,7 @@ export function decideAutopilot(
         snapshotOid: observation.snapshotOid === undefined ? "snapshot" : observation.snapshotOid,
         preparedCompareBase:
           observation.actualCompareBase === undefined
-            ? effectiveBaseRef
+            ? (initialBaseRef ?? null)
             : observation.actualCompareBase,
         ...(observation.report === undefined ? {} : { report: observation.report }),
         verdict,

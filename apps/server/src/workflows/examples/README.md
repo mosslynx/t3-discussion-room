@@ -12,7 +12,7 @@ From `apps/server`, run the example through the workflow loader and engine with 
 vp test run --maxWorkers=1 src/workflows/WorkflowRuntime.test.ts -t discussion
 ```
 
-This needs no provider credentials or running T3 server. The tests cover the host’s choices, out-of-order replies, timeouts, failed turns and input limits. They also check isolation, quotes, public message delivery and interruption in continuous discussions.
+This needs no provider credentials or running T3 server. The tests cover the host’s choices, out-of-order replies, long-running turns, failed turns and input limits. They also check isolation, quotes, public message delivery and interruption in continuous discussions.
 
 ## Run with providers
 
@@ -38,6 +38,6 @@ Replace the project, base revision, provider instance IDs and model names below 
 - In `automatic` mode, everyone responds in round two. Cancel a running discussion with `t3 workflow cancel <run>`.
 - Use `t3 workflow show <run>` to inspect the steps and result. A completed discussion returns the original question and two lists of answers with author and thread ID. Finishing early leaves the second list empty.
 
-The workflow waits for a complete first round. If a reply is missing, a participant fails after the workflow's retry, or a peer prompt would be too long, it stops before sending any peer prompts. It never truncates a reply to fit. Each agent step has a ten-minute timeout. Delivery to multiple threads is not atomic once round two begins.
+The workflow waits for a complete first round. If a reply is missing, a participant fails after the workflow's retry, or a peer prompt would be too long, it stops before sending any peer prompts. It never truncates a reply to fit. Delivery to multiple threads is not atomic once round two begins.
 
 Discussion threads have T3 MCP tools disabled for their lifetime, including when reopened. Each participant is asked to discuss only and runs in supervised mode. Separate worktrees and these restrictions do not sandbox the provider's own tools, external MCP servers, local files or shared memory. Use providers and project settings suitable for the material being discussed.

@@ -70,6 +70,7 @@ import {
   formatAutopilotRevisePrompt,
   formatTrustedPauseRuleBlock,
   isAutopilotGoalCompleted,
+  isGitCommitOid,
   parsePlanVerdictSummaryResult,
 } from "./discussionAutopilot.ts";
 import {
@@ -259,7 +260,10 @@ describe("decideAutopilot", () => {
   });
 
   it("advances on partial+pass and intermediate stages, requires final audit before deliver, and enforces independent coverage on final audit", () => {
-    const record = makeAutopilotRecord({ phase: "implementing" });
+    const record = makeAutopilotRecord({
+      phase: "implementing",
+      initialBaseRef: "a".repeat(40),
+    });
 
     // partial + pass => advance (never pause/stop!)
     expect(
@@ -425,7 +429,10 @@ describe("decideAutopilot", () => {
 
   it("ignores stray pauseTriggered when user left pauseRule blank while still pausing on needs_human", () => {
     const noRuleDiscussing = makeAutopilotRecord({ phase: "discussing" });
-    const noRuleImplementing = makeAutopilotRecord({ phase: "implementing" });
+    const noRuleImplementing = makeAutopilotRecord({
+      phase: "implementing",
+      initialBaseRef: "a".repeat(40),
+    });
 
     // Stray pauseTriggered alongside ready/pass MUST NOT pause when pauseRule is blank
     expect(
@@ -1118,7 +1125,7 @@ const fourMembers = [
 ] as const;
 
 it.effect(
-  "single-member timeout does not stop a 4-member round and healthy members still generate the summary",
+  "long-running member survives past 10 minutes and isolated single-member stop does not stop a 4-member round",
   () =>
     Effect.gen(function* () {
       const { runtime, starts, take, end } = yield* makeDiscussionTestRuntime();
@@ -1145,30 +1152,48 @@ it.effect(
         );
 
         const pass0 = yield* take(4);
-        // 3 healthy members finish; member 3 never replies and will hit the 10-minute step timeout.
+        // 3 healthy members finish; member 3 keeps running well past 10 minutes.
         yield* end(pass0[0]!, "Use LRU in memory.");
         yield* end(pass0[1]!, "Add bounded TTL eviction.");
         yield* end(pass0[2]!, "Expose hit-rate metrics.");
 
-        // Wait for follow-up pass 1 among the 3 healthy members (TestClock advances past 10m timeout).
+        yield* TestClock.adjust("15 minutes");
+        yield* Effect.yieldNow;
+        const afterFifteenMinutes = yield* workflows.get(runId);
+        const slowMemberStep = afterFifteenMinutes.steps.find(
+          (step) => step.name === "reply-0-0-3",
+        );
+        assert.equal(slowMemberStep?.status, "running");
+        assert.equal(yield* Queue.size(starts), 0);
+
+        // Single-thread interruption without discussionStopKey isolates only member 3.
+        yield* end(pass0[3]!, "", "stopped");
+
+        // Follow-up pass 1 continues among the 3 healthy members.
         const followUp = yield* Queue.take(starts);
         assert.isTrue(followUp.origin.step.startsWith("reply-0-1-"));
         assert.notEqual(followUp.origin.step, "reply-0-1-3");
         yield* end(followUp, "[[PASS]]");
 
-        // Round summary MUST still run with the 3 healthy members' replies!
+        // Round summary MUST still run with the 3 healthy members' replies and also survive past 10 minutes.
         const summaryStart = yield* Queue.take(starts);
         assert.equal(summaryStart.origin.step, "summary-0");
         assert.include(summaryStart.prompt, "Use LRU in memory.");
         assert.include(summaryStart.prompt, "Add bounded TTL eviction.");
         assert.include(summaryStart.prompt, "Expose hit-rate metrics.");
+        yield* TestClock.adjust("15 minutes");
+        yield* Effect.yieldNow;
+        const summaryMidRun = yield* workflows.get(runId);
+        assert.equal(
+          summaryMidRun.steps.find((step) => step.name === "summary-0")?.status,
+          "running",
+        );
         yield* end(summaryStart, "### Consensus\n- Bounded LRU with TTL and hit-rate metrics.");
 
         yield* workflows.waitFor(runId, (row) => row.detail === "message-1");
         const detail = yield* workflows.get(runId);
-        const failedTimeoutStep = detail.steps.find((step) => step.name === "reply-0-0-3");
-        assert.equal(failedTimeoutStep?.status, "failed");
-        assert.include(failedTimeoutStep?.detail ?? "", "not done after 10m");
+        const failedMemberStep = detail.steps.find((step) => step.name === "reply-0-0-3");
+        assert.equal(failedMemberStep?.status, "failed");
         const summaryStep = detail.steps.find((step) => step.name === "summary-0");
         assert.equal(summaryStep?.status, "completed");
         yield* workflows.cancel(runId);
@@ -1821,6 +1846,230 @@ describe("P0-2 unified final-delivery acceptance and goal completion", () => {
         validIndependentReviewCount: 0,
       }),
     ).toMatchObject({ accepted: false, action: "re_audit", code: "single_self_review" });
+  });
+
+  it("R3 P1-1 routes confirmed final_audit needs_human verdicts to confirmed_needs_human_recheck instead of pausing or delivering", () => {
+    const baseInput = {
+      autopilot: validAutopilot,
+      expectedReviewId: "review-final",
+      expectedRunId: settledRunId,
+      actualCompareBase: baseSha,
+      actualSnapshotOid: snapSha,
+      singleSelfReview: false,
+      validIndependentReviewCount: 2,
+      hasNewerImplementationRun: false,
+      hasNewerPublicDiscussion: false,
+      hasLiveCohortWork: false,
+    };
+
+    const needsHumanVerdict: DiscussionStageVerdict = {
+      decision: "needs_human",
+      reason: "Confirm whether legacy CLI flag should remain supported.",
+      blockers: [],
+      goalCompleted: false,
+    };
+
+    // Real final_audit needs_human confirmed by user -> re_audit / confirmed_needs_human_recheck (NEVER pause, NEVER deliver)
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        ...baseInput,
+        review: {
+          ...validReview,
+          autoStopReason: "needs_human",
+          verdict: needsHumanVerdict,
+        },
+        confirmedPauseReasons: ["needs_human"],
+      }),
+    ).toMatchObject({
+      accepted: false,
+      action: "re_audit",
+      code: "confirmed_needs_human_recheck",
+    });
+
+    // With concrete blockers/clarification items, still returns confirmed_needs_human_recheck for engine routing
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        ...baseInput,
+        review: {
+          ...validReview,
+          autoStopReason: "needs_human",
+          verdict: {
+            ...needsHumanVerdict,
+            blockers: ["Document confirmed CLI flag retention policy"],
+          },
+        },
+        confirmedPauseReasons: ["needs_human"],
+      }),
+    ).toMatchObject({
+      accepted: false,
+      action: "re_audit",
+      code: "confirmed_needs_human_recheck",
+    });
+
+    // Real final_audit pause_rule_triggered with needs_human verdict confirmed by user -> confirmed_needs_human_recheck
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        ...baseInput,
+        review: {
+          ...validReview,
+          autoStopReason: "pause_rule_triggered",
+          verdict: {
+            ...needsHumanVerdict,
+            pauseTriggered: true,
+            pauseEvidence: "Touches auth configuration",
+          },
+        },
+        confirmedPauseReasons: ["pause_rule_triggered"],
+      }),
+    ).toMatchObject({
+      accepted: false,
+      action: "re_audit",
+      code: "confirmed_needs_human_recheck",
+    });
+
+    // Unconfirmed needs_human verdict still pauses and never re-audits or delivers
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        ...baseInput,
+        review: {
+          ...validReview,
+          autoStopReason: "needs_human",
+          verdict: needsHumanVerdict,
+        },
+      }),
+    ).toMatchObject({
+      accepted: false,
+      action: "pause",
+      code: "unsafe_stop_reason",
+    });
+
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        ...baseInput,
+        review: {
+          ...validReview,
+          verdict: needsHumanVerdict,
+        },
+      }),
+    ).toMatchObject({
+      accepted: false,
+      action: "pause",
+      code: "verdict_not_pass",
+    });
+
+    // Mismatched confirmation reason cannot bypass needs_human stop gate
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        ...baseInput,
+        review: {
+          ...validReview,
+          autoStopReason: "needs_human",
+          verdict: needsHumanVerdict,
+        },
+        confirmedPauseReasons: ["pause_rule_triggered"],
+      }),
+    ).toMatchObject({
+      accepted: false,
+      action: "pause",
+      code: "unsafe_stop_reason",
+    });
+  });
+
+  it("R3 P1-5 validates 40-hex Git commit OIDs and pauses on missing or non-OID initialBaseRef instead of looping re_audit", () => {
+    expect(isGitCommitOid("a".repeat(40))).toBe(true);
+    expect(isGitCommitOid("ABCDEF0123456789abcdef0123456789ABCDEF01")).toBe(true);
+    expect(isGitCommitOid(` ${"f".repeat(40)} `)).toBe(true);
+    expect(isGitCommitOid("main")).toBe(false);
+    expect(isGitCommitOid("HEAD")).toBe(false);
+    expect(isGitCommitOid("refs/heads/main")).toBe(false);
+    expect(isGitCommitOid("a".repeat(7))).toBe(false);
+    expect(isGitCommitOid("a".repeat(39))).toBe(false);
+    expect(isGitCommitOid("a".repeat(41))).toBe(false);
+    expect(isGitCommitOid("g".repeat(40))).toBe(false);
+    expect(isGitCommitOid("")).toBe(false);
+    expect(isGitCommitOid(null)).toBe(false);
+    expect(isGitCommitOid(undefined)).toBe(false);
+
+    // Non-OID branch name initialBaseRef pauses cleanly even if compareBase matches "main"
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        autopilot: { ...validAutopilot, initialBaseRef: "main" },
+        review: { ...validReview, preparedCompareBase: "main" },
+        expectedReviewId: "review-final",
+        expectedRunId: settledRunId,
+        actualCompareBase: "main",
+        actualSnapshotOid: snapSha,
+        singleSelfReview: false,
+        validIndependentReviewCount: 2,
+      }),
+    ).toMatchObject({
+      accepted: false,
+      action: "pause",
+      code: "missing_initial_base_oid",
+    });
+
+    // Missing initialBaseRef pauses instead of looping re_audit
+    const { initialBaseRef: _omitted, ...autopilotWithoutBase } = validAutopilot;
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        autopilot: autopilotWithoutBase,
+        review: validReview,
+        expectedReviewId: "review-final",
+        expectedRunId: settledRunId,
+        actualCompareBase: baseSha,
+        actualSnapshotOid: snapSha,
+        singleSelfReview: false,
+        validIndependentReviewCount: 2,
+      }),
+    ).toMatchObject({
+      accepted: false,
+      action: "pause",
+      code: "missing_initial_base_oid",
+    });
+
+    // Confirmed needs_human with broken non-OID initialBaseRef pauses instead of re-auditing on broken baseline
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        autopilot: { ...validAutopilot, initialBaseRef: "main" },
+        review: {
+          ...validReview,
+          autoStopReason: "needs_human",
+          verdict: {
+            decision: "needs_human",
+            reason: "Confirm policy.",
+            blockers: [],
+            goalCompleted: false,
+          },
+        },
+        confirmedPauseReasons: ["needs_human"],
+        actualCompareBase: "main",
+        actualSnapshotOid: snapSha,
+        singleSelfReview: false,
+        validIndependentReviewCount: 2,
+      }),
+    ).toMatchObject({
+      accepted: false,
+      action: "pause",
+      code: "missing_initial_base_oid",
+    });
+
+    // decideAutopilot also pauses on non-OID branch baseline instead of looping final_audit or delivering
+    expect(
+      decideAutopilot(
+        { ...validAutopilot, initialBaseRef: "main" },
+        {
+          phase: "implementing",
+          reviewId: "review-final",
+          report: { ...baseReport, goalCompleted: true, remainingStages: [] },
+          verdict: { ...passVerdict, goalCompleted: true },
+          snapshotOid: snapSha,
+          actualCompareBase: "main",
+          singleSelfReview: false,
+          validIndependentReviewCount: 2,
+          isFinalAudit: true,
+        },
+      ),
+    ).toMatchObject({ _tag: "pause", pauseTriggered: false });
   });
 });
 
