@@ -386,6 +386,7 @@ export function DiscussionModeBar({
   onIncludeHistoryChange,
   onToggleShareOnly,
   showAutopilotAction = false,
+  autopilotArmed = false,
   onOpenAutopilot,
 }: {
   readonly audience: Audience;
@@ -407,6 +408,7 @@ export function DiscussionModeBar({
   readonly onIncludeHistoryChange: (value: boolean) => void;
   readonly onToggleShareOnly: () => void;
   readonly showAutopilotAction?: boolean | undefined;
+  readonly autopilotArmed?: boolean | undefined;
   readonly onOpenAutopilot?: (() => void) | undefined;
 }) {
   const gt = useGT();
@@ -676,9 +678,15 @@ export function DiscussionModeBar({
       ) : null}
 
       {showAutopilotAction && onOpenAutopilot ? (
-        <Button size="xs" variant="ghost-muted" disabled={disabled} onClick={onOpenAutopilot}>
-          <BotIcon aria-hidden />
-          <T>Autopilot…</T>
+        <Button
+          size="xs"
+          variant={autopilotArmed ? "secondary" : "ghost-muted"}
+          disabled={disabled}
+          aria-pressed={autopilotArmed ? true : undefined}
+          onClick={onOpenAutopilot}
+        >
+          <BotIcon className={autopilotArmed ? "text-info" : undefined} aria-hidden />
+          {autopilotArmed ? <T>Autopilot armed</T> : <T>Autopilot…</T>}
         </Button>
       ) : null}
 

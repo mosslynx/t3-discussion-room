@@ -73,11 +73,16 @@ import {
 } from "./runtimeModeConfig";
 import type { TraitsSelectionInput } from "./TraitsPicker";
 
+export interface DiscussionAutopilotDraftConfig {
+  readonly implementer: DiscussionAutopilotImplementerConfig;
+  readonly pauseRule?: string | undefined;
+}
+
 export interface DiscussionAutopilotDialogProps {
   readonly environmentId: EnvironmentId;
   readonly gitCwd: string | null;
-  readonly runId: string;
-  readonly discussionInput: DiscussionInput;
+  readonly runId: string | null;
+  readonly discussionInput: DiscussionInput | null;
   readonly steps: ReadonlyArray<WorkflowStep>;
   readonly members: DiscussionInput["participants"];
   readonly activeMemberIndices: ReadonlyArray<number>;
@@ -88,9 +93,11 @@ export interface DiscussionAutopilotDialogProps {
   readonly pickerOptions: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>;
   readonly autopilotRecord: DiscussionAutopilotRecord | null;
   readonly autopilotSeq?: number | null | undefined;
+  readonly draftConfig?: DiscussionAutopilotDraftConfig | null | undefined;
   readonly initialRuntimeMode: RuntimeMode;
   readonly onOpenProviderSetup?: ((instanceId: ProviderInstanceId) => void) | undefined;
   readonly onUpdated?: (() => void) | undefined;
+  readonly onSaveDraft?: ((config: DiscussionAutopilotDraftConfig | null) => void) | undefined;
   readonly onClose: () => void;
 }
 
@@ -114,9 +121,13 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
   const environment = useEnvironment(props.environmentId);
   const managedPolicy = useManagedPolicy(props.environmentId);
   const existing = props.autopilotRecord;
+  const isDraftMode = props.runId === null;
+  const seedImplementer = isDraftMode ? props.draftConfig?.implementer : existing?.implementer;
+  const seedPauseRule = isDraftMode ? props.draftConfig?.pauseRule : existing?.pauseRule;
   const resolvedAutopilotSeq =
     props.autopilotSeq ?? resolveDiscussionAutopilotWithSeq(props.steps)?.seq ?? null;
   const isEditingLiveRule =
+    !isDraftMode &&
     existing !== null &&
     (existing.status === "running" ||
       existing.status === "waiting_on_user" ||
@@ -130,7 +141,7 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
     "";
 
   const initialMemberIndex = (() => {
-    const previousMember = existing?.implementer.member;
+    const previousMember = seedImplementer?.member;
     if (
       previousMember !== undefined &&
       props.activeMemberIndices.includes(previousMember) &&
@@ -138,7 +149,7 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
     ) {
       return previousMember;
     }
-    if (existing?.implementer.modelSelection && existing.implementer.member === undefined) {
+    if (seedImplementer?.modelSelection && seedImplementer.member === undefined) {
       return null;
     }
     const readyMember = props.activeMemberIndices.find((index) => {
@@ -154,26 +165,26 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
   const [selectedMemberIndex, setSelectedMemberIndex] = useState<number | null>(initialMemberIndex);
   const [customSelection, setCustomSelection] = useState<ModelSelection | null>(() => {
     if (initialMemberIndex !== null) return null;
-    if (existing?.implementer.modelSelection) return existing.implementer.modelSelection;
+    if (seedImplementer?.modelSelection) return seedImplementer.modelSelection;
     if (!firstReadyProvider) return null;
     const slug = fallbackModelForProvider(firstReadyProvider);
     return slug ? { instanceId: firstReadyProvider.instanceId, model: slug } : null;
   });
   const [otherModelPickerOpen, setOtherModelPickerOpen] = useState(false);
   const [workspace, setWorkspace] = useState<"worktree" | "root">(
-    existing?.implementer.workspace ?? "worktree",
+    seedImplementer?.workspace ?? "worktree",
   );
   const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>(
-    existing?.implementer.runtimeMode ?? props.initialRuntimeMode,
+    seedImplementer?.runtimeMode ?? props.initialRuntimeMode,
   );
   const [inheritMemberMemoryOverride, setInheritMemberMemoryOverride] = useState<boolean | null>(
-    existing ? existing.implementer.inheritMemberMemory : null,
+    seedImplementer ? seedImplementer.inheritMemberMemory : null,
   );
   const [followUps, setFollowUps] = useState<DiscussionStageReviewFollowUps>(
-    existing?.implementer.followUps ?? DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
+    seedImplementer?.followUps ?? DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
   );
-  const [useSwarm, setUseSwarm] = useState(existing?.implementer.useSwarm === true);
-  const [pauseRule, setPauseRule] = useState(existing?.pauseRule ?? "");
+  const [useSwarm, setUseSwarm] = useState(seedImplementer?.useSwarm === true);
+  const [pauseRule, setPauseRule] = useState(seedPauseRule ?? "");
   const [pendingIdempotencyKey, setPendingIdempotencyKey] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -205,9 +216,10 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
   const supportsDiscussionMemberFork =
     environment?.serverConfig?.environment.capabilities.discussionMemberFork === true;
 
-  const memberMemoryEligibility = supportsDiscussionMemberFork
-    ? resolveDiscussionMemberMemoryEligibility(props.discussionInput, props.steps)
-    : null;
+  const memberMemoryEligibility =
+    supportsDiscussionMemberFork && props.discussionInput
+      ? resolveDiscussionMemberMemoryEligibility(props.discussionInput, props.steps)
+      : null;
   const selectedMember =
     selectedMemberIndex !== null ? props.members[selectedMemberIndex] : undefined;
   const selectedMemberEligibility =
@@ -299,7 +311,7 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
   };
 
   const handleUpdateRule = async (andResume: boolean) => {
-    if (submitting) return;
+    if (submitting || props.runId === null) return;
     setSubmitting(true);
     setError(null);
     const trimmed = pauseRule.trim();
@@ -373,13 +385,22 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
       followUps,
       ...(effectiveUseSwarm ? { useSwarm: true } : {}),
     };
+    if (isDraftMode) {
+      const trimmedPauseRule = pauseRule.trim();
+      props.onSaveDraft?.({
+        implementer,
+        ...(trimmedPauseRule ? { pauseRule: trimmedPauseRule } : {}),
+      });
+      props.onClose();
+      return;
+    }
     const idempotencyKey = pendingIdempotencyKey ?? randomUUID();
     setPendingIdempotencyKey(idempotencyKey);
     setSubmitting(true);
     setError(null);
     const outcome = await startDiscussionAutopilot({
       environmentId: props.environmentId,
-      runId: props.runId,
+      runId: props.runId!,
       idempotencyKey,
       implementer,
       pauseRule,
@@ -829,6 +850,27 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
                 {submitting ? gt`Saving…` : gt`Update rule`}
               </Button>
             )
+          ) : isDraftMode ? (
+            <>
+              {props.draftConfig ? (
+                <Button
+                  variant="outline"
+                  disabled={submitting}
+                  onClick={() => {
+                    props.onSaveDraft?.(null);
+                    props.onClose();
+                  }}
+                >
+                  <T>Turn off</T>
+                </Button>
+              ) : null}
+              <Button
+                disabled={submitting || !activeSelection || activeRuntimeDenial !== undefined}
+                onClick={() => void handleStart()}
+              >
+                {props.draftConfig ? <T>Save Autopilot</T> : <T>Arm Autopilot</T>}
+              </Button>
+            </>
           ) : (
             <Button
               disabled={submitting || !activeSelection || activeRuntimeDenial !== undefined}

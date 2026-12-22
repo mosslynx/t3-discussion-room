@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   buildDiscussionReviewDefaultPrompt,
+  resolveDiscussionActiveMemberThreadIds,
   resolveDiscussionLinkableImplementations,
   type DiscussionImplementationThreadShell,
   type DiscussionJumpTarget,
@@ -10,6 +11,7 @@ import {
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/models";
+import { derivePendingThreadRequests } from "@t3tools/client-runtime/state/thread-requests";
 import {
   isAtomCommandInterrupted,
   runAtomCommand,
@@ -51,6 +53,7 @@ import {
   threadEnvironment,
 } from "../../state/threads";
 import { buildThreadRouteParams } from "../../threadRoutes";
+import { derivePendingApprovals, derivePendingUserInputs } from "../../session-logic";
 import { DEFAULT_INTERACTION_MODE } from "../../types";
 import { ensureWorktreeLayoutApproved } from "../../worktreeLayoutApproval";
 import { openProjectDiscussion } from "../sidebar/discussionNavigation";
@@ -595,6 +598,44 @@ export function useDiscussionImplementationShells(
   return useAtomValue(
     key === null ? EMPTY_IMPLEMENTATION_SHELLS_ATOM : implementationThreadShellsAtomFamily(key),
   );
+}
+
+const FALSE_ATOM = Atom.make(false);
+
+const discussionPendingMemberRequestAtomFamily = Atom.family((key: string) => {
+  const [rawEnvId, ...rawThreadIds] = key.split("\n");
+  const environmentId = EnvironmentId.make(rawEnvId!);
+  const threadIds = rawThreadIds.filter(Boolean).map((id) => ThreadId.make(id));
+
+  return Atom.make((get) => {
+    for (const threadId of threadIds) {
+      const structure = get(
+        environmentThreadDetails.quietThreadAtom(scopeThreadRef(environmentId, threadId)),
+      );
+      if (!structure?.projection) continue;
+      const pending = derivePendingThreadRequests(structure.projection);
+      if (
+        derivePendingApprovals(pending.approvals).length > 0 ||
+        derivePendingUserInputs(pending.userInputs).length > 0
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }).pipe(Atom.withLabel(`web-discussion-pending-member-request:${key}`));
+});
+
+export function useHasPendingDiscussionMemberRequest(
+  environmentId: EnvironmentId,
+  steps: ReadonlyArray<Pick<WorkflowStep, "name" | "status" | "threadId">> | undefined,
+  enabled: boolean,
+): boolean {
+  const activeThreadIds = enabled ? resolveDiscussionActiveMemberThreadIds(steps) : [];
+  const key =
+    enabled && activeThreadIds.length > 0
+      ? `${environmentId}\n${activeThreadIds.join("\n")}`
+      : null;
+  return useAtomValue(key === null ? FALSE_ATOM : discussionPendingMemberRequestAtomFamily(key));
 }
 
 export function useDiscussionLinkableImplementations(

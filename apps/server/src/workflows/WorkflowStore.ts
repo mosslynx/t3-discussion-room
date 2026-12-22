@@ -367,6 +367,7 @@ export class WorkflowStore extends Context.Service<
       name: string,
       status: "completed" | "failed",
       detail: string | null,
+      expectedAttempt?: number,
     ) => Effect.Effect<void>;
     readonly waitOpened: (wait: {
       readonly runId: string;
@@ -483,6 +484,7 @@ export class WorkflowStore extends Context.Service<
       threadId: string,
       environment: string | null,
       turnId: string,
+      expectedAttempt?: number,
     ) => Effect.Effect<void>;
     /** The threads of agent steps still running in this run, with each step's own turn. */
     readonly runningThreads: (runId: string) => Effect.Effect<ReadonlyArray<RunningThread>>;
@@ -1706,19 +1708,33 @@ export const make = Effect.gen(function* () {
       );
       return Number(rows[0]?.attempts ?? 1);
     }),
-    stepEnded: Effect.fn("WorkflowStore.stepEnded")(function* (runId, name, status, detail) {
+    stepEnded: Effect.fn("WorkflowStore.stepEnded")(function* (
+      runId,
+      name,
+      status,
+      detail,
+      expectedAttempt,
+    ) {
       const at = yield* now;
-      yield* write(
-        runId,
-        sql.withTransaction(
-          Effect.andThen(
-            sql`
-              UPDATE workflow_steps
-              SET status = ${status}, detail = ${detail === null ? null : detailCut(detail)}, ended_at = ${at}
-              WHERE run_id = ${runId} AND name = ${name}
-            `,
+      const changed = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const updated = yield* expectedAttempt === undefined
+              ? sql<{ readonly name: string }>`
+                  UPDATE workflow_steps
+                  SET status = ${status}, detail = ${detail === null ? null : detailCut(detail)}, ended_at = ${at}
+                  WHERE run_id = ${runId} AND name = ${name}
+                  RETURNING name
+                `
+              : sql<{ readonly name: string }>`
+                  UPDATE workflow_steps
+                  SET status = ${status}, detail = ${detail === null ? null : detailCut(detail)}, ended_at = ${at}
+                  WHERE run_id = ${runId} AND name = ${name} AND status = 'running' AND attempts = ${expectedAttempt}
+                  RETURNING name
+                `;
+            if (updated.length === 0) return false;
             // A step that finished is progress: the next pause is the first in a row again.
-            status === "completed"
+            yield* status === "completed"
               ? // Not while paused: a step beside the one that failed is no progress past it.
                 sql`
                   UPDATE workflow_runs SET
@@ -1726,11 +1742,13 @@ export const make = Effect.gen(function* () {
                     updated_at = CASE WHEN workflow = ${DISCUSSION_WORKFLOW} THEN ${updatedAt(at)} ELSE updated_at END
                   WHERE run_id = ${runId} AND (workflow = ${DISCUSSION_WORKFLOW} OR (ended_at IS NULL AND status != 'paused'))
                 `
-              : touchDiscussion(runId, at),
-          ),
-        ),
-      ).pipe(Effect.uninterruptible);
-    }),
+              : touchDiscussion(runId, at);
+            return true;
+          }),
+        )
+        .pipe(Effect.orDie);
+      if (changed) yield* PubSub.publish(changes, runId);
+    }, Effect.uninterruptible),
     waitOpened: Effect.fn("WorkflowStore.waitOpened")(function* (wait) {
       const at = yield* now;
       const opened = yield* sql`
@@ -2131,18 +2149,38 @@ export const make = Effect.gen(function* () {
       CROSS JOIN workflow_runs c ON c.parent_run_id = w.run_id AND c.parent_wait = w.name
       WHERE w.signalled_at IS NULL AND c.ended_at IS NOT NULL
     `.pipe(Effect.orDie),
-    stepThread: Effect.fn("WorkflowStore.stepThread")(
-      function* (runId, name, threadId, environment, turnId) {
-        yield* write(
-          runId,
-          sql`
-          UPDATE workflow_steps
-          SET thread_id = ${threadId}, environment_id = ${environment}, turn_id = ${turnId}
-          WHERE run_id = ${runId} AND name = ${name}
-        `.pipe(stepChange(runId, name)),
-        );
-      },
-    ),
+    stepThread: Effect.fn("WorkflowStore.stepThread")(function* (
+      runId,
+      name,
+      threadId,
+      environment,
+      turnId,
+      expectedAttempt,
+    ) {
+      const changed = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const updated = yield* expectedAttempt === undefined
+              ? sql<{ readonly name: string }>`
+                  UPDATE workflow_steps
+                  SET thread_id = ${threadId}, environment_id = ${environment}, turn_id = ${turnId}
+                  WHERE run_id = ${runId} AND name = ${name}
+                  RETURNING name
+                `
+              : sql<{ readonly name: string }>`
+                  UPDATE workflow_steps
+                  SET thread_id = ${threadId}, environment_id = ${environment}, turn_id = ${turnId}
+                  WHERE run_id = ${runId} AND name = ${name} AND status = 'running' AND attempts = ${expectedAttempt}
+                  RETURNING name
+                `;
+            if (updated.length === 0) return false;
+            if (discussionStep(name)) yield* touchDiscussion(runId, yield* now);
+            return true;
+          }),
+        )
+        .pipe(Effect.orDie);
+      if (changed) yield* PubSub.publish(changes, runId);
+    }, Effect.uninterruptible),
     runningThreads: Effect.fn("WorkflowStore.runningThreads")(function* (runId) {
       const rows = yield* sql<{
         name: string;

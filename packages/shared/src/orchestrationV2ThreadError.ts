@@ -243,6 +243,7 @@ export function hasIndependentRunOrUserSteerSinceAnchor(input: {
   readonly turnItems?: ReadonlyArray<OrchestrationV2TurnItem>;
   readonly implementationRunId?: RunId | undefined;
   readonly settledRunId?: RunId | undefined;
+  readonly allowTerminalNonCompletedAnchor?: boolean | undefined;
 }): boolean {
   const cohort = collectImplementationRunCohort(input);
   if (cohort.size === 0) return false;
@@ -256,8 +257,14 @@ export function hasIndependentRunOrUserSteerSinceAnchor(input: {
     return true;
   if (input.settledRunId !== undefined) {
     const origin = cohortRuns.find((run) => run.id === root);
+    const originStatusAllowed =
+      origin?.status === "completed" ||
+      (input.allowTerminalNonCompletedAnchor === true &&
+        (origin?.status === "failed" ||
+          origin?.status === "interrupted" ||
+          origin?.status === "cancelled"));
     if (
-      origin?.status !== "completed" &&
+      !originStatusAllowed &&
       !cohortRuns.some(
         (run) =>
           run.restartContinuationOfRunId === root || run.usageLimitContinuationOfRunId === root,

@@ -2579,6 +2579,7 @@ export const sendStageReviewAutoRevisionMessage = Effect.fn(
   readonly promptText: string;
   readonly afterRunId: RunId;
   readonly implementationRunId?: RunId | undefined;
+  readonly allowTerminalNonCompletedAnchor?: boolean | undefined;
   readonly expectedProjectId: ProjectId;
   readonly expectedRuntimeMode: RuntimeMode;
   readonly expectedInteractionMode: ProviderInteractionMode;
@@ -2626,6 +2627,9 @@ export const sendStageReviewAutoRevisionMessage = Effect.fn(
           ...(params.implementationRunId === undefined
             ? {}
             : { implementationRunId: params.implementationRunId }),
+          ...(params.allowTerminalNonCompletedAnchor === true
+            ? { allowTerminalNonCompletedAnchor: true }
+            : {}),
           expectedProjectId: params.expectedProjectId,
           expectedRuntimeMode: params.expectedRuntimeMode,
           expectedInteractionMode: params.expectedInteractionMode,
@@ -2741,6 +2745,7 @@ export function resolveConfirmedDiscussionImplementerMember(
 export interface LaunchDiscussionImplementationAutoContinueGuard {
   readonly afterRunId: RunId;
   readonly implementationRunId?: RunId | undefined;
+  readonly allowTerminalNonCompletedAnchor?: boolean | undefined;
   readonly expectedProjectId: ProjectId;
   readonly expectedRuntimeMode: RuntimeMode;
   readonly expectedInteractionMode: ProviderInteractionMode;

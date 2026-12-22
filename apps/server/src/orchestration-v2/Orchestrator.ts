@@ -8995,6 +8995,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           turnItems: projection.turnItems,
           implementationRunId: guard.implementationRunId ?? guard.afterRunId,
           settledRunId: guard.afterRunId,
+          ...(guard.allowTerminalNonCompletedAnchor === true
+            ? { allowTerminalNonCompletedAnchor: true }
+            : {}),
         });
       const hasPendingUserMessage = projection.messages.some(
         (message) =>
@@ -9003,10 +9006,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const hasPendingRequest = projection.runtimeRequests.some(
         (request) => request.status === "pending",
       );
+      const anchorSettledForGuard =
+        anchor !== undefined &&
+        (anchor.status === "completed" ||
+          (guard.allowTerminalNonCompletedAnchor === true &&
+            (anchor.status === "failed" ||
+              anchor.status === "interrupted" ||
+              anchor.status === "cancelled")));
       const workspaceHeld = yield* worktreeSetupTracker.workspaceIsHeld(command.threadId);
       if (
-        anchor === undefined ||
-        anchor.status !== "completed" ||
+        !anchorSettledForGuard ||
         implementationAnchor === undefined ||
         hasBusyOrQueuedRun ||
         hasInterferenceSinceAnchor ||

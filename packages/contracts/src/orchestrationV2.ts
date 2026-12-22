@@ -3920,6 +3920,7 @@ export const OrchestrationV2Command = Schema.Union([
       Schema.Struct({
         afterRunId: RunId,
         implementationRunId: Schema.optional(RunId),
+        allowTerminalNonCompletedAnchor: Schema.optional(Schema.Boolean),
         expectedProjectId: ProjectId,
         expectedRuntimeMode: RuntimeMode,
         expectedInteractionMode: ProviderInteractionMode,

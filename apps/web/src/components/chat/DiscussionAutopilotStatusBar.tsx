@@ -19,6 +19,7 @@ import { ComposerBanner, type ComposerBannerVariant } from "./ComposerBanner";
 
 export interface DiscussionAutopilotStatusBarProps {
   readonly record: DiscussionAutopilotRecord;
+  readonly hasPendingDiscussionRequest?: boolean | undefined;
   readonly canMutate: boolean;
   readonly canStopActive: boolean;
   readonly mutating: boolean;
@@ -32,6 +33,7 @@ export interface DiscussionAutopilotStatusBarProps {
 
 export function DiscussionAutopilotStatusBar({
   record,
+  hasPendingDiscussionRequest,
   canMutate,
   canStopActive,
   mutating,
@@ -44,7 +46,7 @@ export function DiscussionAutopilotStatusBar({
 }: DiscussionAutopilotStatusBarProps) {
   const gt = useGT();
   const m = useMessages();
-  const display = deriveDiscussionAutopilotDisplay(record, m);
+  const display = deriveDiscussionAutopilotDisplay(record, m, { hasPendingDiscussionRequest });
   if (!display) return null;
 
   const bannerVariant: ComposerBannerVariant = display.tone;
@@ -104,7 +106,11 @@ export function DiscussionAutopilotStatusBar({
   }
   const countersLabel = counterSegments.length > 0 ? counterSegments.join(" · ") : null;
 
-  const isWaitingOnUser = record.status === "waiting_on_user";
+  const isWaitingOnUser =
+    record.status === "waiting_on_user" ||
+    (record.status === "running" &&
+      record.phase === "discussing" &&
+      hasPendingDiscussionRequest === true);
   const isRunningOrWaiting = record.status === "running" || isWaitingOnUser;
   const showOpenThread = record.activeThreadId !== undefined && onOpenThread !== undefined;
   const showEditRule = canMutate && display.canEditRule && onEditRule !== undefined;
@@ -122,7 +128,7 @@ export function DiscussionAutopilotStatusBar({
   return (
     <div
       className="mb-2"
-      data-discussion-autopilot-status={record.status}
+      data-discussion-autopilot-status={isWaitingOnUser ? "waiting_on_user" : record.status}
       data-discussion-autopilot-phase={record.phase}
     >
       <ComposerBanner.Root

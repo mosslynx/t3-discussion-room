@@ -30,6 +30,8 @@ import {
   deriveDiscussionStageReviewDisplay,
   formatDiscussionStageReviewStage,
   isDiscussionAutopilotActive,
+  isDiscussionAutopilotOwningStageReviewBanner,
+  reconcileDraftAutopilotOnMemberRemoved,
   resolveDiscussionAutopilotWithSeq,
   resolveDiscussionStageReviewRearmPlan,
   resolveDiscussionStageReviewRerunPlan,
@@ -139,7 +141,10 @@ import { toastManager } from "../ui/toast";
 import { hasAvailableCompactionProvider } from "./compaction.logic";
 import { ComposerControl } from "./ComposerControl";
 import { DiscussionAudience } from "./DiscussionAudience";
-import { DiscussionAutopilotDialog } from "./DiscussionAutopilotDialog";
+import {
+  DiscussionAutopilotDialog,
+  type DiscussionAutopilotDraftConfig,
+} from "./DiscussionAutopilotDialog";
 import { DiscussionAutopilotStatusBar } from "./DiscussionAutopilotStatusBar";
 import { DiscussionFindBar } from "./DiscussionFindBar";
 import {
@@ -232,9 +237,11 @@ import {
   resolveDiscussionStageReview,
   resumeDiscussionAutopilot,
   stageDiscussionReviewAndOpen,
+  startDiscussionAutopilot,
   stopDiscussionAutopilot,
   unlinkDiscussionImplementation,
   useDiscussionImplementationShells,
+  useHasPendingDiscussionMemberRequest,
   useStagedDiscussionAudience,
   useStagedDiscussionReview,
 } from "./discussionLoopState";
@@ -413,6 +420,27 @@ export function DiscussionComposer({
   const [implementDialogRequest, setImplementDialogRequest] =
     useState<DiscussionImplementDialogRequest | null>(null);
   const [autopilotDialogOpen, setAutopilotDialogOpen] = useState(false);
+  const draftAutopilotOwnerKey = `${environmentId}\0${project}\0${threadKey}`;
+  const [draftAutopilotState, setDraftAutopilotState] = useState<{
+    readonly ownerKey: string;
+    readonly config: DiscussionAutopilotDraftConfig | null;
+  }>({ ownerKey: draftAutopilotOwnerKey, config: null });
+  const draftAutopilotConfig =
+    draftAutopilotState.ownerKey === draftAutopilotOwnerKey ? draftAutopilotState.config : null;
+  const setDraftAutopilotConfig = (
+    next:
+      | DiscussionAutopilotDraftConfig
+      | null
+      | ((
+          previous: DiscussionAutopilotDraftConfig | null,
+        ) => DiscussionAutopilotDraftConfig | null),
+  ) => {
+    setDraftAutopilotState((current) => {
+      const previous = current.ownerKey === draftAutopilotOwnerKey ? current.config : null;
+      const resolved = typeof next === "function" ? next(previous) : next;
+      return { ownerKey: draftAutopilotOwnerKey, config: resolved };
+    });
+  };
   const [mutatingAutopilot, setMutatingAutopilot] = useState(false);
   const stagedReview = useStagedDiscussionReview(environmentId, run?.runId ?? null);
   const stagedAudience = useStagedDiscussionAudience(environmentId, run?.runId ?? runId);
@@ -935,10 +963,40 @@ export function DiscussionComposer({
       return;
     }
     setDraftSelections((previous) => previous.map((item, i) => (i === index ? next : item)));
+    setDraftAutopilotConfig((previous) => {
+      if (previous === null || previous.implementer.member !== index) return previous;
+      if (
+        previous.implementer.modelSelection &&
+        previous.implementer.modelSelection.instanceId !== next.instanceId
+      ) {
+        return null;
+      }
+      return {
+        ...previous,
+        implementer: {
+          ...previous.implementer,
+          modelSelection: next,
+        },
+      };
+    });
   };
   const toggle = (instanceId: ProviderInstanceId, model: string) => {
     if (input || audience !== null) return;
     const next = toggleDiscussionModel(draftSelections, { instanceId, model });
+    if (next.length < draftSelections.length) {
+      const removedIndices: number[] = [];
+      for (let i = 0; i < draftSelections.length; i += 1) {
+        const item = draftSelections[i]!;
+        if (item.instanceId === instanceId && item.model === model) {
+          removedIndices.push(i);
+        }
+      }
+      if (removedIndices.length > 0) {
+        setDraftAutopilotConfig((previous) =>
+          reconcileDraftAutopilotOnMemberRemoved(previous, removedIndices, next.length),
+        );
+      }
+    }
     setDraftSelections(next);
     setActive(Math.max(0, next.length - 1));
     setAddressed([]);
@@ -1030,6 +1088,9 @@ export function DiscussionComposer({
       if (busy || index < 0 || index >= draftSelections.length) return;
       const next = draftSelections.filter((_, i) => i !== index);
       setDraftSelections(next);
+      setDraftAutopilotConfig((previous) =>
+        reconcileDraftAutopilotOnMemberRemoved(previous, [index], next.length),
+      );
       setActive((current) =>
         next.length === 0
           ? 0
@@ -1526,7 +1587,16 @@ export function DiscussionComposer({
     supportsDiscussionAutopilot && data ? resolveDiscussionAutopilotWithSeq(data.steps) : null;
   const autopilotRecord = autopilotState?.record ?? null;
   const autopilotSeq = autopilotState?.seq ?? null;
-  const autopilotDisplay = deriveDiscussionAutopilotDisplay(autopilotRecord, m);
+  const hasPendingDiscussionRequest = useHasPendingDiscussionMemberRequest(
+    environmentId,
+    data?.steps,
+    supportsDiscussionAutopilot &&
+      autopilotRecord?.status === "running" &&
+      autopilotRecord.phase === "discussing",
+  );
+  const autopilotDisplay = deriveDiscussionAutopilotDisplay(autopilotRecord, m, {
+    hasPendingDiscussionRequest,
+  });
   const canMutateAutopilot =
     supportsDiscussionAutopilot &&
     !!run &&
@@ -1544,10 +1614,24 @@ export function DiscussionComposer({
     !ended &&
     canOperateThread &&
     canUpdate;
+  const canPreConfigureAutopilot =
+    supportsDiscussionAutopilot &&
+    !run &&
+    audience === null &&
+    canStart &&
+    canOperateThread &&
+    canUpdate &&
+    selections.length >= 2;
   const canConfigureAutopilot =
     canMutateAutopilot &&
     audience === null &&
     (autopilotDisplay?.canEditRule === true || entries.length > 0);
+  const autopilotOwnsStageReviewBanner = (
+    stageReview: Pick<DiscussionStageReviewRecord, "reviewId" | "autopilotId"> | null | undefined,
+  ) =>
+    supportsDiscussionAutopilot &&
+    audience === null &&
+    isDiscussionAutopilotOwningStageReviewBanner(autopilotRecord, stageReview);
   const handlePauseAutopilot = async () => {
     if (!run || !canMutateAutopilot || mutatingAutopilot) return false;
     setMutatingAutopilot(true);
@@ -2007,6 +2091,7 @@ export function DiscussionComposer({
       attempt.current = { payload, id };
       setError(null);
       if (!run && initial) {
+        const armedAutopilot = audience === null ? draftAutopilotConfig : null;
         const result = await start({
           environmentId,
           input: { idempotencyKey: id, discussion: { ...initial, chat: routing } },
@@ -2015,6 +2100,36 @@ export function DiscussionComposer({
         else {
           attempt.current = null;
           clearSent(currentDraft);
+          if (armedAutopilot !== null) {
+            setDraftAutopilotConfig(null);
+            const rawImpl = armedAutopilot.implementer;
+            const memberValid = rawImpl.member !== undefined && rawImpl.member < selections.length;
+            const { member: _omittedMember, modelSelection: _omittedModel, ...restImpl } = rawImpl;
+            const resolvedModelSelection = memberValid
+              ? (selections[rawImpl.member!] ?? rawImpl.modelSelection)
+              : rawImpl.modelSelection;
+            const resolvedImplementer = {
+              ...restImpl,
+              ...(memberValid ? { member: rawImpl.member! } : {}),
+              ...(resolvedModelSelection !== undefined
+                ? { modelSelection: resolvedModelSelection }
+                : {}),
+            };
+            const autopilotOutcome = await startDiscussionAutopilot({
+              environmentId,
+              runId: result.value.runId,
+              idempotencyKey: randomUUID(),
+              implementer: resolvedImplementer,
+              pauseRule: armedAutopilot.pauseRule,
+            });
+            if (!autopilotOutcome.ok && !autopilotOutcome.cancelled && autopilotOutcome.error) {
+              toastManager.add({
+                type: "error",
+                title: gt`Discussion started, but Autopilot could not start`,
+                description: autopilotOutcome.error,
+              });
+            }
+          }
           onRunChange(result.value.runId);
         }
       } else if (run) {
@@ -2709,7 +2824,12 @@ export function DiscussionComposer({
         })
       : null;
   const stageReviewBannerItems: readonly ComposerBannerStackItem[] =
-    run && activeStageReview && activeStageReviewDisplay && !ended && run.status !== "paused"
+    run &&
+    activeStageReview &&
+    activeStageReviewDisplay &&
+    !autopilotOwnsStageReviewBanner(activeStageReview) &&
+    !ended &&
+    run.status !== "paused"
       ? [
           {
             id: `discussion-stage-review:${run.runId}:${activeStageReview.reviewId}:${activeStageReview.status}:${activeStageReview.verdict?.decision ?? ""}`,
@@ -2742,6 +2862,7 @@ export function DiscussionComposer({
         ]
       : run &&
           failedStageReviewRerunPlan &&
+          !autopilotOwnsStageReviewBanner(failedStageReviewRerunPlan.record) &&
           !ended &&
           !archived &&
           run.status !== "paused" &&
@@ -2783,6 +2904,7 @@ export function DiscussionComposer({
           ]
         : run &&
             failedStageReviewRearmPlan &&
+            !autopilotOwnsStageReviewBanner(failedStageReviewRearmPlan.record) &&
             !ended &&
             !archived &&
             run.status !== "paused" &&
@@ -2909,13 +3031,14 @@ export function DiscussionComposer({
           onClose={() => setImplementDialogRequest(null)}
         />
       ) : null}
-      {autopilotDialogOpen && canConfigureAutopilot && run && input && data ? (
+      {autopilotDialogOpen &&
+      ((canConfigureAutopilot && run && input && data) || canPreConfigureAutopilot) ? (
         <DiscussionAutopilotDialog
           environmentId={environmentId}
           gitCwd={gitCwd ?? null}
-          runId={run.runId}
-          discussionInput={input}
-          steps={data.steps}
+          runId={run ? run.runId : null}
+          discussionInput={input ?? null}
+          steps={data?.steps ?? []}
           members={members}
           activeMemberIndices={activeMemberIndices}
           selections={selections}
@@ -2923,11 +3046,13 @@ export function DiscussionComposer({
           visibleProviders={visibleProviders}
           options={options}
           pickerOptions={pickerOptions}
-          autopilotRecord={autopilotRecord}
-          autopilotSeq={autopilotSeq}
+          autopilotRecord={run ? autopilotRecord : null}
+          autopilotSeq={run ? autopilotSeq : null}
+          draftConfig={!run ? draftAutopilotConfig : null}
           initialRuntimeMode={compatibleRuntimeMode}
           onOpenProviderSetup={onOpenProviderSetup}
           onUpdated={refresh}
+          onSaveDraft={!run ? setDraftAutopilotConfig : undefined}
           onClose={() => setAutopilotDialogOpen(false)}
         />
       ) : null}
@@ -3228,6 +3353,7 @@ export function DiscussionComposer({
                 {supportsDiscussionAutopilot && autopilotRecord && audience === null ? (
                   <DiscussionAutopilotStatusBar
                     record={autopilotRecord}
+                    hasPendingDiscussionRequest={hasPendingDiscussionRequest}
                     canMutate={canMutateAutopilot}
                     canStopActive={canStopActiveAutopilot}
                     mutating={mutatingAutopilot}
@@ -3259,7 +3385,10 @@ export function DiscussionComposer({
                   speakers={speakers}
                   disabled={busy}
                   canUseMultiMemberModes={canUseMultiMemberModes}
-                  showAutopilotAction={canConfigureAutopilot && autopilotRecord === null}
+                  showAutopilotAction={
+                    (canConfigureAutopilot && autopilotRecord === null) || canPreConfigureAutopilot
+                  }
+                  autopilotArmed={!run && draftAutopilotConfig !== null}
                   onOpenAutopilot={() => setAutopilotDialogOpen(true)}
                   onSelectGroup={() => {
                     if (effectiveResponse === "normal" || effectiveResponse === "free") return;

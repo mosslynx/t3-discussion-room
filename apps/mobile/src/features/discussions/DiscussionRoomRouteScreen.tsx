@@ -5,6 +5,7 @@ import {
   clampDiscussionFollowUps,
   deriveDiscussionAutopilotDisplay,
   deriveDiscussionStageReviewDisplay,
+  isDiscussionAutopilotOwningStageReviewBanner,
   resolveDiscussionAutopilotWithSeq,
   stageReviewNeedsOverride,
   stageReviewAcceptance,
@@ -1504,7 +1505,15 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     supportsDiscussionAutopilot && data ? resolveDiscussionAutopilotWithSeq(data.steps) : null;
   const autopilotRecord = autopilotState?.record ?? null;
   const autopilotSeq = autopilotState?.seq ?? null;
-  const autopilotDisplay = deriveDiscussionAutopilotDisplay(autopilotRecord, m);
+  const autopilotDisplay = deriveDiscussionAutopilotDisplay(autopilotRecord, m, {
+    hasPendingDiscussionRequest: pendingApprovalReplyKeys.size > 0,
+  });
+  const autopilotOwnsStageReviewBanner = (
+    stageReview: DiscussionStageReviewRecord | null | undefined,
+  ): boolean =>
+    supportsDiscussionAutopilot &&
+    audience === null &&
+    isDiscussionAutopilotOwningStageReviewBanner(autopilotRecord, stageReview);
   const canMutateAutopilot = Boolean(
     supportsDiscussionAutopilot &&
     run &&
@@ -4575,7 +4584,8 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
               </View>
             ) : null}
 
-            {audience === null &&
+            {!autopilotOwnsStageReviewBanner(activeStageReview) &&
+            audience === null &&
             activeStageReview &&
             activeStageReviewDisplay &&
             !ended &&
@@ -4805,7 +4815,8 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                   </View>
                 )}
               </View>
-            ) : audience === null &&
+            ) : !autopilotOwnsStageReviewBanner(latestFailedStageReview) &&
+              audience === null &&
               latestFailedStageReview &&
               !ended &&
               !archived &&

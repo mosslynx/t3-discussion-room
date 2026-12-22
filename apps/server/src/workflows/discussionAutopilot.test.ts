@@ -812,6 +812,8 @@ describe("prompts, coverage, and cohort tracking", () => {
     expect(finalAuditSummaryPrompt).toContain("FINAL INDEPENDENT DELIVERY AUDIT");
     expect(finalAuditSummaryPrompt).toContain("goalCompleted");
     expect(finalAuditSummaryPrompt).toContain("<trusted_user_pause_rule>");
+    expect(finalAuditSummaryPrompt).toContain("environment or hardware limits");
+    expect(finalAuditSummaryPrompt).toContain("do NOT override a reviewer pass");
 
     const coverage = discussionReviewCoverage(
       {
@@ -986,6 +988,35 @@ describe("prompts, coverage, and cohort tracking", () => {
         messages: forgedMessages,
         implementationRunId: run1,
         settledRunId: run1,
+      }),
+    ).toBe(true);
+
+    // Failed anchor is rejected for unattended auto-revise, but permitted when user explicitly resumes.
+    const failedRun = { ...makeRun(run1, 1), status: "failed" as const };
+    expect(
+      hasIndependentRunOrUserSteerSinceAnchor({
+        runs: [failedRun],
+        messages: [messages[0]!],
+        implementationRunId: run1,
+        settledRunId: run1,
+      }),
+    ).toBe(true);
+    expect(
+      hasIndependentRunOrUserSteerSinceAnchor({
+        runs: [failedRun],
+        messages: [messages[0]!],
+        implementationRunId: run1,
+        settledRunId: run1,
+        allowTerminalNonCompletedAnchor: true,
+      }),
+    ).toBe(false);
+    expect(
+      hasIndependentRunOrUserSteerSinceAnchor({
+        runs: [failedRun, makeRun(otherStageRun, 2)],
+        messages: [messages[0]!],
+        implementationRunId: run1,
+        settledRunId: run1,
+        allowTerminalNonCompletedAnchor: true,
       }),
     ).toBe(true);
   });

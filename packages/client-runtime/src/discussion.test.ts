@@ -98,6 +98,7 @@ import {
   findDiscussionMemberMentions,
   findDiscussionSourceFromMessages,
   findDiscussionSourcesFromMessages,
+  formatDiscussionAutopilotPauseReason,
   formatDiscussionDeliveryBadge,
   formatDiscussionDeliveryTooltip,
   formatDiscussionMemberMentionHref,
@@ -110,6 +111,7 @@ import {
   groupSidebarProjectEntries,
   hasDiscussionReviewAfterFailedStageReview,
   independentTurnState,
+  isDiscussionAutopilotOwningStageReviewBanner,
   isDiscussionPublicTurn,
   isScratchDiscussionProject,
   isTypingLeadingDiscussionMention,
@@ -119,7 +121,9 @@ import {
   parseDiscussionMemberMentionHref,
   parseDiscussionSearchParam,
   partitionSidebarDiscussionGroups,
+  reconcileDraftAutopilotOnMemberRemoved,
   removeDiscussionDraftQuote,
+  resolveDiscussionActiveMemberThreadIds,
   resolveDiscussionAutopilot,
   resolveDiscussionAutopilotWithSeq,
   resolveDiscussionPublicTitle,
@@ -2542,6 +2546,122 @@ describe("client-runtime discussion logic", () => {
     ).toMatchObject({
       badge: "Round 3",
     });
+    expect(
+      deriveDiscussionAutopilotDisplay(baseRecord, mSource, {
+        hasPendingDiscussionRequest: true,
+      }),
+    ).toMatchObject({
+      tone: "warning",
+      title: "Autopilot · Waiting on you",
+      badge: "Waiting",
+      canPause: true,
+      canStop: true,
+      canEditRule: true,
+    });
+
+    const ownedReview = { reviewId: "stage-review:1", autopilotId: "ap-1" };
+    const activeMatchedReview = { reviewId: "stage-review:active" };
+    const independentManualReview = { reviewId: "stage-review:manual-1" };
+    const otherAutopilotReview = { reviewId: "stage-review:other", autopilotId: "ap-2" };
+
+    expect(isDiscussionAutopilotOwningStageReviewBanner(null, ownedReview)).toBe(false);
+    expect(isDiscussionAutopilotOwningStageReviewBanner(baseRecord, null)).toBe(false);
+    expect(isDiscussionAutopilotOwningStageReviewBanner(baseRecord, ownedReview)).toBe(true);
+    expect(
+      isDiscussionAutopilotOwningStageReviewBanner(
+        { ...baseRecord, status: "waiting_on_user" },
+        ownedReview,
+      ),
+    ).toBe(true);
+    expect(
+      isDiscussionAutopilotOwningStageReviewBanner(
+        { ...baseRecord, status: "paused", activeReviewId: "stage-review:active" },
+        activeMatchedReview,
+      ),
+    ).toBe(true);
+    expect(
+      isDiscussionAutopilotOwningStageReviewBanner(
+        { ...baseRecord, status: "paused" },
+        independentManualReview,
+      ),
+    ).toBe(false);
+    expect(
+      isDiscussionAutopilotOwningStageReviewBanner(
+        { ...baseRecord, status: "paused" },
+        otherAutopilotReview,
+      ),
+    ).toBe(false);
+    expect(
+      isDiscussionAutopilotOwningStageReviewBanner(
+        { ...baseRecord, status: "delivered" },
+        ownedReview,
+      ),
+    ).toBe(false);
+    expect(
+      isDiscussionAutopilotOwningStageReviewBanner(
+        { ...baseRecord, status: "stopped" },
+        ownedReview,
+      ),
+    ).toBe(false);
+
+    const draftCfg = { implementer: { ...implementer, member: 1 } };
+    expect(reconcileDraftAutopilotOnMemberRemoved(draftCfg, [0], 2)).toEqual({
+      implementer: { ...implementer, member: 0 },
+    });
+    expect(reconcileDraftAutopilotOnMemberRemoved(draftCfg, [1], 2)).toBeNull();
+    expect(reconcileDraftAutopilotOnMemberRemoved(draftCfg, [2], 2)).toBe(draftCfg);
+    expect(reconcileDraftAutopilotOnMemberRemoved(draftCfg, [2], 1)).toBeNull();
+    const customDraftCfg = {
+      implementer: {
+        modelSelection: codex,
+        workspace: "worktree" as const,
+        runtimeMode: "full-access" as const,
+        inheritMemberMemory: false,
+        followUps: 2 as const,
+      },
+    };
+    expect(reconcileDraftAutopilotOnMemberRemoved(customDraftCfg, [0], 2)).toBe(customDraftCfg);
+    expect(reconcileDraftAutopilotOnMemberRemoved(customDraftCfg, [0], 1)).toBeNull();
+
+    expect(
+      resolveDiscussionActiveMemberThreadIds([
+        { name: "reply-0-0-1", status: "running", threadId: "t-b" },
+        { name: "reply-0-0-0", status: "running", threadId: "t-a" },
+        { name: "reply-0-0-2", status: "completed", threadId: "t-c" },
+        { name: "summary-0", status: "running", threadId: "t-sum" },
+      ]),
+    ).toEqual([ThreadId.make("t-a"), ThreadId.make("t-b")]);
+
+    const zhAutopilotResolve: M = (encodedMsg, options) => {
+      const english = mSource(encodedMsg, options);
+      if (english === "Final audit") return "最终审计" as typeof english;
+      if (english === "Stage 2") return "阶段 2" as typeof english;
+      if (
+        english ===
+        "Implementation failed before submitting a stage report. Resume to continue or review the changes manually."
+      ) {
+        return "实现在提交阶段报告前失败。点继续以恢复，或手动发起审查。" as typeof english;
+      }
+      if (english === "Paused by you.") return "已由你暂停。" as typeof english;
+      return english;
+    };
+    expect(formatDiscussionStageReviewStage("Final Audit", zhAutopilotResolve)).toBe("最终审计");
+    expect(formatDiscussionStageReviewStage("Stage 2", zhAutopilotResolve)).toBe("阶段 2");
+    expect(formatDiscussionStageReviewStage("Custom Milestone", zhAutopilotResolve)).toBe(
+      "Custom Milestone",
+    );
+    expect(
+      formatDiscussionAutopilotPauseReason(
+        'Implementation ended with status "failed" before submitting a stage report. You can still review the changes manually.',
+        zhAutopilotResolve,
+      ),
+    ).toBe("实现在提交阶段报告前失败。点继续以恢复，或手动发起审查。");
+    expect(formatDiscussionAutopilotPauseReason("Paused by user.", zhAutopilotResolve)).toBe(
+      "已由你暂停。",
+    );
+    expect(
+      formatDiscussionAutopilotPauseReason("命中自定义规则：涉及数据库迁移", zhAutopilotResolve),
+    ).toBe("命中自定义规则：涉及数据库迁移");
 
     expect(
       deriveDiscussionAutopilotDisplay({

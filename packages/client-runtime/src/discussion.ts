@@ -6527,12 +6527,20 @@ export function isDefaultDiscussionStageReviewStage(stage: string | null | undef
   return trimmed.length === 0 || trimmed === DEFAULT_DISCUSSION_STAGE_REVIEW_STAGE;
 }
 
+const DEFAULT_NUMBERED_STAGE_RE = /^Stage (\d+)$/;
+
 export function formatDiscussionStageReviewStage(
   stage: string | null | undefined,
   resolve: M = mSource,
 ): string {
   const trimmed = stage?.trim() ?? "";
-  return isDefaultDiscussionStageReviewStage(trimmed) ? resolve(msg("Stage review")) : trimmed;
+  if (isDefaultDiscussionStageReviewStage(trimmed)) return resolve(msg("Stage review"));
+  if (trimmed === "Final Audit") return resolve(msg("Final audit"));
+  const numbered = DEFAULT_NUMBERED_STAGE_RE.exec(trimmed);
+  if (numbered) {
+    return resolve(msg`Stage ${{ stage: Number(numbered[1]) }}`);
+  }
+  return trimmed;
 }
 
 export function deriveDiscussionStageReviewDisplay(input: {
@@ -7050,14 +7058,193 @@ export interface DiscussionAutopilotDisplay {
   readonly canEditRule: boolean;
 }
 
+export interface DeriveDiscussionAutopilotDisplayOptions {
+  readonly hasPendingDiscussionRequest?: boolean | undefined;
+}
+
+export function isDiscussionAutopilotOwningStageReviewBanner(
+  autopilot: DiscussionAutopilotRecord | null | undefined,
+  stageReview: Pick<DiscussionStageReviewRecord, "reviewId" | "autopilotId"> | null | undefined,
+): boolean {
+  if (
+    !autopilot ||
+    !stageReview ||
+    (autopilot.status !== "running" &&
+      autopilot.status !== "waiting_on_user" &&
+      autopilot.status !== "paused")
+  ) {
+    return false;
+  }
+  return (
+    stageReview.autopilotId === autopilot.autopilotId ||
+    autopilot.activeReviewId === stageReview.reviewId
+  );
+}
+
+export function reconcileDraftAutopilotOnMemberRemoved<
+  T extends { readonly implementer: DiscussionAutopilotImplementerConfig },
+>(config: T | null, removedIndices: ReadonlyArray<number>, remainingCount: number): T | null {
+  if (config === null || remainingCount < 2) return null;
+  const member = config.implementer.member;
+  if (member === undefined) return config;
+  if (removedIndices.includes(member)) return null;
+  const shift = removedIndices.filter((index) => index < member).length;
+  if (shift === 0) return config;
+  return {
+    ...config,
+    implementer: {
+      ...config.implementer,
+      member: member - shift,
+    },
+  };
+}
+
+export function resolveDiscussionActiveMemberThreadIds(
+  steps: ReadonlyArray<Pick<WorkflowStep, "name" | "status" | "threadId">> | undefined,
+): ReadonlyArray<ThreadId> {
+  if (!steps || steps.length === 0) return [];
+  const seen = new Set<ThreadId>();
+  for (const step of steps) {
+    if (
+      step.status === "running" &&
+      step.name.startsWith("reply-") &&
+      typeof step.threadId === "string" &&
+      step.threadId.length > 0
+    ) {
+      seen.add(ThreadId.make(step.threadId));
+    }
+  }
+  return [...seen].sort();
+}
+
+const AUTOPILOT_IMPL_ENDED_STATUS_RE =
+  /^Implementation ended with status "([^"]+)" before submitting a stage report\. You can still review the changes manually\.$/;
+
+export function formatDiscussionAutopilotPauseReason(
+  reason: string | undefined,
+  resolve: M = mSource,
+): string | undefined {
+  const trimmed = reason?.trim();
+  if (!trimmed) return undefined;
+  const endedMatch = AUTOPILOT_IMPL_ENDED_STATUS_RE.exec(trimmed);
+  if (endedMatch) {
+    const rawStatus = endedMatch[1]!;
+    if (rawStatus === "failed") {
+      return resolve(
+        msg(
+          "Implementation failed before submitting a stage report. Resume to continue or review the changes manually.",
+        ),
+      );
+    }
+    if (rawStatus === "interrupted") {
+      return resolve(
+        msg(
+          "Implementation was interrupted before submitting a stage report. Resume to continue or review the changes manually.",
+        ),
+      );
+    }
+    if (rawStatus === "cancelled") {
+      return resolve(
+        msg(
+          "Implementation was cancelled before submitting a stage report. Resume to continue or review the changes manually.",
+        ),
+      );
+    }
+    return resolve(
+      msg`Implementation ended (${{ status: rawStatus }}) before submitting a stage report. Resume to continue or review the changes manually.`,
+    );
+  }
+  switch (trimmed) {
+    case "Implementation stopped before submitting a stage report. You can still review the changes manually.":
+      return resolve(
+        msg(
+          "Implementation stopped before submitting a stage report. Resume to continue or review the changes manually.",
+        ),
+      );
+    case "Implementation finished without submitting a stage report. You can still review the changes manually.":
+      return resolve(
+        msg(
+          "Implementation finished without submitting a stage report. Resume to continue or review the changes manually.",
+        ),
+      );
+    case "Implementation stopped while collecting the stage report. You can still review the changes manually.":
+      return resolve(
+        msg(
+          "Implementation stopped while collecting the stage report. Resume to continue or review the changes manually.",
+        ),
+      );
+    case "Autopilot paused: implementation workspace or model changed.":
+      return resolve(
+        msg("Autopilot paused because the implementation workspace or model changed."),
+      );
+    case "Autopilot paused: initiating session or execution authorization changed.":
+      return resolve(
+        msg("Autopilot paused because the initiating session or execution authorization changed."),
+      );
+    case "Autopilot paused: discussion changed before dispatching follow-up.":
+      return resolve(
+        msg("Autopilot paused because the discussion changed before dispatching the next step."),
+      );
+    case "Autopilot paused: could not dispatch autonomous implementation follow-up.":
+      return resolve(
+        msg("Autopilot paused because the next autonomous implementation step could not be sent."),
+      );
+    case "Autopilot paused: discussion was archived, paused, or unlinked.":
+      return resolve(
+        msg("Autopilot paused because the discussion was archived, paused, or unlinked."),
+      );
+    case "Autopilot paused because the discussion is paused.":
+      return resolve(msg("Autopilot paused because the discussion is paused."));
+    case "Autopilot paused because the discussion was archived.":
+      return resolve(msg("Autopilot paused because the discussion was archived."));
+    case "Autopilot paused: implementation thread is no longer available.":
+      return resolve(
+        msg("Autopilot paused because the implementation thread is no longer available."),
+      );
+    case "Autopilot paused: final audit requires a frozen snapshot and independent review before delivery.":
+      return resolve(
+        msg(
+          "Autopilot paused because final audit requires a frozen snapshot and independent review before delivery.",
+        ),
+      );
+    case "Implementation thread was unlinked.":
+      return resolve(msg("Autopilot paused because the implementation thread was unlinked."));
+    case "Paused by user.":
+      return resolve(msg("Paused by you."));
+    case "Stopped by user.":
+    case "Emergency stop requested.":
+      return resolve(msg("Stopped by you."));
+    default:
+      return trimmed;
+  }
+}
+
 export function deriveDiscussionAutopilotDisplay(
   record: DiscussionAutopilotRecord | null | undefined,
   resolve: M = mSource,
+  options?: DeriveDiscussionAutopilotDisplayOptions | undefined,
 ): DiscussionAutopilotDisplay | null {
   if (!record) return null;
 
   if (record.status === "running") {
     if (record.phase === "discussing") {
+      if (options?.hasPendingDiscussionRequest === true) {
+        return {
+          tone: "warning",
+          title: resolve(msg("Autopilot · Waiting on you")),
+          description: resolve(
+            msg(
+              "A discussion member is waiting for your reply or approval before Autopilot can continue.",
+            ),
+          ),
+          badge: resolve(msg({ context: "discussion autopilot status badge" })`Waiting`),
+          canPause: true,
+          canResume: false,
+          canStop: true,
+          canStart: false,
+          canEditRule: true,
+        };
+      }
       const badge =
         record.discussionRoundCount > 0
           ? resolve(msg`Round ${{ count: record.discussionRoundCount }}`)
@@ -7098,12 +7285,14 @@ export function deriveDiscussionAutopilotDisplay(
     };
   }
 
+  const localizedReason = formatDiscussionAutopilotPauseReason(record.pauseReason, resolve);
+
   if (record.status === "waiting_on_user") {
     return {
       tone: "warning",
       title: resolve(msg("Autopilot · Waiting on you")),
       description:
-        record.pauseReason ??
+        localizedReason ??
         resolve(msg("An approval or user response is needed before Autopilot can continue.")),
       badge: resolve(msg({ context: "discussion autopilot status badge" })`Waiting`),
       canPause: true,
@@ -7116,7 +7305,7 @@ export function deriveDiscussionAutopilotDisplay(
 
   if (record.status === "paused") {
     const description =
-      record.pauseReason ??
+      localizedReason ??
       (record.pauseTriggered === true
         ? resolve(
             msg(
@@ -7160,8 +7349,7 @@ export function deriveDiscussionAutopilotDisplay(
     tone: "default",
     title: resolve(msg("Autopilot · Stopped")),
     description:
-      record.pauseReason ??
-      resolve(msg("Autopilot was stopped. Start a new run when you are ready.")),
+      localizedReason ?? resolve(msg("Autopilot was stopped. Start a new run when you are ready.")),
     badge: resolve(msg({ context: "discussion autopilot status badge" })`Stopped`),
     canPause: false,
     canResume: false,

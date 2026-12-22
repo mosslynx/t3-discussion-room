@@ -343,7 +343,7 @@ const StageReviewAutoReviseIntent = Schema.Struct({
   snapshotOid: Schema.optionalKey(Schema.NullOr(Schema.String)),
   verdict: Schema.optionalKey(DiscussionStageVerdict),
   expectedPauseRule: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  expectedSummaryKey: Schema.optionalKey(Schema.String),
+  expectedSummaryKey: Schema.optionalKey(Schema.NullOr(Schema.String)),
   userApprovedContinuation: Schema.optionalKey(Schema.Boolean),
   idempotencyKey: Schema.String,
   commandId: CommandId,
@@ -370,11 +370,12 @@ const AutopilotAuthRecord = Schema.Struct({
   pausedAtTurn: Schema.optionalKey(Schema.Number),
   pausedAtReviewId: Schema.optionalKey(Schema.String),
   pausedPauseRule: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  pausedSummaryKey: Schema.optionalKey(Schema.String),
+  pausedSummaryKey: Schema.optionalKey(Schema.NullOr(Schema.String)),
   resumedFromTurn: Schema.optionalKey(Schema.Number),
   resumedFromReviewId: Schema.optionalKey(Schema.String),
+  resumedSeq: Schema.optionalKey(NonNegativeInt),
   resumedPauseRule: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  resumedSummaryKey: Schema.optionalKey(Schema.String),
+  resumedSummaryKey: Schema.optionalKey(Schema.NullOr(Schema.String)),
   ruleUpdatedAt: Schema.optionalKey(Schema.String),
   createdAt: Schema.String,
   updatedAt: Schema.String,
@@ -2321,7 +2322,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             }),
           );
           return yield* Effect.gen(function* () {
-            yield* store.stepThread(runId, name, target.threadId, null, target.turnId);
+            yield* store.stepThread(runId, name, target.threadId, null, target.turnId, attempt);
             if ((yield* store.run(runId))?.ended_at !== null)
               return yield* Effect.fail("Discussion ended.");
             return yield* restore(agents.result(target));
@@ -2329,24 +2330,48 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         }),
       );
       if (result.ending !== "completed")
-        return yield* store.stepEnded(runId, name, "failed", result.detail || result.ending);
+        return yield* store.stepEnded(
+          runId,
+          name,
+          "failed",
+          result.detail || result.ending,
+          attempt,
+        );
       if (!unwrapMarkdownFence(result.reply))
         return yield* store.stepEnded(
           runId,
           name,
           "failed",
           "The model returned an empty summary.",
+          attempt,
         );
       const summary = parseDiscussionSummaryResult(result.reply, by);
-      yield* store.stepResult(runId, name, summary, undefined, true);
-      yield* store.stepEnded(runId, name, "completed", null);
+      yield* discussionUpdates.withLock(
+        runId,
+        Effect.uninterruptible(
+          Effect.gen(function* () {
+            const currentStep = (yield* store.steps(runId)).find((step) => step.name === name);
+            if (
+              currentStep === undefined ||
+              currentStep.status !== "running" ||
+              Number(currentStep.attempts) !== attempt
+            ) {
+              return;
+            }
+            yield* store.stepResult(runId, name, summary, undefined, true);
+            yield* store.stepEnded(runId, name, "completed", null, attempt);
+          }),
+        ),
+      );
     });
     const fiber = yield* execute.pipe(
       Effect.provideService(SqlClient.SafeIntegers, false),
       Effect.catchCause((cause) =>
-        store.stepEnded(runId, name, "failed", text(Cause.squash(cause))),
+        store.stepEnded(runId, name, "failed", text(Cause.squash(cause)), attempt),
       ),
-      Effect.onInterrupt(() => store.stepEnded(runId, name, "failed", "Summary interrupted.")),
+      Effect.onInterrupt(() =>
+        store.stepEnded(runId, name, "failed", "Summary interrupted.", attempt),
+      ),
       Effect.interruptible,
       Effect.forkIn(scope, { startImmediately: true }),
     );
@@ -3297,6 +3322,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         readonly pauseEvidence?: string | undefined;
         readonly pausedAtTurn?: number | undefined;
         readonly pausedAtReviewId?: string | undefined;
+        readonly pausedPauseRule?: string | null | undefined;
+        readonly pausedSummaryKey?: string | null | undefined;
       },
     ) {
       if ((yield* readAutopilotStop(runId, autopilotId)) !== undefined) return;
@@ -3320,7 +3347,18 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               ? stageReviewsOf(steps).find((item) => item.reviewId === params.pausedAtReviewId)
                   ?.reviewTurn
               : undefined;
-        const pausedSummaryKey = yield* computeSummaryStepKey(steps, pausedTurnForSummary);
+        const hasSummaryTurn =
+          params.pausedAtTurn !== undefined || pausedTurnForSummary !== undefined;
+        const pausedSummaryKey: string | null | undefined =
+          params.pausedSummaryKey !== undefined
+            ? params.pausedSummaryKey
+            : hasSummaryTurn
+              ? ((yield* computeSummaryStepKey(steps, pausedTurnForSummary)) ?? null)
+              : undefined;
+        const pausedPauseRule =
+          params.pausedPauseRule !== undefined
+            ? params.pausedPauseRule
+            : (current.pauseRule ?? null);
         const {
           pausedAtTurn: _oldTurn,
           pausedAtReviewId: _oldReviewId,
@@ -3328,6 +3366,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           pausedSummaryKey: _oldPausedSummary,
           resumedFromTurn: _oldResumedTurn,
           resumedFromReviewId: _oldResumedReview,
+          resumedSeq: _oldResumedSeq,
           resumedPauseRule: _oldResumedRule,
           resumedSummaryKey: _oldResumedSummary,
           ...restAuth
@@ -3342,7 +3381,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 ? {}
                 : { pausedAtReviewId: params.pausedAtReviewId }),
               ...(params.pausedAtTurn !== undefined || params.pausedAtReviewId !== undefined
-                ? { pausedPauseRule: current.pauseRule ?? null }
+                ? { pausedPauseRule }
                 : {}),
               ...(pausedSummaryKey === undefined ? {} : { pausedSummaryKey }),
               updatedAt: now,
@@ -4892,6 +4931,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         );
         const now = yield* nowIsoTimestamp;
         const batchSteps: Array<{ readonly name: string; readonly change: Schema.Json }> = [];
+        const kvSets: Array<{ readonly key: string; readonly valueJson: string }> = [];
         if (parent !== undefined && parent.status === "reviewing") {
           const nextSeq = nextDiscussionStageReviewSeq(steps);
           const preservedVerdict = parent.verdict ?? intent.verdict;
@@ -4914,6 +4954,43 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             isDiscussionAutopilotActive(currentAutopilot) &&
             (yield* readAutopilotStop(intent.runId, intent.autopilotId)) === undefined
           ) {
+            const existingApAuth = yield* readAutopilotAuth(intent.runId, intent.autopilotId);
+            if (existingApAuth !== undefined) {
+              const pausedSummaryKey: string | null | undefined =
+                intent.expectedSummaryKey !== undefined
+                  ? intent.expectedSummaryKey
+                  : parent?.reviewTurn !== undefined
+                    ? ((yield* computeSummaryStepKey(steps, parent.reviewTurn)) ?? null)
+                    : undefined;
+              const pausedPauseRule =
+                intent.expectedPauseRule !== undefined
+                  ? intent.expectedPauseRule
+                  : (currentAutopilot.pauseRule ?? null);
+              const {
+                pausedAtTurn: _pt,
+                pausedAtReviewId: _pr,
+                pausedPauseRule: _ppr,
+                pausedSummaryKey: _psk,
+                resumedFromTurn: _rt,
+                resumedFromReviewId: _rr,
+                resumedSeq: _rs,
+                resumedPauseRule: _rpr,
+                resumedSummaryKey: _rsk,
+                ...restApAuth
+              } = existingApAuth;
+              kvSets.push({
+                key: autopilotAuthKey(intent.runId, intent.autopilotId),
+                valueJson: WorkflowStore.jsonText(
+                  encodeAutopilotAuth({
+                    ...restApAuth,
+                    pausedAtReviewId: intent.parentReviewId,
+                    pausedPauseRule,
+                    ...(pausedSummaryKey === undefined ? {} : { pausedSummaryKey }),
+                    updatedAt: now,
+                  }),
+                ),
+              });
+            }
             const {
               pauseReason: _r,
               pauseEvidence: _e,
@@ -4941,6 +5018,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           }
         }
         yield* store.recordDiscussionBatch(intent.runId, batchSteps, {
+          ...(kvSets.length > 0 ? { sets: kvSets } : {}),
           deletes: [intentKey],
         });
       });
@@ -5017,12 +5095,13 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         return { state: "done" as const };
       }
 
-      const expectedWorktreePath =
+      let expectedWorktreePath =
         auth.expectedWorktreePath !== undefined
           ? auth.expectedWorktreePath
           : auth.workspace === "root"
             ? null
             : undefined;
+      let backfilledExpectedWorktreePath: string | undefined;
       const expectedWorkspaceRoot = auth.expectedWorkspaceRoot;
       // Phase A (unlocked): check already-landed run or run slow Git workspace verification
       // without holding discussionUpdates.withLock during Git I/O.
@@ -5062,6 +5141,30 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
           }
           alreadyLandedRunId = alreadyLanded.id;
+        } else if (
+          expectedWorktreePath === undefined &&
+          auth.workspace === "worktree" &&
+          intent.implementationRunId !== undefined
+        ) {
+          // Async worktree preparation binds boundWorktreePath on the anchor run after launch;
+          // if that run failed before snapshot/collect_report, backfill from the anchor run here.
+          const anchorRun = existingRecordsResult.success.runs.find(
+            (candidate) => candidate.id === intent.implementationRunId,
+          );
+          const resolvedAnchorWorktree =
+            typeof anchorRun?.boundWorktreePath === "string" &&
+            anchorRun.boundWorktreePath.trim().length > 0
+              ? anchorRun.boundWorktreePath
+              : undefined;
+          if (
+            resolvedAnchorWorktree !== undefined &&
+            resolvedAnchorWorktree === existingRecordsResult.success.thread.worktreePath &&
+            (anchorRun?.boundWorkspaceRoot === undefined ||
+              anchorRun.boundWorkspaceRoot === expectedWorkspaceRoot)
+          ) {
+            expectedWorktreePath = resolvedAnchorWorktree;
+            backfilledExpectedWorktreePath = resolvedAnchorWorktree;
+          }
         }
       }
 
@@ -5253,11 +5356,42 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               yield* fallBackParentLocked("implementation_changed");
               return { state: "done" as const };
             }
-            if (auth.disabledAutoStopReason !== undefined) {
-              yield* fallBackParentLocked(auth.disabledAutoStopReason);
+            const latestStageAuth = yield* readStageReviewAutoAuth(
+              intent.runId,
+              intent.rootReviewId,
+            );
+            if (latestStageAuth === undefined || latestStageAuth.threadId !== intent.threadId) {
+              yield* fallBackParentLocked("authorization_changed");
               return { state: "done" as const };
             }
-            const authCheck = yield* verifyStageReviewAutoAuthorization(auth);
+            if (latestStageAuth.disabledAutoStopReason !== undefined) {
+              yield* fallBackParentLocked(latestStageAuth.disabledAutoStopReason);
+              return { state: "done" as const };
+            }
+            if (
+              latestStageAuth.expectedWorktreePath !== undefined &&
+              latestStageAuth.expectedWorktreePath !== expectedWorktreePath
+            ) {
+              yield* fallBackParentLocked("implementation_changed");
+              return { state: "done" as const };
+            }
+            if (
+              backfilledExpectedWorktreePath !== undefined &&
+              latestStageAuth.expectedWorktreePath === undefined
+            ) {
+              yield* keyValues
+                .set(
+                  stageReviewAuthKey(intent.runId, intent.rootReviewId),
+                  WorkflowStore.jsonText(
+                    encodeStageReviewAutoAuth({
+                      ...latestStageAuth,
+                      expectedWorktreePath: backfilledExpectedWorktreePath,
+                    }),
+                  ),
+                )
+                .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+            }
+            const authCheck = yield* verifyStageReviewAutoAuthorization(latestStageAuth);
             if (authCheck.ok === "retryable_error") {
               return { state: "pending" as const };
             }
@@ -5289,7 +5423,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 (latestAutopilot.pauseRule ?? null) !== intent.expectedPauseRule;
               const summaryChanged =
                 intent.expectedSummaryKey !== undefined &&
-                (yield* computeSummaryStepKey(steps, intent.reviewTurn)) !==
+                ((yield* computeSummaryStepKey(steps, intent.reviewTurn)) ?? null) !==
                   intent.expectedSummaryKey;
               if (ruleChanged || summaryChanged) {
                 // An earlier attempt may have been accepted before a retryable failure; its run
@@ -5368,6 +5502,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               ...(intent.implementationRunId === undefined
                 ? {}
                 : { implementationRunId: intent.implementationRunId }),
+              ...(intent.userApprovedContinuation === true
+                ? { allowTerminalNonCompletedAnchor: true }
+                : {}),
               expectedProjectId: ProjectId.make(auth.project),
               expectedRuntimeMode: auth.runtimeMode,
               expectedInteractionMode: auth.interactionMode,
@@ -7407,11 +7544,26 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 }
                 const existingAuth = yield* readAutopilotAuth(runId, autopilotId);
                 if (existingAuth !== undefined) {
+                  const pausedSummaryKey: string | null | undefined =
+                    inspection.summaryKey !== undefined
+                      ? inspection.summaryKey
+                      : current.reviewTurn !== undefined
+                        ? null
+                        : undefined;
+                  const pausedPauseRule =
+                    inspection.summaryEvaluatedPauseRule !== undefined
+                      ? inspection.summaryEvaluatedPauseRule
+                      : (currentAp.pauseRule ?? null);
                   const {
                     pausedAtTurn: _oldTurn,
                     pausedAtReviewId: _oldReviewId,
+                    pausedPauseRule: _oldPausedRule,
+                    pausedSummaryKey: _oldPausedSummary,
                     resumedFromTurn: _oldResumedTurn,
                     resumedFromReviewId: _oldResumedReview,
+                    resumedSeq: _oldResumedSeq,
+                    resumedPauseRule: _oldResumedRule,
+                    resumedSummaryKey: _oldResumedSummary,
                     ...restAuth
                   } = existingAuth;
                   kvSets.push({
@@ -7420,6 +7572,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                       encodeAutopilotAuth({
                         ...restAuth,
                         pausedAtReviewId: reviewId,
+                        pausedPauseRule,
+                        ...(pausedSummaryKey === undefined ? {} : { pausedSummaryKey }),
                         updatedAt: now,
                       }),
                     ),
@@ -7598,34 +7752,53 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               : apEvaluation.outcome === "await_human"
                 ? apEvaluation.autoStopReason
                 : undefined);
-          yield* discussionUpdates.withLock(
+          const committedPause = yield* discussionUpdates.withLock(
             runId,
             Effect.gen(function* () {
               const steps = yield* store.steps(runId);
               const current = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
-              if (current !== undefined && current.status === "reviewing") {
-                yield* recordStageReviewLocked(runId, {
-                  ...current,
-                  status: "awaiting_confirmation",
-                  stale: current.stale === true || stale,
-                  ...(apVerdict === undefined ? {} : { verdict: apVerdict }),
-                  ...(stopReason === undefined ? {} : { autoStopReason: stopReason }),
-                  ...(current.screenshotAttachmentIds === undefined &&
-                  inspection.retainedAttachmentIds.length > 0
-                    ? { screenshotAttachmentIds: inspection.retainedAttachmentIds }
-                    : {}),
-                  updatedAt: yield* nowIsoTimestamp,
-                });
+              if (current === undefined || current.status !== "reviewing") {
+                return "done" as const;
               }
+              const currentAp = autopilotOf(steps);
+              const expectedSummaryKey: string | null = inspection.summaryKey ?? null;
+              const currentSummaryKey =
+                (yield* computeSummaryStepKey(steps, current.reviewTurn)) ?? null;
+              if (
+                currentAp === null ||
+                currentAp.autopilotId !== autopilotId ||
+                !isDiscussionAutopilotActive(currentAp) ||
+                currentSummaryKey !== expectedSummaryKey ||
+                (currentAp.pauseRule ?? null) !== livePauseRule
+              ) {
+                return "recheck" as const;
+              }
+              yield* recordStageReviewLocked(runId, {
+                ...current,
+                status: "awaiting_confirmation",
+                stale: current.stale === true || stale,
+                ...(apVerdict === undefined ? {} : { verdict: apVerdict }),
+                ...(stopReason === undefined ? {} : { autoStopReason: stopReason }),
+                ...(current.screenshotAttachmentIds === undefined &&
+                inspection.retainedAttachmentIds.length > 0
+                  ? { screenshotAttachmentIds: inspection.retainedAttachmentIds }
+                  : {}),
+                updatedAt: yield* nowIsoTimestamp,
+              });
               yield* pauseAutopilotIfActiveLocked(runId, autopilotId, {
                 reason: decision.reason,
                 pauseTriggered: decision.pauseTriggered,
                 pauseEvidence: decision.pauseEvidence,
                 pausedAtReviewId: reviewId,
+                pausedPauseRule: livePauseRule,
+                pausedSummaryKey: expectedSummaryKey,
               });
+              return "done" as const;
             }),
           );
-          return { state: "done" as const };
+          return {
+            state: committedPause === "recheck" ? ("pending" as const) : ("done" as const),
+          };
         }
 
         if (decision._tag === "deliver") {
@@ -7647,31 +7820,51 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
 
         if (decision._tag === "final_audit") {
           if (isFinalAudit && inspection.parentWasFinalAuditSameSnapshot) {
-            yield* discussionUpdates.withLock(
+            const committedFinalAuditPause = yield* discussionUpdates.withLock(
               runId,
               Effect.gen(function* () {
                 const steps = yield* store.steps(runId);
                 const current = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
-                if (current !== undefined && current.status === "reviewing") {
-                  yield* recordStageReviewLocked(runId, {
-                    ...current,
-                    status: "awaiting_confirmation",
-                    stale: current.stale === true || stale,
-                    ...(apVerdict === undefined ? {} : { verdict: apVerdict }),
-                    ...(current.screenshotAttachmentIds === undefined &&
-                    inspection.retainedAttachmentIds.length > 0
-                      ? { screenshotAttachmentIds: inspection.retainedAttachmentIds }
-                      : {}),
-                    updatedAt: yield* nowIsoTimestamp,
-                  });
+                if (current === undefined || current.status !== "reviewing") {
+                  return "done" as const;
                 }
+                const currentAp = autopilotOf(steps);
+                const expectedSummaryKey: string | null = inspection.summaryKey ?? null;
+                const currentSummaryKey =
+                  (yield* computeSummaryStepKey(steps, current.reviewTurn)) ?? null;
+                if (
+                  currentAp === null ||
+                  currentAp.autopilotId !== autopilotId ||
+                  !isDiscussionAutopilotActive(currentAp) ||
+                  currentSummaryKey !== expectedSummaryKey ||
+                  (currentAp.pauseRule ?? null) !== livePauseRule
+                ) {
+                  return "recheck" as const;
+                }
+                yield* recordStageReviewLocked(runId, {
+                  ...current,
+                  status: "awaiting_confirmation",
+                  stale: current.stale === true || stale,
+                  ...(apVerdict === undefined ? {} : { verdict: apVerdict }),
+                  ...(current.screenshotAttachmentIds === undefined &&
+                  inspection.retainedAttachmentIds.length > 0
+                    ? { screenshotAttachmentIds: inspection.retainedAttachmentIds }
+                    : {}),
+                  updatedAt: yield* nowIsoTimestamp,
+                });
                 yield* pauseAutopilotIfActiveLocked(runId, autopilotId, {
                   reason: decision.reason,
                   pausedAtReviewId: reviewId,
+                  pausedPauseRule: livePauseRule,
+                  pausedSummaryKey: expectedSummaryKey,
                 });
+                return "done" as const;
               }),
             );
-            return { state: "done" as const };
+            return {
+              state:
+                committedFinalAuditPause === "recheck" ? ("pending" as const) : ("done" as const),
+            };
           }
           const persistedFinalAudit = yield* discussionUpdates.withLock(
             runId,
@@ -7848,9 +8041,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               ...(current.snapshotOid === undefined ? {} : { snapshotOid: current.snapshotOid }),
               verdict: apVerdict,
               expectedPauseRule: liveAutopilot.pauseRule ?? null,
-              ...(inspection.summaryKey === undefined
-                ? {}
-                : { expectedSummaryKey: inspection.summaryKey }),
+              expectedSummaryKey: inspection.summaryKey ?? null,
               idempotencyKey,
               commandId: derivedIds.commandId,
               messageId: derivedIds.messageId,
@@ -10684,7 +10875,11 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     turn: number,
     pauseRule: string | undefined,
   ): Effect.fn.Return<
-    | { readonly kind: "summary"; readonly summary: DiscussionRoundSummary }
+    | {
+        readonly kind: "summary";
+        readonly summary: DiscussionRoundSummary;
+        readonly summaryKey: string | null;
+      }
     | { readonly kind: "stale" }
     | { readonly kind: "failed" }
   > {
@@ -10736,19 +10931,35 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     );
     const name = discussionSummaryStep(turn);
     // A completed summary stays until its replacement succeeds; a provider failure then retries.
-    const keepExisting = steps.some(
-      (step) => step.name === name && step.status === "completed" && step.result_json !== null,
+    const started = yield* discussionUpdates.withLock(
+      runId,
+      Effect.gen(function* () {
+        const currentStep = (yield* store.steps(runId)).find((step) => step.name === name);
+        if (
+          currentStep !== undefined &&
+          currentStep.status === "completed" &&
+          currentStep.result_json !== null
+        ) {
+          return { keepExisting: true as const, attemptKey: yield* random.uuidV4() };
+        }
+        const stepAttempt = yield* store.stepStarted(runId, name, "step", "replace");
+        return {
+          keepExisting: false as const,
+          attemptKey: String(stepAttempt),
+          stepAttempt,
+        };
+      }),
     );
-    const attempt = keepExisting
-      ? yield* random.uuidV4()
-      : yield* store.stepStarted(runId, name, "step", "replace");
+    const keepExisting = started.keepExisting;
+    const attempt = started.attemptKey;
+    const ownedStepAttempt = started.keepExisting ? undefined : started.stepAttempt;
     let stepFinalized = false;
     let activeTarget: { readonly threadId: string; readonly turnId?: string } | undefined;
     const failAttempt = Effect.fn("WorkflowEngine.summarizeForAutopilotPlanVerdict.fail")(
       function* (detail: string, transient: boolean) {
         stepFinalized = true;
-        if (!keepExisting) {
-          yield* store.stepEnded(runId, name, "failed", detail);
+        if (ownedStepAttempt !== undefined) {
+          yield* store.stepEnded(runId, name, "failed", detail, ownedStepAttempt);
           return { kind: "failed" as const };
         }
         yield* Effect.logWarning(
@@ -10787,8 +10998,15 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         return yield* failAttempt(target.failure.message, true);
       }
       activeTarget = target.success;
-      if (!keepExisting) {
-        yield* store.stepThread(runId, name, target.success.threadId, null, target.success.turnId);
+      if (ownedStepAttempt !== undefined) {
+        yield* store.stepThread(
+          runId,
+          name,
+          target.success.threadId,
+          null,
+          target.success.turnId,
+          ownedStepAttempt,
+        );
       }
       const firstResult = yield* Effect.result(agents.result(target.success));
       if (Result.isFailure(firstResult) || firstResult.success.ending !== "completed") {
@@ -10844,10 +11062,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       };
       // Re-verify public turn, pending public mail, and pauseRule BEFORE persisting a plan verdict
       // so stale verdicts generated under an outdated pauseRule or superseded turn never leak.
-      const stillFresh = yield* discussionUpdates.withLock(
+      const committedSummary = yield* discussionUpdates.withLock(
         runId,
         Effect.gen(function* () {
-          if ((yield* readAutopilotStop(runId, autopilotId)) !== undefined) return false;
+          if ((yield* readAutopilotStop(runId, autopilotId)) !== undefined) return null;
           const latestSteps = yield* store.steps(runId);
           const currentAp = autopilotOf(latestSteps);
           if (
@@ -10856,33 +11074,52 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             currentAp.status !== "running" ||
             currentAp.phase !== "discussing"
           ) {
-            return false;
+            return null;
           }
-          if ((currentAp.pauseRule ?? null) !== (pauseRule ?? null)) return false;
+          if ((currentAp.pauseRule ?? null) !== (pauseRule ?? null)) return null;
           const latestProjection = projectPublicDiscussionTurns(discussion, latestSteps);
-          if (latestProjection.latestPublicTurn?.turn !== turn) return false;
-          if (yield* hasPendingPublicMail(runId, discussion, latestSteps)) return false;
-          if (keepExisting) yield* store.stepStarted(runId, name, "step", "replace");
-          yield* store.stepResult(runId, name, stampedSummary, undefined, true);
-          stepFinalized = true;
-          yield* store.stepEnded(runId, name, "completed", null);
-          return true;
+          if (latestProjection.latestPublicTurn?.turn !== turn) return null;
+          if (yield* hasPendingPublicMail(runId, discussion, latestSteps)) return null;
+          const currentSummaryStep = latestSteps.find((step) => step.name === name);
+          const stillOwnsRunningStep =
+            ownedStepAttempt !== undefined &&
+            currentSummaryStep !== undefined &&
+            currentSummaryStep.status === "running" &&
+            Number(currentSummaryStep.attempts) === ownedStepAttempt;
+          return yield* Effect.uninterruptible(
+            Effect.gen(function* () {
+              const commitAttempt = stillOwnsRunningStep
+                ? ownedStepAttempt
+                : yield* store.stepStarted(runId, name, "step", "replace");
+              yield* store.stepResult(runId, name, stampedSummary, undefined, true);
+              yield* store.stepEnded(runId, name, "completed", null, commitAttempt);
+              stepFinalized = true;
+              const summaryKey =
+                (yield* computeSummaryStepKey(yield* store.steps(runId), turn)) ?? null;
+              return { summaryKey };
+            }),
+          );
         }),
       );
-      if (!stillFresh) {
+      if (committedSummary === null) {
         autopilotPlanSummaryAttempted.delete(attemptKey);
         stepFinalized = true;
-        if (!keepExisting) {
+        if (ownedStepAttempt !== undefined) {
           yield* store.stepEnded(
             runId,
             name,
             "failed",
             "Superseded by updated discussion or pause rule.",
+            ownedStepAttempt,
           );
         }
         return { kind: "stale" as const };
       }
-      return { kind: "summary" as const, summary: stampedSummary };
+      return {
+        kind: "summary" as const,
+        summary: stampedSummary,
+        summaryKey: committedSummary.summaryKey,
+      };
     }).pipe(
       Effect.onInterrupt(() =>
         Effect.gen(function* () {
@@ -10892,10 +11129,16 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           if (activeTarget !== undefined) {
             yield* stopTurn(activeTarget).pipe(Effect.timeoutOption(STOP_TIMEOUT), Effect.ignore);
           }
-          if (!stepFinalized && !keepExisting) {
+          if (!stepFinalized && ownedStepAttempt !== undefined) {
             stepFinalized = true;
             yield* store
-              .stepEnded(runId, name, "failed", "Interrupted before summary completed.")
+              .stepEnded(
+                runId,
+                name,
+                "failed",
+                "Interrupted before summary completed.",
+                ownedStepAttempt,
+              )
               .pipe(Effect.ignore);
           }
         }),
@@ -10903,9 +11146,13 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     );
   });
   type StageSummaryRefresh =
-    | { readonly kind: "verdict"; readonly verdict: DiscussionStageVerdict }
-    | { readonly kind: "no_verdict" }
-    | { readonly kind: "retry" };
+    | {
+        readonly kind: "verdict";
+        readonly verdict: DiscussionStageVerdict;
+        readonly summaryKey: string | null;
+      }
+    | { readonly kind: "no_verdict"; readonly summaryKey: string | null }
+    | { readonly kind: "retry"; readonly superseded?: boolean | undefined };
   // A completed summary stays in place until its replacement succeeds, so a provider failure or a
   // superseded attempt never erases it; "retry" tells the caller to try again rather than pause.
   const refreshStageReviewSummaryVerdict = Effect.fn(
@@ -10917,11 +11164,15 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     pauseRule: string | undefined,
     options?: { readonly forceRerun?: boolean | undefined },
   ): Effect.fn.Return<StageSummaryRefresh> {
-    const noVerdict: StageSummaryRefresh = { kind: "no_verdict" };
     const retry: StageSummaryRefresh = { kind: "retry" };
-    if (review.reviewTurn === undefined) return noVerdict;
+    if (review.reviewTurn === undefined) return { kind: "no_verdict", summaryKey: null };
     const steps = yield* store.steps(runId);
     const turn = review.reviewTurn;
+    const existingSummaryKey = (yield* computeSummaryStepKey(steps, turn)) ?? null;
+    const noVerdict: StageSummaryRefresh = {
+      kind: "no_verdict",
+      summaryKey: existingSummaryKey,
+    };
     const existingSumStep = steps.find(
       (step) =>
         step.name === discussionSummaryStep(turn) &&
@@ -10935,7 +11186,11 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           )
         : undefined;
     if (options?.forceRerun !== true && existingSummary?.stageVerdict !== undefined) {
-      return { kind: "verdict", verdict: existingSummary.stageVerdict };
+      return {
+        kind: "verdict",
+        verdict: existingSummary.stageVerdict,
+        summaryKey: existingSummaryKey,
+      };
     }
 
     const publicProjection = projectPublicDiscussionTurns(discussion, steps);
@@ -10987,16 +11242,34 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       },
     );
     const name = discussionSummaryStep(turn);
-    const keepExisting = existingSumStep !== undefined;
-    const attempt = keepExisting
-      ? yield* random.uuidV4()
-      : yield* store.stepStarted(runId, name, "step", "replace");
+    const started = yield* discussionUpdates.withLock(
+      runId,
+      Effect.gen(function* () {
+        const currentStep = (yield* store.steps(runId)).find((step) => step.name === name);
+        if (
+          currentStep !== undefined &&
+          currentStep.status === "completed" &&
+          currentStep.result_json !== null
+        ) {
+          return { keepExisting: true as const, attemptKey: yield* random.uuidV4() };
+        }
+        const stepAttempt = yield* store.stepStarted(runId, name, "step", "replace");
+        return {
+          keepExisting: false as const,
+          attemptKey: String(stepAttempt),
+          stepAttempt,
+        };
+      }),
+    );
+    const keepExisting = started.keepExisting;
+    const attempt = started.attemptKey;
+    const ownedStepAttempt = started.keepExisting ? undefined : started.stepAttempt;
     let stepFinalized = false;
     let activeTarget: { readonly threadId: string; readonly turnId?: string } | undefined;
     const failAttempt = Effect.fn("WorkflowEngine.refreshStageReviewSummaryVerdict.fail")(
       function* (detail: string) {
         stepFinalized = true;
-        if (keepExisting) {
+        if (ownedStepAttempt === undefined) {
           yield* Effect.logWarning(
             "Stage review summary refresh failed; kept the previous summary",
             {
@@ -11007,7 +11280,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           );
           return;
         }
-        yield* store.stepEnded(runId, name, "failed", detail);
+        yield* store.stepEnded(runId, name, "failed", detail, ownedStepAttempt);
       },
     );
 
@@ -11034,8 +11307,15 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         return retry;
       }
       activeTarget = target.success;
-      if (!keepExisting) {
-        yield* store.stepThread(runId, name, target.success.threadId, null, target.success.turnId);
+      if (ownedStepAttempt !== undefined) {
+        yield* store.stepThread(
+          runId,
+          name,
+          target.success.threadId,
+          null,
+          target.success.turnId,
+          ownedStepAttempt,
+        );
       }
       const firstResult = yield* Effect.result(agents.result(target.success));
       if (Result.isFailure(firstResult) || firstResult.success.ending !== "completed") {
@@ -11092,41 +11372,66 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       const committed = yield* discussionUpdates.withLock(
         runId,
         Effect.gen(function* () {
+          const latestSteps = yield* store.steps(runId);
           if (review.autopilotId !== undefined) {
-            if ((yield* readAutopilotStop(runId, review.autopilotId)) !== undefined) return false;
-            const latestAp = autopilotOf(yield* store.steps(runId));
+            if ((yield* readAutopilotStop(runId, review.autopilotId)) !== undefined) return null;
+            const latestAp = autopilotOf(latestSteps);
             if (
               latestAp === null ||
               latestAp.autopilotId !== review.autopilotId ||
               (latestAp.pauseRule ?? null) !== (pauseRule ?? null)
             ) {
-              return false;
+              return null;
             }
           }
-          if (keepExisting) yield* store.stepStarted(runId, name, "step", "replace");
-          yield* store.stepResult(runId, name, stampedSummary, undefined, true);
-          stepFinalized = true;
-          yield* store.stepEnded(runId, name, "completed", null);
-          return true;
+          const currentSummaryStep = latestSteps.find((step) => step.name === name);
+          const stillOwnsRunningStep =
+            ownedStepAttempt !== undefined &&
+            currentSummaryStep !== undefined &&
+            currentSummaryStep.status === "running" &&
+            Number(currentSummaryStep.attempts) === ownedStepAttempt;
+          return yield* Effect.uninterruptible(
+            Effect.gen(function* () {
+              const commitAttempt = stillOwnsRunningStep
+                ? ownedStepAttempt
+                : yield* store.stepStarted(runId, name, "step", "replace");
+              yield* store.stepResult(runId, name, stampedSummary, undefined, true);
+              yield* store.stepEnded(runId, name, "completed", null, commitAttempt);
+              stepFinalized = true;
+              const summaryKey =
+                (yield* computeSummaryStepKey(yield* store.steps(runId), turn)) ?? null;
+              return { summaryKey };
+            }),
+          );
         }),
       );
-      if (!committed) {
+      if (committed === null) {
         yield* failAttempt("Superseded by updated autopilot pause rule.");
-        return retry;
+        return { kind: "retry" as const, superseded: true };
       }
       return stampedSummary.stageVerdict === undefined
-        ? noVerdict
-        : { kind: "verdict" as const, verdict: stampedSummary.stageVerdict };
+        ? { kind: "no_verdict" as const, summaryKey: committed.summaryKey }
+        : {
+            kind: "verdict" as const,
+            verdict: stampedSummary.stageVerdict,
+            summaryKey: committed.summaryKey,
+          };
     }).pipe(
       Effect.onInterrupt(() =>
         Effect.gen(function* () {
           if (activeTarget !== undefined) {
             yield* stopTurn(activeTarget).pipe(Effect.timeoutOption(STOP_TIMEOUT), Effect.ignore);
           }
-          if (!stepFinalized && !keepExisting) {
+          if (!stepFinalized && ownedStepAttempt !== undefined) {
             stepFinalized = true;
             yield* store
-              .stepEnded(runId, name, "failed", "Interrupted before verdict recovery completed.")
+              .stepEnded(
+                runId,
+                name,
+                "failed",
+                "Interrupted before verdict recovery completed.",
+                ownedStepAttempt,
+              )
               .pipe(Effect.ignore);
           }
         }),
@@ -12094,6 +12399,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             if (latestAuth === undefined || latestAuth.resumedFromReviewId === undefined) return;
             const {
               resumedFromReviewId: _clrRev,
+              resumedSeq: _clrSeq,
               resumedPauseRule: _clrRule,
               resumedSummaryKey: _clrSum,
               ...restAuth
@@ -12180,6 +12486,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           readonly isAdvance: boolean;
           readonly verdict?: DiscussionStageVerdict | undefined;
           readonly userApprovedContinuation?: boolean | undefined;
+          readonly expectedPauseRule?: string | null | undefined;
+          readonly expectedSummaryKey?: string | null | undefined;
           readonly promptVerdictFallback: DiscussionStageVerdict;
           readonly summaryNote: string;
         }) {
@@ -12195,7 +12503,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             return { state: "done" as const };
           }
           const publicProjection = projectPublicDiscussionTurns(discussion, steps);
-          const idempotencyKey = `autopilot:${autopilotId}:resume:${params.isAdvance ? "advance" : "revise"}:${resumedReview.reviewId}`;
+          const resumeEpoch = auth.resumedSeq === undefined ? "" : `:seq:${auth.resumedSeq}`;
+          const idempotencyKey = `autopilot:${autopilotId}:resume:${params.isAdvance ? "advance" : "revise"}:${resumedReview.reviewId}${resumeEpoch}`;
           const keyHash = yield* digest.digestHex(
             Digest.sha256,
             new TextEncoder().encode(`${runId}\0auto-revise\0${idempotencyKey}`),
@@ -12267,6 +12576,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               : { snapshotOid: resumedReview.snapshotOid }),
             ...(params.verdict === undefined ? {} : { verdict: params.verdict }),
             ...(params.userApprovedContinuation === true ? { userApprovedContinuation: true } : {}),
+            ...(params.expectedPauseRule === undefined
+              ? {}
+              : { expectedPauseRule: params.expectedPauseRule }),
+            ...(params.expectedSummaryKey === undefined
+              ? {}
+              : { expectedSummaryKey: params.expectedSummaryKey }),
             idempotencyKey,
             commandId: derivedIds.commandId,
             messageId: derivedIds.messageId,
@@ -12294,10 +12609,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
 
         if (resumedReview.status === "awaiting_confirmation") {
           const livePauseRule = autopilot.pauseRule ?? null;
-          const currentReviewSummaryKey = yield* computeSummaryStepKey(
-            steps,
-            resumedReview.reviewTurn,
-          );
+          const currentReviewSummaryKey: string | null | undefined =
+            resumedReview.reviewTurn !== undefined
+              ? ((yield* computeSummaryStepKey(steps, resumedReview.reviewTurn)) ?? null)
+              : undefined;
           const ruleMatchesReviewConfirmation =
             auth.resumedPauseRule === undefined ||
             auth.resumedPauseRule === livePauseRule ||
@@ -12329,19 +12644,29 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             };
           }
           let resumedVerdict = resumedReview.verdict;
+          let evaluatedSummaryKey: string | null | undefined = currentReviewSummaryKey;
+          const evaluatedPauseRule = livePauseRule;
           const isFinalAudit = resumedReview.isFinalAudit === true;
           if (
             resumedVerdict === undefined &&
             resumedReview.autoStopReason === "verdict_unavailable"
           ) {
-            const recovered = yield* recoverStageReviewSummaryVerdict(
+            const refreshed = yield* refreshStageReviewSummaryVerdict(
               runId,
               discussion,
               resumedReview,
               autopilot.pauseRule,
             );
-            if (recovered !== undefined) {
+            if (refreshed.kind === "retry" && refreshed.superseded === true) {
+              return { state: "pending" as const };
+            }
+            if (refreshed.kind === "no_verdict") {
+              evaluatedSummaryKey = refreshed.summaryKey;
+            }
+            if (refreshed.kind === "verdict") {
+              const recovered = refreshed.verdict;
               resumedVerdict = recovered;
+              evaluatedSummaryKey = refreshed.summaryKey;
               // If recovering the previously missing verdict reveals a brand-new pause condition
               // (needs_human or active pauseRule trigger), surface it and pause for user review!
               const freshApAndCoverage = yield* discussionUpdates.withLock(
@@ -12389,29 +12714,62 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                     const surfacedStopReason: DiscussionStageReviewAutoStopReason =
                       recoveredDecision.pauseTriggered ? "pause_rule_triggered" : "needs_human";
                     yield* clearResumedMarker;
-                    yield* discussionUpdates.withLock(
+                    const committedRecoveredPause = yield* discussionUpdates.withLock(
                       runId,
                       Effect.gen(function* () {
                         const latestSteps = yield* store.steps(runId);
+                        const curAp = autopilotOf(latestSteps);
                         const curRev = stageReviewsOf(latestSteps).find(
                           (item) => item.reviewId === resumedReview.reviewId,
                         );
-                        if (curRev !== undefined) {
+                        if (
+                          curAp === null ||
+                          curAp.autopilotId !== autopilotId ||
+                          !isDiscussionAutopilotActive(curAp) ||
+                          curRev === undefined ||
+                          curRev.status !== "awaiting_confirmation"
+                        ) {
+                          return "done" as const;
+                        }
+                        const liveSummaryKey =
+                          (yield* computeSummaryStepKey(latestSteps, curRev.reviewTurn)) ?? null;
+                        if (
+                          liveSummaryKey !== evaluatedSummaryKey ||
+                          (curAp.pauseRule ?? null) !== evaluatedPauseRule
+                        ) {
+                          const { verdict: _staleV, autoStopReason: _staleS, ...baseRev } = curRev;
                           yield* recordStageReviewLocked(runId, {
-                            ...curRev,
-                            verdict: recovered,
-                            autoStopReason: surfacedStopReason,
+                            ...baseRev,
+                            status: "reviewing",
                             updatedAt: yield* nowIsoTimestamp,
                           });
+                          return "recheck" as const;
                         }
+                        yield* recordStageReviewLocked(runId, {
+                          ...curRev,
+                          verdict: recovered,
+                          autoStopReason: surfacedStopReason,
+                          updatedAt: yield* nowIsoTimestamp,
+                        });
                         yield* pauseAutopilotIfActiveLocked(runId, autopilotId, {
                           reason: recoveredDecision.reason,
                           pauseTriggered: recoveredDecision.pauseTriggered,
                           pauseEvidence: recoveredDecision.pauseEvidence,
                           pausedAtReviewId: resumedReview.reviewId,
+                          pausedPauseRule: evaluatedPauseRule,
+                          ...(evaluatedSummaryKey === undefined
+                            ? {}
+                            : { pausedSummaryKey: evaluatedSummaryKey }),
                         });
+                        return "done" as const;
                       }),
                     );
+                    if (committedRecoveredPause === "recheck") {
+                      return {
+                        state: "pending" as const,
+                        watchReview: { runId, reviewId: resumedReview.reviewId },
+                      };
+                    }
                     return { state: "done" as const };
                   }
                 }
@@ -12459,6 +12817,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 ...(resumedVerdict === undefined
                   ? { userApprovedContinuation: true }
                   : { verdict: resumedVerdict }),
+                expectedPauseRule: evaluatedPauseRule,
+                ...(evaluatedSummaryKey === undefined
+                  ? {}
+                  : { expectedSummaryKey: evaluatedSummaryKey }),
                 promptVerdictFallback: {
                   decision: "revise",
                   reason:
@@ -12476,6 +12838,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 ...(resumedVerdict === undefined
                   ? { userApprovedContinuation: true }
                   : { verdict: resumedVerdict }),
+                expectedPauseRule: evaluatedPauseRule,
+                ...(evaluatedSummaryKey === undefined
+                  ? {}
+                  : { expectedSummaryKey: evaluatedSummaryKey }),
                 promptVerdictFallback: {
                   decision: "pass",
                   reason: "User resumed Discussion Autopilot to finish remaining stages.",
@@ -12501,6 +12867,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             ...(resumedVerdict === undefined
               ? { userApprovedContinuation: true }
               : { verdict: resumedVerdict }),
+            expectedPauseRule: evaluatedPauseRule,
+            ...(evaluatedSummaryKey === undefined
+              ? {}
+              : { expectedSummaryKey: evaluatedSummaryKey }),
             promptVerdictFallback: {
               decision: isAdvance ? "pass" : "revise",
               reason: "User resumed Discussion Autopilot and approved continuing.",
@@ -12711,7 +13081,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       }),
     );
 
-    const currentTurnSummaryKey = yield* computeSummaryStepKey(steps, targetPublicTurn);
+    const currentTurnSummaryKey: string | null =
+      (yield* computeSummaryStepKey(steps, targetPublicTurn)) ?? null;
     const resumedTurnConfirmedForCurrentState =
       auth?.resumedFromTurn === targetPublicTurn &&
       (auth.resumedPauseRule === undefined || auth.resumedPauseRule === snapshotPauseRule) &&
@@ -12721,6 +13092,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       latestPublic.replies.length === 0 ||
       (turnWasStopped && targetPublicMessage.autopilotTurn !== undefined);
     let summary: DiscussionRoundSummary | undefined;
+    let generatedFreshSummary = false;
+    let evaluatedTurnSummaryKey: string | null = currentTurnSummaryKey;
     let decision: ReturnType<typeof decideAutopilot>;
     if (isEmptyOrStoppedTurn) {
       if (resumedTurnConfirmedForCurrentState) {
@@ -12769,7 +13142,6 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       }
       summary = summaryInvalidatedByRule ? undefined : latestPublic.summary;
       const isAlreadyPlanConvergeTurn = targetPublicMessage.autopilotTurn?.kind === "plan_converge";
-      let generatedFreshSummary = false;
       if (
         summary?.planVerdict === undefined &&
         (!isAlreadyPlanConvergeTurn || summaryInvalidatedByRule)
@@ -12787,6 +13159,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         if (generated.kind === "summary") {
           summary = generated.summary;
           generatedFreshSummary = true;
+          evaluatedTurnSummaryKey = generated.summaryKey;
         }
       }
 
@@ -12825,16 +13198,40 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     }
 
     if (decision._tag === "pause") {
-      yield* discussionUpdates.withLock(
+      const committedPlanPause = yield* discussionUpdates.withLock(
         runId,
-        pauseAutopilotIfActiveLocked(runId, autopilotId, {
-          reason: decision.reason,
-          pauseTriggered: decision.pauseTriggered,
-          pauseEvidence: decision.pauseEvidence,
-          pausedAtTurn: targetPublicTurn,
+        Effect.gen(function* () {
+          const latestSteps = yield* store.steps(runId);
+          const curAp = autopilotOf(latestSteps);
+          if (
+            curAp === null ||
+            curAp.autopilotId !== autopilotId ||
+            !isDiscussionAutopilotActive(curAp)
+          ) {
+            return "done" as const;
+          }
+          const liveSummaryKey =
+            (yield* computeSummaryStepKey(latestSteps, targetPublicTurn)) ?? null;
+          if (
+            (curAp.pauseRule ?? null) !== snapshotPauseRule ||
+            liveSummaryKey !== evaluatedTurnSummaryKey
+          ) {
+            return "recheck" as const;
+          }
+          yield* pauseAutopilotIfActiveLocked(runId, autopilotId, {
+            reason: decision.reason,
+            pauseTriggered: decision.pauseTriggered,
+            pauseEvidence: decision.pauseEvidence,
+            pausedAtTurn: targetPublicTurn,
+            pausedPauseRule: snapshotPauseRule,
+            pausedSummaryKey: evaluatedTurnSummaryKey,
+          });
+          return "done" as const;
         }),
       );
-      return { state: "done" as const };
+      return {
+        state: committedPlanPause === "recheck" ? ("pending" as const) : ("done" as const),
+      };
     }
 
     const now = yield* nowIsoTimestamp;
@@ -14092,6 +14489,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                   isGitCommitOid(preflight.initialBaseRef)
                 ? preflight.initialBaseRef
                 : undefined;
+          const resumedSeq = nextDiscussionAutopilotSeq(steps);
           const refreshedAuth: AutopilotAuthRecord = {
             runId,
             autopilotId: current.autopilotId,
@@ -14116,6 +14514,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             ...(pausedTurnMatchesLatest && latestPublicTurn !== undefined
               ? {
                   resumedFromTurn: latestPublicTurn,
+                  resumedSeq,
                   resumedPauseRule: nextPauseRule ?? null,
                   ...(existingAuth?.pausedSummaryKey === undefined
                     ? {}
@@ -14125,6 +14524,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             ...(pausedReviewMatchesActive && existingAuth?.pausedAtReviewId !== undefined
               ? {
                   resumedFromReviewId: existingAuth.pausedAtReviewId,
+                  resumedSeq,
                   resumedPauseRule: nextPauseRule ?? null,
                   ...(existingAuth?.pausedSummaryKey === undefined
                     ? {}
@@ -14137,7 +14537,6 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             createdAt: existingAuth?.createdAt ?? now,
             updatedAt: now,
           };
-          const resumedSeq = nextDiscussionAutopilotSeq(steps);
           const resumeReceipt: AutopilotResumeReceipt = {
             runId,
             autopilotId: current.autopilotId,
@@ -14380,6 +14779,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               pausedSummaryKey: _psk,
               resumedFromTurn: _rt,
               resumedFromReviewId: _rr,
+              resumedSeq: _rs,
               resumedPauseRule: _rpr,
               resumedSummaryKey: _rsk,
               ...restAuth
