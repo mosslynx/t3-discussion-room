@@ -879,6 +879,13 @@ it.effect(
           Orchestrator.REQUIRE_IDLE_AFTER_RUN_MISMATCH_MARKER,
         );
       }
+      expect(yield* threads.commandReceiptStatus!(CommandId.make(`${threadId}:create`))).toBe(
+        "accepted",
+      );
+      expect(yield* threads.commandReceiptStatus!(activeCommandId)).toBe("rejected");
+      expect(
+        yield* threads.commandReceiptStatus!(CommandId.make(`${threadId}:never-dispatched`)),
+      ).toBe("missing");
 
       // Mark run 1 completed and snooze the thread to verify auto-revise preserves snoozedUntil.
       const currentProjection = yield* orchestrator.getThreadProjection(threadId);

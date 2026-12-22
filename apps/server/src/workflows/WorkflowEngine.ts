@@ -3713,15 +3713,18 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     }
     if (hadTransientError) return { kind: "unknown" as const };
     if (pd.phase === "rejected") return { kind: "never_accepted" as const };
-    if (pd.commandId === undefined || tm.commandReceiptExists === undefined) {
+    if (pd.commandId === undefined || tm.commandReceiptStatus === undefined) {
       return { kind: "unknown" as const };
     }
+    // A persisted rejection is as final as no receipt; only "accepted" may still be projecting.
     const receipt = yield* Effect.result(
       tm
-        .commandReceiptExists(pd.commandId)
+        .commandReceiptStatus(pd.commandId)
         .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
     );
-    if (Result.isFailure(receipt) || receipt.success) return { kind: "unknown" as const };
+    if (Result.isFailure(receipt) || receipt.success === "accepted") {
+      return { kind: "unknown" as const };
+    }
     return { kind: "never_accepted" as const };
   });
   // Settles a dispatch whose send failed before acceptance: a stopped autopilot keeps it as
@@ -5293,11 +5296,11 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 // must project and be adopted rather than voided.
                 const earlierAttemptAccepted =
                   Option.isSome(threadManagement) &&
-                  threadManagement.value.commandReceiptExists !== undefined
-                    ? yield* threadManagement.value.commandReceiptExists(intent.commandId).pipe(
+                  threadManagement.value.commandReceiptStatus !== undefined
+                    ? (yield* threadManagement.value.commandReceiptStatus(intent.commandId).pipe(
                         Effect.provideService(SqlClient.SafeIntegers, false),
-                        Effect.orElseSucceed(() => true),
-                      )
+                        Effect.orElseSucceed(() => "accepted" as const),
+                      )) === "accepted"
                     : false;
                 if (earlierAttemptAccepted) return { state: "pending" as const };
                 const reopenBatch: Array<{ readonly name: string; readonly change: Schema.Json }> =
@@ -10815,13 +10818,21 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             }),
           ),
         );
-        if (Result.isSuccess(repairTarget)) {
-          activeTarget = repairTarget.success;
-          const repairResult = yield* Effect.result(agents.result(repairTarget.success));
-          if (Result.isSuccess(repairResult) && repairResult.success.ending === "completed") {
-            const repaired = parsePlanVerdictSummaryResult(repairResult.success.reply, by);
-            if (repaired !== null) parsed = repaired;
-          }
+        if (Result.isSuccess(repairTarget)) activeTarget = repairTarget.success;
+        const repairResult = Result.isSuccess(repairTarget)
+          ? yield* Effect.result(agents.result(repairTarget.success))
+          : undefined;
+        const repairCompleted =
+          repairResult !== undefined &&
+          Result.isSuccess(repairResult) &&
+          repairResult.success.ending === "completed";
+        // A repair that never ran to completion is a provider glitch, not a format verdict.
+        if (!repairCompleted && keepExisting) {
+          return yield* failAttempt("Plan verdict format repair did not complete.", true);
+        }
+        if (repairCompleted) {
+          const repaired = parsePlanVerdictSummaryResult(repairResult.success.reply, by);
+          if (repaired !== null) parsed = repaired;
         }
       }
       if (parsed === null) {
@@ -11050,13 +11061,22 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             }),
           ),
         );
-        if (Result.isSuccess(repairTarget)) {
-          activeTarget = repairTarget.success;
-          const repairResult = yield* Effect.result(agents.result(repairTarget.success));
-          if (Result.isSuccess(repairResult) && repairResult.success.ending === "completed") {
-            const repaired = parseStageReviewSummaryResult(repairResult.success.reply, by);
-            if (repaired !== null) parsed = repaired;
-          }
+        if (Result.isSuccess(repairTarget)) activeTarget = repairTarget.success;
+        const repairResult = Result.isSuccess(repairTarget)
+          ? yield* Effect.result(agents.result(repairTarget.success))
+          : undefined;
+        const repairCompleted =
+          repairResult !== undefined &&
+          Result.isSuccess(repairResult) &&
+          repairResult.success.ending === "completed";
+        // A repair that never ran to completion is a provider glitch, not a format verdict.
+        if (!repairCompleted && keepExisting) {
+          yield* failAttempt("Stage verdict format repair did not complete.");
+          return retry;
+        }
+        if (repairCompleted) {
+          const repaired = parseStageReviewSummaryResult(repairResult.success.reply, by);
+          if (repaired !== null) parsed = repaired;
         }
       }
       if (parsed === null) {

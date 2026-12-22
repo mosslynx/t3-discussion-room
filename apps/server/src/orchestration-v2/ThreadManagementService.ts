@@ -582,10 +582,13 @@ export interface ThreadManagementServiceShape {
   }) => Effect.Effect<boolean>;
   /** Receipt replays start no work; skip enablement checks with the same command id so settings cannot reject accepted retries. */
   readonly hasReceipt: (commandId: CommandId) => Effect.Effect<boolean>;
-  /** Like hasReceipt, but fails when receipts cannot be read, so an unknown answer never reads as "never accepted". */
-  readonly commandReceiptExists?: (
+  /** The persisted outcome of a command; fails when receipts cannot be read, so unknown never reads as "missing". */
+  readonly commandReceiptStatus?: (
     commandId: CommandId,
-  ) => Effect.Effect<boolean, CommandReceiptStore.CommandReceiptStoreV2Error>;
+  ) => Effect.Effect<
+    CommandReceiptStore.CommandReceiptV2["status"] | "missing",
+    CommandReceiptStore.CommandReceiptStoreV2Error
+  >;
   /**
    * Runs `effect` holding the thread's command lock, so no message, run start, or wake on that
    * thread commits meanwhile. Not reentrant: never dispatch to the same thread inside it.
@@ -2575,9 +2578,10 @@ const make = Effect.gen(function* () {
     assertProviderInstanceEnabled,
     isProviderInstanceEnabledForProject,
     hasReceipt,
-    commandReceiptExists: Effect.fn("ThreadManagementService.commandReceiptExists")(
+    commandReceiptStatus: Effect.fn("ThreadManagementService.commandReceiptStatus")(
       function* (commandId) {
-        return Option.isSome(yield* receipts.getByCommandId(commandId));
+        const receipt = yield* receipts.getByCommandId(commandId);
+        return Option.isSome(receipt) ? receipt.value.status : ("missing" as const);
       },
     ),
     withThreadCommandLock: Effect.fn("ThreadManagementService.withThreadCommandLock")(function* <

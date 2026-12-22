@@ -19779,7 +19779,7 @@ it.live(
         let mutateShellOnNextGetShellFor: ThreadId | null = null;
         let mutateShellSkipFirst = false;
         let runSeq = 0;
-        const acceptedCommands = new Set<string>();
+        const receiptStatuses = new Map<string, "accepted" | "rejected">();
         const barrierThreads: Array<ThreadId> = [];
         let failNextSend: Deferred.Deferred<void> | null = null;
         let sendGate: {
@@ -19992,7 +19992,7 @@ it.live(
                   yield* Deferred.succeed(gate.started, input.messageId);
                   yield* Deferred.await(gate.release);
                 }
-                acceptedCommands.add(input.commandId);
+                receiptStatuses.set(input.commandId, "accepted");
                 const shell = threads.get(input.threadId)!;
                 const workspace = shell.worktreePath === null ? "root" : "worktree";
                 const run = makeRun(input.threadId, input.messageId, workspace, input.outputSchema);
@@ -20038,8 +20038,8 @@ it.live(
                 return { run, delivery: "started" as const };
               }),
             ),
-          commandReceiptExists: (commandId: CommandId) =>
-            Effect.sync(() => acceptedCommands.has(commandId)),
+          commandReceiptStatus: (commandId: CommandId) =>
+            Effect.sync(() => receiptStatuses.get(commandId) ?? ("missing" as const)),
           withThreadCommandLock: <A, E, R>(threadId: ThreadId, effect: Effect.Effect<A, E, R>) =>
             Effect.suspend(() => {
               barrierThreads.push(threadId);
@@ -20106,7 +20106,7 @@ it.live(
                   yield* Deferred.succeed(gate.started, input.threadId);
                   yield* Deferred.await(gate.release);
                 }
-                acceptedCommands.add(input.commandId);
+                receiptStatuses.set(input.commandId, "accepted");
                 const workspace = input.workspaceStrategy.type;
                 const run = makeRun(
                   input.threadId,
@@ -21083,13 +21083,36 @@ it.live(
           expect(keptAfterFailure?.status).toBe("completed");
           expect(JSON.stringify(keptAfterFailure?.result)).toContain("Missing guard.");
           expect(yield* Queue.size(runStartedQueue)).toBe(0);
+          // R5 P1-2: a verdict-less reply whose format repair fails to run keeps the old summary too.
+          yield* finishAgent(r4Refresh2, "Reviewed under rule B without a structured verdict.");
+          const r4Repair = yield* Queue.take(starts);
+          expect(r4Repair.key).toContain("/repair/1");
+          yield* Deferred.succeed(turns.get(r4Repair.key)!, {
+            ending: "failed",
+            detail: "provider down during repair",
+            reply: "",
+          });
+          const r4Refresh3 = yield* Queue.take(starts);
+          expect(r4Refresh3.origin.step).toBe(discussionSummaryStep(1));
+          expect(r4Refresh3.prompt).toContain("R4 rule B");
+          const keptAfterRepairFailure = summaryStepOf((yield* workflows.get(runR4)).steps, 1);
+          expect(keptAfterRepairFailure?.status).toBe("completed");
+          expect(JSON.stringify(keptAfterRepairFailure?.result)).toContain("Missing guard.");
+          expect(
+            (yield* workflowStore.steps(runR4)).find(
+              (step) => step.name === discussionSummaryStep(1),
+            )?.result_json,
+          ).toContain('"evaluatedPauseRule":"R4 rule A"');
+          expect(resolveDiscussionAutopilot((yield* workflows.get(runR4)).steps)?.status).toBe(
+            "running",
+          );
 
           // 4b: the rule-B revise send blocks outside the discussion lock; stop must not wait on it.
           const r4GateStarted = yield* Deferred.make<MessageId>();
           const r4GateRelease = yield* Deferred.make<void>();
           sendGate = { started: r4GateStarted, release: r4GateRelease };
           yield* finishAgent(
-            r4Refresh2,
+            r4Refresh3,
             "Revise under rule B\n```stage-verdict\n" +
               JSON.stringify({
                 decision: "revise",
@@ -21185,12 +21208,20 @@ it.live(
             });
           const laggingCommand = CommandId.make("command:r4:lagging-accepted");
           const laggingMessage = MessageId.make("message:r4:lagging-accepted");
-          acceptedCommands.add(laggingCommand);
+          receiptStatuses.set(laggingCommand, "accepted");
           yield* writeR4Dispatch("r4-lagging", laggingMessage, laggingCommand);
           yield* writeR4Dispatch(
             "r4-never-sent",
             MessageId.make("message:r4:never-sent"),
             CommandId.make("command:r4:never-sent"),
+          );
+          // R5 P1-1: a persisted rejected receipt (crash before the local phase write) also resolves.
+          const rejectedCommand = CommandId.make("command:r4:rejected-receipt");
+          receiptStatuses.set(rejectedCommand, "rejected");
+          yield* writeR4Dispatch(
+            "r4-rejected-receipt",
+            MessageId.make("message:r4:rejected-receipt"),
+            rejectedCommand,
           );
           yield* reopenR4Cleanup;
           yield* workflows.updateDiscussion({
@@ -21198,7 +21229,7 @@ it.live(
             turn: 1,
             action: { _tag: "stopAutopilot" },
           });
-          // A concurrent recovery sweep may also be reconciling; wait for the unsent one to resolve.
+          // A concurrent recovery sweep may also be reconciling; wait for the unsent ones to resolve.
           const stopWithLagging = JSON.parse(
             (yield* pollKv(
               r4StopKey,
@@ -21208,7 +21239,10 @@ it.live(
                   (JSON.parse(raw).pendingDispatches ?? []) as ReadonlyArray<{
                     dispatchId: string;
                   }>
-                ).some((pd) => pd.dispatchId === "r4-never-sent"),
+                ).some(
+                  (pd) =>
+                    pd.dispatchId === "r4-never-sent" || pd.dispatchId === "r4-rejected-receipt",
+                ),
             ))!,
           );
           expect(stopWithLagging.cleanupPending).toBe(true);
@@ -21234,7 +21268,7 @@ it.live(
           //     recovery sweep finishes cleanup, then drops the orphaned marker.
           const laggingCommand2 = CommandId.make("command:r4:lagging-accepted-2");
           const laggingMessage2 = MessageId.make("message:r4:lagging-accepted-2");
-          acceptedCommands.add(laggingCommand2);
+          receiptStatuses.set(laggingCommand2, "accepted");
           yield* writeR4Dispatch("r4-lagging-2", laggingMessage2, laggingCommand2);
           yield* reopenR4Cleanup;
           yield* workflows.updateDiscussion({
@@ -21262,7 +21296,7 @@ it.live(
           const orphanStopKey = `${StepServices.DISCUSSION_AUTOPILOT_STOP_KEY_PREFIX}run:r4:deleted-root:ap:r4:orphan`;
           // Its accepted-but-unprojected dispatch keeps it cleaning until the receipt is withdrawn.
           const orphanCommand = CommandId.make("command:r4:orphan-accepted");
-          acceptedCommands.add(orphanCommand);
+          receiptStatuses.set(orphanCommand, "accepted");
           yield* kv
             .set(
               orphanStopKey,
@@ -21329,7 +21363,7 @@ it.live(
             workflows.updateDiscussion(startRootAction("r4-root-blocked"), callerAuth),
           );
           expect(blockedByOrphan.message).toContain("still finishing emergency stop cleanup");
-          acceptedCommands.delete(orphanCommand);
+          receiptStatuses.set(orphanCommand, "rejected");
           yield* pollKv(orphanStopKey, (raw) => raw === undefined);
           yield* workflows.updateDiscussion(startRootAction("r4-root-start"), callerAuth);
 
@@ -21414,8 +21448,33 @@ it.live(
           expect(resolveDiscussionAutopilot((yield* workflows.get(runR4Root)).steps)?.status).toBe(
             "running",
           );
+          // R5 P1-2: a verdict-less plan reply whose format repair fails to run keeps the old summary.
           yield* finishAgent(
             r4RootRefresh2,
+            "Plan looks fine under rule Y, no structured verdict.",
+          );
+          const r4RootRepair = yield* Queue.take(starts);
+          expect(r4RootRepair.key).toContain("/repair/1");
+          yield* Deferred.succeed(turns.get(r4RootRepair.key)!, {
+            ending: "failed",
+            detail: "provider down during repair",
+            reply: "",
+          });
+          const r4RootRefresh3 = yield* Queue.take(starts);
+          expect(r4RootRefresh3.origin.step).toBe(discussionSummaryStep(0));
+          const keptAfterPlanRepair = summaryStepOf((yield* workflows.get(runR4Root)).steps, 0);
+          expect(keptAfterPlanRepair?.status).toBe("completed");
+          expect(JSON.stringify(keptAfterPlanRepair?.result)).toContain("Root rule X evidence");
+          expect(
+            (yield* workflowStore.steps(runR4Root)).find(
+              (step) => step.name === discussionSummaryStep(0),
+            )?.result_json,
+          ).toContain('"evaluatedPauseRule":"R4 root rule X"');
+          expect(resolveDiscussionAutopilot((yield* workflows.get(runR4Root)).steps)?.status).toBe(
+            "running",
+          );
+          yield* finishAgent(
+            r4RootRefresh3,
             "Ready\n```plan-verdict\n" +
               JSON.stringify({ decision: "ready", reason: "Go.", openPoints: [] }) +
               "\n```",
