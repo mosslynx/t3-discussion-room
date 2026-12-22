@@ -122,6 +122,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   discussionStageReviewRerun: Schema.optionalKey(Schema.Boolean),
   /** Serves autonomous multi-stage Discussion Autopilot orchestration. */
   discussionAutopilot: Schema.optionalKey(Schema.Boolean),
+  /** Serves `continueThreadId` on `startAutopilot` to continue an existing linked implementation thread. */
+  discussionAutopilotContinue: Schema.optionalKey(Schema.Boolean),
   vcsBranchStatus: Schema.optionalKey(Schema.Boolean),
   /** Every protocol-2 server sends this; older mobile builds still read it. */
   inlineMessageContext: Schema.optionalKey(Schema.Boolean),

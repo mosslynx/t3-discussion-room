@@ -7081,6 +7081,46 @@ export function isDiscussionAutopilotOwningStageReviewBanner(
   );
 }
 
+export function resolveDiscussionAutopilotContinueTargets(input: {
+  readonly supportsContinue: boolean;
+  readonly isDraftMode?: boolean | undefined;
+  readonly isEditingLiveRule?: boolean | undefined;
+  readonly continueCandidates: ReadonlyArray<DiscussionLinkableImplementation>;
+  readonly defaultContinueTarget: DiscussionLinkableImplementation | null;
+  readonly preferredThreadIds?: ReadonlyArray<ThreadId | undefined> | undefined;
+}): {
+  readonly continueCandidates: ReadonlyArray<DiscussionLinkableImplementation>;
+  readonly initialTargetMode: DiscussionImplementationMode;
+  readonly initialContinueThreadId: ThreadId | null;
+} {
+  if (
+    !input.supportsContinue ||
+    input.isDraftMode === true ||
+    input.continueCandidates.length === 0
+  ) {
+    return {
+      continueCandidates: [],
+      initialTargetMode: "new",
+      initialContinueThreadId: null,
+    };
+  }
+  const preferredId =
+    input.preferredThreadIds?.find(
+      (candidateId): candidateId is ThreadId =>
+        candidateId !== undefined &&
+        input.continueCandidates.some((item) => item.link.threadId === candidateId),
+    ) ??
+    input.defaultContinueTarget?.link.threadId ??
+    input.continueCandidates.at(-1)?.link.threadId ??
+    null;
+  return {
+    continueCandidates: input.continueCandidates,
+    initialTargetMode:
+      input.isEditingLiveRule === true || preferredId === null ? "new" : "continue",
+    initialContinueThreadId: preferredId,
+  };
+}
+
 export function reconcileDraftAutopilotOnMemberRemoved<
   T extends { readonly implementer: DiscussionAutopilotImplementerConfig },
 >(config: T | null, removedIndices: ReadonlyArray<number>, remainingCount: number): T | null {

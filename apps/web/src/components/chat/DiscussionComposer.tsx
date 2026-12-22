@@ -3039,6 +3039,7 @@ export function DiscussionComposer({
           runId={run ? run.runId : null}
           discussionInput={input ?? null}
           steps={data?.steps ?? []}
+          threadsById={run ? implementationThreadsById : undefined}
           members={members}
           activeMemberIndices={activeMemberIndices}
           selections={selections}

@@ -15629,6 +15629,12 @@ it.live(
           readonly run: OrchestrationV2Run;
           readonly messageId: MessageId;
           readonly kind: "launch" | "send";
+          readonly requireIdleAfterRun?: {
+            readonly afterRunId: RunId;
+            readonly allowTerminalNonCompletedAnchor?: boolean | undefined;
+            readonly expectedRuntimeMode: string;
+            readonly expectedWorktreePath: string | null;
+          };
         }>();
         const interruptEventsQueue = yield* Queue.unbounded<{
           readonly threadId: ThreadId;
@@ -18354,6 +18360,12 @@ it.live(
           readonly run: OrchestrationV2Run;
           readonly messageId: MessageId;
           readonly kind: "launch" | "send";
+          readonly requireIdleAfterRun?: {
+            readonly afterRunId: RunId;
+            readonly allowTerminalNonCompletedAnchor?: boolean | undefined;
+            readonly expectedRuntimeMode: string;
+            readonly expectedWorktreePath: string | null;
+          };
         }>();
         const interruptEventsQueue = yield* Queue.unbounded<{
           readonly threadId: ThreadId;
@@ -19768,6 +19780,12 @@ it.live(
           readonly run: OrchestrationV2Run;
           readonly messageId: MessageId;
           readonly kind: "launch" | "send";
+          readonly requireIdleAfterRun?: {
+            readonly afterRunId: RunId;
+            readonly allowTerminalNonCompletedAnchor?: boolean | undefined;
+            readonly expectedRuntimeMode: string;
+            readonly expectedWorktreePath: string | null;
+          };
         }>();
         const interruptEventsQueue = yield* Queue.unbounded<{
           readonly threadId: ThreadId;
@@ -19995,6 +20013,12 @@ it.live(
             readonly messageId: MessageId;
             readonly text: string;
             readonly outputSchema?: Readonly<Record<string, unknown>>;
+            readonly requireIdleAfterRun?: {
+              readonly afterRunId: RunId;
+              readonly allowTerminalNonCompletedAnchor?: boolean | undefined;
+              readonly expectedRuntimeMode: string;
+              readonly expectedWorktreePath: string | null;
+            };
           }) =>
             Effect.uninterruptible(
               Effect.gen(function* () {
@@ -20027,6 +20051,29 @@ it.live(
                     reason:
                       "Thread is no longer idle at the expected run for automatic stage revision.",
                   });
+                }
+                if (input.requireIdleAfterRun !== undefined) {
+                  const guard = input.requireIdleAfterRun;
+                  const anchor = (runsByThread.get(input.threadId) ?? []).find(
+                    (candidate) => candidate.id === guard.afterRunId,
+                  );
+                  const anchorSettledForGuard =
+                    anchor !== undefined &&
+                    (anchor.status === "completed" ||
+                      (guard.allowTerminalNonCompletedAnchor === true &&
+                        (anchor.status === "failed" ||
+                          anchor.status === "interrupted" ||
+                          anchor.status === "cancelled")));
+                  if (!anchorSettledForGuard) {
+                    receiptStatuses.set(input.commandId, "rejected");
+                    return yield* new OrchestratorRequireIdleMismatchError({
+                      commandId: input.commandId,
+                      commandType: "message.dispatch",
+                      threadId: input.threadId,
+                      reason:
+                        "Thread is no longer idle at the expected run for automatic stage revision.",
+                    });
+                  }
                 }
                 const gate = sendGate;
                 if (gate !== null) {
@@ -20076,6 +20123,9 @@ it.live(
                   run,
                   messageId: input.messageId,
                   kind: "send",
+                  ...(input.requireIdleAfterRun === undefined
+                    ? {}
+                    : { requireIdleAfterRun: input.requireIdleAfterRun }),
                 });
                 return { run, delivery: "started" as const };
               }),
@@ -21939,6 +21989,327 @@ it.live(
           for (const item of epochReviewers) yield* finishAgent(item, "Epoch collect review ok");
           yield* workflows.updateDiscussion({
             runId: runCollectEpoch,
+            turn: 1,
+            action: { _tag: "stopAutopilot" },
+          });
+
+          // 4l) Starting Autopilot with continueThreadId reuses an existing linked worktree thread
+          //     (including an interrupted latest run), pins initialBaseRef to its merge-base,
+          //     normalizes workspace/runtimeMode from the shell, and rejects unlinked targets.
+          yield* Queue.clear(starts);
+          yield* Queue.clear(runStartedQueue);
+          const { runId: runContinueAp } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: baseSha,
+              question: "Continue Autopilot directly on an existing linked worktree thread",
+              mode: "chat",
+              participants: [...twoMembers],
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+            },
+            { idempotencyKey: "r3-continue-existing-worktree" },
+          );
+          for (const item of yield* takeSorted(2))
+            yield* finishAgent(item, "Existing worktree plan ready");
+          yield* workflows.waitFor(runContinueAp, (row) => row.detail === "message-1");
+
+          const existingContinueThreadId = ThreadId.make("thread:r3:existing-worktree");
+          const existingInterruptedRunId = RunId.make(`run:r3:interrupted:${++runSeq}`);
+          const existingInterruptedOrdinal = runSeq;
+          const existingInterruptedRun = {
+            id: existingInterruptedRunId,
+            threadId: existingContinueThreadId,
+            ordinal: existingInterruptedOrdinal,
+            providerInstanceId: PROVIDER_A,
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            providerThreadId: ProviderThreadId.make(`pt:${existingInterruptedRunId}`),
+            userMessageId: MessageId.make(`msg:r3:interrupted:${existingInterruptedOrdinal}`),
+            rootNodeId: NodeId.make(`node:${existingInterruptedRunId}`),
+            activeAttemptId: null,
+            status: "interrupted",
+            queuePosition: null,
+            requestedAt: NOW,
+            startedAt: NOW,
+            completedAt: NOW,
+            checkpointId: null,
+            contextHandoffId: null,
+            boundWorktreePath: implDir,
+            boundWorkspaceRoot: repoDir,
+          } as unknown as OrchestrationV2Run;
+          threads.set(existingContinueThreadId, {
+            ...makeThreadShell({
+              id: existingContinueThreadId,
+              projectId: PROJ_A,
+              branch: "feat/existing-worktree",
+              worktreePath: implDir,
+            }),
+            runtimeMode: "auto-accept-edits",
+            activeRunId: null,
+            latestRunId: existingInterruptedRunId,
+          });
+          runsByThread.set(existingContinueThreadId, [existingInterruptedRun]);
+
+          // Unlinked thread MUST be rejected before linking.
+          const unlinkedErr = yield* Effect.flip(
+            workflows.updateDiscussion(
+              {
+                runId: runContinueAp,
+                turn: 0,
+                action: {
+                  _tag: "startAutopilot",
+                  idempotencyKey: "r3-continue-unlinked-reject",
+                  implementer: {
+                    continueThreadId: existingContinueThreadId,
+                    workspace: "worktree",
+                    runtimeMode: "auto-accept-edits",
+                    inheritMemberMemory: false,
+                    followUps: 0,
+                  },
+                },
+              },
+              callerAuth,
+            ),
+          );
+          expect(unlinkedErr.message).toContain("linked to this discussion");
+
+          // Linked thread with no run history MUST be rejected so continuation is always guarded.
+          const emptyRunThreadId = ThreadId.make("thread:r3:no-runs-yet");
+          threads.set(emptyRunThreadId, {
+            ...makeThreadShell({
+              id: emptyRunThreadId,
+              projectId: PROJ_A,
+              branch: "feat/no-runs",
+              worktreePath: implDir,
+            }),
+            runtimeMode: "auto-accept-edits",
+            activeRunId: null,
+            latestRunId: null,
+          });
+          runsByThread.set(emptyRunThreadId, []);
+          yield* workflows.updateDiscussion(
+            {
+              runId: runContinueAp,
+              turn: 0,
+              action: {
+                _tag: "linkImplementation",
+                threadId: emptyRunThreadId,
+                turn: 0,
+                label: "Alpha",
+                member: 0,
+              },
+            },
+            callerAuth,
+          );
+          const noRunsErr = yield* Effect.flip(
+            workflows.updateDiscussion(
+              {
+                runId: runContinueAp,
+                turn: 0,
+                action: {
+                  _tag: "startAutopilot",
+                  idempotencyKey: "r3-continue-no-runs-reject",
+                  implementer: {
+                    continueThreadId: emptyRunThreadId,
+                    workspace: "worktree",
+                    runtimeMode: "auto-accept-edits",
+                    inheritMemberMemory: false,
+                    followUps: 0,
+                  },
+                },
+              },
+              callerAuth,
+            ),
+          );
+          expect(noRunsErr.message).toContain("no run history");
+
+          // Linked settled thread MUST be rejected upfront in preflight.
+          const settledThreadId = ThreadId.make("thread:r3:settled-thread");
+          const settledRunId = RunId.make(`run:r3:settled:${++runSeq}`);
+          threads.set(settledThreadId, {
+            ...makeThreadShell({
+              id: settledThreadId,
+              projectId: PROJ_A,
+              branch: "feat/settled",
+              worktreePath: implDir,
+            }),
+            runtimeMode: "auto-accept-edits",
+            settledOverride: "settled",
+            activeRunId: null,
+            latestRunId: settledRunId,
+          });
+          yield* workflows.updateDiscussion(
+            {
+              runId: runContinueAp,
+              turn: 0,
+              action: {
+                _tag: "linkImplementation",
+                threadId: settledThreadId,
+                turn: 0,
+                label: "Alpha",
+                member: 0,
+              },
+            },
+            callerAuth,
+          );
+          const settledErr = yield* Effect.flip(
+            workflows.updateDiscussion(
+              {
+                runId: runContinueAp,
+                turn: 0,
+                action: {
+                  _tag: "startAutopilot",
+                  idempotencyKey: "r3-continue-settled-reject",
+                  implementer: {
+                    continueThreadId: settledThreadId,
+                    workspace: "worktree",
+                    runtimeMode: "auto-accept-edits",
+                    inheritMemberMemory: false,
+                    followUps: 0,
+                  },
+                },
+              },
+              callerAuth,
+            ),
+          );
+          expect(settledErr.message).toContain("settled");
+
+          // Linked worktree with no common merge-base (orphan history) MUST fail closed instead
+          // of silently pinning project HEAD as initialBaseRef.
+          const orphanWtDir = NodePath.join(root, "wt-r3-orphan");
+          yield* runGit(repoDir, ["worktree", "add", "--orphan", "-b", "feat/orphan", orphanWtDir]);
+          yield* fs.writeFileString(
+            NodePath.join(orphanWtDir, "orphan.ts"),
+            "export const x = 1;\n",
+          );
+          yield* runGit(orphanWtDir, ["add", "."]);
+          yield* runGit(orphanWtDir, ["commit", "-m", "orphan commit"]);
+          const orphanThreadId = ThreadId.make("thread:r3:orphan-worktree");
+          const orphanRunId = RunId.make(`run:r3:orphan:${++runSeq}`);
+          threads.set(orphanThreadId, {
+            ...makeThreadShell({
+              id: orphanThreadId,
+              projectId: PROJ_A,
+              branch: "feat/orphan",
+              worktreePath: orphanWtDir,
+            }),
+            runtimeMode: "auto-accept-edits",
+            activeRunId: null,
+            latestRunId: orphanRunId,
+          });
+          yield* workflows.updateDiscussion(
+            {
+              runId: runContinueAp,
+              turn: 0,
+              action: {
+                _tag: "linkImplementation",
+                threadId: orphanThreadId,
+                turn: 0,
+                label: "Alpha",
+                member: 0,
+              },
+            },
+            callerAuth,
+          );
+          const orphanMergeBaseErr = yield* Effect.flip(
+            workflows.updateDiscussion(
+              {
+                runId: runContinueAp,
+                turn: 0,
+                action: {
+                  _tag: "startAutopilot",
+                  idempotencyKey: "r3-continue-orphan-reject",
+                  implementer: {
+                    continueThreadId: orphanThreadId,
+                    workspace: "worktree",
+                    runtimeMode: "auto-accept-edits",
+                    inheritMemberMemory: false,
+                    followUps: 0,
+                  },
+                },
+              },
+              callerAuth,
+            ),
+          );
+          expect(orphanMergeBaseErr.message).toContain("merge-base");
+
+          // Link the existing worktree thread, then start Autopilot with deliberately mismatched
+          // client workspace/runtimeMode to verify server-side authoritative normalization.
+          yield* workflows.updateDiscussion(
+            {
+              runId: runContinueAp,
+              turn: 0,
+              action: {
+                _tag: "linkImplementation",
+                threadId: existingContinueThreadId,
+                turn: 0,
+                label: "Alpha",
+                member: 0,
+              },
+            },
+            callerAuth,
+          );
+          yield* workflows.updateDiscussion(
+            {
+              runId: runContinueAp,
+              turn: 0,
+              action: {
+                _tag: "startAutopilot",
+                idempotencyKey: "r3-continue-existing-start",
+                implementer: {
+                  continueThreadId: existingContinueThreadId,
+                  workspace: "root",
+                  runtimeMode: "full-access",
+                  inheritMemberMemory: true,
+                  followUps: 0,
+                },
+              },
+            },
+            callerAuth,
+          );
+          const startedContinueAp = resolveDiscussionAutopilot(
+            (yield* workflows.get(runContinueAp)).steps,
+          );
+          expect(startedContinueAp?.activeThreadId).toBe(existingContinueThreadId);
+          expect(startedContinueAp?.initialBaseRef).toBe(baseSha);
+          expect(startedContinueAp?.implementer.continueThreadId).toBe(existingContinueThreadId);
+          expect(startedContinueAp?.implementer.workspace).toBe("worktree");
+          expect(startedContinueAp?.implementer.runtimeMode).toBe("auto-accept-edits");
+          expect(startedContinueAp?.implementer.inheritMemberMemory).toBe(false);
+
+          const continuePlanSum = yield* Queue.take(starts);
+          yield* finishAgent(
+            continuePlanSum,
+            "Ready\n```plan-verdict\n" +
+              JSON.stringify({
+                decision: "ready",
+                reason: "Continue on existing branch.",
+                openPoints: [],
+              }) +
+              "\n```",
+          );
+          const continuedDispatch = yield* Queue.take(runStartedQueue);
+          expect(continuedDispatch.kind).toBe("send");
+          expect(continuedDispatch.threadId).toBe(existingContinueThreadId);
+          expect(continuedDispatch.requireIdleAfterRun?.afterRunId).toBe(existingInterruptedRunId);
+          expect(continuedDispatch.requireIdleAfterRun?.allowTerminalNonCompletedAnchor).toBe(true);
+          expect(continuedDispatch.requireIdleAfterRun?.expectedRuntimeMode).toBe(
+            "auto-accept-edits",
+          );
+          expect(continuedDispatch.requireIdleAfterRun?.expectedWorktreePath).toBe(implDir);
+          yield* completeRun(continuedDispatch.threadId, continuedDispatch.run.id, {
+            stage: "Stage 2",
+            status: "ready_for_review",
+            completed: ["Continued directly on existing worktree"],
+            verification: ["Tests green"],
+            goalCompleted: false,
+            remainingStages: ["Stage 3"],
+          });
+          const continueReviewers = yield* takeSorted(2);
+          expect(continueReviewers).toHaveLength(2);
+          for (const item of continueReviewers) yield* finishAgent(item, "Continue review ok");
+          yield* workflows.updateDiscussion({
+            runId: runContinueAp,
             turn: 1,
             action: { _tag: "stopAutopilot" },
           });

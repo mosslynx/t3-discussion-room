@@ -71,6 +71,7 @@ import {
   isDiscussionFollowUpPreset,
   parseDiscussionFollowUpsInput,
   resolveContinueDiscussionFollowUps,
+  resolveDiscussionAutopilotContinueTargets,
   sanitizeDiscussionFollowUpsInput,
   discussionMentionedSkills,
   discussionMentions,
@@ -2674,6 +2675,83 @@ describe("client-runtime discussion logic", () => {
     expect(
       formatDiscussionAutopilotPauseReason("命中自定义规则：涉及数据库迁移", zhAutopilotResolve),
     ).toBe("命中自定义规则：涉及数据库迁移");
+
+    const sampleCandidate = {
+      link: {
+        threadId: ThreadId.make("thread:impl:existing-wt"),
+        turn: 1,
+        label: "Antigravity",
+        member: 1,
+        linkedAt: "2026-12-22T00:00:00.000Z",
+      },
+      thread: {
+        id: ThreadId.make("thread:impl:existing-wt"),
+        title: "Stage 2 polish",
+        branch: "t3/rev2-artifact-effects-polish",
+        worktreePath: "/tmp/wt",
+        deletedAt: null,
+        archivedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        runtime: null,
+      },
+      status: "ready" as const,
+      isLive: false,
+      isSettled: false,
+      canContinue: true,
+      canReview: true,
+      isRunning: false,
+      needsApproval: false,
+    };
+    // Old server without discussionAutopilotContinue capability hides continue mode and defaults to "new".
+    expect(
+      resolveDiscussionAutopilotContinueTargets({
+        supportsContinue: false,
+        continueCandidates: [sampleCandidate],
+        defaultContinueTarget: sampleCandidate,
+        preferredThreadIds: [sampleCandidate.link.threadId],
+      }),
+    ).toEqual({
+      continueCandidates: [],
+      initialTargetMode: "new",
+      initialContinueThreadId: null,
+    });
+    expect(
+      resolveDiscussionAutopilotContinueTargets({
+        supportsContinue: true,
+        continueCandidates: [sampleCandidate],
+        defaultContinueTarget: sampleCandidate,
+        preferredThreadIds: [sampleCandidate.link.threadId],
+      }),
+    ).toEqual({
+      continueCandidates: [sampleCandidate],
+      initialTargetMode: "continue",
+      initialContinueThreadId: sampleCandidate.link.threadId,
+    });
+    expect(
+      resolveDiscussionAutopilotContinueTargets({
+        supportsContinue: true,
+        isDraftMode: true,
+        continueCandidates: [sampleCandidate],
+        defaultContinueTarget: sampleCandidate,
+      }),
+    ).toEqual({
+      continueCandidates: [],
+      initialTargetMode: "new",
+      initialContinueThreadId: null,
+    });
+    expect(
+      resolveDiscussionAutopilotContinueTargets({
+        supportsContinue: true,
+        isEditingLiveRule: true,
+        continueCandidates: [sampleCandidate],
+        defaultContinueTarget: sampleCandidate,
+      }),
+    ).toEqual({
+      continueCandidates: [sampleCandidate],
+      initialTargetMode: "new",
+      initialContinueThreadId: sampleCandidate.link.threadId,
+    });
 
     expect(
       deriveDiscussionAutopilotDisplay({

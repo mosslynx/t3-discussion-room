@@ -6,6 +6,7 @@ import {
   deriveDiscussionAutopilotDisplay,
   deriveDiscussionStageReviewDisplay,
   isDiscussionAutopilotOwningStageReviewBanner,
+  resolveDiscussionAutopilotContinueTargets,
   resolveDiscussionAutopilotWithSeq,
   stageReviewNeedsOverride,
   stageReviewAcceptance,
@@ -1501,6 +1502,9 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     serverConfig?.environment.capabilities.discussionStageReviewRerun === true;
   const supportsDiscussionAutopilot =
     serverConfig?.environment.capabilities.discussionAutopilot === true;
+  const supportsDiscussionAutopilotContinue =
+    supportsDiscussionAutopilot &&
+    serverConfig?.environment.capabilities.discussionAutopilotContinue === true;
   const autopilotState =
     supportsDiscussionAutopilot && data ? resolveDiscussionAutopilotWithSeq(data.steps) : null;
   const autopilotRecord = autopilotState?.record ?? null;
@@ -1534,12 +1538,30 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const canConfigureAutopilot = Boolean(
     canMutateAutopilot && audience === null && project !== null,
   );
+  const autopilotEffectiveTargetMode =
+    supportsDiscussionAutopilotContinue && autopilotDraft !== null
+      ? autopilotDraft.targetMode
+      : "new";
+  const autopilotContinueCandidate =
+    autopilotDraft !== null &&
+    autopilotEffectiveTargetMode === "continue" &&
+    autopilotDraft.continueThreadId !== null
+      ? (resolvedImplementations.continueCandidates.find(
+          (item) => item.link.threadId === autopilotDraft.continueThreadId,
+        ) ?? null)
+      : null;
+  const autopilotContinueShell =
+    autopilotContinueCandidate !== null
+      ? (implThreadsById.get(autopilotContinueCandidate.link.threadId) ?? null)
+      : null;
   const autopilotSelectedModel =
     autopilotDraft !== null
-      ? (autopilotDraft.customModelSelection ??
-        (autopilotDraft.selectedMemberIndex !== null
-          ? (selections[autopilotDraft.selectedMemberIndex] ?? null)
-          : null))
+      ? autopilotEffectiveTargetMode === "continue"
+        ? (autopilotContinueShell?.modelSelection ?? null)
+        : (autopilotDraft.customModelSelection ??
+          (autopilotDraft.selectedMemberIndex !== null
+            ? (selections[autopilotDraft.selectedMemberIndex] ?? null)
+            : null))
       : null;
   const autopilotRuntimeLimits = useEnvironmentQuery(
     autopilotSheetOpen && autopilotSelectedModel && project?.workspaceRoot
@@ -1558,7 +1580,10 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
           ? { status: "error", error: autopilotRuntimeLimits.error }
           : { status: "ready", limits: autopilotRuntimeLimits.data?.limits };
   const autopilotRuntimeModeState = resolveDiscussionRuntimeModeState({
-    requestedMode: autopilotDraft?.runtimeMode ?? effectiveRuntimeMode,
+    requestedMode:
+      autopilotEffectiveTargetMode === "continue" && autopilotContinueShell !== null
+        ? autopilotContinueShell.runtimeMode
+        : (autopilotDraft?.runtimeMode ?? effectiveRuntimeMode),
     selections: autopilotSelectedModel ? [autopilotSelectedModel] : [],
     serverConfig,
     providerLimitsState: autopilotProviderLimitsState,
@@ -2773,8 +2798,22 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         : prev?.modelSelection && prev.member === undefined
           ? null
           : (activeMembers[0] ?? null);
+    const isEditingLiveRule =
+      autopilotRecord !== null &&
+      (autopilotRecord.status === "running" ||
+        autopilotRecord.status === "waiting_on_user" ||
+        autopilotRecord.status === "paused");
+    const continueTargets = resolveDiscussionAutopilotContinueTargets({
+      supportsContinue: supportsDiscussionAutopilotContinue,
+      isEditingLiveRule,
+      continueCandidates: resolvedImplementations.continueCandidates,
+      defaultContinueTarget: resolvedImplementations.defaultContinueTarget,
+      preferredThreadIds: [prev?.continueThreadId, autopilotRecord?.activeThreadId],
+    });
     setAutopilotDraft({
       idempotencyKey: uuidv4(),
+      targetMode: continueTargets.initialTargetMode,
+      continueThreadId: continueTargets.initialContinueThreadId,
       selectedMemberIndex: initialMemberIndex,
       customModelSelection: initialMemberIndex === null ? (prev?.modelSelection ?? null) : null,
       workspace: prev?.workspace ?? "worktree",
@@ -2848,6 +2887,49 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
 
   const handleSubmitStartAutopilot = async () => {
     if (!autopilotDraft || !run || autopilotSubmitting || !canMutateAutopilot) return;
+    if (supportsDiscussionAutopilotContinue && autopilotEffectiveTargetMode === "continue") {
+      if (!autopilotContinueCandidate || !autopilotContinueShell) {
+        setAutopilotError(
+          gt`Selected thread is no longer active. Pick another target or switch to New thread.`,
+        );
+        return;
+      }
+      if (autopilotRuntimeModeState.denialReason !== null) {
+        setAutopilotError(autopilotRuntimeModeState.denialReason);
+        return;
+      }
+      const continueWorkspace: "worktree" | "root" =
+        autopilotContinueShell.worktreePath === null ? "root" : "worktree";
+      setAutopilotSubmitting(true);
+      setAutopilotError(null);
+      const result = await startDiscussionAutopilot({
+        environmentId,
+        runId: run.runId,
+        idempotencyKey: autopilotDraft.idempotencyKey,
+        implementer: {
+          continueThreadId: autopilotContinueCandidate.link.threadId,
+          ...(autopilotContinueCandidate.link.member !== undefined
+            ? { member: autopilotContinueCandidate.link.member }
+            : {}),
+          modelSelection: autopilotContinueShell.modelSelection,
+          workspace: continueWorkspace,
+          runtimeMode: autopilotContinueShell.runtimeMode,
+          inheritMemberMemory: false,
+          followUps: autopilotDraft.followUps,
+        },
+        pauseRule: autopilotDraft.pauseRule,
+        resolve: m,
+      });
+      setAutopilotSubmitting(false);
+      if (!result.ok) {
+        if (!result.interrupted && result.error) setAutopilotError(result.error);
+        return;
+      }
+      setAutopilotSheetOpen(false);
+      setAutopilotDraft(null);
+      detail.refresh();
+      return;
+    }
     const modelSelection =
       autopilotDraft.customModelSelection ??
       (autopilotDraft.selectedMemberIndex !== null
@@ -5120,6 +5202,28 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
               <DiscussionAutopilotSheet
                 draft={autopilotDraft}
                 autopilotRecord={autopilotRecord}
+                supportsContinue={supportsDiscussionAutopilotContinue}
+                existingThreadBranch={
+                  autopilotRecord?.activeThreadId
+                    ? (implThreadsById.get(autopilotRecord.activeThreadId)?.branch ?? null)
+                    : null
+                }
+                continueCandidates={
+                  supportsDiscussionAutopilotContinue
+                    ? resolvedImplementations.continueCandidates
+                    : []
+                }
+                selectedContinueDetails={
+                  autopilotContinueShell
+                    ? {
+                        modelSelection: autopilotContinueShell.modelSelection,
+                        runtimeMode: autopilotContinueShell.runtimeMode,
+                        workspace:
+                          autopilotContinueShell.worktreePath === null ? "root" : "worktree",
+                        branch: autopilotContinueShell.branch,
+                      }
+                    : null
+                }
                 members={members}
                 activeMembers={activeMembers}
                 selections={selections}

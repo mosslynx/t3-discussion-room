@@ -3077,6 +3077,9 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
                   ...(autoContinueGuard.implementationRunId === undefined
                     ? {}
                     : { implementationRunId: autoContinueGuard.implementationRunId }),
+                  ...(autoContinueGuard.allowTerminalNonCompletedAnchor === true
+                    ? { allowTerminalNonCompletedAnchor: true }
+                    : {}),
                   expectedProjectId: autoContinueGuard.expectedProjectId,
                   expectedRuntimeMode: autoContinueGuard.expectedRuntimeMode,
                   expectedInteractionMode: autoContinueGuard.expectedInteractionMode,

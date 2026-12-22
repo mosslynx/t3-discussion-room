@@ -206,6 +206,7 @@ export const DiscussionAutopilotPhase = Schema.Literals(["discussing", "implemen
 export type DiscussionAutopilotPhase = typeof DiscussionAutopilotPhase.Type;
 
 export const DiscussionAutopilotImplementerConfig = Schema.Struct({
+  continueThreadId: Schema.optionalKey(ThreadId),
   member: Schema.optionalKey(NonNegativeInt),
   modelSelection: Schema.optionalKey(ModelSelection),
   workspace: Schema.Literals(["worktree", "root"]),

@@ -361,6 +361,8 @@ const AutopilotAuthRecord = Schema.Struct({
   project: Schema.String,
   workspaceRoot: Schema.String,
   workspace: Schema.Literals(["worktree", "root"]),
+  expectedWorktreePath: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  expectedInteractionMode: Schema.optionalKey(ProviderInteractionMode),
   implementer: DiscussionAutopilotImplementerConfig,
   resolvedModelSelection: ModelSelection,
   resolvedMember: Schema.optionalKey(Schema.Number),
@@ -539,6 +541,7 @@ const decodeAutopilotResumeReceipt = Schema.decodeUnknownOption(
 );
 const encodeAutopilotResumeReceipt = Schema.encodeSync(Schema.toCodecJson(AutopilotResumeReceipt));
 const encodeAutopilotRecord = Schema.encodeSync(Schema.toCodecJson(DiscussionAutopilotRecord));
+const decodeAutopilotRecord = Schema.decodeUnknownOption(DiscussionAutopilotRecord);
 const decodeRoundSummary = Schema.decodeUnknownOption(DiscussionRoundSummary);
 const decodeDiscussionImplLaunchBaseline = Schema.decodeUnknownOption(
   Schema.fromJsonString(DiscussionImplLaunchBaseline),
@@ -10938,30 +10941,6 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           problem: "Discussion has no active members available for Autopilot.",
         });
       }
-      let resolvedModelSelection: ModelSelection | undefined = params.implementer.modelSelection;
-      let resolvedMember: number | undefined = params.implementer.member;
-      let resolvedLabel: string | undefined;
-      if (resolvedMember !== undefined) {
-        const participant = roster.participants[resolvedMember];
-        if (participant === undefined) {
-          return yield* new WorkflowInputError({
-            problem: "Choose an implementer member belonging to this discussion.",
-          });
-        }
-        resolvedLabel = participant.name;
-        if (resolvedModelSelection === undefined) {
-          resolvedModelSelection = {
-            instanceId: participant.instanceId,
-            model: participant.model,
-            ...(participant.options === undefined ? {} : { options: participant.options }),
-          };
-        }
-      }
-      if (resolvedModelSelection === undefined) {
-        return yield* new WorkflowInputError({
-          problem: "Choose an implementer member or model for Discussion Autopilot.",
-        });
-      }
       const resolvedProject = yield* resolveDiscussionProjectWorkspace(
         params.discussion.project,
       ).pipe(
@@ -10996,15 +10975,128 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           });
         }
       }
+
+      let resolvedContinueThreadId: ThreadId | undefined;
+      let resolvedWorkspace: "worktree" | "root" = params.implementer.workspace;
+      let expectedWorktreePath: string | null | undefined =
+        params.implementer.workspace === "root" ? null : undefined;
+      let resolvedRuntimeMode: RuntimeMode = params.implementer.runtimeMode;
+      let resolvedInteractionMode: ProviderInteractionMode = "default";
+      let resolvedModelSelection: ModelSelection | undefined = params.implementer.modelSelection;
+      let resolvedMember: number | undefined = params.implementer.member;
+      let resolvedLabel: string | undefined;
+
+      if (params.implementer.continueThreadId !== undefined) {
+        if (Option.isNone(threadManagement)) {
+          return yield* new WorkflowInputError({
+            problem: "Thread management service is unavailable.",
+          });
+        }
+        const continueThreadId = params.implementer.continueThreadId;
+        const linkedImpls = resolveDiscussionImplementations(
+          params.steps
+            .filter((step) => step.name.startsWith("impl-"))
+            .map(({ name, status, result_json }) => ({
+              name,
+              status,
+              result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
+            })),
+        );
+        const linkedImpl = linkedImpls.findLast((item) => item.threadId === continueThreadId);
+        if (linkedImpl === undefined) {
+          return yield* new WorkflowInputError({
+            problem: "Choose an implementation thread linked to this discussion.",
+          });
+        }
+        const continueShellResult = yield* Effect.result(
+          threadManagement.value
+            .getThreadShell(continueThreadId)
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+        );
+        if (Result.isFailure(continueShellResult) || continueShellResult.success === null) {
+          return yield* new WorkflowInputError({
+            problem: "Could not verify the target implementation thread for Discussion Autopilot.",
+          });
+        }
+        const continueShell = continueShellResult.success;
+        if (continueShell.archivedAt !== null || continueShell.deletedAt !== null) {
+          return yield* new WorkflowInputError({
+            problem: "The selected implementation thread was archived or deleted.",
+          });
+        }
+        if (continueShell.settledOverride === "settled") {
+          return yield* new WorkflowInputError({
+            problem: "The selected implementation thread was settled by the user.",
+          });
+        }
+        if (continueShell.projectId !== resolvedProject.projectId) {
+          return yield* new WorkflowInputError({
+            problem: "The selected implementation thread belongs to a different project.",
+          });
+        }
+        if (continueShell.worktreePath !== null && continueShell.worktreePath.trim().length === 0) {
+          return yield* new WorkflowInputError({
+            problem: "Could not verify the target implementation worktree path.",
+          });
+        }
+        if (continueShell.latestRunId === null) {
+          return yield* new WorkflowInputError({
+            problem:
+              "The selected implementation thread has no run history yet; wait for its first run or start a new Autopilot thread.",
+          });
+        }
+        if (Option.isSome(managedPolicy)) {
+          const ceiling = managedPolicy.value.document?.limits?.maxRuntimeMode;
+          if (ceiling !== undefined && isRuntimeModeAbove(continueShell.runtimeMode, ceiling)) {
+            return yield* new WorkflowInputError({
+              problem: "Administrator runtime mode limit does not permit this execution mode.",
+            });
+          }
+        }
+        resolvedContinueThreadId = continueThreadId;
+        resolvedWorkspace = continueShell.worktreePath === null ? "root" : "worktree";
+        expectedWorktreePath = continueShell.worktreePath;
+        resolvedRuntimeMode = continueShell.runtimeMode;
+        resolvedInteractionMode = continueShell.interactionMode;
+        resolvedModelSelection = continueShell.modelSelection;
+        resolvedMember = resolveConfirmedDiscussionImplementerMember(linkedImpls, continueThreadId);
+        resolvedLabel =
+          linkedImpl.label ??
+          (resolvedMember !== undefined ? roster.participants[resolvedMember]?.name : undefined);
+      } else {
+        if (resolvedMember !== undefined) {
+          const participant = roster.participants[resolvedMember];
+          if (participant === undefined) {
+            return yield* new WorkflowInputError({
+              problem: "Choose an implementer member belonging to this discussion.",
+            });
+          }
+          resolvedLabel = participant.name;
+          if (resolvedModelSelection === undefined) {
+            resolvedModelSelection = {
+              instanceId: participant.instanceId,
+              model: participant.model,
+              ...(participant.options === undefined ? {} : { options: participant.options }),
+            };
+          }
+        }
+        if (resolvedModelSelection === undefined) {
+          return yield* new WorkflowInputError({
+            problem: "Choose an implementer member or model for Discussion Autopilot.",
+          });
+        }
+      }
+
       const rawDiscussionBaseRef = params.discussion.baseRef?.trim() || undefined;
       // Only Git decides what a commit OID is (and its object format); a 40/64-hex string alone is not proof.
       let initialBaseRef: string | undefined;
       if (Option.isSome(gitVcsDriver)) {
-        const resolveOid = (ref: string) =>
-          gitVcsDriver.value
+        const git = gitVcsDriver.value;
+        const resolveOid = (cwd: string, ref: string) =>
+          git
             .execute({
               operation: "DiscussionAutopilot.readInitialBaseRef",
-              cwd: resolvedProject.workspaceRoot,
+              cwd,
               args: ["rev-parse", "--verify", `${ref}^{commit}`],
               allowNonZeroExit: true,
               timeoutMs: 15_000,
@@ -11017,16 +11109,89 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               }),
               Effect.orElseSucceed(() => undefined),
             );
-        const headOid = yield* resolveOid("HEAD");
-        if (headOid !== undefined) {
-          initialBaseRef = headOid;
-        } else if (rawDiscussionBaseRef !== undefined) {
-          initialBaseRef = yield* resolveOid(rawDiscussionBaseRef);
+        if (resolvedContinueThreadId !== undefined) {
+          let worktreeHeadOid: string | undefined;
+          if (typeof expectedWorktreePath === "string") {
+            worktreeHeadOid = yield* resolveOid(expectedWorktreePath, "HEAD");
+            if (worktreeHeadOid === undefined) {
+              return yield* new WorkflowInputError({
+                problem: "Could not verify the target implementation worktree in Git.",
+              });
+            }
+          }
+          const priorAutopilotBase = params.steps
+            .filter((step) => step.name.startsWith("autopilot-") && step.result_json !== null)
+            .map((step) =>
+              Option.getOrUndefined(
+                decodeAutopilotRecord(WorkflowStore.jsonValue(step.result_json!)),
+              ),
+            )
+            .findLast(
+              (record) =>
+                record !== undefined &&
+                record.activeThreadId === resolvedContinueThreadId &&
+                isGitCommitOid(record.initialBaseRef),
+            )?.initialBaseRef;
+          if (priorAutopilotBase !== undefined) {
+            initialBaseRef = yield* resolveOid(resolvedProject.workspaceRoot, priorAutopilotBase);
+          }
+          if (initialBaseRef === undefined) {
+            const priorReviewBase = stageReviewsOf(params.steps).find(
+              (review) =>
+                review.threadId === resolvedContinueThreadId &&
+                isGitCommitOid(review.preparedCompareBase),
+            )?.preparedCompareBase;
+            if (typeof priorReviewBase === "string") {
+              initialBaseRef = yield* resolveOid(resolvedProject.workspaceRoot, priorReviewBase);
+            }
+          }
+          if (initialBaseRef === undefined && worktreeHeadOid !== undefined) {
+            initialBaseRef = yield* git
+              .execute({
+                operation: "DiscussionAutopilot.readContinueMergeBase",
+                cwd: resolvedProject.workspaceRoot,
+                args: ["merge-base", "HEAD", worktreeHeadOid],
+                allowNonZeroExit: true,
+                timeoutMs: 15_000,
+              })
+              .pipe(
+                Effect.provideService(SqlClient.SafeIntegers, false),
+                Effect.map((res) => {
+                  const trimmed = res.exitCode === 0 ? res.stdout.trim() : "";
+                  return isGitCommitOid(trimmed) ? trimmed : undefined;
+                }),
+                Effect.orElseSucceed(() => undefined),
+              );
+            if (initialBaseRef === undefined) {
+              return yield* new WorkflowInputError({
+                problem:
+                  "Could not determine the Git merge-base between the target worktree and project HEAD. Retry in a moment or start a new Autopilot worktree.",
+              });
+            }
+          }
         }
+        if (initialBaseRef === undefined) {
+          const headOid = yield* resolveOid(resolvedProject.workspaceRoot, "HEAD");
+          if (headOid !== undefined) {
+            initialBaseRef = headOid;
+          } else if (rawDiscussionBaseRef !== undefined) {
+            initialBaseRef = yield* resolveOid(resolvedProject.workspaceRoot, rawDiscussionBaseRef);
+          }
+        }
+      }
+      if (resolvedContinueThreadId !== undefined && initialBaseRef === undefined) {
+        return yield* new WorkflowInputError({
+          problem: "Could not verify a Git baseline commit for the target implementation thread.",
+        });
       }
       return {
         projectId: resolvedProject.projectId,
         workspaceRoot: resolvedProject.workspaceRoot,
+        resolvedContinueThreadId,
+        resolvedWorkspace,
+        expectedWorktreePath,
+        resolvedRuntimeMode,
+        resolvedInteractionMode,
         resolvedModelSelection,
         resolvedMember,
         resolvedLabel,
@@ -11902,108 +12067,155 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
           })),
       );
-      if (linkedImpls.some((item) => item.threadId === launchContext.autopilot.activeThreadId)) {
-        const availability = yield* inspectImplementationThreadAvailability(
-          launchContext.autopilot.activeThreadId,
+      if (!linkedImpls.some((item) => item.threadId === launchContext.autopilot.activeThreadId)) {
+        yield* discussionUpdates.withLock(
+          runId,
+          pauseAutopilotIfActiveLocked(runId, autopilotId, {
+            reason:
+              "Autopilot paused: existing implementation thread was unlinked; start a new Autopilot to launch a new worktree.",
+            pausedAtTurn: intent.sourceTurn,
+          }),
         );
-        if (availability.state === "transient_error") {
+        return { state: "done" as const };
+      }
+      if (Option.isNone(threadManagement)) {
+        yield* discussionUpdates.withLock(
+          runId,
+          pauseAutopilotIfActiveLocked(runId, autopilotId, {
+            reason:
+              "Autopilot paused: thread management is unavailable to verify the existing implementation thread.",
+            pausedAtTurn: intent.sourceTurn,
+          }),
+        );
+        return { state: "done" as const };
+      }
+      const availability = yield* inspectImplementationThreadAvailability(
+        launchContext.autopilot.activeThreadId,
+      );
+      if (availability.state === "transient_error") {
+        return { state: "pending" as const };
+      }
+      if (availability.state === "archived_or_deleted") {
+        yield* discussionUpdates.withLock(
+          runId,
+          pauseAutopilotIfActiveLocked(runId, autopilotId, {
+            reason:
+              "Autopilot paused: existing implementation thread was archived or deleted; unlink it or start a fresh autopilot to launch a new worktree.",
+            pausedAtTurn: intent.sourceTurn,
+          }),
+        );
+        return { state: "done" as const };
+      }
+      continueThreadId = launchContext.autopilot.activeThreadId;
+      const existingRecordsResult = yield* Effect.result(
+        threadManagement.value
+          .getThreadRecords(continueThreadId, ["runs"])
+          .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+      );
+      if (Result.isFailure(existingRecordsResult)) {
+        if (!isProjectionThreadNotFoundCause(existingRecordsResult.failure)) {
           return { state: "pending" as const };
         }
-        if (availability.state === "archived_or_deleted") {
-          yield* discussionUpdates.withLock(
-            runId,
-            pauseAutopilotIfActiveLocked(runId, autopilotId, {
-              reason:
-                "Autopilot paused: existing implementation thread was archived or deleted; unlink it or start a fresh autopilot to launch a new worktree.",
-              pausedAtTurn: intent.sourceTurn,
-            }),
-          );
-          return { state: "done" as const };
-        }
-        continueThreadId = launchContext.autopilot.activeThreadId;
-        if (Option.isSome(threadManagement)) {
-          const existingRecordsResult = yield* Effect.result(
-            threadManagement.value
-              .getThreadRecords(continueThreadId, ["runs"])
-              .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
-          );
-          if (Result.isFailure(existingRecordsResult)) {
-            if (!isProjectionThreadNotFoundCause(existingRecordsResult.failure)) {
-              return { state: "pending" as const };
-            }
-            yield* discussionUpdates.withLock(
-              runId,
-              pauseAutopilotIfActiveLocked(runId, autopilotId, {
-                reason:
-                  "Autopilot paused: existing implementation thread was deleted; unlink it or start a fresh autopilot to launch a new worktree.",
-                pausedAtTurn: intent.sourceTurn,
-              }),
-            );
-            return { state: "done" as const };
-          }
-          const existingRecords = existingRecordsResult.success;
-          const latestRun = existingRecords.runs.at(-1);
-          if (latestRun !== undefined) {
-            if (
-              latestRun.status === "preparing" ||
-              latestRun.status === "queued" ||
-              latestRun.status === "starting" ||
-              latestRun.status === "running" ||
-              latestRun.status === "waiting"
-            ) {
-              return { state: "pending" as const };
-            }
-            const latestThreadReview = stageReviewsOf(launchContext.steps).findLast(
-              (item) => item.threadId === continueThreadId,
-            );
-            const latestStageAuth =
-              latestThreadReview === undefined
-                ? undefined
-                : yield* readStageReviewAutoAuth(runId, stageReviewRootId(latestThreadReview));
-            let guardedWorktreePath: string | null | undefined;
-            if (auth.workspace === "root") {
-              guardedWorktreePath = null;
-            } else {
-              const candidateWorktree =
-                typeof latestStageAuth?.expectedWorktreePath === "string" &&
-                latestStageAuth.expectedWorktreePath.trim().length > 0
-                  ? latestStageAuth.expectedWorktreePath
-                  : typeof latestRun.boundWorktreePath === "string" &&
-                      latestRun.boundWorktreePath.trim().length > 0
-                    ? latestRun.boundWorktreePath
-                    : typeof existingRecords.thread.worktreePath === "string" &&
-                        existingRecords.thread.worktreePath.trim().length > 0
-                      ? existingRecords.thread.worktreePath
-                      : undefined;
-              guardedWorktreePath = candidateWorktree;
-            }
-            if (guardedWorktreePath === undefined) {
-              yield* discussionUpdates.withLock(
-                runId,
-                pauseAutopilotIfActiveLocked(runId, autopilotId, {
-                  reason:
-                    "Autopilot paused: existing implementation worktree path could not be verified.",
-                  pausedAtTurn: intent.sourceTurn,
-                }),
-              );
-              return { state: "done" as const };
-            }
-            autoContinueGuard = {
-              afterRunId: latestRun.id,
-              ...(latestThreadReview?.implementationRunId === undefined
-                ? {}
-                : { implementationRunId: latestThreadReview.implementationRunId }),
-              expectedProjectId: ProjectId.make(auth.project),
-              expectedRuntimeMode: auth.implementer.runtimeMode,
-              expectedInteractionMode: "default",
-              expectedWorktreePath: guardedWorktreePath,
-              expectedWorkspaceRoot: auth.workspaceRoot,
-              expectedModelSelection: auth.resolvedModelSelection,
-              expectedAuthSessionId: auth.authSessionId,
-            };
-          }
-        }
+        yield* discussionUpdates.withLock(
+          runId,
+          pauseAutopilotIfActiveLocked(runId, autopilotId, {
+            reason:
+              "Autopilot paused: existing implementation thread was deleted; unlink it or start a fresh autopilot to launch a new worktree.",
+            pausedAtTurn: intent.sourceTurn,
+          }),
+        );
+        return { state: "done" as const };
       }
+      const existingRecords = existingRecordsResult.success;
+      if (existingRecords.thread.settledOverride === "settled") {
+        yield* discussionUpdates.withLock(
+          runId,
+          pauseAutopilotIfActiveLocked(runId, autopilotId, {
+            reason:
+              "Autopilot paused: existing implementation thread was settled by the user; reopen it or start a fresh autopilot to launch a new worktree.",
+            pausedAtTurn: intent.sourceTurn,
+          }),
+        );
+        return { state: "done" as const };
+      }
+      const latestRun = existingRecords.runs.at(-1);
+      if (latestRun === undefined) {
+        yield* discussionUpdates.withLock(
+          runId,
+          pauseAutopilotIfActiveLocked(runId, autopilotId, {
+            reason:
+              "Autopilot paused: existing implementation thread has no run anchor to guard continuation.",
+            pausedAtTurn: intent.sourceTurn,
+          }),
+        );
+        return { state: "done" as const };
+      }
+      if (
+        latestRun.status === "preparing" ||
+        latestRun.status === "queued" ||
+        latestRun.status === "starting" ||
+        latestRun.status === "running" ||
+        latestRun.status === "waiting"
+      ) {
+        return { state: "pending" as const };
+      }
+      const latestThreadReview = stageReviewsOf(launchContext.steps).findLast(
+        (item) => item.threadId === continueThreadId,
+      );
+      const latestStageAuth =
+        latestThreadReview === undefined
+          ? undefined
+          : yield* readStageReviewAutoAuth(runId, stageReviewRootId(latestThreadReview));
+      let guardedWorktreePath: string | null | undefined;
+      if (auth.expectedWorktreePath !== undefined) {
+        guardedWorktreePath = auth.expectedWorktreePath;
+      } else if (auth.workspace === "root") {
+        guardedWorktreePath = null;
+      } else {
+        const candidateWorktree =
+          typeof latestStageAuth?.expectedWorktreePath === "string" &&
+          latestStageAuth.expectedWorktreePath.trim().length > 0
+            ? latestStageAuth.expectedWorktreePath
+            : typeof latestRun.boundWorktreePath === "string" &&
+                latestRun.boundWorktreePath.trim().length > 0
+              ? latestRun.boundWorktreePath
+              : typeof existingRecords.thread.worktreePath === "string" &&
+                  existingRecords.thread.worktreePath.trim().length > 0
+                ? existingRecords.thread.worktreePath
+                : undefined;
+        guardedWorktreePath = candidateWorktree;
+      }
+      if (guardedWorktreePath === undefined) {
+        yield* discussionUpdates.withLock(
+          runId,
+          pauseAutopilotIfActiveLocked(runId, autopilotId, {
+            reason:
+              "Autopilot paused: existing implementation worktree path could not be verified.",
+            pausedAtTurn: intent.sourceTurn,
+          }),
+        );
+        return { state: "done" as const };
+      }
+      const latestRunIsTerminalNonCompleted =
+        latestRun.status === "failed" ||
+        latestRun.status === "interrupted" ||
+        latestRun.status === "cancelled";
+      const belongsToThisAutopilot =
+        latestThreadReview !== undefined && latestThreadReview.autopilotId === autopilotId;
+      autoContinueGuard = {
+        afterRunId: latestRun.id,
+        ...(belongsToThisAutopilot && latestThreadReview.implementationRunId !== undefined
+          ? { implementationRunId: latestThreadReview.implementationRunId }
+          : {}),
+        ...(latestRunIsTerminalNonCompleted ? { allowTerminalNonCompletedAnchor: true } : {}),
+        expectedProjectId: ProjectId.make(auth.project),
+        expectedRuntimeMode: auth.implementer.runtimeMode,
+        expectedInteractionMode: auth.expectedInteractionMode ?? "default",
+        expectedWorktreePath: guardedWorktreePath,
+        expectedWorkspaceRoot: auth.workspaceRoot,
+        expectedModelSelection: auth.resolvedModelSelection,
+        expectedAuthSessionId: auth.authSessionId,
+      };
     }
     // Pin a Git-verified commit OID (SHA-1 or SHA-256 repository) for initialBaseRef BEFORE the
     // first launch side effect: never a branch name, an unverified hex string, or post-impl HEAD.
@@ -12281,7 +12493,11 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         // Tri-state worktree binding: `null` ONLY for explicit root; `undefined` while async worktree
         // preparation is pending; non-empty string once bound on the run or existing continued thread.
         let expectedWorktreePath: string | null | undefined =
-          auth.workspace === "root" ? null : undefined;
+          auth.expectedWorktreePath !== undefined
+            ? auth.expectedWorktreePath
+            : auth.workspace === "root"
+              ? null
+              : undefined;
         if (
           expectedWorktreePath === undefined &&
           auth.workspace === "worktree" &&
@@ -12350,7 +12566,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 expectedWorkspaceRoot: auth.workspaceRoot,
                 modelSelection: auth.resolvedModelSelection,
                 runtimeMode: auth.implementer.runtimeMode,
-                interactionMode: "default",
+                interactionMode: auth.expectedInteractionMode ?? "default",
                 maxAutoRevisions: 0,
                 authSessionId: auth.authSessionId,
                 authSubject: auth.authSubject,
@@ -14518,9 +14734,21 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       callerAuth,
     });
     const pauseRule = action.pauseRule?.trim() || undefined;
+    const normalizedImplementer: DiscussionAutopilotImplementerConfig =
+      preflight.resolvedContinueThreadId === undefined
+        ? action.implementer
+        : {
+            continueThreadId: preflight.resolvedContinueThreadId,
+            ...(preflight.resolvedMember === undefined ? {} : { member: preflight.resolvedMember }),
+            modelSelection: preflight.resolvedModelSelection,
+            workspace: preflight.resolvedWorkspace,
+            runtimeMode: preflight.resolvedRuntimeMode,
+            inheritMemberMemory: false,
+            followUps: action.implementer.followUps,
+          };
 
     const commitStart = Effect.gen(function* () {
-      if (action.implementer.workspace === "root") {
+      if (preflight.resolvedWorkspace === "root") {
         yield* assertRootWorkspaceAvailable({
           runId,
           discussionProject: preRead.discussion.project,
@@ -14555,6 +14783,37 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               problem: "Discussion Autopilot is already active on this discussion.",
             });
           }
+          if (preflight.resolvedContinueThreadId !== undefined) {
+            const latestLinkedImpls = resolveDiscussionImplementations(
+              steps
+                .filter((step) => step.name.startsWith("impl-"))
+                .map(({ name, status, result_json }) => ({
+                  name,
+                  status,
+                  result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
+                })),
+            );
+            if (
+              !latestLinkedImpls.some(
+                (item) => item.threadId === preflight.resolvedContinueThreadId,
+              )
+            ) {
+              return yield* new WorkflowInputError({
+                problem: "Choose an implementation thread linked to this discussion.",
+              });
+            }
+            const blockingReview = stageReviewsOf(steps).find(
+              (review) =>
+                review.threadId === preflight.resolvedContinueThreadId &&
+                (review.status === "armed" || review.status === "reviewing"),
+            );
+            if (blockingReview !== undefined) {
+              return yield* new WorkflowInputError({
+                problem:
+                  "An active stage review is already running on this implementation thread. Finish or cancel it before starting Autopilot.",
+              });
+            }
+          }
           const now = yield* nowIsoTimestamp;
           const executionId = yield* store.discussionExecutionId(runId);
           const authRecord: AutopilotAuthRecord = {
@@ -14563,8 +14822,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             discussionExecutionId: executionId,
             project: preflight.projectId,
             workspaceRoot: preflight.workspaceRoot,
-            workspace: action.implementer.workspace,
-            implementer: action.implementer,
+            workspace: preflight.resolvedWorkspace,
+            ...(preflight.expectedWorktreePath === undefined
+              ? {}
+              : { expectedWorktreePath: preflight.expectedWorktreePath }),
+            expectedInteractionMode: preflight.resolvedInteractionMode,
+            implementer: normalizedImplementer,
             resolvedModelSelection: preflight.resolvedModelSelection,
             ...(preflight.resolvedMember === undefined
               ? {}
@@ -14585,11 +14848,14 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             autopilotId,
             status: "running",
             phase: "discussing",
-            implementer: action.implementer,
+            implementer: normalizedImplementer,
             ...(pauseRule === undefined ? {} : { pauseRule }),
             ...(preflight.initialBaseRef === undefined
               ? {}
               : { initialBaseRef: preflight.initialBaseRef }),
+            ...(preflight.resolvedContinueThreadId === undefined
+              ? {}
+              : { activeThreadId: preflight.resolvedContinueThreadId }),
             stageCount: 0,
             revisionCount: 0,
             discussionRoundCount: 0,
@@ -14609,7 +14875,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       );
     });
     const committed =
-      action.implementer.workspace === "root"
+      preflight.resolvedWorkspace === "root"
         ? yield* autopilotRootLocks.withLock(
             normalizeWorkspaceRootLockKey(preflight.workspaceRoot),
             commitStart,
@@ -14792,6 +15058,44 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           const now = yield* nowIsoTimestamp;
           const executionId = yield* store.discussionExecutionId(runId);
           const existingAuth = yield* readAutopilotAuth(runId, current.autopilotId);
+          if (preflight.resolvedContinueThreadId !== undefined) {
+            const latestLinkedImpls = resolveDiscussionImplementations(
+              steps
+                .filter((step) => step.name.startsWith("impl-"))
+                .map(({ name, status, result_json }) => ({
+                  name,
+                  status,
+                  result: result_json === null ? null : WorkflowStore.jsonValue(result_json),
+                })),
+            );
+            if (
+              !latestLinkedImpls.some(
+                (item) => item.threadId === preflight.resolvedContinueThreadId,
+              )
+            ) {
+              return yield* new WorkflowInputError({
+                problem: "Implementation thread was unlinked; start a new Autopilot instead.",
+              });
+            }
+            if (
+              existingAuth !== undefined &&
+              (preflight.resolvedWorkspace !== existingAuth.workspace ||
+                (existingAuth.expectedWorktreePath !== undefined &&
+                  preflight.expectedWorktreePath !== existingAuth.expectedWorktreePath) ||
+                preflight.resolvedRuntimeMode !== existingAuth.implementer.runtimeMode ||
+                preflight.resolvedInteractionMode !==
+                  (existingAuth.expectedInteractionMode ?? "default") ||
+                !modelSelectionsEqual(
+                  preflight.resolvedModelSelection,
+                  existingAuth.resolvedModelSelection,
+                ))
+            ) {
+              return yield* new WorkflowInputError({
+                problem:
+                  "Implementation thread workspace, model, or permissions changed; start a new Autopilot to re-authorize.",
+              });
+            }
+          }
           const nextPauseRule =
             action.pauseRule === undefined
               ? current.pauseRule
@@ -14873,6 +15177,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 ? preflight.initialBaseRef
                 : undefined;
           const resumedSeq = nextDiscussionAutopilotSeq(steps);
+          const preservedExpectedWorktreePath =
+            existingAuth?.expectedWorktreePath !== undefined
+              ? existingAuth.expectedWorktreePath
+              : preflight.expectedWorktreePath;
+          const preservedExpectedInteractionMode =
+            existingAuth?.expectedInteractionMode ?? preflight.resolvedInteractionMode;
           const refreshedAuth: AutopilotAuthRecord = {
             runId,
             autopilotId: current.autopilotId,
@@ -14880,6 +15190,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             project: preflight.projectId,
             workspaceRoot: preflight.workspaceRoot,
             workspace: current.implementer.workspace,
+            ...(preservedExpectedWorktreePath === undefined
+              ? {}
+              : { expectedWorktreePath: preservedExpectedWorktreePath }),
+            expectedInteractionMode: preservedExpectedInteractionMode,
             implementer: current.implementer,
             resolvedModelSelection: preflight.resolvedModelSelection,
             ...(preflight.resolvedMember === undefined
