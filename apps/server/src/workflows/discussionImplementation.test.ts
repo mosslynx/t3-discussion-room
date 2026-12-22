@@ -21198,8 +21198,18 @@ it.live(
             turn: 1,
             action: { _tag: "stopAutopilot" },
           });
+          // A concurrent recovery sweep may also be reconciling; wait for the unsent one to resolve.
           const stopWithLagging = JSON.parse(
-            (yield* kv.get(r4StopKey).pipe(Effect.provideService(SqlClient.SafeIntegers, false)))!,
+            (yield* pollKv(
+              r4StopKey,
+              (raw) =>
+                raw !== undefined &&
+                !(
+                  (JSON.parse(raw).pendingDispatches ?? []) as ReadonlyArray<{
+                    dispatchId: string;
+                  }>
+                ).some((pd) => pd.dispatchId === "r4-never-sent"),
+            ))!,
           );
           expect(stopWithLagging.cleanupPending).toBe(true);
           expect(
@@ -21250,6 +21260,9 @@ it.live(
           // 4e: an orphaned root stop marker (its discussion already gone) blocks a root autopilot on
           //     the same workspace until the recovery sweep finishes and drops it.
           const orphanStopKey = `${StepServices.DISCUSSION_AUTOPILOT_STOP_KEY_PREFIX}run:r4:deleted-root:ap:r4:orphan`;
+          // Its accepted-but-unprojected dispatch keeps it cleaning until the receipt is withdrawn.
+          const orphanCommand = CommandId.make("command:r4:orphan-accepted");
+          acceptedCommands.add(orphanCommand);
           yield* kv
             .set(
               orphanStopKey,
@@ -21262,6 +21275,21 @@ it.live(
                 discussionProject: PROJ_A,
                 workspace: "root",
                 workspaceRoot: repoDir,
+                pendingDispatches: [
+                  {
+                    dispatchId: "r4-orphan",
+                    kind: "launch_implementation",
+                    runId: "run:r4:deleted-root",
+                    autopilotId: "ap:r4:orphan",
+                    projectId: PROJ_A,
+                    workspace: "root",
+                    workspaceRoot: repoDir,
+                    targetThreadId: implR4.threadId,
+                    deterministicMessageId: MessageId.make("message:r4:orphan-accepted"),
+                    commandId: orphanCommand,
+                    createdAt: NOW_ISO,
+                  },
+                ],
               }),
             )
             .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
@@ -21287,6 +21315,7 @@ it.live(
             action: {
               _tag: "startAutopilot" as const,
               idempotencyKey,
+              pauseRule: "R4 root rule X",
               implementer: {
                 member: 0,
                 workspace: "root" as const,
@@ -21300,8 +21329,48 @@ it.live(
             workflows.updateDiscussion(startRootAction("r4-root-blocked"), callerAuth),
           );
           expect(blockedByOrphan.message).toContain("still finishing emergency stop cleanup");
+          acceptedCommands.delete(orphanCommand);
           yield* pollKv(orphanStopKey, (raw) => raw === undefined);
           yield* workflows.updateDiscussion(startRootAction("r4-root-start"), callerAuth);
+
+          // 4g: a Hook 1 plan-summary refresh after a rule change keeps the old summary-0 through a
+          //     provider failure and retries instead of pausing.
+          const r4RootPlan = yield* Queue.take(starts);
+          yield* finishAgent(
+            r4RootPlan,
+            "Root rule X matched\n```plan-verdict\n" +
+              JSON.stringify({
+                decision: "ready",
+                reason: "Matched rule X.",
+                openPoints: [],
+                pauseTriggered: true,
+                pauseEvidence: "Root rule X evidence",
+              }) +
+              "\n```",
+          );
+          yield* waitForAutopilotStatus(runR4Root, (ap) => ap?.status === "paused");
+          yield* workflows.updateDiscussion(
+            {
+              runId: runR4Root,
+              turn: 0,
+              action: { _tag: "updateAutopilotRule", pauseRule: "R4 root rule Y" },
+            },
+            callerAuth,
+          );
+          yield* workflows.updateDiscussion(
+            {
+              runId: runR4Root,
+              turn: 0,
+              action: { _tag: "resumeAutopilot", idempotencyKey: "r4-root-resume-y" },
+            },
+            callerAuth,
+          );
+          const r4RootRefresh1 = yield* Queue.take(starts);
+          expect(r4RootRefresh1.origin.step).toBe(discussionSummaryStep(0));
+          expect(r4RootRefresh1.prompt).toContain("R4 root rule Y");
+          const keptPlanSummary = summaryStepOf((yield* workflows.get(runR4Root)).steps, 0);
+          expect(keptPlanSummary?.status).toBe("completed");
+          expect(JSON.stringify(keptPlanSummary?.result)).toContain("Root rule X evidence");
 
           // 4f: tamper the stored baseline to a nonexistent 40-hex OID; the first launch re-pins HEAD.
           const fakeOid = "0123456789abcdef0123456789abcdef01234567";
@@ -21331,9 +21400,22 @@ it.live(
           expect(
             resolveDiscussionAutopilot((yield* workflows.get(runR4Root)).steps)?.initialBaseRef,
           ).toBe(fakeOid);
-          const r4RootPlan = yield* Queue.take(starts);
+          yield* Deferred.succeed(turns.get(r4RootRefresh1.key)!, {
+            ending: "failed",
+            detail: "provider down",
+            reply: "",
+          });
+          const r4RootRefresh2 = yield* Queue.take(starts);
+          expect(r4RootRefresh2.origin.step).toBe(discussionSummaryStep(0));
+          expect(r4RootRefresh2.prompt).toContain("R4 root rule Y");
+          const keptAfterPlanFailure = summaryStepOf((yield* workflows.get(runR4Root)).steps, 0);
+          expect(keptAfterPlanFailure?.status).toBe("completed");
+          expect(JSON.stringify(keptAfterPlanFailure?.result)).toContain("Root rule X evidence");
+          expect(resolveDiscussionAutopilot((yield* workflows.get(runR4Root)).steps)?.status).toBe(
+            "running",
+          );
           yield* finishAgent(
-            r4RootPlan,
+            r4RootRefresh2,
             "Ready\n```plan-verdict\n" +
               JSON.stringify({ decision: "ready", reason: "Go.", openPoints: [] }) +
               "\n```",
@@ -21343,12 +21425,20 @@ it.live(
           expect(
             resolveDiscussionAutopilot((yield* workflows.get(runR4Root)).steps)?.initialBaseRef,
           ).toBe(baseSha);
+
+          // 4h: deleting a discussion with a live autopilot stops it first, interrupts its run, and the
+          //     orphaned stop marker is dropped once cleanup finishes.
+          yield* Queue.clear(interruptEventsQueue);
           yield* workflows.updateDiscussion({
             runId: runR4Root,
             turn: 0,
-            action: { _tag: "stopAutopilot", reason: "R4 done" },
+            action: { _tag: "delete" },
           });
-          yield* workflows.cancel(runR4Root);
+          yield* takeInterruptFor(r4RootLaunch.run.id);
+          yield* pollKv(
+            `${StepServices.DISCUSSION_AUTOPILOT_STOP_KEY_PREFIX}${runR4Root}:${rootAp.autopilotId}`,
+            (raw) => raw === undefined,
+          );
         }).pipe(
           Effect.provide(
             Layer.mergeAll(

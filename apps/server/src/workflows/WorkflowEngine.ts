@@ -8605,7 +8605,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
               );
             }
             // Keep waiting while cohort runs or live non-daemon background tasks (subagents,
-            // background_task, awaited work) are still alive 鈥?40+ minutes without text is valid.
+            // background_task, awaited work) are still alive —40+ minutes without text is valid.
             if (cohortState.hasLiveCohortWork) {
               yield* Effect.sleep(STAGE_REVIEW_RECOVERY_EVERY);
               return;
@@ -9314,7 +9314,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                     )) || (yield* store.signalSeen(`stage-review:${reviewId}`));
                   if (alreadyClaimed) {
                     // Read official retained attachment IDs from the claimed wait or completed
-                    // step 鈥?never record temporary pending-* IDs from preparedPayload.
+                    // step —never record temporary pending-* IDs from preparedPayload.
                     let claimedAttachmentIds: ReadonlyArray<string> = [];
                     const claimedWait = (yield* store.waitsClaimed(runId)).find(
                       (wait) => wait.name === discussionMessageStep(current.preparedTurn!),
@@ -10732,9 +10732,35 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       },
     );
     const name = discussionSummaryStep(turn);
-    const attempt = yield* store.stepStarted(runId, name, "step", "replace");
+    // A completed summary stays until its replacement succeeds; a provider failure then retries.
+    const keepExisting = steps.some(
+      (step) => step.name === name && step.status === "completed" && step.result_json !== null,
+    );
+    const attempt = keepExisting
+      ? yield* random.uuidV4()
+      : yield* store.stepStarted(runId, name, "step", "replace");
     let stepFinalized = false;
     let activeTarget: { readonly threadId: string; readonly turnId?: string } | undefined;
+    const failAttempt = Effect.fn("WorkflowEngine.summarizeForAutopilotPlanVerdict.fail")(
+      function* (detail: string, transient: boolean) {
+        stepFinalized = true;
+        if (!keepExisting) {
+          yield* store.stepEnded(runId, name, "failed", detail);
+          return { kind: "failed" as const };
+        }
+        yield* Effect.logWarning(
+          "Autopilot plan summary refresh failed; kept the previous summary",
+          {
+            runId,
+            turn,
+            detail,
+          },
+        );
+        if (!transient) return { kind: "failed" as const };
+        autopilotPlanSummaryAttempted.delete(attemptKey);
+        return { kind: "stale" as const };
+      },
+    );
 
     return yield* Effect.gen(function* () {
       const target = yield* Effect.result(
@@ -10755,24 +10781,20 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         ),
       );
       if (Result.isFailure(target)) {
-        stepFinalized = true;
-        yield* store.stepEnded(runId, name, "failed", target.failure.message);
-        return { kind: "failed" as const };
+        return yield* failAttempt(target.failure.message, true);
       }
       activeTarget = target.success;
-      yield* store.stepThread(runId, name, target.success.threadId, null, target.success.turnId);
+      if (!keepExisting) {
+        yield* store.stepThread(runId, name, target.success.threadId, null, target.success.turnId);
+      }
       const firstResult = yield* Effect.result(agents.result(target.success));
       if (Result.isFailure(firstResult) || firstResult.success.ending !== "completed") {
-        stepFinalized = true;
-        yield* store.stepEnded(
-          runId,
-          name,
-          "failed",
+        return yield* failAttempt(
           Result.isFailure(firstResult)
             ? text(firstResult.failure)
             : firstResult.success.detail || firstResult.success.ending,
+          true,
         );
-        return { kind: "failed" as const };
       }
       let parsed = parsePlanVerdictSummaryResult(firstResult.success.reply, by);
       if (parsed === null || parsed.planVerdict === undefined) {
@@ -10803,10 +10825,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         }
       }
       if (parsed === null) {
-        stepFinalized = true;
-        yield* store.stepEnded(runId, name, "failed", "The model returned an empty summary.");
-        return { kind: "failed" as const };
+        return yield* failAttempt("The model returned an empty summary.", false);
       }
+      const stampedSummary: DiscussionRoundSummary = {
+        ...parsed,
+        evaluatedPauseRule: pauseRule ?? null,
+      };
       // Re-verify public turn, pending public mail, and pauseRule BEFORE persisting a plan verdict
       // so stale verdicts generated under an outdated pauseRule or superseded turn never leak.
       const stillFresh = yield* discussionUpdates.withLock(
@@ -10827,27 +10851,26 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           const latestProjection = projectPublicDiscussionTurns(discussion, latestSteps);
           if (latestProjection.latestPublicTurn?.turn !== turn) return false;
           if (yield* hasPendingPublicMail(runId, discussion, latestSteps)) return false;
+          if (keepExisting) yield* store.stepStarted(runId, name, "step", "replace");
+          yield* store.stepResult(runId, name, stampedSummary, undefined, true);
+          stepFinalized = true;
+          yield* store.stepEnded(runId, name, "completed", null);
           return true;
         }),
       );
       if (!stillFresh) {
         autopilotPlanSummaryAttempted.delete(attemptKey);
         stepFinalized = true;
-        yield* store.stepEnded(
-          runId,
-          name,
-          "failed",
-          "Superseded by updated discussion or pause rule.",
-        );
+        if (!keepExisting) {
+          yield* store.stepEnded(
+            runId,
+            name,
+            "failed",
+            "Superseded by updated discussion or pause rule.",
+          );
+        }
         return { kind: "stale" as const };
       }
-      const stampedSummary: DiscussionRoundSummary = {
-        ...parsed,
-        evaluatedPauseRule: pauseRule ?? null,
-      };
-      yield* store.stepResult(runId, name, stampedSummary, undefined, true);
-      stepFinalized = true;
-      yield* store.stepEnded(runId, name, "completed", null);
       return { kind: "summary" as const, summary: stampedSummary };
     }).pipe(
       Effect.onInterrupt(() =>
@@ -10858,7 +10881,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           if (activeTarget !== undefined) {
             yield* stopTurn(activeTarget).pipe(Effect.timeoutOption(STOP_TIMEOUT), Effect.ignore);
           }
-          if (!stepFinalized) {
+          if (!stepFinalized && !keepExisting) {
             stepFinalized = true;
             yield* store
               .stepEnded(runId, name, "failed", "Interrupted before summary completed.")
@@ -11721,18 +11744,13 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           if (launchedResult.failure.retryable === true) {
             return { state: "pending" as const };
           }
+          // A run the launch did land still wins in reconciliation: projection is read first.
+          yield* settleRejectedAutopilotDispatch(runId, autopilotId, launchDispatchKey);
           yield* discussionUpdates.withLock(
             runId,
-            Effect.gen(function* () {
-              if ((yield* readAutopilotStop(runId, autopilotId)) === undefined) {
-                yield* keyValues
-                  .delete(launchDispatchKey)
-                  .pipe(Effect.provideService(SqlClient.SafeIntegers, false), Effect.ignore);
-              }
-              yield* pauseAutopilotIfActiveLocked(runId, autopilotId, {
-                reason: `Autopilot paused: could not launch implementation (${launchedResult.failure.reason}).`,
-                pausedAtTurn: intent.sourceTurn,
-              });
+            pauseAutopilotIfActiveLocked(runId, autopilotId, {
+              reason: `Autopilot paused: could not launch implementation (${launchedResult.failure.reason}).`,
+              pausedAtTurn: intent.sourceTurn,
             }),
           );
           return { state: "done" as const };
@@ -15944,6 +15962,19 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   const deleteDiscussion = Effect.fn("WorkflowEngine.deleteDiscussion")(function* (
     row: WorkflowStore.RunRow,
   ) {
+    // Runs under the discussion lock (updateDiscussion). A live autopilot is stopped first so its
+    // cleaning stop marker survives below; its cleanup then finishes outside this lock.
+    const deletedStop = yield* stopActiveAutopilotLocked(row.run_id, "Discussion was deleted.");
+    yield* cancelActiveStageReviewsLocked(row.run_id, {
+      reasonCode: "discussion_ended",
+      reason: "Discussion was deleted.",
+    });
+    if (deletedStop?.stopRecord?.cleanupPending === true) {
+      yield* executeScopedAutopilotStopCleanup(deletedStop.stopRecord).pipe(
+        Effect.ignore,
+        Effect.forkIn(scope),
+      );
+    }
     yield* retireDiscussion(row);
     const stepsBeforeDelete = yield* store.steps(row.run_id);
     for (const review of stageReviewsOf(stepsBeforeDelete)) {
