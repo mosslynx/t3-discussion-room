@@ -111,7 +111,6 @@ export function MenuPopupItems(
               <Text
                 style={{ typography: "bodyLarge", ...body }}
                 maxLines={action.title.includes("…") ? 1 : undefined}
-                overflow={action.title.includes("…") ? "ellipsis" : undefined}
                 color={
                   action.attributes?.disabled
                     ? muted

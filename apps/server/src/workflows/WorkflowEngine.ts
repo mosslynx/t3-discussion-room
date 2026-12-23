@@ -8311,6 +8311,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       return yield* executeStageReviewAutoReviseIntent(intentKey);
     },
   );
+  const stepsByPrefix = (runId: string, prefix: string) =>
+    store.stepsByPrefix ? store.stepsByPrefix(runId, prefix) : store.steps(runId);
+
   const reconcileAwaitingStageReview = Effect.fn("WorkflowEngine.reconcileAwaitingStageReview")(
     function* (runId: string, reviewId: string): Effect.fn.Return<void> {
       const record = yield* discussionUpdates.withLock(
@@ -8318,7 +8321,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         Effect.gen(function* () {
           const row = yield* store.run(runId);
           if (row === undefined || row.ended_at !== null) return null;
-          const steps = yield* store.steps(runId);
+          const steps = yield* stepsByPrefix(runId, "stage-review-");
           const found = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
           if (!found || found.status !== "awaiting_confirmation") return null;
           return found;
@@ -8330,7 +8333,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         yield* discussionUpdates.withLock(
           runId,
           Effect.gen(function* () {
-            const steps = yield* store.steps(runId);
+            const steps = yield* stepsByPrefix(runId, "stage-review-");
             const current = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
             if (!current || current.status !== "awaiting_confirmation") return;
             yield* recordStageReviewLocked(runId, {
@@ -8349,7 +8352,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         yield* discussionUpdates.withLock(
           runId,
           Effect.gen(function* () {
-            const steps = yield* store.steps(runId);
+            const steps = yield* stepsByPrefix(runId, "stage-review-");
             const current = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
             if (!current || current.status !== "awaiting_confirmation") return;
             yield* recordStageReviewLocked(runId, {
@@ -8378,7 +8381,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         yield* discussionUpdates.withLock(
           runId,
           Effect.gen(function* () {
-            const steps = yield* store.steps(runId);
+            const steps = yield* stepsByPrefix(runId, "stage-review-");
             const current = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
             if (!current || current.status !== "awaiting_confirmation") return;
             yield* recordStageReviewLocked(runId, {
@@ -8396,7 +8399,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         yield* discussionUpdates.withLock(
           runId,
           Effect.gen(function* () {
-            const steps = yield* store.steps(runId);
+            const steps = yield* stepsByPrefix(runId, "stage-review-");
             const current = stageReviewsOf(steps).find((item) => item.reviewId === reviewId);
             if (!current || current.status !== "awaiting_confirmation" || current.stale === true) {
               return;
@@ -14049,7 +14052,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     }
     const activeRunIds = yield* store.activeAutopilotDiscussionRunIds;
     for (const runId of activeRunIds) {
-      const steps = yield* store.steps(runId);
+      const steps = yield* stepsByPrefix(runId, "autopilot-");
       const ap = autopilotOf(steps);
       if (ap === null || !isDiscussionAutopilotActive(ap)) continue;
       const stop = yield* readAutopilotStop(runId, ap.autopilotId);
@@ -14070,7 +14073,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     yield* recoverOrphanedAutoReviseIntents;
     const runIds = yield* store.activeStageReviewDiscussionRunIds;
     for (const runId of runIds) {
-      const steps = yield* store.steps(runId);
+      const steps = yield* stepsByPrefix(runId, "stage-review-");
       for (const review of stageReviewsOf(steps)) {
         if (review.status === "armed" || review.status === "reviewing") {
           yield* watchStageReview(runId, review.reviewId);

@@ -104,7 +104,6 @@ export function AndroidScreenHeader(props: {
             <NativeText
               color={colors["--color-header-foreground"]}
               maxLines={1}
-              overflow="ellipsis"
               style={titleTypography}
             >
               {props.title}
@@ -114,7 +113,6 @@ export function AndroidScreenHeader(props: {
               <NativeText
                 color={colors["--color-header-foreground"]}
                 maxLines={1}
-                overflow="ellipsis"
                 style={titleTypography}
               >
                 {props.title}
@@ -127,7 +125,6 @@ export function AndroidScreenHeader(props: {
                       : colors["--color-foreground-muted"]
                   }
                   maxLines={1}
-                  overflow="ellipsis"
                   style={subtitleTypography}
                 >
                   {props.subtitle}

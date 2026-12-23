@@ -234,7 +234,7 @@ export function DiscussionListPane(props: DiscussionListPaneProps) {
           keyboardShouldPersistTaps="handled"
           contentContainerStyle={{
             paddingTop: 8,
-            paddingBottom: bottomClearance + 84,
+            paddingBottom: Math.max(bottomClearance + 16, fabBottom + 76),
           }}
           ListEmptyComponent={
             <View className="px-4 pt-12">

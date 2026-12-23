@@ -85,7 +85,7 @@ import {
 import { AsyncResult, Atom } from "effect/reactivity";
 import * as Haptics from "expo-haptics";
 import { part, plural, T, useGT, useMessages } from "gt-react-native";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Pressable,
   ScrollView,
@@ -110,6 +110,7 @@ import { ErrorBanner } from "../../components/ui/ErrorBanner";
 import { OverlayPortal } from "../../components/ui/OverlayPortal";
 import { ScreenContent } from "../../components/ui/ScreenContent";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
+import { Sheet } from "../../components/ui/Sheet";
 import { Toast } from "../../components/ui/Toast";
 import { useBarOverlap } from "../../components/ui/useBarInset";
 import { useHardwareBack } from "../../lib/backHandler";
@@ -161,10 +162,13 @@ import {
   createDraftMentionPin,
   createInitialComposerRoomState,
   deriveInitialDraftSelections,
+  DISCUSSION_WINDOW_STEP_TURNS,
   discussionDestructiveStateSnapshot,
   discussionProcessCollapsedRowKey,
   discussionPromptRowKey,
   discussionReplyRowKey,
+  expandDiscussionTurnWindowEarlier,
+  expandDiscussionTurnWindowNewer,
   filterPendingRequestsForTurn,
   findFeedRowIndexByKey,
   formatAudienceLabel,
@@ -179,16 +183,20 @@ import {
   providerDisplayNamesMap,
   providerForInstance,
   reconcileComposerRoomState,
+  resolveDiscussionCompactStatusPriority,
   resolveDiscussionImplementationInheritedFrom,
   resolveDiscussionImplementationRuntimeMode,
   resolveDiscussionImplementSheetDefaults,
   resolveDiscussionImplementSubmitTransition,
   resolveDiscussionJumpPlan,
+  resolveDiscussionMainRoomFocusWindow,
   resolveDiscussionMemberMemoryToggleState,
   resolveDiscussionPublicTurns,
   resolveDiscussionRuntimeModeState,
   resolveDiscussionTopStrip,
   resolveDiscussionTurnJumpRowKey,
+  resolveDiscussionTurnWindow,
+  resolveDiscussionTurnWindowForJump,
   resolveDiscussionViewCollapsibleProcesses,
   resolveFirstDiscussionRecipients,
   resolveRuntimeModeTargetSelections,
@@ -198,6 +206,7 @@ import {
   selectDiscussionImplementationTargetTurn,
   sharedRuntimeModeLimitsInstance,
   shouldRedirectDiscussionToWorkflowRun,
+  shouldSuppressDiscussionTopStripForCompactStatus,
   updateDraftMentionPinOnPromptChange,
   type DiscussionComposerRoomState,
   type DiscussionDestructiveSnapshot,
@@ -209,6 +218,7 @@ import {
   type DiscussionIndependentTabSelection,
   type DiscussionProviderLimitsState,
   type DiscussionTurn,
+  type DiscussionTurnWindow,
   type DraftDiscussionMember,
   type DraftMentionPin,
 } from "./discussionHelpers";
@@ -1052,7 +1062,11 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const pendingJumpRef = useRef<{
     readonly scopeKey: string;
     readonly rowKey: string;
+    readonly turn?: number | undefined;
+    readonly target?: "prompt" | "summary" | undefined;
   } | null>(null);
+  const listReadyScopeRef = useRef<string | null>(null);
+  const pendingScrollToEndScopeRef = useRef<string | null>(null);
 
   const projects = useProjects();
   const rawConfig = useEnvironmentServerConfig(environmentId);
@@ -1101,22 +1115,35 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const serverConfig = serverConfigForCwd(rawConfig, project?.workspaceRoot ?? null);
   const names = providerDisplayNamesMap(serverConfig?.providers ?? []);
   const implThreadsById = useDiscussionImplementationThreads(environmentId, data?.steps ?? []);
-  const resolvedImplementations = resolveDiscussionLinkableImplementations({
-    steps: data?.steps ?? [],
-    threadsById: implThreadsById,
-  });
+  const resolvedImplementations = useMemo(
+    () =>
+      resolveDiscussionLinkableImplementations({
+        steps: data?.steps ?? [],
+        threadsById: implThreadsById,
+      }),
+    [data?.steps, implThreadsById],
+  );
   const hasLiveImplementation = resolvedImplementations.continueCandidates.length > 0;
   const stagedReview = useStagedDiscussionReview(environmentId, runId);
   const requestedPublicFocus = useRequestedDiscussionPublicFocus(environmentId, runId);
 
-  const roster = input && data ? resolveDiscussionRoster(input.participants, data.steps) : null;
-  const members = roster?.participants ?? [];
-  const activeMembers = roster?.activeMembers ?? [];
-  const removedMembers = roster?.removedMembers ?? [];
-  const removedMemberSet = new Set(removedMembers);
+  const roster = useMemo(
+    () => (input && data ? resolveDiscussionRoster(input.participants, data.steps) : null),
+    [input, data],
+  );
+  const members = useMemo(() => roster?.participants ?? [], [roster]);
+  const activeMembers = useMemo(() => roster?.activeMembers ?? [], [roster]);
+  const removedMembers = useMemo(() => roster?.removedMembers ?? [], [roster]);
+  const removedMemberSet = useMemo(() => new Set(removedMembers), [removedMembers]);
 
-  const timeline = input && data ? discussionTimeline(input, data.steps) : [];
-  const publicTurns = resolveDiscussionPublicTurns(timeline, members.length);
+  const timeline = useMemo(
+    () => (input && data ? discussionTimeline(input, data.steps) : []),
+    [input, data],
+  );
+  const publicTurns = useMemo(
+    () => resolveDiscussionPublicTurns(timeline, members.length),
+    [timeline, members.length],
+  );
   const latest = timeline.at(-1)?.message;
   const turn = timeline.length;
   const latestAllTurn = timeline.at(-1)?.turn ?? -1;
@@ -1198,6 +1225,11 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     () => new Set(),
   );
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+  const [turnWindowState, setTurnWindowState] = useState<{
+    readonly scopeKey: string;
+    readonly window: DiscussionTurnWindow | null;
+  }>(() => ({ scopeKey: "", window: null }));
+  const [statusSheetOpen, setStatusSheetOpen] = useState(false);
   const [copyToast, setCopyToast] = useState<{
     readonly id: number;
     readonly message: string;
@@ -1304,23 +1336,28 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     }, [ownerKey]),
   );
 
-  useHardwareBack(sheetOpen || optionsSheetOpen || implementSheetOpen || autopilotSheetOpen, () => {
-    cancelPendingDiscussionModelPicker(ownerKey);
-    if (autopilotSheetOpen) {
-      if (!autopilotSubmitting) {
-        setAutopilotSheetOpen(false);
+  useHardwareBack(
+    sheetOpen || optionsSheetOpen || implementSheetOpen || autopilotSheetOpen || statusSheetOpen,
+    () => {
+      cancelPendingDiscussionModelPicker(ownerKey);
+      if (autopilotSheetOpen) {
+        if (!autopilotSubmitting) {
+          setAutopilotSheetOpen(false);
+        }
+      } else if (implementSheetOpen) {
+        if (!implementSubmitting) {
+          setImplementSheetOpen(false);
+        }
+      } else if (statusSheetOpen) {
+        setStatusSheetOpen(false);
+      } else if (optionsSheetOpen) {
+        setOptionsSheetOpen(false);
+      } else {
+        setSheetOpen(false);
       }
-    } else if (implementSheetOpen) {
-      if (!implementSubmitting) {
-        setImplementSheetOpen(false);
-      }
-    } else if (optionsSheetOpen) {
-      setOptionsSheetOpen(false);
-    } else {
-      setSheetOpen(false);
-    }
-    return true;
-  });
+      return true;
+    },
+  );
 
   const handlePendingApprovalChange = useCallback((replyKey: string, hasPending: boolean) => {
     setPendingApprovalReplyKeys((previous) => {
@@ -1344,6 +1381,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       cancelPendingDiscussionModelPicker(ownerKey);
       setImplementSheetOpen(false);
       setAutopilotSheetOpen(false);
+      setStatusSheetOpen(false);
     }
     setAudience(next);
   };
@@ -1367,6 +1405,20 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       setActivityOpenState({ scopeKey: "", keys: EMPTY_STRING_SET });
       setProcessOpenOverridesState({ scopeKey: "", overrides: EMPTY_PROCESS_OVERRIDES });
       setRawComposerState((prev) => ({ ...prev, initializedFromDetail: true, audience: null }));
+    }
+    if (requestedPublicFocus.turn !== undefined) {
+      const targetScopeKey = `${runKey}:public`;
+      const currentWindow =
+        turnWindowState.scopeKey === targetScopeKey ? turnWindowState.window : null;
+      const nextWindow = resolveDiscussionMainRoomFocusWindow({
+        timeline,
+        memberCount: members.length,
+        targetTurn: requestedPublicFocus.turn,
+        currentWindow,
+      });
+      if (nextWindow !== currentWindow || turnWindowState.scopeKey !== targetScopeKey) {
+        setTurnWindowState({ scopeKey: targetScopeKey, window: nextWindow });
+      }
     }
   }
 
@@ -1423,13 +1475,25 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       ? "normal"
       : responseMode;
 
-  const scopedTimeline = discussionViewItems(timeline, audience, members.length);
+  const scopedTimeline = useMemo(
+    () => discussionViewItems(timeline, audience, members.length),
+    [timeline, audience, members.length],
+  );
   // Compute fallback request ownership across the FULL timeline so reused independent threads
   // never render turnId-less requests in two channels at once.
-  const latestReplyKeyMap = latestReplyKeyByThread(timeline, environmentId);
-  const priorRoundCount = discussionIndependentPriorRoundCount(timeline);
-  const runningScopes = discussionRunningScopes(timeline, members.length, !ended);
-  const branches = discussionBranchSummaries(timeline, members.length);
+  const latestReplyKeyMap = useMemo(
+    () => latestReplyKeyByThread(timeline, environmentId),
+    [timeline, environmentId],
+  );
+  const priorRoundCount = useMemo(() => discussionIndependentPriorRoundCount(timeline), [timeline]);
+  const runningScopes = useMemo(
+    () => discussionRunningScopes(timeline, members.length, !ended),
+    [timeline, members.length, ended],
+  );
+  const branches = useMemo(
+    () => discussionBranchSummaries(timeline, members.length),
+    [timeline, members.length],
+  );
 
   const mentioned = discussionMentions(currentPrompt, members);
   const recipients = mentioned && mentioned.length > 0 ? mentioned : activeEligible;
@@ -1721,7 +1785,10 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                     ? gt`No active members available in this channel.`
                     : null;
 
-  const stepByName = new Map((data?.steps ?? []).map((step) => [step.name, step]));
+  const stepByName = useMemo(
+    () => new Map((data?.steps ?? []).map((step) => [step.name, step])),
+    [data?.steps],
+  );
   const latestScopedTurnItem = scopedTimeline.at(-1) ?? null;
   const latestScopedSummary = latestScopedTurnItem
     ? discussionTurnSummary(data?.steps ?? [], latestScopedTurnItem.turn, stepByName)
@@ -1849,102 +1916,177 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     };
   }
 
-  const collapsibleProcessState = resolveDiscussionViewCollapsibleProcesses({
-    turns: scopedTimeline,
-    steps: data?.steps,
-    stepByName,
-    latestAllTurn,
-    runEnded: ended,
-    runStatus: run?.status ?? "waiting",
-    processOpenOverrides,
-  });
-
-  const feedRows = buildDiscussionFeedRows({
-    turns: scopedTimeline,
-    members,
-    steps: data?.steps,
-    stepByName,
-    latestAllTurn,
-    runEnded: ended,
-    runStatus: run?.status ?? "waiting",
-    processOpenOverrides,
-    independentTabByTurn,
-    pendingMembersByTurn,
-    shouldIncludeSummary: (turnItem) => {
-      const summaryState = discussionTurnSummary(data?.steps ?? [], turnItem.turn, stepByName);
-      if (summaryState.status !== null) return true;
-      if ((resolvedImplementations.byTurn.get(turnItem.turn)?.length ?? 0) > 0) return true;
-      const turnRunning = isDiscussionTurnRunning({
-        turn: turnItem.turn,
-        message: turnItem.message,
-        replies: turnItem.replies,
-        stepNames: stepByName,
-        summaryStatus: null,
+  const collapsibleProcessState = useMemo(
+    () =>
+      resolveDiscussionViewCollapsibleProcesses({
+        turns: scopedTimeline,
+        steps: data?.steps,
+        stepByName,
         latestAllTurn,
         runEnded: ended,
         runStatus: run?.status ?? "waiting",
-      });
-      if (turnRunning) return false;
-      const hasCompletedReply = turnItem.replies.some(
-        ({ step }) =>
-          step?.status === "completed" &&
-          typeof step.result === "string" &&
-          step.result.trim().length > 0 &&
-          step.result.trim() !== DISCUSSION_PASS,
-      );
-      if (!hasCompletedReply) return false;
-      if (canImplement && isDiscussionPublicTurn(turnItem.message, members.length)) return true;
-      if (!canSummarizeAnyTurn) return false;
-      return resolveTurnSummaryTarget({
-        turnItem,
-        members,
-        removedMembers: removedMemberSet,
-        summaryModel,
-      }).canSummarize;
-    },
-  });
+        processOpenOverrides,
+      }),
+    [
+      scopedTimeline,
+      data?.steps,
+      stepByName,
+      latestAllTurn,
+      ended,
+      run?.status,
+      processOpenOverrides,
+    ],
+  );
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Scroll to the requested stage review turn and clear the external navigation focus atom.
+  const activeTurnWindow =
+    turnWindowState.scopeKey === viewScopeKey ? turnWindowState.window : null;
+  const resolvedWindow = useMemo(
+    () => resolveDiscussionTurnWindow(scopedTimeline.length, activeTurnWindow),
+    [scopedTimeline.length, activeTurnWindow],
+  );
+  const windowedTurns = useMemo(
+    () => scopedTimeline.slice(resolvedWindow.startIndex, resolvedWindow.endIndex),
+    [scopedTimeline, resolvedWindow.startIndex, resolvedWindow.endIndex],
+  );
+
+  const feedRows = useMemo(
+    () =>
+      buildDiscussionFeedRows({
+        turns: windowedTurns,
+        members,
+        steps: data?.steps,
+        stepByName,
+        latestAllTurn,
+        runEnded: ended,
+        runStatus: run?.status ?? "waiting",
+        processOpenOverrides,
+        independentTabByTurn,
+        pendingMembersByTurn,
+        shouldIncludeSummary: (turnItem) => {
+          const summaryState = discussionTurnSummary(data?.steps ?? [], turnItem.turn, stepByName);
+          if (summaryState.status !== null) return true;
+          if ((resolvedImplementations.byTurn.get(turnItem.turn)?.length ?? 0) > 0) return true;
+          const turnRunning = isDiscussionTurnRunning({
+            turn: turnItem.turn,
+            message: turnItem.message,
+            replies: turnItem.replies,
+            stepNames: stepByName,
+            summaryStatus: null,
+            latestAllTurn,
+            runEnded: ended,
+            runStatus: run?.status ?? "waiting",
+          });
+          if (turnRunning) return false;
+          const hasCompletedReply = turnItem.replies.some(
+            ({ step }) =>
+              step?.status === "completed" &&
+              typeof step.result === "string" &&
+              step.result.trim().length > 0 &&
+              step.result.trim() !== DISCUSSION_PASS,
+          );
+          if (!hasCompletedReply) return false;
+          if (canImplement && isDiscussionPublicTurn(turnItem.message, members.length)) return true;
+          if (!canSummarizeAnyTurn) return false;
+          return resolveTurnSummaryTarget({
+            turnItem,
+            members,
+            removedMembers: removedMemberSet,
+            summaryModel,
+          }).canSummarize;
+        },
+      }),
+    [
+      windowedTurns,
+      members,
+      data?.steps,
+      stepByName,
+      latestAllTurn,
+      ended,
+      run?.status,
+      processOpenOverrides,
+      independentTabByTurn,
+      pendingMembersByTurn,
+      resolvedImplementations.byTurn,
+      canImplement,
+      canSummarizeAnyTurn,
+      removedMemberSet,
+      summaryModel,
+    ],
+  );
+
+  const flushPendingScroll = useCallback(() => {
+    if (listReadyScopeRef.current !== viewScopeKey) return;
+    if (
+      pendingScrollToEndScopeRef.current === viewScopeKey &&
+      resolvedWindow.isAtLatest &&
+      feedRows.length > 0
+    ) {
+      pendingScrollToEndScopeRef.current = null;
+      void listRef.current?.scrollToEnd({ animated: false });
+      return;
+    }
+    const pending = pendingJumpRef.current;
+    if (pending === null) return;
+    if (pending.scopeKey !== viewScopeKey) {
+      return;
+    }
+    const resolvedKey =
+      pending.turn !== undefined && pending.target !== undefined
+        ? resolveDiscussionTurnJumpRowKey({
+            rows: feedRows,
+            turn: pending.turn,
+            target: pending.target,
+          })
+        : pending.rowKey;
+    const index = findFeedRowIndexByKey(feedRows, resolvedKey);
+    if (index < 0 || index >= feedRows.length) return;
+    pendingJumpRef.current = null;
+    void listRef.current?.scrollToIndex({ index, animated: true, viewOffset: 8 });
+  }, [feedRows, resolvedWindow.isAtLatest, viewScopeKey]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Scroll to the requested stage review turn and clear the external navigation focus atom once matched.
   useEffect(() => {
     if (requestedPublicFocus === null || !hasChatDetail) return;
-    clearRequestedDiscussionPublicFocus(environmentId, runId);
-    if (requestedPublicFocus.turn === undefined) return;
+    if (requestedPublicFocus.turn === undefined) {
+      clearRequestedDiscussionPublicFocus(environmentId, runId);
+      return;
+    }
     const targetScopeKey = `${runKey}:public`;
+    if (viewScopeKey !== targetScopeKey) return;
+    const targetIndex = scopedTimeline.findIndex((item) => item.turn === requestedPublicFocus.turn);
+    clearRequestedDiscussionPublicFocus(environmentId, runId);
+    if (targetIndex < 0) return;
     const targetRowKey = discussionPromptRowKey(requestedPublicFocus.turn);
-    if (viewScopeKey === targetScopeKey) {
+    pendingScrollToEndScopeRef.current = null;
+    if (listReadyScopeRef.current === targetScopeKey) {
       const index = findFeedRowIndexByKey(feedRows, targetRowKey);
       if (index >= 0 && index < feedRows.length) {
         pendingJumpRef.current = null;
-        listRef.current?.scrollToIndex({ index, animated: true, viewOffset: 8 });
+        void listRef.current?.scrollToIndex({ index, animated: true, viewOffset: 8 });
         return;
       }
     }
-    pendingJumpRef.current = { scopeKey: targetScopeKey, rowKey: targetRowKey };
+    pendingJumpRef.current = {
+      scopeKey: targetScopeKey,
+      rowKey: targetRowKey,
+      turn: requestedPublicFocus.turn,
+      target: "prompt",
+    };
   }, [
     environmentId,
     feedRows,
     hasChatDetail,
-    listRef,
-    pendingJumpRef,
     requestedPublicFocus,
     runId,
     runKey,
+    scopedTimeline,
     viewScopeKey,
   ]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Scroll to a deferred target row once LegendList commits updated rows after tab switch or process expand/collapse.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Scroll to a deferred target row or latest bottom once LegendList commits updated rows after window change, tab switch, or process expand/collapse.
   useEffect(() => {
-    const pending = pendingJumpRef.current;
-    if (pending === null) return;
-    if (pending.scopeKey !== viewScopeKey) {
-      pendingJumpRef.current = null;
-      return;
-    }
-    const index = findFeedRowIndexByKey(feedRows, pending.rowKey);
-    if (index < 0 || index >= feedRows.length) return;
-    pendingJumpRef.current = null;
-    listRef.current?.scrollToIndex({ index, animated: true, viewOffset: 8 });
-  }, [feedRows, listRef, pendingJumpRef, viewScopeKey]);
+    flushPendingScroll();
+  }, [flushPendingScroll]);
 
   const setProcessOpenOverride = (targetTurn: number, open: boolean) => {
     setProcessOpenOverridesState((previous) => {
@@ -2017,6 +2159,24 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
 
   const handleJumpToTurn = (targetTurn: number, target: "prompt" | "summary" = "prompt") => {
     setSheetOpen(false);
+    const targetIndex = scopedTimeline.findIndex((item) => item.turn === targetTurn);
+    if (targetIndex < 0) return;
+    const nextWindow = resolveDiscussionTurnWindowForJump(
+      scopedTimeline.length,
+      targetIndex,
+      activeTurnWindow,
+    );
+    if (nextWindow !== activeTurnWindow) {
+      pendingScrollToEndScopeRef.current = null;
+      pendingJumpRef.current = {
+        scopeKey: viewScopeKey,
+        rowKey: discussionPromptRowKey(targetTurn),
+        turn: targetTurn,
+        target,
+      };
+      setTurnWindowState({ scopeKey: viewScopeKey, window: nextWindow });
+      return;
+    }
     handleJumpToRow(
       resolveDiscussionTurnJumpRowKey({
         rows: feedRows,
@@ -2026,7 +2186,44 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     );
   };
 
+  const handleJumpToLatest = () => {
+    void Haptics.selectionAsync();
+    pendingJumpRef.current = null;
+    if (!resolvedWindow.isAtLatest) {
+      pendingScrollToEndScopeRef.current = viewScopeKey;
+      setTurnWindowState({ scopeKey: viewScopeKey, window: null });
+      return;
+    }
+    if (feedRows.length > 0) {
+      void listRef.current?.scrollToEnd({ animated: true });
+    }
+  };
+
   const handleJumpToPendingApproval = (target: DiscussionComposerPendingApprovalTarget) => {
+    const targetIndex = scopedTimeline.findIndex((item) => item.turn === target.turn);
+    if (targetIndex >= 0) {
+      const nextWindow = resolveDiscussionTurnWindowForJump(
+        scopedTimeline.length,
+        targetIndex,
+        activeTurnWindow,
+      );
+      if (nextWindow !== activeTurnWindow) {
+        pendingScrollToEndScopeRef.current = null;
+        pendingJumpRef.current = { scopeKey: viewScopeKey, rowKey: target.rowKey };
+        if (
+          latestScopedTurnItem !== null &&
+          latestScopedTurnItem.turn === target.turn &&
+          latestScopedTurnItem.message.visibility === "independent"
+        ) {
+          setIndependentTabByTurn((previous) => ({
+            ...previous,
+            [target.turn]: target.memberIndex,
+          }));
+        }
+        setTurnWindowState({ scopeKey: viewScopeKey, window: nextWindow });
+        return;
+      }
+    }
     const plan = resolveDiscussionJumpPlan({
       rows: feedRows,
       rowKey: target.rowKey,
@@ -2233,8 +2430,12 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     pendingJumpRef.current = null;
     clearStagedDiscussionReview(environmentId, runId);
     setPromptForScope(scope, "");
-    setShowScrollToBottom(false);
-    listRef.current?.scrollToEnd({ animated: true });
+    if (!resolvedWindow.isAtLatest) {
+      pendingScrollToEndScopeRef.current = viewScopeKey;
+      setTurnWindowState({ scopeKey: viewScopeKey, window: null });
+    } else {
+      void listRef.current?.scrollToEnd({ animated: true });
+    }
     detail.refresh();
   };
 
@@ -3891,6 +4092,78 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     runningBackgroundBranch,
   });
 
+  const showAutopilotBanner = Boolean(
+    audience === null && supportsDiscussionAutopilot && autopilotRecord && autopilotDisplay,
+  );
+  const showActiveStageReviewBanner = Boolean(
+    !autopilotOwnsStageReviewBanner(activeStageReview) &&
+    audience === null &&
+    activeStageReview &&
+    activeStageReviewDisplay &&
+    !ended &&
+    run?.status !== "paused",
+  );
+  const showFailedStageReviewBanner = Boolean(
+    !showActiveStageReviewBanner &&
+    !autopilotOwnsStageReviewBanner(latestFailedStageReview) &&
+    audience === null &&
+    latestFailedStageReview &&
+    !ended &&
+    !archived &&
+    run?.status !== "paused",
+  );
+  const compactStatus = resolveDiscussionCompactStatusPriority({
+    hasAutopilot: showAutopilotBanner,
+    autopilotStatus: autopilotRecord?.status ?? null,
+    hasActiveStageReview: showActiveStageReviewBanner,
+    activeStageReviewStatus: activeStageReview?.status ?? null,
+    hasFailedStageReview: showFailedStageReviewBanner,
+  });
+  const hideTopStripForCompactStatus = shouldSuppressDiscussionTopStripForCompactStatus(
+    topStrip?.kind ?? null,
+    compactStatus.primary !== null,
+  );
+  const effectiveTopStrip = hideTopStripForCompactStatus ? null : topStrip;
+
+  const listExtraData = useMemo(
+    () => ({
+      stepsLength: data?.steps.length ?? 0,
+      runStartedAt: data?.run.startedAt ?? null,
+      formatMessageTime,
+      latestAllTurn,
+      summarizingTurns,
+      summaryModel,
+      canUpdate,
+      runStatus: run?.status,
+      collapsedReplyKeys,
+      activityOpenReplyKeys,
+      pendingApprovalReplyKeys,
+      independentTabByTurn,
+      processOpenOverrides,
+      canImplement,
+      hasLiveImplementation,
+      implementations: resolvedImplementations.implementations,
+    }),
+    [
+      data?.steps.length,
+      data?.run.startedAt,
+      formatMessageTime,
+      latestAllTurn,
+      summarizingTurns,
+      summaryModel,
+      canUpdate,
+      run?.status,
+      collapsedReplyKeys,
+      activityOpenReplyKeys,
+      pendingApprovalReplyKeys,
+      independentTabByTurn,
+      processOpenOverrides,
+      canImplement,
+      hasLiveImplementation,
+      resolvedImplementations.implementations,
+    ],
+  );
+
   const renderFeedRow = ({ item: row }: { readonly item: DiscussionFeedRow }) => {
     if (!data) return null;
     if (row.kind === "turn-prompt") {
@@ -4109,15 +4382,17 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         ) : (
           <View className="flex-1">
             {/* Single conditional 32dp top strip (never stacked): Needs approval > Private back > Implementing / Ready > Background branch */}
-            {topStrip !== null ? (
+            {effectiveTopStrip !== null ? (
               <View style={barOverlap > 0 ? { marginTop: barOverlap } : undefined}>
-                {topStrip.kind === "impl-needs-approval" ? (
+                {effectiveTopStrip.kind === "impl-needs-approval" ? (
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={gt`Open implementation needing approval`}
                     onPress={() => {
                       void Haptics.selectionAsync();
-                      handleOpenImplementationThread(topStrip.implementation.link.threadId);
+                      handleOpenImplementationThread(
+                        effectiveTopStrip.implementation.link.threadId,
+                      );
                     }}
                     className="h-8 flex-row items-center justify-between gap-2 border-b border-warning-border bg-warning px-3.5 active:opacity-75"
                   >
@@ -4133,7 +4408,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                       >
                         {gt`${{
                           label: formatDiscussionImplementationLabel(
-                            topStrip.implementation,
+                            effectiveTopStrip.implementation,
                             members,
                             gt`Implementation`,
                           ),
@@ -4144,7 +4419,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                       {gt({ context: "verb, opens the implementation thread" })`Open`}
                     </Text>
                   </Pressable>
-                ) : topStrip.kind === "private-back" ? (
+                ) : effectiveTopStrip.kind === "private-back" ? (
                   <View className="h-8 flex-row items-center justify-between gap-2 border-b border-border-subtle bg-subtle/40 px-3.5">
                     <Pressable
                       accessibilityRole="button"
@@ -4166,13 +4441,15 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                       {gt`Keeps main room context`}
                     </Text>
                   </View>
-                ) : topStrip.kind === "impl-running" ? (
+                ) : effectiveTopStrip.kind === "impl-running" ? (
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={gt`Open running implementation`}
                     onPress={() => {
                       void Haptics.selectionAsync();
-                      handleOpenImplementationThread(topStrip.implementation.link.threadId);
+                      handleOpenImplementationThread(
+                        effectiveTopStrip.implementation.link.threadId,
+                      );
                     }}
                     className="h-8 flex-row items-center justify-between gap-2 border-b border-border-subtle bg-subtle/40 px-3.5 active:opacity-75"
                   >
@@ -4184,7 +4461,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                       >
                         {gt`${{
                           label: formatDiscussionImplementationLabel(
-                            topStrip.implementation,
+                            effectiveTopStrip.implementation,
                             members,
                             gt`Implementation`,
                           ),
@@ -4195,7 +4472,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                       {gt({ context: "verb, opens the implementation thread" })`Open`}
                     </Text>
                   </Pressable>
-                ) : topStrip.kind === "impl-ready" ? (
+                ) : effectiveTopStrip.kind === "impl-ready" ? (
                   <View className="h-8 flex-row items-center justify-between gap-2 border-b border-border-subtle bg-subtle/40 px-3.5">
                     <Pressable
                       accessibilityRole="button"
@@ -4203,7 +4480,9 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                       hitSlop={6}
                       onPress={() => {
                         void Haptics.selectionAsync();
-                        handleOpenImplementationThread(topStrip.implementation.link.threadId);
+                        handleOpenImplementationThread(
+                          effectiveTopStrip.implementation.link.threadId,
+                        );
                       }}
                       className="min-w-0 flex-1 flex-row items-center gap-1.5 active:opacity-70"
                     >
@@ -4214,7 +4493,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                       >
                         {gt`${{
                           label: formatDiscussionImplementationLabel(
-                            topStrip.implementation,
+                            effectiveTopStrip.implementation,
                             members,
                             gt`Implementation`,
                           ),
@@ -4229,7 +4508,9 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                           hitSlop={6}
                           onPress={() => {
                             void Haptics.selectionAsync();
-                            void handleStageReviewForImplementation(topStrip.implementation);
+                            void handleStageReviewForImplementation(
+                              effectiveTopStrip.implementation,
+                            );
                           }}
                           className="h-6 items-center justify-center rounded-full bg-primary px-2.5 py-0 active:opacity-75"
                         >
@@ -4248,7 +4529,9 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                         hitSlop={6}
                         onPress={() => {
                           void Haptics.selectionAsync();
-                          handleOpenImplementationThread(topStrip.implementation.link.threadId);
+                          handleOpenImplementationThread(
+                            effectiveTopStrip.implementation.link.threadId,
+                          );
                         }}
                         className="active:opacity-70"
                       >
@@ -4264,7 +4547,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                     accessibilityLabel={gt`Jump to active channel`}
                     onPress={() => {
                       void Haptics.selectionAsync();
-                      selectAudience(topStrip.branch.audience);
+                      selectAudience(effectiveTopStrip.branch.audience);
                     }}
                     className="h-8 flex-row items-center justify-between gap-2 border-b border-border-subtle bg-subtle/40 px-3.5 active:opacity-75"
                   >
@@ -4276,7 +4559,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                       >
                         {gt`${{
                           channel: formatAudienceLabel(
-                            topStrip.branch.audience,
+                            effectiveTopStrip.branch.audience,
                             members,
                             gt`Main room`,
                           ),
@@ -4390,587 +4673,305 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
               </View>
             ) : null}
 
-            {audience === null &&
-            supportsDiscussionAutopilot &&
-            autopilotRecord &&
-            autopilotDisplay ? (
+            {/* Compact single-row status bar (keeps transcript space open; full details in Sheet) */}
+            {compactStatus.primary !== null ? (
               <View
-                className={`mx-3.5 mt-2 gap-2 rounded-2xl border px-3.5 py-2.5 ${
-                  autopilotDisplay.tone === "warning"
+                style={
+                  effectiveTopStrip === null && barOverlap > 0
+                    ? { marginTop: barOverlap }
+                    : undefined
+                }
+                className={`flex-row items-center justify-between gap-2 border-b px-3.5 py-2 ${
+                  (compactStatus.primary === "autopilot" && autopilotDisplay?.tone === "warning") ||
+                  (compactStatus.primary === "stage-review" &&
+                    activeStageReviewDisplay?.tone === "warning") ||
+                  compactStatus.primary === "stage-review-failed"
                     ? "border-warning-border bg-warning"
                     : "border-border-subtle bg-grouped-card"
                 }`}
               >
-                <View className="gap-1">
-                  <View className="flex-row flex-wrap items-center justify-between gap-2">
-                    <View className="min-w-0 flex-1 flex-row items-center gap-2">
-                      <View
-                        className={`size-2 shrink-0 rounded-full ${
-                          autopilotDisplay.tone === "warning"
-                            ? "bg-warning-foreground"
-                            : autopilotDisplay.tone === "success"
-                              ? "bg-adaptive-emerald-600-400"
-                              : autopilotDisplay.tone === "info"
-                                ? "bg-primary"
-                                : "bg-foreground-muted"
-                        }`}
-                      />
-                      <Text
-                        numberOfLines={1}
-                        className={`min-w-0 shrink font-t3-semibold text-xs ${
-                          autopilotDisplay.tone === "warning"
-                            ? "text-warning-foreground"
-                            : "text-foreground"
-                        }`}
-                      >
-                        {autopilotDisplay.title}
-                      </Text>
-                      <View className="shrink-0 rounded-full bg-card/80 px-2 py-0.5">
-                        <Text className="font-t3-medium text-2xs text-foreground-secondary">
-                          {autopilotDisplay.badge}
-                        </Text>
-                      </View>
-                    </View>
-                  </View>
-
-                  {autopilotRecord.discussionRoundCount > 0 ||
-                  autopilotRecord.stageCount > 0 ||
-                  autopilotRecord.revisionCount > 0 ? (
-                    <Text
-                      className={`text-2xs ${
-                        autopilotDisplay.tone === "warning"
-                          ? "text-warning-foreground"
-                          : "text-foreground-muted"
-                      }`}
-                    >
-                      {[
-                        autopilotRecord.discussionRoundCount > 0
-                          ? gt`${plural(
-                              { count: autopilotRecord.discussionRoundCount },
-                              {
-                                one: part`${{ count: autopilotRecord.discussionRoundCount }} round`,
-                                other: part`${{ count: autopilotRecord.discussionRoundCount }} rounds`,
-                              },
-                            )}`
-                          : null,
-                        autopilotRecord.stageCount > 0
-                          ? gt`${plural(
-                              { count: autopilotRecord.stageCount },
-                              {
-                                one: part`${{ count: autopilotRecord.stageCount }} stage`,
-                                other: part`${{ count: autopilotRecord.stageCount }} stages`,
-                              },
-                            )}`
-                          : null,
-                        autopilotRecord.revisionCount > 0
-                          ? gt`${plural(
-                              { count: autopilotRecord.revisionCount },
-                              {
-                                one: part`${{ count: autopilotRecord.revisionCount }} revision`,
-                                other: part`${{ count: autopilotRecord.revisionCount }} revisions`,
-                              },
-                            )}`
-                          : null,
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
-                    </Text>
-                  ) : null}
-
-                  {autopilotDisplay.description ? (
-                    <Text
-                      className={`text-2xs leading-relaxed ${
-                        autopilotDisplay.tone === "warning"
-                          ? "text-warning-foreground"
-                          : autopilotRecord.status === "delivered" &&
-                              autopilotRecord.deliverySummary
-                            ? "text-foreground"
-                            : "text-foreground-muted"
-                      }`}
-                    >
-                      {autopilotDisplay.description}
-                    </Text>
-                  ) : null}
-
-                  {autopilotRecord.pauseEvidence ? (
-                    <View className="rounded-xl border border-warning-border bg-card/70 px-2.5 py-1.5">
-                      <Text className="text-2xs leading-relaxed text-foreground">
-                        {gt`Matched evidence: ${{ evidence: autopilotRecord.pauseEvidence }}`}
-                      </Text>
-                    </View>
-                  ) : null}
-
-                  {autopilotRecord.pauseRule ? (
-                    <Text
-                      className={`text-2xs ${
-                        autopilotDisplay.tone === "warning"
-                          ? "text-warning-foreground"
-                          : "text-foreground-muted"
-                      }`}
-                    >
-                      {gt`Pause rule: ${{ rule: autopilotRecord.pauseRule }}`}
-                    </Text>
-                  ) : autopilotDisplay.canEditRule ? (
-                    <Text
-                      className={`text-2xs ${
-                        autopilotDisplay.tone === "warning"
-                          ? "text-warning-foreground"
-                          : "text-foreground-muted"
-                      }`}
-                    >
-                      {gt`Pause rule: None (runs autonomously to completion)`}
-                    </Text>
-                  ) : null}
-                </View>
-
-                <View className="flex-row flex-wrap items-center gap-1.5">
-                  {autopilotRecord.activeThreadId ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={gt`Open thread`}
-                      hitSlop={4}
-                      onPress={() => {
-                        void Haptics.selectionAsync();
-                        if (autopilotRecord.activeThreadId) {
-                          handleOpenImplementationThread(autopilotRecord.activeThreadId);
-                        }
-                      }}
-                      className={`h-8 items-center justify-center rounded-full px-3 active:opacity-75 ${
-                        autopilotRecord.status === "waiting_on_user"
-                          ? "bg-primary"
-                          : "border border-border bg-card"
-                      }`}
-                    >
-                      <Text
-                        className={`text-xs ${
-                          autopilotRecord.status === "waiting_on_user"
-                            ? "font-t3-semibold text-primary-foreground"
-                            : "font-t3-medium text-foreground"
-                        }`}
-                      >
-                        {gt`Open thread`}
-                      </Text>
-                    </Pressable>
-                  ) : null}
-                  {canMutateAutopilot && autopilotDisplay.canPause ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={gt({
-                        context: "verb, pauses discussion autopilot",
-                      })`Pause`}
-                      disabled={mutatingAutopilot}
-                      hitSlop={4}
-                      onPress={() => {
-                        void Haptics.selectionAsync();
-                        void handlePauseAutopilot();
-                      }}
-                      className={`h-8 items-center justify-center rounded-full border border-border bg-card px-3 active:opacity-75 ${
-                        mutatingAutopilot ? "opacity-50" : ""
-                      }`}
-                    >
-                      <Text className="font-t3-medium text-xs text-foreground">
-                        {gt({ context: "verb, pauses discussion autopilot" })`Pause`}
-                      </Text>
-                    </Pressable>
-                  ) : null}
-                  {canMutateAutopilot && autopilotDisplay.canResume ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={gt({
-                        context: "verb, resumes discussion autopilot",
-                      })`Resume`}
-                      disabled={mutatingAutopilot}
-                      hitSlop={4}
-                      onPress={() => {
-                        void Haptics.selectionAsync();
-                        void handleResumeAutopilot();
-                      }}
-                      className={`h-8 items-center justify-center rounded-full bg-primary px-3 active:opacity-75 ${
-                        mutatingAutopilot ? "opacity-50" : ""
-                      }`}
-                    >
-                      <Text className="font-t3-semibold text-xs text-primary-foreground">
-                        {gt({ context: "verb, resumes discussion autopilot" })`Resume`}
-                      </Text>
-                    </Pressable>
-                  ) : null}
-                  {canConfigureAutopilot && autopilotDisplay.canEditRule ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={gt`Edit rule`}
-                      disabled={mutatingAutopilot}
-                      hitSlop={4}
-                      onPress={() => {
-                        void Haptics.selectionAsync();
-                        openAutopilotSheet();
-                      }}
-                      className={`h-8 items-center justify-center rounded-full border border-border bg-card px-3 active:opacity-75 ${
-                        mutatingAutopilot ? "opacity-50" : ""
-                      }`}
-                    >
-                      <Text className="font-t3-medium text-xs text-foreground-secondary">
-                        {gt`Edit rule`}
-                      </Text>
-                    </Pressable>
-                  ) : null}
-                  {canStopActiveAutopilot && autopilotDisplay.canStop ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={
-                        autopilotRecord.status === "running" ||
-                        autopilotRecord.status === "waiting_on_user"
-                          ? gt`Emergency stop`
-                          : gt({ context: "verb, stops discussion autopilot" })`Stop`
-                      }
-                      disabled={mutatingAutopilot}
-                      hitSlop={4}
-                      onPress={() => {
-                        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-                        void handleStopAutopilot();
-                      }}
-                      className={`h-8 items-center justify-center rounded-full px-3 active:opacity-75 ${
-                        autopilotRecord.status === "running" ||
-                        autopilotRecord.status === "waiting_on_user"
-                          ? "bg-danger"
-                          : "border border-danger-border bg-danger"
-                      } ${mutatingAutopilot ? "opacity-50" : ""}`}
-                    >
-                      <Text className="font-t3-semibold text-xs text-danger-foreground">
-                        {autopilotRecord.status === "running" ||
-                        autopilotRecord.status === "waiting_on_user"
-                          ? gt`Emergency stop`
-                          : gt({ context: "verb, stops discussion autopilot" })`Stop`}
-                      </Text>
-                    </Pressable>
-                  ) : null}
-                  {canConfigureAutopilot && autopilotDisplay.canStart ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={gt`Autopilot…`}
-                      disabled={mutatingAutopilot}
-                      hitSlop={4}
-                      onPress={() => {
-                        void Haptics.selectionAsync();
-                        openAutopilotSheet();
-                      }}
-                      className={`h-8 items-center justify-center rounded-full bg-primary px-3 active:opacity-75 ${
-                        mutatingAutopilot ? "opacity-50" : ""
-                      }`}
-                    >
-                      <Text className="font-t3-semibold text-xs text-primary-foreground">
-                        {gt`Autopilot…`}
-                      </Text>
-                    </Pressable>
-                  ) : null}
-                </View>
-              </View>
-            ) : null}
-
-            {!autopilotOwnsStageReviewBanner(activeStageReview) &&
-            audience === null &&
-            activeStageReview &&
-            activeStageReviewDisplay &&
-            !ended &&
-            run?.status !== "paused" ? (
-              <View
-                className={`mx-3.5 mt-2 gap-2 rounded-2xl border px-3.5 py-2.5 ${
-                  activeStageReviewDisplay.tone === "warning"
-                    ? "border-warning-border bg-warning"
-                    : "border-border-subtle bg-grouped-card"
-                }`}
-              >
-                <View className="gap-1">
-                  <View className="flex-row items-center gap-2">
-                    <View
-                      className={`size-2 shrink-0 rounded-full ${
-                        activeStageReviewDisplay.tone === "warning"
-                          ? "bg-warning-foreground"
-                          : activeStageReviewDisplay.tone === "success" ||
-                              activeStageReview.status === "awaiting_confirmation"
-                            ? "bg-adaptive-emerald-600-400"
-                            : "bg-primary"
-                      }`}
-                    />
-                    <Text
-                      numberOfLines={1}
-                      className={`min-w-0 flex-1 font-t3-semibold text-xs ${
-                        activeStageReviewDisplay.tone === "warning"
-                          ? "text-warning-foreground"
-                          : "text-foreground"
-                      }`}
-                    >
-                      {activeStageReviewDisplay.title}
-                    </Text>
-                  </View>
-                  {activeStageReviewDisplay.description ? (
-                    <Text
-                      className={`text-2xs ${
-                        activeStageReviewDisplay.tone === "warning"
-                          ? "text-warning-foreground"
-                          : "text-foreground-muted"
-                      }`}
-                    >
-                      {activeStageReviewDisplay.description}
-                    </Text>
-                  ) : null}
-                  {activeStageReviewDisplay.verdictBlockers.length > 0 ? (
-                    <ScrollView
-                      nestedScrollEnabled
-                      showsVerticalScrollIndicator
-                      style={{ maxHeight: 112 }}
-                      contentContainerClassName="gap-0.5 pt-0.5"
-                    >
-                      {(() => {
-                        const seen = new Map<string, number>();
-                        return activeStageReviewDisplay.verdictBlockers.map((blocker) => {
-                          const count = (seen.get(blocker) ?? 0) + 1;
-                          seen.set(blocker, count);
-                          return (
-                            <Text
-                              key={`blocker:${blocker}:${count}`}
-                              className={`text-2xs ${
-                                activeStageReviewDisplay.tone === "warning"
-                                  ? "text-warning-foreground"
-                                  : "text-foreground"
-                              }`}
-                            >
-                              {`• ${blocker}`}
-                            </Text>
-                          );
-                        });
-                      })()}
-                    </ScrollView>
-                  ) : null}
-                </View>
-                {activeStageReview.status === "awaiting_confirmation" ? (
-                  <View className="flex-row flex-wrap items-center gap-1.5">
-                    {activeStageReviewDisplay.tone === "success" ? (
-                      <>
-                        {canUpdate ? (
-                          <Pressable
-                            accessibilityRole="button"
-                            accessibilityLabel={acceptLabel}
-                            disabled={mutatingStageReview}
-                            hitSlop={4}
-                            onPress={() => {
-                              void Haptics.selectionAsync();
-                              void handleAcceptStageReview(activeStageReview);
-                            }}
-                            className={`h-8 items-center justify-center rounded-full bg-primary px-3 active:opacity-75 ${
-                              mutatingStageReview ? "opacity-50" : ""
-                            }`}
-                          >
-                            <Text className="font-t3-semibold text-xs text-primary-foreground">
-                              {acceptLabel}
-                            </Text>
-                          </Pressable>
-                        ) : null}
-                        {canImplement ? (
-                          <Pressable
-                            accessibilityRole="button"
-                            accessibilityLabel={gt`Edit & send revisions…`}
-                            disabled={mutatingStageReview}
-                            hitSlop={4}
-                            onPress={() => {
-                              void Haptics.selectionAsync();
-                              openImplementSheet({
-                                ...(activeStageReview.reviewTurn !== undefined
-                                  ? { turn: activeStageReview.reviewTurn }
-                                  : {}),
-                                targetThreadId: activeStageReview.threadId,
-                                resolveStageReviewId: activeStageReview.reviewId,
-                              });
-                            }}
-                            className={`h-8 items-center justify-center rounded-full border border-border bg-card px-3 active:opacity-75 ${
-                              mutatingStageReview ? "opacity-50" : ""
-                            }`}
-                          >
-                            <Text className="font-t3-medium text-xs text-foreground">
-                              {gt`Edit & send revisions…`}
-                            </Text>
-                          </Pressable>
-                        ) : null}
-                      </>
-                    ) : (
-                      <>
-                        {canImplement ? (
-                          <Pressable
-                            accessibilityRole="button"
-                            accessibilityLabel={gt`Edit & send revisions…`}
-                            disabled={mutatingStageReview}
-                            hitSlop={4}
-                            onPress={() => {
-                              void Haptics.selectionAsync();
-                              openImplementSheet({
-                                ...(activeStageReview.reviewTurn !== undefined
-                                  ? { turn: activeStageReview.reviewTurn }
-                                  : {}),
-                                targetThreadId: activeStageReview.threadId,
-                                resolveStageReviewId: activeStageReview.reviewId,
-                              });
-                            }}
-                            className={`h-8 items-center justify-center rounded-full bg-primary px-3 active:opacity-75 ${
-                              mutatingStageReview ? "opacity-50" : ""
-                            }`}
-                          >
-                            <Text className="font-t3-semibold text-xs text-primary-foreground">
-                              {gt`Edit & send revisions…`}
-                            </Text>
-                          </Pressable>
-                        ) : null}
-                        {canUpdate ? (
-                          <Pressable
-                            accessibilityRole="button"
-                            accessibilityLabel={acceptLabel}
-                            disabled={mutatingStageReview}
-                            hitSlop={4}
-                            onPress={() => {
-                              void Haptics.selectionAsync();
-                              void handleAcceptStageReview(activeStageReview);
-                            }}
-                            className={`h-8 items-center justify-center rounded-full border border-border bg-card px-3 active:opacity-75 ${
-                              mutatingStageReview ? "opacity-50" : ""
-                            }`}
-                          >
-                            <Text className="font-t3-medium text-xs text-foreground">
-                              {acceptLabel}
-                            </Text>
-                          </Pressable>
-                        ) : null}
-                      </>
-                    )}
-                    {canUpdate ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel={activeStageReviewDisplay.stopActionLabel}
-                        disabled={mutatingStageReview}
-                        hitSlop={4}
-                        onPress={() => {
-                          void Haptics.selectionAsync();
-                          void handleCancelStageReview(activeStageReview);
-                        }}
-                        className={`h-8 items-center justify-center rounded-full border border-border bg-card px-3 active:opacity-75 ${
-                          mutatingStageReview ? "opacity-50" : ""
-                        }`}
-                      >
-                        <Text className="font-t3-medium text-xs text-foreground-secondary">
-                          {activeStageReviewDisplay.stopActionLabel}
-                        </Text>
-                      </Pressable>
-                    ) : null}
-                  </View>
-                ) : (
-                  <View className="flex-row flex-wrap items-center gap-1.5">
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={gt`Open thread`}
-                      hitSlop={4}
-                      onPress={() => {
-                        void Haptics.selectionAsync();
-                        handleOpenImplementationThread(activeStageReview.threadId);
-                      }}
-                      className="h-8 items-center justify-center rounded-full border border-border bg-card px-3 active:opacity-75"
-                    >
-                      <Text className="font-t3-medium text-xs text-foreground">
-                        {gt`Open thread`}
-                      </Text>
-                    </Pressable>
-                    {canUpdate ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel={activeStageReviewDisplay.stopActionLabel}
-                        disabled={mutatingStageReview}
-                        hitSlop={4}
-                        onPress={() => {
-                          void Haptics.selectionAsync();
-                          void handleCancelStageReview(activeStageReview);
-                        }}
-                        className={`h-8 items-center justify-center rounded-full border border-border bg-card px-3 active:opacity-75 ${
-                          mutatingStageReview ? "opacity-50" : ""
-                        }`}
-                      >
-                        <Text className="font-t3-medium text-xs text-foreground-secondary">
-                          {activeStageReviewDisplay.stopActionLabel}
-                        </Text>
-                      </Pressable>
-                    ) : null}
-                  </View>
-                )}
-              </View>
-            ) : !autopilotOwnsStageReviewBanner(latestFailedStageReview) &&
-              audience === null &&
-              latestFailedStageReview &&
-              !ended &&
-              !archived &&
-              run?.status !== "paused" ? (
-              <View className="mx-3.5 mt-2 gap-2 rounded-2xl border border-warning-border bg-warning px-3.5 py-2.5">
-                <View className="gap-1">
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={gt`Details`}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    setStatusSheetOpen(true);
+                  }}
+                  className="min-w-0 flex-1 flex-row items-center gap-2 active:opacity-70"
+                >
+                  <View
+                    className={`size-2 shrink-0 rounded-full ${
+                      (compactStatus.primary === "autopilot" &&
+                        autopilotDisplay?.tone === "warning") ||
+                      (compactStatus.primary === "stage-review" &&
+                        activeStageReviewDisplay?.tone === "warning") ||
+                      compactStatus.primary === "stage-review-failed"
+                        ? "bg-warning-foreground"
+                        : (compactStatus.primary === "autopilot" &&
+                              autopilotDisplay?.tone === "success") ||
+                            (compactStatus.primary === "stage-review" &&
+                              (activeStageReviewDisplay?.tone === "success" ||
+                                activeStageReview?.status === "awaiting_confirmation"))
+                          ? "bg-adaptive-emerald-600-400"
+                          : "bg-primary"
+                    }`}
+                  />
                   <Text
                     numberOfLines={1}
-                    className="font-t3-semibold text-xs text-warning-foreground"
+                    className={`min-w-0 shrink font-t3-semibold text-xs ${
+                      (compactStatus.primary === "autopilot" &&
+                        autopilotDisplay?.tone === "warning") ||
+                      (compactStatus.primary === "stage-review" &&
+                        activeStageReviewDisplay?.tone === "warning") ||
+                      compactStatus.primary === "stage-review-failed"
+                        ? "text-warning-foreground"
+                        : "text-foreground"
+                    }`}
                   >
-                    {failedStageReviewRerunPlan?.bannerTitle ??
-                      failedStageReviewRearmPlan?.bannerTitle ??
-                      gt`Auto-review skipped · ${{
-                        stage: formatDiscussionStageReviewStage(latestFailedStageReview.stage, m),
-                      }}`}
+                    {compactStatus.primary === "autopilot"
+                      ? autopilotDisplay?.title
+                      : compactStatus.primary === "stage-review"
+                        ? activeStageReviewDisplay?.title
+                        : (failedStageReviewRerunPlan?.bannerTitle ??
+                          failedStageReviewRearmPlan?.bannerTitle ??
+                          gt`Auto-review skipped · ${{
+                            stage: latestFailedStageReview
+                              ? formatDiscussionStageReviewStage(latestFailedStageReview.stage, m)
+                              : "",
+                          }}`)}
                   </Text>
-                  {failedStageReviewRerunPlan?.bannerDescription ||
-                  failedStageReviewRearmPlan?.bannerDescription ||
-                  latestFailedStageReview.reasonCode !== undefined ||
-                  latestFailedStageReview.reason !== undefined ? (
-                    <Text className="text-2xs text-warning-foreground">
-                      {failedStageReviewRerunPlan?.bannerDescription ??
-                        failedStageReviewRearmPlan?.bannerDescription ??
-                        formatDiscussionStageReviewReason(latestFailedStageReview, m)}
-                    </Text>
-                  ) : null}
-                </View>
-                <View className="flex-row flex-wrap items-center gap-1.5">
-                  {failedStageReviewRerunPlan &&
-                  canUpdate &&
-                  failedStageReviewThread !== null &&
-                  failedStageReviewThread.archivedAt === null ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      disabled={mutatingStageReview}
-                      onPress={() => void handleRerunStageReview(failedStageReviewRerunPlan)}
-                      className="h-7 flex-row items-center justify-center rounded-full bg-primary px-3 active:opacity-75"
-                    >
-                      <Text className="font-t3-semibold text-2xs text-primary-foreground">
-                        {failedStageReviewRerunPlan.actionLabel}
+                  {compactStatus.statusCount > 1 ? (
+                    <View className="shrink-0 rounded-full bg-card/85 px-1.5 py-0.5">
+                      <Text className="font-t3-semibold text-3xs text-foreground">
+                        {`+${compactStatus.statusCount - 1}`}
                       </Text>
-                    </Pressable>
-                  ) : failedStageReviewRearmPlan &&
-                    canStartDiscussionImplementation &&
+                    </View>
+                  ) : null}
+                  <SymbolView
+                    name="chevron.down"
+                    size={11}
+                    tintColorClassName={
+                      (compactStatus.primary === "autopilot" &&
+                        autopilotDisplay?.tone === "warning") ||
+                      (compactStatus.primary === "stage-review" &&
+                        activeStageReviewDisplay?.tone === "warning") ||
+                      compactStatus.primary === "stage-review-failed"
+                        ? "accent-warning-foreground"
+                        : "accent-icon-muted"
+                    }
+                  />
+                </Pressable>
+
+                <View className="shrink-0 flex-row items-center gap-1.5">
+                  {compactStatus.primary === "stage-review" &&
+                  activeStageReview &&
+                  activeStageReviewDisplay ? (
+                    activeStageReview.status === "awaiting_confirmation" ? (
+                      activeStageReviewDisplay.tone === "success" && canUpdate ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={acceptLabel}
+                          disabled={mutatingStageReview}
+                          hitSlop={4}
+                          onPress={() => {
+                            void Haptics.selectionAsync();
+                            void handleAcceptStageReview(activeStageReview);
+                          }}
+                          className={`h-7 items-center justify-center rounded-full bg-primary px-2.5 active:opacity-75 ${
+                            mutatingStageReview ? "opacity-50" : ""
+                          }`}
+                        >
+                          <Text className="font-t3-semibold text-2xs text-primary-foreground">
+                            {acceptLabel}
+                          </Text>
+                        </Pressable>
+                      ) : canImplement ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={gt`Edit & send revisions…`}
+                          disabled={mutatingStageReview}
+                          hitSlop={4}
+                          onPress={() => {
+                            void Haptics.selectionAsync();
+                            openImplementSheet({
+                              ...(activeStageReview.reviewTurn !== undefined
+                                ? { turn: activeStageReview.reviewTurn }
+                                : {}),
+                              targetThreadId: activeStageReview.threadId,
+                              resolveStageReviewId: activeStageReview.reviewId,
+                            });
+                          }}
+                          className={`h-7 items-center justify-center rounded-full bg-primary px-2.5 active:opacity-75 ${
+                            mutatingStageReview ? "opacity-50" : ""
+                          }`}
+                        >
+                          <Text className="font-t3-semibold text-2xs text-primary-foreground">
+                            {gt`Edit & send revisions…`}
+                          </Text>
+                        </Pressable>
+                      ) : null
+                    ) : (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={gt`Open thread`}
+                        hitSlop={4}
+                        onPress={() => {
+                          void Haptics.selectionAsync();
+                          handleOpenImplementationThread(activeStageReview.threadId);
+                        }}
+                        className="h-7 items-center justify-center rounded-full border border-border bg-card px-2.5 active:opacity-75"
+                      >
+                        <Text className="font-t3-medium text-2xs text-foreground">
+                          {gt`Open thread`}
+                        </Text>
+                      </Pressable>
+                    )
+                  ) : compactStatus.primary === "autopilot" &&
+                    autopilotRecord &&
+                    autopilotDisplay ? (
+                    <>
+                      {autopilotRecord.status === "waiting_on_user" &&
+                      autopilotRecord.activeThreadId ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={gt`Open thread`}
+                          hitSlop={4}
+                          onPress={() => {
+                            void Haptics.selectionAsync();
+                            if (autopilotRecord.activeThreadId) {
+                              handleOpenImplementationThread(autopilotRecord.activeThreadId);
+                            }
+                          }}
+                          className="h-7 items-center justify-center rounded-full bg-primary px-2.5 active:opacity-75"
+                        >
+                          <Text className="font-t3-semibold text-2xs text-primary-foreground">
+                            {gt`Open thread`}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                      {canMutateAutopilot && autopilotDisplay.canResume ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={gt({
+                            context: "verb, resumes discussion autopilot",
+                          })`Resume`}
+                          disabled={mutatingAutopilot}
+                          hitSlop={4}
+                          onPress={() => {
+                            void Haptics.selectionAsync();
+                            void handleResumeAutopilot();
+                          }}
+                          className={`h-7 items-center justify-center rounded-full bg-primary px-2.5 active:opacity-75 ${
+                            mutatingAutopilot ? "opacity-50" : ""
+                          }`}
+                        >
+                          <Text className="font-t3-semibold text-2xs text-primary-foreground">
+                            {gt({ context: "verb, resumes discussion autopilot" })`Resume`}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                      {canStopActiveAutopilot && autopilotDisplay.canStop ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={
+                            autopilotRecord.status === "running" ||
+                            autopilotRecord.status === "waiting_on_user"
+                              ? gt`Emergency stop`
+                              : gt({ context: "verb, stops discussion autopilot" })`Stop`
+                          }
+                          disabled={mutatingAutopilot}
+                          hitSlop={4}
+                          onPress={() => {
+                            void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+                            void handleStopAutopilot();
+                          }}
+                          className={`h-7 items-center justify-center rounded-full px-2.5 active:opacity-75 ${
+                            autopilotRecord.status === "running" ||
+                            autopilotRecord.status === "waiting_on_user"
+                              ? "bg-danger"
+                              : "border border-danger-border bg-danger"
+                          } ${mutatingAutopilot ? "opacity-50" : ""}`}
+                        >
+                          <Text className="font-t3-semibold text-2xs text-danger-foreground">
+                            {autopilotRecord.status === "running" ||
+                            autopilotRecord.status === "waiting_on_user"
+                              ? gt`Emergency stop`
+                              : gt({ context: "verb, stops discussion autopilot" })`Stop`}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                      {canConfigureAutopilot &&
+                      autopilotDisplay.canStart &&
+                      !autopilotDisplay.canStop ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={gt`Autopilot…`}
+                          disabled={mutatingAutopilot}
+                          hitSlop={4}
+                          onPress={() => {
+                            void Haptics.selectionAsync();
+                            openAutopilotSheet();
+                          }}
+                          className={`h-7 items-center justify-center rounded-full bg-primary px-2.5 active:opacity-75 ${
+                            mutatingAutopilot ? "opacity-50" : ""
+                          }`}
+                        >
+                          <Text className="font-t3-semibold text-2xs text-primary-foreground">
+                            {gt`Autopilot…`}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                    </>
+                  ) : compactStatus.primary === "stage-review-failed" && latestFailedStageReview ? (
+                    failedStageReviewRerunPlan &&
+                    canUpdate &&
                     failedStageReviewThread !== null &&
                     failedStageReviewThread.archivedAt === null ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      disabled={mutatingStageReview}
-                      onPress={() => void handleRearmStageReview(failedStageReviewRearmPlan)}
-                      className="h-7 flex-row items-center justify-center rounded-full bg-primary px-3 active:opacity-75"
-                    >
-                      <Text className="font-t3-semibold text-2xs text-primary-foreground">
-                        {failedStageReviewRearmPlan.actionLabel}
-                      </Text>
-                    </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        disabled={mutatingStageReview}
+                        hitSlop={4}
+                        onPress={() => void handleRerunStageReview(failedStageReviewRerunPlan)}
+                        className="h-7 items-center justify-center rounded-full bg-primary px-2.5 active:opacity-75"
+                      >
+                        <Text className="font-t3-semibold text-2xs text-primary-foreground">
+                          {failedStageReviewRerunPlan.actionLabel}
+                        </Text>
+                      </Pressable>
+                    ) : failedStageReviewRearmPlan &&
+                      canStartDiscussionImplementation &&
+                      failedStageReviewThread !== null &&
+                      failedStageReviewThread.archivedAt === null ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        disabled={mutatingStageReview}
+                        hitSlop={4}
+                        onPress={() => void handleRearmStageReview(failedStageReviewRearmPlan)}
+                        className="h-7 items-center justify-center rounded-full bg-primary px-2.5 active:opacity-75"
+                      >
+                        <Text className="font-t3-semibold text-2xs text-primary-foreground">
+                          {failedStageReviewRearmPlan.actionLabel}
+                        </Text>
+                      </Pressable>
+                    ) : (
+                      <Pressable
+                        accessibilityRole="button"
+                        hitSlop={4}
+                        onPress={() =>
+                          openImplementationThreadRoute(
+                            navigation,
+                            environmentId,
+                            latestFailedStageReview.threadId,
+                          )
+                        }
+                        className="h-7 items-center justify-center rounded-full border border-warning-border bg-card/70 px-2.5 active:opacity-75"
+                      >
+                        <Text className="font-t3-medium text-2xs text-foreground">
+                          {gt`Open thread`}
+                        </Text>
+                      </Pressable>
+                    )
                   ) : null}
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={() =>
-                      openImplementationThreadRoute(
-                        navigation,
-                        environmentId,
-                        latestFailedStageReview.threadId,
-                      )
-                    }
-                    className="h-7 flex-row items-center justify-center rounded-full border border-warning-border bg-card/70 px-3 active:opacity-75"
-                  >
-                    <Text className="font-t3-medium text-2xs text-foreground">
-                      {gt`Open thread`}
-                    </Text>
-                  </Pressable>
                 </View>
               </View>
             ) : null}
@@ -4978,33 +4979,22 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
             {/* Flattened scrollable transcript + floating scroll-to-bottom button */}
             <View className="relative flex-1">
               <LegendList
+                key={viewScopeKey}
                 ref={listRef}
                 renderScrollComponent={NativeScrollView}
                 recycleItems={false}
                 scrollsChildToFocus={false}
                 maintainVisibleContentPosition
+                initialScrollAtEnd={resolvedWindow.isAtLatest && requestedPublicFocus === null}
+                onReady={() => {
+                  listReadyScopeRef.current = viewScopeKey;
+                  flushPendingScroll();
+                }}
                 data={feedRows}
                 keyExtractor={(row) => row.key}
                 getItemType={(row) => row.kind}
-                extraData={{
-                  stepsLength: data.steps.length,
-                  runStartedAt: data.run.startedAt,
-                  formatMessageTime,
-                  latestAllTurn,
-                  summarizingTurns,
-                  summaryModel,
-                  canUpdate,
-                  runStatus: run?.status,
-                  collapsedReplyKeys,
-                  activityOpenReplyKeys,
-                  pendingApprovalReplyKeys,
-                  independentTabByTurn,
-                  processOpenOverrides,
-                  canImplement,
-                  hasLiveImplementation,
-                  implementations: resolvedImplementations.implementations,
-                }}
-                estimatedItemSize={180}
+                extraData={listExtraData}
+                estimatedItemSize={260}
                 className="flex-1"
                 contentInsetAdjustmentBehavior="automatic"
                 keyboardDismissMode="on-drag"
@@ -5012,6 +5002,74 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 contentContainerStyle={{ paddingBottom: 20, paddingTop: 4 }}
                 onScroll={handleListScroll}
                 scrollEventThrottle={64}
+                ListHeaderComponent={
+                  resolvedWindow.hiddenEarlierCount > 0 ? (
+                    <View className="items-center px-4 py-2.5">
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={gt`Load earlier`}
+                        onPress={() => {
+                          void Haptics.selectionAsync();
+                          setTurnWindowState({
+                            scopeKey: viewScopeKey,
+                            window: expandDiscussionTurnWindowEarlier(
+                              scopedTimeline.length,
+                              activeTurnWindow,
+                            ),
+                          });
+                        }}
+                        className="flex-row items-center gap-1.5 rounded-full border border-border bg-card px-3.5 py-1.5 active:opacity-75"
+                      >
+                        <SymbolView
+                          name="chevron.up"
+                          size={12}
+                          tintColorClassName="accent-foreground-secondary"
+                        />
+                        <Text className="font-t3-medium text-xs text-foreground-secondary">
+                          {`${gt`Load earlier`} (${resolvedWindow.hiddenEarlierCount})`}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  ) : null
+                }
+                ListFooterComponent={
+                  resolvedWindow.hiddenNewerCount > 0 ? (
+                    <View className="flex-row items-center justify-center gap-2 px-4 py-3">
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={gt`Show more`}
+                        onPress={() => {
+                          void Haptics.selectionAsync();
+                          setTurnWindowState({
+                            scopeKey: viewScopeKey,
+                            window: expandDiscussionTurnWindowNewer(
+                              scopedTimeline.length,
+                              activeTurnWindow,
+                            ),
+                          });
+                        }}
+                        className="flex-row items-center gap-1.5 rounded-full border border-border bg-card px-3.5 py-1.5 active:opacity-75"
+                      >
+                        <Text className="font-t3-medium text-xs text-foreground-secondary">
+                          {`${gt`Show more`} (+${Math.min(
+                            DISCUSSION_WINDOW_STEP_TURNS,
+                            resolvedWindow.hiddenNewerCount,
+                          )})`}
+                        </Text>
+                      </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={gt`Latest turn`}
+                        onPress={handleJumpToLatest}
+                        className="flex-row items-center gap-1.5 rounded-full bg-primary px-3.5 py-1.5 active:opacity-75"
+                      >
+                        <Text className="font-t3-semibold text-xs text-primary-foreground">
+                          {gt`Latest turn`}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  ) : null
+                }
                 ListEmptyComponent={
                   <View className="px-4 pt-12">
                     <EmptyState
@@ -5028,16 +5086,12 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 renderItem={renderFeedRow}
               />
 
-              {showScrollToBottom && feedRows.length > 0 ? (
+              {(showScrollToBottom || !resolvedWindow.isAtLatest) && feedRows.length > 0 ? (
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={gt`Scroll to bottom`}
                   hitSlop={6}
-                  onPress={() => {
-                    void Haptics.selectionAsync();
-                    listRef.current?.scrollToEnd({ animated: true });
-                    setShowScrollToBottom(false);
-                  }}
+                  onPress={handleJumpToLatest}
                   className="absolute bottom-3 right-3 size-10 items-center justify-center rounded-full border border-border bg-card shadow-sm active:opacity-75"
                 >
                   <SymbolView name="arrow.down" size={16} tintColorClassName="accent-foreground" />
@@ -5195,6 +5249,692 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 onRemoveImplementation={run && canUpdate ? handleRemoveImplementation : undefined}
                 onClose={() => setSheetOpen(false)}
               />
+            ) : null}
+
+            {/* Expanded Autopilot & Stage Review status Sheet */}
+            {statusSheetOpen && compactStatus.statusCount > 0 ? (
+              <Sheet
+                title={
+                  compactStatus.primary === "autopilot"
+                    ? gt`Discussion Autopilot`
+                    : gt`Stage review`
+                }
+                onClose={() => setStatusSheetOpen(false)}
+              >
+                <ScrollView
+                  contentContainerStyle={{
+                    paddingHorizontal: 16,
+                    paddingTop: 12,
+                    paddingBottom: 24,
+                    gap: 12,
+                  }}
+                >
+                  {hideTopStripForCompactStatus &&
+                  topStrip &&
+                  (topStrip.kind === "impl-ready" || topStrip.kind === "impl-running") ? (
+                    <View className="flex-row items-center justify-between gap-2 rounded-2xl border border-border-subtle bg-grouped-card px-3.5 py-2.5">
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => {
+                          void Haptics.selectionAsync();
+                          setStatusSheetOpen(false);
+                          handleOpenImplementationThread(topStrip.implementation.link.threadId);
+                        }}
+                        className="min-w-0 flex-1 flex-row items-center gap-2 active:opacity-70"
+                      >
+                        <View
+                          className={`size-2 shrink-0 rounded-full ${
+                            topStrip.kind === "impl-ready"
+                              ? "bg-adaptive-emerald-600-400"
+                              : "bg-primary"
+                          }`}
+                        />
+                        <Text
+                          numberOfLines={1}
+                          className="min-w-0 shrink font-t3-medium text-xs text-foreground"
+                        >
+                          {topStrip.kind === "impl-ready"
+                            ? gt`${{
+                                label: formatDiscussionImplementationLabel(
+                                  topStrip.implementation,
+                                  members,
+                                  gt`Implementation`,
+                                ),
+                              }} · Ready`
+                            : gt`${{
+                                label: formatDiscussionImplementationLabel(
+                                  topStrip.implementation,
+                                  members,
+                                  gt`Implementation`,
+                                ),
+                              }} · Implementing…`}
+                        </Text>
+                      </Pressable>
+                      <View className="shrink-0 flex-row items-center gap-2">
+                        {topStrip.kind === "impl-ready" &&
+                        (canStageReview || canReopenForReview) ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() => {
+                              void Haptics.selectionAsync();
+                              setStatusSheetOpen(false);
+                              void handleStageReviewForImplementation(topStrip.implementation);
+                            }}
+                            className="h-7 items-center justify-center rounded-full bg-primary px-2.5 active:opacity-75"
+                          >
+                            <Text className="font-t3-semibold text-2xs text-primary-foreground">
+                              {ended
+                                ? gt`Reopen & review`
+                                : gt({
+                                    context: "verb, stage implementation for discussion review",
+                                  })`Review`}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => {
+                            void Haptics.selectionAsync();
+                            setStatusSheetOpen(false);
+                            handleOpenImplementationThread(topStrip.implementation.link.threadId);
+                          }}
+                          className="active:opacity-70"
+                        >
+                          <Text className="font-t3-medium text-xs text-primary-text">
+                            {gt({ context: "verb, opens the implementation thread" })`Open`}
+                          </Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  ) : null}
+
+                  {showAutopilotBanner && autopilotRecord && autopilotDisplay ? (
+                    <View
+                      className={`gap-2 rounded-2xl border px-3.5 py-2.5 ${
+                        autopilotDisplay.tone === "warning"
+                          ? "border-warning-border bg-warning"
+                          : "border-border-subtle bg-grouped-card"
+                      }`}
+                    >
+                      <View className="gap-1">
+                        <View className="flex-row flex-wrap items-center justify-between gap-2">
+                          <View className="min-w-0 flex-1 flex-row items-center gap-2">
+                            <View
+                              className={`size-2 shrink-0 rounded-full ${
+                                autopilotDisplay.tone === "warning"
+                                  ? "bg-warning-foreground"
+                                  : autopilotDisplay.tone === "success"
+                                    ? "bg-adaptive-emerald-600-400"
+                                    : autopilotDisplay.tone === "info"
+                                      ? "bg-primary"
+                                      : "bg-foreground-muted"
+                              }`}
+                            />
+                            <Text
+                              numberOfLines={1}
+                              className={`min-w-0 shrink font-t3-semibold text-xs ${
+                                autopilotDisplay.tone === "warning"
+                                  ? "text-warning-foreground"
+                                  : "text-foreground"
+                              }`}
+                            >
+                              {autopilotDisplay.title}
+                            </Text>
+                            <View className="shrink-0 rounded-full bg-card/80 px-2 py-0.5">
+                              <Text className="font-t3-medium text-2xs text-foreground-secondary">
+                                {autopilotDisplay.badge}
+                              </Text>
+                            </View>
+                          </View>
+                        </View>
+
+                        {autopilotRecord.discussionRoundCount > 0 ||
+                        autopilotRecord.stageCount > 0 ||
+                        autopilotRecord.revisionCount > 0 ? (
+                          <Text
+                            className={`text-2xs ${
+                              autopilotDisplay.tone === "warning"
+                                ? "text-warning-foreground"
+                                : "text-foreground-muted"
+                            }`}
+                          >
+                            {[
+                              autopilotRecord.discussionRoundCount > 0
+                                ? gt`${plural(
+                                    { count: autopilotRecord.discussionRoundCount },
+                                    {
+                                      one: part`${{ count: autopilotRecord.discussionRoundCount }} round`,
+                                      other: part`${{ count: autopilotRecord.discussionRoundCount }} rounds`,
+                                    },
+                                  )}`
+                                : null,
+                              autopilotRecord.stageCount > 0
+                                ? gt`${plural(
+                                    { count: autopilotRecord.stageCount },
+                                    {
+                                      one: part`${{ count: autopilotRecord.stageCount }} stage`,
+                                      other: part`${{ count: autopilotRecord.stageCount }} stages`,
+                                    },
+                                  )}`
+                                : null,
+                              autopilotRecord.revisionCount > 0
+                                ? gt`${plural(
+                                    { count: autopilotRecord.revisionCount },
+                                    {
+                                      one: part`${{ count: autopilotRecord.revisionCount }} revision`,
+                                      other: part`${{ count: autopilotRecord.revisionCount }} revisions`,
+                                    },
+                                  )}`
+                                : null,
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </Text>
+                        ) : null}
+
+                        {autopilotDisplay.description ? (
+                          <Text
+                            className={`text-2xs leading-relaxed ${
+                              autopilotDisplay.tone === "warning"
+                                ? "text-warning-foreground"
+                                : autopilotRecord.status === "delivered" &&
+                                    autopilotRecord.deliverySummary
+                                  ? "text-foreground"
+                                  : "text-foreground-muted"
+                            }`}
+                          >
+                            {autopilotDisplay.description}
+                          </Text>
+                        ) : null}
+
+                        {autopilotRecord.pauseEvidence ? (
+                          <View className="rounded-xl border border-warning-border bg-card/70 px-2.5 py-1.5">
+                            <Text className="text-2xs leading-relaxed text-foreground">
+                              {gt`Matched evidence: ${{ evidence: autopilotRecord.pauseEvidence }}`}
+                            </Text>
+                          </View>
+                        ) : null}
+
+                        {autopilotRecord.pauseRule ? (
+                          <Text
+                            className={`text-2xs ${
+                              autopilotDisplay.tone === "warning"
+                                ? "text-warning-foreground"
+                                : "text-foreground-muted"
+                            }`}
+                          >
+                            {gt`Pause rule: ${{ rule: autopilotRecord.pauseRule }}`}
+                          </Text>
+                        ) : autopilotDisplay.canEditRule ? (
+                          <Text
+                            className={`text-2xs ${
+                              autopilotDisplay.tone === "warning"
+                                ? "text-warning-foreground"
+                                : "text-foreground-muted"
+                            }`}
+                          >
+                            {gt`Pause rule: None (runs autonomously to completion)`}
+                          </Text>
+                        ) : null}
+                      </View>
+
+                      <View className="flex-row flex-wrap items-center gap-1.5">
+                        {autopilotRecord.activeThreadId ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={gt`Open thread`}
+                            hitSlop={4}
+                            onPress={() => {
+                              void Haptics.selectionAsync();
+                              setStatusSheetOpen(false);
+                              if (autopilotRecord.activeThreadId) {
+                                handleOpenImplementationThread(autopilotRecord.activeThreadId);
+                              }
+                            }}
+                            className={`h-8 items-center justify-center rounded-full px-3 active:opacity-75 ${
+                              autopilotRecord.status === "waiting_on_user"
+                                ? "bg-primary"
+                                : "border border-border bg-card"
+                            }`}
+                          >
+                            <Text
+                              className={`text-xs ${
+                                autopilotRecord.status === "waiting_on_user"
+                                  ? "font-t3-semibold text-primary-foreground"
+                                  : "font-t3-medium text-foreground"
+                              }`}
+                            >
+                              {gt`Open thread`}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                        {canMutateAutopilot && autopilotDisplay.canPause ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={gt({
+                              context: "verb, pauses discussion autopilot",
+                            })`Pause`}
+                            disabled={mutatingAutopilot}
+                            hitSlop={4}
+                            onPress={() => {
+                              void Haptics.selectionAsync();
+                              setStatusSheetOpen(false);
+                              void handlePauseAutopilot();
+                            }}
+                            className={`h-8 items-center justify-center rounded-full border border-border bg-card px-3 active:opacity-75 ${
+                              mutatingAutopilot ? "opacity-50" : ""
+                            }`}
+                          >
+                            <Text className="font-t3-medium text-xs text-foreground">
+                              {gt({ context: "verb, pauses discussion autopilot" })`Pause`}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                        {canMutateAutopilot && autopilotDisplay.canResume ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={gt({
+                              context: "verb, resumes discussion autopilot",
+                            })`Resume`}
+                            disabled={mutatingAutopilot}
+                            hitSlop={4}
+                            onPress={() => {
+                              void Haptics.selectionAsync();
+                              setStatusSheetOpen(false);
+                              void handleResumeAutopilot();
+                            }}
+                            className={`h-8 items-center justify-center rounded-full bg-primary px-3 active:opacity-75 ${
+                              mutatingAutopilot ? "opacity-50" : ""
+                            }`}
+                          >
+                            <Text className="font-t3-semibold text-xs text-primary-foreground">
+                              {gt({ context: "verb, resumes discussion autopilot" })`Resume`}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                        {canConfigureAutopilot && autopilotDisplay.canEditRule ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={gt`Edit rule`}
+                            disabled={mutatingAutopilot}
+                            hitSlop={4}
+                            onPress={() => {
+                              void Haptics.selectionAsync();
+                              setStatusSheetOpen(false);
+                              openAutopilotSheet();
+                            }}
+                            className={`h-8 items-center justify-center rounded-full border border-border bg-card px-3 active:opacity-75 ${
+                              mutatingAutopilot ? "opacity-50" : ""
+                            }`}
+                          >
+                            <Text className="font-t3-medium text-xs text-foreground-secondary">
+                              {gt`Edit rule`}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                        {canStopActiveAutopilot && autopilotDisplay.canStop ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={
+                              autopilotRecord.status === "running" ||
+                              autopilotRecord.status === "waiting_on_user"
+                                ? gt`Emergency stop`
+                                : gt({ context: "verb, stops discussion autopilot" })`Stop`
+                            }
+                            disabled={mutatingAutopilot}
+                            hitSlop={4}
+                            onPress={() => {
+                              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+                              setStatusSheetOpen(false);
+                              void handleStopAutopilot();
+                            }}
+                            className={`h-8 items-center justify-center rounded-full px-3 active:opacity-75 ${
+                              autopilotRecord.status === "running" ||
+                              autopilotRecord.status === "waiting_on_user"
+                                ? "bg-danger"
+                                : "border border-danger-border bg-danger"
+                            } ${mutatingAutopilot ? "opacity-50" : ""}`}
+                          >
+                            <Text className="font-t3-semibold text-xs text-danger-foreground">
+                              {autopilotRecord.status === "running" ||
+                              autopilotRecord.status === "waiting_on_user"
+                                ? gt`Emergency stop`
+                                : gt({ context: "verb, stops discussion autopilot" })`Stop`}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                        {canConfigureAutopilot && autopilotDisplay.canStart ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={gt`Autopilot…`}
+                            disabled={mutatingAutopilot}
+                            hitSlop={4}
+                            onPress={() => {
+                              void Haptics.selectionAsync();
+                              setStatusSheetOpen(false);
+                              openAutopilotSheet();
+                            }}
+                            className={`h-8 items-center justify-center rounded-full bg-primary px-3 active:opacity-75 ${
+                              mutatingAutopilot ? "opacity-50" : ""
+                            }`}
+                          >
+                            <Text className="font-t3-semibold text-xs text-primary-foreground">
+                              {gt`Autopilot…`}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                      </View>
+                    </View>
+                  ) : null}
+
+                  {showActiveStageReviewBanner && activeStageReview && activeStageReviewDisplay ? (
+                    <View
+                      className={`gap-2 rounded-2xl border px-3.5 py-2.5 ${
+                        activeStageReviewDisplay.tone === "warning"
+                          ? "border-warning-border bg-warning"
+                          : "border-border-subtle bg-grouped-card"
+                      }`}
+                    >
+                      <View className="gap-1">
+                        <View className="flex-row items-center gap-2">
+                          <View
+                            className={`size-2 shrink-0 rounded-full ${
+                              activeStageReviewDisplay.tone === "warning"
+                                ? "bg-warning-foreground"
+                                : activeStageReviewDisplay.tone === "success" ||
+                                    activeStageReview.status === "awaiting_confirmation"
+                                  ? "bg-adaptive-emerald-600-400"
+                                  : "bg-primary"
+                            }`}
+                          />
+                          <Text
+                            className={`min-w-0 flex-1 font-t3-semibold text-xs ${
+                              activeStageReviewDisplay.tone === "warning"
+                                ? "text-warning-foreground"
+                                : "text-foreground"
+                            }`}
+                          >
+                            {activeStageReviewDisplay.title}
+                          </Text>
+                        </View>
+                        {activeStageReviewDisplay.description ? (
+                          <Text
+                            className={`text-2xs ${
+                              activeStageReviewDisplay.tone === "warning"
+                                ? "text-warning-foreground"
+                                : "text-foreground-muted"
+                            }`}
+                          >
+                            {activeStageReviewDisplay.description}
+                          </Text>
+                        ) : null}
+                        {activeStageReviewDisplay.verdictBlockers.length > 0 ? (
+                          <View className="gap-0.5 pt-0.5">
+                            {(() => {
+                              const seen = new Map<string, number>();
+                              return activeStageReviewDisplay.verdictBlockers.map((blocker) => {
+                                const count = (seen.get(blocker) ?? 0) + 1;
+                                seen.set(blocker, count);
+                                return (
+                                  <Text
+                                    key={`blocker:${blocker}:${count}`}
+                                    className={`text-2xs ${
+                                      activeStageReviewDisplay.tone === "warning"
+                                        ? "text-warning-foreground"
+                                        : "text-foreground"
+                                    }`}
+                                  >
+                                    {`• ${blocker}`}
+                                  </Text>
+                                );
+                              });
+                            })()}
+                          </View>
+                        ) : null}
+                      </View>
+                      {activeStageReview.status === "awaiting_confirmation" ? (
+                        <View className="flex-row flex-wrap items-center gap-1.5">
+                          {activeStageReviewDisplay.tone === "success" ? (
+                            <>
+                              {canUpdate ? (
+                                <Pressable
+                                  accessibilityRole="button"
+                                  accessibilityLabel={acceptLabel}
+                                  disabled={mutatingStageReview}
+                                  hitSlop={4}
+                                  onPress={() => {
+                                    void Haptics.selectionAsync();
+                                    setStatusSheetOpen(false);
+                                    void handleAcceptStageReview(activeStageReview);
+                                  }}
+                                  className={`h-8 items-center justify-center rounded-full bg-primary px-3 active:opacity-75 ${
+                                    mutatingStageReview ? "opacity-50" : ""
+                                  }`}
+                                >
+                                  <Text className="font-t3-semibold text-xs text-primary-foreground">
+                                    {acceptLabel}
+                                  </Text>
+                                </Pressable>
+                              ) : null}
+                              {canImplement ? (
+                                <Pressable
+                                  accessibilityRole="button"
+                                  accessibilityLabel={gt`Edit & send revisions…`}
+                                  disabled={mutatingStageReview}
+                                  hitSlop={4}
+                                  onPress={() => {
+                                    void Haptics.selectionAsync();
+                                    setStatusSheetOpen(false);
+                                    openImplementSheet({
+                                      ...(activeStageReview.reviewTurn !== undefined
+                                        ? { turn: activeStageReview.reviewTurn }
+                                        : {}),
+                                      targetThreadId: activeStageReview.threadId,
+                                      resolveStageReviewId: activeStageReview.reviewId,
+                                    });
+                                  }}
+                                  className={`h-8 items-center justify-center rounded-full border border-border bg-card px-3 active:opacity-75 ${
+                                    mutatingStageReview ? "opacity-50" : ""
+                                  }`}
+                                >
+                                  <Text className="font-t3-medium text-xs text-foreground">
+                                    {gt`Edit & send revisions…`}
+                                  </Text>
+                                </Pressable>
+                              ) : null}
+                            </>
+                          ) : (
+                            <>
+                              {canImplement ? (
+                                <Pressable
+                                  accessibilityRole="button"
+                                  accessibilityLabel={gt`Edit & send revisions…`}
+                                  disabled={mutatingStageReview}
+                                  hitSlop={4}
+                                  onPress={() => {
+                                    void Haptics.selectionAsync();
+                                    setStatusSheetOpen(false);
+                                    openImplementSheet({
+                                      ...(activeStageReview.reviewTurn !== undefined
+                                        ? { turn: activeStageReview.reviewTurn }
+                                        : {}),
+                                      targetThreadId: activeStageReview.threadId,
+                                      resolveStageReviewId: activeStageReview.reviewId,
+                                    });
+                                  }}
+                                  className={`h-8 items-center justify-center rounded-full bg-primary px-3 active:opacity-75 ${
+                                    mutatingStageReview ? "opacity-50" : ""
+                                  }`}
+                                >
+                                  <Text className="font-t3-semibold text-xs text-primary-foreground">
+                                    {gt`Edit & send revisions…`}
+                                  </Text>
+                                </Pressable>
+                              ) : null}
+                              {canUpdate ? (
+                                <Pressable
+                                  accessibilityRole="button"
+                                  accessibilityLabel={acceptLabel}
+                                  disabled={mutatingStageReview}
+                                  hitSlop={4}
+                                  onPress={() => {
+                                    void Haptics.selectionAsync();
+                                    setStatusSheetOpen(false);
+                                    void handleAcceptStageReview(activeStageReview);
+                                  }}
+                                  className={`h-8 items-center justify-center rounded-full border border-border bg-card px-3 active:opacity-75 ${
+                                    mutatingStageReview ? "opacity-50" : ""
+                                  }`}
+                                >
+                                  <Text className="font-t3-medium text-xs text-foreground">
+                                    {acceptLabel}
+                                  </Text>
+                                </Pressable>
+                              ) : null}
+                            </>
+                          )}
+                          {canUpdate ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={activeStageReviewDisplay.stopActionLabel}
+                              disabled={mutatingStageReview}
+                              hitSlop={4}
+                              onPress={() => {
+                                void Haptics.selectionAsync();
+                                setStatusSheetOpen(false);
+                                void handleCancelStageReview(activeStageReview);
+                              }}
+                              className={`h-8 items-center justify-center rounded-full border border-border bg-card px-3 active:opacity-75 ${
+                                mutatingStageReview ? "opacity-50" : ""
+                              }`}
+                            >
+                              <Text className="font-t3-medium text-xs text-foreground-secondary">
+                                {activeStageReviewDisplay.stopActionLabel}
+                              </Text>
+                            </Pressable>
+                          ) : null}
+                        </View>
+                      ) : (
+                        <View className="flex-row flex-wrap items-center gap-1.5">
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={gt`Open thread`}
+                            hitSlop={4}
+                            onPress={() => {
+                              void Haptics.selectionAsync();
+                              setStatusSheetOpen(false);
+                              handleOpenImplementationThread(activeStageReview.threadId);
+                            }}
+                            className="h-8 items-center justify-center rounded-full border border-border bg-card px-3 active:opacity-75"
+                          >
+                            <Text className="font-t3-medium text-xs text-foreground">
+                              {gt`Open thread`}
+                            </Text>
+                          </Pressable>
+                          {canUpdate ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={activeStageReviewDisplay.stopActionLabel}
+                              disabled={mutatingStageReview}
+                              hitSlop={4}
+                              onPress={() => {
+                                void Haptics.selectionAsync();
+                                setStatusSheetOpen(false);
+                                void handleCancelStageReview(activeStageReview);
+                              }}
+                              className={`h-8 items-center justify-center rounded-full border border-border bg-card px-3 active:opacity-75 ${
+                                mutatingStageReview ? "opacity-50" : ""
+                              }`}
+                            >
+                              <Text className="font-t3-medium text-xs text-foreground-secondary">
+                                {activeStageReviewDisplay.stopActionLabel}
+                              </Text>
+                            </Pressable>
+                          ) : null}
+                        </View>
+                      )}
+                    </View>
+                  ) : showFailedStageReviewBanner && latestFailedStageReview ? (
+                    <View className="gap-2 rounded-2xl border border-warning-border bg-warning px-3.5 py-2.5">
+                      <View className="gap-1">
+                        <Text className="font-t3-semibold text-xs text-warning-foreground">
+                          {failedStageReviewRerunPlan?.bannerTitle ??
+                            failedStageReviewRearmPlan?.bannerTitle ??
+                            gt`Auto-review skipped · ${{
+                              stage: formatDiscussionStageReviewStage(
+                                latestFailedStageReview.stage,
+                                m,
+                              ),
+                            }}`}
+                        </Text>
+                        {failedStageReviewRerunPlan?.bannerDescription ||
+                        failedStageReviewRearmPlan?.bannerDescription ||
+                        latestFailedStageReview.reasonCode !== undefined ||
+                        latestFailedStageReview.reason !== undefined ? (
+                          <Text className="text-2xs text-warning-foreground">
+                            {failedStageReviewRerunPlan?.bannerDescription ??
+                              failedStageReviewRearmPlan?.bannerDescription ??
+                              formatDiscussionStageReviewReason(latestFailedStageReview, m)}
+                          </Text>
+                        ) : null}
+                      </View>
+                      <View className="flex-row flex-wrap items-center gap-1.5">
+                        {failedStageReviewRerunPlan &&
+                        canUpdate &&
+                        failedStageReviewThread !== null &&
+                        failedStageReviewThread.archivedAt === null ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            disabled={mutatingStageReview}
+                            onPress={() => {
+                              setStatusSheetOpen(false);
+                              void handleRerunStageReview(failedStageReviewRerunPlan);
+                            }}
+                            className="h-7 flex-row items-center justify-center rounded-full bg-primary px-3 active:opacity-75"
+                          >
+                            <Text className="font-t3-semibold text-2xs text-primary-foreground">
+                              {failedStageReviewRerunPlan.actionLabel}
+                            </Text>
+                          </Pressable>
+                        ) : failedStageReviewRearmPlan &&
+                          canStartDiscussionImplementation &&
+                          failedStageReviewThread !== null &&
+                          failedStageReviewThread.archivedAt === null ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            disabled={mutatingStageReview}
+                            onPress={() => {
+                              setStatusSheetOpen(false);
+                              void handleRearmStageReview(failedStageReviewRearmPlan);
+                            }}
+                            className="h-7 flex-row items-center justify-center rounded-full bg-primary px-3 active:opacity-75"
+                          >
+                            <Text className="font-t3-semibold text-2xs text-primary-foreground">
+                              {failedStageReviewRearmPlan.actionLabel}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => {
+                            setStatusSheetOpen(false);
+                            openImplementationThreadRoute(
+                              navigation,
+                              environmentId,
+                              latestFailedStageReview.threadId,
+                            );
+                          }}
+                          className="h-7 flex-row items-center justify-center rounded-full border border-warning-border bg-card/70 px-3 active:opacity-75"
+                        >
+                          <Text className="font-t3-medium text-2xs text-foreground">
+                            {gt`Open thread`}
+                          </Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  ) : null}
+                </ScrollView>
+              </Sheet>
             ) : null}
 
             {/* Autopilot native Sheet (Main room only) */}

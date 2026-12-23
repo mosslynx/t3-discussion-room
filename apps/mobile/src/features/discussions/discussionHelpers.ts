@@ -14,6 +14,7 @@ import {
   discussionTimeline,
   discussionTurnItems,
   discussionTurnSummary,
+  discussionViewItems,
   discussionWorkLabel,
   hasDiscussionReviewAfterFailedStageReview,
   isDiscussionPublicTurn,
@@ -169,15 +170,206 @@ export function formatModelEffortSummary(options: ModelSelection["options"]): st
   return parts.length > 0 ? parts.join(", ") : null;
 }
 
+const CUSTOM_PROVIDER_MODEL_PREFIX = /^custom_provider:[^/]+\//;
+
+export function formatFallbackModelDisplayName(model: string): string {
+  const trimmed = model.trim();
+  if (!trimmed) return model;
+  return trimmed.replace(CUSTOM_PROVIDER_MODEL_PREFIX, "");
+}
+
 export function modelDisplayLabel(
   config: ServerConfig | null,
   selection: Pick<ModelSelection, "instanceId" | "model" | "options">,
 ): string {
   const provider = providerForInstance(config, selection.instanceId);
   const catalogModel = findSelectedModel(provider, selection.model);
-  const baseName = catalogModel?.name ?? selection.model;
+  const baseName = formatFallbackModelDisplayName(catalogModel?.name ?? selection.model);
   const effort = formatModelEffortSummary(selection.options);
   return effort ? `${baseName} · ${effort}` : baseName;
+}
+
+export const DISCUSSION_INITIAL_WINDOW_TURNS = 16;
+export const DISCUSSION_WINDOW_STEP_TURNS = 16;
+
+export interface DiscussionTurnWindow {
+  readonly startIndex: number;
+  readonly endIndex: number;
+}
+
+export interface ResolvedDiscussionTurnWindow {
+  readonly startIndex: number;
+  readonly endIndex: number;
+  readonly hiddenEarlierCount: number;
+  readonly hiddenNewerCount: number;
+  readonly isAtLatest: boolean;
+}
+
+export function resolveDiscussionTurnWindow(
+  totalTurns: number,
+  window: DiscussionTurnWindow | null,
+  initialTurns = DISCUSSION_INITIAL_WINDOW_TURNS,
+): ResolvedDiscussionTurnWindow {
+  if (totalTurns <= 0) {
+    return {
+      startIndex: 0,
+      endIndex: 0,
+      hiddenEarlierCount: 0,
+      hiddenNewerCount: 0,
+      isAtLatest: true,
+    };
+  }
+  if (window === null) {
+    const startIndex = Math.max(0, totalTurns - initialTurns);
+    return {
+      startIndex,
+      endIndex: totalTurns,
+      hiddenEarlierCount: startIndex,
+      hiddenNewerCount: 0,
+      isAtLatest: true,
+    };
+  }
+  const endIndex = Math.max(1, Math.min(totalTurns, window.endIndex));
+  const startIndex = Math.max(0, Math.min(endIndex - 1, window.startIndex));
+  return {
+    startIndex,
+    endIndex,
+    hiddenEarlierCount: startIndex,
+    hiddenNewerCount: Math.max(0, totalTurns - endIndex),
+    isAtLatest: endIndex >= totalTurns,
+  };
+}
+
+export function expandDiscussionTurnWindowEarlier(
+  totalTurns: number,
+  current: DiscussionTurnWindow | null,
+  step = DISCUSSION_WINDOW_STEP_TURNS,
+): DiscussionTurnWindow {
+  const resolved = resolveDiscussionTurnWindow(totalTurns, current);
+  return {
+    startIndex: Math.max(0, resolved.startIndex - step),
+    endIndex: resolved.endIndex,
+  };
+}
+
+export function expandDiscussionTurnWindowNewer(
+  totalTurns: number,
+  current: DiscussionTurnWindow | null,
+  step = DISCUSSION_WINDOW_STEP_TURNS,
+): DiscussionTurnWindow | null {
+  if (current === null) return null;
+  const resolved = resolveDiscussionTurnWindow(totalTurns, current);
+  const nextEnd = Math.min(totalTurns, resolved.endIndex + step);
+  if (nextEnd >= totalTurns) {
+    return resolved.startIndex === Math.max(0, totalTurns - DISCUSSION_INITIAL_WINDOW_TURNS)
+      ? null
+      : { startIndex: resolved.startIndex, endIndex: totalTurns };
+  }
+  return { startIndex: resolved.startIndex, endIndex: nextEnd };
+}
+
+export function resolveDiscussionTurnWindowForJump(
+  totalTurns: number,
+  targetIndex: number,
+  current: DiscussionTurnWindow | null,
+  initialTurns = DISCUSSION_INITIAL_WINDOW_TURNS,
+): DiscussionTurnWindow | null {
+  if (totalTurns <= 0 || targetIndex < 0 || targetIndex >= totalTurns) return current;
+  const resolved = resolveDiscussionTurnWindow(totalTurns, current, initialTurns);
+  if (targetIndex >= resolved.startIndex && targetIndex < resolved.endIndex) {
+    return current;
+  }
+  const latestStart = Math.max(0, totalTurns - initialTurns);
+  if (targetIndex >= latestStart) {
+    return null;
+  }
+  const startIndex = Math.max(0, targetIndex - 4);
+  const endIndex = Math.min(totalTurns, startIndex + initialTurns);
+  return { startIndex, endIndex };
+}
+
+export function resolveDiscussionMainRoomFocusWindow(input: {
+  readonly timeline: DiscussionTimeline;
+  readonly memberCount: number;
+  readonly targetTurn: number;
+  readonly currentWindow: DiscussionTurnWindow | null;
+  readonly initialTurns?: number | undefined;
+}): DiscussionTurnWindow | null {
+  const mainTimeline = discussionViewItems(input.timeline, null, input.memberCount);
+  const targetIndex = mainTimeline.findIndex((item) => item.turn === input.targetTurn);
+  if (targetIndex < 0) return input.currentWindow;
+  return resolveDiscussionTurnWindowForJump(
+    mainTimeline.length,
+    targetIndex,
+    input.currentWindow,
+    input.initialTurns,
+  );
+}
+
+export type DiscussionPrimaryStatusKind =
+  | "autopilot"
+  | "stage-review"
+  | "stage-review-failed"
+  | null;
+
+export function resolveDiscussionCompactStatusPriority(input: {
+  readonly hasAutopilot: boolean;
+  readonly autopilotStatus:
+    | "running"
+    | "waiting_on_user"
+    | "paused"
+    | "delivered"
+    | "stopped"
+    | null;
+  readonly hasActiveStageReview: boolean;
+  readonly activeStageReviewStatus:
+    | "armed"
+    | "reviewing"
+    | "awaiting_confirmation"
+    | "completed"
+    | "failed"
+    | "cancelled"
+    | null;
+  readonly hasFailedStageReview: boolean;
+}): {
+  readonly primary: DiscussionPrimaryStatusKind;
+  readonly statusCount: number;
+} {
+  const statusCount =
+    (input.hasAutopilot ? 1 : 0) +
+    (input.hasActiveStageReview ? 1 : 0) +
+    (!input.hasActiveStageReview && input.hasFailedStageReview ? 1 : 0);
+  if (statusCount === 0) {
+    return { primary: null, statusCount: 0 };
+  }
+  if (input.hasActiveStageReview && input.activeStageReviewStatus === "awaiting_confirmation") {
+    return { primary: "stage-review", statusCount };
+  }
+  if (
+    input.hasAutopilot &&
+    (input.autopilotStatus === "waiting_on_user" ||
+      input.autopilotStatus === "paused" ||
+      input.autopilotStatus === "running")
+  ) {
+    return { primary: "autopilot", statusCount };
+  }
+  if (input.hasActiveStageReview) {
+    return { primary: "stage-review", statusCount };
+  }
+  if (input.hasFailedStageReview) {
+    return { primary: "stage-review-failed", statusCount };
+  }
+  if (input.hasAutopilot) {
+    return { primary: "autopilot", statusCount };
+  }
+  return { primary: null, statusCount };
+}
+
+export function shouldSuppressDiscussionTopStripForCompactStatus(
+  topStripKind: NonNullable<DiscussionTopStripState>["kind"] | null,
+  hasCompactStatus: boolean,
+): boolean {
+  return hasCompactStatus && (topStripKind === "impl-ready" || topStripKind === "impl-running");
 }
 
 export function deriveInitialDraftSelections(

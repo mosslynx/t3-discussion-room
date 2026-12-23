@@ -619,6 +619,11 @@ export class WorkflowStore extends Context.Service<
         readonly result_json: string | null;
       }>
     >;
+    /** Reads only steps matching a name prefix (for lightweight recovery without loading full turn history). */
+    readonly stepsByPrefix?: (
+      runId: string,
+      prefix: string,
+    ) => Effect.Effect<ReadonlyArray<StepRow>>;
     /** Atomically upserts a turn's delivery metadata without clearing prior passes mid-write. */
     readonly upsertDiscussionDelivery?: (
       runId: string,
@@ -2705,6 +2710,17 @@ export const make = Effect.gen(function* () {
           ON s.kind = 'queue' AND back.run_id = s.run_id AND back.name = s.name
           AND back.state IN ('returning', 'back')
         WHERE s.run_id = ${runId} ORDER BY s.started_at, s.rowid
+      `.pipe(Effect.orDie);
+    }),
+    stepsByPrefix: Effect.fn("WorkflowStore.stepsByPrefix")(function* (runId, prefix) {
+      return yield* sql<StepRow>`
+        SELECT name, kind, status, attempts, detail, thread_id, turn_id, environment_id,
+               result_json, said, started_at, ended_at, NULL AS ahead
+        FROM workflow_steps
+        WHERE run_id = ${runId}
+          AND name >= ${prefix}
+          AND name < ${prefixUpperBound(prefix)}
+        ORDER BY started_at, rowid
       `.pipe(Effect.orDie);
     }),
     referenceNoted: Effect.fn("WorkflowStore.referenceNoted")(function* (runId, step, reference) {

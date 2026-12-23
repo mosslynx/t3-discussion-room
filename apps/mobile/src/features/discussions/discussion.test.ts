@@ -88,6 +88,15 @@ import {
   canCreatePrivateGroup,
   canReopenDiscussion,
   clearPickerSessionForOwner,
+  expandDiscussionTurnWindowEarlier,
+  expandDiscussionTurnWindowNewer,
+  formatFallbackModelDisplayName,
+  modelDisplayLabel,
+  resolveDiscussionCompactStatusPriority,
+  resolveDiscussionMainRoomFocusWindow,
+  resolveDiscussionTurnWindow,
+  resolveDiscussionTurnWindowForJump,
+  shouldSuppressDiscussionTopStripForCompactStatus,
   clearPickerSessionIfMatch,
   completeLeadingMemberMention,
   createDraftMentionPin,
@@ -4501,5 +4510,138 @@ describe("discussion member memory inheritance UI & dispatch", () => {
     ).toBe(
       "Current turn and attachments exceed the 120,000-character input limit (145,000 / 100,000 available chars) and were not sent.",
     );
+  });
+
+  it("v14 mobile helpers: turn windowing, compact status priority, and custom model labels", () => {
+    // 1. Custom proxy model fallback strips custom_provider:<alias>/ while preserving plain slugs.
+    expect(formatFallbackModelDisplayName("custom_provider:wb/minimax-m4")).toBe("minimax-m4");
+    expect(formatFallbackModelDisplayName("custom_provider:wb/deepseek-v4.1-flash")).toBe(
+      "deepseek-v4.1-flash",
+    );
+    expect(formatFallbackModelDisplayName("gpt-6.3-astra")).toBe("gpt-6.3-astra");
+    expect(
+      modelDisplayLabel(null, {
+        instanceId: ProviderInstanceId.make("minimax"),
+        model: "custom_provider:wb/minimax-m4",
+        options: [{ id: "effort", value: "max" }],
+      }),
+    ).toBe("minimax-m4 · max");
+
+    // 2. Windowing for an 88-turn discussion defaults to latest 16 turns and supports earlier/jump/latest.
+    expect(resolveDiscussionTurnWindow(88, null)).toEqual({
+      startIndex: 72,
+      endIndex: 88,
+      hiddenEarlierCount: 72,
+      hiddenNewerCount: 0,
+      isAtLatest: true,
+    });
+    const expandedEarlier = expandDiscussionTurnWindowEarlier(88, null);
+    expect(resolveDiscussionTurnWindow(88, expandedEarlier)).toEqual({
+      startIndex: 56,
+      endIndex: 88,
+      hiddenEarlierCount: 56,
+      hiddenNewerCount: 0,
+      isAtLatest: true,
+    });
+    // Jump to Turn 1 (index 0) focuses a 16-turn window starting at 0 with 72 hidden newer turns.
+    const turn1Win = resolveDiscussionTurnWindowForJump(88, 0, null);
+    expect(resolveDiscussionTurnWindow(88, turn1Win)).toEqual({
+      startIndex: 0,
+      endIndex: 16,
+      hiddenEarlierCount: 0,
+      hiddenNewerCount: 72,
+      isAtLatest: false,
+    });
+    // Jump to Turn 44 (index 43) centers window around index 43 with both earlier and newer gaps.
+    const turn44Win = resolveDiscussionTurnWindowForJump(88, 43, null);
+    expect(resolveDiscussionTurnWindow(88, turn44Win)).toEqual({
+      startIndex: 39,
+      endIndex: 55,
+      hiddenEarlierCount: 39,
+      hiddenNewerCount: 33,
+      isAtLatest: false,
+    });
+    // Expanding newer from [39, 55) advances endIndex by 16.
+    const expandedNewer = expandDiscussionTurnWindowNewer(88, turn44Win);
+    expect(resolveDiscussionTurnWindow(88, expandedNewer)).toEqual({
+      startIndex: 39,
+      endIndex: 71,
+      hiddenEarlierCount: 39,
+      hiddenNewerCount: 17,
+      isAtLatest: false,
+    });
+    // Jumping to Turn 80 (index 79) snaps cleanly back to latest window (null).
+    expect(resolveDiscussionTurnWindowForJump(88, 79, turn1Win)).toBeNull();
+    // Jumping to an already-visible turn keeps the existing window reference.
+    expect(resolveDiscussionTurnWindowForJump(88, 44, turn44Win)).toBe(turn44Win);
+
+    // 3. Compact status bar priority & top-strip suppression.
+    expect(
+      resolveDiscussionCompactStatusPriority({
+        hasAutopilot: true,
+        autopilotStatus: "paused",
+        hasActiveStageReview: true,
+        activeStageReviewStatus: "awaiting_confirmation",
+        hasFailedStageReview: false,
+      }),
+    ).toEqual({ primary: "stage-review", statusCount: 2 });
+    expect(
+      resolveDiscussionCompactStatusPriority({
+        hasAutopilot: true,
+        autopilotStatus: "running",
+        hasActiveStageReview: true,
+        activeStageReviewStatus: "armed",
+        hasFailedStageReview: false,
+      }),
+    ).toEqual({ primary: "autopilot", statusCount: 2 });
+    expect(
+      resolveDiscussionCompactStatusPriority({
+        hasAutopilot: true,
+        autopilotStatus: "delivered",
+        hasActiveStageReview: false,
+        activeStageReviewStatus: null,
+        hasFailedStageReview: true,
+      }),
+    ).toEqual({ primary: "stage-review-failed", statusCount: 2 });
+    expect(shouldSuppressDiscussionTopStripForCompactStatus("impl-ready", true)).toBe(true);
+    expect(shouldSuppressDiscussionTopStripForCompactStatus("impl-running", true)).toBe(true);
+    expect(shouldSuppressDiscussionTopStripForCompactStatus("impl-needs-approval", true)).toBe(
+      false,
+    );
+    expect(shouldSuppressDiscussionTopStripForCompactStatus("private-back", true)).toBe(false);
+    expect(shouldSuppressDiscussionTopStripForCompactStatus("impl-ready", false)).toBe(false);
+
+    // 4. Main-room requestedPublicFocus windowing must use the full Main scope timeline
+    // (including all-member independent turns), not the shorter strictly-public turn list.
+    const mixedTimeline: DiscussionTimeline = Array.from({ length: 30 }, (_, turn) => ({
+      turn,
+      message: {
+        question: `Turn ${turn}`,
+        recipients: [0, 1],
+        visibility: turn % 2 === 0 ? ("independent" as const) : ("public" as const),
+        automatic: false,
+        quotes: [],
+        models: [{ model: "gpt-6.3-astra" }, { model: "gemini-4-neon" }],
+      },
+      replies: [],
+    }));
+    const focusedWindow = resolveDiscussionMainRoomFocusWindow({
+      timeline: mixedTimeline,
+      memberCount: 2,
+      targetTurn: 11,
+      currentWindow: null,
+    });
+    const resolvedFocus = resolveDiscussionTurnWindow(mixedTimeline.length, focusedWindow);
+    const slicedTurns = mixedTimeline
+      .slice(resolvedFocus.startIndex, resolvedFocus.endIndex)
+      .map((item) => item.turn);
+    expect(slicedTurns).toContain(11);
+    expect(resolvedFocus).toEqual({
+      startIndex: 7,
+      endIndex: 23,
+      hiddenEarlierCount: 7,
+      hiddenNewerCount: 7,
+      isAtLatest: false,
+    });
   });
 });
