@@ -9,6 +9,7 @@ import {
   type DiscussionImplementationThreadShell,
 } from "@t3tools/client-runtime/discussion";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { resolveDiscussionAccountDisplay } from "@t3tools/client-runtime/state/provider-instance-display";
 import {
   DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
   DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS,
@@ -51,6 +52,7 @@ import { isProviderInstancePickerReady, type ProviderInstanceEntry } from "../..
 import { readThreadShell, useProject } from "../../state/entities";
 import { useEnvironment } from "../../state/environments";
 import { useManagedPolicy } from "../../state/managedPolicy";
+import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { formatOutgoingPrompt, getAntigravitySendBlockReason } from "../ChatView.logic";
@@ -77,6 +79,8 @@ import {
   dispatchNewDiscussionImplementation,
   dispatchStartDiscussionImplementation,
 } from "./discussionLoopState";
+import { DiscussionStartBranchSelector } from "./DiscussionStartBranchSelector";
+import { DiscussionStartPointPreview } from "./DiscussionStartPointPreview";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { ProviderModelPicker } from "./ProviderModelPicker";
 import {
@@ -98,6 +102,7 @@ interface FrozenDiscussionImplementationRequest {
   readonly runtimeMode: RuntimeMode;
   readonly workspace: "worktree" | "root";
   readonly baseRef: string | null;
+  readonly expectedStartOid?: string | null | undefined;
   readonly label: string | undefined;
   readonly member: number | undefined;
   readonly inheritMemberMemory: boolean;
@@ -177,7 +182,21 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
     threadsById: props.threadsById,
     preferredMember: props.request.preferredMember,
   });
-  const { continueCandidates, defaultContinueTarget } = resolved;
+  const isCleanedUpWorktreeCandidate = (
+    item: (typeof resolved.continueCandidates)[number],
+  ): boolean =>
+    item.thread?.worktreePath === null &&
+    (item.link.workspace === "worktree" ||
+      (item.link.workspace === undefined && Boolean(item.thread.branch?.trim())));
+  const continueCandidates = resolved.continueCandidates.filter(
+    (item) => item.canContinue && !isCleanedUpWorktreeCandidate(item),
+  );
+  const defaultContinueTarget =
+    resolved.defaultContinueTarget !== null &&
+    resolved.defaultContinueTarget.canContinue &&
+    !isCleanedUpWorktreeCandidate(resolved.defaultContinueTarget)
+      ? resolved.defaultContinueTarget
+      : null;
 
   const readyProviders = props.providers.filter(isProviderInstancePickerReady);
   const firstReadyProvider = readyProviders[0] ?? null;
@@ -249,6 +268,7 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
   });
   const [otherModelPickerOpen, setOtherModelPickerOpen] = useState(false);
   const [workspace, setWorkspace] = useState<"worktree" | "root">("worktree");
+  const [selectedBaseRef, setSelectedBaseRef] = useState<string | null>(null);
   const [useSwarm, setUseSwarm] = useState(false);
   const [inheritMemberMemoryOverride, setInheritMemberMemoryOverride] = useState<boolean | null>(
     null,
@@ -325,6 +345,42 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
     mode === "new"
       ? workspace === "root"
       : selectedContinueCandidate?.thread?.worktreePath === null;
+  const trimmedSelectedBaseRef = selectedBaseRef?.trim() || null;
+  const startPointQuery = useEnvironmentQuery(
+    mode === "new" && workspace === "worktree"
+      ? serverEnvironment.discussionImplementationStartPoint({
+          environmentId: props.environmentId,
+          input: {
+            project: props.projectId,
+            runId: props.runId,
+            ...(trimmedSelectedBaseRef ? { baseRef: trimmedSelectedBaseRef } : {}),
+          },
+        })
+      : null,
+  );
+  const isReplayingFrozenSubmit =
+    (frozenSubmitAttempt !== null && canStartDiscussionImplementation) ||
+    (supportsDiscussionMemberFork && pendingLinkRetry !== null && !pendingLinkRetry.dirty);
+  const needsStartPointVerification =
+    mode === "new" && workspace === "worktree" && !isReplayingFrozenSubmit;
+  const startPointMatchesSelection =
+    startPointQuery.error === null &&
+    startPointQuery.data !== null &&
+    startPointQuery.data.source !== "unavailable" &&
+    startPointQuery.data.commitOid !== null &&
+    (trimmedSelectedBaseRef !== null
+      ? startPointQuery.data.source === "selected_ref"
+      : startPointQuery.data.source === "workspace_head" ||
+        startPointQuery.data.source === "discussion_base");
+  const startPointPending =
+    needsStartPointVerification &&
+    startPointQuery.error === null &&
+    (startPointQuery.isPending || startPointQuery.data === null);
+  const startPointUnavailable =
+    needsStartPointVerification &&
+    !startPointPending &&
+    (startPointQuery.error !== null || !startPointMatchesSelection);
+  const startPointBlocksSubmit = startPointPending || startPointUnavailable;
   const memberMemoryEligibility = supportsDiscussionMemberFork
     ? resolveDiscussionMemberMemoryEligibility(props.discussionInput, props.steps, {
         throughTurn: props.request.turn,
@@ -492,6 +548,25 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
         setError(gt`The selected implementation thread is no longer active.`);
         return;
       }
+      const liveContinueShell = readThreadShell(
+        scopeThreadRef(props.environmentId, selectedContinueCandidate.link.threadId),
+      );
+      const liveWorktreeDetached =
+        (liveContinueShell
+          ? liveContinueShell.worktreePath
+          : selectedContinueCandidate.thread?.worktreePath) === null &&
+        (selectedContinueCandidate.link.workspace === "worktree" ||
+          (selectedContinueCandidate.link.workspace === undefined &&
+            Boolean(
+              (liveContinueShell
+                ? liveContinueShell.branch
+                : selectedContinueCandidate.thread?.branch
+              )?.trim(),
+            )));
+      if (liveWorktreeDetached) {
+        setError(gt`The selected implementation thread is no longer active.`);
+        return;
+      }
       const built = buildDiscussionImplementationPrompt({
         mode: "continue",
         brief: trimmedBrief,
@@ -516,9 +591,7 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
           setError(gt`This connection cannot change threads or projects.`);
           return;
         }
-        const liveShell = readThreadShell(
-          scopeThreadRef(props.environmentId, selectedContinueCandidate.link.threadId),
-        );
+        const liveShell = liveContinueShell;
         const fallbackModelSelection: ModelSelection | null =
           liveShell?.modelSelection ??
           activeSelection ??
@@ -700,6 +773,15 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
       return;
     }
 
+    if (startPointBlocksSubmit) {
+      setError(
+        startPointPending
+          ? gt`Checking the Git start point. Wait a moment and try again.`
+          : gt`Could not verify the Git start point. Refresh the preview or switch to Current workspace.`,
+      );
+      return;
+    }
+
     const built = buildDiscussionImplementationPrompt({
       mode: "new",
       brief: trimmedBrief,
@@ -739,6 +821,20 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
     setError(null);
     let outcome;
     let submittedRequest: FrozenDiscussionImplementationRequest | null = null;
+    const resolvedExpectedStartOid =
+      workspace === "worktree" && startPointMatchesSelection
+        ? (startPointQuery.data.commitOid ?? undefined)
+        : undefined;
+    const effectiveBaseRef =
+      workspace !== "worktree"
+        ? props.baseRef
+        : trimmedSelectedBaseRef !== null
+          ? trimmedSelectedBaseRef
+          : null;
+    const legacyBaseRef =
+      workspace !== "worktree"
+        ? props.baseRef
+        : (resolvedExpectedStartOid ?? startPointQuery.data?.commitOid ?? null);
     if (supportsDiscussionMemberFork) {
       const idempotencyKey = randomUUID();
       submittedRequest = {
@@ -752,7 +848,10 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
         modelSelection: effectiveModelSelection,
         runtimeMode: resolvedRuntimeMode,
         workspace,
-        baseRef: props.baseRef,
+        baseRef: effectiveBaseRef,
+        ...(resolvedExpectedStartOid !== undefined
+          ? { expectedStartOid: resolvedExpectedStartOid }
+          : {}),
         label: linkLabel,
         member: selectedMemberIndex !== null ? selectedMemberIndex : undefined,
         inheritMemberMemory: effectiveInheritMemberMemory,
@@ -779,7 +878,10 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
         projectId: props.projectId,
         projectTitle: projectRecord?.title ?? gt`Project`,
         projectWorkspaceRoot: workspaceRoot ?? "",
-        baseRef: props.baseRef,
+        baseRef: legacyBaseRef,
+        ...(resolvedExpectedStartOid !== undefined
+          ? { expectedStartOid: resolvedExpectedStartOid }
+          : {}),
         runId: props.runId,
         discussionTitle: props.discussionTitle,
         turn: props.request.turn,
@@ -995,6 +1097,12 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
                       const modelName = selection
                         ? modelDisplayName(selection, props.providers, props.options)
                         : member.model;
+                      const account = resolveDiscussionAccountDisplay({
+                        instanceId: member.instanceId,
+                        providers: props.providers,
+                        protocolName: member.name,
+                        peerInstanceIds: props.members.map((item) => item.instanceId),
+                      });
                       const isSelected = selectedMemberIndex === memberIndex;
                       const memberReady =
                         provider !== undefined && isProviderInstancePickerReady(provider);
@@ -1005,19 +1113,29 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
                           variant={isSelected ? "secondary" : "outline"}
                           disabled={submitting || !memberReady}
                           aria-pressed={isSelected}
-                          title={`${member.name} · ${modelName}`}
+                          title={[member.name, account.tag ? account.fullLabel : null, modelName]
+                            .filter(Boolean)
+                            .join(" · ")}
                           onClick={() => handleSelectMember(memberIndex)}
                         >
                           {provider ? (
                             <ProviderInstanceIcon
                               {...provider}
-                              className="size-3.5 shrink-0"
+                              size="compact"
+                              showBadge={account.showIconBadge}
+                              badgeText={account.iconBadgeText}
+                              className="shrink-0"
                               iconClassName="size-3.5"
                             />
                           ) : null}
                           <span className="max-w-36 truncate" dir="auto">
                             {member.name}
                           </span>
+                          {account.tag ? (
+                            <span className="max-w-24 truncate text-3xs font-normal text-muted-foreground">
+                              {account.tag}
+                            </span>
+                          ) : null}
                         </Button>
                       );
                     })}
@@ -1142,6 +1260,28 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
                     </label>
                   ) : null}
                 </div>
+
+                {workspace === "worktree" ? (
+                  <div className="grid gap-2">
+                    <DiscussionStartBranchSelector
+                      environmentId={props.environmentId}
+                      gitCwd={props.gitCwd}
+                      value={selectedBaseRef}
+                      disabled={submitting}
+                      onValueChange={(next) => {
+                        setSelectedBaseRef(next);
+                        markPendingLinkRetryDirty();
+                        if (error) setError(null);
+                      }}
+                    />
+                    <DiscussionStartPointPreview
+                      environmentId={props.environmentId}
+                      projectId={props.projectId}
+                      runId={props.runId}
+                      baseRef={selectedBaseRef}
+                    />
+                  </div>
+                ) : null}
 
                 {supportsDiscussionMemberFork ? (
                   <div className="grid gap-1.5 rounded-lg border border-border/60 bg-muted/20 px-3 py-2.5">
@@ -1475,7 +1615,9 @@ export function DiscussionImplementDialog(props: DiscussionImplementDialogProps)
             </Button>
           ) : null}
           <Button
-            disabled={submitting || !brief.trim() || isContinueTargetStale}
+            disabled={
+              submitting || !brief.trim() || isContinueTargetStale || startPointBlocksSubmit
+            }
             onClick={() => void handleSubmit()}
           >
             {submitting ? gt`Dispatching…` : confirmLabel}

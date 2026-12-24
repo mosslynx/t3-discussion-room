@@ -1,29 +1,146 @@
-import { deriveDiscussionAutopilotDisplay } from "@t3tools/client-runtime/discussion";
-import type { DiscussionAutopilotRecord, ThreadId } from "@t3tools/contracts";
-import { part, plural, T, useGT, useMessages } from "gt-react";
+import { useAtomValue } from "@effect/atom-react";
+import {
+  deriveDiscussionAutopilotDisplay,
+  formatDiscussionAutopilotBindingFieldLabel,
+  formatDiscussionAutopilotInteractionModeLabel,
+  formatDiscussionAutopilotModelOptionsSummary,
+  resolveAutopilotDeliveryCompareBase,
+} from "@t3tools/client-runtime/discussion";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { resolveDiscussionAccountDisplay } from "@t3tools/client-runtime/state/provider-instance-display";
+import type {
+  DiscussionAutopilotBindingChangeField,
+  DiscussionAutopilotRecord,
+  DiscussionAutopilotResumePreflightResult,
+  EnvironmentId,
+  ProviderInstanceId,
+  ThreadId,
+} from "@t3tools/contracts";
+import { Atom } from "effect/reactivity";
+import { type M, part, plural, T, useGT, useMessages } from "gt-react";
 import {
   AlertTriangleIcon,
   ArrowRightIcon,
   BotIcon,
   CheckCircle2Icon,
+  MergeIcon,
   OctagonXIcon,
   PauseIcon,
   PencilIcon,
   PlayIcon,
   SquareIcon,
 } from "lucide-react";
+import { useState } from "react";
 
+import type { AppModelOption } from "../../modelSelection";
+import type { ProviderInstanceEntry } from "../../providerInstances";
+import { useQuietThreadShell } from "../../state/entities";
+import { vcsEnvironment } from "../../state/vcs";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { ComposerBanner, type ComposerBannerVariant } from "./ComposerBanner";
+import { DiscussionImplementationMergeDialog } from "./DiscussionImplementationMergeDialog";
+import { resolveRuntimeModeOption } from "./runtimeModeConfig";
+
+const FALSE_PERMISSION_ATOM = Atom.make(false);
+
+export interface DiscussionAutopilotBindingChangeRow {
+  readonly field: DiscussionAutopilotBindingChangeField;
+  readonly label: string;
+  readonly previous: string;
+  readonly current: string;
+}
+
+export function formatDiscussionAutopilotBindingChanges(input: {
+  readonly preflight: DiscussionAutopilotResumePreflightResult | null | undefined;
+  readonly providers?: ReadonlyArray<ProviderInstanceEntry> | undefined;
+  readonly options?: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>> | undefined;
+  readonly resolve: M;
+}): ReadonlyArray<DiscussionAutopilotBindingChangeRow> {
+  if (!input.preflight || input.preflight._tag !== "reauthorize") return [];
+  const providers = input.providers ?? [];
+  const { previousBinding, currentBinding, changedFields } = input.preflight;
+  const formatModelName = (instanceId: ProviderInstanceId, model: string) =>
+    input.options?.get(instanceId)?.find((item) => item.slug === model)?.name ?? model;
+  return changedFields.map((field) => {
+    const label = formatDiscussionAutopilotBindingFieldLabel(field, input.resolve);
+    switch (field) {
+      case "instance":
+        return {
+          field,
+          label,
+          previous: resolveDiscussionAccountDisplay({
+            instanceId: previousBinding.modelSelection.instanceId,
+            providers,
+          }).fullLabel,
+          current: resolveDiscussionAccountDisplay({
+            instanceId: currentBinding.modelSelection.instanceId,
+            providers,
+          }).fullLabel,
+        };
+      case "model":
+        return {
+          field,
+          label,
+          previous: formatModelName(
+            previousBinding.modelSelection.instanceId,
+            previousBinding.modelSelection.model,
+          ),
+          current: formatModelName(
+            currentBinding.modelSelection.instanceId,
+            currentBinding.modelSelection.model,
+          ),
+        };
+      case "modelOptions":
+        return {
+          field,
+          label,
+          previous: formatDiscussionAutopilotModelOptionsSummary(
+            previousBinding.modelSelection.options,
+            input.resolve,
+          ),
+          current: formatDiscussionAutopilotModelOptionsSummary(
+            currentBinding.modelSelection.options,
+            input.resolve,
+          ),
+        };
+      case "runtimeMode":
+        return {
+          field,
+          label,
+          previous: resolveRuntimeModeOption(previousBinding.runtimeMode, input.resolve).label,
+          current: resolveRuntimeModeOption(currentBinding.runtimeMode, input.resolve).label,
+        };
+      case "interactionMode":
+        return {
+          field,
+          label,
+          previous: formatDiscussionAutopilotInteractionModeLabel(
+            previousBinding.interactionMode,
+            input.resolve,
+          ),
+          current: formatDiscussionAutopilotInteractionModeLabel(
+            currentBinding.interactionMode,
+            input.resolve,
+          ),
+        };
+    }
+  });
+}
 
 export interface DiscussionAutopilotStatusBarProps {
+  readonly environmentId?: EnvironmentId | undefined;
+  readonly gitCwd?: string | null | undefined;
   readonly record: DiscussionAutopilotRecord;
   readonly hasPendingDiscussionRequest?: boolean | undefined;
+  readonly resumePreflight?: DiscussionAutopilotResumePreflightResult | null | undefined;
+  readonly providers?: ReadonlyArray<ProviderInstanceEntry> | undefined;
+  readonly options?: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>> | undefined;
   readonly canMutate: boolean;
   readonly canStopActive: boolean;
   readonly mutating: boolean;
   readonly onOpenThread?: ((threadId: ThreadId) => void) | undefined;
+  readonly onMergeThread?: ((threadId: ThreadId) => void) | undefined;
   readonly onEditRule?: (() => void) | undefined;
   readonly onPause?: (() => void) | undefined;
   readonly onResume?: (() => void) | undefined;
@@ -32,12 +149,18 @@ export interface DiscussionAutopilotStatusBarProps {
 }
 
 export function DiscussionAutopilotStatusBar({
+  environmentId,
+  gitCwd,
   record,
   hasPendingDiscussionRequest,
+  resumePreflight,
+  providers,
+  options,
   canMutate,
   canStopActive,
   mutating,
   onOpenThread,
+  onMergeThread,
   onEditRule,
   onPause,
   onResume,
@@ -46,8 +169,33 @@ export function DiscussionAutopilotStatusBar({
 }: DiscussionAutopilotStatusBarProps) {
   const gt = useGT();
   const m = useMessages();
-  const display = deriveDiscussionAutopilotDisplay(record, m, { hasPendingDiscussionRequest });
+  const [mergeDialogOpen, setMergeDialogOpen] = useState(false);
+  const canMergeBranch = useAtomValue(
+    environmentId !== undefined
+      ? vcsEnvironment.mergeBranch.permissionAtom(environmentId)
+      : FALSE_PERMISSION_ATOM,
+  );
+  const deliveredThreadRef =
+    record.status === "delivered" &&
+    environmentId !== undefined &&
+    record.activeThreadId !== undefined
+      ? scopeThreadRef(environmentId, record.activeThreadId)
+      : null;
+  const deliveredThreadShell = useQuietThreadShell(deliveredThreadRef);
+  const display = deriveDiscussionAutopilotDisplay(record, m, {
+    hasPendingDiscussionRequest,
+    resumePreflight,
+  });
   if (!display) return null;
+  const bindingChanges =
+    record.status === "paused" && display.resumeActionKind === "reauthorize"
+      ? formatDiscussionAutopilotBindingChanges({
+          preflight: resumePreflight,
+          providers,
+          options,
+          resolve: m,
+        })
+      : [];
 
   const bannerVariant: ComposerBannerVariant = display.tone;
   const badgeVariant =
@@ -112,6 +260,22 @@ export function DiscussionAutopilotStatusBar({
       record.phase === "discussing" &&
       hasPendingDiscussionRequest === true);
   const isRunningOrWaiting = record.status === "running" || isWaitingOnUser;
+  const deliveredBranch = deliveredThreadShell?.branch?.trim() || null;
+  const deliveredWorktreePath = deliveredThreadShell?.worktreePath?.trim() || null;
+  const canOpenBuiltInMerge =
+    record.status === "delivered" &&
+    environmentId !== undefined &&
+    gitCwd != null &&
+    record.activeThreadId !== undefined &&
+    canMergeBranch &&
+    deliveredWorktreePath !== null &&
+    deliveredBranch !== null;
+  const showMerge =
+    record.status === "delivered" &&
+    record.activeThreadId !== undefined &&
+    ((onMergeThread !== undefined && (environmentId !== undefined ? canMergeBranch : canMutate)) ||
+      canOpenBuiltInMerge);
+  const deliveryCompare = resolveAutopilotDeliveryCompareBase(record);
   const showOpenThread = record.activeThreadId !== undefined && onOpenThread !== undefined;
   const showEditRule = canMutate && display.canEditRule && onEditRule !== undefined;
   const showPause = canMutate && display.canPause && onPause !== undefined;
@@ -119,10 +283,14 @@ export function DiscussionAutopilotStatusBar({
   const showStop = canStopActive && display.canStop && onStop !== undefined;
   const showStart = canMutate && display.canStart && onStart !== undefined;
   const hasActions =
-    showOpenThread || showEditRule || showPause || showResume || showStop || showStart;
+    showMerge || showOpenThread || showEditRule || showPause || showResume || showStop || showStart;
 
   const hasBodyContent = Boolean(
-    display.description || record.pauseEvidence || record.pauseRule || display.canEditRule,
+    display.description ||
+    bindingChanges.length > 0 ||
+    record.pauseEvidence ||
+    record.pauseRule ||
+    display.canEditRule,
   );
 
   return (
@@ -152,6 +320,23 @@ export function DiscussionAutopilotStatusBar({
           </ComposerBanner.Content>
           {hasActions ? (
             <ComposerBanner.Actions>
+              {showMerge ? (
+                <Button
+                  size="xs"
+                  variant="default"
+                  disabled={mutating}
+                  onClick={() => {
+                    if (onMergeThread) {
+                      onMergeThread(record.activeThreadId!);
+                    } else {
+                      setMergeDialogOpen(true);
+                    }
+                  }}
+                >
+                  <MergeIcon aria-hidden />
+                  <T>Merge…</T>
+                </Button>
+              ) : null}
               {showOpenThread ? (
                 <Button
                   size="xs"
@@ -177,7 +362,11 @@ export function DiscussionAutopilotStatusBar({
               {showResume ? (
                 <Button size="xs" variant="default" disabled={mutating} onClick={onResume}>
                   <PlayIcon aria-hidden />
-                  <T context="verb, resumes discussion autopilot">Resume</T>
+                  {display.resumeActionKind === "reauthorize" ? (
+                    <T>Confirm &amp; resume</T>
+                  ) : (
+                    <T context="verb, resumes discussion autopilot">Resume</T>
+                  )}
                 </Button>
               ) : null}
               {showStop ? (
@@ -222,6 +411,30 @@ export function DiscussionAutopilotStatusBar({
                 {display.description}
               </p>
             ) : null}
+            {bindingChanges.length > 0 ? (
+              <ul
+                data-discussion-autopilot-binding-changes="true"
+                className="m-0 flex list-none flex-col gap-1 rounded-md border border-warning/35 bg-warning/10 px-2.5 py-1.5 text-foreground"
+              >
+                {bindingChanges.map((change) => (
+                  <li
+                    key={change.field}
+                    className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 text-2xs"
+                  >
+                    <span className="font-medium text-warning-foreground">{change.label}:</span>
+                    <span className="text-muted-foreground line-through" dir="auto">
+                      {change.previous}
+                    </span>
+                    <span aria-hidden className="text-muted-foreground">
+                      →
+                    </span>
+                    <span className="font-medium text-foreground" dir="auto">
+                      {change.current}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
             {record.pauseEvidence ? (
               <p
                 data-discussion-autopilot-evidence="true"
@@ -253,6 +466,25 @@ export function DiscussionAutopilotStatusBar({
           </ComposerBanner.Body>
         ) : null}
       </ComposerBanner.Root>
+      {mergeDialogOpen &&
+      canOpenBuiltInMerge &&
+      environmentId !== undefined &&
+      gitCwd != null &&
+      record.activeThreadId !== undefined &&
+      deliveredBranch !== null ? (
+        <DiscussionImplementationMergeDialog
+          environmentId={environmentId}
+          target={{
+            threadId: record.activeThreadId,
+            label: deliveredThreadShell?.title.trim() || gt`Implementation`,
+            projectCwd: gitCwd,
+            worktreePath: deliveredWorktreePath,
+            branch: deliveredBranch,
+            compareTargetRef: deliveryCompare.refName ?? deliveryCompare.oid,
+          }}
+          onClose={() => setMergeDialogOpen(false)}
+        />
+      ) : null}
     </div>
   );
 }

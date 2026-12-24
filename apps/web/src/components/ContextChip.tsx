@@ -62,6 +62,7 @@ interface ContextChipProps extends useRender.ComponentProps<"span"> {
 function ContextChip({ className, kind, state, shape, render, ...props }: ContextChipProps) {
   const defaultProps = {
     className: cn(contextChipVariants({ kind, state, shape }), className),
+    "data-context-chip": "",
     "data-slot": "context-chip",
     "data-state": state,
   };

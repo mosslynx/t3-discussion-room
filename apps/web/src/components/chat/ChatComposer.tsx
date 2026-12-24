@@ -211,6 +211,7 @@ import {
   type TerminalContextSelection,
 } from "../../lib/terminalContext";
 import {
+  discussionContextRecord,
   environmentContextRecord,
   formatComposerContextReference,
   threadContextRecord,
@@ -242,6 +243,7 @@ import {
 import {
   attachmentContextRecord,
   copyableAttachmentContextRecord,
+  discussionContextReference,
   previewAnnotationContextId,
   previewAnnotationContextRecord,
   reviewCommentContextId,
@@ -254,7 +256,12 @@ import {
 } from "~/lib/composerContextRecords";
 import { rememberCopiedComposerAttachments } from "~/lib/copiedComposerAttachments";
 import { useThreadContextDrop, threadContextDropTargetProps } from "./threadContextDrag";
-import { droppedThreadContextRecord } from "./threadContextDrop.logic";
+import {
+  droppedDiscussionContextRecord,
+  droppedThreadContextRecord,
+  isDiscussionContextDropRef,
+} from "./threadContextDrop.logic";
+import { referencedDiscussionContexts, referencedThreadContexts } from "./composerSend.logic";
 import { readThreadShell } from "~/state/entities";
 import { useLinkedEnvironments } from "~/state/peerLinks";
 import { encodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
@@ -501,8 +508,13 @@ export interface ChatComposerHandle {
 
 export interface ChatComposerProps {
   discussion?: {
+    runId?: string | null | undefined;
     controls: React.ReactNode;
-    members: ReadonlyArray<{ name: string; index: number }>;
+    members: ReadonlyArray<{
+      name: string;
+      index: number;
+      accountTag?: string | null | undefined;
+    }>;
     promptTokenOptions?: ComposerPromptTokenOptions | undefined;
     onModel: () => void;
     onSideChat?: (() => void) | undefined;
@@ -676,17 +688,24 @@ const LazyComposerAddProviderDialog = lazy(() =>
 const NO_PROVIDER_SKILLS: ServerProvider["skills"] = [];
 const NO_PROVIDER_SLASH_COMMANDS: ServerProvider["slashCommands"] = [];
 
-function matchDiscussionMembers(
-  members: ReadonlyArray<{ readonly name: string; readonly index: number }>,
-  query: string,
-): Array<{ readonly name: string; readonly index: number }> {
+function matchDiscussionMembers<
+  T extends {
+    readonly name: string;
+    readonly index: number;
+    readonly accountTag?: string | null | undefined;
+  },
+>(members: ReadonlyArray<T>, query: string): Array<T> {
   const normalized = query.toLowerCase();
-  const startsWith: Array<{ readonly name: string; readonly index: number }> = [];
-  const includes: Array<{ readonly name: string; readonly index: number }> = [];
+  const startsWith: Array<T> = [];
+  const includes: Array<T> = [];
   for (const member of members) {
     const lower = member.name.toLowerCase();
-    if (lower.startsWith(normalized)) startsWith.push(member);
-    else if (lower.includes(normalized)) includes.push(member);
+    const lowerAccount = member.accountTag?.toLowerCase() ?? "";
+    if (lower.startsWith(normalized) || (lowerAccount && lowerAccount.startsWith(normalized))) {
+      startsWith.push(member);
+    } else if (lower.includes(normalized) || (lowerAccount && lowerAccount.includes(normalized))) {
+      includes.push(member);
+    }
   }
   return [...startsWith, ...includes];
 }
@@ -1583,6 +1602,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     linkedEnvironments,
     gitCwd,
     activeThreadId,
+    excludeDiscussionRunId: props.discussion?.runId ?? null,
+    localOnlyConversations: Boolean(props.discussion),
     pullRequestProjectId,
     pullRequestRepository,
     threadPullRequests,
@@ -1609,17 +1630,18 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     props.discussion && composerTrigger?.kind === "path"
       ? [
           ...matchDiscussionMembers(props.discussion.members, composerTrigger.query).map(
-            ({ name, index }) => ({
+            ({ name, index, accountTag }) => ({
               id: `member:${index}`,
               type: "member" as const,
               index,
               label: name,
-              description: gt`Ask to respond`,
+              description: accountTag
+                ? `${accountTag} · ${gt`Ask to respond`}`
+                : gt`Ask to respond`,
             }),
           ),
           ...nativeMenuItems.filter(
             (item) =>
-              item.type !== "thread" &&
               item.type !== "environment" &&
               item.type !== "model" &&
               !(item.type === "path" && item.id.startsWith("project:")),
@@ -1784,6 +1806,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   );
   const addComposerDraftThreadContexts = useComposerDraftStore((store) => store.addThreadContexts);
   const setComposerDraftThreadContexts = useComposerDraftStore((store) => store.setThreadContexts);
+  const addComposerDraftDiscussionContexts = useComposerDraftStore(
+    (store) => store.addDiscussionContexts,
+  );
   const setComposerDraftDiscussionContexts = useComposerDraftStore(
     (store) => store.setDiscussionContexts,
   );
@@ -1902,6 +1927,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     environmentId,
     linkedEnvironments,
     allowThreadContexts: !props.discussion,
+    allowConversationReferences: true,
+    allowEnvironmentContexts: !props.discussion,
+    restrictConversationReferencesToLocalEnvironment: Boolean(props.discussion),
+    excludeDiscussionRunId: props.discussion?.runId ?? null,
     activeThread,
     activeThreadId,
     composerDraftTarget,
@@ -2943,6 +2972,43 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       if (trigger.kind !== "path") return;
       const shell = readThreadShell(item.thread);
       if (!shell) return;
+      if (props.discussion) {
+        if (item.thread.environmentId !== environmentId) {
+          toastManager.add({
+            type: "error",
+            title: gt`Unable to add thread`,
+            description: gt`Only threads and discussions on this machine can be referenced in a discussion.`,
+          });
+          return;
+        }
+        if (shell.deletedAt !== null) return;
+        if (shell.workflowRun?.discussion === true) {
+          toastManager.add({
+            type: "error",
+            title: gt`Unable to add thread`,
+            description: gt`Discussion member threads cannot be referenced directly.`,
+          });
+          return;
+        }
+        const draft = getComposerDraft(composerDraftTarget);
+        const existingKeys = new Set<string>([
+          ...(draft ? referencedThreadContexts(draft) : []).map(
+            (r) => `thread:${r.environmentId}/${r.threadId}`,
+          ),
+          ...(draft ? referencedDiscussionContexts(draft) : []).map(
+            (r) => `discussion:${r.environmentId}/${r.runId}`,
+          ),
+        ]);
+        const nextKey = `thread:${item.thread.environmentId}/${item.thread.threadId}`;
+        if (!existingKeys.has(nextKey) && existingKeys.size >= 5) {
+          toastManager.add({
+            type: "error",
+            title: gt`Reference limit reached`,
+            description: gt`Attach at most 5 referenced threads or discussions per message.`,
+          });
+          return;
+        }
+      }
       const record = threadContextRecord(item.thread, shell.title);
       const replacement = `${formatInlineContextReference(threadContextReference(record))} `;
       const replacementRangeEnd = extendReplacementRangeForTrailingSpace(
@@ -2955,6 +3021,62 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       });
       if (applied) {
         addComposerDraftThreadContexts(attachmentDraftTarget, [record], {
+          appendReference: false,
+        });
+        setComposerHighlightedItemId(null);
+      }
+      return;
+    }
+    if (item.type === "discussion") {
+      if (trigger.kind !== "path") return;
+      if (props.discussion) {
+        if (item.discussion.environmentId !== environmentId) {
+          toastManager.add({
+            type: "error",
+            title: gt`Unable to add discussion`,
+            description: gt`Only threads and discussions on this machine can be referenced in a discussion.`,
+          });
+          return;
+        }
+        if (props.discussion.runId !== null && item.discussion.runId === props.discussion.runId) {
+          toastManager.add({
+            type: "error",
+            title: gt`Already in context`,
+            description: gt`This discussion is already in context.`,
+          });
+          return;
+        }
+        const draft = getComposerDraft(composerDraftTarget);
+        const existingKeys = new Set<string>([
+          ...(draft ? referencedThreadContexts(draft) : []).map(
+            (r) => `thread:${r.environmentId}/${r.threadId}`,
+          ),
+          ...(draft ? referencedDiscussionContexts(draft) : []).map(
+            (r) => `discussion:${r.environmentId}/${r.runId}`,
+          ),
+        ]);
+        const nextKey = `discussion:${item.discussion.environmentId}/${item.discussion.runId}`;
+        if (!existingKeys.has(nextKey) && existingKeys.size >= 5) {
+          toastManager.add({
+            type: "error",
+            title: gt`Reference limit reached`,
+            description: gt`Attach at most 5 referenced threads or discussions per message.`,
+          });
+          return;
+        }
+      }
+      const record = discussionContextRecord(item.discussion, item.label);
+      const replacement = `${formatInlineContextReference(discussionContextReference(record))} `;
+      const replacementRangeEnd = extendReplacementRangeForTrailingSpace(
+        snapshot.value,
+        trigger.rangeEnd,
+        replacement,
+      );
+      const applied = applyPromptReplacement(trigger.rangeStart, replacementRangeEnd, replacement, {
+        expectedText: snapshot.value.slice(trigger.rangeStart, replacementRangeEnd),
+      });
+      if (applied) {
+        addComposerDraftDiscussionContexts(attachmentDraftTarget, [record], {
           appendReference: false,
         });
         setComposerHighlightedItemId(null);
@@ -4451,8 +4573,103 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   );
 
   useThreadContextDrop(composerFormRef, environmentId, attachmentTargetKey, (refs, isActive) => {
-    if (props.discussion || speechInput.freezesEditor) return;
-    const records = refs.flatMap((ref) => {
+    if (speechInput.freezesEditor) return;
+    if (props.discussion) {
+      const draft = getComposerDraft(composerDraftTarget);
+      const distinctKeys = new Set<string>([
+        ...(draft ? referencedThreadContexts(draft) : []).map(
+          (r) => `thread:${r.environmentId}/${r.threadId}`,
+        ),
+        ...(draft ? referencedDiscussionContexts(draft) : []).map(
+          (r) => `discussion:${r.environmentId}/${r.runId}`,
+        ),
+      ]);
+      const threadRecords: ThreadContextRecord[] = [];
+      const discussionRecords: DiscussionContextRecord[] = [];
+      let rejectedReason: string | null = null;
+      for (const ref of refs) {
+        if (ref.environmentId !== environmentId) {
+          if (rejectedReason === null) {
+            rejectedReason = gt`Only threads and discussions on this machine can be referenced in a discussion.`;
+          }
+          continue;
+        }
+        if (isDiscussionContextDropRef(ref)) {
+          if (props.discussion.runId !== null && ref.runId === props.discussion.runId) {
+            if (rejectedReason === null) {
+              rejectedReason = gt`This discussion is already in context.`;
+            }
+            continue;
+          }
+          const key = `discussion:${ref.environmentId}/${ref.runId}`;
+          if (!distinctKeys.has(key) && distinctKeys.size >= 5) {
+            if (rejectedReason === null) {
+              rejectedReason = gt`Attach at most 5 referenced threads or discussions per message.`;
+            }
+            continue;
+          }
+          const cachedTitle = serverEnvironment.readCachedDiscussionTitle({
+            environmentId: ref.environmentId,
+            runId: ref.runId,
+          });
+          distinctKeys.add(key);
+          discussionRecords.push(droppedDiscussionContextRecord(ref, cachedTitle));
+          continue;
+        }
+        const shell = readThreadShell(ref);
+        if (shell !== null && shell.deletedAt !== null) {
+          continue;
+        }
+        if (shell !== null && shell.workflowRun?.discussion === true) {
+          if (rejectedReason === null) {
+            rejectedReason = gt`Discussion member threads cannot be referenced directly.`;
+          }
+          continue;
+        }
+        const record = droppedThreadContextRecord(ref, shell);
+        if (!record) continue;
+        const key = `thread:${record.environmentId}/${record.threadId}`;
+        if (!distinctKeys.has(key) && distinctKeys.size >= 5) {
+          if (rejectedReason === null) {
+            rejectedReason = gt`Attach at most 5 referenced threads or discussions per message.`;
+          }
+          continue;
+        }
+        distinctKeys.add(key);
+        threadRecords.push(record);
+      }
+      if (rejectedReason !== null) {
+        toastManager.add({
+          type: "error",
+          title: gt`Unable to add to chat`,
+          description: rejectedReason,
+        });
+      }
+      if (threadRecords.length > 0) {
+        addComposerDraftThreadContexts(composerDraftTarget, threadRecords);
+      }
+      if (discussionRecords.length > 0) {
+        addComposerDraftDiscussionContexts(composerDraftTarget, discussionRecords);
+      }
+      return;
+    }
+
+    const threadRecords: ThreadContextRecord[] = [];
+    const discussionRecords: DiscussionContextRecord[] = [];
+    let unlinkedDiscussionRejected = false;
+    for (const ref of refs) {
+      if (isDiscussionContextDropRef(ref)) {
+        if (ref.environmentId !== environmentId && !linkedEnvironments.has(ref.environmentId)) {
+          unlinkedDiscussionRejected = true;
+          continue;
+        }
+        const cachedTitle = serverEnvironment.readCachedDiscussionTitle({
+          environmentId: ref.environmentId,
+          runId: ref.runId,
+        });
+        discussionRecords.push(droppedDiscussionContextRecord(ref, cachedTitle));
+        continue;
+      }
       // The agent reads a linked machine's thread itself, like the `@` picker's; any other
       // machine's comes in as its transcript.
       if (ref.environmentId !== environmentId && !linkedEnvironments.has(ref.environmentId)) {
@@ -4460,20 +4677,32 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           ref,
           () => isActive() && attachmentTargetKeyRef.current === attachmentTargetKey,
         );
-        return [];
+        continue;
       }
       const record = droppedThreadContextRecord(ref, readThreadShell(ref));
-      return record ? [record] : [];
-    });
-    if (records.length === 0) return;
+      if (record) threadRecords.push(record);
+    }
+    if (unlinkedDiscussionRejected) {
+      toastManager.add({
+        type: "error",
+        title: gt`Unable to add discussion`,
+        description: gt`Only discussions on this machine or a linked machine can be added to a thread.`,
+      });
+    }
+    if (threadRecords.length === 0 && discussionRecords.length === 0) return;
     if (questionAttachmentTarget !== null) {
       const canAnswer =
         canOperateThread &&
         !activePendingIsResponding &&
         activePendingProgress?.activeQuestion?.allowCustomAnswer !== false;
-      const text = `${records
-        .map((record) => formatInlineContextReference(threadContextReference(record)))
-        .join(" ")} `;
+      const text = `${[
+        ...threadRecords.map((record) =>
+          formatInlineContextReference(threadContextReference(record)),
+        ),
+        ...discussionRecords.map((record) =>
+          formatInlineContextReference(discussionContextReference(record)),
+        ),
+      ].join(" ")} `;
       const snapshot = readComposerSnapshotStable();
       const cursor = snapshot.expandedCursor;
       const inserted =
@@ -4486,17 +4715,29 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       if (!inserted) {
         toastManager.add({
           type: "error",
-          title: gt`Unable to add thread`,
+          title: gt`Unable to add to chat`,
           description: gt`The composer is busy; try again once it is ready.`,
         });
         return;
       }
-      addComposerDraftThreadContexts(questionAttachmentTarget, records, {
-        appendReference: false,
-      });
+      if (threadRecords.length > 0) {
+        addComposerDraftThreadContexts(questionAttachmentTarget, threadRecords, {
+          appendReference: false,
+        });
+      }
+      if (discussionRecords.length > 0) {
+        addComposerDraftDiscussionContexts(questionAttachmentTarget, discussionRecords, {
+          appendReference: false,
+        });
+      }
       if (isComposerCollapsedMobile) expandMobileComposerStable();
     } else {
-      addComposerDraftThreadContexts(composerDraftTarget, records);
+      if (threadRecords.length > 0) {
+        addComposerDraftThreadContexts(composerDraftTarget, threadRecords);
+      }
+      if (discussionRecords.length > 0) {
+        addComposerDraftDiscussionContexts(composerDraftTarget, discussionRecords);
+      }
     }
   });
 
@@ -5127,7 +5368,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         }}
         className="w-full min-w-0"
         data-chat-composer-form="true"
-        {...(props.discussion ? {} : threadContextDropTargetProps())}
+        {...threadContextDropTargetProps({
+          environmentId,
+          mode: props.discussion ? "discussion" : "thread",
+          activeThreadId,
+          activeDiscussionRunId: props.discussion?.runId ?? null,
+          linkedEnvironmentIds: [...linkedEnvironments.keys()],
+        })}
       >
         {dictationPill === null || composerSuggestionsVisible ? null : dictationPillHost ? (
           createPortal(dictationPill, dictationPillHost)

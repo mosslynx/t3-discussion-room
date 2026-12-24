@@ -184,6 +184,12 @@ import {
   VcsRemoveWorktreeInput,
   GitResolvePullRequestResult,
   GitRunStackedActionInput,
+  VcsAbortMergeInput,
+  VcsAbortMergeResult,
+  VcsImplementationStatusesInput,
+  VcsImplementationStatusesResult,
+  VcsMergeBranchInput,
+  VcsMergeBranchResult,
   VcsStatusInput,
   VcsBranchStatus,
   VcsStatusSubscriptionInput,
@@ -468,6 +474,10 @@ import {
 } from "./settings.ts";
 import {
   DiscussionAction,
+  DiscussionAutopilotResumePreflightInput,
+  DiscussionAutopilotResumePreflightResult,
+  DiscussionImplementationStartPointInput,
+  DiscussionImplementationStartPointResult,
   DiscussionStartInput,
   WorkflowAnswerInput,
   WorkflowRequestError,
@@ -618,6 +628,9 @@ export const WS_METHODS = {
   vcsCreateRef: "vcs.createRef",
   vcsSwitchRef: "vcs.switchRef",
   vcsInit: "vcs.init",
+  vcsMergeBranch: "vcs.mergeBranch",
+  vcsAbortMerge: "vcs.abortMerge",
+  vcsGetImplementationStatuses: "vcs.getImplementationStatuses",
 
   gitRunStackedAction: "git.runStackedAction",
   gitResolvePullRequest: "git.resolvePullRequest",
@@ -723,6 +736,8 @@ export const WS_METHODS = {
   workflowsAbout: "workflows.about",
   workflowsStartDiscussion: "workflows.startDiscussion",
   workflowsStartDiscussionImplementation: "workflows.startDiscussionImplementation",
+  workflowsPreviewDiscussionImplementationStart: "workflows.previewDiscussionImplementationStart",
+  workflowsPreflightDiscussionAutopilotResume: "workflows.preflightDiscussionAutopilotResume",
   workflowsUpdateDiscussion: "workflows.updateDiscussion",
   workflowsAnswer: "workflows.answer",
   workflowsResume: "workflows.resume",
@@ -2214,6 +2229,24 @@ const WsVcsInitRpc = Rpc.make(WS_METHODS.vcsInit, {
   error: Schema.Union([VcsError, EnvironmentAuthorizationError]),
 });
 
+const WsVcsMergeBranchRpc = Rpc.make(WS_METHODS.vcsMergeBranch, {
+  payload: VcsMergeBranchInput,
+  success: VcsMergeBranchResult,
+  error: Schema.Union([GitManagerServiceError, EnvironmentAuthorizationError]),
+});
+
+const WsVcsAbortMergeRpc = Rpc.make(WS_METHODS.vcsAbortMerge, {
+  payload: VcsAbortMergeInput,
+  success: VcsAbortMergeResult,
+  error: Schema.Union([GitManagerServiceError, EnvironmentAuthorizationError]),
+});
+
+const WsVcsGetImplementationStatusesRpc = Rpc.make(WS_METHODS.vcsGetImplementationStatuses, {
+  payload: VcsImplementationStatusesInput,
+  success: VcsImplementationStatusesResult,
+  error: Schema.Union([GitManagerServiceError, EnvironmentAuthorizationError]),
+});
+
 const WsReviewGetBranchCommitsRpc = Rpc.make(WS_METHODS.reviewGetBranchCommits, {
   payload: ReviewBranchCommitsInput,
   success: ReviewBranchCommitsResult,
@@ -2685,6 +2718,22 @@ const WsWorkflowsStartDiscussionImplementationRpc = Rpc.make(
     error: Schema.Union([WorkflowRequestError, EnvironmentAuthorizationError]),
   },
 );
+const WsWorkflowsPreviewDiscussionImplementationStartRpc = Rpc.make(
+  WS_METHODS.workflowsPreviewDiscussionImplementationStart,
+  {
+    payload: DiscussionImplementationStartPointInput,
+    success: DiscussionImplementationStartPointResult,
+    error: Schema.Union([WorkflowRequestError, EnvironmentAuthorizationError]),
+  },
+);
+const WsWorkflowsPreflightDiscussionAutopilotResumeRpc = Rpc.make(
+  WS_METHODS.workflowsPreflightDiscussionAutopilotResume,
+  {
+    payload: DiscussionAutopilotResumePreflightInput,
+    success: DiscussionAutopilotResumePreflightResult,
+    error: Schema.Union([WorkflowRequestError, EnvironmentAuthorizationError]),
+  },
+);
 const WsWorkflowsUpdateDiscussionRpc = Rpc.make(WS_METHODS.workflowsUpdateDiscussion, {
   payload: DiscussionAction,
   success: Schema.Void,
@@ -2938,6 +2987,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsWorkflowsAboutRpc,
   WsWorkflowsStartDiscussionRpc,
   WsWorkflowsStartDiscussionImplementationRpc,
+  WsWorkflowsPreviewDiscussionImplementationStartRpc,
+  WsWorkflowsPreflightDiscussionAutopilotResumeRpc,
   WsWorkflowsUpdateDiscussionRpc,
   WsWorkflowsAnswerRpc,
   WsWorkflowsResumeRpc,
@@ -3070,6 +3121,9 @@ export const WsRpcGroup = RpcGroup.make(
   WsVcsCreateRefRpc,
   WsVcsSwitchRefRpc,
   WsVcsInitRpc,
+  WsVcsMergeBranchRpc,
+  WsVcsAbortMergeRpc,
+  WsVcsGetImplementationStatusesRpc,
   WsReviewGetBranchCommitsRpc,
   WsReviewGetDiffPreviewRpc,
   WsReviewGetDiffFileContentsRpc,

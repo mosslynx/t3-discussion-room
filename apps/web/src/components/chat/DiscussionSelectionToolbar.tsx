@@ -20,7 +20,8 @@ import { usePortalContainer } from "../ui/portal-container";
 import { BackgroundThreadContext, HiddenThreadContext } from "./backgroundThread";
 import { createDiscussionDraftQuote, type DiscussionDraftQuote } from "./discussion.logic";
 
-const CONTROL_SELECTOR = "button, input, textarea, select, [role=button], [contenteditable]";
+const CONTEXT_CHIP_SELECTOR = "[data-context-chip]";
+const CONTROL_SELECTOR = `button:not(${CONTEXT_CHIP_SELECTOR}), input, textarea, select, [role=button]:not(${CONTEXT_CHIP_SELECTOR}), [contenteditable]`;
 const EXCLUDED_SELECTOR = `${CONTROL_SELECTOR}, ${MARKDOWN_CHROME_SELECTOR}, [hidden], [aria-hidden=true], script, style, template, noscript, svg`;
 const BLOCK_SELECTOR =
   "address, article, aside, blockquote, dd, div, dl, dt, figcaption, figure, footer, h1, h2, h3, h4, h5, h6, header, hr, li, main, nav, ol, p, pre, section, table, tr, ul";
@@ -40,7 +41,11 @@ function isExcludedText(node: Text): boolean {
   if (!element) return true;
   if (element.closest(EXCLUDED_SELECTOR)) return true;
   const view = element.ownerDocument.defaultView;
-  return !!view && view.getComputedStyle(element).userSelect === "none";
+  if (!view) return false;
+  const chip = element.closest(CONTEXT_CHIP_SELECTOR);
+  // Interactive context chips use <button>, whose UA stylesheet sets user-select: none.
+  const styleTarget = chip ? chip.parentElement : element;
+  return !!styleTarget && view.getComputedStyle(styleTarget).userSelect === "none";
 }
 
 function extractRangeTextWithinSource(source: HTMLElement, range: Range): string {
@@ -246,6 +251,7 @@ export function DiscussionSelectionToolbar({
       getActionElement: () => toolbarRef.current,
       restoreAfterScroll: true,
       immediateMultiClick: true,
+      allowInteractiveSelector: "[data-discussion-quote-source] [data-context-chip]",
       onSelection: update,
       onDismiss: clear,
     });

@@ -8,11 +8,18 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import {
   AuthOrchestrationOperateScope,
+  AuthSourceControlWriteScope,
   clampManagedRuntimeMode,
+  type DiscussionAutopilotBindingSnapshot,
   type DiscussionAutopilotImplementerConfig,
+  type DiscussionAutopilotResumePreflightResult,
   type DiscussionImplementationInheritedFrom,
   type EnvironmentId,
   type ThreadId,
+  type VcsAbortMergeResult,
+  type VcsImplementationStatusItem,
+  type VcsImplementationStatusQueryItem,
+  type VcsMergeBranchResult,
 } from "@t3tools/contracts";
 import { msg, type M } from "gt-react-native";
 
@@ -23,6 +30,7 @@ import { appAtomRegistry } from "../../state/atom-registry";
 import { environmentServerConfigsAtom, serverEnvironment } from "../../state/server";
 import { readEnvironmentScope } from "../../state/session";
 import { threadEnvironment } from "../../state/threads";
+import { vcsEnvironment } from "../../state/vcs";
 import { armAgentAwarenessLiveActivityForLocalWork } from "../agent-awareness/remoteRegistration";
 import {
   canReopenDiscussion,
@@ -658,6 +666,45 @@ export async function pauseDiscussionAutopilot(input: {
   };
 }
 
+export async function preflightDiscussionAutopilotResume(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+  readonly resolve: M;
+}): Promise<
+  | { readonly ok: true; readonly preflight: DiscussionAutopilotResumePreflightResult }
+  | { readonly ok: false; readonly interrupted: boolean; readonly error: string | null }
+> {
+  if (!readEnvironmentScope(input.environmentId, AuthOrchestrationOperateScope)) {
+    return {
+      ok: false,
+      interrupted: false,
+      error: input.resolve(msg("You do not have permission to update this discussion.")),
+    };
+  }
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    serverEnvironment.preflightDiscussionAutopilotResume,
+    {
+      environmentId: input.environmentId,
+      input: { runId: input.runId },
+    },
+    { label: "discussion preflight autopilot resume", reportFailure: false },
+  );
+  if (result._tag === "Success") {
+    return { ok: true, preflight: result.value };
+  }
+  if (isAtomCommandInterrupted(result)) {
+    return { ok: false, interrupted: true, error: null };
+  }
+  return {
+    ok: false,
+    interrupted: false,
+    error:
+      thrownErrorMessage(squashAtomCommandFailure(result), input.resolve) ??
+      input.resolve(msg("Could not inspect Autopilot resume state.")),
+  };
+}
+
 export async function resumeDiscussionAutopilot(input: {
   readonly environmentId: EnvironmentId;
   readonly runId: string;
@@ -665,6 +712,7 @@ export async function resumeDiscussionAutopilot(input: {
   readonly pauseRule?: string | null | undefined;
   readonly expectedAutopilotId?: string | undefined;
   readonly expectedPausedSeq?: number | undefined;
+  readonly confirmedBinding?: DiscussionAutopilotBindingSnapshot | undefined;
   readonly resolve: M;
 }): Promise<
   | { readonly ok: true }
@@ -701,10 +749,19 @@ export async function resumeDiscussionAutopilot(input: {
           ...(input.expectedPausedSeq !== undefined
             ? { expectedPausedSeq: input.expectedPausedSeq }
             : {}),
+          ...(input.confirmedBinding !== undefined
+            ? { confirmedBinding: input.confirmedBinding }
+            : {}),
         },
       },
     },
     { label: "discussion resume autopilot", reportFailure: false },
+  );
+  appAtomRegistry.refresh(
+    serverEnvironment.discussionAutopilotResumePreflight({
+      environmentId: input.environmentId,
+      input: { runId: input.runId },
+    }),
   );
   if (result._tag === "Success") {
     appAtomRegistry.refresh(
@@ -824,5 +881,193 @@ export async function updateDiscussionAutopilotRule(input: {
     error:
       thrownErrorMessage(squashAtomCommandFailure(result), input.resolve) ??
       input.resolve(msg("Could not update pause rule.")),
+  };
+}
+
+export async function fetchDiscussionImplementationStatus(input: {
+  readonly environmentId: EnvironmentId;
+  readonly item: VcsImplementationStatusQueryItem;
+  readonly refresh?: boolean | undefined;
+  readonly resolve: M;
+}): Promise<
+  | { readonly ok: true; readonly status: VcsImplementationStatusItem | null }
+  | { readonly ok: false; readonly interrupted: boolean; readonly error: string | null }
+> {
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    vcsEnvironment.readImplementationStatuses,
+    {
+      environmentId: input.environmentId,
+      input: {
+        items: [input.item],
+        refresh: input.refresh ?? true,
+      },
+    },
+    { label: "discussion read implementation git status", reportFailure: false },
+  );
+  if (result._tag === "Success") {
+    const matched = result.value.items.find((entry) => entry.id === input.item.id) ?? null;
+    return { ok: true, status: matched };
+  }
+  if (isAtomCommandInterrupted(result)) {
+    return { ok: false, interrupted: true, error: null };
+  }
+  return {
+    ok: false,
+    interrupted: false,
+    error:
+      thrownErrorMessage(squashAtomCommandFailure(result), input.resolve) ??
+      input.resolve(msg("Could not check Git status for this implementation.")),
+  };
+}
+
+export async function mergeDiscussionImplementationBranch(input: {
+  readonly environmentId: EnvironmentId;
+  readonly cwd: string;
+  readonly sourceWorktreePath?: string | null | undefined;
+  readonly sourceRef: string;
+  readonly targetRef: string;
+  readonly expectedSourceOid: string;
+  readonly expectedTargetOid: string;
+  readonly operationId: string;
+  readonly resolve: M;
+}): Promise<
+  | { readonly ok: true; readonly result: VcsMergeBranchResult }
+  | { readonly ok: false; readonly interrupted: boolean; readonly error: string | null }
+> {
+  if (!readEnvironmentScope(input.environmentId, AuthSourceControlWriteScope)) {
+    return {
+      ok: false,
+      interrupted: false,
+      error: input.resolve(msg("You do not have permission to merge branches in this workspace.")),
+    };
+  }
+  const sourceWorktreePath = input.sourceWorktreePath?.trim() || undefined;
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    vcsEnvironment.mergeBranch,
+    {
+      environmentId: input.environmentId,
+      input: {
+        cwd: input.cwd,
+        ...(sourceWorktreePath !== undefined ? { sourceWorktreePath } : {}),
+        sourceRef: input.sourceRef,
+        targetRef: input.targetRef,
+        expectedSourceOid: input.expectedSourceOid,
+        expectedTargetOid: input.expectedTargetOid,
+        operationId: input.operationId,
+      },
+    },
+    { label: "discussion merge local branch", reportFailure: false },
+  );
+  if (result._tag === "Success") {
+    return { ok: true, result: result.value };
+  }
+  if (isAtomCommandInterrupted(result)) {
+    return { ok: false, interrupted: true, error: null };
+  }
+  return {
+    ok: false,
+    interrupted: false,
+    error:
+      thrownErrorMessage(squashAtomCommandFailure(result), input.resolve) ??
+      input.resolve(msg("Could not merge this branch locally.")),
+  };
+}
+
+export async function abortDiscussionImplementationMerge(input: {
+  readonly environmentId: EnvironmentId;
+  readonly cwd: string;
+  readonly operationId: string;
+  readonly resolve: M;
+}): Promise<
+  | { readonly ok: true; readonly result: VcsAbortMergeResult }
+  | { readonly ok: false; readonly interrupted: boolean; readonly error: string | null }
+> {
+  if (!readEnvironmentScope(input.environmentId, AuthSourceControlWriteScope)) {
+    return {
+      ok: false,
+      interrupted: false,
+      error: input.resolve(msg("You do not have permission to abort merges in this workspace.")),
+    };
+  }
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    vcsEnvironment.abortMerge,
+    {
+      environmentId: input.environmentId,
+      input: {
+        cwd: input.cwd,
+        operationId: input.operationId,
+      },
+    },
+    { label: "discussion abort local merge", reportFailure: false },
+  );
+  if (result._tag === "Success") {
+    return { ok: true, result: result.value };
+  }
+  if (isAtomCommandInterrupted(result)) {
+    return { ok: false, interrupted: true, error: null };
+  }
+  return {
+    ok: false,
+    interrupted: false,
+    error:
+      thrownErrorMessage(squashAtomCommandFailure(result), input.resolve) ??
+      input.resolve(msg("Could not abort the in-progress merge.")),
+  };
+}
+
+export async function cleanupDiscussionImplementationWorktree(input: {
+  readonly environmentId: EnvironmentId;
+  readonly projectCwd: string;
+  readonly worktreePath: string;
+  readonly detachIdleThreadId?: ThreadId | undefined;
+  readonly resolve: M;
+}): Promise<
+  | { readonly ok: true }
+  | { readonly ok: false; readonly interrupted: boolean; readonly error: string | null }
+> {
+  if (
+    !readEnvironmentScope(input.environmentId, AuthSourceControlWriteScope) ||
+    (input.detachIdleThreadId !== undefined &&
+      !readEnvironmentScope(input.environmentId, AuthOrchestrationOperateScope))
+  ) {
+    return {
+      ok: false,
+      interrupted: false,
+      error: input.resolve(
+        msg("You do not have permission to remove worktrees in this workspace."),
+      ),
+    };
+  }
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    vcsEnvironment.removeWorktree,
+    {
+      environmentId: input.environmentId,
+      input: {
+        cwd: input.projectCwd,
+        path: input.worktreePath,
+        force: false,
+        ...(input.detachIdleThreadId !== undefined
+          ? { detachIdleThreadId: input.detachIdleThreadId }
+          : {}),
+      },
+    },
+    { label: "discussion cleanup worktree", reportFailure: false },
+  );
+  if (result._tag === "Success") {
+    return { ok: true };
+  }
+  if (isAtomCommandInterrupted(result)) {
+    return { ok: false, interrupted: true, error: null };
+  }
+  return {
+    ok: false,
+    interrupted: false,
+    error:
+      thrownErrorMessage(squashAtomCommandFailure(result), input.resolve) ??
+      input.resolve(msg("Could not remove worktree.")),
   };
 }

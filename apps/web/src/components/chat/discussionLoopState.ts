@@ -25,7 +25,9 @@ import {
   ThreadId,
   clampManagedRuntimeMode,
   resolveDiscussionImplementationThreads,
+  type DiscussionAutopilotBindingSnapshot,
   type DiscussionAutopilotImplementerConfig,
+  type DiscussionAutopilotResumePreflightResult,
   type DiscussionImplementationInheritedFrom,
   type DiscussionStageReviewRequest,
   type ModelSelection,
@@ -1083,6 +1085,7 @@ export async function dispatchStartDiscussionImplementation(input: {
   readonly projectId: ProjectId;
   readonly projectTitle: string;
   readonly baseRef: string | null;
+  readonly expectedStartOid?: string | null | undefined;
   readonly runId: string;
   readonly discussionTitle: string;
   readonly idempotencyKey: string;
@@ -1130,6 +1133,7 @@ export async function dispatchStartDiscussionImplementation(input: {
   }
 
   const trimmedBaseRef = input.baseRef?.trim() || undefined;
+  const trimmedExpectedStartOid = input.expectedStartOid?.trim() || undefined;
   const trimmedLabel = input.label?.trim() || undefined;
   const result = await runAtomCommand(
     appAtomRegistry,
@@ -1147,6 +1151,9 @@ export async function dispatchStartDiscussionImplementation(input: {
         runtimeMode: input.runtimeMode,
         workspace: input.workspace,
         ...(trimmedBaseRef !== undefined ? { baseRef: trimmedBaseRef } : {}),
+        ...(trimmedExpectedStartOid !== undefined
+          ? { expectedStartOid: trimmedExpectedStartOid }
+          : {}),
         ...(trimmedLabel !== undefined ? { label: trimmedLabel } : {}),
         ...(input.member !== undefined ? { member: input.member } : {}),
         inheritMemberMemory: input.inheritMemberMemory,
@@ -1245,6 +1252,7 @@ export async function dispatchNewDiscussionImplementation(input: {
   readonly projectTitle: string;
   readonly projectWorkspaceRoot: string;
   readonly baseRef: string | null;
+  readonly expectedStartOid?: string | null | undefined;
   readonly runId: string;
   readonly discussionTitle: string;
   readonly turn: number;
@@ -1283,7 +1291,7 @@ export async function dispatchNewDiscussionImplementation(input: {
   const threadId = newThreadId();
   const messageId = newMessageId();
   const createdAt = new Date().toISOString();
-  const worktreeBaseRef = input.baseRef?.trim() || "HEAD";
+  const worktreeBaseRef = input.expectedStartOid?.trim() || input.baseRef?.trim() || "HEAD";
   const result = await runAtomCommand(
     appAtomRegistry,
     threadEnvironment.startTurn,
@@ -1589,6 +1597,49 @@ export async function pauseDiscussionAutopilot(input: {
   return false;
 }
 
+export type DiscussionAutopilotResumePreflightCommandResult =
+  | {
+      readonly ok: true;
+      readonly preflight: DiscussionAutopilotResumePreflightResult;
+    }
+  | {
+      readonly ok: false;
+      readonly cancelled?: boolean | undefined;
+      readonly error: string | null;
+    };
+
+export async function preflightDiscussionAutopilotResume(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: string;
+}): Promise<DiscussionAutopilotResumePreflightCommandResult> {
+  const m = await getMessages();
+  if (!readEnvironmentScope(input.environmentId, AuthOrchestrationOperateScope)) {
+    return {
+      ok: false,
+      error: m(msg("This connection cannot change threads or projects.")),
+    };
+  }
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    serverEnvironment.preflightDiscussionAutopilotResume,
+    {
+      environmentId: input.environmentId,
+      input: { runId: input.runId },
+    },
+    { reportFailure: false },
+  );
+  if (result._tag === "Success") {
+    return { ok: true, preflight: result.value };
+  }
+  if (isAtomCommandInterrupted(result)) {
+    return { ok: false, cancelled: true, error: null };
+  }
+  return {
+    ok: false,
+    error: thrownErrorMessage(squashAtomCommandFailure(result), m) ?? m(msg("An error occurred.")),
+  };
+}
+
 export async function resumeDiscussionAutopilot(input: {
   readonly environmentId: EnvironmentId;
   readonly runId: string;
@@ -1596,6 +1647,7 @@ export async function resumeDiscussionAutopilot(input: {
   readonly pauseRule?: string | null | undefined;
   readonly expectedAutopilotId?: string | undefined;
   readonly expectedPausedSeq?: number | undefined;
+  readonly confirmedBinding?: DiscussionAutopilotBindingSnapshot | undefined;
   readonly onUpdated?: (() => void) | undefined;
   readonly reportToast?: boolean | undefined;
 }): Promise<DiscussionAutopilotCommandResult> {
@@ -1637,10 +1689,19 @@ export async function resumeDiscussionAutopilot(input: {
           ...(input.expectedPausedSeq !== undefined
             ? { expectedPausedSeq: input.expectedPausedSeq }
             : {}),
+          ...(input.confirmedBinding !== undefined
+            ? { confirmedBinding: input.confirmedBinding }
+            : {}),
         },
       },
     },
     { reportFailure: false },
+  );
+  appAtomRegistry.refresh(
+    serverEnvironment.discussionAutopilotResumePreflight({
+      environmentId: input.environmentId,
+      input: { runId: input.runId },
+    }),
   );
   if (result._tag === "Success") {
     appAtomRegistry.refresh(

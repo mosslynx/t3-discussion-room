@@ -37,6 +37,11 @@ import type { M } from "gt-i18n";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  resolveDiscussionAccountDisplay,
+  serverProvidersToDiscussionAccountEntries,
+} from "./state/providerInstanceDisplay.ts";
+import {
+  DISCUSSION_IMPLEMENTATION_STATUS_MAX_CHUNKED_ITEMS,
   DISCUSSION_MEMBER_ACCENTS,
   DISCUSSION_MEMBER_MENTION_SCHEME,
   MAX_DISCUSSION_DRAFT_QUOTES,
@@ -47,7 +52,16 @@ import {
   buildDiscussionReviewDefaultPrompt,
   buildSidebarDiscussionMenuItems,
   canUseDiscussionSwarmToggle,
+  buildDiscussionImplementationStatusQueryItems,
+  canConfirmDiscussionImplementationMerge,
+  canConfirmDiscussionWorktreeCleanup,
+  chunkDiscussionImplementationStatusQueryItems,
   clampDiscussionFollowUps,
+  isDiscussionImplementationStatusVerifiedCheckout,
+  isDiscussionImplementationVerifiedIncluded,
+  partitionDiscussionImplementationRows,
+  resolveAutopilotDeliveryCompareBase,
+  type VcsImplementationStatusItem,
   collectSidebarDiscussions,
   createDiscussionDraftQuote,
   deriveDiscussionAutopilotDisplay,
@@ -3144,5 +3158,756 @@ describe("client-runtime discussion logic", () => {
         resolve: zhResolve,
       }),
     ).toBe("Provider quota exhausted");
+  });
+
+  it("disambiguates multi-account discussion members locally without exposing emails in protocol names", () => {
+    const providers = [
+      {
+        instanceId: "codex",
+        driverKind: ProviderDriverKind.make("codex"),
+        displayName: "Codex",
+        enabled: true,
+      },
+      {
+        instanceId: "antigravity",
+        driverKind: ProviderDriverKind.make("antigravity"),
+        displayName: "Antigravity",
+        enabled: true,
+      },
+      {
+        instanceId: "antigravity_londongava5",
+        driverKind: ProviderDriverKind.make("antigravity"),
+        displayName: "londongava5@gmail.com",
+        enabled: true,
+      },
+      {
+        instanceId: "antigravity_mdhafiz9758",
+        driverKind: ProviderDriverKind.make("antigravity"),
+        displayName: "mdhafiz9758@gmail.com",
+        enabled: true,
+      },
+      {
+        instanceId: "antigravity_work_a",
+        driverKind: ProviderDriverKind.make("antigravity"),
+        displayName: "team@alpha.dev",
+        enabled: true,
+      },
+      {
+        instanceId: "antigravity_work_b",
+        driverKind: ProviderDriverKind.make("antigravity"),
+        displayName: "team@beta.dev",
+        enabled: true,
+      },
+    ];
+
+    // Single-account provider stays clean without a redundant tag.
+    expect(
+      resolveDiscussionAccountDisplay({
+        instanceId: "codex",
+        providers,
+        protocolName: "Codex",
+      }).tag,
+    ).toBeNull();
+
+    // Default generic-named instance stays clean while email-labeled siblings show @ local parts.
+    expect(
+      resolveDiscussionAccountDisplay({
+        instanceId: "antigravity",
+        providers,
+        protocolName: "Antigravity",
+      }).tag,
+    ).toBeNull();
+    const london = resolveDiscussionAccountDisplay({
+      instanceId: "antigravity_londongava5",
+      providers,
+      protocolName: "Antigravity (5)",
+    });
+    expect(london.tag).toBe("londongava5");
+    expect(london.fullLabel).toBe("londongava5@gmail.com");
+    expect(london.showIconBadge).toBe(true);
+
+    // Colliding email local parts fall back to the full email address.
+    expect(
+      resolveDiscussionAccountDisplay({
+        instanceId: "antigravity_work_a",
+        providers,
+        protocolName: "Antigravity (6)",
+      }).tag,
+    ).toBe("team@alpha.dev");
+    expect(
+      resolveDiscussionAccountDisplay({
+        instanceId: "antigravity_work_b",
+        providers,
+        protocolName: "Antigravity (7)",
+      }).tag,
+    ).toBe("team@beta.dev");
+
+    // Single-account provider stays clean even when custom-named with an email (tooltip keeps fullLabel).
+    const singleNamedCodex = resolveDiscussionAccountDisplay({
+      instanceId: "codex",
+      providers: [
+        {
+          instanceId: "codex",
+          driverKind: ProviderDriverKind.make("codex"),
+          displayName: "alice@example.com",
+          enabled: true,
+        },
+      ],
+      protocolName: "Codex",
+    });
+    expect(singleNamedCodex.tag).toBeNull();
+    expect(singleNamedCodex.fullLabel).toBe("alice@example.com");
+    expect(singleNamedCodex.showIconBadge).toBe(false);
+
+    // Distinct ACP registry agents converted from ServerProvider keep their agentId separate
+    // so two single-account ACP agents never collide or show redundant multi-account badges.
+    const acpProviders = [
+      {
+        instanceId: ProviderInstanceId.make("acpRegistry_minimax_code"),
+        driver: ProviderDriverKind.make("acpRegistry"),
+        displayName: "alex@minimax.dev",
+        enabled: true,
+        installed: true,
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-06-01T10:00:00.000Z",
+        models: [],
+      },
+      {
+        instanceId: ProviderInstanceId.make("acpRegistry_opencode"),
+        driver: ProviderDriverKind.make("acpRegistry"),
+        displayName: "alex@opencode.dev",
+        enabled: true,
+        installed: true,
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-06-01T10:00:00.000Z",
+        models: [],
+      },
+    ] as unknown as ReadonlyArray<ServerProvider>;
+    const distinctAcpEntries = serverProvidersToDiscussionAccountEntries(acpProviders, {
+      [ProviderInstanceId.make("acpRegistry_minimax_code")]: {
+        driver: ProviderDriverKind.make("acpRegistry"),
+        config: { agentId: "minimax-code" },
+      },
+      [ProviderInstanceId.make("acpRegistry_opencode")]: {
+        driver: ProviderDriverKind.make("acpRegistry"),
+        config: { agentId: "opencode" },
+      },
+    });
+    const minimaxOnly = resolveDiscussionAccountDisplay({
+      instanceId: "acpRegistry_minimax_code",
+      providers: distinctAcpEntries,
+      protocolName: "MiniMax Code",
+    });
+    expect(minimaxOnly.tag).toBeNull();
+    expect(minimaxOnly.showIconBadge).toBe(false);
+
+    // Two accounts of the SAME ACP registry agent DO disambiguate cleanly.
+    const sameAcpEntries = serverProvidersToDiscussionAccountEntries(
+      [
+        acpProviders[0]!,
+        {
+          ...acpProviders[0]!,
+          instanceId: ProviderInstanceId.make("acpRegistry_minimax_code_2"),
+          displayName: "second@minimax.dev",
+        } as unknown as ServerProvider,
+      ],
+      {
+        [ProviderInstanceId.make("acpRegistry_minimax_code")]: {
+          driver: ProviderDriverKind.make("acpRegistry"),
+          config: { agentId: "minimax-code" },
+        },
+        [ProviderInstanceId.make("acpRegistry_minimax_code_2")]: {
+          driver: ProviderDriverKind.make("acpRegistry"),
+          config: { agentId: "minimax-code" },
+        },
+      },
+    );
+    const secondMinimax = resolveDiscussionAccountDisplay({
+      instanceId: "acpRegistry_minimax_code_2",
+      providers: sameAcpEntries,
+      protocolName: "MiniMax Code (2)",
+    });
+    expect(secondMinimax.tag).toBe("second");
+    expect(secondMinimax.showIconBadge).toBe(true);
+
+    // Email local-part colliding with a plain non-email sibling label must fall back to full email.
+    const mixedCollisionProviders = [
+      {
+        instanceId: "codex:team-email",
+        driverKind: ProviderDriverKind.make("codex"),
+        displayName: "team@alpha.dev",
+        enabled: true,
+      },
+      {
+        instanceId: "codex:team-plain",
+        driverKind: ProviderDriverKind.make("codex"),
+        displayName: "team",
+        enabled: true,
+      },
+    ];
+    expect(
+      resolveDiscussionAccountDisplay({
+        instanceId: "codex:team-email",
+        providers: mixedCollisionProviders,
+        protocolName: "Codex",
+      }).tag,
+    ).toBe("team@alpha.dev");
+    expect(
+      resolveDiscussionAccountDisplay({
+        instanceId: "codex:team-plain",
+        providers: mixedCollisionProviders,
+        protocolName: "Codex (2)",
+      }).tag,
+    ).toBe("team");
+
+    // Identical sibling full labels append the instance identifier suffix to both tag and fullLabel
+    // so inline badges and re-authorization diffs stay distinguishable.
+    const identicalNameProviders = [
+      {
+        instanceId: "codex:work-a",
+        driverKind: ProviderDriverKind.make("codex"),
+        displayName: "Work",
+        enabled: true,
+      },
+      {
+        instanceId: "codex:work-b",
+        driverKind: ProviderDriverKind.make("codex"),
+        displayName: "Work",
+        enabled: true,
+      },
+    ];
+    const workA = resolveDiscussionAccountDisplay({
+      instanceId: "codex:work-a",
+      providers: identicalNameProviders,
+      protocolName: "Codex",
+    });
+    const workB = resolveDiscussionAccountDisplay({
+      instanceId: "codex:work-b",
+      providers: identicalNameProviders,
+      protocolName: "Codex (2)",
+    });
+    expect(workA.tag).toBe("Work (work-a)");
+    expect(workA.fullLabel).toBe("Work (work-a)");
+    expect(workB.tag).toBe("Work (work-b)");
+    expect(workB.fullLabel).toBe("Work (work-b)");
+
+    // When extracted suffixes also collide (e.g. `codex-work` vs `codex_work`), fall back to raw instanceId.
+    const collidingSuffixProviders = [
+      {
+        instanceId: "codex-work",
+        driverKind: ProviderDriverKind.make("codex"),
+        displayName: "Work",
+        enabled: true,
+      },
+      {
+        instanceId: "codex_work",
+        driverKind: ProviderDriverKind.make("codex"),
+        displayName: "Work",
+        enabled: true,
+      },
+    ];
+    const dashWork = resolveDiscussionAccountDisplay({
+      instanceId: "codex-work",
+      providers: collidingSuffixProviders,
+      protocolName: "Codex",
+    });
+    const underscoreWork = resolveDiscussionAccountDisplay({
+      instanceId: "codex_work",
+      providers: collidingSuffixProviders,
+      protocolName: "Codex (2)",
+    });
+    expect(dashWork.tag).toBe("Work (codex-work)");
+    expect(dashWork.fullLabel).toBe("Work (codex-work)");
+    expect(underscoreWork.tag).toBe("Work (codex_work)");
+    expect(underscoreWork.fullLabel).toBe("Work (codex_work)");
+
+    // Transitive collision: a third sibling literally named `Work (codex-work)` stays distinct too.
+    const transitiveCollisionProviders = [
+      ...collidingSuffixProviders,
+      {
+        instanceId: "codex:other",
+        driverKind: ProviderDriverKind.make("codex"),
+        displayName: "Work (codex-work)",
+        enabled: true,
+      },
+    ];
+    const transDash = resolveDiscussionAccountDisplay({
+      instanceId: "codex-work",
+      providers: transitiveCollisionProviders,
+      protocolName: "Codex",
+    });
+    const transUnderscore = resolveDiscussionAccountDisplay({
+      instanceId: "codex_work",
+      providers: transitiveCollisionProviders,
+      protocolName: "Codex (2)",
+    });
+    const transOther = resolveDiscussionAccountDisplay({
+      instanceId: "codex:other",
+      providers: transitiveCollisionProviders,
+      protocolName: "Codex (3)",
+    });
+    expect(new Set([transDash.tag, transUnderscore.tag, transOther.tag]).size).toBe(3);
+    expect(
+      new Set([transDash.fullLabel, transUnderscore.fullLabel, transOther.fullLabel]).size,
+    ).toBe(3);
+    expect(transOther.fullLabel).toBe("Work (codex-work) (codex:other)");
+
+    // Deleted/unavailable instances fall back to a readable instanceId suffix.
+    const removed = resolveDiscussionAccountDisplay({
+      instanceId: "antigravity_oldaccount99",
+      providers,
+      protocolName: "Antigravity (2)",
+    });
+    expect(removed.tag).toBe("oldaccount99");
+  });
+
+  it("derives reauthorize and unrecoverable Autopilot pause displays from resume preflight", () => {
+    const pausedRecord = {
+      autopilotId: "ap-1",
+      status: "paused" as const,
+      phase: "implementing" as const,
+      implementer: {
+        workspace: "worktree" as const,
+        runtimeMode: "full-access" as const,
+        inheritMemberMemory: false,
+        followUps: 0 as const,
+      },
+      activeThreadId: ThreadId.make("thread:impl-1"),
+      stageCount: 1,
+      revisionCount: 0,
+      discussionRoundCount: 2,
+      pauseReason: "Autopilot paused: implementation workspace or model changed.",
+      createdAt: "2026-06-01T10:00:00.000Z",
+      updatedAt: "2026-06-01T10:05:00.000Z",
+    };
+
+    const reauthDisplay = deriveDiscussionAutopilotDisplay(pausedRecord, mSource, {
+      resumePreflight: {
+        _tag: "reauthorize",
+        autopilotId: "ap-1",
+        pausedSeq: 2,
+        previousBinding: {
+          threadId: ThreadId.make("thread:impl-1"),
+          workspace: "worktree",
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("antigravity_mdhafiz9758"),
+            model: "gemini-4-neon",
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        },
+        currentBinding: {
+          threadId: ThreadId.make("thread:impl-1"),
+          workspace: "worktree",
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("antigravity_londongava5"),
+            model: "gemini-4-neon",
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        },
+        changedFields: ["instance"],
+      },
+    });
+    expect(reauthDisplay?.canResume).toBe(true);
+    expect(reauthDisplay?.resumeActionKind).toBe("reauthorize");
+    expect(reauthDisplay?.badge).toBe("Settings changed");
+
+    const unrecoverableDisplay = deriveDiscussionAutopilotDisplay(pausedRecord, mSource, {
+      resumePreflight: {
+        _tag: "unrecoverable",
+        autopilotId: "ap-1",
+        pausedSeq: 2,
+        reasonCode: "worktree_path_changed",
+        reason: "Implementation thread worktree path changed.",
+      },
+    });
+    expect(unrecoverableDisplay?.canResume).toBe(false);
+    expect(unrecoverableDisplay?.resumeActionKind).toBe("none");
+    expect(unrecoverableDisplay?.canStart).toBe(true);
+    expect(unrecoverableDisplay?.badge).toBe("Cannot resume");
+    expect(unrecoverableDisplay?.description).toContain("worktree path");
+  });
+
+  it("evaluates implementation Git status, merge/cleanup gating, row partitioning, and Autopilot delivery compare base", () => {
+    const baseStatus: VcsImplementationStatusItem = {
+      id: "thread-1",
+      worktreePresent: true,
+      branch: "feature/p1-2",
+      sourceOid: "a".repeat(40),
+      dirty: false,
+      compareTarget: { refName: "main", oid: "b".repeat(40), source: "default_branch" },
+      mergeState: "not_in_target_history",
+      confidence: "ancestry_only",
+      aheadCount: 2,
+      behindCount: 0,
+      mergeInProgress: false,
+      activeMergeOperationId: null,
+      targetCheckoutPath: "/repo",
+      targetBranch: "main",
+      targetBranchOid: "b".repeat(40),
+      targetDirty: false,
+    };
+
+    expect(isDiscussionImplementationVerifiedIncluded(baseStatus)).toBe(false);
+    expect(
+      isDiscussionImplementationVerifiedIncluded({
+        ...baseStatus,
+        mergeState: "unknown",
+        confidence: "unknown",
+        aheadCount: null,
+      }),
+    ).toBe(false);
+    expect(
+      isDiscussionImplementationVerifiedIncluded({
+        ...baseStatus,
+        mergeState: "included_in_target",
+        confidence: "verified_ancestry",
+        aheadCount: 0,
+        dirty: true,
+      }),
+    ).toBe(false);
+    expect(
+      isDiscussionImplementationVerifiedIncluded({
+        ...baseStatus,
+        mergeState: "included_in_target",
+        confidence: "verified_ancestry",
+        aheadCount: 0,
+        dirty: false,
+      }),
+    ).toBe(true);
+    // Cleaned-up worktree whose remaining local branch is verified in target counts as included.
+    expect(
+      isDiscussionImplementationVerifiedIncluded({
+        ...baseStatus,
+        worktreePresent: false,
+        dirty: null,
+        mergeState: "included_in_target",
+        confidence: "verified_ancestry",
+        aheadCount: 0,
+      }),
+    ).toBe(true);
+
+    expect(canConfirmDiscussionImplementationMerge(baseStatus)).toMatchObject({
+      allowed: true,
+      blockReason: null,
+      sourceRef: "feature/p1-2",
+      targetRef: "main",
+    });
+    expect(
+      canConfirmDiscussionImplementationMerge({ ...baseStatus, dirty: true }).blockReason,
+    ).toBe("source_dirty");
+    expect(
+      canConfirmDiscussionImplementationMerge({ ...baseStatus, targetDirty: true }).blockReason,
+    ).toBe("target_dirty");
+    expect(
+      canConfirmDiscussionImplementationMerge(baseStatus, { desiredTargetRef: "release" })
+        .blockReason,
+    ).toBe("target_not_checked_out");
+    expect(
+      canConfirmDiscussionImplementationMerge({ ...baseStatus, mergeInProgress: true }).blockReason,
+    ).toBe("operation_in_progress");
+
+    expect(canConfirmDiscussionWorktreeCleanup(baseStatus)).toEqual({
+      allowed: true,
+      blockReason: null,
+    });
+    expect(
+      canConfirmDiscussionWorktreeCleanup(baseStatus, { isThreadActive: true }).blockReason,
+    ).toBe("thread_active");
+    expect(canConfirmDiscussionWorktreeCleanup({ ...baseStatus, dirty: true }).blockReason).toBe(
+      "source_dirty",
+    );
+    expect(
+      canConfirmDiscussionWorktreeCleanup({ ...baseStatus, worktreePresent: false }).blockReason,
+    ).toBe("no_worktree");
+
+    const rows = [
+      { id: "ahead", active: false },
+      { id: "merged-idle", active: false },
+      { id: "merged-running", active: true },
+      { id: "unknown", active: false },
+    ];
+    const statusMap = new Map<string, VcsImplementationStatusItem>([
+      ["ahead", baseStatus],
+      [
+        "merged-idle",
+        {
+          ...baseStatus,
+          id: "merged-idle",
+          mergeState: "included_in_target",
+          confidence: "verified_ancestry",
+          aheadCount: 0,
+        },
+      ],
+      [
+        "merged-running",
+        {
+          ...baseStatus,
+          id: "merged-running",
+          mergeState: "included_in_target",
+          confidence: "verified_ancestry",
+          aheadCount: 0,
+        },
+      ],
+      [
+        "unknown",
+        {
+          ...baseStatus,
+          id: "unknown",
+          mergeState: "unknown",
+          confidence: "unknown",
+          aheadCount: null,
+        },
+      ],
+    ]);
+    const partitioned = partitionDiscussionImplementationRows(
+      rows,
+      (row) => statusMap.get(row.id),
+      { isActive: (row) => row.active },
+    );
+    expect(partitioned.active.map((row) => row.id)).toEqual(["ahead", "merged-running", "unknown"]);
+    expect(partitioned.completed.map((row) => row.id)).toEqual(["merged-idle"]);
+
+    expect(
+      resolveAutopilotDeliveryCompareBase({
+        initialBaseRef: "a".repeat(40),
+        deliveryCompareBase: "b".repeat(40),
+        deliveryCompareRef: "main",
+      }),
+    ).toEqual({
+      oid: "b".repeat(40),
+      refName: "main",
+      source: "delivery_compare_base",
+      differsFromStart: true,
+    });
+    expect(
+      resolveAutopilotDeliveryCompareBase({
+        initialBaseRef: "a".repeat(40),
+      }),
+    ).toEqual({
+      oid: "a".repeat(40),
+      refName: null,
+      source: "initial_base_fallback",
+      differsFromStart: false,
+    });
+    expect(resolveAutopilotDeliveryCompareBase({})).toEqual({
+      oid: null,
+      refName: null,
+      source: "unknown",
+      differsFromStart: false,
+    });
+
+    const queryItems = buildDiscussionImplementationStatusQueryItems(
+      Array.from({ length: 25 }, (_, index) => ({
+        id: index === 1 ? "row-0" : `row-${index}`,
+        projectCwd: "/repo",
+        worktreePath: `/repo-wt-${index}`,
+        branch: `feat/${index}`,
+      })),
+    );
+    expect(queryItems).toHaveLength(20);
+    expect(new Set(queryItems.map((item) => item.id)).size).toBe(20);
+
+    // P2-2: 22 completed rows before active row #23 never starve active row #23, and excludeIds
+    // drops already-known collapsed rows from subsequent batches.
+    const mixedPriorityRows = [
+      ...Array.from({ length: 22 }, (_, index) => ({
+        id: `completed-${index}`,
+        projectCwd: "/repo",
+        worktreePath: `/repo-wt-done-${index}`,
+        branch: `feat/done-${index}`,
+        priority: "completed" as const,
+      })),
+      {
+        id: "active-23",
+        projectCwd: "/repo",
+        worktreePath: "/repo-wt-active-23",
+        branch: "feat/active-23",
+        priority: "active" as const,
+      },
+      {
+        id: "active-24",
+        projectCwd: "/repo",
+        worktreePath: "/repo-wt-active-24",
+        branch: "feat/active-24",
+        priority: "active" as const,
+      },
+    ];
+    const prioritized = buildDiscussionImplementationStatusQueryItems(mixedPriorityRows, {
+      excludeIds: new Set(["completed-0", "completed-1", "completed-2"]),
+    });
+    expect(prioritized).toHaveLength(20);
+    expect(prioritized.slice(0, 2).map((item) => item.id)).toEqual(["active-23", "active-24"]);
+    expect(prioritized.some((item) => item.id === "completed-0")).toBe(false);
+    expect(prioritized.some((item) => item.id === "completed-3")).toBe(true);
+
+    // P2-A: Chunked status query builder supports >20 active rows in bounded <=20 RPC chunks (max 100).
+    const manyActive = Array.from({ length: 45 }, (_, index) => ({
+      id: `active-${index}`,
+      projectCwd: "/repo",
+      worktreePath: `/repo-wt-${index}`,
+      branch: `feat/active-${index}`,
+      priority: "active" as const,
+    }));
+    const chunkableItems = buildDiscussionImplementationStatusQueryItems(manyActive, {
+      maxItems: DISCUSSION_IMPLEMENTATION_STATUS_MAX_CHUNKED_ITEMS,
+      excludeIds: new Set(["active-0"]),
+    });
+    expect(chunkableItems).toHaveLength(44);
+    const chunks = chunkDiscussionImplementationStatusQueryItems(chunkableItems);
+    expect(chunks.map((chunk) => chunk.length)).toEqual([20, 20, 4]);
+    expect(chunks.flat().some((item) => item.id === "active-44")).toBe(true);
+
+    // P1-F: Unreferenced detached HEAD worktree blocks cleanup with dedicated reason.
+    expect(
+      canConfirmDiscussionWorktreeCleanup({
+        ...baseStatus,
+        branch: null,
+        headDetachedUnreferenced: true,
+      }),
+    ).toEqual({
+      allowed: false,
+      blockReason: "detached_unreferenced_head",
+    });
+
+    // P1-G: Cleaned-up worktree threads cannot be reviewed against project root, while root
+    // workspace threads and active worktree threads stay reviewable.
+    const tCleanedExplicit = ThreadId.make("thread:impl:cleaned-explicit");
+    const tCleanedLegacy = ThreadId.make("thread:impl:cleaned-legacy");
+    const tRoot = ThreadId.make("thread:impl:root");
+    const tActiveWt = ThreadId.make("thread:impl:active-wt");
+    const baseShell = {
+      title: "Impl",
+      deletedAt: null,
+      archivedAt: null,
+      settledOverride: null,
+      settledAt: null,
+      runtime: null,
+    } as const;
+    const resolvedImpls = resolveDiscussionLinkableImplementations({
+      steps: [
+        makeStep(discussionImplStep(1), null, {
+          threadId: tCleanedExplicit,
+          turn: 0,
+          workspace: "worktree",
+          linkedAt: "2026-06-01T10:00:00.000Z",
+        }),
+        makeStep(discussionImplStep(2), null, {
+          threadId: tCleanedLegacy,
+          turn: 0,
+          linkedAt: "2026-06-01T10:01:00.000Z",
+        }),
+        makeStep(discussionImplStep(3), null, {
+          threadId: tRoot,
+          turn: 0,
+          workspace: "root",
+          linkedAt: "2026-06-01T10:02:00.000Z",
+        }),
+        makeStep(discussionImplStep(4), null, {
+          threadId: tActiveWt,
+          turn: 0,
+          workspace: "worktree",
+          linkedAt: "2026-06-01T10:03:00.000Z",
+        }),
+      ],
+      threadsById: new Map([
+        [
+          tCleanedExplicit,
+          { ...baseShell, id: tCleanedExplicit, worktreePath: null, branch: "feat/cleaned-1" },
+        ],
+        [
+          tCleanedLegacy,
+          { ...baseShell, id: tCleanedLegacy, worktreePath: null, branch: "feat/cleaned-2" },
+        ],
+        [tRoot, { ...baseShell, id: tRoot, worktreePath: null, branch: null }],
+        [tActiveWt, { ...baseShell, id: tActiveWt, worktreePath: "/repo-wt", branch: "feat/live" }],
+      ]),
+    });
+    const byId = new Map(resolvedImpls.implementations.map((item) => [item.link.threadId, item]));
+    expect(byId.get(tCleanedExplicit)?.canReview).toBe(false);
+    expect(byId.get(tCleanedExplicit)?.canContinue).toBe(false);
+    expect(byId.get(tCleanedLegacy)?.canReview).toBe(false);
+    expect(byId.get(tCleanedLegacy)?.canContinue).toBe(false);
+    expect(byId.get(tRoot)?.canReview).toBe(true);
+    expect(byId.get(tRoot)?.canContinue).toBe(true);
+    expect(byId.get(tActiveWt)?.canReview).toBe(true);
+    expect(byId.get(tActiveWt)?.canContinue).toBe(true);
+    expect(resolvedImpls.continueCandidates.map((item) => item.link.threadId)).toEqual([
+      tRoot,
+      tActiveWt,
+    ]);
+    // Cleaned-up detached-HEAD thread marked workspace: "worktree" with branch: null is also excluded.
+    const tCleanedDetached = ThreadId.make("thread:impl:cleaned-detached");
+    const detachedResolved = resolveDiscussionLinkableImplementations({
+      steps: [
+        makeStep(discussionImplStep(1), null, {
+          threadId: tCleanedDetached,
+          turn: 0,
+          workspace: "worktree",
+          linkedAt: "2026-06-01T10:00:00.000Z",
+        }),
+      ],
+      threadsById: new Map([
+        [
+          tCleanedDetached,
+          { ...baseShell, id: tCleanedDetached, worktreePath: null, branch: null },
+        ],
+      ]),
+    });
+    expect(detachedResolved.implementations[0]?.canReview).toBe(false);
+    expect(detachedResolved.implementations[0]?.canContinue).toBe(false);
+    expect(detachedResolved.continueCandidates).toEqual([]);
+    expect(detachedResolved.defaultContinueTarget).toBeNull();
+
+    // R4-P2-6: Repo probe failures (targetCheckoutPath: null) must not count as verified checkouts.
+    expect(isDiscussionImplementationStatusVerifiedCheckout(null)).toBe(false);
+    expect(isDiscussionImplementationStatusVerifiedCheckout(undefined)).toBe(false);
+    expect(
+      isDiscussionImplementationStatusVerifiedCheckout({
+        ...baseStatus,
+        confidence: "unknown",
+        mergeState: "unknown",
+        targetCheckoutPath: null,
+        mergeInProgress: false,
+      }),
+    ).toBe(false);
+    expect(
+      isDiscussionImplementationStatusVerifiedCheckout({
+        ...baseStatus,
+        targetCheckoutPath: "   ",
+      }),
+    ).toBe(false);
+    expect(isDiscussionImplementationStatusVerifiedCheckout(baseStatus)).toBe(true);
+
+    // R4-P2-2: Multi-round links propagate workspace: "worktree" across all rounds for the same threadId.
+    const tMultiRound = ThreadId.make("thread:impl:multi-round-legacy");
+    const multiRoundResolved = resolveDiscussionLinkableImplementations({
+      steps: [
+        makeStep(discussionImplStep(1), null, {
+          threadId: tMultiRound,
+          turn: 0,
+          linkedAt: "2026-06-01T10:00:00.000Z",
+        }),
+        makeStep(discussionImplStep(2), null, {
+          threadId: tMultiRound,
+          turn: 1,
+          workspace: "worktree",
+          linkedAt: "2026-06-01T10:05:00.000Z",
+        }),
+      ],
+      threadsById: new Map([
+        [tMultiRound, { ...baseShell, id: tMultiRound, worktreePath: null, branch: null }],
+      ]),
+    });
+    expect(multiRoundResolved.byTurn.get(0)?.[0]?.link.workspace).toBe("worktree");
+    expect(multiRoundResolved.byTurn.get(0)?.[0]?.canReview).toBe(false);
+    expect(multiRoundResolved.byTurn.get(0)?.[0]?.canContinue).toBe(false);
+    expect(multiRoundResolved.byTurn.get(1)?.[0]?.link.workspace).toBe("worktree");
+    expect(multiRoundResolved.byTurn.get(1)?.[0]?.canReview).toBe(false);
+    expect(multiRoundResolved.byTurn.get(1)?.[0]?.canContinue).toBe(false);
+    expect(multiRoundResolved.continueCandidates).toEqual([]);
   });
 });

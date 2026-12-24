@@ -195,6 +195,8 @@ export interface ThreadManagementSendInput {
   readonly freshContext?: boolean;
   /** Ask the run for a result as data matching this JSON Schema; it is queued, never steered. */
   readonly outputSchema?: Readonly<Record<string, Schema.Json>>;
+  /** Compare-and-set guard ensuring the thread's worktreePath did not change before dispatch. */
+  readonly expectedWorktreePath?: string | null;
   /** Server-only guard requiring the thread to be idle immediately after `afterRunId` under lock. */
   readonly requireIdleAfterRun?: Extract<
     OrchestrationV2Command,
@@ -1064,6 +1066,18 @@ const make = Effect.gen(function* () {
       };
     }
 
+    if (
+      input.expectedWorktreePath !== undefined &&
+      target.thread.worktreePath !== input.expectedWorktreePath &&
+      !(yield* hasReceipt(input.commandId))
+    ) {
+      return yield* new Orchestrator.OrchestratorDispatchError({
+        commandId: input.commandId,
+        commandType: "message.dispatch",
+        cause: "Thread worktree changed before message dispatch. Refresh and retry.",
+      });
+    }
+
     // Turn start would fail on its own after the send reported success; a replay keeps its answer.
     // A live steer, a receipt replay without a target turn, a compaction, or an unattended
     // requireIdleAfterRun auto-revision must never trigger slow Git worktree recreation here.
@@ -1121,6 +1135,9 @@ const make = Effect.gen(function* () {
       ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
       ...(input.freshContext ? { freshContext: true } : {}),
       ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
+      ...(input.expectedWorktreePath === undefined
+        ? {}
+        : { expectedWorktreePath: input.expectedWorktreePath }),
       ...(input.requireIdleAfterRun === undefined
         ? {}
         : { requireIdleAfterRun: input.requireIdleAfterRun }),

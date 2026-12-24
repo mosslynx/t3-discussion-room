@@ -1,7 +1,10 @@
 import {
   buildDiscussionImplementationPrompt,
+  buildDiscussionImplementationStatusQueryItems,
+  canConfirmDiscussionWorktreeCleanup,
   canUseDiscussionSwarmToggle,
   clampDiscussionFollowUps,
+  DISCUSSION_IMPLEMENTATION_STATUS_MAX_CHUNKED_ITEMS,
   discussionDefaultSummaryMember,
   effectiveDiscussionReviewTurns,
   discussionDisplayTitle,
@@ -17,6 +20,8 @@ import {
   discussionViewItems,
   discussionWorkLabel,
   hasDiscussionReviewAfterFailedStageReview,
+  isDiscussionImplementationStatusVerifiedCheckout,
+  isDiscussionImplementationVerifiedIncluded,
   isDiscussionPublicTurn,
   isDiscussionTurnRunning,
   isTypingLeadingDiscussionMention,
@@ -27,6 +32,7 @@ import {
   resolveStageReviewReplyProgress,
   setDiscussionProcessOverrides,
   stripLeadingDiscussionSwarmCommand,
+  type DiscussionImplementationMergeBlockReason,
   type DiscussionImplementationMode,
   type DiscussionLinkableImplementation,
   type DiscussionMemberMemoryEligibility,
@@ -34,6 +40,7 @@ import {
   type DiscussionStageReviewRecord,
   type DiscussionTimeline,
   type DiscussionTurnSummaryState,
+  type DiscussionWorktreeCleanupBlockReason,
   type ResolvedDiscussionLinkableImplementations,
   type StageReviewReplyProgress,
 } from "@t3tools/client-runtime/discussion";
@@ -41,6 +48,11 @@ import {
   buildHomeProjectScopes,
   findHomeProjectScope,
 } from "@t3tools/client-runtime/state/home-project-scopes";
+import {
+  discussionLinkContextReferences,
+  threadLinkContextReferences,
+} from "@t3tools/shared/composerContextReferences";
+import type { DiscussionLinkRef } from "@t3tools/shared/discussionLinks";
 import type {
   EnvironmentProject,
   ThreadStructureTurnItem,
@@ -75,12 +87,17 @@ import {
   resolveDiscussionReviewSnapshot,
   resolveDiscussionRoster,
   ThreadId,
+  type ComposerContextRecord,
+  type DiscussionContextRecord,
   type DiscussionImplementationInheritanceMode,
   type DiscussionImplementationInheritedFrom,
+  type DiscussionImplementationStartPointResult,
   type DiscussionInput,
+  type DiscussionMaterials,
   type RunId,
   type DiscussionMemberSyncStatus,
   type DiscussionMessage,
+  type ThreadContextRecord,
   type DiscussionReviewSnapshot,
   type DiscussionReviewTarget,
   type DiscussionStageReviewRequest,
@@ -100,6 +117,11 @@ import {
   type ServerConfig,
   type ServerProvider,
   type SidebarProjectGroupingMode,
+  type VcsImplementationStatusItem,
+  type VcsImplementationStatusQueryItem,
+  type VcsMergeBranchFailureReason,
+  type VcsMergeBranchResult,
+  type VcsRef,
   type WorkflowRun,
   type WorkflowRunDetail,
   type WorkflowStartDiscussionImplementationInput,
@@ -1240,6 +1262,109 @@ export function resolveDiscussionRuntimeModeState(input: {
   };
 }
 
+export const MAX_MOBILE_DISCUSSION_CONVERSATION_REFERENCES = 5;
+
+export type DiscussionConversationReference = ThreadContextRecord | DiscussionContextRecord;
+
+export function discussionConversationReferenceKey(
+  record: DiscussionConversationReference,
+): string {
+  return record.kind === "thread"
+    ? `thread:${record.environmentId}/${record.threadId}`
+    : `discussion:${record.environmentId}/${record.runId}`;
+}
+
+export function extractDiscussionConversationReferencesFromText(input: {
+  readonly text: string;
+  readonly environmentId: EnvironmentId;
+  readonly currentRunId?: string | null | undefined;
+  readonly selectedReferences?: ReadonlyArray<DiscussionConversationReference> | undefined;
+  readonly readThreadShell: (ref: ScopedThreadRef) => EnvironmentThreadShell | null;
+  readonly readDiscussionTitle: (ref: DiscussionLinkRef) => string | undefined;
+}): {
+  readonly text: string;
+  readonly materials?: DiscussionMaterials | undefined;
+} {
+  let acceptedCount = 0;
+  const acceptedContextIdByKey = new Map<string, DiscussionConversationReference["contextId"]>();
+  const selectedRecords: Array<DiscussionConversationReference> = [];
+  for (const record of input.selectedReferences ?? []) {
+    if (record.environmentId !== input.environmentId) continue;
+    if (record.kind === "thread") {
+      const shell = input.readThreadShell({
+        environmentId: record.environmentId,
+        threadId: record.threadId,
+      });
+      if (shell !== null && (shell.deletedAt !== null || shell.workflowRun?.discussion)) {
+        continue;
+      }
+    } else if (input.currentRunId && record.runId === input.currentRunId) {
+      continue;
+    }
+    const key = discussionConversationReferenceKey(record);
+    if (acceptedContextIdByKey.has(key)) continue;
+    if (acceptedCount >= MAX_MOBILE_DISCUSSION_CONVERSATION_REFERENCES) break;
+    acceptedContextIdByKey.set(key, record.contextId);
+    acceptedCount += 1;
+    selectedRecords.push(record);
+  }
+  const threads = threadLinkContextReferences(
+    input.text,
+    [],
+    (ref) => input.readThreadShell(ref)?.title,
+    (record) => {
+      if (record.environmentId !== input.environmentId) return undefined;
+      const shell = input.readThreadShell({
+        environmentId: record.environmentId,
+        threadId: record.threadId,
+      });
+      if (shell !== null && (shell.deletedAt !== null || shell.workflowRun?.discussion)) {
+        return undefined;
+      }
+      const key = `thread:${record.environmentId}/${record.threadId}`;
+      const existingContextId = acceptedContextIdByKey.get(key);
+      if (existingContextId !== undefined) return existingContextId;
+      if (acceptedCount >= MAX_MOBILE_DISCUSSION_CONVERSATION_REFERENCES) return undefined;
+      acceptedContextIdByKey.set(key, record.contextId);
+      acceptedCount += 1;
+      return record.contextId;
+    },
+  );
+  const discussions = discussionLinkContextReferences(
+    threads.text,
+    [],
+    (ref) => {
+      const raw = input.readDiscussionTitle(ref);
+      return raw ? discussionDisplayTitle(raw) || undefined : undefined;
+    },
+    (record) => {
+      if (record.environmentId !== input.environmentId) return undefined;
+      if (input.currentRunId && record.runId === input.currentRunId) return undefined;
+      const key = `discussion:${record.environmentId}/${record.runId}`;
+      const existingContextId = acceptedContextIdByKey.get(key);
+      if (existingContextId !== undefined) return existingContextId;
+      if (acceptedCount >= MAX_MOBILE_DISCUSSION_CONVERSATION_REFERENCES) return undefined;
+      acceptedContextIdByKey.set(key, record.contextId);
+      acceptedCount += 1;
+      return record.contextId;
+    },
+  );
+  const records: Array<ComposerContextRecord> = [...selectedRecords];
+  const existingRecordKeys = new Set(selectedRecords.map(discussionConversationReferenceKey));
+  for (const record of [...threads.records, ...discussions.records]) {
+    const key = discussionConversationReferenceKey(record);
+    if (existingRecordKeys.has(key)) continue;
+    existingRecordKeys.add(key);
+    records.push(record);
+  }
+  return {
+    text: discussions.text,
+    ...(records.length > 0
+      ? { materials: { attachments: [], context: { version: 1, records } } }
+      : {}),
+  };
+}
+
 export function buildDiscussionMessagePayload(input: {
   readonly question: string;
   readonly audience: DiscussionAudience;
@@ -1250,6 +1375,7 @@ export function buildDiscussionMessagePayload(input: {
   readonly includeHistory: boolean;
   readonly runtimeMode: RuntimeMode;
   readonly selections: ReadonlyArray<ModelSelection>;
+  readonly materials?: DiscussionMaterials | undefined;
   readonly reviewTarget?: DiscussionReviewTarget | undefined;
 }): {
   readonly routing: Omit<DiscussionMessage, "question" | "models">;
@@ -1277,6 +1403,7 @@ export function buildDiscussionMessagePayload(input: {
     ...(automatic ? { followUps: normalizedFollowUps } : {}),
     ...(automatic && input.autoSummarize ? { autoSummarize: true as const } : {}),
     ...(visibility === "independent" && input.includeHistory ? { includeHistory: true } : {}),
+    ...(input.materials ? { materials: input.materials } : {}),
   };
   const models = input.selections.map(({ model, options }) => ({
     model,
@@ -2208,17 +2335,23 @@ export function resolveDiscussionImplementSheetDefaults(input: {
       ? input.preferredMember
       : null;
   const defaultMember = preferredMember ?? input.activeMembers[0] ?? null;
+  const eligibleCandidates = input.resolved.continueCandidates.filter((item) => item.canContinue);
+  const defaultContinueTarget =
+    input.resolved.defaultContinueTarget !== null &&
+    input.resolved.defaultContinueTarget.canContinue
+      ? input.resolved.defaultContinueTarget
+      : null;
 
-  if (input.resolved.defaultContinueTarget !== null) {
+  if (defaultContinueTarget !== null) {
     return {
       mode: "continue",
-      targetThreadId: input.resolved.defaultContinueTarget.link.threadId,
+      targetThreadId: defaultContinueTarget.link.threadId,
       selectedMemberIndex: defaultMember,
     };
   }
   return {
     mode: "new",
-    targetThreadId: input.resolved.continueCandidates.at(-1)?.link.threadId ?? null,
+    targetThreadId: eligibleCandidates.at(-1)?.link.threadId ?? null,
     selectedMemberIndex: defaultMember,
   };
 }
@@ -2614,6 +2747,7 @@ export interface DispatchDiscussionImplementationNewInput {
   readonly driverKind: ProviderDriverKind | string | null | undefined;
   readonly workspaceMode: "worktree" | "local";
   readonly baseRef?: string | null | undefined;
+  readonly expectedStartOid?: string | null | undefined;
   readonly idempotencyKey?: string | undefined;
   readonly supportsMemberMemoryFork?: boolean | undefined;
   readonly inheritMemberMemory?: boolean | undefined;
@@ -2788,6 +2922,7 @@ export async function executeDiscussionImplementationDispatch(
         input.resolve(msg("Implementation")),
       );
       const trimmedBaseRef = input.baseRef?.trim() || undefined;
+      const trimmedExpectedStartOid = input.expectedStartOid?.trim() || undefined;
       const trimmedLabel = input.label?.trim() || undefined;
       const requestedInheritMemberMemory =
         input.member !== undefined && input.inheritMemberMemory === true;
@@ -2802,6 +2937,9 @@ export async function executeDiscussionImplementationDispatch(
         runtimeMode: input.runtimeMode,
         workspace: input.workspaceMode === "worktree" ? "worktree" : "root",
         ...(trimmedBaseRef !== undefined ? { baseRef: trimmedBaseRef } : {}),
+        ...(trimmedExpectedStartOid !== undefined
+          ? { expectedStartOid: trimmedExpectedStartOid }
+          : {}),
         ...(trimmedLabel !== undefined ? { label: trimmedLabel } : {}),
         ...(input.member !== undefined ? { member: input.member } : {}),
         inheritMemberMemory: requestedInheritMemberMemory,
@@ -2862,7 +3000,12 @@ export async function executeDiscussionImplementationDispatch(
     const metadata = deps.createNewTurnMetadata();
     const cleanedTitle =
       input.discussionTitle.trim() || stripLeadingDiscussionSwarmCommand(input.brief).trim();
-    const legacyBranch = input.workspaceMode === "worktree" ? input.baseRef?.trim() || null : null;
+    // Legacy non-fork servers lack `expectedStartOid` verification, so pin the confirmed preview
+    // commit OID as `baseBranch` to prevent mutable-branch drift between preview and launch.
+    const legacyBranch =
+      input.workspaceMode === "worktree"
+        ? input.expectedStartOid?.trim() || input.baseRef?.trim() || null
+        : null;
     const startInput = buildProjectThreadStartTurnInput(
       {
         ...metadata,
@@ -3423,4 +3566,902 @@ export function verifyDiscussionImplementationSource(input: {
   }
 
   return null;
+}
+
+export function formatShortCommitOid(oid: string | null | undefined): string | null {
+  const trimmed = oid?.trim();
+  if (!trimmed) return null;
+  return trimmed.slice(0, 7);
+}
+
+export function formatCompareTargetDisplayLabel(refName: string | null | undefined): string | null {
+  const trimmed = refName?.trim();
+  if (!trimmed) return null;
+  return isValidBaseRefSha(trimmed) ? formatShortCommitOid(trimmed) : trimmed;
+}
+
+export function isDiscussionImplementationVerifiedIncludedInMergeTarget(
+  status: VcsImplementationStatusItem | null | undefined,
+  mergeTargetRef: string | null | undefined,
+): boolean {
+  if (!isDiscussionImplementationVerifiedIncluded(status)) return false;
+  const compareTargetRef = status?.compareTarget?.refName?.trim() || null;
+  const resolvedMergeTargetRef = mergeTargetRef?.trim() || null;
+  return (
+    compareTargetRef === null ||
+    resolvedMergeTargetRef === null ||
+    compareTargetRef === resolvedMergeTargetRef
+  );
+}
+
+export interface DiscussionImplementationGitChip {
+  readonly key: "autopilot" | "conflict" | "dirty" | "included" | "ahead";
+  readonly label: string;
+  readonly tone: "default" | "success" | "warning" | "info" | "danger";
+}
+
+export function resolveDiscussionImplementationGitChips(input: {
+  readonly status: VcsImplementationStatusItem | null | undefined;
+  readonly isAutopilot: boolean;
+  readonly resolve: M;
+}): ReadonlyArray<DiscussionImplementationGitChip> {
+  const chips: DiscussionImplementationGitChip[] = [];
+  if (input.isAutopilot) {
+    chips.push({
+      key: "autopilot",
+      label: input.resolve(
+        msg({
+          context: "compact badge for autopilot-managed implementation thread",
+        })`Autopilot`,
+      ),
+      tone: "info",
+    });
+  }
+  const { status } = input;
+  if (!status) return chips;
+
+  if (status.mergeInProgress) {
+    chips.push({
+      key: "conflict",
+      label: input.resolve(msg("Merge conflict")),
+      tone: "danger",
+    });
+  }
+  if (status.dirty === true) {
+    chips.push({
+      key: "dirty",
+      label: input.resolve(msg("Uncommitted")),
+      tone: "warning",
+    });
+  }
+  if (status.mergeState === "included_in_target" && status.confidence === "verified_ancestry") {
+    const targetName = formatCompareTargetDisplayLabel(status.compareTarget?.refName);
+    chips.push({
+      key: "included",
+      label: targetName
+        ? input.resolve(msg`In ${{ target: targetName }}`)
+        : input.resolve(
+            msg({
+              context: "git branch inclusion status when verified by ancestry",
+            })`Merged`,
+          ),
+      tone: "success",
+    });
+  } else if (
+    status.mergeState === "not_in_target_history" &&
+    status.confidence === "ancestry_only" &&
+    status.aheadCount !== null &&
+    status.aheadCount > 0
+  ) {
+    chips.push({
+      key: "ahead",
+      label: input.resolve(msg`+${{ count: status.aheadCount }} ahead`),
+      tone: "default",
+    });
+  }
+  return chips;
+}
+
+export function canOfferDiscussionImplementationMergeAction(input: {
+  readonly impl: Pick<DiscussionLinkableImplementation, "status" | "thread">;
+  readonly status?: VcsImplementationStatusItem | null | undefined;
+  readonly canMergeBranch: boolean;
+  readonly hasProjectCwd: boolean;
+}): boolean {
+  if (!input.canMergeBranch || !input.hasProjectCwd) return false;
+  if (
+    input.impl.status === "unavailable" ||
+    input.impl.status === "implementing" ||
+    input.impl.status === "needs_approval"
+  ) {
+    return false;
+  }
+  if (input.status) {
+    if (input.status.mergeInProgress) return false;
+    if (
+      isDiscussionImplementationVerifiedIncludedInMergeTarget(
+        input.status,
+        input.status.targetBranch,
+      )
+    ) {
+      return false;
+    }
+    if (!input.status.branch) return false;
+    if (input.status.targetBranch !== null && input.status.branch === input.status.targetBranch) {
+      return false;
+    }
+    return true;
+  }
+  return Boolean(input.impl.thread?.worktreePath?.trim() && input.impl.thread?.branch?.trim());
+}
+
+export function canOfferDiscussionImplementationAbortMergeAction(input: {
+  readonly status: VcsImplementationStatusItem | null | undefined;
+  readonly canAbortMerge: boolean;
+}): boolean {
+  return Boolean(
+    input.canAbortMerge &&
+    input.status?.mergeInProgress &&
+    input.status.activeMergeOperationId &&
+    input.status.targetCheckoutPath,
+  );
+}
+
+export function canReviewDiscussionImplementation(
+  impl: Pick<DiscussionLinkableImplementation, "canReview" | "status" | "link" | "thread">,
+): boolean {
+  if (!impl.canReview || impl.status === "unavailable") return false;
+  const hasWorktreePath = Boolean(impl.thread?.worktreePath?.trim());
+  if (!hasWorktreePath) {
+    if (impl.link.workspace === "worktree") return false;
+    if (impl.link.workspace === undefined && Boolean(impl.thread?.branch?.trim())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function canOfferDiscussionImplementationWorktreeCleanupAction(input: {
+  readonly impl: Pick<DiscussionLinkableImplementation, "status" | "thread">;
+  readonly status: VcsImplementationStatusItem | null | undefined;
+  readonly canRemoveWorktree: boolean;
+  readonly isAutopilotActive?: boolean | undefined;
+}): boolean {
+  if (!input.canRemoveWorktree || !input.impl.thread?.worktreePath?.trim()) {
+    return false;
+  }
+  return canConfirmDiscussionWorktreeCleanup(input.status, {
+    isThreadActive:
+      input.impl.status === "implementing" ||
+      input.impl.status === "needs_approval" ||
+      input.isAutopilotActive === true,
+  }).allowed;
+}
+
+export interface DiscussionMergeConflictDisplay {
+  readonly headerLabel: string;
+  readonly paths: ReadonlyArray<string>;
+  readonly overflowNote: string | null;
+  readonly diagnosticError: string | null;
+}
+
+export function resolveDiscussionMergeConflictDisplay(input: {
+  readonly conflictedPaths: ReadonlyArray<string>;
+  readonly totalConflictedCount: number | null;
+  readonly conflictedPathsTruncated?: boolean | undefined;
+  readonly conflictedPathsError?: string | null | undefined;
+  readonly resolve: M;
+}): DiscussionMergeConflictDisplay {
+  const paths = input.conflictedPaths;
+  const count = input.totalConflictedCount;
+  const truncated = input.conflictedPathsTruncated === true;
+  const diagnosticError = input.conflictedPathsError?.trim() || null;
+
+  if (count === null) {
+    if (paths.length > 0) {
+      return {
+        headerLabel: input.resolve(
+          msg`Conflicted files (showing first ${{ count: paths.length }})`,
+        ),
+        paths,
+        overflowNote: input.resolve(
+          msg(
+            "Additional conflicted files could not be listed. Check git status in the target checkout.",
+          ),
+        ),
+        diagnosticError,
+      };
+    }
+    return {
+      headerLabel: input.resolve(msg("Conflicted files")),
+      paths,
+      overflowNote: input.resolve(
+        msg("Could not list all conflicted paths. Check git status in the target checkout."),
+      ),
+      diagnosticError,
+    };
+  }
+
+  const hiddenCount = Math.max(0, count - paths.length);
+  return {
+    headerLabel:
+      count > 0
+        ? input.resolve(msg`Conflicted files (${{ count }})`)
+        : input.resolve(msg("Conflicted files")),
+    paths,
+    overflowNote:
+      hiddenCount > 0
+        ? input.resolve(msg`+${{ count: hiddenCount }} more conflicted files`)
+        : truncated
+          ? input.resolve(msg("More conflicted files exist in the target checkout."))
+          : null,
+    diagnosticError,
+  };
+}
+
+export function formatDiscussionMergeBlockReason(input: {
+  readonly reason: DiscussionImplementationMergeBlockReason | VcsMergeBranchFailureReason;
+  readonly detail?: string | null | undefined;
+  readonly resolve: M;
+}): string {
+  switch (input.reason) {
+    case "source_dirty":
+      return input.resolve(
+        msg("Uncommitted changes in the source worktree. Commit or stash them before merging."),
+      );
+    case "target_dirty":
+      return input.resolve(
+        msg("Uncommitted changes in the target checkout. Commit or stash them before merging."),
+      );
+    case "source_oid_drift":
+      return input.resolve(
+        msg(
+          "The source branch changed since you opened this confirmation. Refresh status and confirm again.",
+        ),
+      );
+    case "target_oid_drift":
+      return input.resolve(
+        msg(
+          "The target branch changed since you opened this confirmation. Refresh status and confirm again.",
+        ),
+      );
+    case "target_not_checked_out":
+      return input.resolve(
+        msg(
+          "The target branch is not checked out in the target workspace. Switch it manually before merging.",
+        ),
+      );
+    case "target_checked_out_elsewhere":
+      return input.resolve(
+        msg(
+          "The target branch is checked out in another worktree. Switch or merge from that checkout manually.",
+        ),
+      );
+    case "same_branch":
+      return input.resolve(msg("Source and target are the same branch."));
+    case "operation_in_progress":
+      return input.resolve(
+        msg(
+          "A Git operation is already in progress in the target checkout. Finish or abort it first.",
+        ),
+      );
+    case "checkout_busy":
+      return input.resolve(
+        msg("Another Git operation is running in this repository. Try again once it finishes."),
+      );
+    case "merge_not_in_progress":
+      return input.resolve(msg("No merge is currently in progress in the target checkout."));
+    case "operation_mismatch":
+      return input.resolve(
+        msg(
+          "The active merge in the target checkout does not match this operation and cannot be aborted here.",
+        ),
+      );
+    case "branch_unavailable":
+    case "source_ref_not_found":
+      return input.resolve(msg("The source branch could not be found in this repository."));
+    case "target_unavailable":
+    case "target_ref_not_found":
+      return input.resolve(msg("The target branch could not be found in this repository."));
+    case "repo_mismatch":
+    case "untrusted_workspace":
+    case "not_a_repository":
+      return input.resolve(msg("Source and target must belong to the same local Git repository."));
+    case "status_unavailable":
+      return input.resolve(
+        msg("Could not verify Git status for this merge. Refresh and try again."),
+      );
+    case "abort_failed":
+      return input.detail?.trim() || input.resolve(msg("Could not abort the in-progress merge."));
+    case "merge_failed":
+      return input.detail?.trim() || input.resolve(msg("Could not merge this branch locally."));
+  }
+}
+
+export function formatDiscussionWorktreeCleanupBlockReason(
+  reason: DiscussionWorktreeCleanupBlockReason,
+  resolve: M,
+): string {
+  switch (reason) {
+    case "no_worktree":
+      return resolve(msg("This thread does not have a worktree to remove."));
+    case "thread_active":
+      return resolve(
+        msg("Wait for the implementation thread to finish before removing its worktree."),
+      );
+    case "merge_in_progress":
+      return resolve(msg("Resolve or abort the in-progress merge before removing the worktree."));
+    case "source_dirty":
+      return resolve(
+        msg("This worktree has uncommitted changes. Commit, stash, or discard them first."),
+      );
+    case "detached_unreferenced_head":
+      return resolve(
+        msg(
+          "This worktree is on a detached HEAD commit not contained in any local branch. Create a branch before removing the worktree.",
+        ),
+      );
+    case "status_unknown":
+      return resolve(
+        msg("Could not verify whether this worktree is clean. Refresh and try again."),
+      );
+  }
+}
+
+export interface CachedDiscussionImplementationStatusEntry {
+  readonly status: VcsImplementationStatusItem;
+  readonly branch: string | null;
+  readonly worktreePath: string | null;
+  readonly compareTargetRef: string | null;
+}
+
+export const MAX_TRACKED_IMPLEMENTATION_STATUS_SUCCESS_RESULTS = 4;
+
+function extractImplementationStatusSuccessTimestamp(successResult: unknown): number | null {
+  if (typeof successResult !== "object" || successResult === null) return null;
+  const candidate = (successResult as { readonly timestamp?: unknown }).timestamp;
+  return typeof candidate === "number" && Number.isFinite(candidate) ? candidate : null;
+}
+
+function appendBoundedImplementationStatusSuccessResult(
+  existing: ReadonlyArray<unknown>,
+  nextResult: unknown,
+): ReadonlyArray<unknown> {
+  if (nextResult === null || nextResult === undefined) return existing;
+  const deduped = existing.includes(nextResult)
+    ? [...existing.filter((entry) => entry !== nextResult), nextResult]
+    : [...existing, nextResult];
+  return deduped.length > MAX_TRACKED_IMPLEMENTATION_STATUS_SUCCESS_RESULTS
+    ? deduped.slice(deduped.length - MAX_TRACKED_IMPLEMENTATION_STATUS_SUCCESS_RESULTS)
+    : deduped;
+}
+
+function advanceMinAcceptedTimestamp(
+  currentMin: number | null,
+  successResult: unknown,
+): number | null {
+  const nextTimestamp = extractImplementationStatusSuccessTimestamp(successResult);
+  if (nextTimestamp === null) return currentMin;
+  return currentMin === null ? nextTimestamp : Math.max(currentMin, nextTimestamp);
+}
+
+export interface DiscussionImplementationStatusCacheState {
+  readonly recentSuccessResults: ReadonlyArray<unknown>;
+  readonly minAcceptedTimestamp: number | null;
+  readonly map: ReadonlyMap<string, CachedDiscussionImplementationStatusEntry>;
+}
+
+export function createEmptyDiscussionImplementationStatusCache(
+  ignoredSuccessResult: unknown = null,
+): DiscussionImplementationStatusCacheState {
+  return {
+    recentSuccessResults: appendBoundedImplementationStatusSuccessResult([], ignoredSuccessResult),
+    minAcceptedTimestamp: advanceMinAcceptedTimestamp(null, ignoredSuccessResult),
+    map: new Map(),
+  };
+}
+
+export function resetDiscussionImplementationStatusCache(
+  current: DiscussionImplementationStatusCacheState,
+  currentSuccessResult: unknown = null,
+): DiscussionImplementationStatusCacheState {
+  return {
+    recentSuccessResults: appendBoundedImplementationStatusSuccessResult(
+      current.recentSuccessResults,
+      currentSuccessResult,
+    ),
+    minAcceptedTimestamp: advanceMinAcceptedTimestamp(
+      current.minAcceptedTimestamp,
+      currentSuccessResult,
+    ),
+    map: new Map(),
+  };
+}
+
+export function shouldApplyDiscussionImplementationStatusResult(
+  cache: DiscussionImplementationStatusCacheState,
+  successResult: unknown,
+): boolean {
+  if (successResult === null || successResult === undefined) return false;
+  if (cache.recentSuccessResults.includes(successResult)) return false;
+  const candidateTimestamp = extractImplementationStatusSuccessTimestamp(successResult);
+  if (
+    candidateTimestamp !== null &&
+    cache.minAcceptedTimestamp !== null &&
+    candidateTimestamp < cache.minAcceptedTimestamp
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function mergeDiscussionImplementationStatusCache(input: {
+  readonly current: DiscussionImplementationStatusCacheState;
+  readonly successResult: unknown;
+  readonly items: ReadonlyArray<VcsImplementationStatusItem>;
+  readonly implementations: ReadonlyArray<DiscussionLinkableImplementation>;
+  readonly autopilotThreadIds: ReadonlySet<string>;
+  readonly autopilotCompareRef: string | null;
+}): DiscussionImplementationStatusCacheState {
+  const implById = new Map<string, DiscussionLinkableImplementation>(
+    input.implementations.map((impl) => [impl.link.threadId, impl]),
+  );
+  const nextMap = new Map<string, CachedDiscussionImplementationStatusEntry>();
+  for (const [threadId, entry] of input.current.map) {
+    if (implById.has(threadId)) {
+      nextMap.set(threadId, entry);
+    }
+  }
+  for (const item of input.items) {
+    const impl = implById.get(item.id);
+    if (!impl) continue;
+    nextMap.set(item.id, {
+      status: item,
+      branch: impl.thread?.branch?.trim() || null,
+      worktreePath: impl.thread?.worktreePath?.trim() || null,
+      compareTargetRef: input.autopilotThreadIds.has(impl.link.threadId)
+        ? input.autopilotCompareRef
+        : null,
+    });
+  }
+  return {
+    recentSuccessResults: appendBoundedImplementationStatusSuccessResult(
+      input.current.recentSuccessResults,
+      input.successResult,
+    ),
+    minAcceptedTimestamp: advanceMinAcceptedTimestamp(
+      input.current.minAcceptedTimestamp,
+      input.successResult,
+    ),
+    map: nextMap,
+  };
+}
+
+export interface DiscussionMergeAbortConfirmation {
+  readonly targetCheckoutPath: string;
+  readonly operationId: string;
+}
+
+export interface DiscussionMergeSheetConflictTransitionState {
+  readonly operationId: string;
+  readonly status: VcsImplementationStatusItem | null;
+  readonly refreshing: boolean;
+  readonly error: string | null;
+  readonly result: VcsMergeBranchResult | null;
+  readonly confirmingAbort: DiscussionMergeAbortConfirmation | null;
+}
+
+export function resolveDiscussionMergeSheetActiveConflict(input: {
+  readonly result: VcsMergeBranchResult | null;
+  readonly status: VcsImplementationStatusItem | null;
+}): {
+  readonly isConflictView: boolean;
+  readonly conflictResult: Extract<VcsMergeBranchResult, { readonly _tag: "conflict" }> | null;
+  readonly targetCheckoutPath: string | null;
+  readonly operationId: string | null;
+} {
+  const conflictResult = input.result?._tag === "conflict" ? input.result : null;
+  const isConflictView =
+    conflictResult !== null || (input.result === null && input.status?.mergeInProgress === true);
+  return {
+    isConflictView,
+    conflictResult,
+    targetCheckoutPath:
+      conflictResult?.targetCheckoutPath ?? input.status?.targetCheckoutPath ?? null,
+    operationId: conflictResult?.operationId ?? input.status?.activeMergeOperationId ?? null,
+  };
+}
+
+export function isDiscussionMergeAbortConfirmationActive(input: {
+  readonly confirmingAbort: DiscussionMergeAbortConfirmation | null;
+  readonly targetCheckoutPath: string | null;
+  readonly operationId: string | null;
+}): boolean {
+  return (
+    input.confirmingAbort !== null &&
+    input.targetCheckoutPath !== null &&
+    input.operationId !== null &&
+    input.confirmingAbort.targetCheckoutPath === input.targetCheckoutPath &&
+    input.confirmingAbort.operationId === input.operationId
+  );
+}
+
+export function applyDiscussionMergeSheetRefreshStart<
+  T extends DiscussionMergeSheetConflictTransitionState,
+>(state: T): T {
+  // Keep `result` intact until refresh settles so errors or same-conflict refreshes preserve the
+  // conflict view, conflicted paths, and disabled Merge action.
+  return {
+    ...state,
+    refreshing: true,
+    error: null,
+  };
+}
+
+export function applyDiscussionMergeSheetRefreshError<
+  T extends DiscussionMergeSheetConflictTransitionState,
+>(state: T, error: string | null): T {
+  return {
+    ...state,
+    refreshing: false,
+    error: error ?? state.error,
+  };
+}
+
+export function applyDiscussionMergeSheetRefreshSuccess<
+  T extends DiscussionMergeSheetConflictTransitionState,
+>(
+  state: T,
+  input: {
+    readonly nextStatus: VcsImplementationStatusItem | null;
+    readonly fallbackOperationId: string;
+    readonly unverifiedStatusError?: string | null | undefined;
+  },
+): T {
+  const { nextStatus } = input;
+  const activeBefore = resolveDiscussionMergeSheetActiveConflict({
+    result: state.result,
+    status: state.status,
+  });
+  if (!isDiscussionImplementationStatusVerifiedCheckout(nextStatus)) {
+    if (activeBefore.isConflictView) {
+      return {
+        ...state,
+        refreshing: false,
+        confirmingAbort: null,
+        error: input.unverifiedStatusError ?? state.error,
+      };
+    }
+    return {
+      ...state,
+      status: nextStatus,
+      operationId: nextStatus?.activeMergeOperationId ?? input.fallbackOperationId,
+      refreshing: false,
+      error: null,
+      confirmingAbort: null,
+    };
+  }
+
+  const verifiedStatus = nextStatus!;
+  const sameConflict =
+    state.result?._tag === "conflict" &&
+    verifiedStatus.mergeInProgress === true &&
+    verifiedStatus.activeMergeOperationId === state.result.operationId &&
+    verifiedStatus.targetCheckoutPath === state.result.targetCheckoutPath;
+  const nextResult =
+    state.result?._tag === "conflict" ? (sameConflict ? state.result : null) : state.result;
+  const nextConflict = resolveDiscussionMergeSheetActiveConflict({
+    result: nextResult,
+    status: verifiedStatus,
+  });
+  const keepConfirmingAbort =
+    nextConflict.isConflictView &&
+    isDiscussionMergeAbortConfirmationActive({
+      confirmingAbort: state.confirmingAbort,
+      targetCheckoutPath: nextConflict.targetCheckoutPath,
+      operationId: nextConflict.operationId,
+    });
+  return {
+    ...state,
+    status: verifiedStatus,
+    operationId: verifiedStatus.activeMergeOperationId ?? input.fallbackOperationId,
+    refreshing: false,
+    error: null,
+    result: nextResult,
+    confirmingAbort: keepConfirmingAbort ? state.confirmingAbort : null,
+  };
+}
+
+export function resolveCachedImplementationStatus(
+  impl: Pick<DiscussionLinkableImplementation, "link" | "thread">,
+  cachedByThreadId: ReadonlyMap<string, CachedDiscussionImplementationStatusEntry>,
+  compareTargetRef?: string | null | undefined,
+): VcsImplementationStatusItem | null {
+  const entry = cachedByThreadId.get(impl.link.threadId);
+  if (!entry) return null;
+  const currentBranch = impl.thread?.branch?.trim() || null;
+  const currentWorktreePath = impl.thread?.worktreePath?.trim() || null;
+  const currentCompareTargetRef = compareTargetRef?.trim() || null;
+  if (
+    entry.branch !== currentBranch ||
+    entry.worktreePath !== currentWorktreePath ||
+    entry.compareTargetRef !== currentCompareTargetRef
+  ) {
+    return null;
+  }
+  return entry.status;
+}
+
+export function selectDiscussionImplementationStatusQueryItems(input: {
+  readonly implementations: ReadonlyArray<DiscussionLinkableImplementation>;
+  readonly cachedByThreadId: ReadonlyMap<string, CachedDiscussionImplementationStatusEntry>;
+  readonly showCompleted: boolean;
+  readonly projectCwd: string | null;
+  readonly autopilotThreadIds: ReadonlySet<string>;
+  readonly autopilotCompareRef: string | null;
+}): ReadonlyArray<VcsImplementationStatusQueryItem> {
+  const projectCwd = input.projectCwd?.trim() || null;
+  if (projectCwd === null || input.implementations.length === 0) return [];
+
+  const rows: Array<{
+    readonly id: string;
+    readonly projectCwd: string;
+    readonly worktreePath: string | null;
+    readonly branch: string | null;
+    readonly compareTargetRef: string | null;
+    readonly priority: "active" | "completed";
+  }> = [];
+  const collapsedCompletedIds = new Set<string>();
+
+  for (const impl of input.implementations) {
+    if (impl.status === "unavailable") continue;
+    const worktreePath = impl.thread?.worktreePath?.trim() || null;
+    const branch = impl.thread?.branch?.trim() || null;
+    if (worktreePath === null && branch === null) continue;
+
+    const compareTargetRef = input.autopilotThreadIds.has(impl.link.threadId)
+      ? input.autopilotCompareRef
+      : null;
+    const isRunningOrPending = impl.status === "implementing" || impl.status === "needs_approval";
+    const cachedStatus = resolveCachedImplementationStatus(
+      impl,
+      input.cachedByThreadId,
+      compareTargetRef,
+    );
+    const isCompleted =
+      !isRunningOrPending && isDiscussionImplementationVerifiedIncluded(cachedStatus);
+    if (isCompleted && !input.showCompleted) {
+      collapsedCompletedIds.add(impl.link.threadId);
+    }
+    rows.push({
+      id: impl.link.threadId,
+      projectCwd,
+      worktreePath,
+      branch,
+      compareTargetRef,
+      priority: isCompleted ? "completed" : "active",
+    });
+  }
+
+  // Exclude known collapsed Integrated rows so they never consume batch quota;
+  // chunk up to DISCUSSION_IMPLEMENTATION_STATUS_MAX_CHUNKED_ITEMS so active row #21+ never starves.
+  return buildDiscussionImplementationStatusQueryItems(rows, {
+    excludeIds: collapsedCompletedIds,
+    maxItems: DISCUSSION_IMPLEMENTATION_STATUS_MAX_CHUNKED_ITEMS,
+  });
+}
+
+export interface DiscussionStartBranchOption {
+  readonly name: string;
+  readonly isCurrent: boolean;
+  readonly isDefault: boolean;
+}
+
+export function resolveDiscussionStartBranchOptions(input: {
+  readonly refs: ReadonlyArray<Pick<VcsRef, "name" | "current" | "isDefault" | "isRemote">>;
+  readonly currentWorkspaceBranch?: string | null | undefined;
+  readonly isDetached?: boolean | undefined;
+  readonly defaultBranch?: string | null | undefined;
+  readonly selectedStartBranch?: string | null | undefined;
+}): {
+  readonly options: ReadonlyArray<DiscussionStartBranchOption>;
+  readonly currentBranch: string | null;
+} {
+  const byName = new Map<string, DiscussionStartBranchOption>();
+  const isDetached = input.isDetached === true;
+  const trimmedCurrent = isDetached ? null : input.currentWorkspaceBranch?.trim() || null;
+  const trimmedDefault = input.defaultBranch?.trim() || null;
+  const trimmedSelected = input.selectedStartBranch?.trim() || null;
+
+  for (const ref of input.refs) {
+    if (ref.isRemote) continue;
+    const name = ref.name.trim();
+    if (!name) continue;
+    const existing = byName.get(name);
+    byName.set(name, {
+      name,
+      isCurrent: isDetached
+        ? false
+        : Boolean(existing?.isCurrent || ref.current || name === trimmedCurrent),
+      isDefault: Boolean(existing?.isDefault || ref.isDefault || name === trimmedDefault),
+    });
+  }
+
+  if (trimmedCurrent !== null && !byName.has(trimmedCurrent)) {
+    byName.set(trimmedCurrent, {
+      name: trimmedCurrent,
+      isCurrent: true,
+      isDefault: trimmedCurrent === trimmedDefault,
+    });
+  }
+  if (trimmedSelected !== null && !byName.has(trimmedSelected)) {
+    byName.set(trimmedSelected, {
+      name: trimmedSelected,
+      isCurrent: !isDetached && trimmedSelected === trimmedCurrent,
+      isDefault: trimmedSelected === trimmedDefault,
+    });
+  }
+
+  const options = [...byName.values()].sort((left, right) => {
+    if (left.isCurrent !== right.isCurrent) return left.isCurrent ? -1 : 1;
+    if (left.isDefault !== right.isDefault) return left.isDefault ? -1 : 1;
+    return left.name.localeCompare(right.name);
+  });
+
+  // Never fall back to defaultBranch when HEAD is detached or current branch is unknown.
+  const currentBranch = isDetached
+    ? null
+    : (trimmedCurrent ?? options.find((option) => option.isCurrent)?.name ?? null);
+
+  return { options, currentBranch };
+}
+
+export interface DiscussionStartBranchPickerState {
+  readonly showAllBranchesButton: boolean;
+  readonly badgeCount: number;
+  readonly canLoadMore: boolean;
+}
+
+export function resolveDiscussionStartBranchPickerState(input: {
+  readonly totalCount?: number | null | undefined;
+  readonly loadedCount: number;
+  readonly hasMore: boolean;
+  readonly quickPillCount: number;
+  readonly otherBranchCount: number;
+}): DiscussionStartBranchPickerState {
+  const badgeCount = Math.max(input.loadedCount, input.totalCount ?? 0);
+  const showAllBranchesButton =
+    input.hasMore ||
+    input.otherBranchCount > input.quickPillCount ||
+    badgeCount > input.loadedCount;
+  return {
+    showAllBranchesButton,
+    badgeCount,
+    canLoadMore: input.hasMore,
+  };
+}
+
+export interface DiscussionWorktreeStartSubmitGate {
+  readonly blocked: boolean;
+  readonly reason: "loading" | "unavailable" | "stale_preview" | null;
+}
+
+export function resolveDiscussionWorktreeStartSubmitGate(input: {
+  readonly isWorktreeNew: boolean;
+  readonly selectedStartBranch: string | null;
+  readonly preview: DiscussionImplementationStartPointResult | null | undefined;
+  readonly previewLoading: boolean;
+  readonly previewError?: string | null | undefined;
+}): DiscussionWorktreeStartSubmitGate {
+  if (!input.isWorktreeNew) {
+    return { blocked: false, reason: null };
+  }
+  if (input.previewLoading) {
+    return { blocked: true, reason: "loading" };
+  }
+  if (input.previewError || !input.preview || input.preview.source === "unavailable") {
+    return { blocked: true, reason: "unavailable" };
+  }
+  const commitOid = input.preview.commitOid?.trim() || null;
+  if (commitOid === null) {
+    return { blocked: true, reason: "unavailable" };
+  }
+  const trimmedSelected = input.selectedStartBranch?.trim() || null;
+  if (trimmedSelected !== null) {
+    if (
+      input.preview.source !== "selected_ref" ||
+      input.preview.branch?.trim() !== trimmedSelected
+    ) {
+      return { blocked: true, reason: "stale_preview" };
+    }
+  } else if (input.preview.source === "selected_ref") {
+    return { blocked: true, reason: "stale_preview" };
+  }
+  return { blocked: false, reason: null };
+}
+
+export function resolveDiscussionStartPointSubmission(input: {
+  readonly workspaceMode: "worktree" | "local" | "root";
+  readonly selectedStartBranch: string | null;
+  readonly startPointPreview: DiscussionImplementationStartPointResult | null | undefined;
+  readonly fallbackHeadSha?: string | null | undefined;
+}): {
+  readonly baseRef: string | undefined;
+  readonly expectedStartOid: string | undefined;
+} {
+  if (input.workspaceMode !== "worktree") {
+    return {
+      baseRef: undefined,
+      expectedStartOid: undefined,
+    };
+  }
+  const trimmedSelected = input.selectedStartBranch?.trim() || null;
+  const preview = input.startPointPreview ?? null;
+  const previewOid = preview?.commitOid?.trim() || null;
+
+  if (trimmedSelected !== null) {
+    const previewMatchesSelected =
+      preview !== null &&
+      preview.source === "selected_ref" &&
+      preview.branch?.trim() === trimmedSelected;
+    return {
+      baseRef: trimmedSelected,
+      expectedStartOid: previewMatchesSelected && previewOid !== null ? previewOid : undefined,
+    };
+  }
+
+  if (preview !== null && preview.source === "workspace_head") {
+    const previewBranch = preview.branch?.trim() || null;
+    return {
+      baseRef: previewBranch ?? previewOid ?? undefined,
+      expectedStartOid: previewOid ?? undefined,
+    };
+  }
+
+  if (preview !== null && preview.source === "discussion_base") {
+    return {
+      baseRef: previewOid ?? undefined,
+      expectedStartOid: previewOid ?? undefined,
+    };
+  }
+
+  // Never fall back to a stale discussion.baseRef when preview and workspace HEAD are unavailable.
+  const headSha = normalizeBaseRefSha(input.fallbackHeadSha ?? null);
+  return {
+    baseRef: headSha ?? undefined,
+    expectedStartOid: headSha ?? undefined,
+  };
+}
+
+export interface AutopilotDeliveryCompareDistinction {
+  readonly show: boolean;
+  readonly startLabel: string | null;
+  readonly compareRef: string | null;
+  readonly compareShortOid: string | null;
+}
+
+export function resolveAutopilotDeliveryCompareDistinction(
+  preview: DiscussionImplementationStartPointResult | null | undefined,
+): AutopilotDeliveryCompareDistinction {
+  if (!preview || preview.source === "unavailable") {
+    return { show: false, startLabel: null, compareRef: null, compareShortOid: null };
+  }
+  const startBranch = preview.branch?.trim() || null;
+  const startOid = preview.commitOid?.trim() || null;
+  const compareRef = preview.deliveryCompareRef?.trim() || preview.defaultBranch?.trim() || null;
+  const compareOid = preview.deliveryCompareOid?.trim() || null;
+
+  const branchDiffers = compareRef !== null && startBranch !== null && compareRef !== startBranch;
+  const oidDiffers =
+    compareOid !== null && startOid !== null && compareOid.toLowerCase() !== startOid.toLowerCase();
+
+  if (!branchDiffers && !oidDiffers) {
+    return { show: false, startLabel: null, compareRef: null, compareShortOid: null };
+  }
+  return {
+    show: true,
+    startLabel: startBranch ?? formatShortCommitOid(startOid),
+    compareRef,
+    compareShortOid: formatShortCommitOid(compareOid),
+  };
 }

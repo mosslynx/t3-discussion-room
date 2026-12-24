@@ -25,6 +25,10 @@ export function DiscussionAudience({
 }: {
   members: ReadonlyArray<{
     name: string;
+    accountTag?: string | null | undefined;
+    accountFullLabel?: string | undefined;
+    showIconBadge?: boolean | undefined;
+    iconBadgeText?: string | undefined;
     provider: ProviderInstanceEntry | undefined;
     selection: ModelSelection;
     modelLabel: string;
@@ -88,7 +92,16 @@ export function DiscussionAudience({
             <T>Who should respond?</T>
           </span>
           {visibleIndices.map((index) => {
-            const { name, selection, provider, modelLabel } = members[index]!;
+            const {
+              name,
+              accountTag,
+              accountFullLabel,
+              showIconBadge,
+              iconBadgeText,
+              selection,
+              provider,
+              modelLabel,
+            } = members[index]!;
             return (
               <div key={`${index}:${name}`} className="flex items-center gap-1">
                 <Button
@@ -96,13 +109,21 @@ export function DiscussionAudience({
                   variant="ghost"
                   disabled={mentioned || !allowed.includes(index)}
                   aria-pressed={recipients.includes(index)}
+                  title={accountFullLabel ? `${name} · ${accountFullLabel}` : name}
                   onClick={() => onAddress(index)}
                 >
                   <span className="size-4">
                     {recipients.includes(index) ? <CheckIcon className="size-4" /> : null}
                   </span>
                   {provider ? (
-                    <ProviderInstanceIcon {...provider} className="size-4" iconClassName="size-4" />
+                    <ProviderInstanceIcon
+                      {...provider}
+                      size="compact"
+                      showBadge={showIconBadge === true}
+                      badgeText={iconBadgeText}
+                      className="shrink-0"
+                      iconClassName="size-4"
+                    />
                   ) : null}
                   <span
                     aria-hidden="true"
@@ -119,6 +140,11 @@ export function DiscussionAudience({
                   >
                     {name}
                   </span>
+                  {accountTag ? (
+                    <span className="max-w-24 shrink-0 truncate rounded bg-muted/70 px-1 py-px text-3xs font-normal text-muted-foreground">
+                      {accountTag}
+                    </span>
+                  ) : null}
                 </Button>
                 <div className="flex-1" />
                 <Button

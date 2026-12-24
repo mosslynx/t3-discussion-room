@@ -1,4 +1,14 @@
 import { useAtomValue } from "@effect/atom-react";
+import {
+  buildDiscussionImplementationStatusQueryItems,
+  DISCUSSION_IMPLEMENTATION_STATUS_MAX_CHUNKED_ITEMS,
+  isDiscussionAutopilotActive,
+  isDiscussionImplementationVerifiedIncluded,
+  partitionDiscussionImplementationRows,
+  resolveAutopilotDeliveryCompareBase,
+  resolveDiscussionAutopilot,
+  type VcsImplementationStatusItem,
+} from "@t3tools/client-runtime/discussion";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   deriveLatestContextWindowSnapshot,
@@ -6,6 +16,7 @@ import {
   latestProviderTurnTokenUsage,
 } from "@t3tools/client-runtime/state/context-window";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
+import { resolveDiscussionAccountDisplay } from "@t3tools/client-runtime/state/provider-instance-display";
 import {
   AuthOrchestrationOperateScope,
   indexDiscussionStageReviews,
@@ -31,24 +42,34 @@ import {
   ArchiveRestoreIcon,
   ArrowLeftIcon,
   ArrowUpRightIcon,
+  BotIcon,
   CheckIcon,
   ChevronsDownUpIcon,
   ChevronsUpDownIcon,
+  FolderMinusIcon,
   GitBranchIcon,
   GitCommitHorizontalIcon,
   LockKeyholeIcon,
   MergeIcon,
+  MessageSquarePlusIcon,
   MessagesSquareIcon,
   Minimize2Icon,
   MoreHorizontalIcon,
   PlayIcon,
   PlusIcon,
+  RefreshCwIcon,
   RotateCcwIcon,
   Trash2Icon,
   UserMinusIcon,
   XIcon,
 } from "lucide-react";
-import { useRef, useState, type ComponentProps } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ComponentProps,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { useT3ProjectFileState } from "../../hooks/useT3ProjectFileScripts";
 import { useFormattingLocale } from "../../i18n/I18nProvider";
@@ -57,11 +78,18 @@ import { formatContextWindowTokens } from "../../lib/contextWindow";
 import { cn } from "../../lib/utils";
 import type { AppModelOption } from "../../modelSelection";
 import { isProviderInstancePickerReady, type ProviderInstanceEntry } from "../../providerInstances";
-import { useQuietThreadProjection, useQuietThreadVisibleTurnItems } from "../../state/entities";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
+import {
+  useQuietThreadProjection,
+  useQuietThreadShell,
+  useQuietThreadVisibleTurnItems,
+} from "../../state/entities";
 import { useEnvironment } from "../../state/environments";
+import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope, useEnvironmentsWithScope } from "../../state/session";
 import { environmentThreadDetails } from "../../state/threads";
+import { vcsEnvironment } from "../../state/vcs";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import ProjectScriptsControl, { type ProjectScriptActionResult } from "../ProjectScriptsControl";
@@ -101,9 +129,24 @@ import {
   type DiscussionMemberSummary,
   type DiscussionTimeline,
 } from "./discussion.logic";
+import {
+  DiscussionImplementationMergeDialog,
+  type DiscussionImplementationMergeTarget,
+} from "./DiscussionImplementationMergeDialog";
 import type { Audience } from "./DiscussionShare";
 import { DiscussionTimelineNav } from "./DiscussionTimelineNav";
+import {
+  DiscussionWorktreeCleanupDialog,
+  type DiscussionWorktreeCleanupTarget,
+} from "./DiscussionWorktreeCleanupDialog";
 import { OpenInPicker } from "./OpenInPicker";
+import { SidebarPointerSensor } from "../Sidebar.pointer";
+import {
+  addConversationToActiveChat,
+  dropThreadContext,
+  endThreadContextDrag,
+  moveThreadContextDrag,
+} from "./threadContextDrag";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { ProviderModelPicker } from "./ProviderModelPicker";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
@@ -186,6 +229,7 @@ export interface DiscussionRoomSidebarProps {
   readonly onUnarchiveDiscussion?: (() => void) | undefined;
   readonly onReopenDiscussion?: (() => void) | undefined;
   readonly onCloseMobile?: (() => void) | undefined;
+  readonly visible?: boolean | undefined;
   readonly loading?: boolean | undefined;
   readonly implementations?: ReadonlyArray<DiscussionLinkableImplementation> | undefined;
   readonly activeImplementationThreadId?: ThreadId | null | undefined;
@@ -395,31 +439,141 @@ function AddMemberAction({
   );
 }
 
+const GIT_COMMIT_OID_PATTERN = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
+
+function formatGitRefLabel(refName: string | null | undefined): string | null {
+  const trimmed = refName?.trim();
+  if (!trimmed) return null;
+  return GIT_COMMIT_OID_PATTERN.test(trimmed) ? trimmed.slice(0, 7) : trimmed;
+}
+
+function implementationStatusItemEquals(
+  a: VcsImplementationStatusItem,
+  b: VcsImplementationStatusItem,
+): boolean {
+  return (
+    a === b ||
+    (a.id === b.id &&
+      a.worktreePresent === b.worktreePresent &&
+      a.branch === b.branch &&
+      a.sourceOid === b.sourceOid &&
+      a.dirty === b.dirty &&
+      a.mergeState === b.mergeState &&
+      a.confidence === b.confidence &&
+      a.aheadCount === b.aheadCount &&
+      a.behindCount === b.behindCount &&
+      a.mergeInProgress === b.mergeInProgress &&
+      a.activeMergeOperationId === b.activeMergeOperationId &&
+      a.targetCheckoutPath === b.targetCheckoutPath &&
+      a.targetBranch === b.targetBranch &&
+      a.targetBranchOid === b.targetBranchOid &&
+      a.targetDirty === b.targetDirty &&
+      a.compareTarget?.refName === b.compareTarget?.refName &&
+      a.compareTarget?.oid === b.compareTarget?.oid &&
+      a.compareTarget?.source === b.compareTarget?.source)
+  );
+}
+
+interface CachedImplementationStatusEntry {
+  readonly bindingKey: string;
+  readonly status: VcsImplementationStatusItem;
+}
+
+interface ImplementationStatusRefreshGuard {
+  readonly ignoredData: { readonly items: ReadonlyArray<VcsImplementationStatusItem> } | null;
+  readonly ignoredUpdatedAt: number;
+  readonly sawPending: boolean;
+}
+
+interface ImplementationStatusCacheState {
+  readonly scope: string;
+  readonly byThreadId: ReadonlyMap<ThreadId, CachedImplementationStatusEntry>;
+  readonly lastSettledData: { readonly items: ReadonlyArray<VcsImplementationStatusItem> } | null;
+  readonly lastSettledUpdatedAt: number;
+  readonly refreshGuard: ImplementationStatusRefreshGuard | null;
+}
+
+function implementationStatusBindingKey(input: {
+  readonly worktreePath: string | null | undefined;
+  readonly branch: string | null | undefined;
+  readonly compareTargetRef: string | null | undefined;
+}): string {
+  return JSON.stringify([
+    input.worktreePath?.trim() || null,
+    input.branch?.trim() || null,
+    input.compareTargetRef?.trim() || null,
+  ]);
+}
+
+function implementationStatusMapsEqual(
+  a: ReadonlyMap<ThreadId, CachedImplementationStatusEntry>,
+  b: ReadonlyMap<ThreadId, CachedImplementationStatusEntry>,
+): boolean {
+  if (a.size !== b.size) return false;
+  for (const [id, entryA] of a) {
+    const entryB = b.get(id);
+    if (
+      !entryB ||
+      entryA.bindingKey !== entryB.bindingKey ||
+      !implementationStatusItemEquals(entryA.status, entryB.status)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function DiscussionImplementationRow({
   environmentId,
+  gitCwd,
   item,
+  providers,
   stageReview,
+  gitStatus,
+  gitStatusFailed,
+  isActiveAutopilot,
   isActiveImplementation,
   isEnded,
   canUpdateDiscussion,
+  canMergeBranch,
+  canRemoveWorktree,
   removing,
+  popupSide,
+  menuAlign,
   onOpenImplementationThread,
   onOpenImplementationInAllThreads,
   onReviewImplementationThread,
+  onRequestMergeImplementation,
+  onRequestCleanupWorktree,
   onRequestRemoveImplementation,
   onCloseMobile,
 }: {
   readonly environmentId: EnvironmentId;
+  readonly gitCwd: string | null;
   readonly item: DiscussionLinkableImplementation;
+  readonly providers: ReadonlyArray<ProviderInstanceEntry>;
   readonly stageReview: DiscussionStageReviewRecord | null;
+  readonly gitStatus: VcsImplementationStatusItem | null;
+  readonly gitStatusFailed: boolean;
+  readonly isActiveAutopilot: boolean;
   readonly isActiveImplementation: boolean;
   readonly isEnded: boolean | undefined;
   readonly canUpdateDiscussion: boolean;
+  readonly canMergeBranch: boolean;
+  readonly canRemoveWorktree: boolean;
   readonly removing: boolean;
+  readonly popupSide: ComponentProps<typeof PopoverPopup>["side"];
+  readonly menuAlign: "start" | "end";
   readonly onOpenImplementationThread: ((threadId: ThreadId) => void) | undefined;
   readonly onOpenImplementationInAllThreads: ((threadId: ThreadId) => void) | undefined;
   readonly onReviewImplementationThread:
     | ((item: DiscussionLinkableImplementation) => void)
+    | undefined;
+  readonly onRequestMergeImplementation:
+    | ((item: DiscussionLinkableImplementation, status: VcsImplementationStatusItem | null) => void)
+    | undefined;
+  readonly onRequestCleanupWorktree:
+    | ((item: DiscussionLinkableImplementation, status: VcsImplementationStatusItem | null) => void)
     | undefined;
   readonly onRequestRemoveImplementation:
     | ((item: DiscussionLinkableImplementation) => void)
@@ -427,6 +581,7 @@ function DiscussionImplementationRow({
   readonly onCloseMobile: (() => void) | undefined;
 }) {
   const gt = useGT();
+  const [gitMenuOpen, setGitMenuOpen] = useState(false);
   const shouldObserveForkTransfer =
     item.status !== "unavailable" && item.link.inheritedFrom?.mode === "native_fork";
   const projection =
@@ -438,8 +593,20 @@ function DiscussionImplementationRow({
     threadId: item.link.threadId,
     contextTransfers: projection?.contextTransfers,
   });
+  const implShell = useQuietThreadShell(
+    item.status !== "unavailable" ? scopeThreadRef(environmentId, item.link.threadId) : null,
+  );
   const label = item.link.label?.trim() || item.thread?.title.trim() || gt`Implementation`;
-  const branch = item.thread?.branch?.trim() || null;
+  const branch = gitStatus?.branch?.trim() || item.thread?.branch?.trim() || null;
+  const worktreePath = item.thread?.worktreePath?.trim() || null;
+  const isWorktreeRow = item.status !== "unavailable" && worktreePath !== null;
+  const implAccount = implShell?.modelSelection.instanceId
+    ? resolveDiscussionAccountDisplay({
+        instanceId: implShell.modelSelection.instanceId,
+        providers,
+        protocolName: label,
+      })
+    : null;
   const statusText =
     item.status === "needs_approval"
       ? gt`Needs approval`
@@ -452,6 +619,7 @@ function DiscussionImplementationRow({
             : gt`Ready`;
   const subtitle = [
     statusText,
+    implAccount?.tag ?? null,
     branch ?? (item.thread && item.thread.worktreePath === null ? gt`Current workspace` : null),
   ]
     .filter(Boolean)
@@ -481,19 +649,96 @@ function DiscussionImplementationRow({
               tone: "bg-success/15 text-success",
             }
           : null;
+  const verifiedIncluded = isDiscussionImplementationVerifiedIncluded(gitStatus);
+  const compareTargetLabel =
+    formatGitRefLabel(gitStatus?.compareTarget?.refName) ??
+    formatGitRefLabel(gitStatus?.compareTarget?.oid) ??
+    formatGitRefLabel(gitStatus?.targetBranch);
+  const mergeTargetBranch = gitStatus?.targetBranch?.trim() || null;
+  const aheadCount =
+    !verifiedIncluded &&
+    !gitStatus?.mergeInProgress &&
+    gitStatus?.aheadCount != null &&
+    gitStatus.aheadCount > 0
+      ? gitStatus.aheadCount
+      : null;
+  const showUncommittedBadge = gitStatus?.dirty === true;
+  const showConflictBadge = gitStatus?.mergeInProgress === true;
+  const hasTrackedBranchOrWorktree =
+    item.status !== "unavailable" && (isWorktreeRow || branch !== null);
+  const showStatusUnavailableBadge =
+    hasTrackedBranchOrWorktree &&
+    gitCwd !== null &&
+    !showConflictBadge &&
+    (gitStatus?.confidence === "unknown" || (gitStatusFailed && gitStatus === null));
+  const hasGitStatusBadges =
+    isActiveAutopilot ||
+    showConflictBadge ||
+    verifiedIncluded ||
+    aheadCount !== null ||
+    showUncommittedBadge ||
+    showStatusUnavailableBadge;
   const canOpen = item.status !== "unavailable" && onOpenImplementationThread !== undefined;
   const hasAutoReviewInFlight =
     stageReview?.status === "armed" || stageReview?.status === "reviewing";
+  const cleanedUpWorktreeRow =
+    !isWorktreeRow &&
+    (item.link.workspace === "worktree" ||
+      (item.link.workspace === undefined && Boolean(item.thread?.branch?.trim())));
   const canReview =
     item.canReview &&
+    !cleanedUpWorktreeRow &&
     !hasAutoReviewInFlight &&
     item.status !== "unavailable" &&
     onReviewImplementationThread !== undefined &&
     (isEnded !== true || canUpdateDiscussion);
   const canRemove = canUpdateDiscussion && onRequestRemoveImplementation !== undefined;
+  const canOfferMergeAction =
+    gitCwd !== null &&
+    item.status !== "unavailable" &&
+    (isWorktreeRow || branch !== null) &&
+    onRequestMergeImplementation !== undefined;
+  const canOfferCleanupAction =
+    gitCwd !== null &&
+    isWorktreeRow &&
+    gitStatus?.worktreePresent !== false &&
+    onRequestCleanupWorktree !== undefined;
+  const hasGitMenu = canOfferMergeAction || canOfferCleanupAction;
+  const handleRowPointerDown = (event: ReactPointerEvent<HTMLLIElement>) => {
+    if (!canOpen) return;
+    const native = event.nativeEvent;
+    if (!native.isPrimary || native.button !== 0 || native.pointerType === "touch") return;
+    if ((event.target as HTMLElement | null)?.closest("[data-impl-row-actions]")) return;
+    const ownerDocument =
+      native.target instanceof Node ? (native.target.ownerDocument ?? document) : document;
+    return new SidebarPointerSensor({
+      event: native,
+      active: `impl:${environmentId}:${item.link.threadId}`,
+      options: {
+        distance: 6,
+        onAttach: () => {},
+        onFinish: endThreadContextDrag,
+        onDrop: (point) =>
+          dropThreadContext(
+            point,
+            [{ environmentId, threadId: item.link.threadId, title: label }],
+            ownerDocument,
+          ),
+      },
+      onStart: () => {},
+      onMove: (point) => moveThreadContextDrag(point, { title: label, count: 1 }, ownerDocument),
+      onPending: () => {},
+      onAbort: () => {},
+      onCancel: () => {},
+      onEnd: () => {},
+    });
+  };
 
   return (
-    <li className="group/impl-row flex min-w-0 items-center gap-0.5 rounded-lg">
+    <li
+      className="group/impl-row flex min-w-0 items-center gap-0.5 rounded-lg"
+      onPointerDown={handleRowPointerDown}
+    >
       {canOpen ? (
         <ThreadDetailsControl
           part="row"
@@ -546,6 +791,96 @@ function DiscussionImplementationRow({
                 </span>
               ) : null}
             </span>
+            {hasGitStatusBadges ? (
+              <span
+                data-impl-git-badges=""
+                className="flex w-full min-w-0 flex-wrap items-center gap-1 pt-0.5"
+              >
+                {isActiveAutopilot ? (
+                  <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-info/15 px-1 py-px text-3xs font-medium leading-3.5 text-info">
+                    <BotIcon className="size-2.5 shrink-0" aria-hidden />
+                    <T context="sidebar badge for active autopilot thread">Autopilot</T>
+                  </span>
+                ) : null}
+                {showConflictBadge ? (
+                  <SharedTooltipTrigger
+                    render={
+                      <span className="shrink-0 rounded bg-warning/15 px-1 py-px text-3xs font-medium leading-3.5 text-warning-foreground" />
+                    }
+                    label={gt`Merge conflict in progress in the target checkout.`}
+                    side="right"
+                  >
+                    <T context="sidebar badge for merge conflict in progress">Conflict</T>
+                  </SharedTooltipTrigger>
+                ) : null}
+                {verifiedIncluded ? (
+                  <SharedTooltipTrigger
+                    render={
+                      <span className="shrink-0 rounded bg-success/15 px-1 py-px text-3xs font-medium leading-3.5 text-success" />
+                    }
+                    label={
+                      compareTargetLabel
+                        ? gt`Verified by Git ancestry: this commit is included in ${{ target: compareTargetLabel }}.`
+                        : gt`Verified by Git ancestry: this commit is included in the target branch.`
+                    }
+                    side="right"
+                  >
+                    {compareTargetLabel
+                      ? gt`In ${{ target: compareTargetLabel }}`
+                      : gt({ context: "sidebar badge for branch merged into target" })`Merged`}
+                  </SharedTooltipTrigger>
+                ) : null}
+                {aheadCount !== null ? (
+                  <SharedTooltipTrigger
+                    render={
+                      <span className="shrink-0 rounded bg-muted/80 px-1 py-px text-3xs font-medium leading-3.5 tabular-nums text-foreground/80" />
+                    }
+                    label={
+                      compareTargetLabel
+                        ? gt`${plural(
+                            { count: aheadCount },
+                            {
+                              one: part`${{ count: aheadCount }} commit ahead of ${{ target: compareTargetLabel }} by Git ancestry. Does not detect squash or cherry-pick merges.`,
+                              other: part`${{ count: aheadCount }} commits ahead of ${{ target: compareTargetLabel }} by Git ancestry. Does not detect squash or cherry-pick merges.`,
+                            },
+                          )}`
+                        : gt`${plural(
+                            { count: aheadCount },
+                            {
+                              one: part`${{ count: aheadCount }} commit ahead by Git ancestry. Does not detect squash or cherry-pick merges.`,
+                              other: part`${{ count: aheadCount }} commits ahead by Git ancestry. Does not detect squash or cherry-pick merges.`,
+                            },
+                          )}`
+                    }
+                    side="right"
+                  >
+                    {gt`+${{ count: aheadCount }} ahead`}
+                  </SharedTooltipTrigger>
+                ) : null}
+                {showUncommittedBadge ? (
+                  <SharedTooltipTrigger
+                    render={
+                      <span className="shrink-0 rounded bg-warning/15 px-1 py-px text-3xs font-medium leading-3.5 text-warning-foreground" />
+                    }
+                    label={gt`This worktree has uncommitted changes.`}
+                    side="right"
+                  >
+                    <T context="sidebar badge for dirty git worktree">Uncommitted</T>
+                  </SharedTooltipTrigger>
+                ) : null}
+                {showStatusUnavailableBadge ? (
+                  <SharedTooltipTrigger
+                    render={
+                      <span className="shrink-0 rounded bg-muted/70 px-1 py-px text-3xs font-normal leading-3.5 text-muted-foreground" />
+                    }
+                    label={gt`Could not verify Git status against the target branch.`}
+                    side="right"
+                  >
+                    <T>Status unavailable</T>
+                  </SharedTooltipTrigger>
+                ) : null}
+              </span>
+            ) : null}
           </span>
         </ThreadDetailsControl>
       ) : (
@@ -572,8 +907,8 @@ function DiscussionImplementationRow({
           </span>
         </div>
       )}
-      {canReview || canOpen || canRemove ? (
-        <div className="flex shrink-0 items-center gap-0.5 pe-1">
+      {canReview || canOpen || canRemove || hasGitMenu ? (
+        <div data-impl-row-actions className="flex shrink-0 items-center gap-0.5 pe-1">
           {canReview ? (
             <Button
               size="micro"
@@ -590,6 +925,109 @@ function DiscussionImplementationRow({
                 <T context="verb, stages implementation review in discussion">Review</T>
               )}
             </Button>
+          ) : null}
+          {hasGitMenu ? (
+            <Menu open={gitMenuOpen} onOpenChange={setGitMenuOpen}>
+              <SharedTooltipTrigger
+                render={
+                  <MenuTrigger
+                    render={
+                      <ThreadDetailsControl
+                        size="icon-xs"
+                        variant="ghost"
+                        part="icon"
+                        tone={gitMenuOpen || showConflictBadge ? "primary" : "muted"}
+                        disabled={removing}
+                        aria-label={gt`Git actions for ${{ label }}`}
+                      />
+                    }
+                  />
+                }
+                label={gt`Git actions`}
+                side="right"
+                disabled={gitMenuOpen}
+              >
+                <MoreHorizontalIcon className="size-3.5" aria-hidden />
+              </SharedTooltipTrigger>
+              <MenuPopup side={popupSide} align={menuAlign}>
+                {canOfferMergeAction ? (
+                  <MenuItem
+                    disabled={!canMergeBranch}
+                    onClick={() => {
+                      setGitMenuOpen(false);
+                      onRequestMergeImplementation?.(item, gitStatus);
+                    }}
+                  >
+                    <MergeIcon aria-hidden />
+                    <div className="flex min-w-0 flex-1 flex-col">
+                      <MenuItemLabel>
+                        {showConflictBadge
+                          ? gt`Resolve or abort merge…`
+                          : mergeTargetBranch
+                            ? gt`Merge into ${{ target: mergeTargetBranch }}…`
+                            : gt`Merge branch…`}
+                      </MenuItemLabel>
+                      {!canMergeBranch ? (
+                        <span className="truncate text-2xs font-normal text-muted-foreground">
+                          <T>Read-only connection</T>
+                        </span>
+                      ) : null}
+                    </div>
+                  </MenuItem>
+                ) : null}
+                {canOfferCleanupAction ? (
+                  <>
+                    {canOfferMergeAction ? <MenuSeparator /> : null}
+                    <MenuItem
+                      disabled={!canRemoveWorktree}
+                      onClick={() => {
+                        setGitMenuOpen(false);
+                        onRequestCleanupWorktree?.(item, gitStatus);
+                      }}
+                    >
+                      <FolderMinusIcon aria-hidden />
+                      <div className="flex min-w-0 flex-1 flex-col">
+                        <MenuItemLabel>
+                          <T>Clean up worktree…</T>
+                        </MenuItemLabel>
+                        {!canRemoveWorktree ? (
+                          <span className="truncate text-2xs font-normal text-muted-foreground">
+                            <T>Read-only connection</T>
+                          </span>
+                        ) : null}
+                      </div>
+                    </MenuItem>
+                  </>
+                ) : null}
+              </MenuPopup>
+            </Menu>
+          ) : null}
+          {canOpen ? (
+            <span className="inline-flex pointer-fine:hidden pointer-fine:group-focus-within/impl-row:inline-flex pointer-fine:group-hover/impl-row:inline-flex">
+              <SharedTooltipTrigger
+                render={
+                  <ThreadDetailsControl
+                    size="icon-xs"
+                    variant="ghost"
+                    part="icon"
+                    tone="muted"
+                    disabled={removing}
+                    aria-label={gt`Add ${{ label }} to chat`}
+                    onClick={(event) => {
+                      addConversationToActiveChat(
+                        [{ environmentId, threadId: item.link.threadId, title: label }],
+                        event.currentTarget.ownerDocument,
+                      );
+                      onCloseMobile?.();
+                    }}
+                  />
+                }
+                label={gt`Add to chat`}
+                side="right"
+              >
+                <MessageSquarePlusIcon className="size-3.5" aria-hidden />
+              </SharedTooltipTrigger>
+            </span>
           ) : null}
           {canOpen ? (
             <SharedTooltipTrigger
@@ -654,6 +1092,7 @@ function DiscussionMemberRow({
   environmentId,
   gitCwd,
   member,
+  peerInstanceIds,
   selection,
   provider,
   providers,
@@ -684,6 +1123,7 @@ function DiscussionMemberRow({
   readonly environmentId: EnvironmentId;
   readonly gitCwd: string | null;
   readonly member: DiscussionActiveMemberSummary;
+  readonly peerInstanceIds: ReadonlyArray<string>;
   readonly selection: ModelSelection;
   readonly provider: ProviderInstanceEntry | undefined;
   readonly providers: ReadonlyArray<ProviderInstanceEntry>;
@@ -814,6 +1254,12 @@ function DiscussionMemberRow({
         : member.status === "completed"
           ? gt({ context: "discussion member status" })`Done`
           : gt({ context: "discussion member status" })`Ready`;
+  const account = resolveDiscussionAccountDisplay({
+    instanceId: member.instanceId,
+    providers,
+    protocolName: member.name,
+    peerInstanceIds,
+  });
 
   return (
     <li ref={rowRef} className="group flex min-w-0 items-center gap-0.5 rounded-lg">
@@ -898,6 +1344,14 @@ function DiscussionMemberRow({
                   ) : null}
                 </span>
                 <span className="flex w-full min-w-0 items-center gap-1 text-2xs font-normal leading-3.5 text-muted-foreground">
+                  {account.tag ? (
+                    <span
+                      data-member-account=""
+                      className="max-w-28 shrink-0 truncate rounded bg-muted/70 px-1 py-px text-3xs font-medium text-foreground/75"
+                    >
+                      {account.tag}
+                    </span>
+                  ) : null}
                   <span className="min-w-0 truncate">{modelLabel}</span>
                   {effort.suffix ? (
                     <span
@@ -934,6 +1388,9 @@ function DiscussionMemberRow({
             <TooltipPopup anchor={rowRef} side="right" sideOffset={8}>
               <div className="flex max-w-60 flex-col gap-0.5 text-xs">
                 <span className="font-medium text-foreground">{member.name}</span>
+                {account.tag ? (
+                  <span className="break-all text-foreground/80">{account.fullLabel}</span>
+                ) : null}
                 <span className="text-muted-foreground">
                   {[modelLabel, effort.detail, statusText].filter(Boolean).join(" · ")}
                 </span>
@@ -1596,6 +2053,12 @@ function NewSideChatPopover({
               const member = members[index];
               if (!member) return null;
               const provider = providers.find((item) => item.instanceId === member.instanceId);
+              const account = resolveDiscussionAccountDisplay({
+                instanceId: member.instanceId,
+                providers,
+                protocolName: member.name,
+                peerInstanceIds: members.map((item) => item.instanceId),
+              });
               return (
                 <label
                   key={`${index}:${member.name}`}
@@ -1608,13 +2071,21 @@ function NewSideChatPopover({
                   {provider ? (
                     <ProviderInstanceIcon
                       {...provider}
-                      className="size-3.5 shrink-0"
+                      size="compact"
+                      showBadge={account.showIconBadge}
+                      badgeText={account.iconBadgeText}
+                      className="shrink-0"
                       iconClassName="size-3.5"
                     />
                   ) : null}
                   <span className="min-w-0 truncate" dir="auto">
                     {member.name}
                   </span>
+                  {account.tag ? (
+                    <span className="ms-auto max-w-28 shrink-0 truncate rounded bg-muted/70 px-1 py-px text-3xs font-normal text-muted-foreground">
+                      {account.tag}
+                    </span>
+                  ) : null}
                 </label>
               );
             })}
@@ -1652,8 +2123,12 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
   const [openMemberPickerIndex, setOpenMemberPickerIndex] = useState<number | null>(null);
   const [addMemberPickerOpen, setAddMemberPickerOpen] = useState(false);
   const [summaryPickerOpen, setSummaryPickerOpen] = useState(false);
+  const [implementationExpanded, setImplementationExpanded] = useState(true);
+  const [completedImplementationsExpanded, setCompletedImplementationsExpanded] = useState(false);
   const [removedExpanded, setRemovedExpanded] = useState(true);
   const [copiedSha, setCopiedSha] = useState(false);
+  const [mergeTarget, setMergeTarget] = useState<DiscussionImplementationMergeTarget | null>(null);
+  const [cleanupTarget, setCleanupTarget] = useState<DiscussionWorktreeCleanupTarget | null>(null);
   if (isStarted !== prevIsStarted) {
     setPrevIsStarted(isStarted);
     setActiveTab(isStarted || props.loading ? "channels" : "members");
@@ -1717,6 +2192,291 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
   const canUpdateDiscussion = useAtomValue(
     serverEnvironment.updateDiscussion.permissionAtom(props.environmentId),
   );
+  const canMergeBranch = useAtomValue(
+    vcsEnvironment.mergeBranch.permissionAtom(props.environmentId),
+  );
+  const canRemoveWorktreeScope = useAtomValue(
+    vcsEnvironment.removeWorktree.permissionAtom(props.environmentId),
+  );
+  const canRemoveWorktree = canRemoveWorktreeScope && canUpdateDiscussion;
+  const autopilotRecord = props.steps ? resolveDiscussionAutopilot(props.steps) : null;
+  const activeAutopilotThreadId =
+    autopilotRecord && isDiscussionAutopilotActive(autopilotRecord)
+      ? (autopilotRecord.activeThreadId ?? null)
+      : null;
+  const autopilotDeliveryCompare = resolveAutopilotDeliveryCompareBase(autopilotRecord);
+  const orderedImplementations = (props.implementations ?? []).toReversed();
+  const statusCacheScope = `${props.environmentId}:${props.gitCwd ?? ""}`;
+  const [statusCache, setStatusCache] = useState<ImplementationStatusCacheState>(() => ({
+    scope: statusCacheScope,
+    byThreadId: new Map(),
+    lastSettledData: null,
+    lastSettledUpdatedAt: 0,
+    refreshGuard: null,
+  }));
+  const scopedCache: ImplementationStatusCacheState =
+    statusCache.scope === statusCacheScope
+      ? statusCache
+      : {
+          scope: statusCacheScope,
+          byThreadId: new Map(),
+          lastSettledData: null,
+          lastSettledUpdatedAt: 0,
+          refreshGuard: null,
+        };
+  const scopedKnownStatusByThreadId = scopedCache.byThreadId;
+  const resolveCompareTargetRefForItem = (item: DiscussionLinkableImplementation): string | null =>
+    autopilotRecord?.activeThreadId === item.link.threadId
+      ? (autopilotDeliveryCompare.refName ?? autopilotDeliveryCompare.oid)
+      : null;
+  const bindingKeyByThreadId = new Map<ThreadId, string>(
+    orderedImplementations.map((item) => [
+      item.link.threadId,
+      implementationStatusBindingKey({
+        worktreePath: item.thread?.worktreePath,
+        branch: item.thread?.branch,
+        compareTargetRef: resolveCompareTargetRefForItem(item),
+      }),
+    ]),
+  );
+  const readValidCachedStatus = (threadId: ThreadId): VcsImplementationStatusItem | null => {
+    const cached = scopedKnownStatusByThreadId.get(threadId);
+    if (!cached) return null;
+    return cached.bindingKey === bindingKeyByThreadId.get(threadId) ? cached.status : null;
+  };
+  const isRowInherentlyActive = (item: DiscussionLinkableImplementation) =>
+    item.status === "implementing" ||
+    item.status === "needs_approval" ||
+    item.link.threadId === props.activeImplementationThreadId ||
+    item.link.threadId === activeAutopilotThreadId;
+  const shouldQueryImplementationStatuses =
+    props.visible !== false &&
+    activeTab === "channels" &&
+    !props.loading &&
+    implementationExpanded &&
+    props.gitCwd !== null &&
+    orderedImplementations.length > 0;
+  const worktreeImplementations = shouldQueryImplementationStatuses
+    ? orderedImplementations.filter(
+        (item) =>
+          item.status !== "unavailable" &&
+          Boolean(item.thread?.worktreePath?.trim() || item.thread?.branch?.trim()),
+      )
+    : [];
+  const collapsedCompletedIds =
+    shouldQueryImplementationStatuses && !completedImplementationsExpanded
+      ? new Set<string>(
+          worktreeImplementations
+            .filter(
+              (item) =>
+                !isRowInherentlyActive(item) &&
+                isDiscussionImplementationVerifiedIncluded(
+                  readValidCachedStatus(item.link.threadId),
+                ),
+            )
+            .map((item) => item.link.threadId),
+        )
+      : null;
+  const orderedWorktreeImplementations = shouldQueryImplementationStatuses
+    ? [
+        ...worktreeImplementations.filter((item) => isRowInherentlyActive(item)),
+        ...worktreeImplementations.filter((item) => !isRowInherentlyActive(item)),
+      ]
+    : [];
+  const implementationStatusQueryItems = shouldQueryImplementationStatuses
+    ? buildDiscussionImplementationStatusQueryItems(
+        orderedWorktreeImplementations.map((item) => {
+          const compareTargetRef = resolveCompareTargetRefForItem(item);
+          const isKnownCompleted =
+            !isRowInherentlyActive(item) &&
+            isDiscussionImplementationVerifiedIncluded(readValidCachedStatus(item.link.threadId));
+          return {
+            id: item.link.threadId,
+            projectCwd: props.gitCwd,
+            worktreePath: item.thread?.worktreePath?.trim() || null,
+            branch: item.thread?.branch?.trim() || null,
+            ...(compareTargetRef ? { compareTargetRef } : {}),
+            priority: isKnownCompleted ? ("completed" as const) : ("active" as const),
+          };
+        }),
+        {
+          ...(collapsedCompletedIds && collapsedCompletedIds.size > 0
+            ? { excludeIds: collapsedCompletedIds }
+            : {}),
+          maxItems: DISCUSSION_IMPLEMENTATION_STATUS_MAX_CHUNKED_ITEMS,
+        },
+      )
+    : [];
+  const implementationStatusesQuery = useEnvironmentQuery(
+    implementationStatusQueryItems.length > 0
+      ? vcsEnvironment.implementationStatuses({
+          environmentId: props.environmentId,
+          input: { items: implementationStatusQueryItems },
+        })
+      : null,
+  );
+  const canAutoRefreshImplementationStatuses =
+    shouldQueryImplementationStatuses && worktreeImplementations.length > 0;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to browser window focus and visibilitychange events while the Implementation section is visible and expanded
+  useEffect(() => {
+    if (!canAutoRefreshImplementationStatuses || typeof window === "undefined") return;
+    const refreshOnResume = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      setStatusCache((prev) => {
+        const sameScope = prev.scope === statusCacheScope;
+        const ignoredData = sameScope ? prev.lastSettledData : null;
+        const ignoredUpdatedAt = sameScope ? prev.lastSettledUpdatedAt : 0;
+        return {
+          scope: statusCacheScope,
+          byThreadId: new Map(),
+          lastSettledData: ignoredData,
+          lastSettledUpdatedAt: ignoredUpdatedAt,
+          refreshGuard:
+            ignoredData !== null ? { ignoredData, ignoredUpdatedAt, sawPending: false } : null,
+        };
+      });
+      vcsEnvironment.invalidateImplementationStatuses(appAtomRegistry, props.environmentId);
+    };
+    window.addEventListener("focus", refreshOnResume);
+    document.addEventListener("visibilitychange", refreshOnResume);
+    return () => {
+      window.removeEventListener("focus", refreshOnResume);
+      document.removeEventListener("visibilitychange", refreshOnResume);
+    };
+  }, [canAutoRefreshImplementationStatuses, props.environmentId, statusCacheScope]);
+  const handleRefreshImplementationStatuses = () => {
+    setStatusCache((prev) => {
+      const sameScope = prev.scope === statusCacheScope;
+      const ignoredData = sameScope ? prev.lastSettledData : null;
+      const ignoredUpdatedAt = sameScope ? prev.lastSettledUpdatedAt : 0;
+      return {
+        scope: statusCacheScope,
+        byThreadId: new Map(),
+        lastSettledData: ignoredData,
+        lastSettledUpdatedAt: ignoredUpdatedAt,
+        refreshGuard:
+          ignoredData !== null ? { ignoredData, ignoredUpdatedAt, sawPending: false } : null,
+      };
+    });
+    vcsEnvironment.invalidateImplementationStatuses(appAtomRegistry, props.environmentId);
+    implementationStatusesQuery.refresh();
+  };
+  const activeRefreshGuard = scopedCache.refreshGuard;
+  const queryWaiting = implementationStatusesQuery.isPending;
+  const queryHasFreshData =
+    implementationStatusesQuery.isSuccess &&
+    !queryWaiting &&
+    implementationStatusesQuery.data !== null &&
+    (activeRefreshGuard === null ||
+      activeRefreshGuard.sawPending ||
+      (implementationStatusesQuery.dataUpdatedAt >= activeRefreshGuard.ignoredUpdatedAt &&
+        (implementationStatusesQuery.data !== activeRefreshGuard.ignoredData ||
+          implementationStatusesQuery.dataUpdatedAt > activeRefreshGuard.ignoredUpdatedAt)));
+  const implementationStatusByThreadId = new Map<ThreadId, VcsImplementationStatusItem>();
+  for (const [threadId, entry] of scopedKnownStatusByThreadId) {
+    if (entry.bindingKey === bindingKeyByThreadId.get(threadId)) {
+      implementationStatusByThreadId.set(threadId, entry.status);
+    }
+  }
+  if (queryHasFreshData) {
+    for (const entry of implementationStatusesQuery.data.items) {
+      const threadId = entry.id as ThreadId;
+      if (bindingKeyByThreadId.has(threadId)) {
+        implementationStatusByThreadId.set(threadId, entry);
+      }
+    }
+  }
+  const prunedCacheByThreadId = new Map<ThreadId, CachedImplementationStatusEntry>();
+  for (const [threadId, status] of implementationStatusByThreadId) {
+    const bindingKey = bindingKeyByThreadId.get(threadId);
+    if (bindingKey !== undefined) {
+      prunedCacheByThreadId.set(threadId, { bindingKey, status });
+    }
+  }
+  const nextRefreshGuard: ImplementationStatusRefreshGuard | null = queryHasFreshData
+    ? null
+    : queryWaiting && activeRefreshGuard !== null && !activeRefreshGuard.sawPending
+      ? { ...activeRefreshGuard, sawPending: true }
+      : activeRefreshGuard;
+  const nextLastSettledData = queryHasFreshData
+    ? implementationStatusesQuery.data
+    : scopedCache.lastSettledData;
+  const nextLastSettledUpdatedAt = queryHasFreshData
+    ? implementationStatusesQuery.dataUpdatedAt
+    : scopedCache.lastSettledUpdatedAt;
+  const refreshGuardChanged =
+    scopedCache.refreshGuard !== nextRefreshGuard &&
+    (scopedCache.refreshGuard === null ||
+      nextRefreshGuard === null ||
+      scopedCache.refreshGuard.sawPending !== nextRefreshGuard.sawPending ||
+      scopedCache.refreshGuard.ignoredData !== nextRefreshGuard.ignoredData ||
+      scopedCache.refreshGuard.ignoredUpdatedAt !== nextRefreshGuard.ignoredUpdatedAt);
+  if (
+    statusCache.scope !== statusCacheScope ||
+    refreshGuardChanged ||
+    scopedCache.lastSettledData !== nextLastSettledData ||
+    scopedCache.lastSettledUpdatedAt !== nextLastSettledUpdatedAt ||
+    !implementationStatusMapsEqual(scopedKnownStatusByThreadId, prunedCacheByThreadId)
+  ) {
+    setStatusCache({
+      scope: statusCacheScope,
+      byThreadId: prunedCacheByThreadId,
+      lastSettledData: nextLastSettledData,
+      lastSettledUpdatedAt: nextLastSettledUpdatedAt,
+      refreshGuard: nextRefreshGuard,
+    });
+  }
+  const implementationStatusesFailed =
+    implementationStatusQueryItems.length > 0 &&
+    !implementationStatusesQuery.isPending &&
+    implementationStatusesQuery.error !== null;
+  const { active: activeImplementations, completed: completedImplementations } =
+    partitionDiscussionImplementationRows(
+      orderedImplementations,
+      (item) => implementationStatusByThreadId.get(item.link.threadId) ?? null,
+      {
+        isActive: isRowInherentlyActive,
+      },
+    );
+  const openMergeForImplementation = (
+    item: DiscussionLinkableImplementation,
+    status: VcsImplementationStatusItem | null,
+  ) => {
+    if (!props.gitCwd) return;
+    const compareTargetRef =
+      autopilotRecord?.activeThreadId === item.link.threadId
+        ? (autopilotDeliveryCompare.refName ?? autopilotDeliveryCompare.oid)
+        : null;
+    setMergeTarget({
+      threadId: item.link.threadId,
+      label: item.link.label?.trim() || item.thread?.title.trim() || gt`Implementation`,
+      projectCwd: props.gitCwd,
+      worktreePath: item.thread?.worktreePath ?? null,
+      branch: status?.branch ?? item.thread?.branch ?? null,
+      compareTargetRef,
+      initialStatus: status,
+    });
+  };
+  const openCleanupForImplementation = (
+    item: DiscussionLinkableImplementation,
+    status: VcsImplementationStatusItem | null,
+  ) => {
+    const worktreePath = item.thread?.worktreePath?.trim();
+    if (!props.gitCwd || !worktreePath) return;
+    setCleanupTarget({
+      threadId: item.link.threadId,
+      label: item.link.label?.trim() || item.thread?.title.trim() || gt`Implementation`,
+      projectCwd: props.gitCwd,
+      worktreePath,
+      branch: status?.branch ?? item.thread?.branch ?? null,
+      isThreadActive:
+        item.isRunning ||
+        item.status === "implementing" ||
+        item.status === "needs_approval" ||
+        item.link.threadId === activeAutopilotThreadId,
+      initialStatus: status,
+    });
+  };
   const [pendingRemoveItem, setPendingRemoveItem] =
     useState<DiscussionLinkableImplementation | null>(null);
   const [removingThreadId, setRemovingThreadId] = useState<ThreadId | null>(null);
@@ -1736,12 +2496,14 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
       mode === "delete" ? props.onDeleteImplementationThread : props.onUnlinkImplementationThread;
     if (!action) return;
     setRemovingThreadId(item.link.threadId);
-    try {
-      await action(item);
+    const removed = await Promise.resolve(action(item)).then(
+      () => true,
+      () => false,
+    );
+    if (removed) {
       setPendingRemoveItem(null);
-    } finally {
-      setRemovingThreadId((current) => (current === item.link.threadId ? null : current));
     }
+    setRemovingThreadId((current) => (current === item.link.threadId ? null : current));
   };
 
   const handleRequestRemoveImplementation = (item: DiscussionLinkableImplementation) => {
@@ -2103,52 +2865,85 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
 
                 {props.implementations && props.implementations.length > 0 ? (
                   <section
-                    aria-labelledby="discussion-room-implementation-heading"
+                    aria-label={gt`Implementation`}
                     data-discussion-implementation-section=""
                     className="space-y-1"
                   >
-                    <div className="flex min-h-6 items-center justify-between gap-2 px-1.5">
-                      <h3
-                        id="discussion-room-implementation-heading"
-                        className="min-w-0 truncate text-2xs font-medium text-muted-foreground select-none"
-                      >
-                        <T>Implementation</T>
-                      </h3>
-                      {props.implementations.length > 1 ? (
-                        <span className="shrink-0 text-2xs tabular-nums text-muted-foreground">
-                          {props.implementations.length}
-                        </span>
+                    <div className="flex items-center gap-0.5">
+                      <div className="min-w-0 flex-1">
+                        <CollapsibleSectionHeader
+                          variant="panel"
+                          tone="muted"
+                          expanded={implementationExpanded}
+                          onClick={() => setImplementationExpanded((expanded) => !expanded)}
+                          accessory={
+                            props.implementations.length > 1 ? (
+                              <span className="font-normal tabular-nums">
+                                {props.implementations.length}
+                              </span>
+                            ) : undefined
+                          }
+                        >
+                          <T>Implementation</T>
+                        </CollapsibleSectionHeader>
+                      </div>
+                      {shouldQueryImplementationStatuses && worktreeImplementations.length > 0 ? (
+                        <SharedTooltipTrigger
+                          render={
+                            <ThreadDetailsControl
+                              size="icon-xs"
+                              variant="ghost"
+                              part="icon"
+                              tone="muted"
+                              disabled={implementationStatusesQuery.isPending}
+                              aria-label={gt`Refresh implementation Git status`}
+                              onClick={handleRefreshImplementationStatuses}
+                            />
+                          }
+                          label={gt`Refresh implementation Git status`}
+                          side="right"
+                        >
+                          <RefreshCwIcon className="size-3" aria-hidden />
+                        </SharedTooltipTrigger>
                       ) : null}
                     </div>
-                    <ul
-                      aria-label={gt`Linked implementation threads`}
-                      className="m-0 flex list-none flex-col gap-0.5 p-0"
-                    >
-                      {(() => {
-                        const stageReviewIndex = props.steps
-                          ? indexDiscussionStageReviews(props.steps)
-                          : null;
-                        return props.implementations
-                          .toReversed()
-                          .map((item) => (
+                    {implementationExpanded
+                      ? (() => {
+                          const stageReviewIndex = props.steps
+                            ? indexDiscussionStageReviews(props.steps)
+                            : null;
+                          const renderRow = (item: DiscussionLinkableImplementation) => (
                             <DiscussionImplementationRow
                               key={item.link.threadId}
                               environmentId={props.environmentId}
+                              gitCwd={props.gitCwd}
                               item={item}
+                              providers={props.providers}
                               stageReview={
                                 stageReviewIndex?.latestByThread.get(item.link.threadId) ?? null
                               }
+                              gitStatus={
+                                implementationStatusByThreadId.get(item.link.threadId) ?? null
+                              }
+                              gitStatusFailed={implementationStatusesFailed}
+                              isActiveAutopilot={activeAutopilotThreadId === item.link.threadId}
                               isActiveImplementation={
                                 props.activeImplementationThreadId === item.link.threadId
                               }
                               isEnded={props.isEnded}
                               canUpdateDiscussion={canUpdateDiscussion}
+                              canMergeBranch={canMergeBranch}
+                              canRemoveWorktree={canRemoveWorktree}
                               removing={removingThreadId === item.link.threadId}
+                              popupSide={popupSide}
+                              menuAlign={iconPopupAlign}
                               onOpenImplementationThread={props.onOpenImplementationThread}
                               onOpenImplementationInAllThreads={
                                 props.onOpenImplementationInAllThreads
                               }
                               onReviewImplementationThread={props.onReviewImplementationThread}
+                              onRequestMergeImplementation={openMergeForImplementation}
+                              onRequestCleanupWorktree={openCleanupForImplementation}
                               onRequestRemoveImplementation={
                                 props.onUnlinkImplementationThread ||
                                 props.onDeleteImplementationThread
@@ -2157,9 +2952,53 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                               }
                               onCloseMobile={props.onCloseMobile}
                             />
-                          ));
-                      })()}
-                    </ul>
+                          );
+                          return (
+                            <div className="space-y-1.5">
+                              {activeImplementations.length > 0 ? (
+                                <ul
+                                  aria-label={gt`Linked implementation threads`}
+                                  className="m-0 flex list-none flex-col gap-0.5 p-0"
+                                >
+                                  {activeImplementations.map(renderRow)}
+                                </ul>
+                              ) : null}
+                              {completedImplementations.length > 0 ? (
+                                <div
+                                  data-discussion-implementation-completed=""
+                                  className="space-y-1 pt-0.5"
+                                >
+                                  <CollapsibleSectionHeader
+                                    variant="panel"
+                                    tone="muted"
+                                    expanded={completedImplementationsExpanded}
+                                    onClick={() =>
+                                      setCompletedImplementationsExpanded((expanded) => !expanded)
+                                    }
+                                    accessory={
+                                      <span className="font-normal tabular-nums">
+                                        {completedImplementations.length}
+                                      </span>
+                                    }
+                                  >
+                                    <T context="collapsible sidebar subsection for merged implementation branches">
+                                      Merged
+                                    </T>
+                                  </CollapsibleSectionHeader>
+                                  {completedImplementationsExpanded ? (
+                                    <ul
+                                      aria-label={gt`Merged implementation threads`}
+                                      className="m-0 flex list-none flex-col gap-0.5 p-0"
+                                    >
+                                      {completedImplementations.map(renderRow)}
+                                    </ul>
+                                  ) : null}
+                                </div>
+                              ) : null}
+                            </div>
+                          );
+                        })()
+                      : null}
                   </section>
                 ) : null}
 
@@ -2317,6 +3156,7 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                         environmentId={props.environmentId}
                         gitCwd={props.gitCwd}
                         member={member}
+                        peerInstanceIds={props.members.map((item) => item.instanceId)}
                         selection={selection}
                         provider={provider}
                         providers={props.providers}
@@ -2441,6 +3281,12 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                         props.audience !== null &&
                         props.audience.length === 1 &&
                         props.audience[0] === member.index;
+                      const account = resolveDiscussionAccountDisplay({
+                        instanceId: member.instanceId,
+                        providers: props.providers,
+                        protocolName: member.name,
+                        peerInstanceIds: props.members.map((item) => item.instanceId),
+                      });
                       const memberInfo = (
                         <>
                           <span className="relative inline-flex size-4 shrink-0 items-center justify-center opacity-55">
@@ -2461,35 +3307,64 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
                             <span className="w-full min-w-0 truncate font-medium leading-4 text-muted-foreground">
                               {member.name}
                             </span>
-                            <span className="w-full min-w-0 truncate text-2xs font-normal leading-3.5 text-muted-foreground/80">
-                              {modelLabel}
+                            <span className="flex w-full min-w-0 items-center gap-1 text-2xs font-normal leading-3.5 text-muted-foreground/80">
+                              {account.tag ? (
+                                <span
+                                  data-member-account=""
+                                  className="max-w-28 shrink-0 truncate rounded bg-muted/60 px-1 py-px text-3xs font-medium text-muted-foreground"
+                                >
+                                  {account.tag}
+                                </span>
+                              ) : null}
+                              <span className="min-w-0 truncate">{modelLabel}</span>
                             </span>
                           </span>
                         </>
+                      );
+                      const removedTooltip = (
+                        <div className="flex max-w-60 flex-col gap-0.5 text-xs">
+                          <span className="font-medium text-foreground">{member.name}</span>
+                          {account.tag ? (
+                            <span className="break-all text-foreground/80">
+                              {account.fullLabel}
+                            </span>
+                          ) : null}
+                          <span className="text-muted-foreground">{modelLabel}</span>
+                        </div>
                       );
                       return (
                         <li
                           key={`${member.index}:${member.name}`}
                           className="flex min-w-0 items-center gap-0.5 rounded-lg"
                         >
-                          {hasPrivateBranch ? (
-                            <ThreadDetailsControl
-                              part="row"
-                              multiline
-                              tone={isPrivateActive ? "primary" : "muted"}
-                              className="min-w-0 flex-1"
-                              onClick={() => {
-                                props.onViewAudience([member.index]);
-                                props.onCloseMobile?.();
-                              }}
-                            >
-                              {memberInfo}
-                            </ThreadDetailsControl>
-                          ) : (
-                            <div className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-xs">
-                              {memberInfo}
-                            </div>
-                          )}
+                          <Tooltip>
+                            <TooltipTrigger
+                              delay={200}
+                              render={
+                                hasPrivateBranch ? (
+                                  <ThreadDetailsControl
+                                    part="row"
+                                    multiline
+                                    tone={isPrivateActive ? "primary" : "muted"}
+                                    className="min-w-0 flex-1"
+                                    onClick={() => {
+                                      props.onViewAudience([member.index]);
+                                      props.onCloseMobile?.();
+                                    }}
+                                  >
+                                    {memberInfo}
+                                  </ThreadDetailsControl>
+                                ) : (
+                                  <div className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-xs">
+                                    {memberInfo}
+                                  </div>
+                                )
+                              }
+                            />
+                            <TooltipPopup side="right" sideOffset={8}>
+                              {removedTooltip}
+                            </TooltipPopup>
+                          </Tooltip>
                           <div className="flex shrink-0 items-center gap-0.5 pe-1">
                             {hasPrivateBranch ? (
                               <SharedTooltipTrigger
@@ -2709,6 +3584,22 @@ export function DiscussionRoomSidebar(props: DiscussionRoomSidebarProps) {
           }}
           onUnlink={() => void runRemoveImplementation(activePendingRemoveItem, "unlink")}
           onDelete={() => void runRemoveImplementation(activePendingRemoveItem, "delete")}
+        />
+      ) : null}
+      {mergeTarget !== null ? (
+        <DiscussionImplementationMergeDialog
+          environmentId={props.environmentId}
+          target={mergeTarget}
+          onMerged={() => implementationStatusesQuery.refresh()}
+          onClose={() => setMergeTarget(null)}
+        />
+      ) : null}
+      {cleanupTarget !== null ? (
+        <DiscussionWorktreeCleanupDialog
+          environmentId={props.environmentId}
+          target={cleanupTarget}
+          onCleanedUp={() => implementationStatusesQuery.refresh()}
+          onClose={() => setCleanupTarget(null)}
         />
       ) : null}
     </TooltipProvider>

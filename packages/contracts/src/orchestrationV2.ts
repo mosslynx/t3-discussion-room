@@ -3767,6 +3767,8 @@ export const OrchestrationV2Command = Schema.Union([
     ),
     /** Reject unless no message or run has landed on this thread. */
     expectedEmpty: Schema.optional(Schema.Boolean),
+    /** Reject atomically before mutating state or detaching sessions if the thread has active work. */
+    requireIdle: Schema.optional(Schema.Boolean),
     limitRecovery: Schema.optional(Schema.NullOr(OrchestrationV2LimitRecoveryUpdate)),
     /** Link (object) or unlink (null) a pull request; absent leaves it unchanged. */
     linkedPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
@@ -3916,6 +3918,7 @@ export const OrchestrationV2Command = Schema.Union([
     usageLimitRecoveryRequestId: Schema.optional(CommandId),
     deliveryIntent: Schema.optional(Schema.Literals(["auto", "steer", "restart"])),
     explicitQueue: Schema.optional(Schema.Literal(true)),
+    expectedWorktreePath: Schema.optional(Schema.NullOr(Schema.String)),
     requireIdleAfterRun: Schema.optional(
       Schema.Struct({
         afterRunId: RunId,

@@ -43,6 +43,7 @@ import {
   terminalContextReference,
 } from "~/lib/composerContextRecords";
 import { assetEnvironment } from "~/state/assets";
+import { readThreadShell } from "~/state/entities";
 import { copiedComposerAttachmentFile } from "~/lib/copiedComposerAttachments";
 import {
   countQuestionAttachments,
@@ -104,6 +105,10 @@ export function useComposerContextImport(input: {
   readonly environmentId: EnvironmentId;
   readonly linkedEnvironments: ReadonlyMap<EnvironmentId, string>;
   readonly allowThreadContexts?: boolean | undefined;
+  readonly allowConversationReferences?: boolean | undefined;
+  readonly allowEnvironmentContexts?: boolean | undefined;
+  readonly restrictConversationReferencesToLocalEnvironment?: boolean | undefined;
+  readonly excludeDiscussionRunId?: string | null | undefined;
   readonly activeThread: ChatComposerProps["activeThread"];
   readonly activeThreadId: ChatComposerProps["activeThreadId"];
   readonly composerDraftTarget: ChatComposerProps["composerDraftTarget"];
@@ -128,6 +133,10 @@ export function useComposerContextImport(input: {
     environmentId,
     linkedEnvironments,
     allowThreadContexts = true,
+    allowConversationReferences = allowThreadContexts,
+    allowEnvironmentContexts = allowThreadContexts,
+    restrictConversationReferencesToLocalEnvironment = false,
+    excludeDiscussionRunId = null,
     activeThread,
     activeThreadId,
     composerDraftTarget,
@@ -503,15 +512,22 @@ export function useComposerContextImport(input: {
           break;
         }
         case "thread": {
-          // Discussions disable MCP tools on member threads, so pasted links stay plain text.
-          if (!allowThreadContexts) break;
-          // The agent reads threads on its own server and the machines it links to; a pasted
-          // thread from any other machine is dropped.
-          if (
+          if (!allowConversationReferences) break;
+          if (restrictConversationReferencesToLocalEnvironment) {
+            if (record.environmentId !== environmentId) break;
+            const shell = readThreadShell({
+              environmentId: record.environmentId,
+              threadId: record.threadId,
+            });
+            if (shell !== null && (shell.deletedAt !== null || shell.workflowRun?.discussion)) {
+              break;
+            }
+          } else if (
             record.environmentId !== environmentId &&
             !linkedEnvironments.has(record.environmentId)
-          )
+          ) {
             break;
+          }
           // Threads reuse their destination record by identity, reminting only on an ID collision.
           const threads = getComposerDraft(threadDraftTarget)?.threadContexts ?? [];
           const attached = threads.find(
@@ -530,13 +546,16 @@ export function useComposerContextImport(input: {
           break;
         }
         case "discussion": {
-          // Discussions disable MCP tools on member threads, so pasted links stay plain text.
-          if (!allowThreadContexts) break;
-          if (
+          if (!allowConversationReferences) break;
+          if (restrictConversationReferencesToLocalEnvironment) {
+            if (record.environmentId !== environmentId) break;
+            if (excludeDiscussionRunId !== null && record.runId === excludeDiscussionRunId) break;
+          } else if (
             record.environmentId !== environmentId &&
             !linkedEnvironments.has(record.environmentId)
-          )
+          ) {
             break;
+          }
           const discussions = getComposerDraft(threadDraftTarget)?.discussionContexts ?? [];
           const attached = discussions.find(
             (discussion) =>
@@ -557,7 +576,7 @@ export function useComposerContextImport(input: {
         case "environment": {
           // A machine means the same machine from any thread, so a pasted one is kept,
           // but not in discussions or answers to an agent's question, which carry no machines.
-          if (!allowThreadContexts || questionAttachmentTarget !== null) break;
+          if (!allowEnvironmentContexts || questionAttachmentTarget !== null) break;
           addComposerDraftEnvironmentContexts(composerDraftTarget, [record], {
             appendReference: false,
           });

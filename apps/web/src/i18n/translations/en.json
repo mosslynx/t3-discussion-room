@@ -8,6 +8,8 @@
   "80b5e637e4e2b99b": "Comments must be anchored to a line within the diff.",
   "ee478f4526b4ca8f": "Thread",
   "e059497cb4d3306a": ["Thread on ", ["machine"]],
+  "f3ede0dcb3c55710": "Discussion",
+  "ca45d57b2ac7df62": ["Discussion on ", ["machine"]],
   "921d084f1108785b": "Machine",
   "d168aa43f84324d6": "Check project and base branch",
   "246f4ced8ab2303e": "Fetch base branch",
@@ -9420,7 +9422,15 @@
   "b764659e41b91f22": "Unable to read the dropped thread",
   "7caa0727e1cf8198": "This thread exceeds the attachment size limit. Try a shorter thread.",
   "c19f375703739cc3": "Check that its environment is connected and up to date, then try again.",
+  "335651935fb8d908": "Only discussions on this machine or a linked machine can be added to a thread.",
   "880f88aeff828c3d": "Unable to add thread",
+  "dd74f067aa9e5f6f": "Only threads and discussions on this machine can be referenced in a discussion.",
+  "a9641ce4f997edba": "Discussion member threads cannot be referenced directly.",
+  "91247473411dcbf1": "Reference limit reached",
+  "9e13610625381872": "Attach at most 5 referenced threads or discussions per message.",
+  "ba3fb119bb7b2007": "Unable to add discussion",
+  "f5dc22d23a0ab668": "Already in context",
+  "b826256e009fb69d": "This discussion is already in context.",
   "e2255e49d1938b75": "This server does not support file attachments.",
   "986d460ef539bde2": "Expand composer",
   "8c0b1d41a7ce30df": "Enable a provider in Settings",
@@ -10346,6 +10356,7 @@
   "ded43a280aed9f20": "Open thread",
   "98dd70ee67990861": "Edit rule",
   "458ab15fd7fa1a2d": "Pause",
+  "f06f85958c993498": "Confirm & resume",
   "85f0584059bc66c8": "Resume",
   "dfe4b1bbc1cf57d8": "Emergency stop",
   "590feb09c4180665": "Stop",
@@ -12425,6 +12436,7 @@
   "b0e67819483ba238": "Failed to copy mention",
   "95acc5776c80a51d": "Open a chat for this project and try again.",
   "da538f16f19de0d3": "Loading…",
+  "349c4cca5c58656e": "Load more branches",
   "4a60f865b23293c1": ["Search ", ["projectName"], " files"],
   "2a318dcf1e4415f9": [["error"], " Click to retry."],
   "2610f6db57c5e312": [["projectName"], " files"],
@@ -15306,6 +15318,68 @@
   "37819cf9b549b56b": "Resolved",
   "068936885f990c0e": "Review dismissed",
   "dc828161fb5bae3d": "No activity yet.",
+  "75581eabeaf0ff2d": "This connection does not have permission to remove Git worktrees.",
+  "cffdde938b2ca7b5": "Another thread or project checkout is using this worktree folder.",
+  "b1bfa2944e0b7ab6": "Could not verify whether another thread is using this worktree.",
+  "654bb1db03b2d2d1": "Could not remove worktree.",
+  "6de5c6209ed9171a": "Worktree removed",
+  "251a0a34bb5cb9fb": ["Removed ", ["folder"], ". Local branch ", ["branch"], " was kept."],
+  "1571fd1ddd9eeb9c": ["Removed ", ["folder"], ". The local branch was kept."],
+  "b1332e35db7b40af": "Removing worktree…",
+  "0b3f4d8b1d156503": "Remove worktree",
+  "18abe79c0e5ea82f": "This worktree folder is already absent or unavailable.",
+  "36e0d33ba672944f": "This implementation thread is currently active. Wait for it to finish before cleaning up its worktree.",
+  "c244dda4fdb96e75": "A Git merge is currently in progress. Resolve or abort it before cleaning up the worktree.",
+  "b7638b750662cdd4": "This worktree has uncommitted changes. Commit, stash, or discard them before cleaning up.",
+  "b9434403eeea8232": "This worktree is on a detached HEAD commit that is not part of any local branch. Create a branch first so its commits are not orphaned when the worktree is removed.",
+  "c239309a3748f5ab": "Could not verify whether this worktree is clean. Refresh status before cleaning up.",
+  "5a4c2cb67559436e": "Clean up worktree",
+  "2a98bb34922faf02": [
+    "This worktree for ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " cannot be removed yet because its detached HEAD commit is not saved on any local branch."
+  ],
+  "f14afc03dc2b1f30": [
+    "Remove the worktree checkout for ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " while keeping the local Git branch intact."
+  ],
+  "fb2f44e8e5439c93": "Refresh",
+  "9787c1e31b64d856": [
+    "Local branch kept:",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "d0c997a80d0a4a23": "Checking worktree status and occupancy…",
+  "e4496e80ad348152": "Commits on this branch are not verified as included in the target branch yet. Removing only the worktree keeps the local branch and its commits intact.",
+  "29ed3ed965ea1aab": [
+    "This removes only the worktree folder from disk. The local branch",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    " ",
+    "and thread history are not deleted."
+  ],
+  "16cafe29dbce5e49": "This removes only the worktree folder from disk. Your local Git branch and thread history are not deleted.",
   "1b6b154e03250c1c": "The linked item is not in the loaded activity.",
   "af31ac2ec89b2b15": "The title could not be saved",
   "c91dc386a8716928": "The host refused the new title.",
@@ -21149,6 +21223,55 @@
   "0808c6b8c472116f": "Auto-review",
   "94113b24658324b2": "Reviewing…",
   "0b22cb15740a2a75": "Review ready",
+  "527a7032fcdd54d9": "Merge conflict in progress in the target checkout.",
+  "92076d163d7dae5f": ["Verified by Git ancestry: this commit is included in ", ["target"], "."],
+  "7964483d7a512637": "Verified by Git ancestry: this commit is included in the target branch.",
+  "055f0a9250d028db": ["In ", ["target"]],
+  "f58c95f180ebece0": "Merged",
+  "c6658c6bcd8bdbbf": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          ["count"],
+          " commit ahead of ",
+          ["target"],
+          " by Git ancestry. Does not detect squash or cherry-pick merges."
+        ],
+        "other": [
+          ["count"],
+          " commits ahead of ",
+          ["target"],
+          " by Git ancestry. Does not detect squash or cherry-pick merges."
+        ]
+      }
+    ]
+  ],
+  "4027c6d8baade379": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          ["count"],
+          " commit ahead by Git ancestry. Does not detect squash or cherry-pick merges."
+        ],
+        "other": [
+          ["count"],
+          " commits ahead by Git ancestry. Does not detect squash or cherry-pick merges."
+        ]
+      }
+    ]
+  ],
+  "6e467ea5178eb130": ["+", ["count"], " ahead"],
+  "05810b278c195dce": "This worktree has uncommitted changes.",
+  "0498db9b85428f88": "Could not verify Git status against the target branch.",
+  "a57d821895ec02ba": ["Git actions for ", ["label"]],
+  "7980f7c98022ba55": "Resolve or abort merge…",
+  "6811a36c015a99fa": ["Merge into ", ["target"], "…"],
+  "80452105da33a74d": "Merge branch…",
+  "d420a3aec6ff6867": ["Add ", ["label"], " to chat"],
   "0d3e6dcf9adcff76": ["Open ", ["label"], " in all threads"],
   "2fbeff7722c1fa43": "Open in all threads",
   "d659486fcc3a2f0b": [
@@ -21652,7 +21775,10 @@
   "c3fd7899505ddf1b": "Main room",
   "236aa5114c46229c": "Click + to start a private or group chat",
   "5d1a5b5b5dd1fa27": "Implementation",
+  "8b0867894aa11cb4": "Merged",
   "364883750b4887b9": "Review",
+  "156e211925e576eb": "Read-only connection",
+  "3be18295ad8b7299": "Clean up worktree…",
   "381504467600d58c": "Timeline",
   "5affb17cee84a9d4": "Collapse all",
   "a0330feaeb33fc9a": "Expand all",
@@ -23840,6 +23966,7 @@
   "01605bd50b9f42f8": "Could not restore member",
   "7e26ec7df171cc52": "Choose speakers within the audience.",
   "6fa50f0ff8b9be39": "Share selected text instead of linking another thread.",
+  "05f6c9679bb65480": "Remove an attachment before referencing another thread or discussion.",
   "12ddd7225f98af94": "Open the member thread to run this command.",
   "0c48ba8af6ec42ff": "Finish without sharing",
   "4edb542f7a9a946d": "Everyone",
@@ -23883,6 +24010,116 @@
   "c3b8868d5440b2df": "Select messages",
   "4035d39a0be72138": "Whole conversation",
   "92635e569c6f3839": "Add to draft",
+  "ce61893e3b036d0f": "Current workspace HEAD",
+  "dfc94cdb98d29f20": [["branch"], " (current)"],
+  "8c862ba72559e1df": "Start branch",
+  "bc9aad59df10daee": "Search local branches",
+  "19133b6661806dcf": "Search local branches…",
+  "0a369f8c83a65ace": [
+    [
+      "total",
+      "plural",
+      {
+        "one": ["Showing ", ["shown"], " of ", ["total"], " branch"],
+        "other": ["Showing ", ["shown"], " of ", ["total"], " branches"]
+      }
+    ]
+  ],
+  "efa162727f794125": "Start branch",
+  "d307ab5c1f696141": "Current workspace HEAD",
+  "ef6d379c8ed56d9a": "No matching local branches.",
+  "5f0257d528c6e8c4": "Checking Git start point…",
+  "266872ac86f1b61e": "Could not verify the Git start point for this workspace.",
+  "8abc882577f5aef8": [
+    "New worktree starts from",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "0e83c4418461f960": [
+    "New worktree starts from",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    " ",
+    "(detached HEAD)"
+  ],
+  "ded49b3480699785": [
+    "New worktree starts from discussion baseline",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "d5e7ac3b6fcfd965": [
+    "Delivery comparison target:",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    " ",
+    "(",
+    {
+      "t": "span",
+      "i": 3,
+      "c": {
+        "i": 4,
+        "v": "v"
+      }
+    },
+    "). The new worktree starts from the commit above."
+  ],
+  "e5d87f06d3b1b0f9": [
+    "Delivery comparison target:",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    ". The new worktree starts from the commit above."
+  ],
+  "0b1c5ebfd9082f47": [
+    "Delivery comparison baseline:",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    ". The new worktree starts from the commit above."
+  ],
+  "66af110f6cb06bca": "Uncommitted changes stay in your current workspace and are not moved; the new worktree branches from this commit.",
+  "d60f5b9ab5dcb052": "Could not check for uncommitted changes; any uncommitted changes stay in your current workspace and are not moved.",
+  "18daeff4447ed508": "Uncommitted changes stay in your current workspace and are not moved to the new worktree.",
   "61fe3c858b583af6": "Public",
   "f20d4fa397b35bef": ["Collapse round ", ["number"]],
   "b231893b96e31e41": ["Expand round ", ["number"]],
@@ -23896,6 +24133,31 @@
   "b355615798399629": "Re-review snapshot",
   "53219dc15e8ba803": "On-demand history",
   "6dcf64cdcf049fb9": "Sent core context with visible catch-up history attached as discussion-history.md.",
+  "2a08bca29468d4e0": "Account",
+  "f9cc0e2cde44bdf3": "Model",
+  "867511281a0aa170": "Model options",
+  "9fa77c7eb8f67d9e": "Permissions",
+  "c21e36b1e3a9d7b6": "Interaction mode",
+  "b17ceaf8a10f8503": "Plan",
+  "82a659b9caac96d4": "Default",
+  "5993aa841eb9ff0c": "Default",
+  "9841b0d9f80d2268": [["option"], " off"],
+  "d3e40cadd0dcc122": "Autopilot cannot resume while this discussion is ended, paused, or archived.",
+  "e5fe80fd35459b91": "Only a paused Autopilot can be resumed.",
+  "67c634fefe736431": "This Autopilot was emergency-stopped and cannot be resumed. Start a new run instead.",
+  "3bd49aa741ce4eee": "Autopilot authorization is no longer available. Start a new run to continue.",
+  "b2b5920d77236656": "The implementation thread was unlinked from this discussion. Start a new run instead.",
+  "3cdb477b90c5b79d": "The implementation thread can no longer be found. Start a new run instead.",
+  "0e99272986fae330": "The implementation thread was archived or deleted. Restore it or start a new run instead.",
+  "d8ea7639854867f5": "The implementation thread was marked as settled. Reopen it or start a new run instead.",
+  "56e701d676cbbb62": "The implementation thread belongs to a different project. Start a new run instead.",
+  "58935de12afa9955": "The implementation thread has no run history yet. Wait for its first run or start a new run.",
+  "b0d2e3d7e9e4fe59": "The implementation worktree could not be verified in Git. Restore it or start a new run.",
+  "2c949c7947c66cc5": "The implementation thread switched between worktree and shared workspace. Restore the original workspace or start a new run.",
+  "83c16eb9dffcb0bb": "The implementation thread moved to a different worktree path. Restore the original worktree or start a new run.",
+  "09901612bc18bef0": "Administrator runtime mode limits do not permit this execution mode.",
+  "bf42077b67af0952": "Another active Autopilot is currently using the shared project workspace. Wait for it to finish or start a new run in a worktree.",
+  "1c177e4f2f09d154": "Autopilot cannot be resumed. Start a new run instead.",
   "8e573c2ebb55b9f4": "Implementation failed before submitting a stage report. Resume to continue or review the changes manually.",
   "b147219b46c54a7b": "Implementation was interrupted before submitting a stage report. Resume to continue or review the changes manually.",
   "2dfe54e259ef9a25": "Implementation was cancelled before submitting a stage report. Resume to continue or review the changes manually.",
@@ -23934,6 +24196,9 @@
   "f453c5c09e5cfa24": "Waiting",
   "e9fba13156b12e19": "Autopilot is paused. Resume to continue or stop to end this run.",
   "9017992e3aed6fde": "Autopilot · Paused",
+  "6da544fa44ec6364": "Cannot resume",
+  "719b194fc27e49d3": "Implementation thread settings changed. Confirm the updated settings below to continue this Autopilot run.",
+  "f18c2b4e199a0a87": "Settings changed",
   "1252b5afb39bae93": "Rule matched",
   "111799a1a048b6ab": "Paused",
   "71a476e54b5eb7d4": "Autopilot · Delivered",
@@ -24110,7 +24375,9 @@
   "4b6fcafd351f47a2": ["Members (", ["count"], ")"],
   "34a24d32220115ac": "Members",
   "fa625677c60894e1": "Discussion channels",
+  "4ee48d74bd048e53": "Refresh implementation Git status",
   "384741942eefbb1d": "Linked implementation threads",
+  "ca8ab4a30369e48e": "Merged implementation threads",
   "d99831fc659c1b81": "Implementing…",
   "5ee2df7385dad175": "Collapse all discussions",
   "b55ce68c92447697": "Expand all discussions",
@@ -24123,6 +24390,10 @@
     " or only remove it from this discussion?"
   ],
   "0946ce07515c5007": ["Remove ", ["label"], " from this discussion's implementation list?"],
+  "9b054a0d9c3116c8": "Autopilot",
+  "cbbee7d103f37bd4": "Conflict",
+  "48edc94166b3b469": "Uncommitted",
+  "1b7494da22e37c28": "Status unavailable",
   "d66e1eb8eddaf178": ["Members · ", ["count"], " replying"],
   "7cbb077c92b90863": "Members",
   "4533e5bb0ee480d2": "Discussion members",
@@ -24144,15 +24415,144 @@
   "24d5399708e9867d": "Remove from list",
   "190f901b8540f02f": "Delete thread",
   "aadef200ee4bf417": "Matches in other views:",
+  "45ebddbb67831a45": "Could not merge branch.",
+  "2d27333c2892f24e": [["source"], " is already included in ", ["target"], "."],
+  "aeea1d0189437214": ["Fast-forwarded ", ["target"], " to ", ["source"], "."],
+  "60e889ffd080360f": ["Merged ", ["source"], " into ", ["target"], " locally."],
+  "b2fab2cdbd47bdf7": ["Merged into ", ["target"]],
+  "f83be8122642e84c": "Could not abort merge.",
+  "645317b8a5b13314": "Merge aborted",
+  "a3218366c7190d75": ["Restored ", ["path"], " to its pre-merge state."],
+  "e43907d37b3e92b0": "Unknown branch",
+  "a43da805ecc6be2d": "Unknown target",
+  "d66935506a5db588": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " commit ahead of ", ["target"], " by Git ancestry."],
+        "other": [["count"], " commits ahead of ", ["target"], " by Git ancestry."]
+      }
+    ]
+  ],
+  "00bd336704a8680c": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " conflicted file"],
+        "other": [["count"], " conflicted files"]
+      }
+    ]
+  ],
+  "21f50ae884f99efd": ["Showing ", ["shown"], " of ", ["total"], " conflicted files."],
+  "caa9dd8cef64c920": [
+    "Showing the first ",
+    ["shown"],
+    " conflicted files; additional conflicted files could not be listed."
+  ],
+  "5839c5d598c8ac16": "Aborting merge…",
+  "465d005d7eee430d": "Confirm abort merge",
+  "6918728f87efdcf5": "Merging…",
+  "35c4dd05de46ba05": ["Merge into ", ["target"]],
+  "18bd73747fce5ed3": "Confirm merge",
+  "6b98172b10e28ab9": "The implementation branch moved to a newer commit since you opened this dialog. Review the updated commits and confirm again.",
+  "8a21992d9cfa5f91": "The target branch moved to a newer commit since you opened this dialog. Review the updated commits and confirm again.",
+  "c4885a42cd07cceb": "The implementation worktree has uncommitted changes. Commit or stash them before merging.",
+  "ff7e0fe5a0a774cb": "The target checkout has uncommitted changes. Commit or stash them before merging.",
+  "c61727026b36ed55": "The target branch is no longer checked out in the target workspace.",
+  "c67792327ad94e80": "The target branch is checked out in another worktree. Switch or merge from that checkout instead.",
+  "7804378e2f180171": "A Git operation is already in progress in the target checkout.",
+  "bef1aa254109c156": "Another Git operation is running on this checkout. Wait for it to finish and try again.",
+  "f1da339522aabcd7": "This merge conflict was started by a different operation and cannot be aborted from here.",
+  "e92a24300617f091": "There is no merge in progress to abort.",
+  "88412f2582f04ed4": "The implementation branch and target branch are the same branch.",
+  "7a35c2d9b4cb9be4": "The implementation worktree does not belong to the same Git repository as the target checkout.",
+  "71c77f3b34a1152e": "This workspace is not authorized for local Git merges.",
+  "8819a319b7632281": "The target path is not a Git repository.",
+  "3d765da1b93dbfa4": "The implementation branch could not be found in this repository.",
+  "6eff4d7794a7a739": "The target branch could not be found in this repository.",
+  "6fbb0910a92708f0": "Could not resolve the implementation branch or its latest commit.",
+  "f80494142fb3ea97": "Could not resolve the target branch checkout in this repository.",
+  "d103f67216b5187d": "The target branch is not currently checked out in the target workspace.",
+  "fb92b663aff82915": "A Git merge or other repository operation is already in progress in the target checkout.",
+  "5fad15e80dff247f": "Git status could not be verified. Refresh status before merging.",
+  "3c957710bf98f5d5": "Merge stopped with conflicts",
+  "73494d816f8fe548": "Merge implementation branch",
+  "bc024d86afb88ba5": "The merge conflict is preserved in the target checkout so you can resolve it manually or abort the merge.",
+  "6d33e8283edaacf8": [
+    "Review the local source and target commits for ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " ",
+    "before merging."
+  ],
+  "483a9dcf4a0bb9be": [
+    "Target checkout:",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "0edfa1649de3bb34": "Refresh",
+  "8acb56d2e2f28ae6": "Checking local branch status…",
+  "9fa44cc9bb150c90": "Conflict state preserved in target checkout",
+  "e2a95d4d082d445c": [
+    "Open",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    " ",
+    "to resolve conflicts manually, or abort the merge below to restore the target checkout."
+  ],
+  "5ce01a512271904c": "Conflicted files",
+  "c11b791884f5f0da": "Some conflicted paths could not be listed automatically. Check git status in the target checkout to inspect all conflicts.",
+  "58b2274dde3d4b71": "This merge was not started from this action. Resolve or abort it directly in the target checkout.",
+  "6ef9b3e1bb2eed06": "This connection does not have permission to abort Git merges.",
+  "7bfcb1723704d604": "Abort this merge and discard conflict resolution progress in the target checkout?",
+  "140092367a7f0504": "Keep conflict",
+  "3ed47fbb6ff5e2fb": [
+    "Verified by Git ancestry: this commit is already included in",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    "."
+  ],
+  "3029f19d7034123f": "This connection does not have permission to merge local Git branches.",
+  "288174d9bdda04cb": "Local merge only. Nothing will be pushed to a remote, and neither the local branch nor its worktree will be deleted.",
+  "712ee9a373eee0dd": "Close (resolve manually)",
+  "6af3c04672ac11fb": "Abort merge",
   "65d92859af29b781": "Implement the agreed approach from the discussion.",
   "7af9f16742a88967": "Apply the latest revisions from the discussion.",
   "5bc4df24f3e46e1a": "Enter implementation instructions before dispatching.",
   "3b54075cc5c2a734": "The selected implementation thread is no longer active.",
   "300a517ce30a7907": "Enter follow-up instructions before sending.",
   "8f46de5de62fc5a8": "Choose an available model to implement with.",
+  "0b47e90f52d71751": "Checking the Git start point. Wait a moment and try again.",
+  "338259d6ec1b8349": "Could not verify the Git start point. Refresh the preview or switch to Current workspace.",
   "3493f8d7f1ba11f6": "This project workspace is not available for creating a worktree.",
   "4b155ec368397cd9": "Implementation",
   "5695b5118fea3184": "Other model…",
+  "cf0e2a41cc9d7222": ["Compare: ", ["target"]],
   "8c685a97caaca527": "Queue revisions",
   "5fe013c520daa19e": "Send revisions",
   "1196d28e95669af7": "Start implementation",
@@ -24167,6 +24567,7 @@
   "9888dd2741a03e2c": "Discussion follow-ups",
   "031d07b90f5bd2c9": [["count"], " rounds"],
   "1514525565752a07": "Optional: leave blank to run autonomously to completion",
+  "64389e2e3a24cb76": "Save, confirm & resume",
   "b4bcc1eeec448662": "Save & resume",
   "49565e102b8eb176": "Update rule",
   "ae366c03031024fe": "Start Autopilot",
@@ -24258,6 +24659,7 @@
   "f561b65c0a07d61e": "Single pass",
   "15981ae6ef5ed1e5": "Pause and ask me when…",
   "790a2d46570f6d11": "Leave blank to run all the way through planning, implementation, review, and final audit.",
+  "8f2f39c323bf164e": "Implementation thread settings changed:",
   "cce309ec4b310808": "Update rule",
   "a780192787ba0339": "Turn off",
   "e16f2229ab0d5497": "Save Autopilot",
@@ -24481,6 +24883,7 @@
       }
     ]
   ],
+  "c7fb337d2974f1c6": "Merge…",
   "72ee914c9f4daed0": "Multi-agent discussion",
   "58b8167017271424": "Edit Autopilot rule…",
   "65b09bf61448db6f": "Discussion Autopilot…",

@@ -710,6 +710,26 @@ export const make = Effect.fn("WorkflowRuntime.make")(function* <E, R>(
         return yield* (yield* current).startDiscussionImplementation(input, callerAuth);
       },
     ),
+    previewDiscussionImplementationStart: Effect.fn(
+      "Workflows.previewDiscussionImplementationStart",
+    )(function* (input) {
+      return yield* (yield* current).previewDiscussionImplementationStart(input);
+    }),
+    preflightDiscussionAutopilotResume: Effect.fn("Workflows.preflightDiscussionAutopilotResume")(
+      function* (input, callerAuth) {
+        return yield* (yield* current).preflightDiscussionAutopilotResume(input, callerAuth);
+      },
+    ),
+    getThreadWorktreeCleanupBlocker: Effect.fn("Workflows.getThreadWorktreeCleanupBlocker")(
+      function* (threadId) {
+        return yield* (yield* current).getThreadWorktreeCleanupBlocker(threadId);
+      },
+    ),
+    markImplementationWorktreeCleanedUp: Effect.fn("Workflows.markImplementationWorktreeCleanedUp")(
+      function* (threadId) {
+        return yield* (yield* current).markImplementationWorktreeCleanedUp(threadId);
+      },
+    ),
     answer: Effect.fn("Workflows.answer")(function* (...input) {
       return yield* (yield* current).answer(...input);
     }),
@@ -989,6 +1009,26 @@ export const gate = Effect.fn("WorkflowRuntime.gate")(function* <E, R>(
     startDiscussionImplementation: Effect.fn("Workflows.startDiscussionImplementation")(
       function* (input, callerAuth) {
         return yield* (yield* current).startDiscussionImplementation(input, callerAuth);
+      },
+    ),
+    previewDiscussionImplementationStart: Effect.fn(
+      "Workflows.previewDiscussionImplementationStart",
+    )(function* (input) {
+      return yield* (yield* current).previewDiscussionImplementationStart(input);
+    }),
+    preflightDiscussionAutopilotResume: Effect.fn("Workflows.preflightDiscussionAutopilotResume")(
+      function* (input, callerAuth) {
+        return yield* (yield* current).preflightDiscussionAutopilotResume(input, callerAuth);
+      },
+    ),
+    getThreadWorktreeCleanupBlocker: Effect.fn("Workflows.getThreadWorktreeCleanupBlocker")(
+      function* (threadId) {
+        return yield* (yield* current).getThreadWorktreeCleanupBlocker(threadId);
+      },
+    ),
+    markImplementationWorktreeCleanedUp: Effect.fn("Workflows.markImplementationWorktreeCleanedUp")(
+      function* (threadId) {
+        return yield* (yield* current).markImplementationWorktreeCleanedUp(threadId);
       },
     ),
     answer: Effect.fn("Workflows.answer")(function* (...input) {

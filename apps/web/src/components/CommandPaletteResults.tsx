@@ -1,4 +1,4 @@
-import { startPaletteThreadDrag } from "./CommandPalette.drag";
+import { startPaletteDiscussionDrag, startPaletteThreadDrag } from "./CommandPalette.drag";
 import { useLegendListRef } from "~/hooks/useLegendListRef";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { type ResolvedKeybindingsConfig } from "@t3tools/contracts";
@@ -315,6 +315,13 @@ const CommandPaletteResultRow = memo(function CommandPaletteResultRow(props: {
             props.item.threadRef,
             props.item.searchTitle ??
               (typeof props.item.title === "string" ? props.item.title : "Thread"),
+          );
+        } else if (props.item.discussionRef) {
+          startPaletteDiscussionDrag(
+            event.nativeEvent,
+            props.item.discussionRef,
+            props.item.searchTitle ??
+              (typeof props.item.title === "string" ? props.item.title : "Discussion"),
           );
         }
       }}

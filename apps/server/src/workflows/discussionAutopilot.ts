@@ -154,7 +154,7 @@ export type AutopilotFinalDeliveryRejectionCode =
 export interface AutopilotFinalDeliveryAcceptanceInput {
   readonly autopilot: Pick<
     DiscussionAutopilotRecord,
-    "autopilotId" | "status" | "activeReviewId" | "initialBaseRef"
+    "autopilotId" | "status" | "activeReviewId" | "initialBaseRef" | "deliveryCompareBase"
   >;
   readonly review: Pick<
     DiscussionStageReviewRecord,
@@ -341,14 +341,15 @@ export function evaluateAutopilotFinalDeliveryAcceptance(
         "Final audit is missing a frozen code snapshot; re-freeze and re-audit before delivery.",
     };
   }
-  const initialBaseRef = autopilot.initialBaseRef?.trim() || null;
-  if (!isGitCommitOid(initialBaseRef)) {
+  const expectedCompareBase =
+    autopilot.deliveryCompareBase?.trim() || autopilot.initialBaseRef?.trim() || null;
+  if (!isGitCommitOid(expectedCompareBase)) {
     return {
       accepted: false,
       action: "pause",
       code: "missing_initial_base_oid",
       reason:
-        "Autopilot is missing a verified initial Git commit OID baseline; pause and verify the baseline before delivery.",
+        "Autopilot is missing a verified delivery comparison Git commit OID baseline; pause and verify the baseline before delivery.",
     };
   }
   const compareBase =
@@ -356,13 +357,13 @@ export function evaluateAutopilotFinalDeliveryAcceptance(
       ? input.actualCompareBase
       : review.preparedCompareBase
     )?.trim() || null;
-  if (compareBase === null || compareBase.toLowerCase() !== initialBaseRef.toLowerCase()) {
+  if (compareBase === null || compareBase.toLowerCase() !== expectedCompareBase.toLowerCase()) {
     return {
       accepted: false,
       action: "re_audit",
       code: "compare_base_mismatch",
       reason:
-        "Final audit diff baseline did not match the autopilot initial baseline; re-audit against the full initial baseline before delivery.",
+        "Final audit diff baseline did not match the autopilot delivery comparison baseline; re-audit against the full delivery baseline before delivery.",
     };
   }
   if (review.verdict?.decision !== "pass") {
@@ -704,12 +705,15 @@ export function decideAutopilot(
 
   if (observation.isFinalAudit) {
     const initialBaseRef = record.initialBaseRef?.trim() || undefined;
+    const deliveryCompareBase = record.deliveryCompareBase?.trim() || undefined;
+    const expectedCompareBase = deliveryCompareBase ?? initialBaseRef;
     const acceptance = evaluateAutopilotFinalDeliveryAcceptance({
       autopilot: {
         autopilotId: record.autopilotId,
         status: record.status,
         ...(record.activeReviewId === undefined ? {} : { activeReviewId: record.activeReviewId }),
         ...(initialBaseRef === undefined ? {} : { initialBaseRef }),
+        ...(deliveryCompareBase === undefined ? {} : { deliveryCompareBase }),
       },
       review: {
         reviewId: observation.reviewId ?? record.activeReviewId ?? "final-audit",
@@ -724,7 +728,7 @@ export function decideAutopilot(
         snapshotOid: observation.snapshotOid === undefined ? "snapshot" : observation.snapshotOid,
         preparedCompareBase:
           observation.actualCompareBase === undefined
-            ? (initialBaseRef ?? null)
+            ? (expectedCompareBase ?? null)
             : observation.actualCompareBase,
         ...(observation.report === undefined ? {} : { report: observation.report }),
         verdict,

@@ -39,7 +39,7 @@ import {
   useClaimDiscussionSidebarSlot,
   useDiscussionSidebarSlot,
 } from "../sidebar/discussionSidebarSlot";
-import { useSidebarMobile } from "../ui/sidebar";
+import { useSidebarMobile, useSidebarVisibility } from "../ui/sidebar";
 import { toastManager } from "../ui/toast";
 import {
   collectDiscussionPublicTurns,
@@ -104,6 +104,7 @@ export function DiscussionRoomSidebarHost(props: DiscussionRoomSidebarHostProps)
   const settings = useEnvironmentSettings(environmentId);
   const discussionSidebarSlot = useDiscussionSidebarSlot();
   const { isMobile, setOpenMobile } = useSidebarMobile();
+  const sidebarVisible = useSidebarVisibility();
   const updateDiscussion = useAtomCommand(serverEnvironment.updateDiscussion, {
     reportFailure: false,
   });
@@ -467,6 +468,7 @@ export function DiscussionRoomSidebarHost(props: DiscussionRoomSidebarHostProps)
           : undefined
       }
       onCloseMobile={isMobile ? () => setOpenMobile(false) : undefined}
+      visible={sidebarVisible}
       loading={isLoading}
       implementations={linkableImplementations.implementations}
       onOpenImplementationThread={handleOpenImplementationThread}

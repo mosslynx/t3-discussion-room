@@ -6,6 +6,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 
 import type * as GitVcsDriver from "./GitVcsDriver.ts";
@@ -57,7 +58,9 @@ export const isLinkedWorktree = Effect.fn("WorktreeRemoval.isLinkedWorktree")(fu
  * for minutes. A child process removes the folder instead, or leaves it as it was and returns
  * why (see `removeWorktreeContents`).
  */
-const removeFolder = Effect.fn("WorktreeRemoval.removeFolder")(function* (worktreePath: string) {
+export const removeFolder = Effect.fn("WorktreeRemoval.removeFolder")(function* (
+  worktreePath: string,
+) {
   const path = yield* Path.Path;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   // In a bundle import.meta.url is bin.mjs; development and tests use this source module.
@@ -97,6 +100,13 @@ const removeFolder = Effect.fn("WorktreeRemoval.removeFolder")(function* (worktr
  * Git's removal checks, remove the folder whole or not at all, without following junctions, and
  * only then let Git remove the metadata.
  */
+export interface PreStagedWorktreeRemoval {
+  readonly stagedPath: string;
+  readonly adminDir: string;
+  readonly commonDir: string;
+  readonly skipPhysicalDelete?: boolean;
+}
+
 export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorktree")(function* <
   A,
   E,
@@ -107,16 +117,27 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
   readonly worktreePath: string;
   readonly force: boolean;
   readonly allowUntracked?: boolean;
+  readonly requireHeadReachableFromBranch?: boolean;
+  readonly preStaged?: PreStagedWorktreeRemoval;
   readonly execute: GitVcsDriver.GitVcsDriver["Service"]["execute"];
   readonly run: (args: ReadonlyArray<string>, cwd: string) => Effect.Effect<A, E, R>;
 }) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   // Deleting through a symlink would only unlink the alias and leave the checkout.
-  const worktreePath = yield* fileSystem
-    .realPath(input.worktreePath)
-    .pipe(Effect.orElseSucceed(() => input.worktreePath));
-  const gitFile = path.join(worktreePath, ".git");
+  const worktreePath =
+    input.preStaged !== undefined
+      ? path.resolve(input.cwd, input.worktreePath)
+      : yield* fileSystem
+          .realPath(input.worktreePath)
+          .pipe(Effect.orElseSucceed(() => input.worktreePath));
+  const physicalPath =
+    input.preStaged !== undefined
+      ? yield* fileSystem
+          .realPath(input.preStaged.stagedPath)
+          .pipe(Effect.orElseSucceed(() => input.preStaged!.stagedPath))
+      : worktreePath;
+  const gitFile = path.join(physicalPath, ".git");
   // Git's own refusals, worded the way it prints them.
   const refuse = (message: string, cause?: unknown) =>
     new GitCommandError({
@@ -126,7 +147,8 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
       detail: `fatal: ${message}`,
       ...(cause === undefined ? {} : { cause }),
     });
-  const annexed = yield* annexedAdminDir(worktreePath);
+  const annexed =
+    input.preStaged === undefined ? yield* annexedAdminDir(worktreePath) : Option.none();
   if (Option.isSome(annexed)) {
     const adminDir = annexed.value;
     const writeGitFile = fileSystem.writeFileString(gitFile, `gitdir: ${adminDir}\n`);
@@ -150,11 +172,15 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
       Effect.mapError((cause) => refuse(`failed to replace '${gitFile}'`, cause)),
     );
   }
-  const linked = yield* fileSystem.stat(gitFile).pipe(
-    Effect.map((info) => info.type === "File"),
-    Effect.orElseSucceed(() => false),
-  );
+  const gitFileStat = yield* Effect.result(fileSystem.stat(gitFile));
+  const linked = Result.isSuccess(gitFileStat) && gitFileStat.success.type === "File";
   if (!linked) {
+    if (input.requireHeadReachableFromBranch === true || input.preStaged !== undefined) {
+      return yield* refuse(
+        `cannot verify linked worktree identity for '${worktreePath}' before removal`,
+        Result.isFailure(gitFileStat) ? gitFileStat.failure : undefined,
+      );
+    }
     return yield* input.run(
       [
         // Git's own check honors status.showUntrackedFiles=no and would delete untracked files.
@@ -183,7 +209,8 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
       .pipe(Effect.map((result) => result.stdout));
   // Windows paths ignore case. Elsewhere two repositories' paths can differ only in case,
   // so the files themselves are compared.
-  const samePath = (yield* HostProcess.isWindows)
+  const isWindows = yield* HostProcess.isWindows;
+  const samePath = isWindows
     ? (left: string, right: string) =>
         Effect.all([fileSystem.realPath(left), fileSystem.realPath(right)]).pipe(
           Effect.map(([a, b]) => a.toLowerCase() === b.toLowerCase()),
@@ -199,22 +226,36 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
           ),
           Effect.orElseSucceed(() => false),
         );
+  const sameRegisteredPath = (left: string, right: string) => {
+    if (input.preStaged === undefined) return samePath(left, right);
+    const normLeft = path.resolve(left);
+    const normRight = path.resolve(right);
+    return Effect.succeed(
+      isWindows ? normLeft.toLowerCase() === normRight.toLowerCase() : normLeft === normRight,
+    );
+  };
 
   // A registered worktree of this repository: its `.git` file names an admin
   // directory under the common `worktrees/`, whose `gitdir` points back.
   const notAWorktree = refuse(`'${worktreePath}' is not a working tree`);
-  const adminDir = path.resolve(
-    worktreePath,
-    (yield* gitOutput(worktreePath, ["rev-parse", "--absolute-git-dir"]).pipe(
-      Effect.mapError(() => notAWorktree),
-    )).replace(/\n$/, ""),
-  );
+  const adminDir =
+    input.preStaged !== undefined
+      ? path.resolve(input.preStaged.adminDir)
+      : path.resolve(
+          worktreePath,
+          (yield* gitOutput(worktreePath, ["rev-parse", "--absolute-git-dir"]).pipe(
+            Effect.mapError(() => notAWorktree),
+          )).replace(/\n$/, ""),
+        );
   // `safe.bareRepository=explicit` refuses to discover a bare repository from its own folder,
   // so the common directory comes from the worktree, and `cwd` only has to be or discover it.
-  const commonDir = path.resolve(
-    worktreePath,
-    (yield* gitOutput(worktreePath, ["rev-parse", "--git-common-dir"])).replace(/\n$/, ""),
-  );
+  const commonDir =
+    input.preStaged !== undefined
+      ? path.resolve(input.preStaged.commonDir)
+      : path.resolve(
+          worktreePath,
+          (yield* gitOutput(worktreePath, ["rev-parse", "--git-common-dir"])).replace(/\n$/, ""),
+        );
   if (!(yield* samePath(input.cwd, commonDir))) {
     const cwdCommonDir = path.resolve(
       input.cwd,
@@ -227,7 +268,7 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
     Effect.flatMap((gitdir) => {
       const backlink = path.resolve(adminDir, gitdir.trim());
       return path.basename(backlink) === ".git"
-        ? samePath(path.dirname(backlink), worktreePath)
+        ? sameRegisteredPath(path.dirname(backlink), worktreePath)
         : Effect.succeed(false);
     }),
     Effect.orElseSucceed(() => false),
@@ -259,21 +300,24 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
   }
   if (!input.force) {
     // Bound like Git's own check, so `core.worktree` can't point it elsewhere.
-    const boundEnv = { GIT_DIR: gitFile, GIT_WORK_TREE: worktreePath };
+    const boundEnv = {
+      GIT_DIR: input.preStaged !== undefined ? adminDir : gitFile,
+      GIT_WORK_TREE: physicalPath,
+    };
     const submodules = refuse("working trees containing submodules cannot be moved or removed");
     // An unreadable path counts as present, so a doubt refuses.
     const present = (target: string) =>
       fileSystem.exists(target).pipe(Effect.orElseSucceed(() => true));
     if (yield* present(path.join(adminDir, "modules"))) return yield* submodules;
-    const index = yield* gitOutput(worktreePath, ["ls-files", "--stage", "-z"], boundEnv);
+    const index = yield* gitOutput(physicalPath, ["ls-files", "--stage", "-z"], boundEnv);
     for (const entry of index.split("\0")) {
       if (!entry.startsWith("160000 ")) continue;
       const submodule = entry.slice(entry.indexOf("\t") + 1);
-      if (yield* present(path.join(worktreePath, submodule, ".git"))) return yield* submodules;
+      if (yield* present(path.join(physicalPath, submodule, ".git"))) return yield* submodules;
     }
     const status = yield* input.execute({
       operation: input.operation,
-      cwd: worktreePath,
+      cwd: physicalPath,
       args: [
         "status",
         "--porcelain",
@@ -290,18 +334,105 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
       return yield* refuse(
         `'${worktreePath}' contains modified or untracked files, use --force to delete it`,
       );
+    if (input.requireHeadReachableFromBranch === true) {
+      const probeMarker = (target: string) =>
+        fileSystem.lstat(target).pipe(
+          Effect.as("present" as const),
+          Effect.catch((error) =>
+            Effect.succeed(
+              error.reason._tag === "NotFound" ? ("absent" as const) : ("unreadable" as const),
+            ),
+          ),
+        );
+      for (const marker of [
+        "MERGE_HEAD",
+        "REBASE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+        "BISECT_START",
+        "rebase-merge",
+        "rebase-apply",
+      ]) {
+        const presence = yield* probeMarker(path.join(adminDir, marker));
+        if (presence !== "absent") {
+          return yield* refuse(
+            `'${worktreePath}' has an in-progress or unreadable Git operation (${marker})`,
+          );
+        }
+      }
+      const sequencerPath = path.join(adminDir, "sequencer");
+      const sequencerPresence = yield* probeMarker(sequencerPath);
+      if (sequencerPresence === "unreadable") {
+        return yield* refuse(`'${worktreePath}' has unreadable Git sequencer state`);
+      }
+      if (sequencerPresence === "present") {
+        const entries = yield* fileSystem
+          .readDirectory(sequencerPath)
+          .pipe(Effect.orElseSucceed(() => null));
+        if (entries === null || entries.length > 0) {
+          return yield* refuse(`'${worktreePath}' has an in-progress Git sequencer operation`);
+        }
+      }
+      const headSymRef = yield* input.execute({
+        operation: input.operation,
+        cwd: physicalPath,
+        args: ["symbolic-ref", "--quiet", "HEAD"],
+        allowNonZeroExit: true,
+        timeoutMs: WORKTREE_REMOVE_TIMEOUT_MS,
+        env: boundEnv,
+      });
+      if (headSymRef.exitCode !== 0) {
+        const headOidRes = yield* input.execute({
+          operation: input.operation,
+          cwd: physicalPath,
+          args: ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+          allowNonZeroExit: true,
+          timeoutMs: WORKTREE_REMOVE_TIMEOUT_MS,
+          env: boundEnv,
+        });
+        const headOid = headOidRes.exitCode === 0 ? headOidRes.stdout.trim() : "";
+        if (!/^[0-9a-f]{40,64}$/i.test(headOid)) {
+          return yield* refuse(
+            `'${worktreePath}' has a detached HEAD whose commit could not be verified`,
+          );
+        }
+        const containingRes = yield* input.execute({
+          operation: input.operation,
+          cwd: physicalPath,
+          args: [
+            "for-each-ref",
+            "--count=1",
+            "--contains",
+            headOid,
+            "--format=%(refname)",
+            "refs/heads",
+          ],
+          allowNonZeroExit: true,
+          timeoutMs: WORKTREE_REMOVE_TIMEOUT_MS,
+          env: boundEnv,
+        });
+        if (containingRes.exitCode !== 0 || containingRes.stdout.trim().length === 0) {
+          return yield* refuse(
+            `'${worktreePath}' is on a detached HEAD commit not contained in any local branch`,
+          );
+        }
+      }
+    }
   }
 
-  const failedToDelete = (cause: unknown) => refuse(`failed to delete '${worktreePath}'`, cause);
-  const folderFailure = yield* removeFolder(worktreePath).pipe(
-    Effect.mapError(failedToDelete),
-    // Synchronous spawn throws (such as E2BIG) arrive as defects.
-    Effect.catchDefect((cause) => Effect.fail(failedToDelete(cause))),
-  );
-  if (folderFailure !== undefined) return yield* failedToDelete(folderFailure);
-  // The folder is gone, so Git only drops the worktree's metadata. The caller's `cwd` may
-  // have been inside it; the common Git directory survives, and is named explicitly
-  // because `safe.bareRepository=explicit` refuses to discover it.
+  if (input.preStaged?.skipPhysicalDelete !== true) {
+    const failedToDelete = (cause: unknown) => refuse(`failed to delete '${worktreePath}'`, cause);
+    const folderFailure = yield* removeFolder(physicalPath).pipe(
+      Effect.mapError(failedToDelete),
+      // Synchronous spawn throws (such as E2BIG) arrive as defects.
+      Effect.catchDefect((cause) => Effect.fail(failedToDelete(cause))),
+    );
+    if (folderFailure !== undefined) return yield* failedToDelete(folderFailure);
+  }
+  // The folder is already absent from `worktreePath`, so Git only drops the worktree's metadata.
+  // The caller's `cwd` may have been inside it; the common Git directory survives, and is named
+  // explicitly because `safe.bareRepository=explicit` refuses to discover it.
   return yield* input.run(
     [
       `--git-dir=${commonDir}`,

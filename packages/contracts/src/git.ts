@@ -16,6 +16,8 @@ import { VcsDriverKind } from "./vcs.ts";
 const TrimmedNonEmptyStringSchema = TrimmedNonEmptyString;
 const GitFilePath = Schema.String.check(Schema.isNonEmpty());
 const GIT_LIST_BRANCHES_MAX_LIMIT = 200;
+export const VCS_MERGE_CONFLICT_MAX_PATHS = 50;
+export const VCS_IMPLEMENTATION_STATUS_MAX_BATCH = 20;
 
 export const GitStackedAction = Schema.Literals([
   "commit",
@@ -188,6 +190,8 @@ export const VcsRemoveWorktreeInput = Schema.Struct({
   cwd: NonBlankString,
   path: NonBlankString,
   force: Schema.optional(Schema.Boolean),
+  /** Optional single idle thread whose worktree binding may be detached after clean-only safety checks. */
+  detachIdleThreadId: Schema.optional(ThreadId),
 });
 export type VcsRemoveWorktreeInput = typeof VcsRemoveWorktreeInput.Type;
 
@@ -552,3 +556,188 @@ export const GitActionProgressEvent = Schema.Union([
   GitActionFailedEvent,
 ]);
 export type GitActionProgressEvent = typeof GitActionProgressEvent.Type;
+
+export const VcsMergeBranchFailureReason = Schema.Literals([
+  "untrusted_workspace",
+  "not_a_repository",
+  "repo_mismatch",
+  "source_ref_not_found",
+  "target_ref_not_found",
+  "same_branch",
+  "source_dirty",
+  "target_dirty",
+  "source_oid_drift",
+  "target_oid_drift",
+  "target_not_checked_out",
+  "target_checked_out_elsewhere",
+  "operation_in_progress",
+  "checkout_busy",
+  "merge_not_in_progress",
+  "operation_mismatch",
+  "merge_failed",
+  "abort_failed",
+]);
+export type VcsMergeBranchFailureReason = typeof VcsMergeBranchFailureReason.Type;
+
+export const VcsMergeBranchInput = Schema.Struct({
+  /** Target checkout path where targetRef is checked out. */
+  cwd: NonBlankString,
+  /** Optional source worktree path to verify cleanliness and same-repository membership. */
+  sourceWorktreePath: Schema.optional(NonBlankString),
+  /** Local source branch to merge into targetRef. */
+  sourceRef: GitRefName,
+  /** Local target branch checked out at cwd. */
+  targetRef: GitRefName,
+  /** Expected commit OID of sourceRef confirmed by the user; rejected on drift. */
+  expectedSourceOid: TrimmedNonEmptyStringSchema,
+  /** Expected commit OID of targetRef confirmed by the user; rejected on drift. */
+  expectedTargetOid: TrimmedNonEmptyStringSchema,
+  /** Idempotency and conflict-ownership key bound to this merge attempt. */
+  operationId: TrimmedNonEmptyStringSchema.check(Schema.isMaxLength(128)),
+});
+export type VcsMergeBranchInput = typeof VcsMergeBranchInput.Type;
+
+export const VcsMergeBranchStrategy = Schema.Literals([
+  "already_up_to_date",
+  "fast_forward",
+  "merge_commit",
+]);
+export type VcsMergeBranchStrategy = typeof VcsMergeBranchStrategy.Type;
+
+export const VcsMergeBranchResult = Schema.Union([
+  Schema.TaggedStruct("merged", {
+    operationId: TrimmedNonEmptyStringSchema,
+    sourceRef: GitRefName,
+    targetRef: GitRefName,
+    sourceOid: TrimmedNonEmptyStringSchema,
+    previousTargetOid: TrimmedNonEmptyStringSchema,
+    newTargetOid: TrimmedNonEmptyStringSchema,
+    strategy: VcsMergeBranchStrategy,
+  }),
+  Schema.TaggedStruct("conflict", {
+    operationId: TrimmedNonEmptyStringSchema,
+    sourceRef: GitRefName,
+    targetRef: GitRefName,
+    sourceOid: TrimmedNonEmptyStringSchema,
+    targetOid: TrimmedNonEmptyStringSchema,
+    targetCheckoutPath: NonBlankString,
+    conflictedPaths: Schema.Array(GitFilePath).check(
+      Schema.isMaxLength(VCS_MERGE_CONFLICT_MAX_PATHS),
+    ),
+    /** Null when Git could not list conflicted paths or output was truncated. */
+    totalConflictedCount: Schema.NullOr(NonNegativeInt),
+    /** True when conflictedPaths omits additional files or could not be fully enumerated. */
+    conflictedPathsTruncated: Schema.optional(Schema.Boolean),
+    /** Diagnostic reason when conflicted paths could not be listed from Git. */
+    conflictedPathsError: Schema.optional(TrimmedNonEmptyStringSchema),
+  }),
+  Schema.TaggedStruct("blocked", {
+    operationId: TrimmedNonEmptyStringSchema,
+    reason: VcsMergeBranchFailureReason,
+    detail: TrimmedNonEmptyStringSchema,
+    currentSourceOid: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+    currentTargetOid: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+  }),
+]);
+export type VcsMergeBranchResult = typeof VcsMergeBranchResult.Type;
+
+export const VcsAbortMergeInput = Schema.Struct({
+  /** Target checkout path where the merge conflict is in progress. */
+  cwd: NonBlankString,
+  /** Ownership key recorded when the conflict began. */
+  operationId: TrimmedNonEmptyStringSchema.check(Schema.isMaxLength(128)),
+});
+export type VcsAbortMergeInput = typeof VcsAbortMergeInput.Type;
+
+export const VcsAbortMergeResult = Schema.Union([
+  Schema.TaggedStruct("aborted", {
+    operationId: TrimmedNonEmptyStringSchema,
+    targetCheckoutPath: NonBlankString,
+    headOid: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  }),
+  Schema.TaggedStruct("blocked", {
+    operationId: TrimmedNonEmptyStringSchema,
+    reason: VcsMergeBranchFailureReason,
+    detail: TrimmedNonEmptyStringSchema,
+  }),
+]);
+export type VcsAbortMergeResult = typeof VcsAbortMergeResult.Type;
+
+export const VcsImplementationCompareTargetSource = Schema.Literals([
+  "delivery_compare_base",
+  "default_branch",
+  "project_head",
+]);
+export type VcsImplementationCompareTargetSource = typeof VcsImplementationCompareTargetSource.Type;
+
+export const VcsImplementationCompareTarget = Schema.Struct({
+  refName: GitRefName,
+  oid: TrimmedNonEmptyStringSchema,
+  source: VcsImplementationCompareTargetSource,
+});
+export type VcsImplementationCompareTarget = typeof VcsImplementationCompareTarget.Type;
+
+export const VcsImplementationMergeState = Schema.Literals([
+  "included_in_target",
+  "not_in_target_history",
+  "unknown",
+]);
+export type VcsImplementationMergeState = typeof VcsImplementationMergeState.Type;
+
+export const VcsImplementationMergeConfidence = Schema.Literals([
+  "verified_ancestry",
+  "ancestry_only",
+  "unknown",
+]);
+export type VcsImplementationMergeConfidence = typeof VcsImplementationMergeConfidence.Type;
+
+export const VcsImplementationStatusQueryItem = Schema.Struct({
+  /** Stable caller-provided key (typically the implementation threadId). */
+  id: TrimmedNonEmptyStringSchema,
+  /** Canonical project workspace root. */
+  projectCwd: NonBlankString,
+  /** Linked worktree path for the implementation thread, when present. */
+  worktreePath: Schema.optional(Schema.NullOr(NonBlankString)),
+  /** Known local branch hint used when the worktree is absent. */
+  branch: Schema.optional(Schema.NullOr(GitRefName)),
+  /** Optional explicit compare target branch or OID (for example Autopilot deliveryCompareBase). */
+  compareTargetRef: Schema.optional(Schema.NullOr(GitRefName)),
+});
+export type VcsImplementationStatusQueryItem = typeof VcsImplementationStatusQueryItem.Type;
+
+export const VcsImplementationStatusesInput = Schema.Struct({
+  items: Schema.Array(VcsImplementationStatusQueryItem).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(VCS_IMPLEMENTATION_STATUS_MAX_BATCH),
+  ),
+  /** Bypass cached ancestry entries for this request. */
+  refresh: Schema.optional(Schema.Boolean),
+});
+export type VcsImplementationStatusesInput = typeof VcsImplementationStatusesInput.Type;
+
+export const VcsImplementationStatusItem = Schema.Struct({
+  id: TrimmedNonEmptyStringSchema,
+  worktreePresent: Schema.Boolean,
+  branch: Schema.NullOr(GitRefName),
+  sourceOid: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  dirty: Schema.NullOr(Schema.Boolean),
+  compareTarget: Schema.NullOr(VcsImplementationCompareTarget),
+  mergeState: VcsImplementationMergeState,
+  confidence: VcsImplementationMergeConfidence,
+  aheadCount: Schema.NullOr(NonNegativeInt),
+  behindCount: Schema.NullOr(NonNegativeInt),
+  mergeInProgress: Schema.Boolean,
+  activeMergeOperationId: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  targetCheckoutPath: Schema.NullOr(NonBlankString),
+  targetBranch: Schema.NullOr(GitRefName),
+  targetBranchOid: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  targetDirty: Schema.NullOr(Schema.Boolean),
+  /** True when the linked worktree is on a detached HEAD commit not contained in any local branch. */
+  headDetachedUnreferenced: Schema.optional(Schema.Boolean),
+});
+export type VcsImplementationStatusItem = typeof VcsImplementationStatusItem.Type;
+
+export const VcsImplementationStatusesResult = Schema.Struct({
+  items: Schema.Array(VcsImplementationStatusItem),
+});
+export type VcsImplementationStatusesResult = typeof VcsImplementationStatusesResult.Type;

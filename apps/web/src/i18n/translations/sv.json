@@ -8,6 +8,8 @@
   "80b5e637e4e2b99b": "Kommentarer måste förankras på en rad i diffen.",
   "ee478f4526b4ca8f": "Tråd",
   "e059497cb4d3306a": ["Tråd på ", ["machine"]],
+  "f3ede0dcb3c55710": "Diskussion",
+  "ca45d57b2ac7df62": ["Diskussion på ", ["machine"]],
   "921d084f1108785b": "Dator",
   "d168aa43f84324d6": "Kontrollera projekt och basgren",
   "246f4ced8ab2303e": "Hämta basgren",
@@ -9519,7 +9521,15 @@
   "b764659e41b91f22": "Det gick inte att läsa den släppta tråden",
   "7caa0727e1cf8198": "Den här tråden överskrider storleksgränsen för bilagor. Prova en kortare tråd.",
   "c19f375703739cc3": "Kontrollera att dess miljö är ansluten och uppdaterad och försök sedan igen.",
+  "335651935fb8d908": "Endast diskussioner på den här datorn eller en länkad dator kan läggas till i en tråd.",
   "880f88aeff828c3d": "Det gick inte att lägga till tråden",
+  "dd74f067aa9e5f6f": "Endast trådar och diskussioner på den här datorn kan refereras i en diskussion.",
+  "a9641ce4f997edba": "Diskussionsmedlemmars trådar kan inte refereras direkt.",
+  "91247473411dcbf1": "Referensgränsen har nåtts",
+  "9e13610625381872": "Bifoga högst 5 refererade trådar eller diskussioner per meddelande.",
+  "ba3fb119bb7b2007": "Det gick inte att lägga till diskussionen",
+  "f5dc22d23a0ab668": "Redan i kontexten",
+  "b826256e009fb69d": "Den här diskussionen finns redan i kontexten.",
   "e2255e49d1938b75": "Den här servern stöder inte filbilagor.",
   "986d460ef539bde2": "Expandera inmatningsfältet",
   "8c0b1d41a7ce30df": "Aktivera en leverantör i Inställningar",
@@ -10468,6 +10478,7 @@
   "ded43a280aed9f20": "Öppna tråd",
   "98dd70ee67990861": "Redigera regel",
   "458ab15fd7fa1a2d": "Pausa",
+  "f06f85958c993498": "Bekräfta och återuppta",
   "85f0584059bc66c8": "Återuppta",
   "dfe4b1bbc1cf57d8": "Nödstopp",
   "590feb09c4180665": "Stoppa",
@@ -12564,6 +12575,7 @@
   "b0e67819483ba238": "Det gick inte att kopiera omnämnandet",
   "95acc5776c80a51d": "Öppna en chatt för det här projektet och försök igen.",
   "da538f16f19de0d3": "Läser in…",
+  "349c4cca5c58656e": "Läs in fler grenar",
   "4a60f865b23293c1": ["Sök filer i ", ["projectName"]],
   "2a318dcf1e4415f9": [["error"], " Klicka för att försöka igen."],
   "2610f6db57c5e312": ["Filer i ", ["projectName"]],
@@ -15431,6 +15443,68 @@
   "37819cf9b549b56b": "Löst",
   "068936885f990c0e": "Granskningen avfärdades",
   "dc828161fb5bae3d": "Ingen aktivitet än.",
+  "75581eabeaf0ff2d": "Den här anslutningen har inte behörighet att ta bort Git-worktrees.",
+  "cffdde938b2ca7b5": "En annan tråd eller projektutcheckning använder den här worktree-mappen.",
+  "b1bfa2944e0b7ab6": "Kunde inte kontrollera om en annan tråd använder den här worktreen.",
+  "654bb1db03b2d2d1": "Kunde inte ta bort worktree.",
+  "6de5c6209ed9171a": "Worktree borttagen",
+  "251a0a34bb5cb9fb": [["folder"], " togs bort. Den lokala grenen ", ["branch"], " behölls."],
+  "1571fd1ddd9eeb9c": [["folder"], " togs bort. Den lokala grenen behölls."],
+  "b1332e35db7b40af": "Tar bort worktree…",
+  "0b3f4d8b1d156503": "Ta bort worktree",
+  "18abe79c0e5ea82f": "Den här worktree-mappen saknas redan eller är inte tillgänglig.",
+  "36e0d33ba672944f": "Den här implementationstråden är aktiv just nu. Vänta tills den är klar innan du rensar worktreen.",
+  "c244dda4fdb96e75": "En Git-sammanslagning pågår. Lös eller avbryt den innan du rensar worktreen.",
+  "b7638b750662cdd4": "Den här worktreen har icke-committade ändringar. Committa, stasha eller kassera dem innan du rensar.",
+  "b9434403eeea8232": "Det här worktree:t står på en detached HEAD-commit som inte ingår i någon lokal gren. Skapa en gren först så att dess commits inte blir föräldralösa när worktree:t tas bort.",
+  "c239309a3748f5ab": "Kunde inte kontrollera om den här worktreen är ren. Uppdatera statusen innan du rensar.",
+  "5a4c2cb67559436e": "Rensa worktree",
+  "2a98bb34922faf02": [
+    "Det här worktree:t för ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " kan inte tas bort än eftersom dess detached HEAD-commit inte är sparad på någon lokal gren."
+  ],
+  "f14afc03dc2b1f30": [
+    "Ta bort worktree-utcheckningen för ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " och behåll den lokala Git-grenen intakt."
+  ],
+  "fb2f44e8e5439c93": "Uppdatera",
+  "9787c1e31b64d856": [
+    "Lokal gren behålls:",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "d0c997a80d0a4a23": "Kontrollerar worktree-status och användning…",
+  "e4496e80ad348152": "Commits på den här grenen har ännu inte verifierats som inkluderade i målgrenen. Att bara ta bort worktreen behåller den lokala grenen och dess commits intakta.",
+  "29ed3ed965ea1aab": [
+    "Detta tar bara bort worktree-mappen från disken. Den lokala grenen",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    " ",
+    "och trådhistoriken tas inte bort."
+  ],
+  "16cafe29dbce5e49": "Detta tar bara bort worktree-mappen från disken. Din lokala Git-gren och trådhistoriken tas inte bort.",
   "1b6b154e03250c1c": "Det länkade objektet finns inte i den inlästa aktiviteten.",
   "af31ac2ec89b2b15": "Titeln kunde inte sparas",
   "c91dc386a8716928": "Värden nekade den nya titeln.",
@@ -21293,6 +21367,55 @@
   "0808c6b8c472116f": "Autogranskning",
   "94113b24658324b2": "Granskar…",
   "0b22cb15740a2a75": "Redo att bekräfta",
+  "527a7032fcdd54d9": "Sammanslagningskonflikt pågår i målutcheckningen.",
+  "92076d163d7dae5f": ["Verifierat via Git-historik: den här committen ingår i ", ["target"], "."],
+  "7964483d7a512637": "Verifierat via Git-historik: den här committen ingår i målgrenen.",
+  "055f0a9250d028db": ["I ", ["target"]],
+  "f58c95f180ebece0": "Sammanslagen",
+  "c6658c6bcd8bdbbf": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          ["count"],
+          " commit före ",
+          ["target"],
+          " enligt Git-historik. Upptäcker inte squash- eller cherry-pick-sammanslagningar."
+        ],
+        "other": [
+          ["count"],
+          " commits före ",
+          ["target"],
+          " enligt Git-historik. Upptäcker inte squash- eller cherry-pick-sammanslagningar."
+        ]
+      }
+    ]
+  ],
+  "4027c6d8baade379": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          ["count"],
+          " commit före enligt Git-historik. Upptäcker inte squash- eller cherry-pick-sammanslagningar."
+        ],
+        "other": [
+          ["count"],
+          " commits före enligt Git-historik. Upptäcker inte squash- eller cherry-pick-sammanslagningar."
+        ]
+      }
+    ]
+  ],
+  "6e467ea5178eb130": ["+", ["count"], " före"],
+  "05810b278c195dce": "Den här worktreen har icke-committade ändringar.",
+  "0498db9b85428f88": "Kunde inte kontrollera Git-status mot målgrenen.",
+  "a57d821895ec02ba": ["Git-åtgärder för ", ["label"]],
+  "7980f7c98022ba55": "Lös eller avbryt sammanslagning…",
+  "6811a36c015a99fa": ["Slå samman till ", ["target"], "…"],
+  "80452105da33a74d": "Slå samman gren…",
+  "d420a3aec6ff6867": ["Lägg till ", ["label"], " i chatten"],
   "0d3e6dcf9adcff76": ["Open ", ["label"], " in all threads"],
   "2fbeff7722c1fa43": "Open in all threads",
   "d659486fcc3a2f0b": [
@@ -21808,7 +21931,10 @@
   "c3fd7899505ddf1b": "Huvudrum",
   "236aa5114c46229c": "Klicka på + för att starta en privat eller gruppchatt",
   "5d1a5b5b5dd1fa27": "Implementation",
+  "8b0867894aa11cb4": "Sammanslagna",
   "364883750b4887b9": "Review",
+  "156e211925e576eb": "Skrivskyddad anslutning",
+  "3be18295ad8b7299": "Rensa worktree…",
   "381504467600d58c": "Tidslinje",
   "5affb17cee84a9d4": "Fäll ihop alla",
   "a0330feaeb33fc9a": "Fäll ut alla",
@@ -23981,6 +24107,7 @@
   "01605bd50b9f42f8": "Kunde inte återställa medlem",
   "7e26ec7df171cc52": "Välj talare bland mottagarna.",
   "6fa50f0ff8b9be39": "Dela den markerade texten i stället för att länka till en annan tråd.",
+  "05f6c9679bb65480": "Ta bort en bilaga innan du refererar till en annan tråd eller diskussion.",
   "12ddd7225f98af94": "Öppna deltagarens tråd för att köra kommandot.",
   "0c48ba8af6ec42ff": "Avsluta utan att dela",
   "4edb542f7a9a946d": "Alla",
@@ -24024,6 +24151,116 @@
   "c3b8868d5440b2df": "Välj meddelanden",
   "4035d39a0be72138": "Hela samtalet",
   "92635e569c6f3839": "Lägg till i utkast",
+  "ce61893e3b036d0f": "Nuvarande arbetsytes HEAD",
+  "dfc94cdb98d29f20": [["branch"], " (nuvarande)"],
+  "8c862ba72559e1df": "Startgren",
+  "bc9aad59df10daee": "Sök lokala grenar",
+  "19133b6661806dcf": "Sök lokala grenar…",
+  "0a369f8c83a65ace": [
+    [
+      "total",
+      "plural",
+      {
+        "one": ["Visar ", ["shown"], " av ", ["total"], " gren"],
+        "other": ["Visar ", ["shown"], " av ", ["total"], " grenar"]
+      }
+    ]
+  ],
+  "efa162727f794125": "Startgren",
+  "d307ab5c1f696141": "Nuvarande arbetsytes HEAD",
+  "ef6d379c8ed56d9a": "Inga matchande lokala grenar.",
+  "5f0257d528c6e8c4": "Kontrollerar Git-startpunkt…",
+  "266872ac86f1b61e": "Kunde inte verifiera Git-startpunkten för den här arbetsytan.",
+  "8abc882577f5aef8": [
+    "Nytt worktree startar från",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "0e83c4418461f960": [
+    "Nytt worktree startar från",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    " ",
+    "(detached HEAD)"
+  ],
+  "ded49b3480699785": [
+    "Nytt worktree startar från diskussionsbaslinjen",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "d5e7ac3b6fcfd965": [
+    "Jämförelsemål för leverans:",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    " ",
+    "(",
+    {
+      "t": "span",
+      "i": 3,
+      "c": {
+        "i": 4,
+        "v": "v"
+      }
+    },
+    "). Den nya worktreen startar från committen ovan."
+  ],
+  "e5d87f06d3b1b0f9": [
+    "Jämförelsemål för leverans:",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    ". Den nya worktreen startar från committen ovan."
+  ],
+  "0b1c5ebfd9082f47": [
+    "Jämförelsebas för leverans:",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    ". Den nya worktreen startar från committen ovan."
+  ],
+  "66af110f6cb06bca": "Icke-committade ändringar stannar i din nuvarande arbetsyta och flyttas inte; den nya worktreen grenar av från den här committen.",
+  "d60f5b9ab5dcb052": "Kunde inte kontrollera icke-committade ändringar; eventuella icke-committade ändringar stannar i din nuvarande arbetsyta och flyttas inte.",
+  "18daeff4447ed508": "Icke-committade ändringar stannar i din nuvarande arbetsyta och flyttas inte till den nya worktreen.",
   "61fe3c858b583af6": "Publik",
   "f20d4fa397b35bef": ["Fäll ihop omgång ", ["number"]],
   "b231893b96e31e41": ["Expandera omgång ", ["number"]],
@@ -24037,6 +24274,31 @@
   "b355615798399629": "Granska ögonblicksbild igen",
   "53219dc15e8ba803": "Historik vid behov",
   "6dcf64cdcf049fb9": "Skickade kärnkontext med synlig ikapp-historik bifogad som discussion-history.md.",
+  "2a08bca29468d4e0": "Konto",
+  "f9cc0e2cde44bdf3": "Modell",
+  "867511281a0aa170": "Modellalternativ",
+  "9fa77c7eb8f67d9e": "Behörigheter",
+  "c21e36b1e3a9d7b6": "Interaktionsläge",
+  "b17ceaf8a10f8503": "Plan",
+  "82a659b9caac96d4": "Standard",
+  "5993aa841eb9ff0c": "Standard",
+  "9841b0d9f80d2268": [["option"], " av"],
+  "d3e40cadd0dcc122": "Autopilot kan inte återupptas medan diskussionen är avslutad, pausad eller arkiverad.",
+  "e5fe80fd35459b91": "Endast en pausad Autopilot kan återupptas.",
+  "67c634fefe736431": "Den här Autopilot-körningen nödstoppades och kan inte återupptas. Starta en ny körning i stället.",
+  "3bd49aa741ce4eee": "Auktoriseringen för Autopilot är inte längre tillgänglig. Starta en ny körning för att fortsätta.",
+  "b2b5920d77236656": "Implementationstråden kopplades bort från den här diskussionen. Starta en ny körning i stället.",
+  "3cdb477b90c5b79d": "Implementationstråden kan inte längre hittas. Starta en ny körning i stället.",
+  "0e99272986fae330": "Implementationstråden har arkiverats eller tagits bort. Återställ den eller starta en ny körning.",
+  "d8ea7639854867f5": "Implementationstråden har markerats som klar. Öppna den igen eller starta en ny körning.",
+  "56e701d676cbbb62": "Implementationstråden tillhör ett annat projekt. Starta en ny körning i stället.",
+  "58935de12afa9955": "Implementationstråden har ingen körningshistorik ännu. Vänta på första körningen eller starta en ny.",
+  "b0d2e3d7e9e4fe59": "Implementationens worktree kunde inte verifieras i Git. Återställ den eller starta en ny körning.",
+  "2c949c7947c66cc5": "Implementationstråden bytte mellan worktree och delad arbetsyta. Återställ den ursprungliga arbetsytan eller starta en ny körning.",
+  "83c16eb9dffcb0bb": "Implementationstråden flyttades till en annan worktree-sökväg. Återställ den ursprungliga worktree-sökvägen eller starta en ny körning.",
+  "09901612bc18bef0": "Administratörens gränser för körningsläge tillåter inte detta läge.",
+  "bf42077b67af0952": "En annan aktiv Autopilot använder just nu projektets delade arbetsyta. Vänta tills den är klar eller starta en ny i en worktree.",
+  "1c177e4f2f09d154": "Autopilot kan inte återupptas. Starta en ny körning i stället.",
   "8e573c2ebb55b9f4": "Implementeringen misslyckades innan en etapprapport skickades in. Återuppta för att fortsätta eller granska ändringarna manuellt.",
   "b147219b46c54a7b": "Implementeringen avbröts innan en etapprapport skickades in. Återuppta för att fortsätta eller granska ändringarna manuellt.",
   "2dfe54e259ef9a25": "Implementeringen annullerades innan en etapprapport skickades in. Återuppta för att fortsätta eller granska ändringarna manuellt.",
@@ -24075,6 +24337,9 @@
   "f453c5c09e5cfa24": "Väntar",
   "e9fba13156b12e19": "Autopiloten är pausad. Återuppta för att fortsätta eller stoppa för att avsluta körningen.",
   "9017992e3aed6fde": "Autopilot · Pausad",
+  "6da544fa44ec6364": "Kan inte återuppta",
+  "719b194fc27e49d3": "Implementationstrådens inställningar har ändrats. Bekräfta de uppdaterade inställningarna nedan för att fortsätta denna Autopilot-körning.",
+  "f18c2b4e199a0a87": "Inställningar ändrade",
   "1252b5afb39bae93": "Regel matchad",
   "111799a1a048b6ab": "Pausad",
   "71a476e54b5eb7d4": "Autopilot · Levererad",
@@ -24259,7 +24524,9 @@
   "4b6fcafd351f47a2": ["Medlemmar (", ["count"], ")"],
   "34a24d32220115ac": "Medlemmar",
   "fa625677c60894e1": "Diskussionskanaler",
+  "4ee48d74bd048e53": "Uppdatera Git-status för implementering",
   "384741942eefbb1d": "Linked implementation threads",
+  "ca8ab4a30369e48e": "Sammanslagna implementationstrådar",
   "d99831fc659c1b81": "Implementing…",
   "5ee2df7385dad175": "Fäll ihop alla diskussioner",
   "b55ce68c92447697": "Fäll ut alla diskussioner",
@@ -24272,6 +24539,10 @@
     " or only remove it from this discussion?"
   ],
   "0946ce07515c5007": ["Remove ", ["label"], " from this discussion's implementation list?"],
+  "9b054a0d9c3116c8": "Autopilot",
+  "cbbee7d103f37bd4": "Konflikt",
+  "48edc94166b3b469": "Ej committad",
+  "1b7494da22e37c28": "Status ej tillgänglig",
   "d66e1eb8eddaf178": ["Members · ", ["count"], " replying"],
   "7cbb077c92b90863": "Members",
   "4533e5bb0ee480d2": "Discussion members",
@@ -24293,15 +24564,144 @@
   "24d5399708e9867d": "Remove from list",
   "190f901b8540f02f": "Delete thread",
   "aadef200ee4bf417": "Matches in other views:",
+  "45ebddbb67831a45": "Kunde inte slå samman grenen.",
+  "2d27333c2892f24e": [["source"], " ingår redan i ", ["target"], "."],
+  "aeea1d0189437214": ["Snabbspolade ", ["target"], " till ", ["source"], "."],
+  "60e889ffd080360f": ["Slog samman ", ["source"], " till ", ["target"], " lokalt."],
+  "b2fab2cdbd47bdf7": ["Sammanslagen till ", ["target"]],
+  "f83be8122642e84c": "Kunde inte avbryta sammanslagningen.",
+  "645317b8a5b13314": "Sammanslagning avbruten",
+  "a3218366c7190d75": ["Återställde ", ["path"], " till läget före sammanslagningen."],
+  "e43907d37b3e92b0": "Okänd gren",
+  "a43da805ecc6be2d": "Okänt mål",
+  "d66935506a5db588": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " commit före ", ["target"], " enligt Git-historik."],
+        "other": [["count"], " commits före ", ["target"], " enligt Git-historik."]
+      }
+    ]
+  ],
+  "00bd336704a8680c": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " fil med konflikt"],
+        "other": [["count"], " filer med konflikter"]
+      }
+    ]
+  ],
+  "21f50ae884f99efd": ["Visar ", ["shown"], " av ", ["total"], " filer med konflikter."],
+  "caa9dd8cef64c920": [
+    "Visar de första ",
+    ["shown"],
+    " konfliktfilerna; ytterligare konfliktfiler kunde inte listas."
+  ],
+  "5839c5d598c8ac16": "Avbryter sammanslagning…",
+  "465d005d7eee430d": "Bekräfta avbryt sammanslagning",
+  "6918728f87efdcf5": "Slår samman…",
+  "35c4dd05de46ba05": ["Slå samman till ", ["target"]],
+  "18bd73747fce5ed3": "Bekräfta sammanslagning",
+  "6b98172b10e28ab9": "Implementationsgrenen flyttade till en nyare commit sedan du öppnade den här dialogrutan. Granska de uppdaterade committarna och bekräfta igen.",
+  "8a21992d9cfa5f91": "Målgrenen flyttade till en nyare commit sedan du öppnade den här dialogrutan. Granska de uppdaterade committarna och bekräfta igen.",
+  "c4885a42cd07cceb": "Implementationsworktreen har icke-committade ändringar. Committa eller stasha dem före sammanslagning.",
+  "ff7e0fe5a0a774cb": "Målutcheckningen har icke-committade ändringar. Committa eller stasha dem före sammanslagning.",
+  "c61727026b36ed55": "Målgrenen är inte längre utcheckad i målarbetsytan.",
+  "c67792327ad94e80": "Målgrenen är utcheckad i en annan worktree. Byt eller slå samman från den utcheckningen i stället.",
+  "7804378e2f180171": "En Git-åtgärd pågår redan i målutcheckningen.",
+  "bef1aa254109c156": "En annan Git-åtgärd körs i den här utcheckningen. Vänta tills den är klar och försök igen.",
+  "f1da339522aabcd7": "Den här sammanslagningskonflikten startades av en annan åtgärd och kan inte avbrytas härifrån.",
+  "e92a24300617f091": "Det finns ingen pågående sammanslagning att avbryta.",
+  "88412f2582f04ed4": "Implementationsgrenen och målgrenen är samma gren.",
+  "7a35c2d9b4cb9be4": "Implementationsworktreen tillhör inte samma Git-förråd som målutcheckningen.",
+  "71c77f3b34a1152e": "Den här arbetsytan har inte behörighet för lokala Git-sammanslagningar.",
+  "8819a319b7632281": "Målsökvägen är inte ett Git-förråd.",
+  "3d765da1b93dbfa4": "Implementationsgrenen hittades inte i det här förrådet.",
+  "6eff4d7794a7a739": "Målgrenen hittades inte i det här förrådet.",
+  "6fbb0910a92708f0": "Kunde inte hitta implementationsgrenen eller dess senaste commit.",
+  "f80494142fb3ea97": "Kunde inte hitta utcheckningen för målgrenen i det här förrådet.",
+  "d103f67216b5187d": "Målgrenen är inte utcheckad i målarbetsytan just nu.",
+  "fb92b663aff82915": "En Git-sammanslagning eller annan förrådsåtgärd pågår redan i målutcheckningen.",
+  "5fad15e80dff247f": "Kunde inte verifiera Git-status. Uppdatera statusen före sammanslagning.",
+  "3c957710bf98f5d5": "Sammanslagning stoppad av konflikter",
+  "73494d816f8fe548": "Slå samman implementationsgren",
+  "bc024d86afb88ba5": "Sammanslagningskonflikten bevaras i målutcheckningen så att du kan lösa den manuellt eller avbryta sammanslagningen.",
+  "6d33e8283edaacf8": [
+    "Granska de lokala käll- och målcommittarna för ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " ",
+    "före sammanslagning."
+  ],
+  "483a9dcf4a0bb9be": [
+    "Målutcheckning:",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "0edfa1649de3bb34": "Uppdatera",
+  "8acb56d2e2f28ae6": "Kontrollerar lokal grenstatus…",
+  "9fa44cc9bb150c90": "Konfliktläge bevarat i målutcheckningen",
+  "e2a95d4d082d445c": [
+    "Öppna",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    " ",
+    "för att lösa konflikter manuellt, eller avbryt sammanslagningen nedan för att återställa målutcheckningen."
+  ],
+  "5ce01a512271904c": "Konfliktfiler",
+  "c11b791884f5f0da": "Vissa konfliktsökvägar kunde inte listas automatiskt. Kör git status i målutcheckningen för att granska alla konflikter.",
+  "58b2274dde3d4b71": "Den här sammanslagningen startades inte från den här åtgärden. Lös eller avbryt den direkt i målutcheckningen.",
+  "6ef9b3e1bb2eed06": "Den här anslutningen har inte behörighet att avbryta Git-sammanslagningar.",
+  "7bfcb1723704d604": "Avbryta den här sammanslagningen och kassera konfliktlösningen i målutcheckningen?",
+  "140092367a7f0504": "Behåll konflikt",
+  "3ed47fbb6ff5e2fb": [
+    "Verifierat via Git-historik: den här committen ingår redan i",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    "."
+  ],
+  "3029f19d7034123f": "Den här anslutningen har inte behörighet att slå samman lokala Git-grenar.",
+  "288174d9bdda04cb": "Endast lokal sammanslagning. Inget pushas till någon fjärrplats, och varken den lokala grenen eller dess worktree tas bort.",
+  "712ee9a373eee0dd": "Stäng (lös manuellt)",
+  "6af3c04672ac11fb": "Avbryt sammanslagning",
   "65d92859af29b781": "Implement the agreed approach from the discussion.",
   "7af9f16742a88967": "Apply the latest revisions from the discussion.",
   "5bc4df24f3e46e1a": "Enter implementation instructions before dispatching.",
   "3b54075cc5c2a734": "The selected implementation thread is no longer active.",
   "300a517ce30a7907": "Enter follow-up instructions before sending.",
   "8f46de5de62fc5a8": "Choose an available model to implement with.",
+  "0b47e90f52d71751": "Kontrollerar Git-startpunkten. Vänta en stund och försök igen.",
+  "338259d6ec1b8349": "Det gick inte att verifiera Git-startpunkten. Uppdatera förhandsvisningen eller byt till Nuvarande arbetsyta.",
   "3493f8d7f1ba11f6": "This project workspace is not available for creating a worktree.",
   "4b155ec368397cd9": "Implementation",
   "5695b5118fea3184": "Other model…",
+  "cf0e2a41cc9d7222": ["Jämför: ", ["target"]],
   "8c685a97caaca527": "Queue revisions",
   "5fe013c520daa19e": "Send revisions",
   "1196d28e95669af7": "Start implementation",
@@ -24316,6 +24716,7 @@
   "9888dd2741a03e2c": "Uppföljningsrundor i diskussionen",
   "031d07b90f5bd2c9": [["count"], " rundor"],
   "1514525565752a07": "Valfritt: lämna tomt för att köra autonomt tills klart",
+  "64389e2e3a24cb76": "Spara, bekräfta och återuppta",
   "b4bcc1eeec448662": "Spara och återuppta",
   "49565e102b8eb176": "Uppdatera regel",
   "ae366c03031024fe": "Starta autopilot",
@@ -24407,6 +24808,7 @@
   "f561b65c0a07d61e": "Enkel runda",
   "15981ae6ef5ed1e5": "Pausa och fråga mig när…",
   "790a2d46570f6d11": "Lämna tomt för att köra hela vägen genom planering, implementering, granskning och slutgranskning.",
+  "8f2f39c323bf164e": "Implementationstrådens inställningar ändrades:",
   "cce309ec4b310808": "Uppdatera regel",
   "a780192787ba0339": "Stäng av",
   "e16f2229ab0d5497": "Spara Autopilot",
@@ -24630,6 +25032,7 @@
       }
     ]
   ],
+  "c7fb337d2974f1c6": "Slå samman…",
   "72ee914c9f4daed0": "Diskussion med flera agenter",
   "58b8167017271424": "Redigera autopilotregel…",
   "65b09bf61448db6f": "Diskussionsautopilot…",

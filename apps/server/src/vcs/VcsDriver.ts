@@ -22,6 +22,8 @@ export interface VcsCaptureCheckpointInput {
   readonly excludePaths?: ReadonlyArray<string>;
   /** A slow first add can prepare blobs for a future snapshot without publishing a checkpoint. */
   readonly onStagingTimeout?: (prepare: Effect.Effect<void, VcsError>) => void;
+  /** When set, holds index.lock and verifies HEAD branch and staged tree consistency atomically. */
+  readonly expectedBranch?: string;
 }
 
 /**
@@ -94,6 +96,11 @@ export interface VcsDeleteCheckpointRefsInput {
   readonly checkpointRefs: ReadonlyArray<CheckpointRef>;
 }
 
+export interface VcsCleanHeadWithBranch {
+  readonly oid: string;
+  readonly branch: string | null;
+}
+
 export interface VcsCheckpointOps {
   readonly prepareCheckpoint?: (cwd: string) => Effect.Effect<void>;
   /** The range from `previousCheckpointRef`, or null when there is none to compare with. */
@@ -105,6 +112,13 @@ export interface VcsCheckpointOps {
    * Null otherwise. One status, where a capture stages the whole worktree.
    */
   readonly resolveCleanHead: (cwd: string) => Effect.Effect<string | null, VcsError>;
+  /**
+   * Like `resolveCleanHead`, but returns both commit OID and checked-out local branch (`null` when
+   * detached) parsed atomically from one `git status --porcelain=v2 --branch` output.
+   */
+  readonly resolveCleanHeadWithBranch?: (
+    cwd: string,
+  ) => Effect.Effect<VcsCleanHeadWithBranch | null, VcsError>;
   /** Snapshots a folder that was clean at `head` from that commit, without reading its files. */
   readonly captureHeadCheckpoint: (
     input: VcsCaptureHeadCheckpointInput,

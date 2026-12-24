@@ -1150,3 +1150,59 @@ it.effect("restricts custom sync relay configuration to relay configure and writ
     expect(handled).toEqual(["reconnect", "configure"]);
   }).pipe(Effect.scoped),
 );
+
+it.effect(
+  "requires both source-control write and orchestration operate scopes when vcs.removeWorktree detaches an idle thread",
+  () =>
+    Effect.gen(function* () {
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (
+            tag,
+          ): tag is Exclude<
+            keyof typeof RPC_REQUIRED_SCOPES,
+            typeof WS_METHODS.vcsRemoveWorktree
+          > => tag !== WS_METHODS.vcsRemoveWorktree,
+        ),
+      );
+      const handled: Array<string> = [];
+      const handler = group.toLayerHandler(WS_METHODS.vcsRemoveWorktree, (input) =>
+        Effect.sync(() => {
+          handled.push(input.detachIdleThreadId ?? "plain");
+        }),
+      );
+
+      const vcsOnlyClient = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(Layer.merge(handler, RpcAuthorization.layer([AuthSourceControlWriteScope]))),
+      );
+      yield* vcsOnlyClient[WS_METHODS.vcsRemoveWorktree]({
+        cwd: "/repo",
+        path: "/repo-wt",
+      });
+      expect(
+        yield* vcsOnlyClient[WS_METHODS.vcsRemoveWorktree]({
+          cwd: "/repo",
+          path: "/repo-wt",
+          detachIdleThreadId: ThreadId.make("thread-idle-1"),
+        }).pipe(Effect.flip),
+      ).toMatchObject({
+        _tag: "EnvironmentAuthorizationError",
+        requiredPermission: AuthOrchestrationOperateScope,
+      });
+
+      const bothScopesClient = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.merge(
+            handler,
+            RpcAuthorization.layer([AuthSourceControlWriteScope, AuthOrchestrationOperateScope]),
+          ),
+        ),
+      );
+      yield* bothScopesClient[WS_METHODS.vcsRemoveWorktree]({
+        cwd: "/repo",
+        path: "/repo-wt",
+        detachIdleThreadId: ThreadId.make("thread-idle-1"),
+      });
+      expect(handled).toEqual(["plain", "thread-idle-1"]);
+    }).pipe(Effect.scoped),
+);

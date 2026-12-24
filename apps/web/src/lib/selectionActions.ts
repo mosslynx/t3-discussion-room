@@ -82,6 +82,7 @@ export function observeSelectionActions({
   getActionElement,
   restoreAfterScroll = false,
   immediateMultiClick = false,
+  allowInteractiveSelector,
   onSelection,
   onDismiss,
 }: {
@@ -93,6 +94,8 @@ export function observeSelectionActions({
    * interval. The action must then sit clear of the spot where a following click lands.
    */
   immediateMultiClick?: boolean;
+  /** Interactive elements matching this selector may still start a text selection drag. */
+  allowInteractiveSelector?: string;
   /** `release` is where a single-click mouse or pen drag let go; null for every other selection. */
   onSelection: (release: SelectionPoint | null) => void;
   onDismiss: (reason: "interaction" | "cancel") => void;
@@ -158,7 +161,8 @@ export function observeSelectionActions({
   const onSelectionStart = (event: PointerEvent) => {
     if (!event.isPrimary) return;
     const target = event.target as Element | null;
-    if (target?.closest("button, [role=button]")) return;
+    const button = target?.closest("button, [role=button]");
+    if (button && (!allowInteractiveSelector || !button.matches(allowInteractiveSelector))) return;
     gestureActive = event.button === 0 && !event.defaultPrevented;
     dismissed = !gestureActive;
     touch = event.pointerType === "touch";

@@ -5,6 +5,7 @@ import {
   formatDiscussionQueuedScope,
 } from "@t3tools/client-runtime/discussion";
 import type {
+  ComposerContextId,
   DiscussionInput,
   DiscussionMessage,
   ProviderDriverKind,
@@ -27,6 +28,7 @@ import {
   completeLeadingMemberMention,
   extractLeadingMentionQuery,
   matchesLeadingMentionQuery,
+  type DiscussionConversationReference,
 } from "./discussionHelpers";
 import {
   discussionMemberMentionPillClasses,
@@ -36,6 +38,7 @@ import {
 export interface DiscussionComposerMentionMember {
   readonly index: number;
   readonly name: string;
+  readonly accountTag?: string | null | undefined;
   readonly provider?: {
     readonly driver: ProviderDriverKind;
     readonly iconUrl?: string | undefined;
@@ -92,6 +95,9 @@ export interface DiscussionComposerProps {
   readonly runningProgress?: DiscussionComposerRunningProgress | null;
   readonly stagedReview?: DiscussionComposerStagedReview | null;
   readonly onClearStagedReview?: () => void;
+  readonly selectedReferences?: ReadonlyArray<DiscussionConversationReference> | undefined;
+  readonly onRemoveReference?: ((contextId: ComposerContextId) => void) | undefined;
+  readonly onOpenReferencePicker?: (() => void) | undefined;
   readonly busy: boolean;
   readonly disabledReason: string | null;
   readonly onSend: (options?: { readonly interrupt?: boolean }) => void;
@@ -164,8 +170,11 @@ export function DiscussionComposer({ inputRef, ...props }: DiscussionComposerPro
     props.mentionMembers.length > 1 && (mentionTrayManualOpen || autoOpenMentionTray);
   const filteredMentionMembers =
     leadingMentionQuery !== null
-      ? props.mentionMembers.filter((member) =>
-          matchesLeadingMentionQuery(member.name, leadingMentionQuery),
+      ? props.mentionMembers.filter(
+          (member) =>
+            matchesLeadingMentionQuery(member.name, leadingMentionQuery) ||
+            (member.accountTag != null &&
+              member.accountTag.toLowerCase().includes(leadingMentionQuery.toLowerCase())),
         )
       : props.mentionMembers;
   const activeMentionIndices = discussionMentions(props.prompt, props.allMembers) ?? [];
@@ -450,7 +459,7 @@ export function DiscussionComposer({ inputRef, ...props }: DiscussionComposerPro
                   discussionMemberMentionTextClass(member.index),
                 )}
               >
-                {`@${member.name}`}
+                {member.accountTag ? `@${member.name} · ${member.accountTag}` : `@${member.name}`}
               </Text>
             </Pressable>
           ))}
@@ -494,8 +503,81 @@ export function DiscussionComposer({ inputRef, ...props }: DiscussionComposerPro
         </ScrollView>
       ) : null}
 
+      {/* Selected thread/discussion reference chips */}
+      {(props.selectedReferences?.length ?? 0) > 0 ? (
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          keyboardShouldPersistTaps="always"
+          contentContainerClassName="flex-row items-center gap-1.5"
+        >
+          {(props.selectedReferences ?? []).map((record) => {
+            const label = record.title.trim() || record.label;
+            return (
+              <View
+                key={record.contextId}
+                className="max-w-52 flex-row items-center gap-1.5 rounded-full border border-border-subtle bg-grouped-card py-1 pl-2.5 pr-1.5"
+              >
+                <SymbolView
+                  name={
+                    record.kind === "discussion" ? "bubble.left.and.bubble.right" : "text.bubble"
+                  }
+                  size={12}
+                  tintColorClassName="accent-primary"
+                />
+                <Text numberOfLines={1} className="min-w-0 shrink text-xs text-foreground">
+                  {label}
+                </Text>
+                {props.onRemoveReference ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={gt`Remove ${{ label }}`}
+                    hitSlop={6}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      props.onRemoveReference?.(record.contextId);
+                    }}
+                    className="rounded-full p-0.5 active:opacity-60"
+                  >
+                    <SymbolView name="xmark" size={11} tintColorClassName="accent-icon-subtle" />
+                  </Pressable>
+                ) : null}
+              </View>
+            );
+          })}
+        </ScrollView>
+      ) : null}
+
       {/* Clean 1-row input capsule */}
       <View className="flex-row items-end gap-1.5 rounded-3xl border border-composer-border bg-composer-surface px-2.5 py-1.5">
+        {props.onOpenReferencePicker ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={gt`Reference threads or discussions`}
+            disabled={props.busy}
+            hitSlop={6}
+            onPress={() => {
+              void Haptics.selectionAsync();
+              props.onOpenReferencePicker?.();
+            }}
+            className={cn(
+              "mb-0.5 size-9 items-center justify-center rounded-full active:opacity-70",
+              (props.selectedReferences?.length ?? 0) > 0 ? "bg-update" : "bg-transparent",
+              props.busy && "opacity-45",
+            )}
+          >
+            <SymbolView
+              name="link"
+              size={16}
+              tintColorClassName={
+                (props.selectedReferences?.length ?? 0) > 0
+                  ? "accent-primary"
+                  : "accent-icon-subtle"
+              }
+            />
+          </Pressable>
+        ) : null}
+
         {props.mentionMembers.length > 1 ? (
           <Pressable
             accessibilityRole="button"

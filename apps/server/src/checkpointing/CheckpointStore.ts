@@ -11,6 +11,7 @@ import type {
   VcsCaptureCheckpointInput,
   VcsCheckpointOps,
   VcsCheckpointRange,
+  VcsCleanHeadWithBranch,
 } from "../vcs/VcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
@@ -88,6 +89,10 @@ export class CheckpointStore extends Context.Service<
      * Null otherwise. One status, where a capture stages the whole worktree.
      */
     readonly resolveCleanHead: (cwd: string) => Effect.Effect<string | null, CheckpointStoreError>;
+
+    readonly resolveCleanHeadWithBranch?: (
+      cwd: string,
+    ) => Effect.Effect<VcsCleanHeadWithBranch | null, CheckpointStoreError>;
 
     /** Snapshots a folder that was clean at `head` from that commit, without reading its files. */
     readonly captureHeadCheckpoint: (
@@ -175,6 +180,17 @@ export const make = Effect.gen(function* () {
     return yield* checkpoints.resolveCleanHead(cwd);
   });
 
+  const resolveCleanHeadWithBranch: NonNullable<
+    CheckpointStore["Service"]["resolveCleanHeadWithBranch"]
+  > = Effect.fn("CheckpointStore.resolveCleanHeadWithBranch")(function* (cwd) {
+    const checkpoints = yield* resolveCheckpoints(cwd);
+    if (checkpoints.resolveCleanHeadWithBranch !== undefined) {
+      return yield* checkpoints.resolveCleanHeadWithBranch(cwd);
+    }
+    const oid = yield* checkpoints.resolveCleanHead(cwd);
+    return oid === null ? null : { oid, branch: null };
+  });
+
   const captureHeadCheckpoint: CheckpointStore["Service"]["captureHeadCheckpoint"] = Effect.fn(
     "CheckpointStore.captureHeadCheckpoint",
   )(function* (input) {
@@ -235,6 +251,7 @@ export const make = Effect.gen(function* () {
     prepareProjectCheckpoint,
     captureCheckpoint,
     resolveCleanHead,
+    resolveCleanHeadWithBranch,
     captureHeadCheckpoint,
     hasCheckpointRef,
     copyCheckpointRef,

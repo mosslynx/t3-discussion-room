@@ -21,6 +21,10 @@ import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 import type {
   GitManagerServiceError,
+  VcsImplementationCompareTarget,
+  VcsImplementationStatusItem,
+  VcsImplementationStatusesInput,
+  VcsImplementationStatusesResult,
   VcsStatusInput,
   VcsBranchStatus,
   VcsStatusLocalResult,
@@ -30,10 +34,14 @@ import type {
   VcsStatusStreamEvent,
   VcsStatusSubscriptionInput,
 } from "@t3tools/contracts";
-import { DEFAULT_AUTOMATIC_GIT_FETCH_INTERVAL } from "@t3tools/contracts";
+import {
+  DEFAULT_AUTOMATIC_GIT_FETCH_INTERVAL,
+  VCS_IMPLEMENTATION_STATUS_MAX_BATCH,
+} from "@t3tools/contracts";
 import { mergeGitStatusParts } from "@t3tools/shared/git";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { routineSpan, withoutRoutineSpans } from "@t3tools/shared/observability";
+import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
@@ -48,6 +56,8 @@ const VCS_STATUS_REFRESH_FAILURE_MAX_DELAY = Duration.minutes(15);
 // Polls that publish nothing back off up to this; any published change resumes the interval.
 const VCS_STATUS_IDLE_POLL_MAX_DELAY = Duration.minutes(5);
 const VCS_STATUS_CACHE_CAPACITY = 256;
+const IMPLEMENTATION_ANCESTRY_CACHE_CAPACITY = 512;
+const COMMIT_OID_PATTERN = /^[0-9a-f]{40,64}$/i;
 const MAX_FAILURE_DIAGNOSTIC_VALUES = 8;
 // A held index.lock fails the read, and its removal moves no HEAD to trigger another.
 const CHECKOUT_REFRESH_RETRY = Schedule.exponential(Duration.seconds(1)).pipe(
@@ -306,6 +316,14 @@ export class VcsStatusBroadcaster extends Context.Service<
     readonly streamStatus: (
       input: VcsStatusSubscriptionInput,
     ) => Stream.Stream<VcsStatusStreamEvent, GitManagerServiceError>;
+    /** On-demand batched local branch/worktree status for visible discussion implementation rows. */
+    readonly getImplementationStatuses: (
+      input: VcsImplementationStatusesInput,
+      options?: {
+        readonly isKnownWorkspace?: (cwd: string) => Effect.Effect<boolean>;
+      },
+    ) => Effect.Effect<VcsImplementationStatusesResult, GitManagerServiceError>;
+    readonly invalidateImplementationStatuses: (cwd: string) => Effect.Effect<void>;
   }
 >()("t3/vcs/VcsStatusBroadcaster") {}
 
@@ -412,6 +430,49 @@ export const make = Effect.gen(function* () {
     Scope.close(scope, Exit.void),
   );
   const detailedSubscribers = new Map<string, number>();
+  // Keyed by `${commonGitDir}\0${sourceOid}\0${targetRef}\0${targetOid}`; invalidated on ref/watcher events.
+  const implementationAncestryCache = new Map<
+    string,
+    {
+      readonly commonGitDir: string;
+      readonly result: GitVcsDriver.ImplementationAncestryCheckResult;
+    }
+  >();
+  const cwdToCommonGitDir = new Map<string, string>();
+  const recordCwdCommonGitDir = (cwd: string, commonGitDir: string) => {
+    const normalized = normalizeProjectPathForComparison(cwd);
+    cwdToCommonGitDir.delete(normalized);
+    cwdToCommonGitDir.set(normalized, commonGitDir);
+    if (cwdToCommonGitDir.size > IMPLEMENTATION_ANCESTRY_CACHE_CAPACITY) {
+      const oldest = cwdToCommonGitDir.keys().next().value;
+      if (oldest !== undefined) cwdToCommonGitDir.delete(oldest);
+    }
+  };
+  const invalidateImplementationAncestryForCwd = (cwd: string) => {
+    if (implementationAncestryCache.size === 0) return;
+    const commonGitDir = cwdToCommonGitDir.get(normalizeProjectPathForComparison(cwd));
+    if (commonGitDir === undefined) {
+      implementationAncestryCache.clear();
+      return;
+    }
+    for (const [key, entry] of implementationAncestryCache) {
+      if (entry.commonGitDir === commonGitDir) {
+        implementationAncestryCache.delete(key);
+      }
+    }
+  };
+  const putImplementationAncestry = (
+    cacheKey: string,
+    commonGitDir: string,
+    result: GitVcsDriver.ImplementationAncestryCheckResult,
+  ) => {
+    implementationAncestryCache.delete(cacheKey);
+    implementationAncestryCache.set(cacheKey, { commonGitDir, result });
+    if (implementationAncestryCache.size > IMPLEMENTATION_ANCESTRY_CACHE_CAPACITY) {
+      const oldest = implementationAncestryCache.keys().next().value;
+      if (oldest !== undefined) implementationAncestryCache.delete(oldest);
+    }
+  };
   const branches = new Map<
     string,
     {
@@ -437,6 +498,7 @@ export const make = Effect.gen(function* () {
     }
     const revision = ++branchRevision;
     branches.set(cwd, { refName, isRepo, revision, observation });
+    invalidateImplementationAncestryForCwd(cwd);
     noteActivity(cwd);
     yield* PubSub.publish(branchChangesPubSub, { cwd, refName, isRepo, revision });
   });
@@ -687,6 +749,7 @@ export const make = Effect.gen(function* () {
 
   const refreshLocalStatusCore = Effect.fn("VcsStatusBroadcaster.refreshLocalStatusCore")(
     function* (cwd: string) {
+      invalidateImplementationAncestryForCwd(cwd);
       const requestedAt = (localRefreshRequests.get(cwd) ?? 0) + 1;
       localRefreshRequests.set(cwd, requestedAt);
       return yield* localRefreshLocks.withLock(
@@ -1464,6 +1527,7 @@ export const make = Effect.gen(function* () {
           Effect.sync(() => {
             branchConfirmedUnder.delete(cwd);
             headGenerations.set(cwd, (headGenerations.get(cwd) ?? 0) + 1);
+            invalidateImplementationAncestryForCwd(cwd);
           }),
         ),
         // A rebase moves HEAD many times; refresh once for whatever arrived during a refresh.
@@ -1672,6 +1736,359 @@ export const make = Effect.gen(function* () {
       }),
     );
 
+  const invalidateImplementationStatuses: VcsStatusBroadcaster["Service"]["invalidateImplementationStatuses"] =
+    Effect.fn("VcsStatusBroadcaster.invalidateImplementationStatuses")(function* (rawCwd) {
+      const cwd = yield* withFileSystem(normalizeCwd(rawCwd));
+      invalidateImplementationAncestryForCwd(rawCwd);
+      invalidateImplementationAncestryForCwd(cwd);
+    });
+
+  const unknownImplementationItem = (id: string): VcsImplementationStatusItem => ({
+    id,
+    worktreePresent: false,
+    branch: null,
+    sourceOid: null,
+    dirty: null,
+    compareTarget: null,
+    mergeState: "unknown",
+    confidence: "unknown",
+    aheadCount: null,
+    behindCount: null,
+    mergeInProgress: false,
+    activeMergeOperationId: null,
+    targetCheckoutPath: null,
+    targetBranch: null,
+    targetBranchOid: null,
+    targetDirty: null,
+  });
+
+  const getImplementationStatuses: VcsStatusBroadcaster["Service"]["getImplementationStatuses"] =
+    Effect.fn("VcsStatusBroadcaster.getImplementationStatuses")(function* (input, options) {
+      const boundedItems = input.items.slice(0, VCS_IMPLEMENTATION_STATUS_MAX_BATCH);
+      if (boundedItems.length === 0) {
+        return { items: [] };
+      }
+      const isKnownWorkspace = options?.isKnownWorkspace;
+      // Validate each item's workspace trust by original request index; missing post-cleanup
+      // worktree paths fall back to local branch resolution inside the verified projectCwd.
+      const resolvedEntries = yield* Effect.forEach(
+        boundedItems,
+        Effect.fnUntraced(function* (item) {
+          if (isKnownWorkspace === undefined) {
+            return {
+              trusted: true as const,
+              item,
+              worktreePath: item.worktreePath?.trim() || null,
+            };
+          }
+          const projectAllowed = yield* isKnownWorkspace(item.projectCwd);
+          if (!projectAllowed) {
+            return { trusted: false as const, item };
+          }
+          const rawWorktree = item.worktreePath?.trim() || null;
+          if (rawWorktree === null) {
+            return { trusted: true as const, item, worktreePath: null };
+          }
+          const lstatState = yield* fs.lstat(path.resolve(rawWorktree)).pipe(
+            Effect.as("exists" as const),
+            Effect.catchTags({
+              PlatformError: (error) =>
+                Effect.succeed(
+                  error.reason._tag === "NotFound" ? ("not_found" as const) : ("error" as const),
+                ),
+            }),
+          );
+          if (lstatState === "not_found") {
+            return { trusted: true as const, item, worktreePath: null };
+          }
+          const worktreeAllowed = yield* isKnownWorkspace(rawWorktree);
+          if (!worktreeAllowed) {
+            return { trusted: false as const, item };
+          }
+          return { trusted: true as const, item, worktreePath: rawWorktree };
+        }),
+        { concurrency: 8 },
+      );
+
+      const normalizedProjectCwds = yield* Effect.forEach(
+        resolvedEntries,
+        (entry) =>
+          entry.trusted
+            ? withFileSystem(normalizeCwd(entry.item.projectCwd))
+            : Effect.succeed<string | null>(null),
+        { concurrency: 8 },
+      );
+
+      // Deduplicate repo snapshots across all visible trusted rows sharing the same project checkout.
+      const uniqueProjectCwds = [
+        ...new Set(normalizedProjectCwds.filter((cwd): cwd is string => cwd !== null)),
+      ];
+      const repoSnapshots = new Map<string, GitVcsDriver.ImplementationRepoSnapshot>();
+      yield* Effect.forEach(
+        uniqueProjectCwds,
+        (projectCwd) =>
+          workflow
+            .inspectImplementationRepoSnapshot(
+              projectCwd,
+              isKnownWorkspace === undefined ? undefined : { isKnownWorkspace },
+            )
+            .pipe(
+              Effect.flatMap((snapshot) =>
+                Effect.gen(function* () {
+                  if (
+                    snapshot.isRepo &&
+                    snapshot.realTopLevel !== null &&
+                    isKnownWorkspace !== undefined &&
+                    !(yield* isKnownWorkspace(snapshot.realTopLevel))
+                  ) {
+                    return;
+                  }
+                  repoSnapshots.set(projectCwd, snapshot);
+                  if (snapshot.commonGitDir !== null) {
+                    recordCwdCommonGitDir(projectCwd, snapshot.commonGitDir);
+                    if (snapshot.realTopLevel !== null) {
+                      recordCwdCommonGitDir(snapshot.realTopLevel, snapshot.commonGitDir);
+                    }
+                  }
+                }),
+              ),
+            ),
+        { concurrency: 4, discard: true },
+      );
+
+      // Deduplicate worktree inspections per (commonGitDir, worktreePath) within this batch.
+      const worktreeInspections = new Map<string, GitVcsDriver.ImplementationWorktreeInspection>();
+      const worktreeTargets = new Map<
+        string,
+        { readonly worktreePath: string; readonly expectedCommonGitDir: string }
+      >();
+      for (let index = 0; index < resolvedEntries.length; index++) {
+        const entry = resolvedEntries[index]!;
+        if (!entry.trusted || entry.worktreePath === null) continue;
+        const normalizedProjectCwd = normalizedProjectCwds[index];
+        if (normalizedProjectCwd === null || normalizedProjectCwd === undefined) continue;
+        const repo = repoSnapshots.get(normalizedProjectCwd);
+        if (!repo?.isRepo || repo.commonGitDir === null) continue;
+        const key = `${repo.commonGitDir}\0${normalizeProjectPathForComparison(entry.worktreePath)}`;
+        if (!worktreeTargets.has(key)) {
+          worktreeTargets.set(key, {
+            worktreePath: entry.worktreePath,
+            expectedCommonGitDir: repo.commonGitDir,
+          });
+        }
+      }
+      yield* Effect.forEach(
+        [...worktreeTargets.entries()],
+        ([key, target]) =>
+          workflow.inspectImplementationWorktree(target).pipe(
+            Effect.tap((inspection) =>
+              Effect.sync(() => {
+                worktreeInspections.set(key, inspection);
+                if (inspection.sameRepo) {
+                  recordCwdCommonGitDir(target.worktreePath, target.expectedCommonGitDir);
+                }
+              }),
+            ),
+          ),
+        { concurrency: 6, discard: true },
+      );
+
+      const batchAncestryResults = new Map<
+        string,
+        GitVcsDriver.ImplementationAncestryCheckResult
+      >();
+      const resolvedExplicitOids = new Map<string, string | null>();
+      const results: VcsImplementationStatusItem[] = [];
+
+      for (let index = 0; index < resolvedEntries.length; index++) {
+        const entry = resolvedEntries[index]!;
+        const item = entry.item;
+        const normalizedProjectCwd = normalizedProjectCwds[index];
+        if (!entry.trusted || normalizedProjectCwd === null || normalizedProjectCwd === undefined) {
+          results.push(unknownImplementationItem(item.id));
+          continue;
+        }
+        const repo = repoSnapshots.get(normalizedProjectCwd);
+        if (!repo?.isRepo || repo.commonGitDir === null || repo.realTopLevel === null) {
+          results.push(unknownImplementationItem(item.id));
+          continue;
+        }
+        const commonGitDir = repo.commonGitDir;
+        const repoTopLevel = repo.realTopLevel;
+        const requestedWorktree = entry.worktreePath;
+        const resolveLocalBranchHint = (raw: string | null | undefined): string | null => {
+          const trimmed = raw?.trim() || "";
+          if (!trimmed) return null;
+          if (repo.localBranches.has(trimmed)) return trimmed;
+          if (trimmed.startsWith("refs/heads/")) {
+            const stripped = trimmed.slice("refs/heads/".length);
+            if (stripped && repo.localBranches.has(stripped)) return stripped;
+            return stripped || null;
+          }
+          return trimmed;
+        };
+        const hintBranch = resolveLocalBranchHint(item.branch);
+
+        let worktreePresent = false;
+        let branch: string | null = null;
+        let sourceOid: string | null = null;
+        let dirty: boolean | null = null;
+        let itemMergeInProgress = false;
+        let headDetachedUnreferenced = false;
+
+        if (requestedWorktree !== null) {
+          const wtKey = `${commonGitDir}\0${normalizeProjectPathForComparison(requestedWorktree)}`;
+          const inspection = worktreeInspections.get(wtKey);
+          if (inspection?.present && inspection.sameRepo) {
+            worktreePresent = true;
+            branch = inspection.branch;
+            sourceOid = inspection.headOid;
+            dirty = inspection.dirty;
+            itemMergeInProgress = inspection.mergeInProgress;
+            headDetachedUnreferenced = inspection.headDetachedUnreferenced === true;
+          } else if (inspection?.present && !inspection.sameRepo) {
+            // Directory exists on disk but is corrupted or belongs to another repo; report unknown.
+            worktreePresent = false;
+            dirty = null;
+          } else {
+            // Worktree missing on disk: only resolve sourceOid if the named local branch still exists.
+            worktreePresent = false;
+            dirty = null;
+            if (hintBranch !== null) {
+              const localOid = repo.localBranches.get(hintBranch) ?? null;
+              if (localOid !== null) {
+                branch = hintBranch;
+                sourceOid = localOid;
+              }
+            }
+          }
+        } else if (hintBranch !== null) {
+          const localOid = repo.localBranches.get(hintBranch) ?? null;
+          if (localOid !== null) {
+            branch = hintBranch;
+            sourceOid = localOid;
+          }
+        }
+
+        let compareTarget: VcsImplementationCompareTarget | null = null;
+        const requestedCompareRef = item.compareTargetRef?.trim() || null;
+        if (requestedCompareRef !== null) {
+          const resolvedCompareBranch = resolveLocalBranchHint(requestedCompareRef);
+          const branchOid =
+            resolvedCompareBranch !== null
+              ? (repo.localBranches.get(resolvedCompareBranch) ?? null)
+              : null;
+          if (branchOid !== null && resolvedCompareBranch !== null) {
+            compareTarget = {
+              refName: resolvedCompareBranch,
+              oid: branchOid,
+              source: "delivery_compare_base",
+            };
+          } else if (COMMIT_OID_PATTERN.test(requestedCompareRef)) {
+            const oidKey = `${commonGitDir}\0${requestedCompareRef}`;
+            let resolvedOid = resolvedExplicitOids.get(oidKey);
+            if (resolvedOid === undefined) {
+              resolvedOid = yield* workflow.resolveImplementationCommitOid({
+                cwd: repoTopLevel,
+                revision: requestedCompareRef,
+              });
+              resolvedExplicitOids.set(oidKey, resolvedOid);
+            }
+            if (resolvedOid !== null) {
+              compareTarget = {
+                refName: requestedCompareRef,
+                oid: resolvedOid,
+                source: "delivery_compare_base",
+              };
+            }
+          }
+        } else if (repo.defaultBranch !== null && repo.localBranches.has(repo.defaultBranch)) {
+          compareTarget = {
+            refName: repo.defaultBranch,
+            oid: repo.localBranches.get(repo.defaultBranch)!,
+            source: "default_branch",
+          };
+        } else if (repo.targetBranch !== null && repo.targetBranchOid !== null) {
+          compareTarget = {
+            refName: repo.targetBranch,
+            oid: repo.targetBranchOid,
+            source: "project_head",
+          };
+        } else if (repo.targetBranchOid !== null) {
+          compareTarget = {
+            refName: "HEAD",
+            oid: repo.targetBranchOid,
+            source: "project_head",
+          };
+        }
+
+        let ancestry: GitVcsDriver.ImplementationAncestryCheckResult = {
+          mergeState: "unknown",
+          confidence: "unknown",
+          aheadCount: null,
+          behindCount: null,
+        };
+        if (sourceOid !== null && compareTarget !== null) {
+          const cacheKey = `${commonGitDir}\0${sourceOid}\0${compareTarget.refName}\0${compareTarget.oid}`;
+          const batchCached = batchAncestryResults.get(cacheKey);
+          if (batchCached !== undefined) {
+            ancestry = batchCached;
+          } else {
+            const cached =
+              input.refresh === true ? undefined : implementationAncestryCache.get(cacheKey);
+            if (cached !== undefined) {
+              // Refresh LRU order.
+              putImplementationAncestry(cacheKey, commonGitDir, cached.result);
+              ancestry = cached.result;
+            } else {
+              ancestry = yield* workflow.checkImplementationAncestry({
+                cwd: repoTopLevel,
+                sourceOid,
+                targetOid: compareTarget.oid,
+              });
+              if (ancestry.confidence !== "unknown") {
+                putImplementationAncestry(cacheKey, commonGitDir, ancestry);
+              }
+            }
+            batchAncestryResults.set(cacheKey, ancestry);
+          }
+        }
+
+        // Require BOTH sourceRef and sourceOid to match so two branches at the same commit
+        // never inherit each other's activeMergeOperationId.
+        const activeMergeOperationId =
+          repo.activeMergeOperation !== null &&
+          branch !== null &&
+          sourceOid !== null &&
+          repo.activeMergeOperation.sourceRef === branch &&
+          repo.activeMergeOperation.sourceOid.toLowerCase() === sourceOid.toLowerCase()
+            ? repo.activeMergeOperation.operationId
+            : null;
+
+        results.push({
+          id: item.id,
+          worktreePresent,
+          branch,
+          sourceOid,
+          dirty,
+          compareTarget,
+          mergeState: ancestry.mergeState,
+          confidence: ancestry.confidence,
+          aheadCount: ancestry.aheadCount,
+          behindCount: ancestry.behindCount,
+          mergeInProgress: repo.targetMergeInProgress || itemMergeInProgress,
+          activeMergeOperationId,
+          targetCheckoutPath: repo.realTopLevel,
+          targetBranch: repo.targetBranch,
+          targetBranchOid: repo.targetBranchOid,
+          targetDirty: repo.targetDirty,
+          ...(headDetachedUnreferenced ? { headDetachedUnreferenced: true } : {}),
+        });
+      }
+
+      return { items: results };
+    });
+
   return VcsStatusBroadcaster.of({
     streamBranchStatus,
     refreshBranchStatus,
@@ -1684,6 +2101,8 @@ export const make = Effect.gen(function* () {
     refreshStatus: shareQueuedRefreshStatus,
     refreshPullRequestStatus,
     streamStatus,
+    getImplementationStatuses,
+    invalidateImplementationStatuses,
   });
 });
 

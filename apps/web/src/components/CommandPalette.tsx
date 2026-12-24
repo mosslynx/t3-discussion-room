@@ -2608,6 +2608,11 @@ function OpenCommandPaletteDialog(props: {
         return {
           kind: "action",
           value: `discussion:${discussion.environmentId}:${discussion.run.runId}`,
+          discussionRef: {
+            environmentId: discussion.environmentId,
+            runId: discussion.run.runId,
+          },
+          searchTitle: plainTitle,
           searchTerms: [
             plainTitle,
             ...(projectDisplayName ? [projectDisplayName] : []),

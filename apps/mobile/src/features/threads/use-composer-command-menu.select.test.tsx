@@ -61,6 +61,7 @@ import {
   composerContextImportsAtom,
   getComposerDraftSnapshot,
   setComposerContextImporting,
+  setComposerDraftContext,
 } from "../../state/use-composer-drafts";
 import { useComposerCommandMenu } from "./use-composer-command-menu";
 
@@ -304,5 +305,79 @@ it("gates visible thread shell subscriptions until @ is typed and reflects live 
   } finally {
     act(() => root.unmount());
     appAtomRegistry.set(visibleThreadShellsAtom, []);
+  }
+});
+
+it("matches and inserts @ discussion mentions into the composer draft context", async () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const environmentId = EnvironmentId.make("env-1");
+  const onChangeDraftMessage = vi.fn();
+  vi.mocked(getComposerDraftSnapshot).mockReturnValue({
+    text: "Check @api",
+    attachments: [],
+  });
+  vi.mocked(setComposerDraftContext).mockClear();
+  let menu: ReturnType<typeof useComposerCommandMenu> | undefined;
+  function Probe() {
+    menu = useComposerCommandMenu({
+      draftMessage: "Check @api",
+      ownerKey: "draft-disc",
+      environmentId,
+      discussions: [
+        {
+          environmentId,
+          runId: "disc-api",
+          title: "API architecture\nSecond line",
+          updatedAt: "2026-12-20T00:00:00.000Z",
+          archived: false,
+        },
+        {
+          environmentId,
+          runId: "disc-archived",
+          title: "API legacy",
+          updatedAt: "2026-12-20T00:00:00.000Z",
+          archived: true,
+        },
+      ],
+      projectCwd: null,
+      selectedProviderStatus: null,
+      hasThread: true,
+      hasCompactableConversation: false,
+      onChangeDraftMessage,
+      onOpenModelPicker: vi.fn(),
+    });
+    return null;
+  }
+
+  const root = createRoot(document.createElement("div"));
+  try {
+    await act(async () => {
+      root.render(
+        <RegistryContext.Provider value={appAtomRegistry}>
+          <Probe />
+        </RegistryContext.Provider>,
+      );
+    });
+    const discussionItems = menu?.items.filter((item) => item.type === "discussion") ?? [];
+    expect(discussionItems).toHaveLength(1);
+    expect(discussionItems[0]?.label).toBe("API architecture");
+
+    await act(async () => menu?.onSelect(discussionItems[0]!));
+    expect(setComposerDraftContext).toHaveBeenCalledWith("draft-disc", {
+      version: 1,
+      records: [
+        expect.objectContaining({
+          kind: "discussion",
+          environmentId,
+          runId: "disc-api",
+          title: "API architecture",
+        }),
+      ],
+    });
+    expect(onChangeDraftMessage).toHaveBeenCalledWith(
+      expect.stringContaining("[API architecture](t3-context://v1/discussion/"),
+    );
+  } finally {
+    act(() => root.unmount());
   }
 });

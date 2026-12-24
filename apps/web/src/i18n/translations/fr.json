@@ -8,6 +8,8 @@
   "80b5e637e4e2b99b": "Les commentaires doivent être rattachés à une ligne du diff.",
   "ee478f4526b4ca8f": "Fil",
   "e059497cb4d3306a": ["Fil sur ", ["machine"]],
+  "f3ede0dcb3c55710": "Discussion",
+  "ca45d57b2ac7df62": ["Discussion sur ", ["machine"]],
   "921d084f1108785b": "Machine",
   "d168aa43f84324d6": "Vérifier le projet et la branche de base",
   "246f4ced8ab2303e": "Récupérer la branche de base",
@@ -9625,7 +9627,15 @@
   "b764659e41b91f22": "Impossible de lire le fil déposé",
   "7caa0727e1cf8198": "Ce fil dépasse la taille limite des pièces jointes. Essayez un fil plus court.",
   "c19f375703739cc3": "Vérifiez que son environnement est connecté et à jour, puis réessayez.",
+  "335651935fb8d908": "Seules les discussions présentes sur cette machine ou sur une machine associée peuvent être ajoutées à un fil.",
   "880f88aeff828c3d": "Impossible d’ajouter le fil",
+  "dd74f067aa9e5f6f": "Seuls les fils et discussions de cette machine peuvent être référencés dans une discussion.",
+  "a9641ce4f997edba": "Les fils des membres d’une discussion ne peuvent pas être référencés directement.",
+  "91247473411dcbf1": "Limite de références atteinte",
+  "9e13610625381872": "Joignez au maximum 5 fils ou discussions référencés par message.",
+  "ba3fb119bb7b2007": "Impossible d’ajouter la discussion",
+  "f5dc22d23a0ab668": "Déjà dans le contexte",
+  "b826256e009fb69d": "Cette discussion est déjà dans le contexte.",
   "e2255e49d1938b75": "Ce serveur ne prend pas en charge les pièces jointes.",
   "986d460ef539bde2": "Agrandir la zone de saisie",
   "8c0b1d41a7ce30df": "Activez un fournisseur dans les Paramètres",
@@ -10580,6 +10590,7 @@
   "ded43a280aed9f20": "Ouvrir le fil",
   "98dd70ee67990861": "Modifier la règle",
   "458ab15fd7fa1a2d": "Mettre en pause",
+  "f06f85958c993498": "Confirmer et reprendre",
   "85f0584059bc66c8": "Reprendre",
   "dfe4b1bbc1cf57d8": "Arrêt d’urgence",
   "590feb09c4180665": "Arrêter",
@@ -12704,6 +12715,7 @@
   "b0e67819483ba238": "Échec de la copie de la mention",
   "95acc5776c80a51d": "Ouvrez une discussion pour ce projet et réessayez.",
   "da538f16f19de0d3": "Chargement…",
+  "349c4cca5c58656e": "Charger plus de branches",
   "4a60f865b23293c1": ["Rechercher dans les fichiers de ", ["projectName"]],
   "2a318dcf1e4415f9": [["error"], " Cliquez pour réessayer."],
   "2610f6db57c5e312": ["Fichiers de ", ["projectName"]],
@@ -15583,6 +15595,73 @@
   "37819cf9b549b56b": "Résolue",
   "068936885f990c0e": "Revue rejetée",
   "dc828161fb5bae3d": "Pas encore d’activité.",
+  "75581eabeaf0ff2d": "Cette connexion n'a pas l'autorisation de supprimer des worktrees Git.",
+  "cffdde938b2ca7b5": "Un autre fil ou un autre checkout de projet utilise ce dossier de worktree.",
+  "b1bfa2944e0b7ab6": "Impossible de vérifier si un autre fil utilise ce worktree.",
+  "654bb1db03b2d2d1": "Impossible de supprimer le worktree.",
+  "6de5c6209ed9171a": "Worktree supprimé",
+  "251a0a34bb5cb9fb": [
+    ["folder"],
+    " supprimé. La branche locale ",
+    ["branch"],
+    " a été conservée."
+  ],
+  "1571fd1ddd9eeb9c": [["folder"], " supprimé. La branche locale a été conservée."],
+  "b1332e35db7b40af": "Suppression du worktree…",
+  "0b3f4d8b1d156503": "Supprimer le worktree",
+  "18abe79c0e5ea82f": "Ce dossier de worktree est déjà absent ou indisponible.",
+  "36e0d33ba672944f": "Ce fil d'implémentation est actuellement actif. Attendez qu'il se termine avant de nettoyer son worktree.",
+  "c244dda4fdb96e75": "Une fusion Git est actuellement en cours. Résolvez-la ou annulez-la avant de nettoyer le worktree.",
+  "b7638b750662cdd4": "Ce worktree contient des modifications non validées. Validez-les, mettez-les de côté ou annulez-les avant de nettoyer.",
+  "b9434403eeea8232": "Ce worktree est sur un commit HEAD détaché qui n'appartient à aucune branche locale. Créez d'abord une branche afin que ses commits ne deviennent pas orphelins lors de la suppression du worktree.",
+  "c239309a3748f5ab": "Impossible de vérifier si ce worktree est propre. Actualisez l'état avant de nettoyer.",
+  "5a4c2cb67559436e": "Nettoyer le worktree",
+  "2a98bb34922faf02": [
+    "Ce worktree pour ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " ne peut pas encore être supprimé car son commit HEAD détaché n'est enregistré sur aucune branche locale."
+  ],
+  "f14afc03dc2b1f30": [
+    "Supprime le checkout du worktree pour ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " tout en conservant la branche Git locale intacte."
+  ],
+  "fb2f44e8e5439c93": "Actualiser",
+  "9787c1e31b64d856": [
+    "Branche locale conservée :",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "d0c997a80d0a4a23": "Vérification de l'état et de l'occupation du worktree…",
+  "e4496e80ad348152": "Les commits de cette branche ne sont pas encore confirmés comme inclus dans la branche cible. Supprimer uniquement le worktree conserve la branche locale et ses commits.",
+  "29ed3ed965ea1aab": [
+    "Cela supprime uniquement le dossier du worktree sur le disque. La branche locale",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    " ",
+    "et l'historique du fil ne sont pas supprimés."
+  ],
+  "16cafe29dbce5e49": "Cela supprime uniquement le dossier du worktree sur le disque. Votre branche Git locale et l'historique du fil ne sont pas supprimés.",
   "1b6b154e03250c1c": "L’élément lié ne figure pas dans l’activité chargée.",
   "af31ac2ec89b2b15": "Impossible d’enregistrer le titre",
   "c91dc386a8716928": "L’hôte a refusé le nouveau titre.",
@@ -21523,6 +21602,59 @@
   "0808c6b8c472116f": "Revue auto",
   "94113b24658324b2": "Revue en cours…",
   "0b22cb15740a2a75": "Revue prête",
+  "527a7032fcdd54d9": "Conflit de fusion en cours dans le checkout cible.",
+  "92076d163d7dae5f": [
+    "Vérifié par l'historique Git : ce commit est inclus dans ",
+    ["target"],
+    "."
+  ],
+  "7964483d7a512637": "Vérifié par l'historique Git : ce commit est inclus dans la branche cible.",
+  "055f0a9250d028db": ["Dans ", ["target"]],
+  "f58c95f180ebece0": "Fusionné",
+  "c6658c6bcd8bdbbf": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          ["count"],
+          " commit d'avance sur ",
+          ["target"],
+          " selon l'historique Git. Ne détecte pas les fusions squash ou cherry-pick."
+        ],
+        "other": [
+          ["count"],
+          " commits d'avance sur ",
+          ["target"],
+          " selon l'historique Git. Ne détecte pas les fusions squash ou cherry-pick."
+        ]
+      }
+    ]
+  ],
+  "4027c6d8baade379": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          ["count"],
+          " commit d'avance selon l'historique Git. Ne détecte pas les fusions squash ou cherry-pick."
+        ],
+        "other": [
+          ["count"],
+          " commits d'avance selon l'historique Git. Ne détecte pas les fusions squash ou cherry-pick."
+        ]
+      }
+    ]
+  ],
+  "6e467ea5178eb130": ["+", ["count"], " d'avance"],
+  "05810b278c195dce": "Ce worktree contient des modifications non validées.",
+  "0498db9b85428f88": "Impossible de vérifier l'état Git par rapport à la branche cible.",
+  "a57d821895ec02ba": ["Actions Git pour ", ["label"]],
+  "7980f7c98022ba55": "Résoudre ou annuler la fusion…",
+  "6811a36c015a99fa": ["Fusionner dans ", ["target"], "…"],
+  "80452105da33a74d": "Fusionner la branche…",
+  "d420a3aec6ff6867": ["Ajouter ", ["label"], " à la discussion"],
   "0d3e6dcf9adcff76": ["Open ", ["label"], " in all threads"],
   "2fbeff7722c1fa43": "Open in all threads",
   "d659486fcc3a2f0b": [
@@ -22043,7 +22175,10 @@
   "c3fd7899505ddf1b": "Salon principal",
   "236aa5114c46229c": "Cliquez sur + pour démarrer une discussion privée ou de groupe",
   "5d1a5b5b5dd1fa27": "Implementation",
+  "8b0867894aa11cb4": "Fusionnés",
   "364883750b4887b9": "Review",
+  "156e211925e576eb": "Connexion en lecture seule",
+  "3be18295ad8b7299": "Nettoyer le worktree…",
   "381504467600d58c": "Chronologie",
   "5affb17cee84a9d4": "Tout réduire",
   "a0330feaeb33fc9a": "Tout développer",
@@ -24263,6 +24398,7 @@
   "01605bd50b9f42f8": "Impossible de restaurer le membre",
   "7e26ec7df171cc52": "Choisissez des intervenants parmi les destinataires.",
   "6fa50f0ff8b9be39": "Partagez le texte sélectionné au lieu de créer un lien vers un autre fil.",
+  "05f6c9679bb65480": "Supprimez une pièce jointe avant de référencer un autre fil ou une autre discussion.",
   "12ddd7225f98af94": "Ouvrez le fil du membre pour exécuter cette commande.",
   "0c48ba8af6ec42ff": "Terminer sans partager",
   "4edb542f7a9a946d": "Tout le monde",
@@ -24306,6 +24442,116 @@
   "c3b8868d5440b2df": "Choisir des messages",
   "4035d39a0be72138": "Toute la conversation",
   "92635e569c6f3839": "Ajouter au brouillon",
+  "ce61893e3b036d0f": "HEAD actuel de l'espace de travail",
+  "dfc94cdb98d29f20": [["branch"], " (actuelle)"],
+  "8c862ba72559e1df": "Branche de départ",
+  "bc9aad59df10daee": "Rechercher des branches locales",
+  "19133b6661806dcf": "Rechercher des branches locales…",
+  "0a369f8c83a65ace": [
+    [
+      "total",
+      "plural",
+      {
+        "one": ["Affichage de ", ["shown"], " sur ", ["total"], " branche"],
+        "other": ["Affichage de ", ["shown"], " sur ", ["total"], " branches"]
+      }
+    ]
+  ],
+  "efa162727f794125": "Branche de départ",
+  "d307ab5c1f696141": "HEAD actuel de l'espace de travail",
+  "ef6d379c8ed56d9a": "Aucune branche locale correspondante.",
+  "5f0257d528c6e8c4": "Vérification du point de départ Git…",
+  "266872ac86f1b61e": "Impossible de vérifier le point de départ Git de cet espace de travail.",
+  "8abc882577f5aef8": [
+    "Le nouveau worktree part de",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "0e83c4418461f960": [
+    "Le nouveau worktree part de",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    " ",
+    "(HEAD détaché)"
+  ],
+  "ded49b3480699785": [
+    "Le nouveau worktree part de la base de discussion",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "d5e7ac3b6fcfd965": [
+    "Cible de comparaison de livraison :",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    " ",
+    "(",
+    {
+      "t": "span",
+      "i": 3,
+      "c": {
+        "i": 4,
+        "v": "v"
+      }
+    },
+    "). Le nouveau worktree part du commit ci-dessus."
+  ],
+  "e5d87f06d3b1b0f9": [
+    "Cible de comparaison de livraison :",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    ". Le nouveau worktree part du commit ci-dessus."
+  ],
+  "0b1c5ebfd9082f47": [
+    "Base de comparaison de livraison :",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    ". Le nouveau worktree part du commit ci-dessus."
+  ],
+  "66af110f6cb06bca": "Les modifications non validées restent dans votre espace de travail actuel et ne sont pas déplacées ; le nouveau worktree démarre à partir de ce commit.",
+  "d60f5b9ab5dcb052": "Impossible de vérifier la présence de modifications non validées ; toute modification non validée reste dans votre espace de travail actuel et n'est pas déplacée.",
+  "18daeff4447ed508": "Les modifications non validées restent dans votre espace de travail actuel et ne sont pas déplacées vers le nouveau worktree.",
   "61fe3c858b583af6": "Public",
   "f20d4fa397b35bef": ["Replier le tour ", ["number"]],
   "b231893b96e31e41": ["Déplier le tour ", ["number"]],
@@ -24319,6 +24565,31 @@
   "b355615798399629": "Réexaminer l'instantané",
   "53219dc15e8ba803": "Historique à la demande",
   "6dcf64cdcf049fb9": "Contexte principal envoyé avec l’historique visible à rattraper joint en tant que discussion-history.md.",
+  "2a08bca29468d4e0": "Compte",
+  "f9cc0e2cde44bdf3": "Modèle",
+  "867511281a0aa170": "Options du modèle",
+  "9fa77c7eb8f67d9e": "Autorisations",
+  "c21e36b1e3a9d7b6": "Mode d'interaction",
+  "b17ceaf8a10f8503": "Plan",
+  "82a659b9caac96d4": "Par défaut",
+  "5993aa841eb9ff0c": "Par défaut",
+  "9841b0d9f80d2268": [["option"], " désactivé"],
+  "d3e40cadd0dcc122": "Autopilot ne peut pas reprendre tant que cette discussion est terminée, en pause ou archivée.",
+  "e5fe80fd35459b91": "Seul un Autopilot en pause peut reprendre.",
+  "67c634fefe736431": "Cet Autopilot a été arrêté d'urgence et ne peut pas reprendre. Lancez une nouvelle exécution.",
+  "3bd49aa741ce4eee": "L'autorisation d'Autopilot n'est plus disponible. Lancez une nouvelle exécution pour continuer.",
+  "b2b5920d77236656": "Le fil d'implémentation a été dissocié de cette discussion. Lancez une nouvelle exécution.",
+  "3cdb477b90c5b79d": "Le fil d'implémentation est introuvable. Lancez une nouvelle exécution.",
+  "0e99272986fae330": "Le fil d'implémentation a été archivé ou supprimé. Restaurez-le ou lancez une nouvelle exécution.",
+  "d8ea7639854867f5": "Le fil d'implémentation a été marqué comme réglé. Rouvrez-le ou lancez une nouvelle exécution.",
+  "56e701d676cbbb62": "Le fil d'implémentation appartient à un autre projet. Lancez une nouvelle exécution.",
+  "58935de12afa9955": "Le fil d'implémentation n'a pas encore d'historique d'exécution. Attendez sa première exécution ou lancez-en une nouvelle.",
+  "b0d2e3d7e9e4fe59": "Impossible de vérifier le worktree d'implémentation dans Git. Restaurez-le ou lancez une nouvelle exécution.",
+  "2c949c7947c66cc5": "Le fil d'implémentation a basculé entre un worktree et l'espace partagé. Restaurez l'espace d'origine ou lancez une nouvelle exécution.",
+  "83c16eb9dffcb0bb": "Le fil d'implémentation a été déplacé vers un autre chemin de worktree. Restaurez le worktree d'origine ou lancez une nouvelle exécution.",
+  "09901612bc18bef0": "Les limites de mode d'exécution de l'administrateur n'autorisent pas ce mode.",
+  "bf42077b67af0952": "Un autre Autopilot actif utilise actuellement l'espace de travail partagé. Attendez qu'il termine ou lancez-en un nouveau dans un worktree.",
+  "1c177e4f2f09d154": "Autopilot ne peut pas reprendre. Lancez une nouvelle exécution.",
   "8e573c2ebb55b9f4": "L’implémentation a échoué avant d’envoyer un rapport d’étape. Reprenez pour continuer ou examinez les changements manuellement.",
   "b147219b46c54a7b": "L’implémentation a été interrompue avant d’envoyer un rapport d’étape. Reprenez pour continuer ou examinez les changements manuellement.",
   "2dfe54e259ef9a25": "L’implémentation a été annulée avant d’envoyer un rapport d’étape. Reprenez pour continuer ou examinez les changements manuellement.",
@@ -24357,6 +24628,9 @@
   "f453c5c09e5cfa24": "En attente",
   "e9fba13156b12e19": "Le pilote automatique est en pause. Reprenez pour continuer ou arrêtez pour terminer cette exécution.",
   "9017992e3aed6fde": "Pilote automatique · En pause",
+  "6da544fa44ec6364": "Reprise impossible",
+  "719b194fc27e49d3": "Les paramètres du fil d'implémentation ont changé. Confirmez les modifications ci-dessous pour reprendre cet Autopilot.",
+  "f18c2b4e199a0a87": "Paramètres modifiés",
   "1252b5afb39bae93": "Règle déclenchée",
   "111799a1a048b6ab": "En pause",
   "71a476e54b5eb7d4": "Pilote automatique · Livré",
@@ -24541,7 +24815,9 @@
   "4b6fcafd351f47a2": ["Membres (", ["count"], ")"],
   "34a24d32220115ac": "Membres",
   "fa625677c60894e1": "Canaux de discussion",
+  "4ee48d74bd048e53": "Actualiser l'état Git de l'implémentation",
   "384741942eefbb1d": "Linked implementation threads",
+  "ca8ab4a30369e48e": "Fils d'implémentation fusionnés",
   "d99831fc659c1b81": "Implementing…",
   "5ee2df7385dad175": "Réduire toutes les discussions",
   "b55ce68c92447697": "Développer toutes les discussions",
@@ -24554,6 +24830,10 @@
     " or only remove it from this discussion?"
   ],
   "0946ce07515c5007": ["Remove ", ["label"], " from this discussion's implementation list?"],
+  "9b054a0d9c3116c8": "Pilote automatique",
+  "cbbee7d103f37bd4": "Conflit",
+  "48edc94166b3b469": "Non validé",
+  "1b7494da22e37c28": "État indisponible",
   "d66e1eb8eddaf178": ["Members · ", ["count"], " replying"],
   "7cbb077c92b90863": "Members",
   "4533e5bb0ee480d2": "Discussion members",
@@ -24575,15 +24855,144 @@
   "24d5399708e9867d": "Remove from list",
   "190f901b8540f02f": "Delete thread",
   "aadef200ee4bf417": "Matches in other views:",
+  "45ebddbb67831a45": "Impossible de fusionner la branche.",
+  "2d27333c2892f24e": [["source"], " est déjà incluse dans ", ["target"], "."],
+  "aeea1d0189437214": [["target"], " avancée en fast-forward vers ", ["source"], "."],
+  "60e889ffd080360f": [["source"], " fusionnée localement dans ", ["target"], "."],
+  "b2fab2cdbd47bdf7": ["Fusionné dans ", ["target"]],
+  "f83be8122642e84c": "Impossible d'annuler la fusion.",
+  "645317b8a5b13314": "Fusion annulée",
+  "a3218366c7190d75": [["path"], " a été restauré dans son état avant la fusion."],
+  "e43907d37b3e92b0": "Branche inconnue",
+  "a43da805ecc6be2d": "Cible inconnue",
+  "d66935506a5db588": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " commit d'avance sur ", ["target"], " selon l'historique Git."],
+        "other": [["count"], " commits d'avance sur ", ["target"], " selon l'historique Git."]
+      }
+    ]
+  ],
+  "00bd336704a8680c": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " fichier en conflit"],
+        "other": [["count"], " fichiers en conflit"]
+      }
+    ]
+  ],
+  "21f50ae884f99efd": ["Affichage de ", ["shown"], " sur ", ["total"], " fichiers en conflit."],
+  "caa9dd8cef64c920": [
+    "Affichage des ",
+    ["shown"],
+    " premiers fichiers en conflit ; des fichiers en conflit supplémentaires n'ont pas pu être listés."
+  ],
+  "5839c5d598c8ac16": "Annulation de la fusion…",
+  "465d005d7eee430d": "Confirmer l'annulation de la fusion",
+  "6918728f87efdcf5": "Fusion en cours…",
+  "35c4dd05de46ba05": ["Fusionner dans ", ["target"]],
+  "18bd73747fce5ed3": "Confirmer la fusion",
+  "6b98172b10e28ab9": "La branche d'implémentation a avancé vers un commit plus récent depuis l'ouverture de cette fenêtre. Vérifiez les commits mis à jour et confirmez à nouveau.",
+  "8a21992d9cfa5f91": "La branche cible a avancé vers un commit plus récent depuis l'ouverture de cette fenêtre. Vérifiez les commits mis à jour et confirmez à nouveau.",
+  "c4885a42cd07cceb": "Le worktree d'implémentation contient des modifications non validées. Validez-les ou mettez-les de côté avant de fusionner.",
+  "ff7e0fe5a0a774cb": "Le checkout cible contient des modifications non validées. Validez-les ou mettez-les de côté avant de fusionner.",
+  "c61727026b36ed55": "La branche cible n'est plus extraite dans l'espace de travail cible.",
+  "c67792327ad94e80": "La branche cible est extraite dans un autre worktree. Basculez ou fusionnez depuis ce checkout.",
+  "7804378e2f180171": "Une opération Git est déjà en cours dans le checkout cible.",
+  "bef1aa254109c156": "Une autre opération Git est en cours sur ce checkout. Attendez qu'elle se termine puis réessayez.",
+  "f1da339522aabcd7": "Ce conflit de fusion a été déclenché par une autre opération et ne peut pas être annulé d'ici.",
+  "e92a24300617f091": "Aucune fusion n'est en cours à annuler.",
+  "88412f2582f04ed4": "La branche d'implémentation et la branche cible sont identiques.",
+  "7a35c2d9b4cb9be4": "Le worktree d'implémentation n'appartient pas au même dépôt Git que le checkout cible.",
+  "71c77f3b34a1152e": "Cet espace de travail n'est pas autorisé à effectuer des fusions Git locales.",
+  "8819a319b7632281": "Le chemin cible n'est pas un dépôt Git.",
+  "3d765da1b93dbfa4": "La branche d'implémentation est introuvable dans ce dépôt.",
+  "6eff4d7794a7a739": "La branche cible est introuvable dans ce dépôt.",
+  "6fbb0910a92708f0": "Impossible de résoudre la branche d'implémentation ou son dernier commit.",
+  "f80494142fb3ea97": "Impossible de résoudre le checkout de la branche cible dans ce dépôt.",
+  "d103f67216b5187d": "La branche cible n'est actuellement pas extraite dans l'espace de travail cible.",
+  "fb92b663aff82915": "Une fusion Git ou une autre opération du dépôt est déjà en cours dans le checkout cible.",
+  "5fad15e80dff247f": "Impossible de vérifier l'état Git. Actualisez l'état avant de fusionner.",
+  "3c957710bf98f5d5": "Fusion interrompue par des conflits",
+  "73494d816f8fe548": "Fusionner la branche d'implémentation",
+  "bc024d86afb88ba5": "Le conflit de fusion est conservé dans le checkout cible afin que vous puissiez le résoudre manuellement ou annuler la fusion.",
+  "6d33e8283edaacf8": [
+    "Vérifiez les commits locaux source et cible pour ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " ",
+    "avant de fusionner."
+  ],
+  "483a9dcf4a0bb9be": [
+    "Checkout cible :",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "0edfa1649de3bb34": "Actualiser",
+  "8acb56d2e2f28ae6": "Vérification de l'état local de la branche…",
+  "9fa44cc9bb150c90": "État de conflit conservé dans le checkout cible",
+  "e2a95d4d082d445c": [
+    "Ouvrez",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    " ",
+    "pour résoudre les conflits manuellement, ou annulez la fusion ci-dessous pour restaurer le checkout cible."
+  ],
+  "5ce01a512271904c": "Fichiers en conflit",
+  "c11b791884f5f0da": "Certains chemins en conflit n'ont pas pu être listés automatiquement. Exécutez git status dans la copie cible pour inspecter tous les conflits.",
+  "58b2274dde3d4b71": "Cette fusion n'a pas été lancée depuis cette action. Résolvez-la ou annulez-la directement dans le checkout cible.",
+  "6ef9b3e1bb2eed06": "Cette connexion n'a pas l'autorisation d'annuler des fusions Git.",
+  "7bfcb1723704d604": "Annuler cette fusion et abandonner l'avancement de la résolution de conflits dans le checkout cible ?",
+  "140092367a7f0504": "Conserver le conflit",
+  "3ed47fbb6ff5e2fb": [
+    "Vérifié par l'historique Git : ce commit est déjà inclus dans",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    "."
+  ],
+  "3029f19d7034123f": "Cette connexion n'a pas l'autorisation de fusionner des branches Git locales.",
+  "288174d9bdda04cb": "Fusion locale uniquement. Rien ne sera poussé vers un dépôt distant, et ni la branche locale ni son worktree ne seront supprimés.",
+  "712ee9a373eee0dd": "Fermer (résoudre manuellement)",
+  "6af3c04672ac11fb": "Annuler la fusion",
   "65d92859af29b781": "Implement the agreed approach from the discussion.",
   "7af9f16742a88967": "Apply the latest revisions from the discussion.",
   "5bc4df24f3e46e1a": "Enter implementation instructions before dispatching.",
   "3b54075cc5c2a734": "The selected implementation thread is no longer active.",
   "300a517ce30a7907": "Enter follow-up instructions before sending.",
   "8f46de5de62fc5a8": "Choose an available model to implement with.",
+  "0b47e90f52d71751": "Vérification du point de départ Git. Patientez un instant et réessayez.",
+  "338259d6ec1b8349": "Impossible de vérifier le point de départ Git. Actualisez l'aperçu ou passez à Espace de travail actuel.",
   "3493f8d7f1ba11f6": "This project workspace is not available for creating a worktree.",
   "4b155ec368397cd9": "Implementation",
   "5695b5118fea3184": "Other model…",
+  "cf0e2a41cc9d7222": ["Comparer : ", ["target"]],
   "8c685a97caaca527": "Queue revisions",
   "5fe013c520daa19e": "Send revisions",
   "1196d28e95669af7": "Start implementation",
@@ -24598,6 +25007,7 @@
   "9888dd2741a03e2c": "Relances de discussion",
   "031d07b90f5bd2c9": [["count"], " tours"],
   "1514525565752a07": "Facultatif : laisser vide pour exécuter en autonomie jusqu’au bout",
+  "64389e2e3a24cb76": "Enregistrer, confirmer et reprendre",
   "b4bcc1eeec448662": "Enregistrer et reprendre",
   "49565e102b8eb176": "Mettre à jour la règle",
   "ae366c03031024fe": "Démarrer le pilote automatique",
@@ -24689,6 +25099,7 @@
   "f561b65c0a07d61e": "Tour unique",
   "15981ae6ef5ed1e5": "Mettre en pause et me demander quand…",
   "790a2d46570f6d11": "Laissez vide pour tout exécuter de la planification à l’implémentation, la revue et l’audit final.",
+  "8f2f39c323bf164e": "Paramètres du fil d'implémentation modifiés :",
   "cce309ec4b310808": "Mettre à jour la règle",
   "a780192787ba0339": "Désactiver",
   "e16f2229ab0d5497": "Enregistrer Autopilot",
@@ -24912,6 +25323,7 @@
       }
     ]
   ],
+  "c7fb337d2974f1c6": "Fusionner…",
   "72ee914c9f4daed0": "Discussion entre agents",
   "58b8167017271424": "Modifier la règle du pilote automatique…",
   "65b09bf61448db6f": "Pilote automatique de discussion…",

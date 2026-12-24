@@ -1,8 +1,14 @@
 import { RegistryContext } from "@effect/atom-react";
+import {
+  COMPOSER_CONTEXT_CLIPBOARD_MIME,
+  decodeComposerContextClipboardHtml,
+  decodeComposerContextFragment,
+} from "@t3tools/shared/composerContextClipboard";
 import appCss from "../../index.css?inline";
 import {
   AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
+  ComposerContextId,
   DEFAULT_SERVER_SETTINGS,
   DISCUSSION_ARCHIVED_TAG,
   DISCUSSION_PINNED_TAG,
@@ -21,26 +27,32 @@ import {
   type DiscussionStageReviewRecord,
   type ModelSelection,
   type ServerProviderModel,
+  type VcsImplementationStatusItem,
   type WorkflowRunDetail,
   type WorkflowStep,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { useRef, useState, type ComponentProps } from "react";
 import { expect, it, vi } from "vite-plus/test";
-import { page, userEvent } from "vite-plus/test/browser";
+import { cdp, page, userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
 import type { AppModelOption } from "../../modelSelection";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { filesystemEnvironment } from "../../state/filesystem";
+import { orchestrationEnvironment } from "../../state/orchestration";
 import { environmentPresentations } from "../../state/presentation";
 import { serverEnvironment } from "../../state/server";
 import { environmentSession } from "../../state/session";
-import { threadEnvironment } from "../../state/threads";
+import { environmentThreadShells, threadEnvironment } from "../../state/threads";
+import { vcsEnvironment } from "../../state/vcs";
+import { readPastedComposerClipboard } from "../composerInlineTokenPaste";
 import { SidebarDiscussionRow } from "../sidebar/SidebarDiscussionRow";
 import { SharedTooltipProvider } from "../ui/shared-tooltip";
-import { SidebarProvider } from "../ui/sidebar";
+import { SidebarProvider, useSidebarVisibility } from "../ui/sidebar";
 import { ToastProvider } from "../ui/toast";
 import {
   discussionCollapsibleProcessState,
@@ -53,6 +65,7 @@ import {
 import { DiscussionAutopilotDialog } from "./DiscussionAutopilotDialog";
 import { DiscussionAutopilotStatusBar } from "./DiscussionAutopilotStatusBar";
 import { DiscussionFindBar } from "./DiscussionFindBar";
+import { DiscussionImplementationMergeDialog } from "./DiscussionImplementationMergeDialog";
 import { DiscussionImplementDialog } from "./DiscussionImplementDialog";
 import { DiscussionMessages } from "./DiscussionMessages";
 import { DiscussionRoomSidebar } from "./DiscussionRoomSidebar";
@@ -3401,6 +3414,23 @@ it("renders DiscussionImplementDialog member memory inheritance toggle, handles 
     .mockImplementation(() => Effect.succeed({ commands: [] } as never));
   stack.defer(() => layoutCommandsSpy.mockRestore());
 
+  const startPointAtom = Atom.make(
+    AsyncResult.success({
+      source: "workspace_head" as const,
+      branch: "main",
+      commitOid: "a".repeat(40),
+      dirty: false,
+      isDetached: false,
+      defaultBranch: "main",
+      deliveryCompareRef: "main",
+      deliveryCompareOid: "a".repeat(40),
+    }),
+  );
+  const startPointSpy = vi
+    .spyOn(serverEnvironment, "discussionImplementationStartPoint")
+    .mockImplementation(() => startPointAtom as never);
+  stack.defer(() => startPointSpy.mockRestore());
+
   const startImplSpy = vi
     .spyOn(serverEnvironment.startDiscussionImplementation, "run")
     .mockImplementation(() =>
@@ -4994,5 +5024,3535 @@ it("localizes pre-send input-limit failures in Chinese and English and falls bac
         ),
       )
       .toBeVisible();
+  }
+});
+
+it("renders unified inline and standalone context chips in discussion user bubbles, preserves copy serialization, and includes interactive chip labels in Cite", async () => {
+  using stack = new DisposableStack();
+  const style = document.createElement("style");
+  style.textContent = appCss;
+  document.head.append(style);
+  stack.defer(() => style.remove());
+
+  const threadCtxId = ComposerContextId.make("thread-ctx-1");
+  const discCtxId = ComposerContextId.make("disc-ctx-1");
+  const reviewCtxId = ComposerContextId.make("review-ctx-1");
+  const terminalCtxId = ComposerContextId.make("term-ctx-1");
+  const standaloneTermCtxId = ComposerContextId.make("term-ctx-2");
+  const mentionCtxId = ComposerContextId.make("mention-ctx-1");
+  const turn1MentionCtxId = ComposerContextId.make("mention-ctx-2");
+  const missingCtxId = ComposerContextId.make("missing-ctx-1");
+  const sharedSourceTermCtxId = ComposerContextId.make("shared-term-ctx-1");
+  const discussion: DiscussionInput = {
+    project: "project-1",
+    baseRef: "a".repeat(40),
+    question: `Review [foo.ts L1](t3-context://v1/review-comment/${reviewCtxId}) and [Terminal 1:1-3](t3-context://v1/terminal/${terminalCtxId}) with [API Fix](t3-context://v1/thread/${threadCtxId}), [Prior Design](t3-context://v1/discussion/${discCtxId}), and [Stale Ref](t3-context://v1/thread/${missingCtxId}) again.`,
+    mode: "chat",
+    chat: {
+      visibility: "public",
+      recipients: [0, 1],
+      automatic: false,
+      quotes: [],
+      materials: {
+        attachments: [],
+        context: {
+          version: 1,
+          records: [
+            {
+              version: 1,
+              kind: "review-comment",
+              contextId: reviewCtxId,
+              label: "foo.ts L1",
+              sectionId: "working-tree",
+              sectionTitle: "File comment",
+              filePath: "src/foo.ts",
+              startIndex: 0,
+              endIndex: 0,
+              rangeLabel: "L1",
+              text: "Check null handling",
+              diff: "+if (!value) return;",
+            },
+            {
+              version: 1,
+              kind: "terminal",
+              contextId: terminalCtxId,
+              label: "Terminal 1:1-3",
+              terminalId: "term-1",
+              terminalLabel: "Terminal 1",
+              lineStart: 1,
+              lineEnd: 3,
+              text: "pnpm test failed",
+            },
+            {
+              version: 1,
+              kind: "thread",
+              contextId: threadCtxId,
+              label: "API Fix",
+              environmentId,
+              threadId: ThreadId.make("t-ref"),
+              title: "API Fix",
+            },
+            {
+              version: 1,
+              kind: "discussion",
+              contextId: discCtxId,
+              label: "Prior Design",
+              environmentId,
+              runId: "run-ref",
+              title: "Prior Design",
+            },
+            {
+              version: 1,
+              kind: "terminal",
+              contextId: standaloneTermCtxId,
+              label: "Terminal 2:5-8",
+              terminalId: "term-2",
+              terminalLabel: "Terminal 2",
+              lineStart: 5,
+              lineEnd: 8,
+              text: "lint error on line 5",
+            },
+            {
+              version: 1,
+              kind: "mention",
+              contextId: mentionCtxId,
+              label: "src/app.ts",
+              path: "src/app.ts",
+            },
+          ],
+        },
+      },
+    },
+    participants: [
+      { name: "Antigravity", instanceId: agyInstanceId, model: "gemini-4-neon" },
+      { name: "Codex", instanceId: codexInstanceId, model: "gpt-5.4" },
+    ],
+  };
+  const data: WorkflowRunDetail = {
+    run: {
+      runId: "run-chips",
+      workflow: DISCUSSION_WORKFLOW,
+      version: 1,
+      title: "Unified context chips test",
+      status: "waiting",
+      detail: null,
+      result: null,
+      pauses: 0,
+      retired: false,
+      resumesAt: null,
+      parentRunId: null,
+      parentStep: null,
+      startedAt: "2026-06-01T10:00:00.000Z",
+      updatedAt: "2026-06-01T10:01:00.000Z",
+      endedAt: null,
+    },
+    steps: [
+      completedStep(
+        "reply-0-0-0",
+        "t-agy-0",
+        `${"Quoted reply preview line ".repeat(3).trim()}\nSECRET_QUOTED_REPLY_BODY`,
+      ),
+      completedStep("message-1", null, {
+        visibility: "public",
+        recipients: [0, 1],
+        automatic: false,
+        shares: ["message-0"],
+        quotes: ["reply-0-0-0"],
+        question: `First line\n   second line [src/next.ts](t3-context://v1/mention/${turn1MentionCtxId})\nthird line`,
+        models: [{ model: "gemini-4-neon" }, { model: "gpt-5.4" }],
+        materials: {
+          attachments: [],
+          context: {
+            version: 1,
+            records: [
+              {
+                version: 1,
+                kind: "mention",
+                contextId: turn1MentionCtxId,
+                label: "src/next.ts",
+                path: "src/next.ts",
+              },
+            ],
+          },
+        },
+      }),
+      completedStep("reply-1-0-0", "t-agy-1", "Done"),
+    ],
+    references: [],
+    questions: [],
+    discussion,
+  };
+  const allTimeline = discussionTimeline(discussion, data.steps);
+  const rawSources = discussionSources(allTimeline, discussion.participants);
+  // Attach a nested terminal context record on the shared source to verify collapsed <details> never leaks it.
+  const sources = rawSources.map((source) =>
+    source.id === "message-0"
+      ? {
+          ...source,
+          text: `${"Shared turn summary preview ".repeat(3).trim()}\nSECRET_SHARED_BODY_LINE`,
+          context: [
+            {
+              version: 1 as const,
+              kind: "terminal" as const,
+              contextId: sharedSourceTermCtxId,
+              label: "Nested terminal",
+              terminalId: "term-shared",
+              terminalLabel: "Shared Terminal",
+              lineStart: 1,
+              lineEnd: 2,
+              text: "SECRET_NESTED_TERMINAL_OUTPUT",
+            },
+          ],
+        }
+      : source,
+  );
+  const onCiteSelection = vi.fn();
+
+  await using screen = await render(
+    renderView({ data, allTimeline, sources }, null, { onCiteSelection }),
+    { locale: "en" },
+  );
+
+  await expect.element(screen.getByText("foo.ts L1")).toBeVisible();
+  await expect.element(screen.getByText("API Fix")).toBeVisible();
+  await expect.element(screen.getByText("Prior Design")).toBeVisible();
+  await expect.element(screen.getByText("src/app.ts")).toBeVisible();
+  const quoteSource = screen.container.querySelector<HTMLElement>(
+    '[data-discussion-quote-source="message-0"]',
+  )!;
+  const turn1QuoteSource = screen.container.querySelector<HTMLElement>(
+    '[data-discussion-quote-source="message-1"]',
+  )!;
+  expect(quoteSource).not.toBeNull();
+  expect(turn1QuoteSource).not.toBeNull();
+  // Inline references render inside the prompt sentence without duplicating into the standalone chip row.
+  expect(quoteSource.querySelectorAll("[data-markdown-copy]").length).toBe(5);
+  const bubble0 = quoteSource.closest<HTMLElement>("[data-timeline-row-id]")!;
+  const bubble1 = turn1QuoteSource.closest<HTMLElement>("[data-timeline-row-id]")!;
+  expect(bubble0.querySelectorAll("[data-markdown-copy]").length).toBe(7);
+  expect(screen.container.textContent).not.toContain('"contextId"');
+  expect(screen.container.textContent).not.toContain('"terminalLabel"');
+
+  const dispatchCopy = (target: Node) => {
+    const clipboardData = new DataTransfer();
+    const event = new ClipboardEvent("copy", {
+      bubbles: true,
+      cancelable: true,
+      clipboardData,
+    });
+    target.dispatchEvent(event);
+    return { event, clipboardData };
+  };
+
+  const dragAcross = async (from: { x: number; y: number }, to: { x: number; y: number }) => {
+    window.getSelection()?.removeAllRanges();
+    await cdp().send("Input.dispatchMouseEvent", {
+      type: "mouseMoved",
+      x: from.x,
+      y: from.y,
+    });
+    await cdp().send("Input.dispatchMouseEvent", {
+      type: "mousePressed",
+      x: from.x,
+      y: from.y,
+      button: "left",
+      buttons: 1,
+      clickCount: 1,
+    });
+    await cdp().send("Input.dispatchMouseEvent", {
+      type: "mouseMoved",
+      x: to.x,
+      y: to.y,
+      button: "left",
+      buttons: 1,
+    });
+    await cdp().send("Input.dispatchMouseEvent", {
+      type: "mouseReleased",
+      x: to.x,
+      y: to.y,
+      button: "left",
+      buttons: 0,
+      clickCount: 1,
+    });
+  };
+
+  const visibleHtmlText = (html: string) => {
+    const parsed = document.createElement("div");
+    parsed.innerHTML = html;
+    return parsed.textContent?.replace(/\s+/g, " ").trim() ?? "";
+  };
+
+  // 1. Copying the sentence with inline review-comment/terminal/thread/discussion chips PLUS an
+  // unresolved chip preserves valid markdown tokens/records, degrades the unresolved chip to plain
+  // text (no orphan token), AND preserves visible button chip labels in text/html.
+  selectElementRange(quoteSource);
+  const inlineCopy = dispatchCopy(quoteSource);
+  expect(inlineCopy.event.defaultPrevented).toBe(true);
+  const inlinePlain = inlineCopy.clipboardData.getData("text/plain");
+  expect(inlinePlain).toContain(`[foo.ts L1](t3-context://v1/review-comment/${reviewCtxId})`);
+  expect(inlinePlain).toContain(`[Terminal 1:1-3](t3-context://v1/terminal/${terminalCtxId})`);
+  expect(inlinePlain).toContain("and Stale Ref again.");
+  expect(inlinePlain).not.toContain(missingCtxId);
+  const inlineHtml = inlineCopy.clipboardData.getData("text/html");
+  expect(visibleHtmlText(inlineHtml)).toBe(
+    "Review foo.ts L1 and Terminal 1 lines 1-3 with API Fix, Prior Design, and Stale Ref again.",
+  );
+  const inlineFragment = decodeComposerContextFragment(
+    inlineCopy.clipboardData.getData(COMPOSER_CONTEXT_CLIPBOARD_MIME),
+  );
+  expect(inlineFragment?.records.map((record) => record.contextId)).toEqual([
+    reviewCtxId,
+    terminalCtxId,
+    threadCtxId,
+    discCtxId,
+  ]);
+  const inlineHtmlFragment = decodeComposerContextClipboardHtml(inlineHtml);
+  expect(inlineHtmlFragment?.records.map((record) => record.contextId)).toEqual([
+    reviewCtxId,
+    terminalCtxId,
+    threadCtxId,
+    discCtxId,
+  ]);
+  const repasted = readPastedComposerClipboard(inlineCopy.clipboardData);
+  expect(repasted.text).not.toContain(missingCtxId);
+  expect(repasted.context?.records.map((record) => record.contextId)).toEqual([
+    reviewCtxId,
+    terminalCtxId,
+    threadCtxId,
+    discCtxId,
+  ]);
+
+  // 2. Copying the standalone chips exports their tokens separated by space, visible HTML, and their records only.
+  const standaloneRow = bubble0.querySelector<HTMLElement>(".mb-2.flex.flex-wrap.gap-1\\.5")!;
+  expect(standaloneRow).not.toBeNull();
+  selectElementRange(standaloneRow);
+  const standaloneCopy = dispatchCopy(standaloneRow);
+  expect(standaloneCopy.event.defaultPrevented).toBe(true);
+  expect(standaloneCopy.clipboardData.getData("text/plain")).toBe(
+    `[Terminal 2:5-8](t3-context://v1/terminal/${standaloneTermCtxId}) [src/app.ts](t3-context://v1/mention/${mentionCtxId})`,
+  );
+  expect(visibleHtmlText(standaloneCopy.clipboardData.getData("text/html"))).toBe(
+    "Terminal 2 lines 5-8 src/app.ts",
+  );
+  expect(
+    decodeComposerContextFragment(
+      standaloneCopy.clipboardData.getData(COMPOSER_CONTEXT_CLIPBOARD_MIME),
+    )?.records.map((record) => record.contextId),
+  ).toEqual([standaloneTermCtxId, mentionCtxId]);
+
+  // 3. Real Chromium mouse drag across an interactive <button> terminal chip creates a selection
+  // without opening its popover, copies full markdown/HTML/fragment, AND preserving that selection
+  // still allows keyboard activation (Enter/Space) and first-click popover open.
+  const terminalLabel = [
+    ...standaloneRow.querySelectorAll<HTMLElement>('[data-slot="context-chip-label"]'),
+  ].find((el) => el.textContent === "Terminal 2 lines 5-8")!;
+  const terminalButton = terminalLabel.closest<HTMLButtonElement>("button[data-context-chip]")!;
+  expect(terminalButton).not.toBeNull();
+  const dragTerminalChip = async () => {
+    const labelRect = terminalLabel.getBoundingClientRect();
+    const y = labelRect.top + labelRect.height / 2;
+    await dragAcross({ x: labelRect.left + 1, y }, { x: labelRect.right - 1, y });
+  };
+  await dragTerminalChip();
+  expect(window.getSelection()?.toString().trim()).toBe("Terminal 2 lines 5-8");
+  expect(document.body.textContent).not.toContain("lint error on line 5");
+  const draggedTerminalCopy = dispatchCopy(terminalLabel);
+  expect(draggedTerminalCopy.event.defaultPrevented).toBe(true);
+  expect(draggedTerminalCopy.clipboardData.getData("text/plain")).toBe(
+    `[Terminal 2:5-8](t3-context://v1/terminal/${standaloneTermCtxId})`,
+  );
+  expect(visibleHtmlText(draggedTerminalCopy.clipboardData.getData("text/html"))).toBe(
+    "Terminal 2 lines 5-8",
+  );
+  expect(
+    decodeComposerContextFragment(
+      draggedTerminalCopy.clipboardData.getData(COMPOSER_CONTEXT_CLIPBOARD_MIME),
+    )?.records.map((record) => record.contextId),
+  ).toEqual([standaloneTermCtxId]);
+
+  // Keeping the selection active: Enter, Space, and a single ordinary click all open the popover.
+  terminalButton.focus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByText("lint error on line 5")).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByText("lint error on line 5")).not.toBeInTheDocument();
+
+  await dragTerminalChip();
+  expect(window.getSelection()?.toString().trim()).toBe("Terminal 2 lines 5-8");
+  terminalButton.focus();
+  await userEvent.keyboard(" ");
+  await expect.element(page.getByText("lint error on line 5")).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByText("lint error on line 5")).not.toBeInTheDocument();
+
+  await dragTerminalChip();
+  expect(window.getSelection()?.toString().trim()).toBe("Terminal 2 lines 5-8");
+  // Single ordinary click WITHOUT clearing selection opens on the first click.
+  await userEvent.click(terminalButton);
+  await expect.element(page.getByText("lint error on line 5")).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByText("lint error on line 5")).not.toBeInTheDocument();
+
+  // 3b. Real Chromium mouse drag across thread and discussion <a> link chips selects text
+  // without triggering link click navigation.
+  const apiFixLabel = [
+    ...quoteSource.querySelectorAll<HTMLElement>('[data-slot="context-chip-label"]'),
+  ].find((el) => el.textContent === "API Fix")!;
+  const priorDesignLabel = [
+    ...quoteSource.querySelectorAll<HTMLElement>('[data-slot="context-chip-label"]'),
+  ].find((el) => el.textContent === "Prior Design")!;
+  for (const linkLabel of [apiFixLabel, priorDesignLabel]) {
+    const anchor = linkLabel.closest<HTMLAnchorElement>("a[data-context-chip]")!;
+    expect(anchor).not.toBeNull();
+    const clickSpy = vi.fn((event: MouseEvent) => event.preventDefault());
+    anchor.addEventListener("click", clickSpy);
+    const rect = linkLabel.getBoundingClientRect();
+    const y = rect.top + rect.height / 2;
+    await dragAcross({ x: rect.left + 1, y }, { x: rect.right - 1, y });
+    expect(window.getSelection()?.toString().trim()).toBe(linkLabel.textContent);
+    expect(clickSpy).not.toHaveBeenCalled();
+    // Ordinary click while selection remains active still fires the link normally.
+    await userEvent.click(anchor);
+    expect(clickSpy).toHaveBeenCalledTimes(1);
+    anchor.removeEventListener("click", clickSpy);
+  }
+
+  // 4. Partial chip selections never leak full tokens/records (neither half-chip nor ending at offset 0).
+  const reviewLabel = [
+    ...quoteSource.querySelectorAll<HTMLElement>('[data-slot="context-chip-label"]'),
+  ].find((el) => el.textContent === "foo.ts L1")!;
+  const terminal1Label = [
+    ...quoteSource.querySelectorAll<HTMLElement>('[data-slot="context-chip-label"]'),
+  ].find((el) => el.textContent === "Terminal 1 lines 1-3")!;
+
+  const partialOnlyRange = document.createRange();
+  partialOnlyRange.setStart(apiFixLabel.firstChild!, 0);
+  partialOnlyRange.setEnd(apiFixLabel.firstChild!, "API".length);
+  const selection = window.getSelection()!;
+  selection.removeAllRanges();
+  selection.addRange(partialOnlyRange);
+  expect(dispatchCopy(quoteSource).event.defaultPrevented).toBe(false);
+
+  const offsetZeroRange = document.createRange();
+  offsetZeroRange.setStart(quoteSource.firstChild!, 0);
+  offsetZeroRange.setEnd(reviewLabel.firstChild!, 0);
+  selection.removeAllRanges();
+  selection.addRange(offsetZeroRange);
+  expect(dispatchCopy(quoteSource).event.defaultPrevented).toBe(false);
+
+  // One full chip (foo.ts L1) + partial second chip ("Terminal") exports only the full chip's token/record.
+  const mixedPartialRange = document.createRange();
+  mixedPartialRange.setStart(quoteSource.firstChild!, 0);
+  mixedPartialRange.setEnd(terminal1Label.firstChild!, "Terminal".length);
+  selection.removeAllRanges();
+  selection.addRange(mixedPartialRange);
+  const mixedCopy = dispatchCopy(quoteSource);
+  expect(mixedCopy.event.defaultPrevented).toBe(true);
+  expect(mixedCopy.clipboardData.getData("text/plain")).toBe(
+    `Review [foo.ts L1](t3-context://v1/review-comment/${reviewCtxId}) and Terminal`,
+  );
+  expect(visibleHtmlText(mixedCopy.clipboardData.getData("text/html"))).toBe(
+    "Review foo.ts L1 and Terminal",
+  );
+  expect(
+    decodeComposerContextFragment(
+      mixedCopy.clipboardData.getData(COMPOSER_CONTEXT_CLIPBOARD_MIME),
+    )?.records.map((record) => record.contextId),
+  ).toEqual([reviewCtxId]);
+
+  // 5. Cross-bubble selection does not hijack copy or export incomplete fragments.
+  const crossBubbleRange = document.createRange();
+  crossBubbleRange.setStart(quoteSource.firstChild!, 0);
+  crossBubbleRange.setEnd(turn1QuoteSource, turn1QuoteSource.childNodes.length);
+  selection.removeAllRanges();
+  selection.addRange(crossBubbleRange);
+  expect(dispatchCopy(bubble0).event.defaultPrevented).toBe(false);
+
+  // 6. Copying across collapsed <details> (shares + legacy quotes) keeps summaries and omits collapsed bodies,
+  // and multiline body HTML preserves line breaks and indentation when rendered into a rich-text target.
+  const collapsedSummary = bubble1.querySelector<HTMLElement>("details > summary")!;
+  expect(collapsedSummary).not.toBeNull();
+  const collapsedRange = document.createRange();
+  collapsedRange.setStart(collapsedSummary, 0);
+  collapsedRange.setEnd(turn1QuoteSource, turn1QuoteSource.childNodes.length);
+  selection.removeAllRanges();
+  selection.addRange(collapsedRange);
+  const collapsedCopy = dispatchCopy(bubble1);
+  expect(collapsedCopy.event.defaultPrevented).toBe(true);
+  const collapsedPlain = collapsedCopy.clipboardData.getData("text/plain");
+  const collapsedHtml = collapsedCopy.clipboardData.getData("text/html");
+  expect(collapsedPlain).toContain("Shared turn summary");
+  expect(collapsedPlain).toContain(
+    `First line\n   second line [src/next.ts](t3-context://v1/mention/${turn1MentionCtxId})\nthird line`,
+  );
+  expect(collapsedPlain).not.toContain("SECRET_SHARED_BODY_LINE");
+  expect(collapsedPlain).not.toContain("SECRET_NESTED_TERMINAL_OUTPUT");
+  expect(collapsedPlain).not.toContain("SECRET_QUOTED_REPLY_BODY");
+  expect(collapsedHtml).not.toContain("SECRET_SHARED_BODY_LINE");
+  expect(collapsedHtml).not.toContain("SECRET_NESTED_TERMINAL_OUTPUT");
+  expect(collapsedHtml).not.toContain("SECRET_QUOTED_REPLY_BODY");
+
+  // Render the multiline HTML payload into a real visible container and verify line breaks & indentation.
+  selectElementRange(turn1QuoteSource);
+  const multilineCopy = dispatchCopy(turn1QuoteSource);
+  expect(multilineCopy.event.defaultPrevented).toBe(true);
+  const richHost = document.createElement("div");
+  richHost.innerHTML = multilineCopy.clipboardData.getData("text/html");
+  document.body.append(richHost);
+  stack.defer(() => richHost.remove());
+  expect(richHost.innerText.trimEnd()).toBe("First line\n   second line src/next.ts\nthird line");
+
+  // Expanding the outer share <details> while keeping the nested terminal <details> closed
+  // includes the visible share body but still omits the collapsed nested terminal output.
+  const shareDetails = collapsedSummary.closest<HTMLDetailsElement>("details")!;
+  shareDetails.open = true;
+  const nestedRange = document.createRange();
+  nestedRange.setStart(collapsedSummary, 0);
+  nestedRange.setEnd(turn1QuoteSource, turn1QuoteSource.childNodes.length);
+  selection.removeAllRanges();
+  selection.addRange(nestedRange);
+  const nestedCopy = dispatchCopy(bubble1);
+  expect(nestedCopy.event.defaultPrevented).toBe(true);
+  expect(nestedCopy.clipboardData.getData("text/plain")).toContain("SECRET_SHARED_BODY_LINE");
+  expect(nestedCopy.clipboardData.getData("text/plain")).toContain("Nested terminal");
+  expect(nestedCopy.clipboardData.getData("text/plain")).not.toContain(
+    "SECRET_NESTED_TERMINAL_OUTPUT",
+  );
+  expect(nestedCopy.clipboardData.getData("text/html")).not.toContain(
+    "SECRET_NESTED_TERMINAL_OUTPUT",
+  );
+  shareDetails.open = false;
+
+  // 7. Copying plain text without any chip leaves native copy untouched.
+  const firstTextNode = quoteSource.firstChild!;
+  const plainRange = document.createRange();
+  plainRange.setStart(firstTextNode, 0);
+  plainRange.setEnd(firstTextNode, "Review".length);
+  selection.removeAllRanges();
+  selection.addRange(plainRange);
+  const plainCopy = dispatchCopy(quoteSource);
+  expect(plainCopy.event.defaultPrevented).toBe(false);
+
+  // 8. Real Chromium mouse drag starting ON an interactive <button> chip (terminal) and extending
+  // into prose triggers the floating Cite toolbar and preserves visible chip labels.
+  const terminal1Rect = terminal1Label.getBoundingClientRect();
+  const apiFixRect = apiFixLabel.getBoundingClientRect();
+  await dragAcross(
+    { x: terminal1Rect.left + 1, y: terminal1Rect.top + terminal1Rect.height / 2 },
+    { x: apiFixRect.left - 2, y: apiFixRect.top + apiFixRect.height / 2 },
+  );
+  const dragToolbar = page.getByRole("toolbar", { name: "Selection actions" });
+  await expect.element(dragToolbar).toBeVisible();
+  await dragToolbar.getByRole("button", { name: "Cite selection in composer" }).click();
+  expect(onCiteSelection).toHaveBeenCalledTimes(1);
+  expect(onCiteSelection.mock.calls[0]![0]).toEqual([
+    expect.objectContaining({
+      text: expect.stringContaining("Terminal 1 lines 1-3 with"),
+    }),
+  ]);
+
+  // 9. Citing the full sentence across interactive button chips preserves every visible chip label.
+  selectElementRange(quoteSource);
+  const toolbar = page.getByRole("toolbar", { name: "Selection actions" });
+  await expect.element(toolbar).toBeVisible();
+  await toolbar.getByRole("button", { name: "Cite selection in composer" }).click();
+  expect(onCiteSelection).toHaveBeenCalledTimes(2);
+  expect(onCiteSelection.mock.calls[1]![0]).toEqual([
+    expect.objectContaining({
+      text: "Review foo.ts L1 and Terminal 1 lines 1-3 with API Fix, Prior Design, and Stale Ref again.",
+    }),
+  ]);
+});
+
+it("DiscussionRoomSidebar queries implementation Git status on demand only when visible/expanded, renders truthful badges, and collapses verified merged rows", async () => {
+  using stack = new DisposableStack();
+  const style = document.createElement("style");
+  style.textContent = appCss;
+  document.head.append(style);
+  stack.defer(() => style.remove());
+
+  const rootThreadId = ThreadId.make("impl-root-row");
+  const activeAutoThreadId = ThreadId.make("impl-auto-ahead");
+  const unknownThreadId = ThreadId.make("impl-unknown-status");
+  const mergedThreadId = ThreadId.make("impl-verified-merged");
+
+  const implementations = [
+    {
+      link: {
+        threadId: rootThreadId,
+        turn: 0,
+        label: "Root impl",
+        member: 0,
+        linkedAt: "2026-06-01T10:00:00.000Z",
+      },
+      thread: {
+        id: rootThreadId,
+        title: "Root impl",
+        branch: null,
+        worktreePath: null,
+        deletedAt: null,
+        archivedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        runtime: null,
+      },
+      status: "ready" as const,
+      isLive: true,
+      isRunning: false,
+      isSettled: false,
+      canContinue: true,
+      canReview: true,
+    },
+    {
+      link: {
+        threadId: mergedThreadId,
+        turn: 1,
+        label: "Merged impl",
+        member: 1,
+        linkedAt: "2026-06-01T10:01:00.000Z",
+      },
+      thread: {
+        id: mergedThreadId,
+        title: "Merged impl",
+        branch: "feat/merged",
+        worktreePath: "/repo-wt-merged",
+        deletedAt: null,
+        archivedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        runtime: null,
+      },
+      status: "ready" as const,
+      isLive: true,
+      isRunning: false,
+      isSettled: false,
+      canContinue: true,
+      canReview: true,
+    },
+    {
+      link: {
+        threadId: unknownThreadId,
+        turn: 2,
+        label: "Unknown impl",
+        member: 0,
+        linkedAt: "2026-06-01T10:02:00.000Z",
+      },
+      thread: {
+        id: unknownThreadId,
+        title: "Unknown impl",
+        branch: "feat/unknown",
+        worktreePath: "/repo-wt-unknown",
+        deletedAt: null,
+        archivedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        runtime: null,
+      },
+      status: "ready" as const,
+      isLive: true,
+      isRunning: false,
+      isSettled: false,
+      canContinue: true,
+      canReview: true,
+    },
+    {
+      link: {
+        threadId: activeAutoThreadId,
+        turn: 3,
+        label: "Autopilot impl",
+        member: 0,
+        linkedAt: "2026-06-01T10:03:00.000Z",
+      },
+      thread: {
+        id: activeAutoThreadId,
+        title: "Autopilot impl",
+        branch: "feat/autopilot",
+        worktreePath: "/repo-wt-auto",
+        deletedAt: null,
+        archivedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        runtime: null,
+      },
+      status: "ready" as const,
+      isLive: true,
+      isRunning: false,
+      isSettled: false,
+      canContinue: true,
+      canReview: true,
+    },
+  ];
+
+  const statusItems: ReadonlyArray<VcsImplementationStatusItem> = [
+    {
+      id: activeAutoThreadId,
+      worktreePresent: true,
+      branch: "feat/autopilot",
+      sourceOid: "1".repeat(40),
+      dirty: true,
+      compareTarget: { refName: "main", oid: "0".repeat(40), source: "default_branch" },
+      mergeState: "not_in_target_history",
+      confidence: "ancestry_only",
+      aheadCount: 2,
+      behindCount: 0,
+      mergeInProgress: false,
+      activeMergeOperationId: null,
+      targetCheckoutPath: "/repo",
+      targetBranch: "main",
+      targetBranchOid: "0".repeat(40),
+      targetDirty: false,
+    },
+    {
+      id: unknownThreadId,
+      worktreePresent: true,
+      branch: "feat/unknown",
+      sourceOid: null,
+      dirty: null,
+      compareTarget: null,
+      mergeState: "unknown",
+      confidence: "unknown",
+      aheadCount: null,
+      behindCount: null,
+      mergeInProgress: false,
+      activeMergeOperationId: null,
+      targetCheckoutPath: "/repo",
+      targetBranch: "main",
+      targetBranchOid: "0".repeat(40),
+      targetDirty: false,
+    },
+    {
+      id: mergedThreadId,
+      worktreePresent: true,
+      branch: "feat/merged",
+      sourceOid: "2".repeat(40),
+      dirty: false,
+      compareTarget: { refName: "main", oid: "2".repeat(40), source: "default_branch" },
+      mergeState: "included_in_target",
+      confidence: "verified_ancestry",
+      aheadCount: 0,
+      behindCount: 0,
+      mergeInProgress: false,
+      activeMergeOperationId: null,
+      targetCheckoutPath: "/repo",
+      targetBranch: "main",
+      targetBranchOid: "2".repeat(40),
+      targetDirty: false,
+    },
+  ];
+
+  const statusAtom = Atom.make(AsyncResult.success({ items: statusItems }));
+  using implStatusesSpy = vi
+    .spyOn(vcsEnvironment, "implementationStatuses")
+    .mockImplementation(() => statusAtom as never);
+
+  const activeAutopilotStep = completedStep(discussionAutopilotStep(0), null, {
+    autopilotId: "autopilot:sidebar-test",
+    status: "running",
+    phase: "implementing",
+    implementer: {
+      member: 0,
+      workspace: "worktree",
+      runtimeMode: "full-access",
+      inheritMemberMemory: true,
+      followUps: 2,
+    },
+    activeThreadId: activeAutoThreadId,
+    stageCount: 1,
+    revisionCount: 0,
+    discussionRoundCount: 1,
+    createdAt: "2026-06-01T10:00:00.000Z",
+    updatedAt: "2026-06-01T10:03:00.000Z",
+  } satisfies DiscussionAutopilotRecord);
+
+  const registry = AtomRegistry.make();
+
+  // 1. Hidden sidebar does NOT query implementationStatuses at all.
+  {
+    await using _hiddenScreen = await render(
+      <RegistryContext.Provider value={registry}>
+        <SharedTooltipProvider>
+          <DiscussionRoomSidebar
+            environmentId={environmentId}
+            gitCwd="/repo"
+            baseRef={"a".repeat(40)}
+            workspace={null}
+            members={[
+              { name: "Antigravity", instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { name: "Codex", instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={providers}
+            options={options}
+            timeline={[]}
+            steps={[activeAutopilotStep]}
+            runActive={true}
+            isStarted={true}
+            canEditModels={false}
+            audience={null}
+            visible={false}
+            onViewAudience={vi.fn()}
+            onBackToAllThreads={vi.fn()}
+            implementations={implementations}
+            onOpenImplementationThread={vi.fn()}
+          />
+        </SharedTooltipProvider>
+      </RegistryContext.Provider>,
+    );
+    expect(implStatusesSpy).not.toHaveBeenCalled();
+  }
+
+  // 2. Visible sidebar queries ONLY worktree rows (excluding root row), renders badges, and collapses verified merged rows.
+  {
+    await using screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <SharedTooltipProvider>
+          <DiscussionRoomSidebar
+            environmentId={environmentId}
+            gitCwd="/repo"
+            baseRef={"a".repeat(40)}
+            workspace={null}
+            members={[
+              { name: "Antigravity", instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { name: "Codex", instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={providers}
+            options={options}
+            timeline={[]}
+            steps={[activeAutopilotStep]}
+            runActive={true}
+            isStarted={true}
+            canEditModels={false}
+            audience={null}
+            visible={true}
+            onViewAudience={vi.fn()}
+            onBackToAllThreads={vi.fn()}
+            implementations={implementations}
+            onOpenImplementationThread={vi.fn()}
+          />
+        </SharedTooltipProvider>
+      </RegistryContext.Provider>,
+    );
+
+    expect(implStatusesSpy).toHaveBeenCalled();
+    const queriedItems = implStatusesSpy.mock.calls[0]?.[0]?.input.items ?? [];
+    expect(queriedItems.map((entry) => entry.id)).toEqual([
+      activeAutoThreadId,
+      unknownThreadId,
+      mergedThreadId,
+    ]);
+    expect(queriedItems.some((entry) => entry.id === rootThreadId)).toBe(false);
+
+    // Active worktree badges: Autopilot, +2 ahead, Uncommitted; unknown shows Status unavailable (never Merged).
+    await expect.element(screen.getByText("Autopilot", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText("+2 ahead", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText("Uncommitted", { exact: true })).toBeVisible();
+    await expect.element(screen.getByText("Status unavailable", { exact: true })).toBeVisible();
+
+    // Verified merged row is collapsed under "Merged" subsection by default.
+    await expect.element(screen.getByText("Merged impl")).not.toBeInTheDocument();
+    const mergedSectionToggle = screen.getByRole("button", { name: /^Merged/ });
+    await expect.element(mergedSectionToggle).toHaveAttribute("aria-expanded", "false");
+    await userEvent.click(mergedSectionToggle);
+    await expect.element(screen.getByText("Merged impl")).toBeVisible();
+    await expect.element(screen.getByText("In main", { exact: true })).toBeVisible();
+
+    // Collapsing Implementation section stops querying implementationStatuses.
+    const callsBeforeCollapse = implStatusesSpy.mock.calls.length;
+    await userEvent.click(screen.getByRole("button", { name: /^Implementation/ }));
+    await expect.element(screen.getByText("Autopilot impl")).not.toBeInTheDocument();
+    expect(implStatusesSpy.mock.calls.length).toBe(callsBeforeCollapse);
+  }
+
+  // 3. Collapsed desktop SidebarProvider (defaultOpen={false}) hides visibility via useSidebarVisibility and never queries.
+  {
+    implStatusesSpy.mockClear();
+    function SidebarHostVisibilityProbe() {
+      const visible = useSidebarVisibility();
+      return (
+        <DiscussionRoomSidebar
+          environmentId={environmentId}
+          gitCwd="/repo"
+          baseRef={"a".repeat(40)}
+          workspace={null}
+          members={[
+            { name: "Antigravity", instanceId: agyInstanceId, model: "gemini-4-neon" },
+            { name: "Codex", instanceId: codexInstanceId, model: "gpt-5.4" },
+          ]}
+          selections={[
+            { instanceId: agyInstanceId, model: "gemini-4-neon" },
+            { instanceId: codexInstanceId, model: "gpt-5.4" },
+          ]}
+          providers={providers}
+          options={options}
+          timeline={[]}
+          runActive={true}
+          isStarted={true}
+          canEditModels={false}
+          audience={null}
+          visible={visible}
+          onViewAudience={vi.fn()}
+          onBackToAllThreads={vi.fn()}
+          implementations={implementations}
+          onOpenImplementationThread={vi.fn()}
+        />
+      );
+    }
+    await using _collapsedDesktopScreen = await render(
+      <RegistryContext.Provider value={registry}>
+        <SidebarProvider defaultOpen={false}>
+          <SharedTooltipProvider>
+            <SidebarHostVisibilityProbe />
+          </SharedTooltipProvider>
+        </SidebarProvider>
+      </RegistryContext.Provider>,
+    );
+    expect(implStatusesSpy).not.toHaveBeenCalled();
+  }
+
+  // 4. More than 20 worktree rows: once 20 collapsed Merged rows are discovered, they are excluded from
+  // subsequent batches so row #21 and #22 are queried and never starved.
+  {
+    const manyImplementations = Array.from({ length: 22 }, (_, idx) => {
+      const id = ThreadId.make(`impl-many-${idx + 1}`);
+      return {
+        link: {
+          threadId: id,
+          turn: 0,
+          label: `Impl ${idx + 1}`,
+          member: 0,
+          linkedAt: `2026-06-01T10:${String(idx).padStart(2, "0")}:00.000Z`,
+        },
+        thread: {
+          id,
+          title: `Impl ${idx + 1}`,
+          branch: `feat/many-${idx + 1}`,
+          worktreePath: `/repo-wt-many-${idx + 1}`,
+          deletedAt: null,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          runtime: null,
+        },
+        status: "ready" as const,
+        isLive: true,
+        isRunning: false,
+        isSettled: false,
+        canContinue: true,
+        canReview: true,
+      };
+    });
+    const statusById = new Map<string, VcsImplementationStatusItem>(
+      manyImplementations.map((entry, idx) => {
+        // orderedImplementations is reversed (22 down to 1), so indices 2..21 (Impl 3..22) are
+        // the first 20 rows (all verified merged), while Impl 1 & 2 are rows #21 and #22 (ahead).
+        const isMerged = idx >= 2;
+        return [
+          entry.link.threadId,
+          {
+            id: entry.link.threadId,
+            worktreePresent: true,
+            branch: entry.thread.branch,
+            sourceOid: isMerged ? "2".repeat(40) : "4".repeat(40),
+            dirty: false,
+            compareTarget: { refName: "main", oid: "2".repeat(40), source: "default_branch" },
+            mergeState: isMerged ? "included_in_target" : "not_in_target_history",
+            confidence: isMerged ? "verified_ancestry" : "ancestry_only",
+            aheadCount: isMerged ? 0 : 3,
+            behindCount: 0,
+            mergeInProgress: false,
+            activeMergeOperationId: null,
+            targetCheckoutPath: "/repo",
+            targetBranch: "main",
+            targetBranchOid: "2".repeat(40),
+            targetDirty: false,
+          } satisfies VcsImplementationStatusItem,
+        ];
+      }),
+    );
+    const dynamicAtomCache = new Map<string, unknown>();
+    implStatusesSpy.mockClear();
+    implStatusesSpy.mockImplementation((target) => {
+      const key = target.input.items.map((item) => item.id).join(",");
+      let atom = dynamicAtomCache.get(key);
+      if (atom === undefined) {
+        atom = Atom.make(
+          AsyncResult.success({
+            items: target.input.items
+              .map((item) => statusById.get(item.id))
+              .filter((item): item is VcsImplementationStatusItem => item !== undefined),
+          }),
+        );
+        dynamicAtomCache.set(key, atom);
+      }
+      return atom as never;
+    });
+
+    await using screen = await render(
+      <RegistryContext.Provider value={AtomRegistry.make()}>
+        <SharedTooltipProvider>
+          <DiscussionRoomSidebar
+            environmentId={environmentId}
+            gitCwd="/repo"
+            baseRef={"2".repeat(40)}
+            workspace={null}
+            members={[
+              { name: "Antigravity", instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { name: "Codex", instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={providers}
+            options={options}
+            timeline={[]}
+            runActive={true}
+            isStarted={true}
+            canEditModels={false}
+            audience={null}
+            visible={true}
+            onViewAudience={vi.fn()}
+            onBackToAllThreads={vi.fn()}
+            implementations={manyImplementations}
+            onOpenImplementationThread={vi.fn()}
+          />
+        </SharedTooltipProvider>
+      </RegistryContext.Provider>,
+    );
+
+    // Rows #21 (Impl 2) and #22 (Impl 1) are visible and show their live +3 ahead badges while
+    // the 20 verified-merged rows collapse under Merged and drop out of the follow-up query batch.
+    // P2-A: initial batch passes all 22 rows into chunked implementationStatuses (no 20-item starvation).
+    await expect.element(screen.getByText("Impl 1")).toBeVisible();
+    await expect.element(screen.getByText("Impl 2")).toBeVisible();
+    await expect.element(screen.getByRole("button", { name: /^Merged.*20/ })).toBeVisible();
+    expect(implStatusesSpy.mock.calls[0]?.[0]?.input.items.length).toBe(22);
+    const lastBatchIds = implStatusesSpy.mock.calls.at(-1)?.[0]?.input.items.map((i) => i.id) ?? [];
+    expect(lastBatchIds).toEqual([ThreadId.make("impl-many-2"), ThreadId.make("impl-many-1")]);
+  }
+
+  // 5. Post-cleanup thread (worktreePath: null, branch preserved) still queries status and stays in Merged,
+  // hides Review (P1-G), while root-workspace threads (worktreePath: null, branch: null) stay excluded.
+  // Also tests P2-C (thread rebind invalidates cached Merged) and P2-D (manual Refresh + window focus).
+  {
+    const cleanedUpThreadId = ThreadId.make("impl-cleaned-up");
+    const invalidateSpy = vi.spyOn(vcsEnvironment, "invalidateImplementationStatuses");
+    stack.defer(() => invalidateSpy.mockRestore());
+
+    const mergedInitialStatus: VcsImplementationStatusItem = {
+      id: cleanedUpThreadId,
+      worktreePresent: false,
+      branch: "feat/cleaned-up",
+      sourceOid: "2".repeat(40),
+      dirty: null,
+      compareTarget: { refName: "main", oid: "2".repeat(40), source: "default_branch" },
+      mergeState: "included_in_target",
+      confidence: "verified_ancestry",
+      aheadCount: 0,
+      behindCount: 0,
+      mergeInProgress: false,
+      activeMergeOperationId: null,
+      targetCheckoutPath: "/repo",
+      targetBranch: "main",
+      targetBranchOid: "2".repeat(40),
+      targetDirty: false,
+    };
+    const mergedSuccessResult = AsyncResult.success({ items: [mergedInitialStatus] });
+    const sidebarRegistry = AtomRegistry.make();
+    const cleanedUpAtom =
+      Atom.make<
+        AsyncResult.AsyncResult<{ readonly items: ReadonlyArray<VcsImplementationStatusItem> }>
+      >(mergedSuccessResult);
+    const reboundAtom = Atom.make<
+      AsyncResult.AsyncResult<{ readonly items: ReadonlyArray<VcsImplementationStatusItem> }>
+    >(
+      AsyncResult.success({
+        items: [
+          {
+            ...mergedInitialStatus,
+            worktreePresent: true,
+            branch: "feat/rebound-branch",
+            sourceOid: "5".repeat(40),
+            dirty: false,
+            mergeState: "not_in_target_history",
+            confidence: "ancestry_only",
+            aheadCount: 2,
+          } satisfies VcsImplementationStatusItem,
+        ],
+      }),
+    );
+    implStatusesSpy.mockClear();
+    implStatusesSpy.mockImplementation((target) => {
+      if (target.input.items[0]?.branch === "feat/rebound-branch") {
+        return reboundAtom as never;
+      }
+      return cleanedUpAtom as never;
+    });
+
+    const onReviewSpy = vi.fn();
+    const renderSidebar = (threadBranch: string, threadWorktreePath: string | null) => (
+      <RegistryContext.Provider value={sidebarRegistry}>
+        <SharedTooltipProvider>
+          <DiscussionRoomSidebar
+            environmentId={environmentId}
+            gitCwd="/repo"
+            baseRef={"2".repeat(40)}
+            workspace={null}
+            members={[
+              { name: "Antigravity", instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { name: "Codex", instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={providers}
+            options={options}
+            timeline={[]}
+            runActive={true}
+            isStarted={true}
+            canEditModels={false}
+            audience={null}
+            visible={true}
+            onViewAudience={vi.fn()}
+            onBackToAllThreads={vi.fn()}
+            implementations={[
+              implementations[0]!, // rootThreadId (worktreePath: null, branch: null)
+              {
+                link: {
+                  threadId: cleanedUpThreadId,
+                  turn: 0,
+                  label: "Cleaned-up merged impl",
+                  member: 0,
+                  workspace: "worktree",
+                  linkedAt: "2026-06-01T10:05:00.000Z",
+                },
+                thread: {
+                  id: cleanedUpThreadId,
+                  title: "Cleaned-up merged impl",
+                  branch: threadBranch,
+                  worktreePath: threadWorktreePath,
+                  deletedAt: null,
+                  archivedAt: null,
+                  settledOverride: null,
+                  settledAt: null,
+                  runtime: null,
+                },
+                status: "ready",
+                isLive: true,
+                isRunning: false,
+                isSettled: false,
+                canContinue: true,
+                canReview: true,
+              },
+            ]}
+            onOpenImplementationThread={vi.fn()}
+            onReviewImplementationThread={onReviewSpy}
+          />
+        </SharedTooltipProvider>
+      </RegistryContext.Provider>
+    );
+
+    await using screen = await render(renderSidebar("feat/cleaned-up", null));
+
+    expect(implStatusesSpy).toHaveBeenCalled();
+    const firstQueryItems = implStatusesSpy.mock.calls[0]?.[0]?.input.items ?? [];
+    expect(firstQueryItems).toEqual([
+      {
+        id: cleanedUpThreadId,
+        projectCwd: "/repo",
+        branch: "feat/cleaned-up",
+      },
+    ]);
+    // P2-D: manual Refresh button triggers invalidation; simulate waiting -> settled reuseUnchanged
+    // (same data reference) and confirm row re-collapses cleanly under Merged once settled.
+    const refreshBtn = screen.getByRole("button", { name: "Refresh implementation Git status" });
+    await expect.element(refreshBtn).toBeVisible();
+    await userEvent.click(refreshBtn);
+    expect(invalidateSpy).toHaveBeenCalledTimes(1);
+    sidebarRegistry.set(cleanedUpAtom, AsyncResult.waiting(mergedSuccessResult));
+    await expect.element(refreshBtn).toBeDisabled();
+    sidebarRegistry.set(cleanedUpAtom, mergedSuccessResult);
+
+    const mergedToggle = screen.getByRole("button", { name: /^Merged/ });
+    await expect.element(mergedToggle).toHaveAttribute("aria-expanded", "false");
+    await userEvent.click(mergedToggle);
+    await expect.element(screen.getByText("Cleaned-up merged impl")).toBeVisible();
+    await expect.element(screen.getByText("In main", { exact: true })).toBeVisible();
+    // P1-G: cleaned-up worktree row must NOT render Review button even if fixture has canReview: true.
+    await expect
+      .element(screen.getByRole("button", { name: /Review Cleaned-up merged impl/ }))
+      .not.toBeInTheDocument();
+
+    // R4-P2-4 + #78-1: Equal-value refetch advances lastSettledData/UpdatedAt so a subsequent
+    // focus rejects that snapshot (even pre-waiting) and keeps querying [t] until aheadCount=4 settles.
+    const newerEqualMergedResult = AsyncResult.success({ items: [{ ...mergedInitialStatus }] });
+    sidebarRegistry.set(cleanedUpAtom, newerEqualMergedResult);
+    await expect.element(screen.getByText("Cleaned-up merged impl")).toBeVisible();
+    await userEvent.click(mergedToggle);
+    await expect.element(screen.getByText("Cleaned-up merged impl")).not.toBeInTheDocument();
+    implStatusesSpy.mockClear();
+    // Fire focus while atom STILL synchronously holds newerEqualMergedResult (pre-waiting),
+    // then transition to AsyncResult.waiting(newerEqualMergedResult): row must stay uncollapsed
+    // and query must keep requesting [cleanedUpThreadId] throughout!
+    window.dispatchEvent(new Event("focus"));
+    expect(invalidateSpy).toHaveBeenCalledTimes(2);
+    await expect.poll(() => implStatusesSpy.mock.calls.length).toBeGreaterThan(0);
+    expect(implStatusesSpy.mock.calls.at(-1)?.[0]?.input.items.map((entry) => entry.id)).toEqual([
+      cleanedUpThreadId,
+    ]);
+    await expect.element(screen.getByRole("button", { name: /^Merged/ })).not.toBeInTheDocument();
+    sidebarRegistry.set(cleanedUpAtom, AsyncResult.waiting(newerEqualMergedResult));
+    await expect.element(refreshBtn).toBeDisabled();
+    expect(implStatusesSpy.mock.calls.at(-1)?.[0]?.input.items.map((entry) => entry.id)).toEqual([
+      cleanedUpThreadId,
+    ]);
+    await expect.element(screen.getByRole("button", { name: /^Merged/ })).not.toBeInTheDocument();
+    // Settle delayed refetch with aheadCount: 4 -> promotes cleanly back to Active with +4 ahead.
+    sidebarRegistry.set(
+      cleanedUpAtom,
+      AsyncResult.success({
+        items: [
+          {
+            ...mergedInitialStatus,
+            sourceOid: "6".repeat(40),
+            mergeState: "not_in_target_history",
+            confidence: "ancestry_only",
+            aheadCount: 4,
+          },
+        ],
+      }),
+    );
+    await expect.element(screen.getByText("Cleaned-up merged impl")).toBeVisible();
+    await expect.element(screen.getByText("+4 ahead", { exact: true })).toBeVisible();
+
+    // Restore merged state -> collapses back into Merged, then rebind threadId to a new branch + worktree (P2-C).
+    await userEvent.click(refreshBtn);
+    sidebarRegistry.set(cleanedUpAtom, AsyncResult.success({ items: [mergedInitialStatus] }));
+    await expect.element(screen.getByRole("button", { name: /^Merged/ })).toBeVisible();
+
+    await screen.rerender(renderSidebar("feat/rebound-branch", "/repo-wt-rebound"));
+    await expect.element(screen.getByText("Cleaned-up merged impl")).toBeVisible();
+    await expect.element(screen.getByText("+2 ahead", { exact: true })).toBeVisible();
+  }
+});
+
+it("opens shared DiscussionImplementationMergeDialog from Sidebar, accepted StageReview banner, and Autopilot delivered banner with conflict preservation and confirmed Abort merge", async () => {
+  using stack = new DisposableStack();
+  const style = document.createElement("style");
+  style.textContent = appCss;
+  document.head.append(style);
+  stack.defer(() => style.remove());
+
+  const implThreadId = ThreadId.make("impl-merge-shared");
+  const sourceOid = "1234567890abcdef1234567890abcdef12345678";
+  const targetOid = "abcdef1234567890abcdef1234567890abcdef12";
+
+  const dirtyStatus: VcsImplementationStatusItem = {
+    id: implThreadId,
+    worktreePresent: true,
+    branch: "feat/merge-me",
+    sourceOid,
+    dirty: true,
+    compareTarget: { refName: "main", oid: targetOid, source: "default_branch" },
+    mergeState: "not_in_target_history",
+    confidence: "ancestry_only",
+    aheadCount: 1,
+    behindCount: 0,
+    mergeInProgress: false,
+    activeMergeOperationId: null,
+    targetCheckoutPath: "/repo",
+    targetBranch: "main",
+    targetBranchOid: targetOid,
+    targetDirty: false,
+  };
+  const cleanStatus: VcsImplementationStatusItem = {
+    ...dirtyStatus,
+    dirty: false,
+  };
+
+  let currentStatus: VcsImplementationStatusItem = dirtyStatus;
+  let cachedStatusFor: VcsImplementationStatusItem | null = null;
+  let cachedStatusAtom: unknown = null;
+  using _statusSpy = vi.spyOn(vcsEnvironment, "implementationStatuses").mockImplementation(() => {
+    if (cachedStatusFor !== currentStatus) {
+      cachedStatusFor = currentStatus;
+      cachedStatusAtom = Atom.make(AsyncResult.success({ items: [currentStatus] }));
+    }
+    return cachedStatusAtom as never;
+  });
+
+  const allowMergeAtom = Atom.make(true);
+  const denyMergeAtom = Atom.make(false);
+  let allowMerge = true;
+  using _mergePermSpy = vi
+    .spyOn(vcsEnvironment.mergeBranch, "permissionAtom")
+    .mockImplementation(() => (allowMerge ? allowMergeAtom : denyMergeAtom) as never);
+  using _abortPermSpy = vi
+    .spyOn(vcsEnvironment.abortMerge, "permissionAtom")
+    .mockImplementation(() => allowMergeAtom as never);
+  using _removePermSpy = vi
+    .spyOn(vcsEnvironment.removeWorktree, "permissionAtom")
+    .mockImplementation(() => allowMergeAtom as never);
+  using refreshVcsSpy = vi
+    .spyOn(vcsEnvironment.refreshStatus, "run")
+    .mockImplementation(() => Effect.succeed({ omitted: true } as never));
+
+  let capturedOperationId = "";
+  let nextConflictOverride: {
+    readonly conflictedPaths: ReadonlyArray<string>;
+    readonly totalConflictedCount: number | null;
+    readonly conflictedPathsTruncated?: boolean;
+    readonly conflictedPathsError?: string;
+  } | null = null;
+  using mergeRunSpy = vi
+    .spyOn(vcsEnvironment.mergeBranch, "run")
+    .mockImplementation((_registry, target) => {
+      capturedOperationId = target.input.operationId;
+      const conflictPayload = nextConflictOverride ?? {
+        conflictedPaths: ["src/a.ts", "src/b.ts"],
+        totalConflictedCount: 3,
+      };
+      return Effect.succeed({
+        _tag: "conflict" as const,
+        operationId: target.input.operationId,
+        sourceRef: target.input.sourceRef,
+        targetRef: target.input.targetRef,
+        sourceOid: target.input.expectedSourceOid,
+        targetOid: target.input.expectedTargetOid,
+        targetCheckoutPath: target.input.cwd,
+        ...conflictPayload,
+      });
+    });
+  using abortRunSpy = vi
+    .spyOn(vcsEnvironment.abortMerge, "run")
+    .mockImplementation((_registry, target) =>
+      Effect.succeed({
+        _tag: "aborted" as const,
+        operationId: target.input.operationId,
+        targetCheckoutPath: target.input.cwd,
+        headOid: targetOid,
+      }),
+    );
+
+  // 1. Sidebar entry point: dirty blocks Confirm, clean submits merge, conflict preserves paths, confirmed Abort calls abortMerge with exact operationId.
+  {
+    const registry = AtomRegistry.make();
+    await using _screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <ToastProvider timeout={0}>
+          <SharedTooltipProvider>
+            <DiscussionRoomSidebar
+              environmentId={environmentId}
+              gitCwd="/repo"
+              baseRef={targetOid}
+              workspace={null}
+              members={[
+                { name: "Antigravity", instanceId: agyInstanceId, model: "gemini-4-neon" },
+                { name: "Codex", instanceId: codexInstanceId, model: "gpt-5.4" },
+              ]}
+              selections={[
+                { instanceId: agyInstanceId, model: "gemini-4-neon" },
+                { instanceId: codexInstanceId, model: "gpt-5.4" },
+              ]}
+              providers={providers}
+              options={options}
+              timeline={[]}
+              runActive={true}
+              isStarted={true}
+              canEditModels={false}
+              audience={null}
+              onViewAudience={vi.fn()}
+              onBackToAllThreads={vi.fn()}
+              implementations={[
+                {
+                  link: {
+                    threadId: implThreadId,
+                    turn: 0,
+                    label: "Mergeable impl",
+                    member: 0,
+                    linkedAt: "2026-06-01T10:00:00.000Z",
+                  },
+                  thread: {
+                    id: implThreadId,
+                    title: "Mergeable impl",
+                    branch: "feat/merge-me",
+                    worktreePath: "/repo-wt-merge",
+                    deletedAt: null,
+                    archivedAt: null,
+                    settledOverride: null,
+                    settledAt: null,
+                    runtime: null,
+                  },
+                  status: "ready",
+                  isLive: true,
+                  isRunning: false,
+                  isSettled: false,
+                  canContinue: true,
+                  canReview: true,
+                },
+              ]}
+              onOpenImplementationThread={vi.fn()}
+            />
+          </SharedTooltipProvider>
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+
+    await userEvent.click(page.getByRole("button", { name: "Git actions for Mergeable impl" }));
+    await userEvent.click(page.getByRole("menuitem", { name: "Merge into main…" }));
+
+    await expect
+      .element(page.getByRole("heading", { name: "Merge implementation branch" }))
+      .toBeVisible();
+    await expect.element(page.getByText("1234567")).toBeVisible();
+    await expect.element(page.getByText("abcdef1")).toBeVisible();
+    await expect
+      .element(page.getByText(/Local merge only\. Nothing will be pushed to a remote/))
+      .toBeVisible();
+    await expect
+      .element(page.getByText(/implementation worktree has uncommitted changes/))
+      .toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Merge into main" })).toBeDisabled();
+
+    // Close, switch to clean status, reopen, confirm merge -> conflict -> confirmed abort.
+    await userEvent.click(page.getByRole("button", { name: "Cancel" }));
+    currentStatus = cleanStatus;
+    await userEvent.click(page.getByRole("button", { name: "Git actions for Mergeable impl" }));
+    await userEvent.click(page.getByRole("menuitem", { name: "Merge into main…" }));
+
+    const confirmBtn = page.getByRole("button", { name: "Merge into main" });
+    await expect.element(confirmBtn).toBeEnabled();
+    await userEvent.click(confirmBtn);
+
+    await expect.poll(() => mergeRunSpy.mock.calls.length).toBe(1);
+    expect(mergeRunSpy.mock.calls[0]?.[1]?.input).toMatchObject({
+      cwd: "/repo",
+      sourceWorktreePath: "/repo-wt-merge",
+      sourceRef: "feat/merge-me",
+      targetRef: "main",
+      expectedSourceOid: sourceOid,
+      expectedTargetOid: targetOid,
+    });
+
+    await expect
+      .element(page.getByRole("heading", { name: "Merge stopped with conflicts" }))
+      .toBeVisible();
+    await expect.element(page.getByText("src/a.ts")).toBeVisible();
+    await expect.element(page.getByText("src/b.ts")).toBeVisible();
+    await expect.element(page.getByText("Showing 2 of 3 conflicted files.")).toBeVisible();
+
+    await userEvent.click(page.getByRole("button", { name: "Abort merge" }));
+    await expect.element(page.getByRole("button", { name: "Confirm abort merge" })).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Confirm abort merge" }));
+
+    await expect.poll(() => abortRunSpy.mock.calls.length).toBe(1);
+    expect(abortRunSpy.mock.calls[0]?.[1]?.input).toEqual({
+      cwd: "/repo",
+      operationId: capturedOperationId,
+    });
+  }
+
+  // 2. Autopilot delivered banner + Stage-review accepted banner both open the shared merge dialog and obey permissionAtom.
+  const implShellAtom = Atom.make({
+    id: implThreadId,
+    title: "Delivered impl",
+    branch: "feat/merge-me",
+    worktreePath: "/repo-wt-merge",
+    archivedAt: null,
+    deletedAt: null,
+    settledOverride: null,
+    settledAt: null,
+    runtime: null,
+    modelSelection: { instanceId: agyInstanceId, model: "gemini-4-neon" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    projectId: ProjectId.make("project-1"),
+  } as never);
+  using _shellSpy = vi
+    .spyOn(environmentThreadShells, "quietThreadShellAtom")
+    .mockImplementation(() => implShellAtom as never);
+
+  const deliveredRecord: DiscussionAutopilotRecord = {
+    autopilotId: "autopilot:delivered-merge",
+    status: "delivered",
+    phase: "implementing",
+    implementer: {
+      member: 0,
+      workspace: "worktree",
+      runtimeMode: "full-access",
+      inheritMemberMemory: true,
+      followUps: 2,
+    },
+    activeThreadId: implThreadId,
+    deliverySummary: "Ready to merge.",
+    stageCount: 1,
+    revisionCount: 0,
+    discussionRoundCount: 1,
+    createdAt: "2026-06-01T10:00:00.000Z",
+    updatedAt: "2026-06-01T10:10:00.000Z",
+  };
+
+  // Denied permission hides Merge… on Autopilot delivered banner.
+  allowMerge = false;
+  {
+    await using _screen = await render(
+      <DiscussionAutopilotStatusBar
+        environmentId={environmentId}
+        gitCwd="/repo"
+        record={deliveredRecord}
+        canMutate={false}
+        canStopActive={false}
+        mutating={false}
+      />,
+    );
+    await expect.element(page.getByRole("button", { name: "Merge…" })).not.toBeInTheDocument();
+  }
+
+  // Allowed permission opens shared Merge dialog from Autopilot delivered banner;
+  // when the worktree folder was already removed on disk (worktreePresent: false), confirming merge omits sourceWorktreePath.
+  allowMerge = true;
+  currentStatus = { ...cleanStatus, worktreePresent: false };
+  {
+    await using _screen = await render(
+      <ToastProvider timeout={0}>
+        <DiscussionAutopilotStatusBar
+          environmentId={environmentId}
+          gitCwd="/repo"
+          record={deliveredRecord}
+          canMutate
+          canStopActive
+          mutating={false}
+        />
+      </ToastProvider>,
+    );
+    await userEvent.click(page.getByRole("button", { name: "Merge…" }));
+    await expect
+      .element(page.getByRole("heading", { name: "Merge implementation branch" }))
+      .toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Merge into main" }));
+    await expect.poll(() => mergeRunSpy.mock.calls.length).toBe(2);
+    expect(mergeRunSpy.mock.calls[1]?.[1]?.input).toMatchObject({
+      cwd: "/repo",
+      sourceRef: "feat/merge-me",
+      targetRef: "main",
+      expectedSourceOid: sourceOid,
+      expectedTargetOid: targetOid,
+    });
+    expect(mergeRunSpy.mock.calls[1]?.[1]?.input.sourceWorktreePath).toBeUndefined();
+  }
+  currentStatus = cleanStatus;
+
+  // Accepted stage-review banner in DiscussionMessages opens shared Merge dialog.
+  {
+    const acceptedReview: DiscussionStageReviewRecord = {
+      reviewId: "stage-review:accepted-merge",
+      threadId: implThreadId,
+      stage: "Phase 1",
+      followUps: 2,
+      status: "completed",
+      resolution: "accepted",
+      reviewTurn: 1,
+      preparedBranch: "feat/merge-me",
+      createdAt: "2026-06-01T10:00:00.000Z",
+      updatedAt: "2026-06-01T10:05:00.000Z",
+    };
+    const discussion: DiscussionInput = {
+      project: "project-1",
+      baseRef: targetOid,
+      question: "Stage review",
+      mode: "chat",
+      chat: {
+        visibility: "public",
+        recipients: [0, 1],
+        automatic: false,
+        quotes: [],
+      },
+      participants: [
+        { name: "Antigravity", instanceId: agyInstanceId, model: "gemini-4-neon" },
+        { name: "Codex", instanceId: codexInstanceId, model: "gpt-5.4" },
+      ],
+    };
+    const steps: WorkflowStep[] = [
+      completedStep("reply-0-0-0", "t-agy-0", "Plan ready."),
+      completedStep("message-1", null, {
+        visibility: "public",
+        recipients: [0, 1],
+        automatic: false,
+        quotes: [],
+        question: "Stage review for Phase 1",
+        models: [{ model: "gemini-4-neon" }, { model: "gpt-5.4" }],
+        reviewTarget: {
+          threadId: implThreadId,
+          stageReviewId: acceptedReview.reviewId,
+          stage: "Phase 1",
+        },
+      }),
+      completedStep("reply-1-0-0", "t-agy-1", "Approved."),
+      completedStep(discussionStageReviewStep(0), null, acceptedReview),
+    ];
+    const data: WorkflowRunDetail = {
+      run: {
+        runId: "run-accepted-merge",
+        workflow: DISCUSSION_WORKFLOW,
+        version: 1,
+        title: "Stage review merge",
+        status: "waiting",
+        detail: "message-1",
+        result: null,
+        pauses: 0,
+        retired: false,
+        resumesAt: null,
+        parentRunId: null,
+        parentStep: null,
+        startedAt: "2026-06-01T10:00:00.000Z",
+        updatedAt: "2026-06-01T10:05:00.000Z",
+        endedAt: null,
+      },
+      steps,
+      references: [],
+      questions: [],
+      discussion,
+    };
+    const timeline = discussionTimeline(discussion, steps);
+    const sources = discussionSources(timeline, discussion.participants);
+    await using _screen = await render(
+      <ToastProvider timeout={0}>
+        <SharedTooltipProvider>
+          <SidebarProvider defaultOpen={true}>
+            <DiscussionMessages
+              environmentId={environmentId}
+              workspaceRoot="/repo"
+              data={data}
+              jumpToEnd={{ current: null }}
+              timeline={timeline}
+              viewTimeline={timeline}
+              allTimeline={timeline}
+              audience={null}
+              onViewAudience={vi.fn()}
+              sources={sources}
+              onShare={vi.fn()}
+              selectedQuotes={[]}
+              labels={labels}
+              providers={providers}
+              options={options}
+              onQuote={vi.fn()}
+              onReply={vi.fn()}
+              disabled={false}
+              findOpen={false}
+              findQuery=""
+              activeFindMatch={null}
+              findNavigationId={0}
+              showScrollToBottom={false}
+              onShowScrollToBottomChange={vi.fn()}
+            />
+          </SidebarProvider>
+        </SharedTooltipProvider>
+      </ToastProvider>,
+    );
+    await userEvent.click(page.getByRole("button", { name: "Merge…" }));
+    await expect
+      .element(page.getByRole("heading", { name: "Merge implementation branch" }))
+      .toBeVisible();
+  }
+
+  // When compareTarget (e.g. default branch main) differs from checked-out targetBranch (develop),
+  // ancestry banner attributes inclusion to compareTarget ("main") while Confirm still targets "develop".
+  currentStatus = {
+    ...cleanStatus,
+    compareTarget: { refName: "main", oid: targetOid, source: "default_branch" },
+    mergeState: "included_in_target",
+    confidence: "verified_ancestry",
+    aheadCount: 0,
+    targetBranch: "develop",
+    targetBranchOid: "fedcba9876543210fedcba9876543210fedcba98",
+  };
+  {
+    await using _screen = await render(
+      <ToastProvider timeout={0}>
+        <DiscussionAutopilotStatusBar
+          environmentId={environmentId}
+          gitCwd="/repo"
+          record={deliveredRecord}
+          canMutate
+          canStopActive
+          mutating={false}
+        />
+      </ToastProvider>,
+    );
+    await userEvent.click(page.getByRole("button", { name: "Merge…" }));
+    await expect
+      .element(
+        page.getByText(/Verified by Git ancestry: this commit is already included in main\./),
+      )
+      .toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Merge into develop" })).toBeEnabled();
+  }
+
+  // Raw 40-hex compareTarget.refName (legacy Autopilot baseline) shortens to 7 chars in aheadCount copy.
+  currentStatus = {
+    ...cleanStatus,
+    compareTarget: { refName: targetOid, oid: targetOid, source: "delivery_compare_base" },
+    mergeState: "not_in_target_history",
+    confidence: "ancestry_only",
+    aheadCount: 2,
+    targetBranch: "develop",
+    targetBranchOid: "fedcba9876543210fedcba9876543210fedcba98",
+  };
+  {
+    await using _screen = await render(
+      <ToastProvider timeout={0}>
+        <DiscussionAutopilotStatusBar
+          environmentId={environmentId}
+          gitCwd="/repo"
+          record={deliveredRecord}
+          canMutate
+          canStopActive
+          mutating={false}
+        />
+      </ToastProvider>,
+    );
+    await userEvent.click(page.getByRole("button", { name: "Merge…" }));
+    await expect
+      .element(page.getByText("2 commits ahead of abcdef1 by Git ancestry."))
+      .toBeVisible();
+  }
+
+  // P2-8: null totalConflictedCount with truncated partial paths and with empty errored paths
+  // never displays a fake "0 conflicted files" count; P1-7: refreshStatus is never called on merge/abort.
+  currentStatus = cleanStatus;
+  nextConflictOverride = {
+    conflictedPaths: ["src/a.ts", "src/b.ts"],
+    totalConflictedCount: null,
+    conflictedPathsTruncated: true,
+  };
+  {
+    await using _screen = await render(
+      <ToastProvider timeout={0}>
+        <DiscussionAutopilotStatusBar
+          environmentId={environmentId}
+          gitCwd="/repo"
+          record={deliveredRecord}
+          canMutate
+          canStopActive
+          mutating={false}
+        />
+      </ToastProvider>,
+    );
+    await userEvent.click(page.getByRole("button", { name: "Merge…" }));
+    await userEvent.click(page.getByRole("button", { name: "Merge into main" }));
+    await expect.element(page.getByText("Conflicted files", { exact: true })).toBeVisible();
+    await expect
+      .element(
+        page.getByText(
+          "Showing the first 2 conflicted files; additional conflicted files could not be listed.",
+        ),
+      )
+      .toBeVisible();
+  }
+  nextConflictOverride = {
+    conflictedPaths: [],
+    totalConflictedCount: null,
+    conflictedPathsTruncated: true,
+    conflictedPathsError: "git diff failed",
+  };
+  {
+    await using _screen = await render(
+      <ToastProvider timeout={0}>
+        <DiscussionAutopilotStatusBar
+          environmentId={environmentId}
+          gitCwd="/repo"
+          record={deliveredRecord}
+          canMutate
+          canStopActive
+          mutating={false}
+        />
+      </ToastProvider>,
+    );
+    await userEvent.click(page.getByRole("button", { name: "Merge…" }));
+    await userEvent.click(page.getByRole("button", { name: "Merge into main" }));
+    await expect
+      .element(
+        page.getByText(
+          /Some conflicted paths could not be listed automatically\. Check git status in the target checkout/,
+        ),
+      )
+      .toBeVisible();
+    await expect.element(page.getByText("git diff failed")).toBeVisible();
+  }
+  // P2-G + NEW-P1-1: Refresh exits conflict mode even on same-reference ambient atom reuse,
+  // and Abort confirmation for operation A cancels when Refresh returns operation B.
+  nextConflictOverride = {
+    conflictedPaths: ["src/a.ts"],
+    totalConflictedCount: 1,
+  };
+  {
+    const conflictStatus: VcsImplementationStatusItem = {
+      ...cleanStatus,
+      mergeInProgress: true,
+      activeMergeOperationId: "op-external-check",
+    };
+    // Keep the ambient atom pinned to the EXACT same object reference to simulate reuseUnchanged.
+    const samePreMergeResult = AsyncResult.success({ items: [cleanStatus] });
+    const statusAtomRef = Atom.make(samePreMergeResult);
+    _statusSpy.mockImplementation(() => statusAtomRef as never);
+    let nextManualReadStatus: VcsImplementationStatusItem = cleanStatus;
+    using readStatusesSpy = vi
+      .spyOn(vcsEnvironment.readImplementationStatuses, "run")
+      .mockImplementation(() => Effect.succeed({ items: [nextManualReadStatus] }));
+    const registryForRecovery = AtomRegistry.make();
+    const abortCallsBefore = abortRunSpy.mock.calls.length;
+
+    await using _screen = await render(
+      <RegistryContext.Provider value={registryForRecovery}>
+        <ToastProvider timeout={0}>
+          <DiscussionAutopilotStatusBar
+            environmentId={environmentId}
+            gitCwd="/repo"
+            record={deliveredRecord}
+            canMutate
+            canStopActive
+            mutating={false}
+          />
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+    await userEvent.click(page.getByRole("button", { name: "Merge…" }));
+    await userEvent.click(page.getByRole("button", { name: "Merge into main" }));
+    await expect
+      .element(page.getByRole("heading", { name: "Merge stopped with conflicts" }))
+      .toBeVisible();
+
+    // NEW-P1-1: Open Abort confirmation bound to conflict A (capturedOperationId), then Refresh returns conflict B.
+    await userEvent.click(page.getByRole("button", { name: "Abort merge" }));
+    await expect.element(page.getByRole("button", { name: "Confirm abort merge" })).toBeVisible();
+    const refreshInConflictBtn = page.getByRole("button", { name: "Refresh" });
+    await expect.element(refreshInConflictBtn).toBeVisible();
+
+    // R4-P2-6: Unverified repo probe (confidence: "unknown", targetCheckoutPath: null, mergeInProgress: false)
+    // preserves conflict mode + conflictedPaths, cancels confirmingAbort, and surfaces verification error.
+    nextManualReadStatus = {
+      ...cleanStatus,
+      confidence: "unknown",
+      mergeState: "unknown",
+      targetCheckoutPath: null,
+      targetBranch: null,
+      targetBranchOid: null,
+      targetDirty: null,
+      mergeInProgress: false,
+      activeMergeOperationId: null,
+    };
+    await userEvent.click(refreshInConflictBtn);
+    await expect.poll(() => readStatusesSpy.mock.calls.length).toBe(1);
+    await expect
+      .element(page.getByRole("heading", { name: "Merge stopped with conflicts" }))
+      .toBeVisible();
+    await expect.element(page.getByText("src/a.ts")).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Confirm abort merge" }))
+      .not.toBeInTheDocument();
+    await expect
+      .element(page.getByText("Git status could not be verified. Refresh status before merging."))
+      .toBeVisible();
+
+    // Re-open Abort confirmation for conflict A, then Refresh returns conflict B -> cancels confirmation.
+    await userEvent.click(page.getByRole("button", { name: "Abort merge" }));
+    await expect.element(page.getByRole("button", { name: "Confirm abort merge" })).toBeVisible();
+    nextManualReadStatus = {
+      ...conflictStatus,
+      activeMergeOperationId: "op-conflict-B",
+    };
+    await userEvent.click(refreshInConflictBtn);
+    await expect.poll(() => readStatusesSpy.mock.calls.length).toBe(2);
+    // Abort confirmation for A MUST be cancelled when active conflict switches to B; abortMerge never fires for B.
+    await expect
+      .element(page.getByRole("button", { name: "Confirm abort merge" }))
+      .not.toBeInTheDocument();
+    expect(abortRunSpy.mock.calls.length).toBe(abortCallsBefore);
+
+    // P2-G: External CLI abort resolves mergeInProgress -> clicking Refresh exits conflict mode
+    // even though statusAtomRef still holds the exact same samePreMergeResult reference!
+    nextManualReadStatus = cleanStatus;
+    await userEvent.click(refreshInConflictBtn);
+    await expect.poll(() => readStatusesSpy.mock.calls.length).toBe(3);
+    await expect
+      .element(page.getByRole("heading", { name: "Merge implementation branch" }))
+      .toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Merge into main" })).toBeEnabled();
+  }
+
+  // R4-P2-3: Background refresh returning the SAME operationId with a DIFFERENT targetCheckoutPath
+  // (/repo -> /repo2) clears stale conflictOutcome, cancels confirmingAbort, and targets /repo2.
+  {
+    const backgroundStatusAtom = Atom.make(AsyncResult.success({ items: [cleanStatus] }));
+    _statusSpy.mockImplementation(() => backgroundStatusAtom as never);
+    const backgroundRegistry = AtomRegistry.make();
+    const abortCallsBeforeBg = abortRunSpy.mock.calls.length;
+
+    await using _screen = await render(
+      <RegistryContext.Provider value={backgroundRegistry}>
+        <ToastProvider timeout={0}>
+          <DiscussionAutopilotStatusBar
+            environmentId={environmentId}
+            gitCwd="/repo"
+            record={deliveredRecord}
+            canMutate
+            canStopActive
+            mutating={false}
+          />
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+    await userEvent.click(page.getByRole("button", { name: "Merge…" }));
+    await userEvent.click(page.getByRole("button", { name: "Merge into main" }));
+    await expect
+      .element(page.getByRole("heading", { name: "Merge stopped with conflicts" }))
+      .toBeVisible();
+    await expect.element(page.getByText("src/a.ts")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Abort merge" }));
+    await expect.element(page.getByRole("button", { name: "Confirm abort merge" })).toBeVisible();
+
+    // Background refresh reports same operationId but relocated checkout /repo2.
+    backgroundRegistry.set(
+      backgroundStatusAtom,
+      AsyncResult.success({
+        items: [
+          {
+            ...cleanStatus,
+            mergeInProgress: true,
+            activeMergeOperationId: capturedOperationId,
+            targetCheckoutPath: "/repo2",
+          },
+        ],
+      }),
+    );
+    // Stale conflictOutcome (/repo + src/a.ts) clears, Abort confirmation cancels, and /repo2 is shown.
+    await expect
+      .element(page.getByRole("button", { name: "Confirm abort merge" }))
+      .not.toBeInTheDocument();
+    await expect.element(page.getByText("src/a.ts")).not.toBeInTheDocument();
+    await expect.element(page.getByText("/repo2")).toBeVisible();
+    expect(abortRunSpy.mock.calls.length).toBe(abortCallsBeforeBg);
+  }
+
+  // #78-2: Status-only mergeInProgress conflict preserves conflict mode on unverified Refresh
+  // (ambient + manual), cancels Confirm abort merge, surfaces verification error, and exits on verified clean.
+  {
+    const existingConflictStatus: VcsImplementationStatusItem = {
+      ...cleanStatus,
+      mergeInProgress: true,
+      activeMergeOperationId: "op-status-only-conflict",
+      targetCheckoutPath: "/repo",
+    };
+    const unverifiedProbeStatus: VcsImplementationStatusItem = {
+      ...cleanStatus,
+      confidence: "unknown",
+      mergeState: "unknown",
+      targetCheckoutPath: null,
+      targetBranch: null,
+      targetBranchOid: null,
+      targetDirty: null,
+      mergeInProgress: false,
+      activeMergeOperationId: null,
+    };
+    const statusOnlyAtom = Atom.make(AsyncResult.success({ items: [existingConflictStatus] }));
+    _statusSpy.mockImplementation(() => statusOnlyAtom as never);
+    const statusOnlyRegistry = AtomRegistry.make();
+    let nextReadStatus: VcsImplementationStatusItem = unverifiedProbeStatus;
+    using readStatusesSpy = vi
+      .spyOn(vcsEnvironment.readImplementationStatuses, "run")
+      .mockImplementation(() => {
+        statusOnlyRegistry.set(statusOnlyAtom, AsyncResult.success({ items: [nextReadStatus] }));
+        return Effect.succeed({ items: [nextReadStatus] });
+      });
+
+    await using _screen = await render(
+      <RegistryContext.Provider value={statusOnlyRegistry}>
+        <ToastProvider timeout={0}>
+          <DiscussionAutopilotStatusBar
+            environmentId={environmentId}
+            gitCwd="/repo"
+            record={deliveredRecord}
+            canMutate
+            canStopActive
+            mutating={false}
+          />
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+    await userEvent.click(page.getByRole("button", { name: "Merge…" }));
+    await expect
+      .element(page.getByRole("heading", { name: "Merge stopped with conflicts" }))
+      .toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Abort merge" }));
+    await expect.element(page.getByRole("button", { name: "Confirm abort merge" })).toBeVisible();
+
+    await userEvent.click(page.getByRole("button", { name: "Refresh" }));
+    await expect.poll(() => readStatusesSpy.mock.calls.length).toBe(1);
+    await expect
+      .element(page.getByRole("heading", { name: "Merge stopped with conflicts" }))
+      .toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Confirm abort merge" }))
+      .not.toBeInTheDocument();
+    await expect
+      .element(page.getByText("Git status could not be verified. Refresh status before merging."))
+      .toBeVisible();
+
+    // Subsequent verified clean refresh exits conflict mode cleanly.
+    nextReadStatus = cleanStatus;
+    await userEvent.click(page.getByRole("button", { name: "Refresh" }));
+    await expect.poll(() => readStatusesSpy.mock.calls.length).toBe(2);
+    await expect
+      .element(page.getByRole("heading", { name: "Merge implementation branch" }))
+      .toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Merge into main" })).toBeEnabled();
+  }
+
+  // R5-P2-3: Opening with initialStatus=conflict while statusQuery is pending with stale
+  // previousSuccess=clean keeps conflict mode until settled; unverified settlement cancels
+  // Confirm abort merge + shows verification error; verified clean settlement exits + clears error.
+  {
+    const initialConflictStatus: VcsImplementationStatusItem = {
+      ...cleanStatus,
+      mergeInProgress: true,
+      activeMergeOperationId: "op-initial-conflict",
+      targetCheckoutPath: "/repo",
+    };
+    const unverifiedProbeStatus: VcsImplementationStatusItem = {
+      ...cleanStatus,
+      confidence: "unknown",
+      mergeState: "unknown",
+      targetCheckoutPath: null,
+      targetBranch: null,
+      targetBranchOid: null,
+      targetDirty: null,
+      mergeInProgress: false,
+      activeMergeOperationId: null,
+    };
+    const pendingStaleCleanAtom = Atom.make<
+      AsyncResult.AsyncResult<{ readonly items: ReadonlyArray<VcsImplementationStatusItem> }>
+    >(AsyncResult.waiting(AsyncResult.success({ items: [cleanStatus] })));
+    _statusSpy.mockImplementation(() => pendingStaleCleanAtom as never);
+    const pendingRegistry = AtomRegistry.make();
+
+    await using _screen = await render(
+      <RegistryContext.Provider value={pendingRegistry}>
+        <ToastProvider timeout={0}>
+          <DiscussionImplementationMergeDialog
+            environmentId={environmentId}
+            target={{
+              threadId: implThreadId,
+              label: "Initial conflict impl",
+              projectCwd: "/repo",
+              worktreePath: "/repo-wt-merge",
+              branch: "feat/merge-me",
+              initialStatus: initialConflictStatus,
+            }}
+            onClose={vi.fn()}
+          />
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+
+    // Pending stale previousSuccess=clean must NOT wipe preservedConflictStatus or exit conflict mode.
+    await expect
+      .element(page.getByRole("heading", { name: "Merge stopped with conflicts" }))
+      .toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Abort merge" }));
+    await expect.element(page.getByRole("button", { name: "Confirm abort merge" })).toBeVisible();
+
+    // Settle with unverified probe -> stays in conflict mode, cancels Confirm abort merge, shows error.
+    const unverifiedResult = AsyncResult.success({ items: [unverifiedProbeStatus] });
+    pendingRegistry.set(pendingStaleCleanAtom, unverifiedResult);
+    await expect
+      .element(page.getByRole("heading", { name: "Merge stopped with conflicts" }))
+      .toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Confirm abort merge" }))
+      .not.toBeInTheDocument();
+    await expect
+      .element(page.getByText("Git status could not be verified. Refresh status before merging."))
+      .toBeVisible();
+
+    // Waiting revalidation keeps the unverified error visible until verified clean settles and clears it.
+    pendingRegistry.set(pendingStaleCleanAtom, AsyncResult.waiting(unverifiedResult));
+    await expect
+      .element(page.getByText("Git status could not be verified. Refresh status before merging."))
+      .toBeVisible();
+    pendingRegistry.set(pendingStaleCleanAtom, AsyncResult.success({ items: [cleanStatus] }));
+    await expect
+      .element(page.getByRole("heading", { name: "Merge implementation branch" }))
+      .toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Merge into main" })).toBeEnabled();
+    await expect
+      .element(page.getByText("Git status could not be verified. Refresh status before merging."))
+      .not.toBeInTheDocument();
+  }
+
+  // R6-P2-1: Superseded manualStatusState is evicted permanently once newer ambient data settles,
+  // so subsequent pending refetches neither resurrect stale manual clean nor loop on manual unverified.
+  for (const manualRefreshKind of ["clean", "unverified"] as const) {
+    const ambientConflictStatus: VcsImplementationStatusItem = {
+      ...cleanStatus,
+      mergeInProgress: true,
+      activeMergeOperationId: `op-ambient-conflict-${manualRefreshKind}`,
+      targetCheckoutPath: "/repo",
+    };
+    const manualStatus: VcsImplementationStatusItem =
+      manualRefreshKind === "clean"
+        ? cleanStatus
+        : {
+            ...cleanStatus,
+            confidence: "unknown",
+            mergeState: "unknown",
+            targetCheckoutPath: null,
+            targetBranch: null,
+            targetBranchOid: null,
+            targetDirty: null,
+            mergeInProgress: false,
+            activeMergeOperationId: null,
+          };
+    const initialAtomResult = AsyncResult.success({ items: [dirtyStatus] });
+    const statusAtom =
+      Atom.make<
+        AsyncResult.AsyncResult<{ readonly items: ReadonlyArray<VcsImplementationStatusItem> }>
+      >(initialAtomResult);
+    _statusSpy.mockImplementation(() => statusAtom as never);
+    const caseRegistry = AtomRegistry.make();
+    using readStatusesSpy = vi
+      .spyOn(vcsEnvironment.readImplementationStatuses, "run")
+      .mockImplementation(() => Effect.succeed({ items: [manualStatus] }));
+
+    await using _screen = await render(
+      <RegistryContext.Provider value={caseRegistry}>
+        <ToastProvider timeout={0}>
+          <DiscussionImplementationMergeDialog
+            environmentId={environmentId}
+            target={{
+              threadId: implThreadId,
+              label: `Evict manual ${manualRefreshKind}`,
+              projectCwd: "/repo",
+              worktreePath: "/repo-wt-merge",
+              branch: "feat/merge-me",
+            }}
+            onClose={vi.fn()}
+          />
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+
+    // 1. Manual Refresh populates manualStatusState (clean or unverified) while ambient stays at D0.
+    await userEvent.click(page.getByRole("button", { name: "Refresh" }));
+    await expect.poll(() => readStatusesSpy.mock.calls.length).toBe(1);
+    if (manualRefreshKind === "clean") {
+      await expect.element(page.getByRole("button", { name: "Merge into main" })).toBeEnabled();
+    } else {
+      await expect
+        .element(page.getByText("Could not resolve the target branch checkout in this repository."))
+        .toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Merge into main" })).toBeDisabled();
+    }
+
+    // 2. Settled ambient conflict supersedes and permanently evicts manualStatusState.
+    const conflictResult = AsyncResult.success({ items: [ambientConflictStatus] });
+    caseRegistry.set(statusAtom, conflictResult);
+    await expect
+      .element(page.getByRole("heading", { name: "Merge stopped with conflicts" }))
+      .toBeVisible();
+
+    // 3. Subsequent pending refetch must keep conflict mode and converge with zero re-render loops.
+    caseRegistry.set(statusAtom, AsyncResult.waiting(conflictResult));
+    await expect
+      .element(page.getByRole("heading", { name: "Merge stopped with conflicts" }))
+      .toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Refresh" })).toBeDisabled();
+    await expect
+      .element(page.getByText("Git status could not be verified. Refresh status before merging."))
+      .not.toBeInTheDocument();
+  }
+
+  // R7-P2-2: reuseUnchanged background refetch returning the EXACT same conflict object reference
+  // with a newer dataUpdatedAt (100 -> 200) evicts stale manual clean and restores conflict mode.
+  {
+    const conflictObj: VcsImplementationStatusItem = {
+      ...cleanStatus,
+      mergeInProgress: true,
+      activeMergeOperationId: "op-reuse-unchanged-conflict",
+      targetCheckoutPath: "/repo",
+    };
+    const sharedConflictData = { items: [conflictObj] } as const;
+    const reuseStatusAtom = Atom.make<
+      AsyncResult.AsyncResult<{ readonly items: ReadonlyArray<VcsImplementationStatusItem> }>
+    >(AsyncResult.success(sharedConflictData, { timestamp: 100 }));
+    _statusSpy.mockImplementation(() => reuseStatusAtom as never);
+    const reuseRegistry = AtomRegistry.make();
+    using readStatusesSpy = vi
+      .spyOn(vcsEnvironment.readImplementationStatuses, "run")
+      .mockImplementation(() => Effect.succeed({ items: [cleanStatus] }));
+
+    await using _screen = await render(
+      <RegistryContext.Provider value={reuseRegistry}>
+        <ToastProvider timeout={0}>
+          <DiscussionImplementationMergeDialog
+            environmentId={environmentId}
+            target={{
+              threadId: implThreadId,
+              label: "Reuse unchanged timestamp eviction",
+              projectCwd: "/repo",
+              worktreePath: "/repo-wt-merge",
+              branch: "feat/merge-me",
+            }}
+            onClose={vi.fn()}
+          />
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+
+    await expect
+      .element(page.getByRole("heading", { name: "Merge stopped with conflicts" }))
+      .toBeVisible();
+
+    // Manual Refresh returns clean while ambient stays at (sharedConflictData, timestamp=100).
+    await userEvent.click(page.getByRole("button", { name: "Refresh" }));
+    await expect.poll(() => readStatusesSpy.mock.calls.length).toBe(1);
+    await expect
+      .element(page.getByRole("heading", { name: "Merge implementation branch" }))
+      .toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Merge into main" })).toBeEnabled();
+
+    // Background refetch settles via reuseUnchanged: SAME sharedConflictData ref, timestamp=200.
+    const newerSameRefResult = AsyncResult.success(sharedConflictData, { timestamp: 200 });
+    reuseRegistry.set(reuseStatusAtom, newerSameRefResult);
+    await expect
+      .element(page.getByRole("heading", { name: "Merge stopped with conflicts" }))
+      .toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Merge into main" }))
+      .not.toBeInTheDocument();
+
+    // Subsequent pending refetch stays in conflict mode without resurrecting stale manual clean.
+    reuseRegistry.set(reuseStatusAtom, AsyncResult.waiting(newerSameRefResult));
+    await expect
+      .element(page.getByRole("heading", { name: "Merge stopped with conflicts" }))
+      .toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Refresh" })).toBeDisabled();
+  }
+
+  // R8-P2-5: Reverse completion race: ambient settles clean@200 (same ref) BEFORE manual Refresh
+  // resolves with verified conflict -> post-await live registry read captures @200 so manual
+  // conflict is kept through pending and only exits when a later @300 background refresh settles clean.
+  {
+    const sharedCleanData = { items: [cleanStatus] } as const;
+    const verifiedConflictStatus: VcsImplementationStatusItem = {
+      ...cleanStatus,
+      mergeInProgress: true,
+      activeMergeOperationId: "op-reverse-race-conflict",
+      targetCheckoutPath: "/repo",
+    };
+    const reverseStatusAtom = Atom.make<
+      AsyncResult.AsyncResult<{ readonly items: ReadonlyArray<VcsImplementationStatusItem> }>
+    >(AsyncResult.success(sharedCleanData, { timestamp: 100 }));
+    _statusSpy.mockImplementation(() => reverseStatusAtom as never);
+    const reverseRegistry = AtomRegistry.make();
+    let resolveManualRead:
+      | ((value: { readonly items: ReadonlyArray<VcsImplementationStatusItem> }) => void)
+      | null = null;
+    using readStatusesSpy = vi
+      .spyOn(vcsEnvironment.readImplementationStatuses, "run")
+      .mockImplementation(() =>
+        Effect.promise(
+          () =>
+            new Promise<{ readonly items: ReadonlyArray<VcsImplementationStatusItem> }>(
+              (resolve) => {
+                resolveManualRead = resolve;
+              },
+            ),
+        ),
+      );
+
+    await using _screen = await render(
+      <RegistryContext.Provider value={reverseRegistry}>
+        <ToastProvider timeout={0}>
+          <DiscussionImplementationMergeDialog
+            environmentId={environmentId}
+            target={{
+              threadId: implThreadId,
+              label: "Reverse refresh race",
+              projectCwd: "/repo",
+              worktreePath: "/repo-wt-merge",
+              branch: "feat/merge-me",
+            }}
+            onClose={vi.fn()}
+          />
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+
+    await expect.element(page.getByRole("button", { name: "Merge into main" })).toBeEnabled();
+    await userEvent.click(page.getByRole("button", { name: "Refresh" }));
+    await expect.poll(() => readStatusesSpy.mock.calls.length).toBe(1);
+
+    // 1. Background statusQuery settles FIRST with clean@200 (reuseUnchanged same ref).
+    const clean200Result = AsyncResult.success(sharedCleanData, { timestamp: 200 });
+    reverseRegistry.set(reverseStatusAtom, clean200Result);
+
+    // 2. Manual readImplementationStatuses resolves SECOND with verified conflict.
+    expect(resolveManualRead).not.toBeNull();
+    resolveManualRead!({ items: [verifiedConflictStatus] });
+
+    await expect
+      .element(page.getByRole("heading", { name: "Merge stopped with conflicts" }))
+      .toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Merge into main" }))
+      .not.toBeInTheDocument();
+
+    // 3. Subsequent pending refetch keeps conflict mode.
+    reverseRegistry.set(reverseStatusAtom, AsyncResult.waiting(clean200Result));
+    await expect
+      .element(page.getByRole("heading", { name: "Merge stopped with conflicts" }))
+      .toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Refresh" })).toBeDisabled();
+
+    // 4. Only a LATER background refresh settling clean@300 exits conflict mode.
+    reverseRegistry.set(
+      reverseStatusAtom,
+      AsyncResult.success(sharedCleanData, { timestamp: 300 }),
+    );
+    await expect
+      .element(page.getByRole("heading", { name: "Merge implementation branch" }))
+      .toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Merge into main" })).toBeEnabled();
+  }
+
+  // R9-P2-5: Manual Refresh disables Merge/Abort while in-flight (even if ambient settles first),
+  // AND same-tick Refresh + Merge conflict overlap drops the stale Refresh response via generation.
+  {
+    const sharedCleanData = { items: [cleanStatus] } as const;
+    const overlapStatusAtom = Atom.make<
+      AsyncResult.AsyncResult<{ readonly items: ReadonlyArray<VcsImplementationStatusItem> }>
+    >(AsyncResult.success(sharedCleanData, { timestamp: 100 }));
+    _statusSpy.mockImplementation(() => overlapStatusAtom as never);
+    const overlapRegistry = AtomRegistry.make();
+    const pendingManualResolvers: Array<
+      (value: { readonly items: ReadonlyArray<VcsImplementationStatusItem> }) => void
+    > = [];
+    using readStatusesSpy = vi
+      .spyOn(vcsEnvironment.readImplementationStatuses, "run")
+      .mockImplementation(() =>
+        Effect.promise(
+          () =>
+            new Promise<{ readonly items: ReadonlyArray<VcsImplementationStatusItem> }>(
+              (resolve) => {
+                pendingManualResolvers.push(resolve);
+              },
+            ),
+        ),
+      );
+    nextConflictOverride = {
+      conflictedPaths: ["src/a.ts"],
+      totalConflictedCount: 1,
+    };
+
+    await using _screen = await render(
+      <RegistryContext.Provider value={overlapRegistry}>
+        <ToastProvider timeout={0}>
+          <DiscussionImplementationMergeDialog
+            environmentId={environmentId}
+            target={{
+              threadId: implThreadId,
+              label: "Overlap refresh guard",
+              projectCwd: "/repo",
+              worktreePath: "/repo-wt-merge",
+              branch: "feat/merge-me",
+            }}
+            onClose={vi.fn()}
+          />
+        </ToastProvider>
+      </RegistryContext.Provider>,
+    );
+
+    // Layer 1: clicking Refresh disables Merge even after ambient clean@200 settles first.
+    await expect.element(page.getByRole("button", { name: "Merge into main" })).toBeEnabled();
+    await userEvent.click(page.getByRole("button", { name: "Refresh" }));
+    await expect.poll(() => readStatusesSpy.mock.calls.length).toBe(1);
+    overlapRegistry.set(
+      overlapStatusAtom,
+      AsyncResult.success(sharedCleanData, { timestamp: 200 }),
+    );
+    await expect.element(page.getByRole("button", { name: "Merge into main" })).toBeDisabled();
+    pendingManualResolvers.shift()!({ items: [cleanStatus] });
+    await expect.element(page.getByRole("button", { name: "Merge into main" })).toBeEnabled();
+
+    // Layer 2: same-tick Refresh + Merge returning conflict discards stale clean Refresh response.
+    const refreshEl = page.getByRole("button", { name: "Refresh" }).element() as HTMLButtonElement;
+    const mergeEl = page
+      .getByRole("button", { name: "Merge into main" })
+      .element() as HTMLButtonElement;
+    refreshEl.click();
+    mergeEl.click();
+    await expect.poll(() => readStatusesSpy.mock.calls.length).toBe(2);
+    await expect
+      .element(page.getByRole("heading", { name: "Merge stopped with conflicts" }))
+      .toBeVisible();
+    await expect.element(page.getByText("src/a.ts")).toBeVisible();
+    // Resolve the earlier-started manual Refresh with clean -> conflict mode MUST stay intact.
+    pendingManualResolvers.shift()!({ items: [cleanStatus] });
+    await expect.element(page.getByRole("button", { name: "Refresh" })).toBeEnabled();
+    await expect
+      .element(page.getByRole("heading", { name: "Merge stopped with conflicts" }))
+      .toBeVisible();
+    await expect.element(page.getByText("src/a.ts")).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Merge into main" }))
+      .not.toBeInTheDocument();
+
+    // Abort buttons are also disabled while manual Refresh is pending in conflict mode.
+    await userEvent.click(page.getByRole("button", { name: "Abort merge" }));
+    await expect.element(page.getByRole("button", { name: "Confirm abort merge" })).toBeEnabled();
+    await userEvent.click(page.getByRole("button", { name: "Refresh" }));
+    await expect.poll(() => readStatusesSpy.mock.calls.length).toBe(3);
+    await expect.element(page.getByRole("button", { name: "Confirm abort merge" })).toBeDisabled();
+    pendingManualResolvers.shift()!({ items: [cleanStatus] });
+    await expect
+      .element(page.getByRole("heading", { name: "Merge implementation branch" }))
+      .toBeVisible();
+
+    // Same-tick reverse order (mergeEl.click(); refreshEl.click();) blocks duplicate Merge and
+    // concurrent Refresh synchronously via mutatingRef so 0 extra Refresh RPCs fire.
+    const mergeCallsBeforeReverse = mergeRunSpy.mock.calls.length;
+    const refreshCallsBeforeReverse = readStatusesSpy.mock.calls.length;
+    const mergeBtnAfterClean = page
+      .getByRole("button", { name: "Merge into main" })
+      .element() as HTMLButtonElement;
+    const refreshBtnAfterClean = page
+      .getByRole("button", { name: "Refresh" })
+      .element() as HTMLButtonElement;
+    mergeBtnAfterClean.click();
+    mergeBtnAfterClean.click();
+    refreshBtnAfterClean.click();
+    await expect
+      .element(page.getByRole("heading", { name: "Merge stopped with conflicts" }))
+      .toBeVisible();
+    await expect.element(page.getByText("src/a.ts")).toBeVisible();
+    expect(mergeRunSpy.mock.calls.length).toBe(mergeCallsBeforeReverse + 1);
+    expect(readStatusesSpy.mock.calls.length).toBe(refreshCallsBeforeReverse);
+  }
+  expect(refreshVcsSpy).not.toHaveBeenCalled();
+  nextConflictOverride = null;
+  currentStatus = cleanStatus;
+});
+
+it("DiscussionWorktreeCleanupDialog enforces clean-only and occupancy checks and removes worktree without force or branch deletion", async () => {
+  using stack = new DisposableStack();
+  const style = document.createElement("style");
+  style.textContent = appCss;
+  document.head.append(style);
+  stack.defer(() => style.remove());
+
+  const implThreadId = ThreadId.make("impl-cleanup-1");
+  const otherThreadId = ThreadId.make("impl-cleanup-other");
+
+  const presentationAtom = Atom.make({
+    entry: {
+      id: environmentId,
+      enabled: true,
+      pinned: false,
+      target: { _tag: "PrimaryConnectionTarget" as const, label: "Local" },
+    },
+    connection: { phase: "connected" as const, error: null, traceId: null },
+    serverConfig: {
+      cwd: "/repo",
+      keybindingsConfigPath: "/repo/keybindings.json",
+      keybindings: [],
+      issues: [],
+      providers: providers.map((p) => p.snapshot),
+      availableEditors: [],
+      settings: DEFAULT_SERVER_SETTINGS,
+      shellThreadFamilies: true,
+      environment: {
+        environmentId,
+        label: "Local",
+        platform: { os: "linux" as const, arch: "x64" },
+        serverVersion: "0.1.17",
+        capabilities: {},
+      },
+    },
+  } as never) as unknown as ReturnType<typeof environmentPresentations.presentationAtom>;
+  using _presentationSpy = vi
+    .spyOn(environmentPresentations, "presentationAtom")
+    .mockImplementation(() => presentationAtom);
+
+  const allowAtom = Atom.make(true);
+  using _mergePermSpy = vi
+    .spyOn(vcsEnvironment.mergeBranch, "permissionAtom")
+    .mockImplementation(() => allowAtom as never);
+  using _removePermSpy = vi
+    .spyOn(vcsEnvironment.removeWorktree, "permissionAtom")
+    .mockImplementation(() => allowAtom as never);
+  using _operatePermSpy = vi
+    .spyOn(serverEnvironment.updateDiscussion, "permissionAtom")
+    .mockImplementation(() => allowAtom as never);
+  using refreshVcsSpy = vi
+    .spyOn(vcsEnvironment.refreshStatus, "run")
+    .mockImplementation(() => Effect.succeed({ omitted: true } as never));
+  using removeWorktreeSpy = vi
+    .spyOn(vcsEnvironment.removeWorktree, "run")
+    .mockImplementation(() => Effect.void);
+
+  let currentDirty = true;
+  let currentHeadDetachedUnreferenced = false;
+  let currentOccupants: ReadonlyArray<ThreadId> = [implThreadId];
+  let cachedCleanupStatusKey: string | null = null;
+  let cachedCleanupStatusAtom: unknown = null;
+  using _statusSpy = vi.spyOn(vcsEnvironment, "implementationStatuses").mockImplementation(() => {
+    const key = `${currentDirty}:${currentHeadDetachedUnreferenced}`;
+    if (cachedCleanupStatusKey !== key) {
+      cachedCleanupStatusKey = key;
+      cachedCleanupStatusAtom = Atom.make(
+        AsyncResult.success({
+          items: [
+            {
+              id: implThreadId,
+              worktreePresent: true,
+              branch: currentHeadDetachedUnreferenced ? null : "feat/cleanup-branch",
+              sourceOid: "3".repeat(40),
+              dirty: currentDirty,
+              ...(currentHeadDetachedUnreferenced ? { headDetachedUnreferenced: true } : {}),
+              compareTarget: { refName: "main", oid: "3".repeat(40), source: "default_branch" },
+              mergeState: "included_in_target",
+              confidence: "verified_ancestry",
+              aheadCount: 0,
+              behindCount: 0,
+              mergeInProgress: false,
+              activeMergeOperationId: null,
+              targetCheckoutPath: "/repo",
+              targetBranch: "main",
+              targetBranchOid: "3".repeat(40),
+              targetDirty: false,
+            } satisfies VcsImplementationStatusItem,
+          ],
+        }),
+      );
+    }
+    return cachedCleanupStatusAtom as never;
+  });
+  using _occupantsSpy = vi
+    .spyOn(orchestrationEnvironment, "worktreeThreadIds")
+    .mockImplementation(
+      () => Atom.make(AsyncResult.success({ threadIds: currentOccupants })) as never,
+    );
+
+  const registry = AtomRegistry.make();
+  await using _screen = await render(
+    <RegistryContext.Provider value={registry}>
+      <ToastProvider timeout={0}>
+        <SharedTooltipProvider>
+          <DiscussionRoomSidebar
+            environmentId={environmentId}
+            gitCwd="/repo"
+            baseRef={"3".repeat(40)}
+            workspace={null}
+            members={[
+              { name: "Antigravity", instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { name: "Codex", instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={providers}
+            options={options}
+            timeline={[]}
+            runActive={true}
+            isStarted={true}
+            canEditModels={false}
+            audience={null}
+            activeImplementationThreadId={implThreadId}
+            onViewAudience={vi.fn()}
+            onBackToAllThreads={vi.fn()}
+            implementations={[
+              {
+                link: {
+                  threadId: implThreadId,
+                  turn: 0,
+                  label: "Cleanup impl",
+                  member: 0,
+                  linkedAt: "2026-06-01T10:00:00.000Z",
+                },
+                thread: {
+                  id: implThreadId,
+                  title: "Cleanup impl",
+                  branch: "feat/cleanup-branch",
+                  worktreePath: "/repo-wt-cleanup",
+                  deletedAt: null,
+                  archivedAt: null,
+                  settledOverride: null,
+                  settledAt: null,
+                  runtime: null,
+                },
+                status: "ready",
+                isLive: true,
+                isRunning: false,
+                isSettled: false,
+                canContinue: true,
+                canReview: true,
+              },
+            ]}
+            onOpenImplementationThread={vi.fn()}
+          />
+        </SharedTooltipProvider>
+      </ToastProvider>
+    </RegistryContext.Provider>,
+  );
+
+  // 1. Dirty worktree blocks removal.
+  await userEvent.click(page.getByRole("button", { name: "Git actions for Cleanup impl" }));
+  await userEvent.click(page.getByRole("menuitem", { name: "Clean up worktree…" }));
+  await expect.element(page.getByRole("heading", { name: "Clean up worktree" })).toBeVisible();
+  await expect.element(page.getByText(/This worktree has uncommitted changes/)).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Remove worktree" })).toBeDisabled();
+  await userEvent.click(page.getByRole("button", { name: "Cancel" }));
+
+  // 2. Clean but occupied by another thread blocks removal.
+  currentDirty = false;
+  currentOccupants = [implThreadId, otherThreadId];
+  await userEvent.click(page.getByRole("button", { name: "Git actions for Cleanup impl" }));
+  await userEvent.click(page.getByRole("menuitem", { name: "Clean up worktree…" }));
+  await expect
+    .element(page.getByText("Another thread or project checkout is using this worktree folder."))
+    .toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Remove worktree" })).toBeDisabled();
+  await userEvent.click(page.getByRole("button", { name: "Cancel" }));
+
+  // 2b. P1-F: Clean & unoccupied but detached unreferenced HEAD blocks removal and does NOT promise commits/branch are kept.
+  currentOccupants = [implThreadId];
+  currentHeadDetachedUnreferenced = true;
+  await userEvent.click(page.getByRole("button", { name: "Git actions for Cleanup impl" }));
+  await userEvent.click(page.getByRole("menuitem", { name: "Clean up worktree…" }));
+  await expect
+    .element(page.getByText(/detached HEAD commit that is not part of any local branch/))
+    .toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Remove worktree" })).toBeDisabled();
+  await expect
+    .element(page.getByText(/and thread history are not deleted/))
+    .not.toBeInTheDocument();
+  await userEvent.click(page.getByRole("button", { name: "Cancel" }));
+  currentHeadDetachedUnreferenced = false;
+
+  // 3. Clean & unoccupied states local branch is NOT deleted and calls removeWorktree with force: false.
+  currentOccupants = [implThreadId];
+  await userEvent.click(page.getByRole("button", { name: "Git actions for Cleanup impl" }));
+  await userEvent.click(page.getByRole("menuitem", { name: "Clean up worktree…" }));
+  await expect
+    .element(page.getByText(/This removes only the worktree folder from disk/))
+    .toBeVisible();
+  await expect.element(page.getByText(/and thread history are not deleted/)).toBeVisible();
+  const removeBtn = page.getByRole("button", { name: "Remove worktree" });
+  await expect.element(removeBtn).toBeEnabled();
+  await userEvent.click(removeBtn);
+
+  await expect.poll(() => removeWorktreeSpy.mock.calls.length).toBe(1);
+  expect(removeWorktreeSpy.mock.calls[0]?.[1]?.input).toEqual({
+    cwd: "/repo",
+    path: "/repo-wt-cleanup",
+    force: false,
+    detachIdleThreadId: implThreadId,
+  });
+  await expect.poll(() => refreshVcsSpy.mock.calls.length).toBe(1);
+  expect(refreshVcsSpy.mock.calls[0]?.[1]?.input).toEqual({
+    cwd: "/repo",
+    omitResult: true,
+    localOnly: true,
+  });
+});
+
+it("allows selecting a local start branch in DiscussionImplementDialog and DiscussionAutopilotDialog, refreshes preview with deliveryCompareBase, and forwards baseRef + expectedStartOid", async () => {
+  using stack = new DisposableStack();
+  const style = document.createElement("style");
+  style.textContent = appCss;
+  document.head.append(style);
+  stack.defer(() => style.remove());
+
+  const mainOid = "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const featBaseOid = "2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  const dialogProviders: ReadonlyArray<ProviderInstanceEntry> = providers.map((entry) => {
+    const providerModels: ReadonlyArray<ServerProviderModel> = (
+      options.get(entry.instanceId) ?? []
+    ).map((opt) => ({
+      slug: opt.slug,
+      name: opt.name,
+      isCustom: false,
+      capabilities: null,
+    }));
+    return {
+      ...entry,
+      models: providerModels,
+      snapshot: { ...entry.snapshot, models: providerModels },
+    };
+  });
+
+  const presentationAtom = Atom.make({
+    entry: {
+      id: environmentId,
+      enabled: true,
+      pinned: false,
+      target: { _tag: "PrimaryConnectionTarget" as const, label: "Local" },
+    },
+    connection: { phase: "connected" as const, error: null, traceId: null },
+    serverConfig: {
+      cwd: "/repo",
+      keybindingsConfigPath: "/repo/keybindings.json",
+      keybindings: [],
+      issues: [],
+      providers: dialogProviders.map((p) => p.snapshot),
+      availableEditors: [],
+      settings: DEFAULT_SERVER_SETTINGS,
+      environment: {
+        environmentId,
+        label: "Local",
+        platform: { os: "linux" as const, arch: "x64" },
+        serverVersion: "0.1.17",
+        capabilities: {
+          discussionMemberFork: true,
+          discussionAutopilot: true,
+        },
+      },
+    },
+  } as never) as unknown as ReturnType<typeof environmentPresentations.presentationAtom>;
+  using _presentationSpy = vi
+    .spyOn(environmentPresentations, "presentationAtom")
+    .mockImplementation(() => presentationAtom);
+  const permAtom = Atom.make(true);
+  using _implPermSpy = vi
+    .spyOn(serverEnvironment.startDiscussionImplementation, "permissionAtom")
+    .mockImplementation(() => permAtom as never);
+  const sessionStateAtom = Atom.make(
+    AsyncResult.success({
+      authenticated: true,
+      sessionId: "sess-branch",
+      scopes: [AuthOrchestrationOperateScope, AuthFilesystemReadScope],
+    } as never),
+  );
+  using _sessionSpy = vi
+    .spyOn(environmentSession, "sessionStateAtom")
+    .mockReturnValue(sessionStateAtom);
+
+  const refsAtom = Atom.make(
+    AsyncResult.success({
+      isRepo: true,
+      hasPrimaryRemote: false,
+      nextCursor: null,
+      totalCount: 2,
+      refs: [
+        { name: "main", current: true, isDefault: true, worktreePath: "/repo" },
+        { name: "feat/base", current: false, isDefault: false, worktreePath: null },
+      ],
+    }),
+  );
+  using _refsSpy = vi.spyOn(vcsEnvironment, "listRefs").mockImplementation(() => refsAtom as never);
+
+  const defaultStartPointAtom = Atom.make(
+    AsyncResult.success({
+      source: "workspace_head" as const,
+      branch: "main",
+      commitOid: mainOid,
+      dirty: false,
+      isDetached: false,
+      defaultBranch: "main",
+      deliveryCompareRef: "main",
+      deliveryCompareOid: mainOid,
+    }),
+  );
+  const selectedStartPointAtom = Atom.make(
+    AsyncResult.success({
+      source: "selected_ref" as const,
+      branch: "feat/base",
+      commitOid: featBaseOid,
+      dirty: true,
+      isDetached: false,
+      defaultBranch: "main",
+      deliveryCompareRef: "main",
+      deliveryCompareOid: mainOid,
+    }),
+  );
+  using _startPointSpy = vi
+    .spyOn(serverEnvironment, "discussionImplementationStartPoint")
+    .mockImplementation((target) =>
+      target.input.baseRef === "feat/base"
+        ? (selectedStartPointAtom as never)
+        : (defaultStartPointAtom as never),
+    );
+
+  using _layoutSpy = vi
+    .spyOn(filesystemEnvironment.readLayoutCommands, "run")
+    .mockImplementation(() => Effect.succeed({ commands: [] } as never));
+  using startImplSpy = vi
+    .spyOn(serverEnvironment.startDiscussionImplementation, "run")
+    .mockImplementation(() =>
+      Effect.succeed({
+        threadId: ThreadId.make("impl-started-branch"),
+        inheritanceMode: "fresh" as const,
+      }),
+    );
+  using updateDiscussionSpy = vi
+    .spyOn(serverEnvironment.updateDiscussion, "run")
+    .mockImplementation(() => Effect.void);
+
+  const discussion: DiscussionInput = {
+    project: "project-1",
+    baseRef: mainOid,
+    question: "Pick start branch",
+    mode: "chat",
+    chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+    participants: [
+      { name: "Antigravity", instanceId: agyInstanceId, model: "gemini-4-neon" },
+      { name: "Codex", instanceId: codexInstanceId, model: "gpt-5.4" },
+    ],
+  };
+
+  // 1. DiscussionImplementDialog: select feat/base -> updates OID preview + uncommitted reminder -> forwards baseRef + expectedStartOid.
+  {
+    await using _screen = await render(
+      <ToastProvider timeout={0}>
+        <SharedTooltipProvider>
+          <DiscussionImplementDialog
+            environmentId={environmentId}
+            projectId={ProjectId.make("project-1")}
+            gitCwd="/repo"
+            baseRef={mainOid}
+            runId="run-start-branch-impl"
+            discussionInput={discussion}
+            discussionTitle="Pick start branch"
+            request={{ turn: 0 }}
+            steps={[]}
+            threadsById={new Map()}
+            members={discussion.participants}
+            activeMemberIndices={[0, 1]}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={dialogProviders}
+            visibleProviders={dialogProviders}
+            options={options}
+            pickerOptions={options}
+            onClose={vi.fn()}
+          />
+        </SharedTooltipProvider>
+      </ToastProvider>,
+      { router: `/${environmentId}/host-thread?discussion=run-start-branch-impl` },
+    );
+
+    await expect.element(page.getByText("(1111111)")).toBeVisible();
+    await userEvent.click(page.getByRole("combobox", { name: "Start branch" }));
+    await userEvent.click(page.getByRole("option", { name: "feat/base" }));
+
+    await expect.element(page.getByText("(2222222)")).toBeVisible();
+    await expect
+      .element(
+        page.getByText(/Uncommitted changes stay in your current workspace and are not moved/),
+      )
+      .toBeVisible();
+
+    await userEvent.click(page.getByRole("button", { name: "Start implementation" }));
+    await expect.poll(() => startImplSpy.mock.calls.length).toBe(1);
+    expect(startImplSpy.mock.calls[0]?.[1]?.input).toMatchObject({
+      runId: "run-start-branch-impl",
+      workspace: "worktree",
+      baseRef: "feat/base",
+      expectedStartOid: featBaseOid,
+    });
+  }
+
+  // 2. DiscussionAutopilotDialog: select feat/base -> shows delivery comparison target main (1111111) -> passes baseRef + expectedStartOid without overriding deliveryCompareBase.
+  {
+    await using _screen = await render(
+      <ToastProvider timeout={0}>
+        <SharedTooltipProvider>
+          <DiscussionAutopilotDialog
+            environmentId={environmentId}
+            projectId={ProjectId.make("project-1")}
+            gitCwd="/repo"
+            runId="run-start-branch-autopilot"
+            discussionInput={discussion}
+            steps={[]}
+            members={discussion.participants}
+            activeMemberIndices={[0, 1]}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={dialogProviders}
+            visibleProviders={dialogProviders}
+            options={options}
+            pickerOptions={options}
+            autopilotRecord={null}
+            initialRuntimeMode="full-access"
+            onClose={vi.fn()}
+          />
+        </SharedTooltipProvider>
+      </ToastProvider>,
+      { router: `/${environmentId}/host-thread?discussion=run-start-branch-autopilot` },
+    );
+
+    await userEvent.click(page.getByRole("combobox", { name: "Start branch" }));
+    await userEvent.click(page.getByRole("option", { name: "feat/base" }));
+
+    await expect.element(page.getByText("(2222222)")).toBeVisible();
+    await expect.element(page.getByText(/Delivery comparison target:/)).toBeVisible();
+    await expect.element(page.getByText("1111111")).toBeVisible();
+
+    await userEvent.click(page.getByRole("button", { name: "Start Autopilot" }));
+    await expect.poll(() => updateDiscussionSpy.mock.calls.length).toBe(1);
+    const startAction = updateDiscussionSpy.mock.calls[0]?.[1]?.input.action;
+    expect(startAction).toMatchObject({
+      _tag: "startAutopilot",
+      implementer: {
+        workspace: "worktree",
+        baseRef: "feat/base",
+        expectedStartOid: featBaseOid,
+      },
+    });
+    if (startAction && startAction._tag === "startAutopilot") {
+      expect(startAction.implementer.deliveryCompareBase).toBeUndefined();
+    }
+  }
+
+  // 3. Detached workspace HEAD with stale discussion baseRef: leaving Start branch on default
+  // omits baseRef and passes expectedStartOid matching the detached HEAD preview (no OID drift).
+  {
+    const detachedOid = "3333333ccccccccccccccccccccccccccccccccc";
+    const staleDiscussionBaseRef = "9999999ddddddddddddddddddddddddddddddddd";
+    const detachedStartPointAtom = Atom.make(
+      AsyncResult.success({
+        source: "workspace_head" as const,
+        branch: null,
+        commitOid: detachedOid,
+        dirty: false,
+        isDetached: true,
+        defaultBranch: "main",
+        deliveryCompareRef: "main",
+        deliveryCompareOid: mainOid,
+      }),
+    );
+    _startPointSpy.mockImplementation(() => detachedStartPointAtom as never);
+
+    await using _screen = await render(
+      <ToastProvider timeout={0}>
+        <SharedTooltipProvider>
+          <DiscussionImplementDialog
+            environmentId={environmentId}
+            projectId={ProjectId.make("project-1")}
+            gitCwd="/repo"
+            baseRef={staleDiscussionBaseRef}
+            runId="run-start-branch-detached"
+            discussionInput={discussion}
+            discussionTitle="Detached HEAD start"
+            request={{ turn: 0 }}
+            steps={[]}
+            threadsById={new Map()}
+            members={discussion.participants}
+            activeMemberIndices={[0, 1]}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={dialogProviders}
+            visibleProviders={dialogProviders}
+            options={options}
+            pickerOptions={options}
+            onClose={vi.fn()}
+          />
+        </SharedTooltipProvider>
+      </ToastProvider>,
+      { router: `/${environmentId}/host-thread?discussion=run-start-branch-detached` },
+    );
+
+    await expect.element(page.getByText(/3333333/)).toBeVisible();
+    await expect.element(page.getByText(/detached HEAD/)).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Start implementation" }));
+    await expect.poll(() => startImplSpy.mock.calls.length).toBe(2);
+    expect(startImplSpy.mock.calls[1]?.[1]?.input).toMatchObject({
+      runId: "run-start-branch-detached",
+      workspace: "worktree",
+      expectedStartOid: detachedOid,
+    });
+    expect(startImplSpy.mock.calls[1]?.[1]?.input.baseRef).toBeUndefined();
+  }
+
+  // 4. P2-6: pending or unavailable/failed start-point preview disables submit in both dialogs
+  // so baseRef is never submitted without expectedStartOid; switching to Current workspace unblocks.
+  {
+    const pendingAtom = Atom.make(AsyncResult.initial());
+    _startPointSpy.mockImplementation(() => pendingAtom as never);
+    await using _pendingImpl = await render(
+      <ToastProvider timeout={0}>
+        <SharedTooltipProvider>
+          <DiscussionImplementDialog
+            environmentId={environmentId}
+            projectId={ProjectId.make("project-1")}
+            gitCwd="/repo"
+            baseRef={mainOid}
+            runId="run-start-branch-pending"
+            discussionInput={discussion}
+            discussionTitle="Pending start point"
+            request={{ turn: 0 }}
+            steps={[]}
+            threadsById={new Map()}
+            members={discussion.participants}
+            activeMemberIndices={[0, 1]}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={dialogProviders}
+            visibleProviders={dialogProviders}
+            options={options}
+            pickerOptions={options}
+            onClose={vi.fn()}
+          />
+        </SharedTooltipProvider>
+      </ToastProvider>,
+      { router: `/${environmentId}/host-thread?discussion=run-start-branch-pending` },
+    );
+    await expect.element(page.getByText("Checking Git start point…")).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Start implementation" })).toBeDisabled();
+  }
+  {
+    const failedAtom = Atom.make(AsyncResult.fail(new Error("start point failed")));
+    _startPointSpy.mockImplementation(() => failedAtom as never);
+    await using _failedImpl = await render(
+      <ToastProvider timeout={0}>
+        <SharedTooltipProvider>
+          <DiscussionImplementDialog
+            environmentId={environmentId}
+            projectId={ProjectId.make("project-1")}
+            gitCwd="/repo"
+            baseRef={mainOid}
+            runId="run-start-branch-failed"
+            discussionInput={discussion}
+            discussionTitle="Failed start point"
+            request={{ turn: 0 }}
+            steps={[]}
+            threadsById={new Map()}
+            members={discussion.participants}
+            activeMemberIndices={[0, 1]}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={dialogProviders}
+            visibleProviders={dialogProviders}
+            options={options}
+            pickerOptions={options}
+            onClose={vi.fn()}
+          />
+        </SharedTooltipProvider>
+      </ToastProvider>,
+      { router: `/${environmentId}/host-thread?discussion=run-start-branch-failed` },
+    );
+    await expect
+      .element(page.getByText("Could not verify the Git start point for this workspace."))
+      .toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Start implementation" })).toBeDisabled();
+    // Switching to Current workspace unblocks submit cleanly.
+    await userEvent.click(page.getByRole("button", { name: "Current workspace" }));
+    await expect.element(page.getByRole("button", { name: "Start implementation" })).toBeEnabled();
+  }
+  {
+    const unavailableAtom = Atom.make(
+      AsyncResult.success({
+        source: "unavailable" as const,
+        branch: null,
+        commitOid: null,
+        dirty: null,
+        isDetached: false,
+        defaultBranch: null,
+        deliveryCompareRef: null,
+        deliveryCompareOid: null,
+      }),
+    );
+    _startPointSpy.mockImplementation(() => unavailableAtom as never);
+    await using _unavailableAutopilot = await render(
+      <ToastProvider timeout={0}>
+        <SharedTooltipProvider>
+          <DiscussionAutopilotDialog
+            environmentId={environmentId}
+            projectId={ProjectId.make("project-1")}
+            gitCwd="/repo"
+            runId="run-start-branch-autopilot-unavailable"
+            discussionInput={discussion}
+            steps={[]}
+            members={discussion.participants}
+            activeMemberIndices={[0, 1]}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={dialogProviders}
+            visibleProviders={dialogProviders}
+            options={options}
+            pickerOptions={options}
+            autopilotRecord={null}
+            initialRuntimeMode="full-access"
+            onClose={vi.fn()}
+          />
+        </SharedTooltipProvider>
+      </ToastProvider>,
+      { router: `/${environmentId}/host-thread?discussion=run-start-branch-autopilot-unavailable` },
+    );
+    await expect
+      .element(page.getByText("Could not verify the Git start point for this workspace."))
+      .toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Start Autopilot" })).toBeDisabled();
+  }
+
+  // 5. P2-B: stale previousSuccess data alongside a query error STILL blocks submit in both dialogs,
+  // and non-discussionMemberFork servers still enforce the start-point submit gate.
+  {
+    const staleSuccess = AsyncResult.success({
+      source: "workspace_head" as const,
+      branch: "main",
+      commitOid: mainOid,
+      dirty: false,
+      isDetached: false,
+      defaultBranch: "main",
+      deliveryCompareRef: "main",
+      deliveryCompareOid: mainOid,
+    });
+    const staleErrorAtom = Atom.make(
+      AsyncResult.failure(Cause.fail(new Error("refresh failed")), {
+        previousSuccess: Option.some(staleSuccess),
+      }),
+    );
+    _startPointSpy.mockImplementation(() => staleErrorAtom as never);
+
+    await using _staleImpl = await render(
+      <ToastProvider timeout={0}>
+        <SharedTooltipProvider>
+          <DiscussionImplementDialog
+            environmentId={environmentId}
+            projectId={ProjectId.make("project-1")}
+            gitCwd="/repo"
+            baseRef={mainOid}
+            runId="run-start-branch-stale-error"
+            discussionInput={discussion}
+            discussionTitle="Stale error impl"
+            request={{ turn: 0 }}
+            steps={[]}
+            threadsById={new Map()}
+            members={discussion.participants}
+            activeMemberIndices={[0, 1]}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={dialogProviders}
+            visibleProviders={dialogProviders}
+            options={options}
+            pickerOptions={options}
+            onClose={vi.fn()}
+          />
+        </SharedTooltipProvider>
+      </ToastProvider>,
+      { router: `/${environmentId}/host-thread?discussion=run-start-branch-stale-error` },
+    );
+    await expect
+      .element(page.getByText("Could not verify the Git start point for this workspace."))
+      .toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Start implementation" })).toBeDisabled();
+
+    await using _staleAutopilot = await render(
+      <ToastProvider timeout={0}>
+        <SharedTooltipProvider>
+          <DiscussionAutopilotDialog
+            environmentId={environmentId}
+            projectId={ProjectId.make("project-1")}
+            gitCwd="/repo"
+            runId="run-start-branch-stale-error-ap"
+            discussionInput={discussion}
+            steps={[]}
+            members={discussion.participants}
+            activeMemberIndices={[0, 1]}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={dialogProviders}
+            visibleProviders={dialogProviders}
+            options={options}
+            pickerOptions={options}
+            autopilotRecord={null}
+            initialRuntimeMode="full-access"
+            onClose={vi.fn()}
+          />
+        </SharedTooltipProvider>
+      </ToastProvider>,
+      { router: `/${environmentId}/host-thread?discussion=run-start-branch-stale-error-ap` },
+    );
+    await expect.element(page.getByRole("button", { name: "Start Autopilot" })).toBeDisabled();
+
+    // Non-discussionMemberFork path also enforces start-point submit gate when preview fails.
+    const legacyPresentationAtom = Atom.make({
+      entry: {
+        id: environmentId,
+        enabled: true,
+        pinned: false,
+        target: { _tag: "PrimaryConnectionTarget" as const, label: "Local" },
+      },
+      connection: { phase: "connected" as const, error: null, traceId: null },
+      serverConfig: {
+        cwd: "/repo",
+        keybindingsConfigPath: "/repo/keybindings.json",
+        keybindings: [],
+        issues: [],
+        providers: dialogProviders.map((p) => p.snapshot),
+        availableEditors: [],
+        settings: DEFAULT_SERVER_SETTINGS,
+        environment: {
+          environmentId,
+          label: "Local",
+          platform: { os: "linux" as const, arch: "x64" },
+          serverVersion: "0.1.17",
+          capabilities: {},
+        },
+      },
+    } as never) as unknown as ReturnType<typeof environmentPresentations.presentationAtom>;
+    _presentationSpy.mockImplementation(() => legacyPresentationAtom);
+    await using _legacyBlocked = await render(
+      <ToastProvider timeout={0}>
+        <SharedTooltipProvider>
+          <DiscussionImplementDialog
+            environmentId={environmentId}
+            projectId={ProjectId.make("project-1")}
+            gitCwd="/repo"
+            baseRef={mainOid}
+            runId="run-start-branch-legacy-blocked"
+            discussionInput={discussion}
+            discussionTitle="Legacy blocked impl"
+            request={{ turn: 0 }}
+            steps={[]}
+            threadsById={new Map()}
+            members={discussion.participants}
+            activeMemberIndices={[0, 1]}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={dialogProviders}
+            visibleProviders={dialogProviders}
+            options={options}
+            pickerOptions={options}
+            onClose={vi.fn()}
+          />
+        </SharedTooltipProvider>
+      </ToastProvider>,
+      { router: `/${environmentId}/host-thread?discussion=run-start-branch-legacy-blocked` },
+    );
+    await expect.element(page.getByRole("button", { name: "Start implementation" })).toBeDisabled();
+    _presentationSpy.mockImplementation(() => presentationAtom);
+  }
+
+  // 6. P2-F: Start branch selector supports Load more branches (cursor pagination) and server-side query past 100 branches.
+  {
+    const branch102Oid = "4444444eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const page1Atom = Atom.make(
+      AsyncResult.success({
+        isRepo: true,
+        hasPrimaryRemote: false,
+        nextCursor: 100,
+        totalCount: 102,
+        refs: [
+          { name: "main", current: true, isDefault: true, worktreePath: "/repo" },
+          { name: "feat/branch-001", current: false, isDefault: false, worktreePath: null },
+        ],
+      }),
+    );
+    const page2Atom = Atom.make(
+      AsyncResult.success({
+        isRepo: true,
+        hasPrimaryRemote: false,
+        nextCursor: null,
+        totalCount: 102,
+        refs: [{ name: "feat/branch-101", current: false, isDefault: false, worktreePath: null }],
+      }),
+    );
+    const search102Atom = Atom.make(
+      AsyncResult.success({
+        isRepo: true,
+        hasPrimaryRemote: false,
+        nextCursor: null,
+        totalCount: 1,
+        refs: [{ name: "feat/branch-102", current: false, isDefault: false, worktreePath: null }],
+      }),
+    );
+    _refsSpy.mockImplementation((target) => {
+      if (target.input.query === "102") return search102Atom as never;
+      if (target.input.cursor === 100) return page2Atom as never;
+      return page1Atom as never;
+    });
+    const branch102StartPointAtom = Atom.make(
+      AsyncResult.success({
+        source: "selected_ref" as const,
+        branch: "feat/branch-102",
+        commitOid: branch102Oid,
+        dirty: false,
+        isDetached: false,
+        defaultBranch: "main",
+        deliveryCompareRef: "main",
+        deliveryCompareOid: mainOid,
+      }),
+    );
+    _startPointSpy.mockImplementation((target) =>
+      target.input.baseRef === "feat/branch-102"
+        ? (branch102StartPointAtom as never)
+        : (defaultStartPointAtom as never),
+    );
+
+    await using _paginatedImpl = await render(
+      <ToastProvider timeout={0}>
+        <SharedTooltipProvider>
+          <DiscussionImplementDialog
+            environmentId={environmentId}
+            projectId={ProjectId.make("project-1")}
+            gitCwd="/repo"
+            baseRef={mainOid}
+            runId="run-start-branch-102"
+            discussionInput={discussion}
+            discussionTitle="Paginated start branch"
+            request={{ turn: 0 }}
+            steps={[]}
+            threadsById={new Map()}
+            members={discussion.participants}
+            activeMemberIndices={[0, 1]}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={dialogProviders}
+            visibleProviders={dialogProviders}
+            options={options}
+            pickerOptions={options}
+            onClose={vi.fn()}
+          />
+        </SharedTooltipProvider>
+      </ToastProvider>,
+      { router: `/${environmentId}/host-thread?discussion=run-start-branch-102` },
+    );
+
+    await userEvent.click(page.getByRole("combobox", { name: "Start branch" }));
+    await expect.element(page.getByRole("button", { name: "Load more branches" })).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Load more branches" }));
+    await expect.element(page.getByRole("option", { name: "feat/branch-101" })).toBeVisible();
+
+    const searchInput = page.getByRole("textbox", { name: "Search local branches" });
+    await userEvent.fill(searchInput, "102");
+    await expect.element(page.getByRole("option", { name: "feat/branch-102" })).toBeVisible();
+    await userEvent.click(page.getByRole("option", { name: "feat/branch-102" }));
+    await expect.element(page.getByText("(4444444)")).toBeVisible();
+  }
+
+  // 7. P2-F sentinel collision: selecting a real Git branch literally named "__workspace_head__"
+  // submits baseRef: "__workspace_head__" (never null/undefined).
+  {
+    const literalBranchOid = "5555555fffffffffffffffffffffffffffffffff";
+    const literalRefsAtom = Atom.make(
+      AsyncResult.success({
+        isRepo: true,
+        hasPrimaryRemote: false,
+        nextCursor: null,
+        totalCount: 2,
+        refs: [
+          { name: "main", current: true, isDefault: true, worktreePath: "/repo" },
+          { name: "__workspace_head__", current: false, isDefault: false, worktreePath: null },
+        ],
+      }),
+    );
+    const literalStartPointAtom = Atom.make(
+      AsyncResult.success({
+        source: "selected_ref" as const,
+        branch: "__workspace_head__",
+        commitOid: literalBranchOid,
+        dirty: false,
+        isDetached: false,
+        defaultBranch: "main",
+        deliveryCompareRef: "main",
+        deliveryCompareOid: mainOid,
+      }),
+    );
+    _refsSpy.mockImplementation(() => literalRefsAtom as never);
+    _startPointSpy.mockImplementation((target) =>
+      target.input.baseRef === "__workspace_head__"
+        ? (literalStartPointAtom as never)
+        : (defaultStartPointAtom as never),
+    );
+    const callsBefore = startImplSpy.mock.calls.length;
+
+    await using _sentinelBranchImpl = await render(
+      <ToastProvider timeout={0}>
+        <SharedTooltipProvider>
+          <DiscussionImplementDialog
+            environmentId={environmentId}
+            projectId={ProjectId.make("project-1")}
+            gitCwd="/repo"
+            baseRef={mainOid}
+            runId="run-start-branch-sentinel"
+            discussionInput={discussion}
+            discussionTitle="Literal sentinel branch"
+            request={{ turn: 0 }}
+            steps={[]}
+            threadsById={new Map()}
+            members={discussion.participants}
+            activeMemberIndices={[0, 1]}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={dialogProviders}
+            visibleProviders={dialogProviders}
+            options={options}
+            pickerOptions={options}
+            onClose={vi.fn()}
+          />
+        </SharedTooltipProvider>
+      </ToastProvider>,
+      { router: `/${environmentId}/host-thread?discussion=run-start-branch-sentinel` },
+    );
+
+    await userEvent.click(page.getByRole("combobox", { name: "Start branch" }));
+    await userEvent.click(page.getByRole("option", { name: "__workspace_head__" }));
+    await expect.element(page.getByText("(5555555)")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Start implementation" }));
+    await expect.poll(() => startImplSpy.mock.calls.length).toBe(callsBefore + 1);
+    expect(startImplSpy.mock.calls[callsBefore]?.[1]?.input).toMatchObject({
+      runId: "run-start-branch-sentinel",
+      baseRef: "__workspace_head__",
+      expectedStartOid: literalBranchOid,
+    });
+  }
+
+  // 8. NEW-P1-2: cleaned-up worktree thread is excluded from Continue choices so Implement defaults to New,
+  // and NEW-P2-1: legacy non-discussionMemberFork worktree dispatch pins verified preview commitOid (not mutable branch name).
+  {
+    const cleanedImplThread = ThreadId.make("impl-cleaned-no-continue");
+    const cleanedLinkStep: WorkflowStep = completedStep("impl-0", null, {
+      threadId: cleanedImplThread,
+      turn: 0,
+      label: "Cleaned feature",
+      member: 0,
+      workspace: "worktree",
+      linkedAt: "2026-06-01T10:02:00.000Z",
+    });
+    const legacyPresentationAtom = Atom.make({
+      entry: {
+        id: environmentId,
+        enabled: true,
+        pinned: false,
+        target: { _tag: "PrimaryConnectionTarget" as const, label: "Local" },
+      },
+      connection: { phase: "connected" as const, error: null, traceId: null },
+      serverConfig: {
+        cwd: "/repo",
+        keybindingsConfigPath: "/repo/keybindings.json",
+        keybindings: [],
+        issues: [],
+        providers: dialogProviders.map((p) => p.snapshot),
+        availableEditors: [],
+        settings: DEFAULT_SERVER_SETTINGS,
+        environment: {
+          environmentId,
+          label: "Local",
+          platform: { os: "linux" as const, arch: "x64" },
+          serverVersion: "0.1.17",
+          capabilities: {},
+        },
+      },
+    } as never) as unknown as ReturnType<typeof environmentPresentations.presentationAtom>;
+    _presentationSpy.mockImplementation(() => legacyPresentationAtom);
+    _refsSpy.mockImplementation(() => refsAtom as never);
+    _startPointSpy.mockImplementation((target) =>
+      target.input.baseRef === "feat/base"
+        ? (selectedStartPointAtom as never)
+        : (defaultStartPointAtom as never),
+    );
+    using legacyStartTurnSpy = vi
+      .spyOn(threadEnvironment.startTurn, "run")
+      .mockImplementation(() => Effect.void as never);
+
+    await using _legacyCleanedImpl = await render(
+      <ToastProvider timeout={0}>
+        <SharedTooltipProvider>
+          <DiscussionImplementDialog
+            environmentId={environmentId}
+            projectId={ProjectId.make("project-1")}
+            gitCwd="/repo"
+            baseRef={mainOid}
+            runId="run-cleaned-legacy-pin"
+            discussionInput={discussion}
+            discussionTitle="Cleaned continue + legacy pin"
+            request={{ turn: 0 }}
+            steps={[cleanedLinkStep]}
+            threadsById={
+              new Map([
+                [
+                  cleanedImplThread,
+                  {
+                    id: cleanedImplThread,
+                    title: "Cleaned feature",
+                    branch: "feat/cleaned",
+                    worktreePath: null,
+                    deletedAt: null,
+                    archivedAt: null,
+                    settledOverride: null,
+                    settledAt: null,
+                    runtime: null,
+                  },
+                ],
+              ])
+            }
+            members={discussion.participants}
+            activeMemberIndices={[0, 1]}
+            selections={[
+              { instanceId: agyInstanceId, model: "gemini-4-neon" },
+              { instanceId: codexInstanceId, model: "gpt-5.4" },
+            ]}
+            providers={dialogProviders}
+            visibleProviders={dialogProviders}
+            options={options}
+            pickerOptions={options}
+            onClose={vi.fn()}
+          />
+        </SharedTooltipProvider>
+      </ToastProvider>,
+      { router: `/${environmentId}/host-thread?discussion=run-cleaned-legacy-pin` },
+    );
+
+    // NEW-P1-2: Cleaned-up worktree thread is excluded from Continue -> defaults to New ("Start implementation").
+    await expect.element(page.getByRole("button", { name: "Start implementation" })).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Send revisions" }))
+      .not.toBeInTheDocument();
+
+    // NEW-P2-1: Selecting "feat/base" on legacy non-fork path pins prepareWorktree.baseBranch to featBaseOid (not "feat/base").
+    await userEvent.click(page.getByRole("combobox", { name: "Start branch" }));
+    await userEvent.click(page.getByRole("option", { name: "feat/base" }));
+    await expect.element(page.getByText("(2222222)")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Start implementation" }));
+    await expect.poll(() => legacyStartTurnSpy.mock.calls.length).toBe(1);
+    expect(legacyStartTurnSpy.mock.calls[0]?.[1]?.input.bootstrap?.prepareWorktree).toMatchObject({
+      projectCwd: "/repo",
+      baseBranch: featBaseOid,
+      requireWorktree: true,
+    });
+    _presentationSpy.mockImplementation(() => presentationAtom);
   }
 });

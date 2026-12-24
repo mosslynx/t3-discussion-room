@@ -10,6 +10,8 @@ import {
   resolveDiscussionMissingReplyReason,
   stageReviewAcceptance,
   MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS,
+  partitionDiscussionImplementationRows,
+  resolveDiscussionAutopilotContinueTargets,
   resolveDiscussionLinkableImplementations,
   resolveDiscussionMemberMemoryEligibility,
   resolveDiscussionPublicTitle,
@@ -49,6 +51,7 @@ import {
   ThreadId,
   TurnItemId,
   type DiscussionImplementationLink,
+  type DiscussionImplementationStartPointResult,
   type DiscussionInput,
   type DiscussionMessage,
   type DiscussionReviewSnapshot,
@@ -60,6 +63,9 @@ import {
   type OrchestrationV2TurnItem,
   type ServerConfig,
   type ServerProvider,
+  type VcsImplementationStatusItem,
+  type VcsMergeBranchFailureReason,
+  type VcsMergeBranchResult,
   type WorkflowRunDetail,
   type WorkflowStartDiscussionImplementationInput,
   type WorkflowStartDiscussionImplementationResult,
@@ -78,15 +84,23 @@ import {
   applyDiscussionImplementCustomModelOptions,
   applyDiscussionImplementCustomModelSelection,
   applyDiscussionImplementMemberSelection,
+  applyDiscussionMergeSheetRefreshError,
+  applyDiscussionMergeSheetRefreshStart,
+  applyDiscussionMergeSheetRefreshSuccess,
   areDraftMentionTargetsStale,
   audienceScopeKey,
   buildDiscussionFeedRows,
   buildDiscussionImplementDefaultBrief,
   buildDiscussionMessagePayload,
+  extractDiscussionConversationReferencesFromText,
   buildDiscussionProcessToggleOverrides,
   buildRoundMemberJumpItems,
   canCreatePrivateGroup,
+  canOfferDiscussionImplementationAbortMergeAction,
+  canOfferDiscussionImplementationMergeAction,
+  canOfferDiscussionImplementationWorktreeCleanupAction,
   canReopenDiscussion,
+  canReviewDiscussionImplementation,
   clearPickerSessionForOwner,
   expandDiscussionTurnWindowEarlier,
   expandDiscussionTurnWindowNewer,
@@ -100,6 +114,7 @@ import {
   clearPickerSessionIfMatch,
   completeLeadingMemberMention,
   createDraftMentionPin,
+  createEmptyDiscussionImplementationStatusCache,
   createInitialComposerRoomState,
   deriveDiscussionComposerDefaults,
   discussionContinuationTurnItems,
@@ -120,22 +135,32 @@ import {
   filterPendingRequestsForTurn,
   findFeedRowIndexByKey,
   formatAudienceLabel,
+  formatCompareTargetDisplayLabel,
   formatDiscussionImplementationLabel,
+  formatDiscussionMergeBlockReason,
+  formatDiscussionWorktreeCleanupBlockReason,
   formatMemberActivityLabel,
   formatModelEffortSummary,
+  formatShortCommitOid,
   hasUnrestorableQueuedPayload,
   insertMemberMention,
   isDestructiveSnapshotUnchanged,
   isDiscussionImplementationReviewed,
+  isDiscussionImplementationVerifiedIncludedInMergeTarget,
+  isDiscussionMergeAbortConfirmationActive,
   isDiscussionRunActiveForArchive,
   isQueuedDiscussionUnchanged,
   isValidBaseRefSha,
   latestReplyKeyByThread,
+  MAX_TRACKED_IMPLEMENTATION_STATUS_SUCCESS_RESULTS,
   matchesLeadingMentionQuery,
+  mergeDiscussionImplementationStatusCache,
   nextCustomFollowUpsDraft,
   providerDisplayNamesMap,
   queuedDiscussionFingerprint,
   reconcileComposerRoomState,
+  resolveAutopilotDeliveryCompareDistinction,
+  resolveDiscussionImplementationGitChips,
   resolveDiscussionImplementationInheritanceMode,
   resolveDiscussionImplementationInheritedFrom,
   resolveDiscussionImplementationLaunchNotice,
@@ -144,12 +169,19 @@ import {
   resolveDiscussionImplementSubmitTransition,
   resolveDiscussionJumpPlan,
   resolveDiscussionMemberMemoryToggleState,
+  resolveDiscussionMergeConflictDisplay,
+  resolveDiscussionMergeSheetActiveConflict,
   resolveDiscussionPublicTurns,
   resolveDiscussionRuntimeMode,
   resolveDiscussionRuntimeModeState,
+  resolveDiscussionStartBranchOptions,
+  resolveDiscussionStartBranchPickerState,
+  resolveDiscussionStartPointSubmission,
   resolveDiscussionTopStrip,
   resolveDiscussionTurnJumpRowKey,
   resolveDiscussionViewCollapsibleProcesses,
+  resolveDiscussionWorktreeStartSubmitGate,
+  resetDiscussionImplementationStatusCache,
   resolveFilteredProjectKeys,
   resolveFirstDiscussionRecipients,
   resolveIndependentTabSelection,
@@ -158,14 +190,17 @@ import {
   resolveTurnSummaryTarget,
   sameAudience,
   seedDiscussionUserInputDraft,
+  selectDiscussionImplementationStatusQueryItems,
   selectDiscussionImplementationTargetTurn,
   selectDiscussionSourceCandidates,
   sharedRuntimeModeLimitsInstance,
+  shouldApplyDiscussionImplementationStatusResult,
   shouldRedirectDiscussionToWorkflowRun,
   summarizeDiscussionReviewSync,
   updateDraftMentionPinOnPromptChange,
   validatePrivateGroupSelection,
   verifyDiscussionImplementationSource,
+  type CachedDiscussionImplementationStatusEntry,
   type DiscussionImplementationDispatchDeps,
   type DiscussionTurn,
   type DraftDiscussionMember,
@@ -4643,5 +4678,1577 @@ describe("discussion member memory inheritance UI & dispatch", () => {
       hiddenNewerCount: 7,
       isAtLatest: false,
     });
+  });
+
+  it("extracts local thread and discussion references while blocking member threads, remote machines, and self-references", () => {
+    const localEnv = EnvironmentId.make("env-local");
+    const remoteEnv = EnvironmentId.make("env-remote");
+    const regularThread = ThreadId.make("thread-regular");
+    const implThread = ThreadId.make("thread:discussion-impl:abc");
+    const memberThread = ThreadId.make("workflow:member-1");
+    const shells = new Map<string, EnvironmentThreadShell>([
+      [
+        `${localEnv}:${regularThread}`,
+        {
+          id: regularThread,
+          environmentId: localEnv,
+          title: "Regular fix",
+          deletedAt: null,
+        } as unknown as EnvironmentThreadShell,
+      ],
+      [
+        `${localEnv}:${implThread}`,
+        {
+          id: implThread,
+          environmentId: localEnv,
+          title: "Impl worktree",
+          deletedAt: null,
+        } as unknown as EnvironmentThreadShell,
+      ],
+      [
+        `${localEnv}:${memberThread}`,
+        {
+          id: memberThread,
+          environmentId: localEnv,
+          title: "Discussion · Codex · public",
+          deletedAt: null,
+          workflowRun: {
+            environmentId: localEnv,
+            runId: "disc-current",
+            workflow: "t3.discussion",
+            step: "reply-0-0-0",
+            discussion: true,
+          },
+        } as unknown as EnvironmentThreadShell,
+      ],
+    ]);
+
+    const extracted = extractDiscussionConversationReferencesFromText({
+      text: [
+        `See [Regular](t3-thread://v2/${localEnv}/${regularThread})`,
+        `impl https://app.t3.codes/threads/${localEnv}/${encodeURIComponent(implThread)}`,
+        `member [Member](t3-thread://v2/${localEnv}/${memberThread})`,
+        `remote [Remote](t3-thread://v2/${remoteEnv}/${regularThread})`,
+        `other t3code://discussions/${localEnv}/disc-other`,
+        `self t3code://discussions/${localEnv}/disc-current`,
+      ].join(" "),
+      environmentId: localEnv,
+      currentRunId: "disc-current",
+      readThreadShell: (ref) => shells.get(`${ref.environmentId}:${ref.threadId}`) ?? null,
+      readDiscussionTitle: (ref) => (ref.runId === "disc-other" ? "Prior API design" : undefined),
+    });
+
+    const records = extracted.materials?.context?.records ?? [];
+    expect(records.map((r) => `${r.kind}:${r.label}`)).toEqual([
+      "thread:Regular fix",
+      "thread:Impl worktree",
+      "discussion:Prior API design",
+    ]);
+    // Blocked links remain plain text rather than being imported into context records.
+    expect(extracted.text).toContain(`[Member](t3-thread://v2/${localEnv}/${memberThread})`);
+    expect(extracted.text).toContain(`[Remote](t3-thread://v2/${remoteEnv}/${regularThread})`);
+    expect(extracted.text).toContain(`t3code://discussions/${localEnv}/disc-current`);
+  });
+
+  it("merges touch-picked selectedReferences with pasted links, deduplicates, and caps at 5", () => {
+    const localEnv = EnvironmentId.make("env-local");
+    const makeThread = (id: string) => ThreadId.make(id);
+    const shells = new Map<string, EnvironmentThreadShell>(
+      ["t1", "t2", "t3", "t4", "t5", "t6"].map((id) => [
+        `${localEnv}:${id}`,
+        {
+          id: makeThread(id),
+          environmentId: localEnv,
+          title: `Thread ${id}`,
+          deletedAt: null,
+        } as unknown as EnvironmentThreadShell,
+      ]),
+    );
+
+    const extracted = extractDiscussionConversationReferencesFromText({
+      text: [
+        `Already picked [t1](t3-thread://v2/${localEnv}/t1)`,
+        `New pasted https://app.t3.codes/threads/${localEnv}/t4`,
+        `Fifth https://app.t3.codes/threads/${localEnv}/t5`,
+        `Sixth overflow https://app.t3.codes/threads/${localEnv}/t6`,
+      ].join(" "),
+      environmentId: localEnv,
+      currentRunId: "disc-current",
+      selectedReferences: [
+        {
+          version: 1,
+          kind: "thread",
+          contextId: "selected-ctx-t1" as never,
+          environmentId: localEnv,
+          threadId: makeThread("t1"),
+          title: "Thread t1",
+          label: "Thread t1",
+        },
+        {
+          version: 1,
+          kind: "discussion",
+          contextId: "selected-ctx-disc2" as never,
+          environmentId: localEnv,
+          runId: "disc-2",
+          title: "Prior architecture",
+          label: "Prior architecture",
+        },
+        {
+          version: 1,
+          kind: "thread",
+          contextId: "selected-ctx-t3" as never,
+          environmentId: localEnv,
+          threadId: makeThread("t3"),
+          title: "Thread t3",
+          label: "Thread t3",
+        },
+      ],
+      readThreadShell: (ref) => shells.get(`${ref.environmentId}:${ref.threadId}`) ?? null,
+      readDiscussionTitle: (ref) => (ref.runId === "disc-2" ? "Prior architecture" : undefined),
+    });
+
+    const records = extracted.materials?.context?.records ?? [];
+    expect(records.map((r) => `${r.kind}:${r.label}`)).toEqual([
+      "thread:Thread t1",
+      "discussion:Prior architecture",
+      "thread:Thread t3",
+      "thread:Thread t4",
+      "thread:Thread t5",
+    ]);
+    // Pasted duplicate reuses the selected reference's contextId so inline tokens never dangle.
+    expect(extracted.text).toContain("t3-context://v1/thread/selected-ctx-t1");
+    expect(extracted.text).toContain(`https://app.t3.codes/threads/${localEnv}/t6`);
+  });
+
+  it("renders implementation Git status chips accurately and never misreports unknown as merged", () => {
+    initializeGT({ defaultLocale: "en" });
+    const baseStatus: VcsImplementationStatusItem = {
+      id: "thread-impl-1",
+      worktreePresent: true,
+      branch: "feature/p1-2",
+      sourceOid: "abcdef1234567890abcdef1234567890abcdef12",
+      dirty: false,
+      compareTarget: {
+        refName: "main",
+        oid: "1111111111111111111111111111111111111111",
+        source: "default_branch",
+      },
+      mergeState: "not_in_target_history",
+      confidence: "ancestry_only",
+      aheadCount: 3,
+      behindCount: 0,
+      mergeInProgress: false,
+      activeMergeOperationId: null,
+      targetCheckoutPath: "/repo/main",
+      targetBranch: "main",
+      targetBranchOid: "1111111111111111111111111111111111111111",
+      targetDirty: false,
+    };
+
+    const aheadChips = resolveDiscussionImplementationGitChips({
+      status: { ...baseStatus, dirty: true },
+      isAutopilot: true,
+      resolve: mSource,
+    });
+    expect(aheadChips.map((chip) => `${chip.key}:${chip.label}`)).toEqual([
+      "autopilot:Autopilot",
+      "dirty:Uncommitted",
+      "ahead:+3 ahead",
+    ]);
+
+    // Included chip appears ONLY on verified_ancestry.
+    const verifiedChips = resolveDiscussionImplementationGitChips({
+      status: {
+        ...baseStatus,
+        mergeState: "included_in_target",
+        confidence: "verified_ancestry",
+        aheadCount: 0,
+      },
+      isAutopilot: false,
+      resolve: mSource,
+    });
+    expect(verifiedChips.map((chip) => `${chip.key}:${chip.label}`)).toEqual(["included:In main"]);
+
+    // Fallback to "Merged" only when compareTarget is absent AND confidence is verified_ancestry.
+    const verifiedWithoutTargetRef = resolveDiscussionImplementationGitChips({
+      status: {
+        ...baseStatus,
+        compareTarget: null,
+        mergeState: "included_in_target",
+        confidence: "verified_ancestry",
+        aheadCount: 0,
+      },
+      isAutopilot: false,
+      resolve: mSource,
+    });
+    expect(verifiedWithoutTargetRef.map((chip) => `${chip.key}:${chip.label}`)).toEqual([
+      "included:Merged",
+    ]);
+
+    // Unknown status or non-verified confidence must NEVER display Merged or In <target>.
+    const unknownChips = resolveDiscussionImplementationGitChips({
+      status: {
+        ...baseStatus,
+        mergeState: "unknown",
+        confidence: "unknown",
+        aheadCount: null,
+      },
+      isAutopilot: false,
+      resolve: mSource,
+    });
+    expect(unknownChips).toEqual([]);
+
+    const unverifiedIncludedChips = resolveDiscussionImplementationGitChips({
+      status: {
+        ...baseStatus,
+        mergeState: "included_in_target",
+        confidence: "unknown",
+        aheadCount: 0,
+      },
+      isAutopilot: false,
+      resolve: mSource,
+    });
+    expect(unverifiedIncludedChips).toEqual([]);
+
+    // Active conflict shows Merge conflict chip.
+    const conflictChips = resolveDiscussionImplementationGitChips({
+      status: {
+        ...baseStatus,
+        mergeInProgress: true,
+        activeMergeOperationId: "op-123",
+      },
+      isAutopilot: false,
+      resolve: mSource,
+    });
+    expect(conflictChips.some((chip) => chip.key === "conflict" && chip.tone === "danger")).toBe(
+      true,
+    );
+
+    expect(formatShortCommitOid("  abcdef1234567890  ")).toBe("abcdef1");
+    expect(formatShortCommitOid("   ")).toBeNull();
+    expect(formatCompareTargetDisplayLabel("abcdef1234567890abcdef1234567890abcdef12")).toBe(
+      "abcdef1",
+    );
+    expect(formatCompareTargetDisplayLabel("main")).toBe("main");
+  });
+
+  it("gates merge, abort merge, and separate worktree cleanup by permissions and safety state", () => {
+    initializeGT({ defaultLocale: "en" });
+    const readyImpl = {
+      status: "ready" as const,
+      thread: {
+        id: ThreadId.make("t-impl"),
+        title: "Implement feature",
+        branch: "feature/p1-2",
+        worktreePath: "/repo/wt-feature",
+        deletedAt: null,
+        archivedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        runtime: null,
+      },
+    };
+    const cleanAheadStatus: VcsImplementationStatusItem = {
+      id: "t-impl",
+      worktreePresent: true,
+      branch: "feature/p1-2",
+      sourceOid: "a".repeat(40),
+      dirty: false,
+      compareTarget: {
+        refName: "main",
+        oid: "b".repeat(40),
+        source: "default_branch",
+      },
+      mergeState: "not_in_target_history",
+      confidence: "ancestry_only",
+      aheadCount: 2,
+      behindCount: 0,
+      mergeInProgress: false,
+      activeMergeOperationId: null,
+      targetCheckoutPath: "/repo/main",
+      targetBranch: "main",
+      targetBranchOid: "b".repeat(40),
+      targetDirty: false,
+    };
+
+    // Permission denied blocks all three source-control write actions.
+    expect(
+      canOfferDiscussionImplementationMergeAction({
+        impl: readyImpl,
+        status: cleanAheadStatus,
+        canMergeBranch: false,
+        hasProjectCwd: true,
+      }),
+    ).toBe(false);
+    expect(
+      canOfferDiscussionImplementationAbortMergeAction({
+        status: { ...cleanAheadStatus, mergeInProgress: true, activeMergeOperationId: "op-1" },
+        canAbortMerge: false,
+      }),
+    ).toBe(false);
+    expect(
+      canOfferDiscussionImplementationWorktreeCleanupAction({
+        impl: readyImpl,
+        status: cleanAheadStatus,
+        canRemoveWorktree: false,
+      }),
+    ).toBe(false);
+
+    // Ready non-included worktree branch permits opening merge confirmation and clean worktree cleanup.
+    expect(
+      canOfferDiscussionImplementationMergeAction({
+        impl: readyImpl,
+        status: cleanAheadStatus,
+        canMergeBranch: true,
+        hasProjectCwd: true,
+      }),
+    ).toBe(true);
+    expect(
+      canOfferDiscussionImplementationWorktreeCleanupAction({
+        impl: readyImpl,
+        status: cleanAheadStatus,
+        canRemoveWorktree: true,
+      }),
+    ).toBe(true);
+
+    // Verified-included branch hides Merge (already merged) while keeping separate clean worktree cleanup available.
+    const verifiedIncludedStatus: VcsImplementationStatusItem = {
+      ...cleanAheadStatus,
+      mergeState: "included_in_target",
+      confidence: "verified_ancestry",
+      aheadCount: 0,
+    };
+    expect(
+      canOfferDiscussionImplementationMergeAction({
+        impl: readyImpl,
+        status: verifiedIncludedStatus,
+        canMergeBranch: true,
+        hasProjectCwd: true,
+      }),
+    ).toBe(false);
+    // When ancestry was verified against default branch "main" but project checkout is on "develop",
+    // merging into "develop" must remain available rather than treating it as already merged into develop.
+    const verifiedInMainWhileOnDevelop: VcsImplementationStatusItem = {
+      ...verifiedIncludedStatus,
+      targetBranch: "develop",
+    };
+    expect(
+      isDiscussionImplementationVerifiedIncludedInMergeTarget(
+        verifiedInMainWhileOnDevelop,
+        "develop",
+      ),
+    ).toBe(false);
+    expect(
+      isDiscussionImplementationVerifiedIncludedInMergeTarget(verifiedInMainWhileOnDevelop, "main"),
+    ).toBe(true);
+    expect(
+      canOfferDiscussionImplementationMergeAction({
+        impl: readyImpl,
+        status: verifiedInMainWhileOnDevelop,
+        canMergeBranch: true,
+        hasProjectCwd: true,
+      }),
+    ).toBe(true);
+    expect(
+      canOfferDiscussionImplementationWorktreeCleanupAction({
+        impl: readyImpl,
+        status: verifiedIncludedStatus,
+        canRemoveWorktree: true,
+      }),
+    ).toBe(true);
+
+    // Same branch, active thread, dirty worktree, and active conflict enforce strict gating.
+    expect(
+      canOfferDiscussionImplementationMergeAction({
+        impl: readyImpl,
+        status: { ...cleanAheadStatus, branch: "main", targetBranch: "main" },
+        canMergeBranch: true,
+        hasProjectCwd: true,
+      }),
+    ).toBe(false);
+    expect(
+      canOfferDiscussionImplementationMergeAction({
+        impl: { ...readyImpl, status: "implementing" },
+        status: cleanAheadStatus,
+        canMergeBranch: true,
+        hasProjectCwd: true,
+      }),
+    ).toBe(false);
+    expect(
+      canOfferDiscussionImplementationWorktreeCleanupAction({
+        impl: readyImpl,
+        status: { ...cleanAheadStatus, dirty: true },
+        canRemoveWorktree: true,
+      }),
+    ).toBe(false);
+    expect(
+      canOfferDiscussionImplementationWorktreeCleanupAction({
+        impl: readyImpl,
+        status: { ...cleanAheadStatus, dirty: null },
+        canRemoveWorktree: true,
+      }),
+    ).toBe(false);
+    expect(
+      canOfferDiscussionImplementationWorktreeCleanupAction({
+        impl: { ...readyImpl, status: "implementing" },
+        status: cleanAheadStatus,
+        canRemoveWorktree: true,
+      }),
+    ).toBe(false);
+    // P1-2: Active Autopilot thread cannot clean up its worktree until Autopilot stops.
+    expect(
+      canOfferDiscussionImplementationWorktreeCleanupAction({
+        impl: readyImpl,
+        status: cleanAheadStatus,
+        canRemoveWorktree: true,
+        isAutopilotActive: true,
+      }),
+    ).toBe(false);
+
+    // P1-F: Detached unreferenced HEAD worktree cannot be cleaned up (commits would become unreachable).
+    expect(
+      canOfferDiscussionImplementationWorktreeCleanupAction({
+        impl: readyImpl,
+        status: {
+          ...cleanAheadStatus,
+          branch: null,
+          headDetachedUnreferenced: true,
+        },
+        canRemoveWorktree: true,
+      }),
+    ).toBe(false);
+
+    // P1-G: Cleaned-up worktree thread hides Review (never reviews main as feature) while keeping Merge available.
+    const cleanedUpWorktreeImpl = {
+      link: {
+        threadId: ThreadId.make("t-cleaned"),
+        turn: 1,
+        workspace: "worktree" as const,
+        linkedAt: "2026-01-01T00:00:00Z",
+      },
+      status: "ready" as const,
+      canReview: true,
+      thread: {
+        ...readyImpl.thread,
+        id: ThreadId.make("t-cleaned"),
+        worktreePath: null,
+        branch: "feature/p1-2",
+      },
+    };
+    expect(canReviewDiscussionImplementation(cleanedUpWorktreeImpl)).toBe(false);
+    // Legacy link without explicit workspace field but with preserved branch and null worktreePath also blocks Review.
+    expect(
+      canReviewDiscussionImplementation({
+        ...cleanedUpWorktreeImpl,
+        link: {
+          threadId: ThreadId.make("t-cleaned-legacy"),
+          turn: 1,
+          linkedAt: "2026-01-01T00:00:00Z",
+        },
+      }),
+    ).toBe(false);
+    // Genuine root-workspace implementation remains reviewable.
+    expect(
+      canReviewDiscussionImplementation({
+        ...cleanedUpWorktreeImpl,
+        link: {
+          threadId: ThreadId.make("t-root"),
+          turn: 1,
+          workspace: "root" as const,
+          linkedAt: "2026-01-01T00:00:00Z",
+        },
+      }),
+    ).toBe(true);
+    // Cleaned-up worktree branch remains mergeable when local branch status is available.
+    expect(
+      canOfferDiscussionImplementationMergeAction({
+        impl: cleanedUpWorktreeImpl,
+        status: { ...cleanAheadStatus, worktreePresent: false },
+        canMergeBranch: true,
+        hasProjectCwd: true,
+      }),
+    ).toBe(true);
+
+    // P2-8: Conflict display handles exact count, capped count, null count, truncation, and errors honestly.
+    expect(
+      resolveDiscussionMergeConflictDisplay({
+        conflictedPaths: ["a.ts", "b.ts"],
+        totalConflictedCount: 55,
+        conflictedPathsTruncated: true,
+        resolve: mSource,
+      }),
+    ).toEqual({
+      headerLabel: "Conflicted files (55)",
+      paths: ["a.ts", "b.ts"],
+      overflowNote: "+53 more conflicted files",
+      diagnosticError: null,
+    });
+    expect(
+      resolveDiscussionMergeConflictDisplay({
+        conflictedPaths: ["a.ts", "b.ts"],
+        totalConflictedCount: null,
+        conflictedPathsTruncated: true,
+        resolve: mSource,
+      }),
+    ).toEqual({
+      headerLabel: "Conflicted files (showing first 2)",
+      paths: ["a.ts", "b.ts"],
+      overflowNote:
+        "Additional conflicted files could not be listed. Check git status in the target checkout.",
+      diagnosticError: null,
+    });
+    const diffErrorDisplay = resolveDiscussionMergeConflictDisplay({
+      conflictedPaths: [],
+      totalConflictedCount: null,
+      conflictedPathsTruncated: true,
+      conflictedPathsError: "git diff exited 128",
+      resolve: mSource,
+    });
+    expect(diffErrorDisplay.headerLabel).toBe("Conflicted files");
+    expect(diffErrorDisplay.headerLabel).not.toContain("0");
+    expect(diffErrorDisplay.overflowNote).toBe(
+      "Could not list all conflicted paths. Check git status in the target checkout.",
+    );
+    expect(diffErrorDisplay.diagnosticError).toBe("git diff exited 128");
+
+    // Abort merge requires mergeInProgress + activeMergeOperationId + targetCheckoutPath + permission.
+    expect(
+      canOfferDiscussionImplementationAbortMergeAction({
+        status: { ...cleanAheadStatus, mergeInProgress: true, activeMergeOperationId: "op-42" },
+        canAbortMerge: true,
+      }),
+    ).toBe(true);
+    expect(
+      canOfferDiscussionImplementationAbortMergeAction({
+        status: { ...cleanAheadStatus, mergeInProgress: true, activeMergeOperationId: null },
+        canAbortMerge: true,
+      }),
+    ).toBe(false);
+
+    // Block reason copy contains no em dashes.
+    const reasons: ReadonlyArray<VcsMergeBranchFailureReason> = [
+      "source_dirty",
+      "target_dirty",
+      "source_oid_drift",
+      "target_oid_drift",
+      "target_not_checked_out",
+      "target_checked_out_elsewhere",
+      "same_branch",
+      "operation_in_progress",
+      "checkout_busy",
+      "merge_not_in_progress",
+      "operation_mismatch",
+      "source_ref_not_found",
+      "target_ref_not_found",
+      "repo_mismatch",
+      "merge_failed",
+      "abort_failed",
+    ];
+    for (const reason of reasons) {
+      const copy = formatDiscussionMergeBlockReason({ reason, resolve: mSource });
+      expect(copy.length).toBeGreaterThan(0);
+      expect(copy).not.toContain("—");
+    }
+    for (const cleanupReason of [
+      "no_worktree",
+      "thread_active",
+      "merge_in_progress",
+      "source_dirty",
+      "detached_unreferenced_head",
+      "status_unknown",
+    ] as const) {
+      const copy = formatDiscussionWorktreeCleanupBlockReason(cleanupReason, mSource);
+      expect(copy.length).toBeGreaterThan(0);
+      expect(copy).not.toContain("—");
+    }
+  });
+
+  it("resolves start-branch options, submission payload, and Autopilot delivery compare distinction", async () => {
+    initializeGT({ defaultLocale: "en" });
+
+    // Local branches are filtered, deduplicated, and sorted Hermes-safely (current -> default -> alpha).
+    const resolved = resolveDiscussionStartBranchOptions({
+      refs: [
+        { name: "origin/main", current: false, isDefault: false, isRemote: true },
+        { name: "zeta", current: false, isDefault: false, isRemote: false },
+        { name: "main", current: false, isDefault: true, isRemote: false },
+        { name: "feature/current", current: true, isDefault: false, isRemote: false },
+        { name: "alpha", current: false, isDefault: false, isRemote: false },
+      ],
+      selectedStartBranch: "feature/custom",
+    });
+    expect(resolved.currentBranch).toBe("feature/current");
+    expect(resolved.options.map((item) => item.name)).toEqual([
+      "feature/current",
+      "main",
+      "alpha",
+      "feature/custom",
+      "zeta",
+    ]);
+
+    // Explicit branch selection passes baseRef and only passes expectedStartOid when preview matches selected ref.
+    const selectedPreview: DiscussionImplementationStartPointResult = {
+      source: "selected_ref",
+      branch: "feature/alpha",
+      commitOid: "1234567890abcdef1234567890abcdef12345678",
+      dirty: true,
+      isDetached: false,
+      defaultBranch: "main",
+      deliveryCompareRef: "main",
+      deliveryCompareOid: "abcdef1234567890abcdef1234567890abcdef12",
+    };
+    expect(
+      resolveDiscussionStartPointSubmission({
+        workspaceMode: "worktree",
+        selectedStartBranch: "feature/alpha",
+        startPointPreview: selectedPreview,
+      }),
+    ).toEqual({
+      baseRef: "feature/alpha",
+      expectedStartOid: "1234567890abcdef1234567890abcdef12345678",
+    });
+
+    // Stale preview from another branch must NOT attach the wrong expectedStartOid.
+    expect(
+      resolveDiscussionStartPointSubmission({
+        workspaceMode: "worktree",
+        selectedStartBranch: "feature/beta",
+        startPointPreview: selectedPreview,
+      }),
+    ).toEqual({
+      baseRef: "feature/beta",
+      expectedStartOid: undefined,
+    });
+
+    // Detached HEAD workspace preview must pin baseRef to preview.commitOid rather than falling back to stale discussion baseRef.
+    expect(
+      resolveDiscussionStartPointSubmission({
+        workspaceMode: "worktree",
+        selectedStartBranch: null,
+        startPointPreview: {
+          source: "workspace_head",
+          branch: null,
+          commitOid: "a".repeat(40),
+          dirty: false,
+          isDetached: true,
+        },
+        fallbackHeadSha: null,
+      }),
+    ).toEqual({
+      baseRef: "a".repeat(40),
+      expectedStartOid: "a".repeat(40),
+    });
+
+    // P2-5: Detached HEAD must keep currentBranch === null and never mislabel defaultBranch ("main") as current,
+    // keeping "main" as an independent selectable branch.
+    const detachedOptions = resolveDiscussionStartBranchOptions({
+      refs: [
+        { name: "main", current: false, isDefault: true, isRemote: false },
+        { name: "feature/x", current: false, isDefault: false, isRemote: false },
+      ],
+      currentWorkspaceBranch: null,
+      isDetached: true,
+      defaultBranch: "main",
+      selectedStartBranch: null,
+    });
+    expect(detachedOptions.currentBranch).toBeNull();
+    expect(detachedOptions.options).toEqual([
+      { name: "main", isCurrent: false, isDefault: true },
+      { name: "feature/x", isCurrent: false, isDefault: false },
+    ]);
+    // Even without explicit isDetached flag, when no ref is current, defaultBranch must not become currentBranch.
+    const unknownCurrentOptions = resolveDiscussionStartBranchOptions({
+      refs: [{ name: "main", current: false, isDefault: true, isRemote: false }],
+      currentWorkspaceBranch: null,
+      defaultBranch: "main",
+    });
+    expect(unknownCurrentOptions.currentBranch).toBeNull();
+
+    // P2-6: Start-point submit gate blocks while preview is pending, errored, unavailable, missing commitOid, or stale.
+    expect(
+      resolveDiscussionWorktreeStartSubmitGate({
+        isWorktreeNew: true,
+        selectedStartBranch: null,
+        preview: null,
+        previewLoading: true,
+      }),
+    ).toEqual({ blocked: true, reason: "loading" });
+    expect(
+      resolveDiscussionWorktreeStartSubmitGate({
+        isWorktreeNew: true,
+        selectedStartBranch: "feature/alpha",
+        preview: {
+          source: "unavailable",
+          branch: null,
+          commitOid: null,
+          dirty: null,
+          isDetached: false,
+        },
+        previewLoading: false,
+      }),
+    ).toEqual({ blocked: true, reason: "unavailable" });
+    expect(
+      resolveDiscussionWorktreeStartSubmitGate({
+        isWorktreeNew: true,
+        selectedStartBranch: "feature/beta",
+        preview: selectedPreview,
+        previewLoading: false,
+      }),
+    ).toEqual({ blocked: true, reason: "stale_preview" });
+    expect(
+      resolveDiscussionWorktreeStartSubmitGate({
+        isWorktreeNew: true,
+        selectedStartBranch: null,
+        preview: selectedPreview,
+        previewLoading: false,
+      }),
+    ).toEqual({ blocked: true, reason: "stale_preview" });
+    expect(
+      resolveDiscussionWorktreeStartSubmitGate({
+        isWorktreeNew: true,
+        selectedStartBranch: "feature/alpha",
+        preview: selectedPreview,
+        previewLoading: false,
+      }),
+    ).toEqual({ blocked: false, reason: null });
+    expect(
+      resolveDiscussionWorktreeStartSubmitGate({
+        isWorktreeNew: false,
+        selectedStartBranch: "feature/alpha",
+        preview: null,
+        previewLoading: true,
+      }),
+    ).toEqual({ blocked: false, reason: null });
+
+    // P2-6: Unavailable preview with no workspace HEAD never fabricates a baseRef or expectedStartOid.
+    expect(
+      resolveDiscussionStartPointSubmission({
+        workspaceMode: "worktree",
+        selectedStartBranch: null,
+        startPointPreview: {
+          source: "unavailable",
+          branch: null,
+          commitOid: null,
+          dirty: null,
+          isDetached: false,
+        },
+        fallbackHeadSha: null,
+      }),
+    ).toEqual({
+      baseRef: undefined,
+      expectedStartOid: undefined,
+    });
+
+    // Root/local workspace drops baseRef and expectedStartOid.
+    expect(
+      resolveDiscussionStartPointSubmission({
+        workspaceMode: "local",
+        selectedStartBranch: "feature/alpha",
+        startPointPreview: selectedPreview,
+      }),
+    ).toEqual({
+      baseRef: undefined,
+      expectedStartOid: undefined,
+    });
+
+    // Autopilot surfaces deliveryCompareBase distinction when start branch differs from delivery target.
+    expect(resolveAutopilotDeliveryCompareDistinction(selectedPreview)).toEqual({
+      show: true,
+      startLabel: "feature/alpha",
+      compareRef: "main",
+      compareShortOid: "abcdef1",
+    });
+    expect(
+      resolveAutopilotDeliveryCompareDistinction({
+        source: "workspace_head",
+        branch: "main",
+        commitOid: "abcdef1234567890abcdef1234567890abcdef12",
+        dirty: false,
+        isDetached: false,
+        defaultBranch: "main",
+        deliveryCompareRef: "main",
+        deliveryCompareOid: "abcdef1234567890abcdef1234567890abcdef12",
+      }),
+    ).toEqual({
+      show: false,
+      startLabel: null,
+      compareRef: null,
+      compareShortOid: null,
+    });
+
+    // Dispatch forwards both baseRef and expectedStartOid to startDiscussionImplementation.
+    const capturedInputs: WorkflowStartDiscussionImplementationInput[] = [];
+    const deps: DiscussionImplementationDispatchDeps = {
+      hasOperatePermission: () => true,
+      supportsMemberMemoryFork: () => true,
+      createIdempotencyKey: () => "idem-start-branch",
+      createNewTurnMetadata: () => ({
+        commandId: "cmd-1",
+        messageId: "msg-1",
+        threadId: "t-new",
+        createdAt: "2026-01-01T00:00:00Z",
+      }),
+      createContinueMetadata: () => ({
+        commandId: "cmd-2",
+        messageId: "msg-2",
+        createdAt: "2026-01-01T00:00:00Z",
+      }),
+      startDiscussionImplementation: async (payload) => {
+        capturedInputs.push(payload.input);
+        return {
+          ok: true,
+          value: {
+            threadId: ThreadId.make("t-new"),
+            inheritanceMode: "fresh",
+          } as WorkflowStartDiscussionImplementationResult,
+        };
+      },
+      startLegacyNewTurn: async () => ({ ok: true, value: undefined }),
+      startContinueTurn: async () => ({ ok: true, value: undefined }),
+      armLiveActivity: () => {},
+      rememberSource: () => {},
+      markSourceLinked: () => {},
+      refreshWorkflowRun: async () => {},
+      linkLegacyImplementationInBackground: () => {},
+    };
+    const launched = await executeDiscussionImplementationDispatch(
+      {
+        mode: "new",
+        environmentId: EnvironmentId.make("env-1"),
+        runId: "run-1",
+        turn: 1,
+        projectId: ProjectId.make("proj-1"),
+        projectCwd: "/repo/main",
+        discussionTitle: "Ship feature",
+        brief: "Implement P1-2",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5.4",
+        },
+        runtimeMode: "full-access",
+        driverKind: "codex",
+        workspaceMode: "worktree",
+        baseRef: "feature/alpha",
+        expectedStartOid: "1234567890abcdef1234567890abcdef12345678",
+        useSwarm: false,
+        resolve: mSource,
+      },
+      deps,
+    );
+    expect(launched.ok).toBe(true);
+    expect(capturedInputs[0]?.baseRef).toBe("feature/alpha");
+    expect(capturedInputs[0]?.expectedStartOid).toBe("1234567890abcdef1234567890abcdef12345678");
+  });
+
+  it("excludes collapsed completed rows from status batches so >20 completed rows never starve active rows (P2-2) and preserves Autopilot OID fallback (P2-4)", () => {
+    const makeImpl = (idx: number) =>
+      ({
+        link: {
+          threadId: ThreadId.make(`impl-${idx}`),
+          turn: idx,
+          linkedAt: "2026-01-01T00:00:00Z",
+        },
+        status: "ready" as const,
+        isLive: true,
+        isRunning: false,
+        isSettled: false,
+        canContinue: true,
+        canReview: true,
+        thread: {
+          id: ThreadId.make(`impl-${idx}`),
+          title: `Impl ${idx}`,
+          branch: `feature/impl-${idx}`,
+          worktreePath: `/repo/wt-${idx}`,
+          deletedAt: null,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          runtime: null,
+        },
+      }) as const;
+
+    const implementations = Array.from({ length: 24 }, (_, i) => makeImpl(i + 1));
+    const cachedByThreadId = new Map<string, CachedDiscussionImplementationStatusEntry>();
+    for (let i = 1; i <= 20; i += 1) {
+      cachedByThreadId.set(`impl-${i}`, {
+        branch: `feature/impl-${i}`,
+        worktreePath: `/repo/wt-${i}`,
+        compareTargetRef: null,
+        status: {
+          id: `impl-${i}`,
+          worktreePresent: true,
+          branch: `feature/impl-${i}`,
+          sourceOid: "a".repeat(40),
+          dirty: false,
+          compareTarget: { refName: "main", oid: "b".repeat(40), source: "default_branch" },
+          mergeState: "included_in_target",
+          confidence: "verified_ancestry",
+          aheadCount: 0,
+          behindCount: 0,
+          mergeInProgress: false,
+          activeMergeOperationId: null,
+          targetCheckoutPath: "/repo/main",
+          targetBranch: "main",
+          targetBranchOid: "b".repeat(40),
+          targetDirty: false,
+        },
+      });
+    }
+
+    const legacyAutopilotOid = "d".repeat(40);
+    // When Integrated subsection is collapsed, the 20 completed rows are excluded and rows 21-24 are queried immediately.
+    const collapsedBatch = selectDiscussionImplementationStatusQueryItems({
+      implementations,
+      cachedByThreadId,
+      showCompleted: false,
+      projectCwd: "/repo/main",
+      autopilotThreadIds: new Set(["impl-24"]),
+      autopilotCompareRef: legacyAutopilotOid,
+    });
+    expect(collapsedBatch.map((item) => item.id)).toEqual([
+      "impl-21",
+      "impl-22",
+      "impl-23",
+      "impl-24",
+    ]);
+    expect(collapsedBatch.find((item) => item.id === "impl-24")?.compareTargetRef).toBe(
+      legacyAutopilotOid,
+    );
+
+    // When Integrated subsection is expanded, active rows (21-24) are prioritized ahead of completed rows
+    // and chunking supports >20 rows up to DISCUSSION_IMPLEMENTATION_STATUS_MAX_CHUNKED_ITEMS (100).
+    const expandedBatch = selectDiscussionImplementationStatusQueryItems({
+      implementations,
+      cachedByThreadId,
+      showCompleted: true,
+      projectCwd: "/repo/main",
+      autopilotThreadIds: new Set(["impl-24"]),
+      autopilotCompareRef: legacyAutopilotOid,
+    });
+    expect(expandedBatch).toHaveLength(24);
+    expect(expandedBatch.slice(0, 4).map((item) => item.id)).toEqual([
+      "impl-21",
+      "impl-22",
+      "impl-23",
+      "impl-24",
+    ]);
+
+    // P2-A: >20 active rows (25 active, none completed) are ALL included via chunked query support (row #21-#25 never starve).
+    const active25 = Array.from({ length: 25 }, (_, i) => makeImpl(i + 1));
+    const activeBatch = selectDiscussionImplementationStatusQueryItems({
+      implementations: active25,
+      cachedByThreadId: new Map(),
+      showCompleted: false,
+      projectCwd: "/repo/main",
+      autopilotThreadIds: new Set(),
+      autopilotCompareRef: null,
+    });
+    expect(activeBatch).toHaveLength(25);
+    expect(activeBatch[20]?.id).toBe("impl-21");
+    expect(activeBatch[24]?.id).toBe("impl-25");
+
+    // P2-F: Start branch picker exposes "All branches (totalCount)" and load-more pagination beyond 100 local branches.
+    expect(
+      resolveDiscussionStartBranchPickerState({
+        totalCount: 125,
+        loadedCount: 100,
+        hasMore: true,
+        quickPillCount: 6,
+        otherBranchCount: 99,
+      }),
+    ).toEqual({
+      showAllBranchesButton: true,
+      badgeCount: 125,
+      canLoadMore: true,
+    });
+    expect(
+      resolveDiscussionStartBranchPickerState({
+        totalCount: 4,
+        loadedCount: 4,
+        hasMore: false,
+        quickPillCount: 3,
+        otherBranchCount: 3,
+      }),
+    ).toEqual({
+      showAllBranchesButton: false,
+      badgeCount: 4,
+      canLoadMore: false,
+    });
+  });
+
+  it("clears collapsed Integrated cache on channels-tab return so new CLI commits re-query and promote back to Active (P2-D)", () => {
+    const impl = {
+      link: {
+        threadId: ThreadId.make("impl-integrated"),
+        turn: 1,
+        linkedAt: "2026-01-01T00:00:00Z",
+        workspace: "worktree" as const,
+      },
+      status: "ready" as const,
+      isLive: true,
+      isRunning: false,
+      isSettled: false,
+      canContinue: true,
+      canReview: true,
+      thread: {
+        id: ThreadId.make("impl-integrated"),
+        title: "Feature A",
+        branch: "feature/a",
+        worktreePath: "/repo/wt-a",
+        deletedAt: null,
+        archivedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        runtime: null,
+      },
+    };
+    const mergedStatus: VcsImplementationStatusItem = {
+      id: "impl-integrated",
+      worktreePresent: true,
+      branch: "feature/a",
+      sourceOid: "a".repeat(40),
+      dirty: false,
+      compareTarget: { refName: "main", oid: "b".repeat(40), source: "default_branch" },
+      mergeState: "included_in_target",
+      confidence: "verified_ancestry",
+      aheadCount: 0,
+      behindCount: 0,
+      mergeInProgress: false,
+      activeMergeOperationId: null,
+      targetCheckoutPath: "/repo/main",
+      targetBranch: "main",
+      targetBranchOid: "b".repeat(40),
+      targetDirty: false,
+    };
+
+    const firstSuccess = { _tag: "Success", seq: 1 };
+    const cachedAfterMerge = mergeDiscussionImplementationStatusCache({
+      current: createEmptyDiscussionImplementationStatusCache(),
+      successResult: firstSuccess,
+      items: [mergedStatus],
+      implementations: [impl],
+      autopilotThreadIds: new Set(),
+      autopilotCompareRef: null,
+    });
+
+    // While collapsed on channels tab, the verified Integrated row is excluded from subsequent batches.
+    expect(
+      selectDiscussionImplementationStatusQueryItems({
+        implementations: [impl],
+        cachedByThreadId: cachedAfterMerge.map,
+        showCompleted: false,
+        projectCwd: "/repo/main",
+        autopilotThreadIds: new Set(),
+        autopilotCompareRef: null,
+      }),
+    ).toEqual([]);
+    expect(
+      partitionDiscussionImplementationRows(
+        [impl],
+        (row) => cachedAfterMerge.map.get(row.link.threadId)?.status,
+      ).completed.map((row) => row.link.threadId),
+    ).toEqual([ThreadId.make("impl-integrated")]);
+
+    // Switching back to channels tab resets the cache map while remembering already-consumed
+    // success references so stale pre-invalidation `previousSuccess` results cannot re-collapse
+    // the row while refetch is pending (R4-P2-4).
+    const resetCache = resetDiscussionImplementationStatusCache(cachedAfterMerge, null);
+    expect(shouldApplyDiscussionImplementationStatusResult(resetCache, null)).toBe(false);
+    expect(shouldApplyDiscussionImplementationStatusResult(resetCache, firstSuccess)).toBe(false);
+    const reQueried = selectDiscussionImplementationStatusQueryItems({
+      implementations: [impl],
+      cachedByThreadId: resetCache.map,
+      showCompleted: false,
+      projectCwd: "/repo/main",
+      autopilotThreadIds: new Set(),
+      autopilotCompareRef: null,
+    });
+    expect(reQueried.map((item) => item.id)).toEqual(["impl-integrated"]);
+
+    // Fresh settled status with new CLI commits applies and promotes the row back into Active.
+    const freshSuccess = { _tag: "Success", seq: 2 };
+    expect(shouldApplyDiscussionImplementationStatusResult(resetCache, freshSuccess)).toBe(true);
+    const freshWithNewCommits: VcsImplementationStatusItem = {
+      ...mergedStatus,
+      sourceOid: "c".repeat(40),
+      mergeState: "not_in_target_history",
+      aheadCount: 2,
+    };
+    const updatedCache = mergeDiscussionImplementationStatusCache({
+      current: resetCache,
+      successResult: freshSuccess,
+      items: [freshWithNewCommits],
+      implementations: [impl],
+      autopilotThreadIds: new Set(),
+      autopilotCompareRef: null,
+    });
+    const reparti = partitionDiscussionImplementationRows(
+      [impl],
+      (row) => updatedCache.map.get(row.link.threadId)?.status,
+    );
+    expect(reparti.active.map((row) => row.link.threadId)).toEqual([
+      ThreadId.make("impl-integrated"),
+    ]);
+    expect(reparti.completed).toEqual([]);
+
+    // R5-P2-5: 1,000 refreshes keep retained successResult references strictly bounded (<= 4)
+    // while still rejecting both recent and older timestamped stale `previousSuccess` payloads.
+    let stressCache = createEmptyDiscussionImplementationStatusCache();
+    const earliestTimestampedSuccess = { _tag: "Success", timestamp: 1_000, seq: 0 };
+    let latestTimestampedSuccess = earliestTimestampedSuccess;
+    for (let i = 0; i < 1_000; i += 1) {
+      const nextResult =
+        i === 0 ? earliestTimestampedSuccess : { _tag: "Success", timestamp: 1_000 + i, seq: i };
+      expect(shouldApplyDiscussionImplementationStatusResult(stressCache, nextResult)).toBe(true);
+      stressCache = mergeDiscussionImplementationStatusCache({
+        current: stressCache,
+        successResult: nextResult,
+        items: [mergedStatus],
+        implementations: [impl],
+        autopilotThreadIds: new Set(),
+        autopilotCompareRef: null,
+      });
+      latestTimestampedSuccess = nextResult;
+      stressCache = resetDiscussionImplementationStatusCache(stressCache, nextResult);
+      expect(stressCache.recentSuccessResults.length).toBeLessThanOrEqual(
+        MAX_TRACKED_IMPLEMENTATION_STATUS_SUCCESS_RESULTS,
+      );
+    }
+    expect(stressCache.recentSuccessResults.length).toBe(
+      MAX_TRACKED_IMPLEMENTATION_STATUS_SUCCESS_RESULTS,
+    );
+    expect(
+      shouldApplyDiscussionImplementationStatusResult(stressCache, latestTimestampedSuccess),
+    ).toBe(false);
+    expect(
+      shouldApplyDiscussionImplementationStatusResult(stressCache, earliestTimestampedSuccess),
+    ).toBe(false);
+    // Same-millisecond brand-new settled result is still accepted after reset.
+    expect(
+      shouldApplyDiscussionImplementationStatusResult(stressCache, {
+        _tag: "Success",
+        timestamp: latestTimestampedSuccess.timestamp,
+        seq: 1_001,
+      }),
+    ).toBe(true);
+
+    // Opaque success results without timestamps also stay strictly bounded at <= 4 across 1,000 resets.
+    let opaqueCache = createEmptyDiscussionImplementationStatusCache();
+    let lastOpaque = { _tag: "Success", seq: 0 };
+    for (let i = 0; i < 1_000; i += 1) {
+      const nextOpaque = { _tag: "Success", seq: i };
+      opaqueCache = mergeDiscussionImplementationStatusCache({
+        current: opaqueCache,
+        successResult: nextOpaque,
+        items: [mergedStatus],
+        implementations: [impl],
+        autopilotThreadIds: new Set(),
+        autopilotCompareRef: null,
+      });
+      opaqueCache = resetDiscussionImplementationStatusCache(opaqueCache, null);
+      lastOpaque = nextOpaque;
+    }
+    expect(opaqueCache.recentSuccessResults.length).toBe(
+      MAX_TRACKED_IMPLEMENTATION_STATUS_SUCCESS_RESULTS,
+    );
+    expect(shouldApplyDiscussionImplementationStatusResult(opaqueCache, lastOpaque)).toBe(false);
+  });
+
+  it("preserves conflict view on refresh error, retains conflictedPaths on same conflict, exits on resolution, and cancels abort confirmation across operationId changes (P2-G + NEW-P1-1)", () => {
+    const conflictA: VcsMergeBranchResult = {
+      _tag: "conflict",
+      operationId: "op-A",
+      targetCheckoutPath: "/repo/main",
+      sourceRef: "feature/a",
+      targetRef: "main",
+      sourceOid: "1".repeat(40),
+      targetOid: "2".repeat(40),
+      conflictedPaths: ["src/app.ts", "src/index.ts"],
+      totalConflictedCount: 2,
+      conflictedPathsTruncated: false,
+    };
+    const baseStatus: VcsImplementationStatusItem = {
+      id: "impl-1",
+      worktreePresent: true,
+      branch: "feature/a",
+      sourceOid: "1".repeat(40),
+      dirty: false,
+      compareTarget: { refName: "main", oid: "2".repeat(40), source: "default_branch" },
+      mergeState: "not_in_target_history",
+      confidence: "verified_ancestry",
+      aheadCount: 1,
+      behindCount: 1,
+      mergeInProgress: false,
+      activeMergeOperationId: null,
+      targetCheckoutPath: "/repo/main",
+      targetBranch: "main",
+      targetBranchOid: "2".repeat(40),
+      targetDirty: false,
+    };
+
+    const initialConflictState = {
+      operationId: "op-A",
+      status: baseStatus,
+      refreshing: false,
+      error: null as string | null,
+      result: conflictA as VcsMergeBranchResult | null,
+      confirmingAbort: {
+        targetCheckoutPath: "/repo/main",
+        operationId: "op-A",
+      },
+    };
+
+    // 1. Refresh start must NOT prematurely clear conflict `result`.
+    const refreshingState = applyDiscussionMergeSheetRefreshStart(initialConflictState);
+    expect(refreshingState.refreshing).toBe(true);
+    expect(refreshingState.result).toEqual(conflictA);
+    expect(
+      resolveDiscussionMergeSheetActiveConflict({
+        result: refreshingState.result,
+        status: refreshingState.status,
+      }).isConflictView,
+    ).toBe(true);
+
+    // 2. Refresh error preserves conflict view, conflictedPaths, and keeps Merge disabled.
+    const erroredState = applyDiscussionMergeSheetRefreshError(refreshingState, "Network timeout");
+    expect(erroredState.refreshing).toBe(false);
+    expect(erroredState.error).toBe("Network timeout");
+    expect(erroredState.result).toEqual(conflictA);
+    expect(
+      resolveDiscussionMergeSheetActiveConflict({
+        result: erroredState.result,
+        status: erroredState.status,
+      }),
+    ).toMatchObject({
+      isConflictView: true,
+      operationId: "op-A",
+      conflictResult: { conflictedPaths: ["src/app.ts", "src/index.ts"] },
+    });
+
+    // 3. Same-conflict refresh preserves `conflictedPaths` and keeps matching abort confirmation.
+    const sameConflictNext = applyDiscussionMergeSheetRefreshSuccess(refreshingState, {
+      nextStatus: {
+        ...baseStatus,
+        mergeInProgress: true,
+        activeMergeOperationId: "op-A",
+      },
+      fallbackOperationId: "op-fallback",
+    });
+    expect(sameConflictNext.result).toEqual(conflictA);
+    expect(sameConflictNext.confirmingAbort).toEqual({
+      targetCheckoutPath: "/repo/main",
+      operationId: "op-A",
+    });
+    expect(
+      isDiscussionMergeAbortConfirmationActive({
+        confirmingAbort: sameConflictNext.confirmingAbort,
+        targetCheckoutPath: "/repo/main",
+        operationId: "op-A",
+      }),
+    ).toBe(true);
+
+    // 4. Refresh switching from conflict A -> conflict B clears A's conflictedPaths AND cancels abort confirmation for A.
+    const conflictBNext = applyDiscussionMergeSheetRefreshSuccess(sameConflictNext, {
+      nextStatus: {
+        ...baseStatus,
+        mergeInProgress: true,
+        activeMergeOperationId: "op-B",
+      },
+      fallbackOperationId: "op-fallback",
+    });
+    expect(conflictBNext.result).toBeNull();
+    expect(conflictBNext.confirmingAbort).toBeNull();
+    expect(
+      isDiscussionMergeAbortConfirmationActive({
+        confirmingAbort: conflictBNext.confirmingAbort,
+        targetCheckoutPath: "/repo/main",
+        operationId: "op-B",
+      }),
+    ).toBe(false);
+    expect(
+      resolveDiscussionMergeSheetActiveConflict({
+        result: conflictBNext.result,
+        status: conflictBNext.status,
+      }),
+    ).toMatchObject({
+      isConflictView: true,
+      conflictResult: null,
+      operationId: "op-B",
+    });
+
+    // 5. Refresh returning same operationId with a different targetCheckoutPath (/repo/main -> /repo/other)
+    // clears old conflict outcome & conflictedPaths, cancels confirmingAbort, and targets /repo/other (R4-P2-3).
+    const switchedCheckoutNext = applyDiscussionMergeSheetRefreshSuccess(sameConflictNext, {
+      nextStatus: {
+        ...baseStatus,
+        mergeInProgress: true,
+        activeMergeOperationId: "op-A",
+        targetCheckoutPath: "/repo/other",
+      },
+      fallbackOperationId: "op-fallback",
+    });
+    expect(switchedCheckoutNext.result).toBeNull();
+    expect(switchedCheckoutNext.confirmingAbort).toBeNull();
+    expect(
+      isDiscussionMergeAbortConfirmationActive({
+        confirmingAbort: switchedCheckoutNext.confirmingAbort,
+        targetCheckoutPath: "/repo/other",
+        operationId: "op-A",
+      }),
+    ).toBe(false);
+    expect(
+      resolveDiscussionMergeSheetActiveConflict({
+        result: switchedCheckoutNext.result,
+        status: switchedCheckoutNext.status,
+      }),
+    ).toMatchObject({
+      isConflictView: true,
+      conflictResult: null,
+      targetCheckoutPath: "/repo/other",
+      operationId: "op-A",
+    });
+
+    // 6. Refresh returning an unverified repo probe failure (confidence: "unknown", targetCheckoutPath: null,
+    // mergeInProgress: false) preserves conflict view & conflictedPaths, cancels confirmingAbort, and surfaces error (R4-P2-6).
+    const unverifiedProbeError =
+      "Could not verify Git status for this merge. Refresh and try again.";
+    const unverifiedStatus: VcsImplementationStatusItem = {
+      ...baseStatus,
+      confidence: "unknown",
+      mergeState: "unknown",
+      targetCheckoutPath: null,
+      mergeInProgress: false,
+      activeMergeOperationId: null,
+    };
+    const unverifiedProbeNext = applyDiscussionMergeSheetRefreshSuccess(sameConflictNext, {
+      nextStatus: unverifiedStatus,
+      fallbackOperationId: "op-fallback",
+      unverifiedStatusError: unverifiedProbeError,
+    });
+    expect(unverifiedProbeNext.refreshing).toBe(false);
+    expect(unverifiedProbeNext.result).toEqual(conflictA);
+    expect(unverifiedProbeNext.confirmingAbort).toBeNull();
+    expect(unverifiedProbeNext.error).toBe(unverifiedProbeError);
+    expect(
+      resolveDiscussionMergeSheetActiveConflict({
+        result: unverifiedProbeNext.result,
+        status: unverifiedProbeNext.status,
+      }),
+    ).toMatchObject({
+      isConflictView: true,
+      operationId: "op-A",
+      conflictResult: { conflictedPaths: ["src/app.ts", "src/index.ts"] },
+    });
+
+    // Also preserves ambient status-only conflict view (result === null, status.mergeInProgress === true) on unverified probe.
+    const statusOnlyConflictState = {
+      operationId: "op-A",
+      status: {
+        ...baseStatus,
+        mergeInProgress: true,
+        activeMergeOperationId: "op-A",
+      },
+      refreshing: true,
+      error: null as string | null,
+      result: null as VcsMergeBranchResult | null,
+      confirmingAbort: {
+        targetCheckoutPath: "/repo/main",
+        operationId: "op-A",
+      },
+    };
+    const statusOnlyUnverified = applyDiscussionMergeSheetRefreshSuccess(statusOnlyConflictState, {
+      nextStatus: unverifiedStatus,
+      fallbackOperationId: "op-fallback",
+      unverifiedStatusError: unverifiedProbeError,
+    });
+    expect(statusOnlyUnverified.confirmingAbort).toBeNull();
+    expect(statusOnlyUnverified.error).toBe(unverifiedProbeError);
+    expect(
+      resolveDiscussionMergeSheetActiveConflict({
+        result: statusOnlyUnverified.result,
+        status: statusOnlyUnverified.status,
+      }),
+    ).toMatchObject({
+      isConflictView: true,
+      targetCheckoutPath: "/repo/main",
+      operationId: "op-A",
+    });
+
+    // 7. Refresh after external resolution/abort (`mergeInProgress: false` on verified checkout) exits conflict mode cleanly.
+    const resolvedNext = applyDiscussionMergeSheetRefreshSuccess(sameConflictNext, {
+      nextStatus: {
+        ...baseStatus,
+        mergeInProgress: false,
+        activeMergeOperationId: null,
+      },
+      fallbackOperationId: "op-fresh",
+    });
+    expect(resolvedNext.result).toBeNull();
+    expect(resolvedNext.confirmingAbort).toBeNull();
+    expect(resolvedNext.operationId).toBe("op-fresh");
+    expect(
+      resolveDiscussionMergeSheetActiveConflict({
+        result: resolvedNext.result,
+        status: resolvedNext.status,
+      }).isConflictView,
+    ).toBe(false);
+  });
+
+  it("excludes cleaned-up worktree threads from Continue defaults in Implement and Autopilot (NEW-P1-2)", () => {
+    const cleanedWorktreeId = ThreadId.make("impl-cleaned-wt");
+    const legacyCleanedId = ThreadId.make("impl-legacy-cleaned");
+    const makeStep = (
+      index: number,
+      link: DiscussionImplementationLink,
+    ): Pick<WorkflowStep, "name" | "status" | "result"> => ({
+      name: discussionImplStep(index),
+      status: "completed",
+      result: JSON.stringify(link),
+    });
+
+    const threadsById = new Map<ThreadId, DiscussionImplementationThreadShell>([
+      [
+        cleanedWorktreeId,
+        {
+          id: cleanedWorktreeId,
+          title: "Cleaned worktree thread",
+          branch: "feature/cleaned",
+          worktreePath: null,
+          deletedAt: null,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          runtime: null,
+        },
+      ],
+      [
+        legacyCleanedId,
+        {
+          id: legacyCleanedId,
+          title: "Legacy cleaned worktree thread",
+          branch: "feature/legacy",
+          worktreePath: null,
+          deletedAt: null,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          runtime: null,
+        },
+      ],
+    ]);
+
+    const resolved = resolveDiscussionLinkableImplementations({
+      steps: [
+        makeStep(1, {
+          threadId: cleanedWorktreeId,
+          turn: 1,
+          linkedAt: "2026-01-01T00:00:00Z",
+          workspace: "worktree",
+        }),
+        makeStep(2, {
+          threadId: legacyCleanedId,
+          turn: 2,
+          linkedAt: "2026-01-01T00:01:00Z",
+        }),
+      ],
+      threadsById,
+    });
+
+    expect(resolved.implementations.every((item) => item.canContinue === false)).toBe(true);
+    expect(resolved.implementations.every((item) => item.canReview === false)).toBe(true);
+    expect(resolved.continueCandidates).toEqual([]);
+    expect(resolved.defaultContinueTarget).toBeNull();
+
+    const implementDefaults = resolveDiscussionImplementSheetDefaults({
+      resolved,
+      activeMembers: [0],
+    });
+    expect(implementDefaults).toEqual({
+      mode: "new",
+      targetThreadId: null,
+      selectedMemberIndex: 0,
+    });
+
+    const autopilotDefaults = resolveDiscussionAutopilotContinueTargets({
+      supportsContinue: true,
+      isEditingLiveRule: false,
+      continueCandidates: resolved.continueCandidates,
+      defaultContinueTarget: resolved.defaultContinueTarget,
+      preferredThreadIds: [cleanedWorktreeId],
+    });
+    expect(autopilotDefaults).toEqual({
+      continueCandidates: [],
+      initialTargetMode: "new",
+      initialContinueThreadId: null,
+    });
+  });
+
+  it("pins verified preview commitOid on legacy non-discussionMemberFork worktree dispatch (NEW-P2-1)", async () => {
+    const legacyInputs: Array<{
+      readonly bootstrap?: {
+        readonly createThread?: { readonly branch?: string | null };
+        readonly prepareWorktree?: { readonly baseBranch?: string };
+      };
+    }> = [];
+    const deps: DiscussionImplementationDispatchDeps = {
+      hasOperatePermission: () => true,
+      supportsMemberMemoryFork: () => false,
+      createIdempotencyKey: () => "idem-legacy",
+      createNewTurnMetadata: () => ({
+        commandId: "cmd-legacy-1",
+        messageId: "msg-legacy-1",
+        threadId: "t-legacy-1",
+        createdAt: "2026-01-01T00:00:00Z",
+      }),
+      createContinueMetadata: () => ({
+        commandId: "cmd-legacy-2",
+        messageId: "msg-legacy-2",
+        createdAt: "2026-01-01T00:00:00Z",
+      }),
+      startDiscussionImplementation: async () => {
+        throw new Error("should not call fork endpoint on legacy server");
+      },
+      startLegacyNewTurn: async (payload) => {
+        legacyInputs.push(payload.input as (typeof legacyInputs)[number]);
+        return { ok: true, value: undefined };
+      },
+      startContinueTurn: async () => ({ ok: true, value: undefined }),
+      armLiveActivity: () => {},
+      rememberSource: () => {},
+      markSourceLinked: () => {},
+      refreshWorkflowRun: async () => {},
+      linkLegacyImplementationInBackground: () => {},
+    };
+
+    const previewCommitA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const launched = await executeDiscussionImplementationDispatch(
+      {
+        mode: "new",
+        environmentId: EnvironmentId.make("env-1"),
+        runId: "run-1",
+        turn: 1,
+        projectId: ProjectId.make("proj-1"),
+        projectCwd: "/repo/main",
+        discussionTitle: "Ship feature",
+        brief: "Implement on legacy server",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5.4",
+        },
+        runtimeMode: "full-access",
+        driverKind: "codex",
+        workspaceMode: "worktree",
+        baseRef: "release",
+        expectedStartOid: previewCommitA,
+        useSwarm: false,
+        resolve: mSource,
+      },
+      deps,
+    );
+
+    expect(launched.ok).toBe(true);
+    expect(legacyInputs).toHaveLength(1);
+    expect(legacyInputs[0]?.bootstrap?.prepareWorktree?.baseBranch).toBe(previewCommitA);
+    expect(legacyInputs[0]?.bootstrap?.createThread?.branch).toBe(previewCommitA);
   });
 });

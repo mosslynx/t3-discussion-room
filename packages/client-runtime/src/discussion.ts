@@ -30,6 +30,8 @@ import {
   ProjectId,
   RunId,
   ThreadId,
+  VCS_IMPLEMENTATION_STATUS_MAX_BATCH,
+  VCS_MERGE_CONFLICT_MAX_PATHS,
   discussionAudienceOf,
   discussionAutopilotStep,
   discussionDeliveryStep,
@@ -62,6 +64,9 @@ import {
   type ComposerContextRecord,
   type ContextMenuItem,
   type DiscussionContextRecord,
+  type DiscussionAutopilotBindingChangeField,
+  type DiscussionAutopilotResumePreflightResult,
+  type DiscussionAutopilotResumeUnrecoverableReason,
   type DiscussionDeliveryFailureReasonCode,
   type DiscussionDeliveryMemberMode,
   type DiscussionDeliveryMemberRecord,
@@ -84,6 +89,7 @@ import {
   type OrchestrationMessageContext,
   type ProviderDriverKind,
   type ProviderInstanceId,
+  type ProviderInteractionMode,
   type ResponseContextRecord,
   type RuntimeMode,
   type ScopedProjectRef,
@@ -91,6 +97,20 @@ import {
   type ServerProvider,
   type ServerProviderModel,
   type ServerProviderState,
+  type VcsAbortMergeInput,
+  type VcsAbortMergeResult,
+  type VcsImplementationCompareTarget,
+  type VcsImplementationCompareTargetSource,
+  type VcsImplementationMergeConfidence,
+  type VcsImplementationMergeState,
+  type VcsImplementationStatusItem,
+  type VcsImplementationStatusQueryItem,
+  type VcsImplementationStatusesInput,
+  type VcsImplementationStatusesResult,
+  type VcsMergeBranchFailureReason,
+  type VcsMergeBranchInput,
+  type VcsMergeBranchResult,
+  type VcsMergeBranchStrategy,
   type WorkflowRun,
   type WorkflowStep,
 } from "@t3tools/contracts";
@@ -4452,6 +4472,7 @@ export function visibleArchivedSidebarDiscussions(input: {
 export type SidebarDiscussionMenuId =
   | "open-discussion"
   | "open-run"
+  | "add-to-chat"
   | "copy-link"
   | "copy"
   | "copy-id"
@@ -4470,6 +4491,7 @@ export interface SidebarDiscussionMenuState {
   readonly canUpdate: boolean;
   readonly confirmsDelete: boolean;
   readonly canReopen?: boolean | undefined;
+  readonly canAddToChat?: boolean | undefined;
   readonly fromSearch?: boolean | undefined;
   readonly hasPath?: boolean | undefined;
 }
@@ -4501,6 +4523,9 @@ export function buildSidebarDiscussionMenuItems(
     { id: "copy-id" as const, label: resolve(msg("Discussion ID")) },
   ];
   const copy: ReadonlyArray<ContextMenuItem<SidebarDiscussionMenuId>> = [
+    ...(state.canAddToChat
+      ? [{ id: "add-to-chat" as const, label: resolve(msg("Add to chat")) }]
+      : []),
     { id: "copy-link", label: resolve(msg("Copy link")) },
     {
       id: "copy",
@@ -5752,7 +5777,12 @@ function isImplementationThreadSettled(thread: DiscussionImplementationThreadShe
 function describeDiscussionImplementation(
   link: DiscussionImplementationLink,
   thread: DiscussionImplementationThreadShell | null,
+  knownWorktreeThreadIds?: ReadonlySet<ThreadId>,
 ): DiscussionLinkableImplementation {
+  const effectiveLink =
+    link.workspace !== "worktree" && knownWorktreeThreadIds?.has(link.threadId) === true
+      ? { ...link, workspace: "worktree" as const }
+      : link;
   const isSettled = thread !== null && isImplementationThreadSettled(thread);
   const isDeleted = thread === null || thread.deletedAt !== null;
   const isArchived = thread !== null && thread.archivedAt !== null;
@@ -5778,15 +5808,25 @@ function describeDiscussionImplementation(
     status = "ready";
   }
 
+  const hasWorktreePath =
+    thread !== null && thread.worktreePath !== null && thread.worktreePath.trim().length > 0;
+  const isCleanedUpWorktree =
+    !isDeleted &&
+    !hasWorktreePath &&
+    (effectiveLink.workspace === "worktree" ||
+      (effectiveLink.workspace === undefined &&
+        thread.branch !== null &&
+        thread.branch.trim().length > 0));
+
   return {
-    link,
+    link: effectiveLink,
     thread,
     status,
     isLive,
     isRunning,
     isSettled,
-    canContinue: isLive,
-    canReview: !isDeleted,
+    canContinue: isLive && !isCleanedUpWorktree,
+    canReview: !isDeleted && !isCleanedUpWorktree,
   };
 }
 
@@ -5795,9 +5835,19 @@ export function resolveDiscussionLinkableImplementations(
 ): ResolvedDiscussionLinkableImplementations {
   const allLinks = resolveDiscussionImplementations(input.steps);
   const uniqueLinks = resolveDiscussionImplementationThreads(input.steps);
+  const knownWorktreeThreadIds = new Set<ThreadId>();
+  for (const link of allLinks) {
+    if (link.workspace === "worktree") {
+      knownWorktreeThreadIds.add(link.threadId);
+    }
+  }
 
   const implementations = uniqueLinks.map((link) =>
-    describeDiscussionImplementation(link, input.threadsById.get(link.threadId) ?? null),
+    describeDiscussionImplementation(
+      link,
+      input.threadsById.get(link.threadId) ?? null,
+      knownWorktreeThreadIds,
+    ),
   );
   const continueCandidates = implementations.filter((item) => item.canContinue);
 
@@ -5820,6 +5870,7 @@ export function resolveDiscussionLinkableImplementations(
     const described = describeDiscussionImplementation(
       link,
       input.threadsById.get(link.threadId) ?? null,
+      knownWorktreeThreadIds,
     );
     const list = byTurn.get(link.turn);
     if (list) list.push(described);
@@ -6016,6 +6067,9 @@ export {
   isDiscussionStageReviewSuperseded,
   resolveDiscussionMemberDelivery,
   resolveDiscussionTurnDeliveries,
+  type DiscussionAutopilotBindingChangeField,
+  type DiscussionAutopilotResumePreflightResult,
+  type DiscussionAutopilotResumeUnrecoverableReason,
   type DiscussionDeliveryFailureReasonCode,
   type DiscussionDeliveryMemberMode,
   type DiscussionDeliveryMemberRecord,
@@ -7053,6 +7107,7 @@ export interface DiscussionAutopilotDisplay {
   readonly badge: string;
   readonly canPause: boolean;
   readonly canResume: boolean;
+  readonly resumeActionKind?: "none" | "resume" | "reauthorize" | undefined;
   readonly canStop: boolean;
   readonly canStart: boolean;
   readonly canEditRule: boolean;
@@ -7060,6 +7115,144 @@ export interface DiscussionAutopilotDisplay {
 
 export interface DeriveDiscussionAutopilotDisplayOptions {
   readonly hasPendingDiscussionRequest?: boolean | undefined;
+  readonly resumePreflight?: DiscussionAutopilotResumePreflightResult | null | undefined;
+}
+
+export function formatDiscussionAutopilotBindingFieldLabel(
+  field: DiscussionAutopilotBindingChangeField,
+  resolve: M = mSource,
+): string {
+  switch (field) {
+    case "instance":
+      return resolve(msg({ context: "autopilot binding change field" })`Account`);
+    case "model":
+      return resolve(msg({ context: "autopilot binding change field" })`Model`);
+    case "modelOptions":
+      return resolve(msg({ context: "autopilot binding change field" })`Model options`);
+    case "runtimeMode":
+      return resolve(msg({ context: "autopilot binding change field" })`Permissions`);
+    case "interactionMode":
+      return resolve(msg({ context: "autopilot binding change field" })`Interaction mode`);
+  }
+}
+
+export function formatDiscussionAutopilotInteractionModeLabel(
+  mode: ProviderInteractionMode,
+  resolve: M = mSource,
+): string {
+  switch (mode) {
+    case "plan":
+      return resolve(msg({ context: "provider interaction mode" })`Plan`);
+    case "default":
+      return resolve(msg({ context: "provider interaction mode" })`Default`);
+  }
+}
+
+export function formatDiscussionAutopilotModelOptionsSummary(
+  options: ModelSelection["options"],
+  resolve: M = mSource,
+): string {
+  if (!options || options.length === 0) {
+    return resolve(msg({ context: "autopilot model options empty state" })`Default`);
+  }
+  const parts: string[] = [];
+  for (const option of options) {
+    if (typeof option.value === "boolean") {
+      parts.push(option.value ? option.id : resolve(msg`${{ option: option.id }} off`));
+    } else {
+      const trimmed = String(option.value).trim();
+      if (trimmed) parts.push(`${option.id}: ${trimmed}`);
+    }
+  }
+  return parts.length > 0
+    ? parts.join(", ")
+    : resolve(msg({ context: "autopilot model options empty state" })`Default`);
+}
+
+export function formatDiscussionAutopilotResumeUnrecoverableReason(
+  reasonCode: DiscussionAutopilotResumeUnrecoverableReason,
+  fallbackReason?: string | undefined,
+  resolve: M = mSource,
+): string {
+  switch (reasonCode) {
+    case "discussion_inactive":
+      return resolve(
+        msg("Autopilot cannot resume while this discussion is ended, paused, or archived."),
+      );
+    case "not_paused":
+      return resolve(msg("Only a paused Autopilot can be resumed."));
+    case "emergency_stopped":
+      return resolve(
+        msg("This Autopilot was emergency-stopped and cannot be resumed. Start a new run instead."),
+      );
+    case "auth_missing":
+      return resolve(
+        msg("Autopilot authorization is no longer available. Start a new run to continue."),
+      );
+    case "thread_unlinked":
+      return resolve(
+        msg(
+          "The implementation thread was unlinked from this discussion. Start a new run instead.",
+        ),
+      );
+    case "thread_missing":
+      return resolve(
+        msg("The implementation thread can no longer be found. Start a new run instead."),
+      );
+    case "thread_archived_or_deleted":
+      return resolve(
+        msg(
+          "The implementation thread was archived or deleted. Restore it or start a new run instead.",
+        ),
+      );
+    case "thread_settled":
+      return resolve(
+        msg(
+          "The implementation thread was marked as settled. Reopen it or start a new run instead.",
+        ),
+      );
+    case "thread_project_mismatch":
+      return resolve(
+        msg("The implementation thread belongs to a different project. Start a new run instead."),
+      );
+    case "thread_no_runs":
+      return resolve(
+        msg(
+          "The implementation thread has no run history yet. Wait for its first run or start a new run.",
+        ),
+      );
+    case "worktree_unverifiable":
+      return resolve(
+        msg(
+          "The implementation worktree could not be verified in Git. Restore it or start a new run.",
+        ),
+      );
+    case "workspace_changed":
+      return resolve(
+        msg(
+          "The implementation thread switched between worktree and shared workspace. Restore the original workspace or start a new run.",
+        ),
+      );
+    case "worktree_path_changed":
+      return resolve(
+        msg(
+          "The implementation thread moved to a different worktree path. Restore the original worktree or start a new run.",
+        ),
+      );
+    case "runtime_mode_ceiling":
+      return resolve(msg("Administrator runtime mode limits do not permit this execution mode."));
+    case "root_workspace_busy":
+      return resolve(
+        msg(
+          "Another active Autopilot is currently using the shared project workspace. Wait for it to finish or start a new run in a worktree.",
+        ),
+      );
+    default:
+      return (
+        fallbackReason?.trim() ||
+        resolve(msg("Autopilot cannot be resumed. Start a new run instead."))
+      );
+  }
 }
 
 export function isDiscussionAutopilotOwningStageReviewBanner(
@@ -7345,6 +7538,48 @@ export function deriveDiscussionAutopilotDisplay(
   }
 
   if (record.status === "paused") {
+    const preflight =
+      options?.resumePreflight &&
+      (options.resumePreflight.autopilotId === undefined ||
+        options.resumePreflight.autopilotId === record.autopilotId)
+        ? options.resumePreflight
+        : null;
+    if (preflight?._tag === "unrecoverable") {
+      return {
+        tone: "warning",
+        title: resolve(msg("Autopilot · Paused")),
+        description: formatDiscussionAutopilotResumeUnrecoverableReason(
+          preflight.reasonCode,
+          preflight.reason,
+          resolve,
+        ),
+        badge: resolve(msg({ context: "discussion autopilot status badge" })`Cannot resume`),
+        canPause: false,
+        canResume: false,
+        resumeActionKind: "none",
+        canStop: true,
+        canStart: true,
+        canEditRule: false,
+      };
+    }
+    if (preflight?._tag === "reauthorize") {
+      return {
+        tone: "warning",
+        title: resolve(msg("Autopilot · Paused")),
+        description: resolve(
+          msg(
+            "Implementation thread settings changed. Confirm the updated settings below to continue this Autopilot run.",
+          ),
+        ),
+        badge: resolve(msg({ context: "discussion autopilot status badge" })`Settings changed`),
+        canPause: false,
+        canResume: true,
+        resumeActionKind: "reauthorize",
+        canStop: true,
+        canStart: false,
+        canEditRule: true,
+      };
+    }
     const description =
       localizedReason ??
       (record.pauseTriggered === true
@@ -7364,6 +7599,7 @@ export function deriveDiscussionAutopilotDisplay(
           : resolve(msg({ context: "discussion autopilot status badge" })`Paused`),
       canPause: false,
       canResume: true,
+      resumeActionKind: "resume",
       canStop: true,
       canStart: false,
       canEditRule: true,
@@ -7634,4 +7870,325 @@ export function resolveDiscussionMissingReplyReason(input: {
     return formatDiscussionPreSendFailureReason({ detail: input.runDetail }, resolve);
   }
   return null;
+}
+
+export { VCS_IMPLEMENTATION_STATUS_MAX_BATCH, VCS_MERGE_CONFLICT_MAX_PATHS };
+export type {
+  VcsAbortMergeInput,
+  VcsAbortMergeResult,
+  VcsImplementationCompareTarget,
+  VcsImplementationCompareTargetSource,
+  VcsImplementationMergeConfidence,
+  VcsImplementationMergeState,
+  VcsImplementationStatusItem,
+  VcsImplementationStatusQueryItem,
+  VcsImplementationStatusesInput,
+  VcsImplementationStatusesResult,
+  VcsMergeBranchFailureReason,
+  VcsMergeBranchInput,
+  VcsMergeBranchResult,
+  VcsMergeBranchStrategy,
+};
+
+export type DiscussionImplementationMergeBlockReason =
+  | "status_unavailable"
+  | "branch_unavailable"
+  | "target_unavailable"
+  | "target_not_checked_out"
+  | "same_branch"
+  | "source_dirty"
+  | "target_dirty"
+  | "operation_in_progress";
+
+export interface DiscussionImplementationMergeReadiness {
+  readonly allowed: boolean;
+  readonly blockReason: DiscussionImplementationMergeBlockReason | null;
+  readonly sourceRef: string | null;
+  readonly sourceOid: string | null;
+  readonly targetCheckoutPath: string | null;
+  readonly targetRef: string | null;
+  readonly targetOid: string | null;
+}
+
+export type DiscussionWorktreeCleanupBlockReason =
+  | "no_worktree"
+  | "thread_active"
+  | "merge_in_progress"
+  | "source_dirty"
+  | "detached_unreferenced_head"
+  | "status_unknown";
+
+export interface DiscussionWorktreeCleanupReadiness {
+  readonly allowed: boolean;
+  readonly blockReason: DiscussionWorktreeCleanupBlockReason | null;
+}
+
+export interface DiscussionAutopilotDeliveryCompareInfo {
+  readonly oid: string | null;
+  readonly refName: string | null;
+  readonly source: "delivery_compare_base" | "initial_base_fallback" | "unknown";
+  readonly differsFromStart: boolean;
+}
+
+/**
+ * True only when the implementation status response verified an actual target Git checkout.
+ * Repo probe failures return `targetCheckoutPath: null` and must never clear unresolved conflicts.
+ */
+export function isDiscussionImplementationStatusVerifiedCheckout(
+  status: VcsImplementationStatusItem | null | undefined,
+): boolean {
+  return (
+    status != null &&
+    typeof status.targetCheckoutPath === "string" &&
+    status.targetCheckoutPath.trim().length > 0
+  );
+}
+
+/**
+ * True only when Git ancestry confirms the source commit is already in the target branch history
+ * and no uncommitted edits or active merge conflict remain. Unknown status is never treated as merged.
+ */
+export function isDiscussionImplementationVerifiedIncluded(
+  status: VcsImplementationStatusItem | null | undefined,
+): boolean {
+  if (!status) return false;
+  if (status.mergeState !== "included_in_target" || status.confidence !== "verified_ancestry") {
+    return false;
+  }
+  if (status.mergeInProgress) return false;
+  return status.worktreePresent ? status.dirty === false : status.dirty !== true;
+}
+
+/**
+ * Evaluates whether a local branch merge confirmation can be submitted from the latest status snapshot.
+ * Omit `desiredTargetRef` for normal merges into the currently checked-out project branch; Autopilot's
+ * `deliveryCompareRef` is a comparison baseline, not a mandatory merge target.
+ */
+export function canConfirmDiscussionImplementationMerge(
+  status: VcsImplementationStatusItem | null | undefined,
+  options?: { readonly desiredTargetRef?: string | null | undefined },
+): DiscussionImplementationMergeReadiness {
+  if (!status) {
+    return {
+      allowed: false,
+      blockReason: "status_unavailable",
+      sourceRef: null,
+      sourceOid: null,
+      targetCheckoutPath: null,
+      targetRef: null,
+      targetOid: null,
+    };
+  }
+  const sourceRef = status.branch;
+  const sourceOid = status.sourceOid;
+  const targetCheckoutPath = status.targetCheckoutPath;
+  const targetRef = status.targetBranch;
+  const targetOid = status.targetBranchOid;
+  const base = {
+    sourceRef,
+    sourceOid,
+    targetCheckoutPath,
+    targetRef,
+    targetOid,
+  };
+  if (status.mergeInProgress) {
+    return { ...base, allowed: false, blockReason: "operation_in_progress" };
+  }
+  if (!sourceRef || !sourceOid) {
+    return { ...base, allowed: false, blockReason: "branch_unavailable" };
+  }
+  if (!targetCheckoutPath || !targetRef || !targetOid) {
+    return { ...base, allowed: false, blockReason: "target_unavailable" };
+  }
+  const desired = options?.desiredTargetRef?.trim();
+  if (desired && desired !== targetRef) {
+    return { ...base, allowed: false, blockReason: "target_not_checked_out" };
+  }
+  if (sourceRef === targetRef) {
+    return { ...base, allowed: false, blockReason: "same_branch" };
+  }
+  if (status.worktreePresent && status.dirty === true) {
+    return { ...base, allowed: false, blockReason: "source_dirty" };
+  }
+  if (status.worktreePresent && status.dirty === null) {
+    return { ...base, allowed: false, blockReason: "status_unavailable" };
+  }
+  if (status.targetDirty === true) {
+    return { ...base, allowed: false, blockReason: "target_dirty" };
+  }
+  if (status.targetDirty === null) {
+    return { ...base, allowed: false, blockReason: "status_unavailable" };
+  }
+  return { ...base, allowed: true, blockReason: null };
+}
+
+/**
+ * Evaluates whether separate worktree cleanup (without branch deletion) is safe to confirm.
+ */
+export function canConfirmDiscussionWorktreeCleanup(
+  status: VcsImplementationStatusItem | null | undefined,
+  options?: { readonly isThreadActive?: boolean | undefined },
+): DiscussionWorktreeCleanupReadiness {
+  if (!status || !status.worktreePresent) {
+    return { allowed: false, blockReason: "no_worktree" };
+  }
+  if (options?.isThreadActive === true) {
+    return { allowed: false, blockReason: "thread_active" };
+  }
+  if (status.mergeInProgress) {
+    return { allowed: false, blockReason: "merge_in_progress" };
+  }
+  if (status.dirty === true) {
+    return { allowed: false, blockReason: "source_dirty" };
+  }
+  if (status.headDetachedUnreferenced === true) {
+    return { allowed: false, blockReason: "detached_unreferenced_head" };
+  }
+  if (status.dirty !== false) {
+    return { allowed: false, blockReason: "status_unknown" };
+  }
+  return { allowed: true, blockReason: null };
+}
+
+/**
+ * Splits implementation rows into active vs verified-included completed rows while keeping
+ * running, dirty, ahead, or unknown rows visible in the active list.
+ */
+export function partitionDiscussionImplementationRows<T>(
+  rows: ReadonlyArray<T>,
+  getStatus: (row: T) => VcsImplementationStatusItem | null | undefined,
+  options?: { readonly isActive?: (row: T) => boolean | undefined },
+): { readonly active: T[]; readonly completed: T[] } {
+  const active: T[] = [];
+  const completed: T[] = [];
+  for (const row of rows) {
+    if (options?.isActive?.(row) === true) {
+      active.push(row);
+      continue;
+    }
+    if (isDiscussionImplementationVerifiedIncluded(getStatus(row))) {
+      completed.push(row);
+    } else {
+      active.push(row);
+    }
+  }
+  return { active, completed };
+}
+
+/**
+ * Resolves the effective delivery comparison baseline for Autopilot, falling back cleanly to
+ * `initialBaseRef` for legacy records created before start commit and delivery base were split.
+ */
+export function resolveAutopilotDeliveryCompareBase(
+  record:
+    | Pick<
+        DiscussionAutopilotRecord,
+        "initialBaseRef" | "deliveryCompareBase" | "deliveryCompareRef"
+      >
+    | null
+    | undefined,
+): DiscussionAutopilotDeliveryCompareInfo {
+  const deliveryOid = record?.deliveryCompareBase?.trim() || null;
+  const startOid = record?.initialBaseRef?.trim() || null;
+  const refName = record?.deliveryCompareRef?.trim() || null;
+  if (deliveryOid !== null) {
+    return {
+      oid: deliveryOid,
+      refName,
+      source: "delivery_compare_base",
+      differsFromStart: startOid !== null && deliveryOid.toLowerCase() !== startOid.toLowerCase(),
+    };
+  }
+  if (startOid !== null) {
+    return {
+      oid: startOid,
+      refName,
+      source: "initial_base_fallback",
+      differsFromStart: false,
+    };
+  }
+  return {
+    oid: null,
+    refName,
+    source: "unknown",
+    differsFromStart: false,
+  };
+}
+
+export const DISCUSSION_IMPLEMENTATION_STATUS_MAX_CHUNKED_ITEMS =
+  VCS_IMPLEMENTATION_STATUS_MAX_BATCH * 5;
+
+/**
+ * Splits a deduplicated implementation status query list into bounded server-safe RPC chunks
+ * of at most `VCS_IMPLEMENTATION_STATUS_MAX_BATCH` items (capped at 100 items total).
+ */
+export function chunkDiscussionImplementationStatusQueryItems(
+  items: ReadonlyArray<VcsImplementationStatusQueryItem>,
+  chunkSize: number = VCS_IMPLEMENTATION_STATUS_MAX_BATCH,
+): VcsImplementationStatusQueryItem[][] {
+  const safeChunkSize = Math.max(1, Math.min(VCS_IMPLEMENTATION_STATUS_MAX_BATCH, chunkSize));
+  const capped = items.slice(0, DISCUSSION_IMPLEMENTATION_STATUS_MAX_CHUNKED_ITEMS);
+  const chunks: VcsImplementationStatusQueryItem[][] = [];
+  for (let offset = 0; offset < capped.length; offset += safeChunkSize) {
+    chunks.push(capped.slice(offset, offset + safeChunkSize));
+  }
+  return chunks;
+}
+
+/**
+ * Builds a bounded, deduplicated batch request for visible implementation rows, prioritizing
+ * active rows ahead of completed rows and supporting `maxItems` up to 100 for chunked RPCs.
+ */
+export function buildDiscussionImplementationStatusQueryItems(
+  rows: ReadonlyArray<{
+    readonly id: string;
+    readonly projectCwd: string | null | undefined;
+    readonly worktreePath?: string | null | undefined;
+    readonly branch?: string | null | undefined;
+    readonly compareTargetRef?: string | null | undefined;
+    readonly priority?: "active" | "completed" | undefined;
+  }>,
+  options?: {
+    readonly excludeIds?: ReadonlySet<string> | undefined;
+    readonly maxItems?: number | undefined;
+  },
+): VcsImplementationStatusQueryItem[] {
+  const limit =
+    options?.maxItems === undefined
+      ? VCS_IMPLEMENTATION_STATUS_MAX_BATCH
+      : Math.max(
+          1,
+          Math.min(
+            DISCUSSION_IMPLEMENTATION_STATUS_MAX_CHUNKED_ITEMS,
+            Math.floor(options.maxItems),
+          ),
+        );
+  const orderedRows: Array<(typeof rows)[number]> = [];
+  const deferredRows: Array<(typeof rows)[number]> = [];
+  for (const row of rows) {
+    if (row.priority === "completed") deferredRows.push(row);
+    else orderedRows.push(row);
+  }
+  const combined = deferredRows.length === 0 ? orderedRows : [...orderedRows, ...deferredRows];
+  const items: VcsImplementationStatusQueryItem[] = [];
+  const seen = new Set<string>();
+  const excluded = options?.excludeIds;
+  for (const row of combined) {
+    if (items.length >= limit) break;
+    const id = row.id.trim();
+    const projectCwd = row.projectCwd?.trim();
+    if (!id || !projectCwd || seen.has(id) || excluded?.has(id) === true) continue;
+    seen.add(id);
+    const worktreePath = row.worktreePath?.trim() || null;
+    const branch = row.branch?.trim() || null;
+    const compareTargetRef = row.compareTargetRef?.trim() || null;
+    items.push({
+      id,
+      projectCwd,
+      ...(worktreePath !== null ? { worktreePath } : {}),
+      ...(branch !== null ? { branch } : {}),
+      ...(compareTargetRef !== null ? { compareTargetRef } : {}),
+    });
+  }
+  return items;
 }

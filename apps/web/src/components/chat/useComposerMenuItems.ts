@@ -4,21 +4,23 @@ import {
   threadPullRequestKeyOf,
 } from "@t3tools/client-runtime/thread-pull-requests";
 import {
+  matchComposerDiscussionItems,
   matchComposerEnvironmentItems,
   matchComposerProjectItems,
   matchComposerThreadItems,
 } from "@t3tools/client-runtime/composerThreadItems";
 import { useAtomValue } from "@effect/atom-react";
 import { useState } from "react";
-import type {
-  EnvironmentId,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  PullRequestListInput,
-  ServerProvider,
-  ThreadId,
-  ThreadPullRequestLink,
+import {
+  isDiscussionArchived,
+  type EnvironmentId,
+  type ProjectId,
+  type ProviderDriverKind,
+  type ProviderInstanceId,
+  type PullRequestListInput,
+  type ServerProvider,
+  type ThreadId,
+  type ThreadPullRequestLink,
 } from "@t3tools/contracts";
 import {
   composerPullRequestsFromLinks,
@@ -58,10 +60,14 @@ import {
   searchSlashCommandItems,
   slashCommandItemsForPromptPosition,
 } from "./composerSlashCommandSearch";
+import { useActiveEnvironmentDiscussions } from "../sidebar/useSidebarDiscussions";
+import { useWorkflowEnvironmentIds } from "../workflows/useWorkflowEnvironmentIds";
 import { threadOpens } from "~/state/threadOpens";
 
 const COMPOSER_PULL_REQUEST_LIST_LIMIT = 99;
 const COMPOSER_PULL_REQUEST_RESULT_LIMIT = 12;
+const EMPTY_ENVIRONMENT_IDS: ReadonlyArray<EnvironmentId> = [];
+const EMPTY_LINKED_ENVIRONMENTS: ReadonlyMap<EnvironmentId, string> = new Map();
 // React Compiler will not cache `items` around inline gt`` calls, which re-rendered every row per keypress.
 const MODEL_COMMAND_DESCRIPTION = msg("Switch response model for this thread");
 const SIDE_COMMAND_DESCRIPTION = msg("Ask a side question in a new side chat");
@@ -78,6 +84,8 @@ export function useComposerMenuItems({
   linkedEnvironments,
   gitCwd,
   activeThreadId,
+  excludeDiscussionRunId = null,
+  localOnlyConversations = false,
   pullRequestProjectId,
   pullRequestRepository,
   threadPullRequests,
@@ -100,6 +108,8 @@ export function useComposerMenuItems({
   readonly linkedEnvironments: ReadonlyMap<EnvironmentId, string>;
   readonly gitCwd: string | null;
   readonly activeThreadId: ThreadId | null;
+  readonly excludeDiscussionRunId?: string | null | undefined;
+  readonly localOnlyConversations?: boolean | undefined;
   readonly pullRequestProjectId: ProjectId | null;
   readonly pullRequestRepository: string | null;
   readonly threadPullRequests: ReadonlyArray<ThreadPullRequestLink> | undefined;
@@ -139,11 +149,22 @@ export function useComposerMenuItems({
     pullRequestTextQuery === debouncedPullRequestTextQuery ? pullRequestTextQuery : null;
   const isPathTrigger = composerTriggerKind === "path";
   const environmentThreadShells = useVisibleThreadShells(isPathTrigger);
+  const workflowEnvironmentIds = useWorkflowEnvironmentIds();
+  const discussionSearchEnvironmentIds = isPathTrigger
+    ? workflowEnvironmentIds.filter(
+        (id) => id === environmentId || (!localOnlyConversations && linkedEnvironments.has(id)),
+      )
+    : EMPTY_ENVIRONMENT_IDS;
+  const searchableDiscussions = useActiveEnvironmentDiscussions(discussionSearchEnvironmentIds);
   const projects = useProjects();
   // Mounts older settled threads matching the mention, here and on linked machines, which shells
   // may leave out.
   useThreadSearch(
-    isPathTrigger ? [environmentId, ...linkedEnvironments.keys()] : [],
+    isPathTrigger
+      ? localOnlyConversations
+        ? [environmentId]
+        : [environmentId, ...linkedEnvironments.keys()]
+      : [],
     pathTriggerQuery,
     { titlesOnly: true },
   );
@@ -226,16 +247,37 @@ export function useComposerMenuItems({
   const items = ((): ComposerCommandItem[] => {
     if (!composerTrigger) return [];
     if (composerTrigger.kind === "path") {
+      const conversationLinkedEnvironments = localOnlyConversations
+        ? EMPTY_LINKED_ENVIRONMENTS
+        : linkedEnvironments;
       return [
         ...matchComposerThreadItems(
           {
             shells: environmentThreadShells,
             environmentId,
-            linkedEnvironments,
+            linkedEnvironments: conversationLinkedEnvironments,
             excludeThreadId: activeThreadId,
+            excludeDiscussionMemberThreads: localOnlyConversations,
             query: composerTrigger.query,
             now,
             threadOpens,
+          },
+          messages,
+        ),
+        ...matchComposerDiscussionItems(
+          {
+            discussions: searchableDiscussions.map((item) => ({
+              environmentId: item.environmentId,
+              runId: item.run.runId,
+              title: item.run.title,
+              updatedAt: item.run.updatedAt,
+              archived: isDiscussionArchived(item.run),
+            })),
+            environmentId,
+            linkedEnvironments: conversationLinkedEnvironments,
+            excludeRunId: excludeDiscussionRunId,
+            query: composerTrigger.query,
+            now,
           },
           messages,
         ),

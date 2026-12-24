@@ -10,6 +10,7 @@ import {
   PlusIcon,
   UsersIcon,
 } from "lucide-react";
+import { resolveDiscussionAccountDisplay } from "@t3tools/client-runtime/state/provider-instance-display";
 import { MAX_DISCUSSION_FOLLOW_UPS, MIN_DISCUSSION_FOLLOW_UPS } from "@t3tools/contracts";
 import { cn } from "../../lib/utils";
 import type { ProviderInstanceEntry } from "../../providerInstances";
@@ -950,6 +951,12 @@ export function DiscussionSideChatDialog({
             {selectableIndices.map((index) => {
               const member = members[index]!;
               const provider = providers.find((item) => item.instanceId === member.instanceId);
+              const account = resolveDiscussionAccountDisplay({
+                instanceId: member.instanceId,
+                providers,
+                protocolName: member.name,
+                peerInstanceIds: members.map((item) => item.instanceId),
+              });
               return (
                 <label
                   key={`${index}:${member.name}`}
@@ -962,13 +969,21 @@ export function DiscussionSideChatDialog({
                   {provider ? (
                     <ProviderInstanceIcon
                       {...provider}
-                      className="size-4 shrink-0"
+                      size="compact"
+                      showBadge={account.showIconBadge}
+                      badgeText={account.iconBadgeText}
+                      className="shrink-0"
                       iconClassName="size-4"
                     />
                   ) : null}
                   <span className="min-w-0 truncate" dir="auto">
                     {member.name}
                   </span>
+                  {account.tag ? (
+                    <span className="ms-auto max-w-28 shrink-0 truncate rounded bg-muted/70 px-1 py-px text-3xs font-normal text-muted-foreground">
+                      {account.tag}
+                    </span>
+                  ) : null}
                 </label>
               );
             })}

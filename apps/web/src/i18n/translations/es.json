@@ -8,6 +8,8 @@
   "80b5e637e4e2b99b": "Los comentarios deben estar vinculados a una línea dentro del diff.",
   "ee478f4526b4ca8f": "Hilo",
   "e059497cb4d3306a": ["Hilo en ", ["machine"]],
+  "f3ede0dcb3c55710": "Debate",
+  "ca45d57b2ac7df62": ["Debate en ", ["machine"]],
   "921d084f1108785b": "Máquina",
   "d168aa43f84324d6": "Comprobar el proyecto y la rama base",
   "246f4ced8ab2303e": "Obtener la rama base",
@@ -9563,7 +9565,15 @@
   "b764659e41b91f22": "No se puede leer el hilo soltado",
   "7caa0727e1cf8198": "Este hilo supera el límite de tamaño de los adjuntos. Prueba con un hilo más corto.",
   "c19f375703739cc3": "Comprueba que su entorno está conectado y actualizado, y vuelve a intentarlo.",
+  "335651935fb8d908": "Solo se pueden añadir a un hilo los debates de esta máquina o de una máquina vinculada.",
   "880f88aeff828c3d": "No se puede añadir el hilo",
+  "dd74f067aa9e5f6f": "En un debate solo se pueden referenciar hilos y debates de esta máquina.",
+  "a9641ce4f997edba": "Los hilos de miembros del debate no se pueden referenciar directamente.",
+  "91247473411dcbf1": "Límite de referencias alcanzado",
+  "9e13610625381872": "Adjunta como máximo 5 hilos o debates referenciados por mensaje.",
+  "ba3fb119bb7b2007": "No se puede añadir el debate",
+  "f5dc22d23a0ab668": "Ya está en el contexto",
+  "b826256e009fb69d": "Este debate ya está en el contexto.",
   "e2255e49d1938b75": "Este servidor no admite archivos adjuntos.",
   "986d460ef539bde2": "Expandir el cuadro de mensaje",
   "8c0b1d41a7ce30df": "Activa un proveedor en Ajustes",
@@ -10503,6 +10513,7 @@
   "ded43a280aed9f20": "Abrir hilo",
   "98dd70ee67990861": "Editar regla",
   "458ab15fd7fa1a2d": "Pausar",
+  "f06f85958c993498": "Confirmar y reanudar",
   "85f0584059bc66c8": "Reanudar",
   "dfe4b1bbc1cf57d8": "Parada de emergencia",
   "590feb09c4180665": "Detener",
@@ -12624,6 +12635,7 @@
   "b0e67819483ba238": "No se pudo copiar la mención",
   "95acc5776c80a51d": "Abre un chat para este proyecto y vuelve a intentarlo.",
   "da538f16f19de0d3": "Cargando…",
+  "349c4cca5c58656e": "Cargar más ramas",
   "4a60f865b23293c1": ["Buscar archivos de ", ["projectName"]],
   "2a318dcf1e4415f9": [["error"], " Haz clic para reintentarlo."],
   "2610f6db57c5e312": ["Archivos de ", ["projectName"]],
@@ -15506,6 +15518,68 @@
   "37819cf9b549b56b": "Resuelta",
   "068936885f990c0e": "Revisión descartada",
   "dc828161fb5bae3d": "Aún no hay actividad.",
+  "75581eabeaf0ff2d": "Esta conexión no tiene permiso para eliminar worktrees de Git.",
+  "cffdde938b2ca7b5": "Otro hilo o checkout de proyecto está usando esta carpeta de worktree.",
+  "b1bfa2944e0b7ab6": "No se pudo verificar si otro hilo está usando este worktree.",
+  "654bb1db03b2d2d1": "No se pudo eliminar el worktree.",
+  "6de5c6209ed9171a": "Worktree eliminado",
+  "251a0a34bb5cb9fb": ["Se eliminó ", ["folder"], ". Se conservó la rama local ", ["branch"], "."],
+  "1571fd1ddd9eeb9c": ["Se eliminó ", ["folder"], ". Se conservó la rama local."],
+  "b1332e35db7b40af": "Eliminando worktree…",
+  "0b3f4d8b1d156503": "Eliminar worktree",
+  "18abe79c0e5ea82f": "Esta carpeta de worktree ya no existe o no está disponible.",
+  "36e0d33ba672944f": "Este hilo de implementación está activo. Espera a que termine antes de limpiar su worktree.",
+  "c244dda4fdb96e75": "Hay un merge de Git en curso. Resuélvelo o abórtalo antes de limpiar el worktree.",
+  "b7638b750662cdd4": "Este worktree tiene cambios sin confirmar. Confírmalos, guárdalos en stash o descártalos antes de limpiar.",
+  "b9434403eeea8232": "Este worktree está en un commit de HEAD desacoplado que no pertenece a ninguna rama local. Crea primero una rama para que sus commits no queden huérfanos al eliminar el worktree.",
+  "c239309a3748f5ab": "No se pudo verificar si este worktree está limpio. Actualiza el estado antes de limpiar.",
+  "5a4c2cb67559436e": "Limpiar worktree",
+  "2a98bb34922faf02": [
+    "Este worktree para ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " aún no se puede eliminar porque su commit de HEAD desacoplado no está guardado en ninguna rama local."
+  ],
+  "f14afc03dc2b1f30": [
+    "Elimina el checkout del worktree de ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " manteniendo intacta la rama local de Git."
+  ],
+  "fb2f44e8e5439c93": "Actualizar",
+  "9787c1e31b64d856": [
+    "Rama local conservada:",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "d0c997a80d0a4a23": "Comprobando estado y uso del worktree…",
+  "e4496e80ad348152": "Los commits de esta rama aún no están confirmados como incluidos en la rama destino. Eliminar solo el worktree conserva la rama local y sus commits.",
+  "29ed3ed965ea1aab": [
+    "Esto elimina solo la carpeta del worktree del disco. La rama local",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    " ",
+    "y el historial del hilo no se eliminan."
+  ],
+  "16cafe29dbce5e49": "Esto elimina solo la carpeta del worktree del disco. Tu rama local de Git y el historial del hilo no se eliminan.",
   "1b6b154e03250c1c": "El elemento vinculado no está en la actividad cargada.",
   "af31ac2ec89b2b15": "No se pudo guardar el título",
   "c91dc386a8716928": "El host rechazó el título nuevo.",
@@ -21400,6 +21474,59 @@
   "0808c6b8c472116f": "Revisión auto",
   "94113b24658324b2": "Revisando…",
   "0b22cb15740a2a75": "Revisión lista",
+  "527a7032fcdd54d9": "Conflicto de merge en curso en el checkout destino.",
+  "92076d163d7dae5f": [
+    "Verificado por historial de Git: este commit está incluido en ",
+    ["target"],
+    "."
+  ],
+  "7964483d7a512637": "Verificado por historial de Git: este commit está incluido en la rama destino.",
+  "055f0a9250d028db": ["En ", ["target"]],
+  "f58c95f180ebece0": "Fusionado",
+  "c6658c6bcd8bdbbf": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          ["count"],
+          " commit por delante de ",
+          ["target"],
+          " según historial de Git. No detecta merges por squash o cherry-pick."
+        ],
+        "other": [
+          ["count"],
+          " commits por delante de ",
+          ["target"],
+          " según historial de Git. No detecta merges por squash o cherry-pick."
+        ]
+      }
+    ]
+  ],
+  "4027c6d8baade379": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          ["count"],
+          " commit por delante según historial de Git. No detecta merges por squash o cherry-pick."
+        ],
+        "other": [
+          ["count"],
+          " commits por delante según historial de Git. No detecta merges por squash o cherry-pick."
+        ]
+      }
+    ]
+  ],
+  "6e467ea5178eb130": ["+", ["count"], " delante"],
+  "05810b278c195dce": "Este worktree tiene cambios sin confirmar.",
+  "0498db9b85428f88": "No se pudo verificar el estado de Git frente a la rama destino.",
+  "a57d821895ec02ba": ["Acciones de Git para ", ["label"]],
+  "7980f7c98022ba55": "Resolver o abortar merge…",
+  "6811a36c015a99fa": ["Fusionar en ", ["target"], "…"],
+  "80452105da33a74d": "Fusionar rama…",
+  "d420a3aec6ff6867": ["Añadir ", ["label"], " al chat"],
   "0d3e6dcf9adcff76": ["Open ", ["label"], " in all threads"],
   "2fbeff7722c1fa43": "Open in all threads",
   "d659486fcc3a2f0b": [
@@ -21923,7 +22050,10 @@
   "c3fd7899505ddf1b": "Sala principal",
   "236aa5114c46229c": "Haz clic en + para iniciar un chat privado o grupal",
   "5d1a5b5b5dd1fa27": "Implementation",
+  "8b0867894aa11cb4": "Fusionados",
   "364883750b4887b9": "Review",
+  "156e211925e576eb": "Conexión de solo lectura",
+  "3be18295ad8b7299": "Limpiar worktree…",
   "381504467600d58c": "Cronología",
   "5affb17cee84a9d4": "Contraer todo",
   "a0330feaeb33fc9a": "Expandir todo",
@@ -24156,6 +24286,7 @@
   "01605bd50b9f42f8": "No se pudo restaurar el miembro",
   "7e26ec7df171cc52": "Elige a quienes responderán entre los destinatarios.",
   "6fa50f0ff8b9be39": "Comparte el texto seleccionado en lugar de enlazar otro hilo.",
+  "05f6c9679bb65480": "Elimina un archivo adjunto antes de referenciar otro hilo o debate.",
   "12ddd7225f98af94": "Abre el hilo del participante para ejecutar este comando.",
   "0c48ba8af6ec42ff": "Terminar sin compartir",
   "4edb542f7a9a946d": "Todos",
@@ -24195,6 +24326,116 @@
   "c3b8868d5440b2df": "Seleccionar mensajes",
   "4035d39a0be72138": "Toda la conversación",
   "92635e569c6f3839": "Añadir al borrador",
+  "ce61893e3b036d0f": "HEAD actual del espacio de trabajo",
+  "dfc94cdb98d29f20": [["branch"], " (actual)"],
+  "8c862ba72559e1df": "Rama inicial",
+  "bc9aad59df10daee": "Buscar ramas locales",
+  "19133b6661806dcf": "Buscar ramas locales…",
+  "0a369f8c83a65ace": [
+    [
+      "total",
+      "plural",
+      {
+        "one": ["Mostrando ", ["shown"], " de ", ["total"], " rama"],
+        "other": ["Mostrando ", ["shown"], " de ", ["total"], " ramas"]
+      }
+    ]
+  ],
+  "efa162727f794125": "Rama inicial",
+  "d307ab5c1f696141": "HEAD actual del espacio de trabajo",
+  "ef6d379c8ed56d9a": "No hay ramas locales coincidentes.",
+  "5f0257d528c6e8c4": "Comprobando punto de partida de Git…",
+  "266872ac86f1b61e": "No se pudo verificar el punto de partida de Git para este espacio de trabajo.",
+  "8abc882577f5aef8": [
+    "El nuevo worktree parte de",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "0e83c4418461f960": [
+    "El nuevo worktree parte de",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    " ",
+    "(HEAD separado)"
+  ],
+  "ded49b3480699785": [
+    "El nuevo worktree parte de la línea base de la discusión",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "d5e7ac3b6fcfd965": [
+    "Objetivo de comparación de entrega:",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    " ",
+    "(",
+    {
+      "t": "span",
+      "i": 3,
+      "c": {
+        "i": 4,
+        "v": "v"
+      }
+    },
+    "). El nuevo worktree parte del commit indicado arriba."
+  ],
+  "e5d87f06d3b1b0f9": [
+    "Objetivo de comparación de entrega:",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    ". El nuevo worktree parte del commit indicado arriba."
+  ],
+  "0b1c5ebfd9082f47": [
+    "Base de comparación de entrega:",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    ". El nuevo worktree parte del commit indicado arriba."
+  ],
+  "66af110f6cb06bca": "Los cambios sin confirmar permanecen en tu espacio de trabajo actual y no se mueven; el nuevo worktree se ramifica desde este commit.",
+  "d60f5b9ab5dcb052": "No se pudo comprobar si hay cambios sin confirmar; cualquier cambio sin confirmar permanece en tu espacio de trabajo actual y no se mueve.",
+  "18daeff4447ed508": "Los cambios sin confirmar permanecen en tu espacio de trabajo actual y no se mueven al nuevo worktree.",
   "61fe3c858b583af6": "Público",
   "f20d4fa397b35bef": ["Contraer ronda ", ["number"]],
   "b231893b96e31e41": ["Expandir ronda ", ["number"]],
@@ -24208,6 +24449,31 @@
   "b355615798399629": "Volver a revisar instantánea",
   "53219dc15e8ba803": "Historial bajo demanda",
   "6dcf64cdcf049fb9": "Se envió el contexto principal con el historial visible pendiente adjunto como discussion-history.md.",
+  "2a08bca29468d4e0": "Cuenta",
+  "f9cc0e2cde44bdf3": "Modelo",
+  "867511281a0aa170": "Opciones del modelo",
+  "9fa77c7eb8f67d9e": "Permisos",
+  "c21e36b1e3a9d7b6": "Modo de interacción",
+  "b17ceaf8a10f8503": "Plan",
+  "82a659b9caac96d4": "Predeterminado",
+  "5993aa841eb9ff0c": "Predeterminado",
+  "9841b0d9f80d2268": [["option"], " desactivado"],
+  "d3e40cadd0dcc122": "Autopilot no puede reanudarse mientras esta discusión esté finalizada, pausada o archivada.",
+  "e5fe80fd35459b91": "Solo se puede reanudar un Autopilot pausado.",
+  "67c634fefe736431": "Este Autopilot se detuvo de emergencia y no puede reanudarse. Inicia una nueva ejecución.",
+  "3bd49aa741ce4eee": "La autorización de Autopilot ya no está disponible. Inicia una nueva ejecución para continuar.",
+  "b2b5920d77236656": "El hilo de implementación se desvinculó de esta discusión. Inicia una nueva ejecución.",
+  "3cdb477b90c5b79d": "Ya no se encuentra el hilo de implementación. Inicia una nueva ejecución.",
+  "0e99272986fae330": "El hilo de implementación se archivó o eliminó. Restáuralo o inicia una nueva ejecución.",
+  "d8ea7639854867f5": "El hilo de implementación se marcó como finalizado. Vuelve a abrirlo o inicia una nueva ejecución.",
+  "56e701d676cbbb62": "El hilo de implementación pertenece a otro proyecto. Inicia una nueva ejecución.",
+  "58935de12afa9955": "El hilo de implementación aún no tiene historial de ejecución. Espera su primera ejecución o inicia una nueva.",
+  "b0d2e3d7e9e4fe59": "No se pudo verificar el worktree de implementación en Git. Restáuralo o inicia una nueva ejecución.",
+  "2c949c7947c66cc5": "El hilo de implementación cambió entre worktree y espacio compartido. Restaura el espacio original o inicia una nueva ejecución.",
+  "83c16eb9dffcb0bb": "El hilo de implementación se movió a otra ruta de worktree. Restaura el worktree original o inicia una nueva ejecución.",
+  "09901612bc18bef0": "Los límites de modo de ejecución del administrador no permiten este modo.",
+  "bf42077b67af0952": "Otro Autopilot activo está usando el espacio compartido del proyecto. Espera a que termine o inicia uno nuevo en un worktree.",
+  "1c177e4f2f09d154": "Autopilot no puede reanudarse. Inicia una nueva ejecución.",
   "8e573c2ebb55b9f4": "La implementación falló antes de enviar un informe de etapa. Reanuda para continuar o revisa los cambios manualmente.",
   "b147219b46c54a7b": "La implementación se interrumpió antes de enviar un informe de etapa. Reanuda para continuar o revisa los cambios manualmente.",
   "2dfe54e259ef9a25": "La implementación se canceló antes de enviar un informe de etapa. Reanuda para continuar o revisa los cambios manualmente.",
@@ -24246,6 +24512,9 @@
   "f453c5c09e5cfa24": "Esperando",
   "e9fba13156b12e19": "El piloto automático está en pausa. Reanuda para continuar o detén esta ejecución.",
   "9017992e3aed6fde": "Piloto automático · En pausa",
+  "6da544fa44ec6364": "No se puede reanudar",
+  "719b194fc27e49d3": "La configuración del hilo de implementación cambió. Confirma los cambios abajo para continuar esta ejecución de Autopilot.",
+  "f18c2b4e199a0a87": "Configuración cambiada",
   "1252b5afb39bae93": "Regla activada",
   "111799a1a048b6ab": "En pausa",
   "71a476e54b5eb7d4": "Piloto automático · Entregado",
@@ -24426,7 +24695,9 @@
   "4b6fcafd351f47a2": ["Miembros (", ["count"], ")"],
   "34a24d32220115ac": "Miembros",
   "fa625677c60894e1": "Canales de discusión",
+  "4ee48d74bd048e53": "Actualizar el estado de Git de la implementación",
   "384741942eefbb1d": "Linked implementation threads",
+  "ca8ab4a30369e48e": "Hilos de implementación fusionados",
   "d99831fc659c1b81": "Implementing…",
   "5ee2df7385dad175": "Contraer todos los debates",
   "b55ce68c92447697": "Expandir todos los debates",
@@ -24439,6 +24710,10 @@
     " or only remove it from this discussion?"
   ],
   "0946ce07515c5007": ["Remove ", ["label"], " from this discussion's implementation list?"],
+  "9b054a0d9c3116c8": "Piloto automático",
+  "cbbee7d103f37bd4": "Conflicto",
+  "48edc94166b3b469": "Sin confirmar",
+  "1b7494da22e37c28": "Estado no disponible",
   "d66e1eb8eddaf178": ["Members · ", ["count"], " replying"],
   "7cbb077c92b90863": "Members",
   "4533e5bb0ee480d2": "Discussion members",
@@ -24460,15 +24735,144 @@
   "24d5399708e9867d": "Remove from list",
   "190f901b8540f02f": "Delete thread",
   "aadef200ee4bf417": "Matches in other views:",
+  "45ebddbb67831a45": "No se pudo fusionar la rama.",
+  "2d27333c2892f24e": [["source"], " ya está incluida en ", ["target"], "."],
+  "aeea1d0189437214": ["Se avanzó rápido ", ["target"], " a ", ["source"], "."],
+  "60e889ffd080360f": ["Se fusionó ", ["source"], " en ", ["target"], " localmente."],
+  "b2fab2cdbd47bdf7": ["Fusionado en ", ["target"]],
+  "f83be8122642e84c": "No se pudo abortar el merge.",
+  "645317b8a5b13314": "Merge abortado",
+  "a3218366c7190d75": ["Se restauró ", ["path"], " a su estado previo al merge."],
+  "e43907d37b3e92b0": "Rama desconocida",
+  "a43da805ecc6be2d": "Destino desconocido",
+  "d66935506a5db588": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " commit por delante de ", ["target"], " según historial de Git."],
+        "other": [["count"], " commits por delante de ", ["target"], " según historial de Git."]
+      }
+    ]
+  ],
+  "00bd336704a8680c": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " archivo en conflicto"],
+        "other": [["count"], " archivos en conflicto"]
+      }
+    ]
+  ],
+  "21f50ae884f99efd": ["Mostrando ", ["shown"], " de ", ["total"], " archivos en conflicto."],
+  "caa9dd8cef64c920": [
+    "Mostrando los primeros ",
+    ["shown"],
+    " archivos con conflictos; no se pudieron listar archivos con conflictos adicionales."
+  ],
+  "5839c5d598c8ac16": "Abortando merge…",
+  "465d005d7eee430d": "Confirmar abortar merge",
+  "6918728f87efdcf5": "Fusionando…",
+  "35c4dd05de46ba05": ["Fusionar en ", ["target"]],
+  "18bd73747fce5ed3": "Confirmar fusión",
+  "6b98172b10e28ab9": "La rama de implementación avanzó a un commit más reciente desde que abriste este diálogo. Revisa los commits actualizados y vuelve a confirmar.",
+  "8a21992d9cfa5f91": "La rama destino avanzó a un commit más reciente desde que abriste este diálogo. Revisa los commits actualizados y vuelve a confirmar.",
+  "c4885a42cd07cceb": "El worktree de implementación tiene cambios sin confirmar. Confírmalos o guárdalos en stash antes de fusionar.",
+  "ff7e0fe5a0a774cb": "El checkout destino tiene cambios sin confirmar. Confírmalos o guárdalos en stash antes de fusionar.",
+  "c61727026b36ed55": "La rama destino ya no está activa en el espacio de trabajo destino.",
+  "c67792327ad94e80": "La rama destino está activa en otro worktree. Cambia de rama o fusiona desde ese checkout.",
+  "7804378e2f180171": "Ya hay una operación de Git en curso en el checkout destino.",
+  "bef1aa254109c156": "Hay otra operación de Git en ejecución en este checkout. Espera a que termine e inténtalo de nuevo.",
+  "f1da339522aabcd7": "Este conflicto de merge fue iniciado por otra operación y no se puede abortar desde aquí.",
+  "e92a24300617f091": "No hay ningún merge en curso para abortar.",
+  "88412f2582f04ed4": "La rama de implementación y la rama destino son la misma rama.",
+  "7a35c2d9b4cb9be4": "El worktree de implementación no pertenece al mismo repositorio Git que el checkout destino.",
+  "71c77f3b34a1152e": "Este espacio de trabajo no está autorizado para fusiones locales de Git.",
+  "8819a319b7632281": "La ruta destino no es un repositorio Git.",
+  "3d765da1b93dbfa4": "No se encontró la rama de implementación en este repositorio.",
+  "6eff4d7794a7a739": "No se encontró la rama destino en este repositorio.",
+  "6fbb0910a92708f0": "No se pudo resolver la rama de implementación o su último commit.",
+  "f80494142fb3ea97": "No se pudo resolver el checkout de la rama destino en este repositorio.",
+  "d103f67216b5187d": "La rama destino no está actualmente activa en el espacio de trabajo destino.",
+  "fb92b663aff82915": "Ya hay un merge de Git u otra operación del repositorio en curso en el checkout destino.",
+  "5fad15e80dff247f": "No se pudo verificar el estado de Git. Actualiza el estado antes de fusionar.",
+  "3c957710bf98f5d5": "Fusión detenida por conflictos",
+  "73494d816f8fe548": "Fusionar rama de implementación",
+  "bc024d86afb88ba5": "El conflicto de merge se conserva en el checkout destino para que puedas resolverlo manualmente o abortar el merge.",
+  "6d33e8283edaacf8": [
+    "Revisa los commits locales de origen y destino para ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " ",
+    "antes de fusionar."
+  ],
+  "483a9dcf4a0bb9be": [
+    "Checkout destino:",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "0edfa1649de3bb34": "Actualizar",
+  "8acb56d2e2f28ae6": "Comprobando estado local de la rama…",
+  "9fa44cc9bb150c90": "Estado de conflicto conservado en el checkout destino",
+  "e2a95d4d082d445c": [
+    "Abre",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    " ",
+    "para resolver conflictos manualmente, o aborta el merge abajo para restaurar el checkout destino."
+  ],
+  "5ce01a512271904c": "Archivos con conflictos",
+  "c11b791884f5f0da": "No se pudieron listar automáticamente algunas rutas con conflictos. Ejecuta git status en la copia de destino para revisar todos los conflictos.",
+  "58b2274dde3d4b71": "Este merge no se inició desde esta acción. Resuélvelo o abórtalo directamente en el checkout destino.",
+  "6ef9b3e1bb2eed06": "Esta conexión no tiene permiso para abortar merges de Git.",
+  "7bfcb1723704d604": "¿Abortar este merge y descartar el progreso de resolución de conflictos en el checkout destino?",
+  "140092367a7f0504": "Conservar conflicto",
+  "3ed47fbb6ff5e2fb": [
+    "Verificado por historial de Git: este commit ya está incluido en",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    "."
+  ],
+  "3029f19d7034123f": "Esta conexión no tiene permiso para fusionar ramas locales de Git.",
+  "288174d9bdda04cb": "Solo fusión local. No se enviará nada a ningún remoto y no se eliminará ni la rama local ni su worktree.",
+  "712ee9a373eee0dd": "Cerrar (resolver manualmente)",
+  "6af3c04672ac11fb": "Abortar merge",
   "65d92859af29b781": "Implement the agreed approach from the discussion.",
   "7af9f16742a88967": "Apply the latest revisions from the discussion.",
   "5bc4df24f3e46e1a": "Enter implementation instructions before dispatching.",
   "3b54075cc5c2a734": "The selected implementation thread is no longer active.",
   "300a517ce30a7907": "Enter follow-up instructions before sending.",
   "8f46de5de62fc5a8": "Choose an available model to implement with.",
+  "0b47e90f52d71751": "Comprobando el punto de inicio de Git. Espera un momento e inténtalo de nuevo.",
+  "338259d6ec1b8349": "No se pudo verificar el punto de inicio de Git. Actualiza la vista previa o cambia a Espacio de trabajo actual.",
   "3493f8d7f1ba11f6": "This project workspace is not available for creating a worktree.",
   "4b155ec368397cd9": "Implementation",
   "5695b5118fea3184": "Other model…",
+  "cf0e2a41cc9d7222": ["Comparar: ", ["target"]],
   "8c685a97caaca527": "Queue revisions",
   "5fe013c520daa19e": "Send revisions",
   "1196d28e95669af7": "Start implementation",
@@ -24483,6 +24887,7 @@
   "9888dd2741a03e2c": "Seguimientos de discusión",
   "031d07b90f5bd2c9": [["count"], " rondas"],
   "1514525565752a07": "Opcional: déjalo vacío para ejecutar de forma autónoma hasta completarse",
+  "64389e2e3a24cb76": "Guardar, confirmar y reanudar",
   "b4bcc1eeec448662": "Guardar y reanudar",
   "49565e102b8eb176": "Actualizar regla",
   "ae366c03031024fe": "Iniciar piloto automático",
@@ -24574,6 +24979,7 @@
   "f561b65c0a07d61e": "Una sola ronda",
   "15981ae6ef5ed1e5": "Pausar y preguntarme cuando…",
   "790a2d46570f6d11": "Déjalo vacío para ejecutar todo el flujo: planificación, implementación, revisión y auditoría final.",
+  "8f2f39c323bf164e": "Configuración del hilo de implementación cambiada:",
   "cce309ec4b310808": "Actualizar regla",
   "a780192787ba0339": "Desactivar",
   "e16f2229ab0d5497": "Guardar Autopilot",
@@ -24797,6 +25203,7 @@
       }
     ]
   ],
+  "c7fb337d2974f1c6": "Fusionar…",
   "72ee914c9f4daed0": "Debate entre agentes",
   "58b8167017271424": "Editar regla del piloto automático…",
   "65b09bf61448db6f": "Piloto automático de discusión…",

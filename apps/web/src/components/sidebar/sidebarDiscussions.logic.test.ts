@@ -289,4 +289,26 @@ describe("buildSidebarDiscussionMenuItems", () => {
       { id: "delete", label: "Delete", destructive: true },
     ]);
   });
+
+  it("adds Add to chat before Copy link when canAddToChat is true", () => {
+    expect(
+      buildSidebarDiscussionMenuItems({
+        status: "waiting",
+        isPinned: false,
+        canUpdate: false,
+        canAddToChat: true,
+        confirmsDelete: true,
+      }),
+    ).toEqual([
+      { id: "open-discussion", label: "Open discussion" },
+      { id: "open-run", label: "Open run" },
+      { id: "add-to-chat", label: "Add to chat", separatorBefore: true },
+      { id: "copy-link", label: "Copy link" },
+      {
+        id: "copy",
+        label: "Copy other",
+        children: [{ id: "copy-id", label: "Discussion ID" }],
+      },
+    ]);
+  });
 });

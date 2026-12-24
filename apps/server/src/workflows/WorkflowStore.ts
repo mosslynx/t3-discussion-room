@@ -352,6 +352,9 @@ export class WorkflowStore extends Context.Service<
     readonly activeStageReviewDiscussionRunIds: Effect.Effect<ReadonlyArray<string>>;
     readonly activeAutopilotDiscussionRunIds: Effect.Effect<ReadonlyArray<string>>;
     readonly nonTerminalAutopilotDiscussionRunIds: Effect.Effect<ReadonlyArray<string>>;
+    readonly discussionRunIdsLinkingThread: (
+      threadId: string,
+    ) => Effect.Effect<ReadonlyArray<string>>;
     readonly deleteDiscussion: (runId: string) => Effect.Effect<void>;
     /** What the run is about from now on, in place of anything it said before. */
     readonly runSubject: (runId: string, subject: ReferenceInput) => Effect.Effect<void>;
@@ -1572,6 +1575,20 @@ export const make = Effect.gen(function* () {
       `.pipe(Effect.orDie);
       return rows.map((row) => row.run_id);
     }),
+    discussionRunIdsLinkingThread: Effect.fn("WorkflowStore.discussionRunIdsLinkingThread")(
+      function* (threadId) {
+        const rows = yield* sql<{ run_id: string }>`
+          SELECT DISTINCT r.run_id
+          FROM workflow_runs r
+          INNER JOIN workflow_steps s ON s.run_id = r.run_id
+          WHERE r.workflow = ${DISCUSSION_WORKFLOW}
+            AND s.status = 'completed'
+            AND s.name GLOB 'impl-[0-9]*'
+            AND json_extract(s.result_json, '$.threadId') = ${threadId}
+        `.pipe(Effect.orDie);
+        return rows.map((row) => row.run_id);
+      },
+    ),
     reopenDiscussion: Effect.fn("WorkflowStore.reopenDiscussion")(
       function* (runId, nextTurn, executionId) {
         yield* write(

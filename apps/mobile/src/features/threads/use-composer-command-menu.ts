@@ -8,8 +8,10 @@ import type {
   ThreadPullRequestLink,
 } from "@t3tools/contracts";
 import {
+  type ComposerDiscussionCandidate,
   type ComposerEnvironmentCandidate,
   type ComposerProjectCandidate,
+  matchComposerDiscussionItems,
   matchComposerEnvironmentItems,
   matchComposerProjectItems,
   matchComposerThreadItems,
@@ -18,11 +20,13 @@ import type { ForkLatest } from "@t3tools/client-runtime/state/composer-dispatch
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 
 const EMPTY_THREAD_SHELLS: ReadonlyArray<EnvironmentThreadShell> = [];
+const EMPTY_DISCUSSIONS: ReadonlyArray<ComposerDiscussionCandidate> = [];
 const EMPTY_ENVIRONMENTS: ReadonlyArray<ComposerEnvironmentCandidate> = [];
 const EMPTY_PROJECTS: ReadonlyArray<ComposerProjectCandidate> = [];
 const NO_LINKED_ENVIRONMENTS: ReadonlyMap<EnvironmentId, string> = new Map();
 import { COMPOSER_CONTEXT_MAX_RECORDS } from "@t3tools/contracts";
 import {
+  discussionContextRecord,
   formatComposerContextReference,
   isInsideMarkdownCode,
   threadContextRecord,
@@ -295,6 +299,7 @@ export function useComposerCommandMenu({
   ownerKey,
   environmentId,
   threadShells = EMPTY_THREAD_SHELLS,
+  discussions = EMPTY_DISCUSSIONS,
   projects = EMPTY_PROJECTS,
   environments = EMPTY_ENVIRONMENTS,
   linkedEnvironments = NO_LINKED_ENVIRONMENTS,
@@ -321,6 +326,7 @@ export function useComposerCommandMenu({
   readonly ownerKey: string | null;
   readonly environmentId: EnvironmentId | null;
   readonly threadShells?: ReadonlyArray<EnvironmentThreadShell>;
+  readonly discussions?: ReadonlyArray<ComposerDiscussionCandidate>;
   readonly projects?: ReadonlyArray<ComposerProjectCandidate>;
   readonly environments?: ReadonlyArray<ComposerEnvironmentCandidate>;
   /** The machines `environmentId` links to, by name, whose threads the picker also offers. */
@@ -586,6 +592,18 @@ export function useComposerCommandMenu({
             messages,
           )
         : [];
+      const discussionItems = environmentId
+        ? matchComposerDiscussionItems(
+            {
+              discussions,
+              environmentId,
+              linkedEnvironments,
+              query: trigger.query,
+              now,
+            },
+            messages,
+          )
+        : [];
       const environmentItems = environmentId
         ? matchComposerEnvironmentItems(
             { environments, linkedEnvironments, environmentId, query: trigger.query },
@@ -598,6 +616,7 @@ export function useComposerCommandMenu({
           : [];
       return [
         ...threadItems,
+        ...discussionItems,
         ...environmentItems,
         ...modelItems,
         ...(environmentId
@@ -761,6 +780,35 @@ export function useComposerCommandMenu({
       );
       if (!shell) return;
       const record = threadContextRecord(item.thread, shell.title);
+      const existing = getComposerDraftSnapshot(ownerKey).context?.records ?? [];
+      const alreadyAttached = existing.some((entry) => entry.contextId === record.contextId);
+      if (!alreadyAttached && existing.length >= COMPOSER_CONTEXT_MAX_RECORDS) {
+        Dialog.alert(
+          gt`Too many context items`,
+          gt`Remove some context from the draft and try again.`,
+        );
+        return;
+      }
+      const result = replaceTextRange(
+        text,
+        active.rangeStart,
+        active.rangeEnd,
+        `${formatComposerContextReference(record)} `,
+      );
+      onChangeDraftMessage(result.text);
+      if (!alreadyAttached) {
+        const draft = getComposerDraftSnapshot(ownerKey);
+        setComposerDraftContext(ownerKey, {
+          version: 1,
+          records: [...(draft.context?.records ?? []), record],
+        });
+      }
+      setSelection({ start: result.cursor, end: result.cursor });
+      return;
+    }
+    if (item.type === "discussion") {
+      if (!ownerKey || active.kind !== "path") return;
+      const record = discussionContextRecord(item.discussion, item.label);
       const existing = getComposerDraftSnapshot(ownerKey).context?.records ?? [];
       const alreadyAttached = existing.some((entry) => entry.contextId === record.contextId);
       if (!alreadyAttached && existing.length >= COMPOSER_CONTEXT_MAX_RECORDS) {

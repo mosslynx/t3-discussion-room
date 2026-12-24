@@ -90,6 +90,16 @@ export type ComposerCommandItem =
     }
   | {
       id: string;
+      type: "discussion";
+      discussion: {
+        readonly environmentId: EnvironmentId;
+        readonly runId: string;
+      };
+      label: string;
+      description: string;
+    }
+  | {
+      id: string;
       type: "environment";
       environmentId: EnvironmentId;
       machine: EnvironmentMachineKind;
@@ -356,7 +366,7 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
           className={cn("size-4 shrink-0", discussionMemberMentionTextClass(props.item.index))}
         />
       ) : null}
-      {props.item.type === "thread" ? (
+      {props.item.type === "thread" || props.item.type === "discussion" ? (
         <MessagesSquareIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
       ) : null}
       {props.item.type === "environment" ? (

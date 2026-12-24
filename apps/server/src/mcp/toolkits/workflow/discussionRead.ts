@@ -19,7 +19,11 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-import { discussionTitle } from "../../../workflows/discussionMessage.ts";
+import {
+  collectSafeReferenceLabelsByTurn,
+  discussionTitle,
+  sanitizeConversationReferenceText,
+} from "../../../workflows/discussionMessage.ts";
 
 export const DISCUSSION_READ_DEFAULT_LIMIT = 10;
 export const DISCUSSION_READ_MAX_LIMIT = 50;
@@ -403,6 +407,8 @@ function extractChatTurns(
   const sources = new Map<string, RawQuote>();
   const publicTurns: Array<RawPublicTurn> = [];
   const publicSteps = new Map<string, RawPublicStep>();
+  const safeLabelsByTurn = collectSafeReferenceLabelsByTurn(detail.steps);
+  let fallbackPublicTitle: string | undefined;
 
   const turns = [...messagesByTurn.entries()].toSorted(([a], [b]) => a - b);
   for (const [turn, message] of turns) {
@@ -411,6 +417,11 @@ function extractChatTurns(
     // discussionScope === "public", so only `visibility === "public"` turns are public.
     const isPublic =
       message.visibility === "public" && discussionScope(message, turnMembers.length) === "public";
+    const safeLabels = safeLabelsByTurn.get(turn);
+    const safeQuestion = sanitizeConversationReferenceText(message.question, {
+      materials: message.materials,
+      safeLabels,
+    });
     const selections = [...new Set([...message.quotes, ...(message.shares ?? [])])].filter((id) =>
       sources.has(id),
     );
@@ -422,7 +433,7 @@ function extractChatTurns(
         message.reviewTarget?.stageReviewId !== undefined || message.autopilotTurn !== undefined
           ? "system"
           : "user",
-      text: message.question,
+      text: safeQuestion,
     });
 
     const turnReplies = (repliesByTurn.get(turn) ?? [])
@@ -487,16 +498,20 @@ function extractChatTurns(
       });
     }
 
+    if (fallbackPublicTitle === undefined) {
+      fallbackPublicTitle = discussionTitle(message.question, 48, safeLabels) || undefined;
+    }
+
     publicTurns.push({
       turn,
-      question: message.question,
+      question: safeQuestion,
       quotes,
       replies: turnReplies,
       ...(summary === undefined ? {} : { summary }),
     });
   }
 
-  return { publicTurns, publicSteps };
+  return { publicTurns, publicSteps, fallbackPublicTitle };
 }
 
 function extractLegacyTurns(
@@ -579,13 +594,13 @@ function extractLegacyTurns(
   const publicTurns: Array<RawPublicTurn> = [
     {
       turn: 0,
-      question: discussion.question,
+      question: sanitizeConversationReferenceText(discussion.question),
       quotes: [],
       replies,
       ...(summary === undefined ? {} : { summary }),
     },
   ];
-  return { publicTurns, publicSteps };
+  return { publicTurns, publicSteps, fallbackPublicTitle: undefined };
 }
 
 function renderTurn(
@@ -800,7 +815,7 @@ export const readPublicDiscussion = Effect.fn("WorkflowToolkit.readPublicDiscuss
     ...(removedSet.has(index) ? { removed: true as const } : {}),
   }));
 
-  const { publicTurns, publicSteps } =
+  const { publicTurns, publicSteps, fallbackPublicTitle } =
     detail.discussion.mode === "chat"
       ? extractChatTurns(detail, roster.participants)
       : extractLegacyTurns(detail, roster.participants);
@@ -809,9 +824,7 @@ export const readPublicDiscussion = Effect.fn("WorkflowToolkit.readPublicDiscuss
   // Turn 0's question seeds `run.title`, so hide it when the opening turn is not public.
   const title = isTurn0Public
     ? detail.run.title
-    : publicTurns[0] !== undefined
-      ? discussionTitle(publicTurns[0].question) || "Multi-agent discussion"
-      : "Multi-agent discussion";
+    : (fallbackPublicTitle ?? "Multi-agent discussion");
 
   const view: DiscussionReadView = input.view ?? "public";
   const autopilot = summarizePublicAutopilot(detail);

@@ -75,6 +75,14 @@ const sidebarDiscussionsByEnvironmentsAtom = Atom.family((idsKey: string) =>
   }).pipe(Atom.withLabel(`sidebar-discussions:${idsKey}`)),
 );
 
+export function useActiveEnvironmentDiscussions(
+  workflowEnvironmentIds: ReadonlyArray<EnvironmentId>,
+): ReadonlyArray<SidebarDiscussionItem> {
+  return useAtomValue(
+    sidebarDiscussionsByEnvironmentsAtom(environmentIdsKey(workflowEnvironmentIds)),
+  );
+}
+
 export function useSidebarDiscussions(
   connectedEnvironmentIds: ReadonlyArray<EnvironmentId>,
   serverConfigs: ReadonlyMap<EnvironmentId, EnvironmentServerConfig>,
@@ -82,7 +90,5 @@ export function useSidebarDiscussions(
   const workflowEnvironmentIds = connectedEnvironmentIds.filter(
     (environmentId) => serverConfigs.get(environmentId)?.settings.workflowsEnabled === true,
   );
-  return useAtomValue(
-    sidebarDiscussionsByEnvironmentsAtom(environmentIdsKey(workflowEnvironmentIds)),
-  );
+  return useActiveEnvironmentDiscussions(workflowEnvironmentIds);
 }

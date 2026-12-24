@@ -1,7 +1,10 @@
+import { useAtomValue } from "@effect/atom-react";
 import {
   DISCUSSION_PASS,
   discussionAudienceOf,
   type ChatAttachment,
+  type ComposerContextId,
+  type ComposerContextRecord,
   type DiscussionInput,
   type DiscussionMessage,
   type DiscussionReviewSnapshot,
@@ -14,6 +17,7 @@ import {
   resolveDiscussionReviewSnapshot,
   resolveDiscussionRoster,
   type EnvironmentId,
+  MessageId,
   type ModelSelection,
   type ProviderInstanceId,
   ThreadId,
@@ -37,6 +41,7 @@ import {
   stageReviewNeedsOverride,
 } from "@t3tools/client-runtime/discussion";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { resolveDiscussionAccountDisplay } from "@t3tools/client-runtime/state/provider-instance-display";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { part, plural, T, useGT, useMessages } from "gt-react";
 import {
@@ -65,12 +70,16 @@ import {
   PaperclipIcon,
 } from "lucide-react";
 import {
+  Fragment,
   use,
   useEffect,
   useImperativeHandle,
   useLayoutEffect,
   useRef,
   useState,
+  type ClipboardEvent as ReactClipboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type RefObject,
 } from "react";
@@ -83,7 +92,8 @@ import { cn } from "../../lib/utils";
 import type { AppModelOption } from "../../modelSelection";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
-import { readThreadShell } from "../../state/entities";
+import { readThreadShell, useQuietThreadShell } from "../../state/entities";
+import { vcsEnvironment } from "../../state/vcs";
 import ChatMarkdown from "../ChatMarkdown";
 import { AttachmentImage } from "../media/AttachmentImage";
 import { Badge } from "../ui/badge";
@@ -124,6 +134,26 @@ import {
   type DiscussionSource,
 } from "./discussion.logic";
 import { DiscussionSelectionToolbar } from "./DiscussionSelectionToolbar";
+import {
+  COMPOSER_CONTEXT_CLIPBOARD_MIME,
+  encodeComposerContextClipboardHtml,
+} from "@t3tools/shared/composerContextClipboard";
+import {
+  collectComposerContextReferences,
+  formatComposerContextReference,
+  replaceComposerContextReferences,
+} from "@t3tools/shared/composerContextReferences";
+import { serializeRenderedMarkdownFragment } from "@t3tools/shared/markdownClipboard";
+import { selectedMessageContextFragment } from "../../lib/composerContextRecords";
+import { ContextChip, ContextChipLabel } from "../ContextChip";
+import { ContextChipPopover, UnresolvedChip } from "../contextChipParts";
+import { DiscussionContextChip } from "../DiscussionContextChip";
+import { ThreadContextChip } from "../ThreadContextChip";
+import { TerminalContextInlineChip } from "./TerminalContextInlineChip";
+import {
+  DiscussionImplementationMergeDialog,
+  type DiscussionImplementationMergeTarget,
+} from "./DiscussionImplementationMergeDialog";
 import {
   DiscussionMemberMentionText,
   DiscussionMentionMembersContext,
@@ -185,34 +215,434 @@ function renderColoredReplyTo(
   );
 }
 
+function renderDiscussionContextChip(
+  record: ComposerContextRecord | undefined,
+  fallbackLabel: string,
+  copyMarkdown: string,
+  gt: ReturnType<typeof useGT>,
+): ReactNode {
+  if (!record || "payload" in record) {
+    return (
+      <UnresolvedChip
+        label={fallbackLabel}
+        copyMarkdown={copyMarkdown}
+        tooltip={gt`This context is no longer available.`}
+      />
+    );
+  }
+  switch (record.kind) {
+    case "thread":
+      return <ThreadContextChip record={record} copyMarkdown={copyMarkdown} />;
+    case "discussion":
+      return <DiscussionContextChip record={record} copyMarkdown={copyMarkdown} />;
+    case "terminal":
+      return (
+        <span data-markdown-copy={copyMarkdown}>
+          <TerminalContextInlineChip
+            terminalLabel={record.terminalLabel}
+            lineStart={record.lineStart}
+            lineEnd={record.lineEnd}
+            text={record.text}
+            detailsMode="popover"
+          />
+        </span>
+      );
+    case "mention":
+      return (
+        <ContextChip kind="mention" data-markdown-copy={copyMarkdown}>
+          <ContextChipLabel>{record.label || record.path}</ContextChipLabel>
+        </ContextChip>
+      );
+    case "skill":
+      return (
+        <ContextChip kind="skill" data-markdown-copy={copyMarkdown}>
+          <ContextChipLabel>{record.label || record.name}</ContextChipLabel>
+        </ContextChip>
+      );
+    case "review-comment":
+      return (
+        <ContextChipPopover
+          kind="review-comment"
+          icon={<QuoteIcon />}
+          label={record.label}
+          copyMarkdown={copyMarkdown}
+          accessibleLabel={record.label}
+        >
+          <pre className="max-h-48 overflow-auto whitespace-pre-wrap wrap-anywhere text-xs text-muted-foreground">
+            {record.text}
+            {record.diff ? `\n${record.diff}` : ""}
+          </pre>
+        </ContextChipPopover>
+      );
+    case "element":
+    case "preview-annotation":
+      return (
+        <ContextChipPopover
+          kind={record.kind}
+          icon={<PaperclipIcon />}
+          label={record.label}
+          copyMarkdown={copyMarkdown}
+          accessibleLabel={record.label}
+        >
+          <pre className="max-h-48 overflow-auto whitespace-pre-wrap wrap-anywhere text-xs text-muted-foreground">
+            {record.kind === "preview-annotation"
+              ? record.comment || record.pageTitle || record.pageUrl
+              : record.selector || record.pageUrl}
+          </pre>
+        </ContextChipPopover>
+      );
+    default:
+      return (
+        <UnresolvedChip
+          label={record.label || fallbackLabel}
+          copyMarkdown={copyMarkdown}
+          tooltip={gt`This context is no longer available.`}
+        />
+      );
+  }
+}
+
+function DiscussionUserTextWithReferences({
+  text,
+  members,
+  recordsById,
+}: {
+  readonly text: string;
+  readonly members: DiscussionInput["participants"];
+  readonly recordsById: ReadonlyMap<ComposerContextId, ComposerContextRecord>;
+}) {
+  const gt = useGT();
+  const inlineRefs = collectComposerContextReferences(text).filter((occurrence) => {
+    const record = recordsById.get(occurrence.contextId);
+    const kind = record?.kind ?? occurrence.kind;
+    return kind !== "image" && kind !== "file";
+  });
+  if (inlineRefs.length === 0) {
+    return <DiscussionMemberMentionText text={text} members={members} />;
+  }
+  const nodes: Array<ReactNode> = [];
+  let cursor = 0;
+  for (const occurrence of inlineRefs) {
+    if (occurrence.start > cursor) {
+      nodes.push(
+        <DiscussionMemberMentionText
+          key={`text:${cursor}`}
+          text={text.slice(cursor, occurrence.start)}
+          members={members}
+        />,
+      );
+    }
+    const record = recordsById.get(occurrence.contextId);
+    const copyMarkdown = formatComposerContextReference({
+      kind: occurrence.kind,
+      contextId: occurrence.contextId,
+      label: occurrence.label,
+    });
+    nodes.push(
+      <span key={`ref:${occurrence.start}`} className="mx-0.5 inline-flex align-middle">
+        {renderDiscussionContextChip(record, occurrence.label, copyMarkdown, gt)}
+      </span>,
+    );
+    cursor = occurrence.end;
+  }
+  if (cursor < text.length) {
+    nodes.push(
+      <DiscussionMemberMentionText
+        key={`text:${cursor}`}
+        text={text.slice(cursor)}
+        members={members}
+      />,
+    );
+  }
+  return <>{nodes}</>;
+}
+
+function discussionBubbleText(message: DiscussionMessage): string {
+  const attachments = message.materials?.attachments;
+  if (!attachments || attachments.length === 0) return message.question;
+  return replaceComposerContextReferences(message.question, (entry) => {
+    if (
+      (entry.kind === "file" || entry.kind === "image") &&
+      attachments.some((file) => file.name === entry.label)
+    ) {
+      return "";
+    }
+    return formatComposerContextReference(entry);
+  });
+}
+
+const DISCUSSION_COPY_SKIPPED_SELECTOR =
+  'button:not([data-context-chip]), input, textarea, select, [hidden], [aria-hidden="true"], svg, script, style, template, noscript, .sr-only, .select-none';
+const DISCUSSION_INTERACTIVE_CHIP_SELECTOR = "button[data-context-chip], a[data-context-chip]";
+const CHIP_DRAG_THRESHOLD_PX = 3;
+
+function rangesStrictlyOverlap(range: Range, other: Range): boolean {
+  // DOM Level 2 naming: START_TO_END compares range.end vs other.start;
+  // END_TO_START compares range.start vs other.end.
+  return (
+    range.compareBoundaryPoints(Range.START_TO_END, other) > 0 &&
+    range.compareBoundaryPoints(Range.END_TO_START, other) < 0
+  );
+}
+
+function extractClippedRangeText(target: Element, range: Range): string {
+  const doc = target.ownerDocument;
+  const targetRange = doc.createRange();
+  targetRange.selectNodeContents(target);
+  if (!rangesStrictlyOverlap(range, targetRange)) return "";
+  if (range.compareBoundaryPoints(Range.START_TO_START, targetRange) > 0) {
+    targetRange.setStart(range.startContainer, range.startOffset);
+  }
+  if (range.compareBoundaryPoints(Range.END_TO_END, targetRange) < 0) {
+    targetRange.setEnd(range.endContainer, range.endOffset);
+  }
+  return targetRange.collapsed ? "" : targetRange.toString();
+}
+
+function cloneVisibleDiscussionRange(
+  bubble: HTMLElement,
+  range: Range,
+  recordsById: ReadonlyMap<ComposerContextId, ComposerContextRecord>,
+  copiedMarkdown: string[],
+): HTMLDivElement {
+  const doc = bubble.ownerDocument;
+  const root = doc.createElement("div");
+  const nodeRange = doc.createRange();
+
+  const visit = (node: Node, inheritedPreWrap: boolean): Node | null => {
+    nodeRange.selectNode(node);
+    if (!rangesStrictlyOverlap(range, nodeRange)) return null;
+
+    if (node.nodeType === Node.TEXT_NODE) {
+      const textNode = node as Text;
+      const start = textNode === range.startContainer ? range.startOffset : 0;
+      const end = textNode === range.endContainer ? range.endOffset : textNode.length;
+      if (end <= start) return null;
+      return doc.createTextNode(textNode.data.slice(start, end));
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return null;
+    const element = node as Element;
+
+    if (element.matches("[data-markdown-copy]:not([data-markdown-mermaid])")) {
+      const labelTarget = element.querySelector('[data-slot="context-chip-label"]') ?? element;
+      const selectedLabel = extractClippedRangeText(labelTarget, range);
+      const fullLabel = (labelTarget.textContent ?? "").trim();
+      const copyMarkdown = element.getAttribute("data-markdown-copy") ?? "";
+      const refs = collectComposerContextReferences(copyMarkdown);
+      const hasKnownRecord =
+        refs.length > 0 &&
+        refs.every((occurrence) => {
+          const record = recordsById.get(occurrence.contextId);
+          return record !== undefined && !("payload" in record);
+        });
+      const span = doc.createElement("span");
+      if (hasKnownRecord && fullLabel.length > 0 && selectedLabel.trim() === fullLabel) {
+        copiedMarkdown.push(copyMarkdown);
+        span.setAttribute("data-markdown-copy", copyMarkdown);
+        span.textContent = labelTarget.textContent ?? "";
+        return span;
+      }
+      if (selectedLabel.length === 0) return null;
+      span.textContent = selectedLabel;
+      return span;
+    }
+
+    if (element.matches(DISCUSSION_COPY_SKIPPED_SELECTOR)) return null;
+
+    // Collapsed <details> (shares / legacy quotes) only expose their direct <summary>.
+    if (element.tagName === "DETAILS" && !(element as HTMLDetailsElement).open) {
+      const summary = element.querySelector(":scope > summary");
+      if (!summary) return null;
+      const clonedSummary = visit(summary, inheritedPreWrap);
+      if (!clonedSummary) return null;
+      const wrapper = doc.createElement("div");
+      wrapper.appendChild(clonedSummary);
+      return wrapper;
+    }
+
+    if (element.tagName === "BR") return doc.createElement("br");
+
+    const clonedTag =
+      element.tagName === "DETAILS" || element.tagName === "SUMMARY"
+        ? "div"
+        : element.tagName.toLowerCase();
+    const cloned = doc.createElement(clonedTag);
+    const whiteSpace = element.classList.contains("whitespace-pre-wrap")
+      ? "pre-wrap"
+      : (doc.defaultView?.getComputedStyle(element).whiteSpace ?? "");
+    const preservesWhitespace = whiteSpace.startsWith("pre");
+    if (preservesWhitespace && !inheritedPreWrap && clonedTag !== "pre") {
+      cloned.style.whiteSpace = "pre-wrap";
+    }
+    const nextPreWrap = inheritedPreWrap || preservesWhitespace || clonedTag === "pre";
+    for (const child of element.childNodes) {
+      const clonedChild = visit(child, nextPreWrap);
+      if (clonedChild) cloned.appendChild(clonedChild);
+    }
+    return cloned.childNodes.length > 0 ? cloned : null;
+  };
+
+  for (const child of bubble.childNodes) {
+    const clonedChild = visit(child, false);
+    if (clonedChild) root.appendChild(clonedChild);
+  }
+  return root;
+}
+
 function DiscussionUserBubble({
+  environmentId,
   rowId,
   findActive,
   message,
-  text,
   byId,
   quotes,
   members,
 }: {
+  environmentId: EnvironmentId;
   rowId: string;
   findActive: boolean;
   message: DiscussionMessage;
-  text: string;
   byId: ReadonlyMap<string, DiscussionSource>;
   quotes: ReadonlyMap<string, { member: number; step?: WorkflowStep | undefined }>;
   members: DiscussionInput["participants"];
 }) {
   const gt = useGT();
-  const context =
-    message.materials?.context?.records.filter(
-      (record) => record.kind !== "image" && record.kind !== "file",
-    ) ?? [];
+  const dragGestureRef = useRef<{
+    readonly pointerId: number;
+    readonly startX: number;
+    readonly startY: number;
+    dragged: boolean;
+  } | null>(null);
+  const suppressNextChipClickRef = useRef(false);
+  const text = discussionBubbleText(message);
+  const allRecords = message.materials?.context?.records ?? [];
+  const recordsById = new Map<ComposerContextId, ComposerContextRecord>(
+    allRecords.map((record) => [record.contextId, record] as const),
+  );
+  const inlineRefIds = new Set(
+    collectComposerContextReferences(text).map((occurrence) => occurrence.contextId),
+  );
+  const standaloneChips = allRecords.filter(
+    (record) =>
+      record.kind !== "image" && record.kind !== "file" && !inlineRefIds.has(record.contextId),
+  );
+  const onBodyCopyCapture = (event: ReactClipboardEvent<HTMLDivElement>) => {
+    if (allRecords.length === 0 || !event.clipboardData) return;
+    const bubble = event.currentTarget;
+    const doc = bubble.ownerDocument;
+    const selection = doc.getSelection();
+    if (!selection || selection.isCollapsed) return;
+    for (let index = 0; index < selection.rangeCount; index += 1) {
+      if (!bubble.contains(selection.getRangeAt(index).commonAncestorContainer)) return;
+    }
+    const copiedMarkdown: string[] = [];
+    const clonedRoots: HTMLDivElement[] = [];
+    for (let index = 0; index < selection.rangeCount; index += 1) {
+      clonedRoots.push(
+        cloneVisibleDiscussionRange(
+          bubble,
+          selection.getRangeAt(index),
+          recordsById,
+          copiedMarkdown,
+        ),
+      );
+    }
+    if (copiedMarkdown.length === 0) return;
+    const fragment = selectedMessageContextFragment({
+      markdown: copiedMarkdown.join("\n"),
+      records: allRecords,
+      environmentId,
+      messageId: MessageId.make(rowId),
+    });
+    if (!fragment) return;
+    const plainParts: string[] = [];
+    const htmlParts: string[] = [];
+    for (const root of clonedRoots) {
+      const part = serializeRenderedMarkdownFragment(root);
+      if (part) plainParts.push(part);
+      for (const element of root.querySelectorAll("[data-markdown-copy]")) {
+        element.removeAttribute("data-markdown-copy");
+      }
+      if (root.innerHTML) htmlParts.push(root.innerHTML);
+    }
+    const plainText = plainParts.join("\n\n") || selection.toString();
+    const cleanHtml =
+      htmlParts.length > 0 ? `<meta charset="utf-8">${htmlParts.join("")}` : undefined;
+    // Claim the copy: without preventDefault the browser default overwrites the
+    // custom MIME type. The default content must then be written back explicitly.
+    event.preventDefault();
+    event.clipboardData.setData("text/plain", plainText);
+    event.clipboardData.setData(
+      "text/html",
+      encodeComposerContextClipboardHtml(plainText, fragment, cleanHtml),
+    );
+    event.clipboardData.setData(COMPOSER_CONTEXT_CLIPBOARD_MIME, fragment);
+  };
+  const onBubblePointerDownCapture = (event: ReactPointerEvent<HTMLDivElement>) => {
+    suppressNextChipClickRef.current = false;
+    if (!event.isPrimary || event.button !== 0) {
+      dragGestureRef.current = null;
+      return;
+    }
+    dragGestureRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      dragged: false,
+    };
+  };
+  const onBubblePointerMoveCapture = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const gesture = dragGestureRef.current;
+    if (!gesture || gesture.pointerId !== event.pointerId || gesture.dragged) return;
+    if (
+      Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY) >=
+      CHIP_DRAG_THRESHOLD_PX
+    ) {
+      gesture.dragged = true;
+    }
+  };
+  const onBubblePointerUpCapture = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const gesture = dragGestureRef.current;
+    dragGestureRef.current = null;
+    if (!gesture || gesture.pointerId !== event.pointerId) return;
+    const moved =
+      gesture.dragged ||
+      Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY) >=
+        CHIP_DRAG_THRESHOLD_PX;
+    if (!moved) return;
+    const selection = event.currentTarget.ownerDocument.getSelection();
+    if (selection && !selection.isCollapsed) {
+      suppressNextChipClickRef.current = true;
+    }
+  };
+  const onBubblePointerCancelCapture = () => {
+    dragGestureRef.current = null;
+    suppressNextChipClickRef.current = false;
+  };
+  const onBubbleClickCapture = (event: ReactMouseEvent<HTMLDivElement>) => {
+    const shouldSuppress = suppressNextChipClickRef.current;
+    suppressNextChipClickRef.current = false;
+    // Never block keyboard activations (detail === 0) or fresh ordinary clicks.
+    if (event.detail === 0 || !shouldSuppress) return;
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const chip = target.closest(DISCUSSION_INTERACTIVE_CHIP_SELECTOR);
+    if (!chip || !event.currentTarget.contains(chip)) return;
+    event.preventDefault();
+    event.stopPropagation();
+  };
   return (
     <div
       data-timeline-row-id={rowId}
       data-find-active={findActive ? "true" : undefined}
+      onCopyCapture={onBodyCopyCapture}
+      onPointerDownCapture={onBubblePointerDownCapture}
+      onPointerMoveCapture={onBubblePointerMoveCapture}
+      onPointerUpCapture={onBubblePointerUpCapture}
+      onPointerCancelCapture={onBubblePointerCancelCapture}
+      onClickCapture={onBubbleClickCapture}
       className={cn(
-        "rounded-2xl bg-message px-4 py-2.5 text-sm leading-relaxed wrap-anywhere text-message-foreground transition-shadow duration-300 data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background",
+        "rounded-2xl bg-message px-4 py-2.5 text-sm leading-relaxed wrap-anywhere text-message-foreground transition-shadow duration-300 data-[jump-highlight=true]:ring-2 data-[jump-highlight=true]:ring-primary/45 data-[jump-highlight=true]:ring-offset-2 data-[jump-highlight=true]:ring-offset-background [&_[data-context-chip]]:select-text [&_[data-slot=context-chip-label]]:select-text",
         findActive && "ring-2 ring-primary/40 ring-offset-2 ring-offset-background",
       )}
       dir="auto"
@@ -258,22 +688,25 @@ function DiscussionUserBubble({
           ))}
         </div>
       ) : null}
-      {context.map((record) => (
-        <details key={record.contextId} className="mb-2 text-xs text-muted-foreground">
-          <summary className="cursor-pointer">{record.label}</summary>
-          <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap wrap-anywhere">
-            {"text" in record && record.kind === "terminal"
-              ? record.text
-              : "diff" in record
-                ? record.text + "\n" + record.diff
-                : "path" in record
-                  ? record.path
-                  : "name" in record
-                    ? record.name
-                    : JSON.stringify(record, null, 2)}
-          </pre>
-        </details>
-      ))}
+      {standaloneChips.length > 0 ? (
+        <div className="mb-2 flex flex-wrap gap-1.5">
+          {standaloneChips.map((record, index) => {
+            const copyMarkdown = formatComposerContextReference({
+              kind: record.kind,
+              contextId: record.contextId,
+              label: record.label,
+            });
+            return (
+              <Fragment key={record.contextId}>
+                {index > 0 ? " " : null}
+                <span className="inline-flex">
+                  {renderDiscussionContextChip(record, record.label, copyMarkdown, gt)}
+                </span>
+              </Fragment>
+            );
+          })}
+        </div>
+      ) : null}
       {message.quotes.map((id) => {
         const reply = quotes.get(id);
         if (!reply || typeof reply.step?.result !== "string") return null;
@@ -295,7 +728,7 @@ function DiscussionUserBubble({
         data-discussion-quote-author=""
         className="whitespace-pre-wrap"
       >
-        <DiscussionMemberMentionText text={text} members={members} />
+        <DiscussionUserTextWithReferences text={text} members={members} recordsById={recordsById} />
       </div>
     </div>
   );
@@ -701,6 +1134,8 @@ function DiscussionStageHandoffCard({
 }
 
 function DiscussionStageReviewConfirmationBar({
+  environmentId,
+  workspaceRoot,
   stageReview,
   revisionDraftMarkdown,
   hasSummary,
@@ -708,7 +1143,10 @@ function DiscussionStageReviewConfirmationBar({
   onEditRevisions,
   onAccept,
   onCancel,
+  onRequestMerge,
 }: {
+  readonly environmentId: EnvironmentId;
+  readonly workspaceRoot?: string | null | undefined;
   readonly stageReview: DiscussionStageReviewRecord;
   readonly revisionDraftMarkdown: string | null;
   readonly hasSummary: boolean;
@@ -718,14 +1156,57 @@ function DiscussionStageReviewConfirmationBar({
     | undefined;
   readonly onAccept?: ((review: DiscussionStageReviewRecord) => void) | undefined;
   readonly onCancel?: ((review: DiscussionStageReviewRecord) => void) | undefined;
+  readonly onRequestMerge?: ((target: DiscussionImplementationMergeTarget) => void) | undefined;
 }) {
   const m = useMessages();
-  if (stageReview.status === "awaiting_confirmation") {
-    const display = deriveDiscussionStageReviewDisplay({
-      record: stageReview,
-      hasSummary,
-      resolve: m,
-    });
+  const canMergeBranch = useAtomValue(vcsEnvironment.mergeBranch.permissionAtom(environmentId));
+  const awaitingDisplay =
+    stageReview.status === "awaiting_confirmation"
+      ? deriveDiscussionStageReviewDisplay({
+          record: stageReview,
+          hasSummary,
+          resolve: m,
+        })
+      : null;
+  const isAcceptedSettled =
+    stageReview.status === "completed" && stageReview.resolution !== "continued";
+  const shouldInspectWorktreeForMerge =
+    workspaceRoot != null &&
+    onRequestMerge !== undefined &&
+    canMergeBranch &&
+    ((awaitingDisplay !== null && awaitingDisplay.tone === "success") || isAcceptedSettled);
+  const implShell = useQuietThreadShell(
+    shouldInspectWorktreeForMerge ? scopeThreadRef(environmentId, stageReview.threadId) : null,
+  );
+  const mergeBranch = implShell?.branch?.trim() || stageReview.preparedBranch?.trim() || null;
+  const mergeWorktreePath = implShell?.worktreePath?.trim() || null;
+  const mergeButton =
+    shouldInspectWorktreeForMerge &&
+    workspaceRoot != null &&
+    mergeWorktreePath !== null &&
+    mergeBranch !== null ? (
+      <Button
+        size="xs"
+        variant="outline"
+        disabled={busy}
+        onClick={() =>
+          onRequestMerge({
+            threadId: stageReview.threadId,
+            label: implShell?.title.trim() || stageReview.stage,
+            projectCwd: workspaceRoot,
+            worktreePath: mergeWorktreePath,
+            branch: mergeBranch,
+            compareTargetRef: stageReview.preparedCompareBase ?? null,
+          })
+        }
+      >
+        <MergeIcon aria-hidden />
+        <T>Merge…</T>
+      </Button>
+    ) : null;
+
+  if (stageReview.status === "awaiting_confirmation" && awaitingDisplay !== null) {
+    const display = awaitingDisplay;
     const isWarning = display.tone === "warning";
     const isPassed = display.tone === "success";
     const editRevisionsButton = onEditRevisions ? (
@@ -810,6 +1291,7 @@ function DiscussionStageReviewConfirmationBar({
           {isPassed ? (
             <>
               {acceptButton}
+              {mergeButton}
               {editRevisionsButton}
             </>
           ) : (
@@ -839,22 +1321,25 @@ function DiscussionStageReviewConfirmationBar({
     return (
       <div
         data-discussion-stage-review-settled={stageReview.reviewId}
-        className="flex items-center gap-2 rounded-lg border border-border/50 bg-muted/20 px-3 py-1.5 text-xs text-muted-foreground"
+        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/50 bg-muted/20 px-3 py-1.5 text-xs text-muted-foreground"
       >
-        {stageReviewNeedsOverride(stageReview) ? (
-          <AlertTriangleIcon className="size-3.5 shrink-0 text-warning" aria-hidden />
-        ) : (
-          <CheckIcon className="size-3.5 shrink-0 text-success" aria-hidden />
-        )}
-        <span>
-          {autoContinued ? (
-            <T>Automatically sent blockers back for revision.</T>
-          ) : stageReview.resolution === "continued" ? (
-            <T>Revisions sent back to implementation.</T>
+        <div className="flex min-w-0 items-center gap-2">
+          {stageReviewNeedsOverride(stageReview) ? (
+            <AlertTriangleIcon className="size-3.5 shrink-0 text-warning" aria-hidden />
           ) : (
-            stageReviewAcceptance(stageReview, m)
+            <CheckIcon className="size-3.5 shrink-0 text-success" aria-hidden />
           )}
-        </span>
+          <span>
+            {autoContinued ? (
+              <T>Automatically sent blockers back for revision.</T>
+            ) : stageReview.resolution === "continued" ? (
+              <T>Revisions sent back to implementation.</T>
+            ) : (
+              stageReviewAcceptance(stageReview, m)
+            )}
+          </span>
+        </div>
+        {mergeButton}
       </div>
     );
   }
@@ -1166,6 +1651,7 @@ export function DiscussionMessages({
   const [lastRevealedKey, setLastRevealedKey] = useState<string | null>(null);
   const [lastHandledJumpId, setLastHandledJumpId] = useState<number | null>(null);
   const [expandedImage, setExpandedImage] = useState<ExpandedImagePreview | null>(null);
+  const [mergeTarget, setMergeTarget] = useState<DiscussionImplementationMergeTarget | null>(null);
   const markdownPropsForStep = (step: WorkflowStep) => {
     const stepEnvId = discussionStepEnvironmentId(step.environmentId, environmentId);
     const threadRef = step.threadId
@@ -1934,6 +2420,12 @@ export function DiscussionMessages({
                                     timestampFormat,
                                     m,
                                   );
+                                  const contextAccount = resolveDiscussionAccountDisplay({
+                                    instanceId: author.instanceId,
+                                    providers,
+                                    protocolName: author.name,
+                                    peerInstanceIds: members.map((item) => item.instanceId),
+                                  });
                                   return (
                                     <article
                                       key={name}
@@ -1942,7 +2434,10 @@ export function DiscussionMessages({
                                       {provider ? (
                                         <ProviderInstanceIcon
                                           {...provider}
-                                          className="mt-0.5 size-4 shrink-0"
+                                          size="compact"
+                                          showBadge={contextAccount.showIconBadge}
+                                          badgeText={contextAccount.iconBadgeText}
+                                          className="mt-0.5 shrink-0"
                                           iconClassName="size-4"
                                         />
                                       ) : (
@@ -1956,6 +2451,16 @@ export function DiscussionMessages({
                                           <span className="font-medium text-foreground/90">
                                             {author.name}
                                           </span>
+                                          {contextAccount.tag ? (
+                                            <SharedTooltipTrigger
+                                              render={
+                                                <span className="rounded bg-muted/70 px-1.5 py-0.5 text-3xs font-normal text-muted-foreground" />
+                                              }
+                                              label={contextAccount.fullLabel}
+                                            >
+                                              {contextAccount.tag}
+                                            </SharedTooltipTrigger>
+                                          ) : null}
                                           {removedMemberSet.has(member) ? (
                                             <span className="rounded bg-muted/70 px-1.5 py-0.5 text-3xs font-normal text-muted-foreground">
                                               <T context="removed discussion member badge">
@@ -2218,6 +2723,8 @@ export function DiscussionMessages({
                         }
                       >
                         <DiscussionStageReviewConfirmationBar
+                          environmentId={environmentId}
+                          workspaceRoot={workspaceRoot}
                           stageReview={turnStageReview}
                           revisionDraftMarkdown={turnSummaryMarkdown ?? fallbackStageRevisionNotes}
                           hasSummary={Boolean(turnSummaryMarkdown)}
@@ -2225,6 +2732,7 @@ export function DiscussionMessages({
                           onEditRevisions={onEditStageRevisions}
                           onAccept={onAcceptStageReview}
                           onCancel={onCancelStageReview}
+                          onRequestMerge={setMergeTarget}
                         />
                       </div>
                     ) : null;
@@ -2332,7 +2840,7 @@ export function DiscussionMessages({
                                   {provider ? (
                                     <ProviderInstanceIcon
                                       {...provider}
-                                      className="size-4"
+                                      size="compact"
                                       iconClassName="size-4"
                                     />
                                   ) : (
@@ -2342,6 +2850,19 @@ export function DiscussionMessages({
                                 <span className="shrink-0 font-medium text-foreground/85">
                                   {author.name}
                                 </span>
+                                {(() => {
+                                  const collapsedAccount = resolveDiscussionAccountDisplay({
+                                    instanceId: author.instanceId,
+                                    providers,
+                                    protocolName: author.name,
+                                    peerInstanceIds: members.map((item) => item.instanceId),
+                                  });
+                                  return collapsedAccount.tag ? (
+                                    <span className="max-w-24 shrink-0 truncate rounded bg-muted/70 px-1 py-px text-3xs font-normal text-muted-foreground">
+                                      {collapsedAccount.tag}
+                                    </span>
+                                  ) : null;
+                                })()}
                                 {isRemovedMember ? (
                                   <span className="shrink-0 rounded bg-muted/70 px-1 py-px text-3xs font-normal text-muted-foreground">
                                     <T context="removed discussion member badge">Removed</T>
@@ -2390,10 +2911,17 @@ export function DiscussionMessages({
                           );
                         }
 
+                        const replyAccount = resolveDiscussionAccountDisplay({
+                          instanceId: author.instanceId,
+                          providers,
+                          protocolName: author.name,
+                          peerInstanceIds: members.map((item) => item.instanceId),
+                        });
                         const memberIcon = provider ? (
                           <ProviderInstanceIcon
                             {...provider}
-                            className={isCompare ? "mt-0.5 size-4" : "mt-1 size-4"}
+                            size="compact"
+                            className={isCompare ? "mt-0.5" : "mt-1"}
                             iconClassName="size-4"
                           />
                         ) : (
@@ -2540,6 +3068,19 @@ export function DiscussionMessages({
                                 {author.name}
                               </button>
                             )}
+                            {replyAccount.tag ? (
+                              <SharedTooltipTrigger
+                                render={
+                                  <span
+                                    data-discussion-reply-account=""
+                                    className="rounded bg-muted/70 px-1.5 py-0.5 text-3xs font-normal text-muted-foreground"
+                                  />
+                                }
+                                label={replyAccount.fullLabel}
+                              >
+                                {replyAccount.tag}
+                              </SharedTooltipTrigger>
+                            ) : null}
                             {isRemovedMember ? (
                               <span className="rounded bg-muted/70 px-1.5 py-0.5 text-3xs font-normal text-muted-foreground">
                                 <T context="removed discussion member badge">Removed</T>
@@ -3038,10 +3579,10 @@ export function DiscussionMessages({
                                 ) : null}
                               </div>
                               <DiscussionUserBubble
+                                environmentId={environmentId}
                                 rowId={questionRowId}
                                 findActive={isQuestionFindActive}
                                 message={message}
-                                text={question?.text ?? message.question}
                                 byId={byId}
                                 quotes={quotes}
                                 members={members}
@@ -3293,10 +3834,10 @@ export function DiscussionMessages({
                                 ) : null}
                               </div>
                               <DiscussionUserBubble
+                                environmentId={environmentId}
                                 rowId={questionRowId}
                                 findActive={isQuestionFindActive}
                                 message={message}
-                                text={question?.text ?? message.question}
                                 byId={byId}
                                 quotes={quotes}
                                 members={members}
@@ -3460,6 +4001,13 @@ export function DiscussionMessages({
             key={expandedImageKey(expandedImage)}
             preview={expandedImage}
             onClose={() => setExpandedImage(null)}
+          />
+        ) : null}
+        {mergeTarget !== null ? (
+          <DiscussionImplementationMergeDialog
+            environmentId={environmentId}
+            target={mergeTarget}
+            onClose={() => setMergeTarget(null)}
           />
         ) : null}
       </div>

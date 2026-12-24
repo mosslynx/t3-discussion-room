@@ -120,6 +120,13 @@ function makeTestWorkflowService(
     createRef: () => unimplemented("createRef"),
     switchRef: () => unimplemented("switchRef"),
     renameBranch: () => unimplemented("renameBranch"),
+    mergeBranch: () => unimplemented("mergeBranch"),
+    abortMerge: () => unimplemented("abortMerge"),
+    verifyCleanLinkedWorktreeForRemoval: () => unimplemented("verifyCleanLinkedWorktreeForRemoval"),
+    inspectImplementationRepoSnapshot: () => unimplemented("inspectImplementationRepoSnapshot"),
+    inspectImplementationWorktree: () => unimplemented("inspectImplementationWorktree"),
+    checkImplementationAncestry: () => unimplemented("checkImplementationAncestry"),
+    resolveImplementationCommitOid: () => unimplemented("resolveImplementationCommitOid"),
     ...overrides,
   });
 }
@@ -2208,5 +2215,468 @@ it.effect(
       const grown = NodeV8.getHeapStatistics().used_heap_size - heapBefore;
       assert.isBelow(grown, 50 * branchNameLength);
     }).pipe(Effect.provide(layerTestFor(state)));
+  },
+);
+
+it.effect(
+  "P1-2 batched implementation Git status reports ancestry confidence, dirty state, unknown safely, and active conflicts",
+  () => {
+    const layerRealBroadcaster = VcsStatusBroadcaster.layer.pipe(
+      Layer.provide(layerBackgroundPolicy(() => false)),
+      Layer.provide(
+        Layer.succeed(
+          VcsAutomaticFetchInterval.VcsAutomaticFetchInterval,
+          Effect.succeed(Duration.zero),
+        ),
+      ),
+      Layer.provideMerge(
+        GitWorkflowService.layerGitOnly.pipe(
+          Layer.provide(VcsDriverRegistry.layer),
+          Layer.provideMerge(GitVcsDriver.layer),
+          Layer.provideMerge(VcsProcess.layer),
+          Layer.provideMerge(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-p12-batch-status-" }).pipe(
+              Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            ),
+          ),
+        ),
+      ),
+      Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    );
+
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const workflow = yield* GitWorkflowService.GitWorkflowService;
+      const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-p12-impl-status-" });
+      const repoDir = path.join(baseDir, "repo");
+      const foreignDir = path.join(baseDir, "foreign");
+      const wtAheadDir = path.join(baseDir, "wt-ahead");
+      const wtMergedDir = path.join(baseDir, "wt-merged");
+      const wtConflictDir = path.join(baseDir, "wt-conflict");
+      yield* fs.makeDirectory(repoDir, { recursive: true });
+      yield* fs.makeDirectory(foreignDir, { recursive: true });
+
+      const runGit = (cwd: string, args: ReadonlyArray<string>) =>
+        driver
+          .execute({ operation: "test.p12.status.git", cwd, args })
+          .pipe(Effect.map((res) => res.stdout.trim()));
+
+      yield* runGit(repoDir, ["init", "-b", "main"]);
+      yield* runGit(repoDir, ["config", "user.email", "test@example.com"]);
+      yield* runGit(repoDir, ["config", "user.name", "Test User"]);
+      yield* fs.writeFileString(path.join(repoDir, "shared.txt"), "base\n");
+      yield* runGit(repoDir, ["add", "."]);
+      yield* runGit(repoDir, ["commit", "-m", "initial"]);
+
+      yield* runGit(foreignDir, ["init", "-b", "main"]);
+      yield* fs.writeFileString(path.join(foreignDir, "x.txt"), "foreign\n");
+      yield* runGit(foreignDir, ["add", "."]);
+      yield* runGit(foreignDir, ["commit", "-m", "foreign"]);
+
+      // Ahead + dirty worktree (2 commits ahead of main).
+      yield* runGit(repoDir, ["worktree", "add", "-b", "feature/ahead", wtAheadDir, "main"]);
+      yield* fs.writeFileString(path.join(wtAheadDir, "a.txt"), "1\n");
+      yield* runGit(wtAheadDir, ["add", "."]);
+      yield* runGit(wtAheadDir, ["commit", "-m", "commit 1"]);
+      yield* fs.writeFileString(path.join(wtAheadDir, "b.txt"), "2\n");
+      yield* runGit(wtAheadDir, ["add", "."]);
+      yield* runGit(wtAheadDir, ["commit", "-m", "commit 2"]);
+      yield* fs.writeFileString(path.join(wtAheadDir, "dirty.txt"), "wip\n");
+      const aheadOid = yield* runGit(wtAheadDir, ["rev-parse", "HEAD"]);
+
+      // Merged worktree (fast-forwarded into main).
+      yield* runGit(repoDir, ["worktree", "add", "-b", "feature/merged", wtMergedDir, "main"]);
+      yield* fs.writeFileString(path.join(wtMergedDir, "merged.txt"), "done\n");
+      yield* runGit(wtMergedDir, ["add", "."]);
+      yield* runGit(wtMergedDir, ["commit", "-m", "merged work"]);
+      const mergedOid = yield* runGit(wtMergedDir, ["rev-parse", "HEAD"]);
+      yield* runGit(repoDir, ["merge", "--ff-only", "feature/merged"]);
+      const mainOid = yield* runGit(repoDir, ["rev-parse", "HEAD"]);
+
+      const batch = yield* broadcaster.getImplementationStatuses({
+        items: [
+          {
+            id: "row-ahead",
+            projectCwd: repoDir,
+            worktreePath: wtAheadDir,
+            branch: "feature/ahead",
+          },
+          {
+            id: "row-merged",
+            projectCwd: repoDir,
+            worktreePath: wtMergedDir,
+            branch: "feature/merged",
+          },
+          {
+            id: "row-missing",
+            projectCwd: repoDir,
+            worktreePath: path.join(baseDir, "does-not-exist"),
+            branch: "deleted-branch",
+          },
+          {
+            id: "row-foreign",
+            projectCwd: repoDir,
+            worktreePath: foreignDir,
+            branch: "feature/merged",
+          },
+        ],
+      });
+
+      const byId = new Map(batch.items.map((item) => [item.id, item] as const));
+      const ahead = byId.get("row-ahead")!;
+      assert.equal(ahead.worktreePresent, true);
+      assert.equal(ahead.branch, "feature/ahead");
+      assert.equal(ahead.sourceOid, aheadOid);
+      assert.equal(ahead.dirty, true);
+      assert.equal(ahead.mergeState, "not_in_target_history");
+      assert.equal(ahead.confidence, "ancestry_only");
+      assert.equal(ahead.aheadCount, 2);
+      assert.equal(ahead.behindCount, 1);
+      assert.deepEqual(ahead.compareTarget, {
+        refName: "main",
+        oid: mainOid,
+        source: "default_branch",
+      });
+
+      const merged = byId.get("row-merged")!;
+      assert.equal(merged.worktreePresent, true);
+      assert.equal(merged.dirty, false);
+      assert.equal(merged.sourceOid, mergedOid);
+      assert.equal(merged.mergeState, "included_in_target");
+      assert.equal(merged.confidence, "verified_ancestry");
+      assert.equal(merged.aheadCount, 0);
+
+      const missing = byId.get("row-missing")!;
+      assert.equal(missing.worktreePresent, false);
+      assert.equal(missing.mergeState, "unknown");
+      assert.equal(missing.confidence, "unknown");
+      assert.isNull(missing.aheadCount);
+
+      const foreign = byId.get("row-foreign")!;
+      assert.equal(foreign.worktreePresent, false);
+      assert.equal(foreign.mergeState, "unknown");
+      assert.equal(foreign.confidence, "unknown");
+      assert.isNull(foreign.sourceOid);
+
+      // Active T3-owned merge conflict surfaces mergeInProgress + activeMergeOperationId.
+      yield* runGit(repoDir, ["worktree", "add", "-b", "feature/conflict", wtConflictDir, "main"]);
+      yield* fs.writeFileString(path.join(wtConflictDir, "shared.txt"), "feature\n");
+      yield* runGit(wtConflictDir, ["add", "."]);
+      yield* runGit(wtConflictDir, ["commit", "-m", "feature conflict"]);
+      const conflictSourceOid = yield* runGit(wtConflictDir, ["rev-parse", "HEAD"]);
+      yield* fs.writeFileString(path.join(repoDir, "shared.txt"), "main\n");
+      yield* runGit(repoDir, ["add", "."]);
+      yield* runGit(repoDir, ["commit", "-m", "main conflict"]);
+      const conflictTargetOid = yield* runGit(repoDir, ["rev-parse", "HEAD"]);
+
+      const conflictRes = yield* workflow.mergeBranch({
+        cwd: repoDir,
+        sourceWorktreePath: wtConflictDir,
+        sourceRef: "feature/conflict",
+        targetRef: "main",
+        expectedSourceOid: conflictSourceOid,
+        expectedTargetOid: conflictTargetOid,
+        operationId: "op-status-conflict",
+      });
+      assert.equal(conflictRes._tag, "conflict");
+
+      // P1-A / NEW-P1-1: Another branch pointing at the EXACT same commit MUST NOT inherit
+      // feature/conflict's activeMergeOperationId.
+      yield* runGit(repoDir, ["branch", "feature/alias-same-oid", conflictSourceOid]);
+      const conflictStatus = yield* broadcaster.getImplementationStatuses({
+        items: [
+          {
+            id: "row-conflict",
+            projectCwd: repoDir,
+            worktreePath: wtConflictDir,
+            branch: "feature/conflict",
+          },
+          {
+            id: "row-alias-same-oid",
+            projectCwd: repoDir,
+            worktreePath: null,
+            branch: "feature/alias-same-oid",
+          },
+        ],
+      });
+      assert.equal(conflictStatus.items[0]?.mergeInProgress, true);
+      assert.equal(conflictStatus.items[0]?.activeMergeOperationId, "op-status-conflict");
+      assert.equal(conflictStatus.items[1]?.mergeInProgress, true);
+      assert.isNull(conflictStatus.items[1]?.activeMergeOperationId);
+
+      // Clean up the conflict and remove wtMergedDir to verify post-cleanup trust filtering:
+      // - missing post-cleanup worktree path falls back to verified local branch (`included_in_target`)
+      // - existing untrusted foreign dir is rejected as `unknown` (no branch fallback)
+      // - duplicate caller IDs map strictly by index so an untrusted second item cannot borrow item 0
+      yield* workflow.abortMerge({ cwd: repoDir, operationId: "op-status-conflict" });
+      yield* workflow.removeWorktree({ cwd: repoDir, path: wtMergedDir });
+      assert.equal(yield* fs.exists(wtMergedDir), false);
+
+      const isKnownWorkspace = (candidate: string) =>
+        Effect.zipWith(
+          fs.realPath(path.resolve(candidate)),
+          fs.realPath(repoDir),
+          (realCandidate, realRepo) => realCandidate === realRepo,
+        ).pipe(Effect.orElseSucceed(() => false));
+
+      const postCleanupStatus = yield* broadcaster.getImplementationStatuses(
+        {
+          items: [
+            {
+              id: "dup-id",
+              projectCwd: repoDir,
+              worktreePath: wtMergedDir,
+              branch: "feature/merged",
+            },
+            {
+              id: "dup-id",
+              projectCwd: repoDir,
+              worktreePath: foreignDir,
+              branch: "feature/merged",
+            },
+          ],
+        },
+        { isKnownWorkspace },
+      );
+      assert.equal(postCleanupStatus.items.length, 2);
+      const cleanedUpRow = postCleanupStatus.items[0]!;
+      assert.equal(cleanedUpRow.worktreePresent, false);
+      assert.equal(cleanedUpRow.branch, "feature/merged");
+      assert.equal(cleanedUpRow.sourceOid, mergedOid);
+      assert.equal(cleanedUpRow.mergeState, "included_in_target");
+      assert.equal(cleanedUpRow.confidence, "verified_ancestry");
+      assert.equal(cleanedUpRow.aheadCount, 0);
+
+      const untrustedForeignRow = postCleanupStatus.items[1]!;
+      assert.equal(untrustedForeignRow.worktreePresent, false);
+      assert.isNull(untrustedForeignRow.branch);
+      assert.isNull(untrustedForeignRow.sourceOid);
+      assert.equal(untrustedForeignRow.mergeState, "unknown");
+      assert.equal(untrustedForeignRow.confidence, "unknown");
+
+      // P2-3: Recreating a plain empty directory inside the repo at a removed worktree path
+      // MUST NOT inherit the parent repo's `main` checkout; it must report unknown!
+      const nestedRemovedWt = path.join(repoDir, ".worktrees", "wt-removed-nested");
+      yield* fs.makeDirectory(nestedRemovedWt, { recursive: true });
+      const plainNestedDirStatus = yield* broadcaster.getImplementationStatuses({
+        items: [
+          {
+            id: "nested-plain-dir",
+            projectCwd: repoDir,
+            worktreePath: nestedRemovedWt,
+            branch: "feature/merged",
+          },
+        ],
+      });
+      const nestedRow = plainNestedDirStatus.items[0]!;
+      assert.equal(nestedRow.worktreePresent, false);
+      assert.isNull(nestedRow.branch);
+      assert.isNull(nestedRow.sourceOid);
+      assert.equal(nestedRow.mergeState, "unknown");
+      assert.equal(nestedRow.confidence, "unknown");
+
+      // P1-5 & P1-B: Trusting only a subdirectory inside repoDir (not canonical repoDir root)
+      // MUST reject status reads AND perform ZERO deletion/writes on stale t3-merge-operation.json.
+      const gitDir = yield* runGit(repoDir, ["rev-parse", "--path-format=absolute", "--git-dir"]);
+      const staleMetadataPath = path.join(gitDir, "t3-merge-operation.json");
+      yield* fs.writeFileString(staleMetadataPath, '{"version":2,"operationId":"stale-marker"}');
+
+      const subdirOnly = path.join(repoDir, "only-trusted-subdir");
+      yield* fs.makeDirectory(subdirOnly, { recursive: true });
+      const realSubdirOnly = yield* fs.realPath(subdirOnly);
+      const isOnlySubdirTrusted = (candidate: string) =>
+        fs.realPath(path.resolve(candidate)).pipe(
+          Effect.map((resolved) => resolved === realSubdirOnly),
+          Effect.orElseSucceed(() => false),
+        );
+      const untrustedParentStatus = yield* broadcaster.getImplementationStatuses(
+        {
+          items: [
+            {
+              id: "subdir-only",
+              projectCwd: subdirOnly,
+              worktreePath: null,
+              branch: "feature/merged",
+            },
+          ],
+        },
+        { isKnownWorkspace: isOnlySubdirTrusted },
+      );
+      const subdirRow = untrustedParentStatus.items[0]!;
+      assert.equal(subdirRow.worktreePresent, false);
+      assert.equal(subdirRow.mergeState, "unknown");
+      assert.equal(subdirRow.confidence, "unknown");
+      assert.equal(yield* fs.exists(staleMetadataPath), true);
+
+      // Even a trusted read-only status query MUST NEVER delete t3-merge-operation.json!
+      yield* broadcaster.getImplementationStatuses({
+        items: [
+          {
+            id: "trusted-readonly-check",
+            projectCwd: repoDir,
+            worktreePath: null,
+            branch: "feature/merged",
+          },
+        ],
+      });
+      assert.equal(yield* fs.exists(staleMetadataPath), true);
+      yield* fs.remove(staleMetadataPath);
+
+      // P1-F: Detached HEAD worktree with an unreferenced commit reports headDetachedUnreferenced: true.
+      const wtDetachedOrphanDir = path.join(baseDir, "wt-detached-orphan");
+      yield* runGit(repoDir, ["worktree", "add", "--detach", wtDetachedOrphanDir, "main"]);
+      yield* fs.writeFileString(path.join(wtDetachedOrphanDir, "orphan.txt"), "orphan\n");
+      yield* runGit(wtDetachedOrphanDir, ["add", "."]);
+      yield* runGit(wtDetachedOrphanDir, [
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "user.name=Test User",
+        "commit",
+        "-m",
+        "orphan detached commit",
+      ]);
+      const orphanStatus = yield* broadcaster.getImplementationStatuses({
+        items: [
+          {
+            id: "detached-orphan",
+            projectCwd: repoDir,
+            worktreePath: wtDetachedOrphanDir,
+          },
+        ],
+      });
+      assert.equal(orphanStatus.items[0]?.worktreePresent, true);
+      assert.isNull(orphanStatus.items[0]?.branch);
+      assert.equal(orphanStatus.items[0]?.headDetachedUnreferenced, true);
+
+      // R4-P2-6: Unreadable repo snapshot returns targetCheckoutPath: null / confidence: unknown,
+      // and when targetMergeInProgress is true with activeMergeOperation: null, broadcaster preserves
+      // mergeInProgress: true and activeMergeOperationId: null (never clears an active conflict!).
+      const unreadableRepoRow = (yield* broadcaster.getImplementationStatuses({
+        items: [
+          {
+            id: "non-existent-repo-probe",
+            projectCwd: path.join(baseDir, "does-not-exist-repo"),
+            worktreePath: null,
+            branch: "feature/conflict",
+          },
+        ],
+      })).items[0]!;
+      assert.equal(unreadableRepoRow.confidence, "unknown");
+      assert.isNull(unreadableRepoRow.targetCheckoutPath);
+    }).pipe(Effect.scoped, Effect.provide(layerRealBroadcaster));
+  },
+);
+
+it.effect(
+  "P1-2 batched implementation status deduplicates within a batch, caches by repo+OIDs+targetRef, and invalidates on ref refresh",
+  () => {
+    let repoSnapshotCalls = 0;
+    let worktreeCalls = 0;
+    let ancestryCalls = 0;
+    let targetOid = "b".repeat(40);
+    const sourceOid = "a".repeat(40);
+
+    const mockWorkflow = makeTestWorkflowService({
+      inspectImplementationRepoSnapshot: () =>
+        Effect.sync(() => {
+          repoSnapshotCalls += 1;
+          return {
+            isRepo: true,
+            commonGitDir: "/repo/.git",
+            realTopLevel: "/repo",
+            targetBranch: "main",
+            targetBranchOid: targetOid,
+            targetDirty: false,
+            targetMergeInProgress: false,
+            activeMergeOperation: null,
+            defaultBranch: "main",
+            localBranches: new Map([
+              ["main", targetOid],
+              ["feature/a", sourceOid],
+            ]),
+            worktrees: new Map(),
+          };
+        }),
+      inspectImplementationWorktree: () =>
+        Effect.sync(() => {
+          worktreeCalls += 1;
+          return {
+            present: true,
+            sameRepo: true,
+            branch: "feature/a",
+            headOid: sourceOid,
+            dirty: false,
+            mergeInProgress: false,
+          };
+        }),
+      checkImplementationAncestry: () =>
+        Effect.sync(() => {
+          ancestryCalls += 1;
+          return {
+            mergeState: "not_in_target_history" as const,
+            confidence: "ancestry_only" as const,
+            aheadCount: 1,
+            behindCount: 0,
+          };
+        }),
+    });
+
+    const layerSpy = VcsStatusBroadcaster.layer.pipe(
+      Layer.provideMerge(NodeServices.layer),
+      Layer.provide(layerBackgroundPolicy(() => false)),
+      Layer.provide(
+        Layer.succeed(
+          VcsAutomaticFetchInterval.VcsAutomaticFetchInterval,
+          Effect.succeed(Duration.zero),
+        ),
+      ),
+      Layer.provide(Layer.succeed(GitWorkflowService.GitWorkflowService, mockWorkflow)),
+    );
+
+    return Effect.gen(function* () {
+      const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+
+      // Two rows referencing the same repo + worktree deduplicate within one batch.
+      yield* broadcaster.getImplementationStatuses({
+        items: [
+          { id: "row-1", projectCwd: "/repo", worktreePath: "/repo-wt", branch: "feature/a" },
+          { id: "row-2", projectCwd: "/repo", worktreePath: "/repo-wt", branch: "feature/a" },
+        ],
+      });
+      assert.equal(repoSnapshotCalls, 1);
+      assert.equal(worktreeCalls, 1);
+      assert.equal(ancestryCalls, 1);
+
+      // Second query with identical (commonGitDir, sourceOid, targetRef, targetOid) hits ancestry cache.
+      yield* broadcaster.getImplementationStatuses({
+        items: [
+          { id: "row-1", projectCwd: "/repo", worktreePath: "/repo-wt", branch: "feature/a" },
+        ],
+      });
+      assert.equal(ancestryCalls, 1);
+
+      // Explicit invalidation clears ancestry cache and re-queries.
+      yield* broadcaster.invalidateImplementationStatuses("/repo");
+      yield* broadcaster.getImplementationStatuses({
+        items: [
+          { id: "row-1", projectCwd: "/repo", worktreePath: "/repo-wt", branch: "feature/a" },
+        ],
+      });
+      assert.equal(ancestryCalls, 2);
+
+      // Target OID moving misses cache even without explicit invalidation.
+      targetOid = "c".repeat(40);
+      yield* broadcaster.getImplementationStatuses({
+        items: [
+          { id: "row-1", projectCwd: "/repo", worktreePath: "/repo-wt", branch: "feature/a" },
+        ],
+      });
+      assert.equal(ancestryCalls, 3);
+    }).pipe(Effect.provide(layerSpy));
   },
 );

@@ -1,5 +1,7 @@
 import {
   canUseDiscussionSwarmToggle,
+  formatDiscussionAutopilotResumeUnrecoverableReason,
+  resolveAutopilotDeliveryCompareBase,
   resolveDiscussionAutopilotContinueTargets,
   resolveDiscussionAutopilotWithSeq,
   resolveDiscussionLinkableImplementations,
@@ -8,6 +10,7 @@ import {
   type DiscussionImplementationThreadShell,
 } from "@t3tools/client-runtime/discussion";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { resolveDiscussionAccountDisplay } from "@t3tools/client-runtime/state/provider-instance-display";
 import {
   DISCUSSION_AUTOPILOT_MAX_PAUSE_RULE_CHARS,
   DISCUSSION_STAGE_REVIEW_DEFAULT_FOLLOW_UPS,
@@ -15,6 +18,7 @@ import {
   clampManagedRuntimeMode,
   type DiscussionAutopilotImplementerConfig,
   type DiscussionAutopilotRecord,
+  type DiscussionAutopilotResumePreflightResult,
   type DiscussionInput,
   type DiscussionStageReviewFollowUps,
   type EnvironmentId,
@@ -36,14 +40,17 @@ import {
   PlayIcon,
   UsersIcon,
 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { cn, randomUUID } from "../../lib/utils";
 import type { AppModelOption } from "../../modelSelection";
 import { isProviderInstancePickerReady, type ProviderInstanceEntry } from "../../providerInstances";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { readThreadShell } from "../../state/entities";
 import { useEnvironment } from "../../state/environments";
 import { useManagedPolicy } from "../../state/managedPolicy";
+import { useEnvironmentQuery } from "../../state/query";
+import { serverEnvironment } from "../../state/server";
 import {
   runtimeModeLimitsTarget,
   useProviderRuntimeModeLimits,
@@ -67,10 +74,15 @@ import { Textarea } from "../ui/textarea";
 import { ComposerEffortColumn, ComposerModelTraitsFooter } from "./ComposerModelEffort";
 import { getComposerPromptInjectionState, getComposerProviderState } from "./composerProviderState";
 import {
+  preflightDiscussionAutopilotResume,
   resumeDiscussionAutopilot,
   startDiscussionAutopilot,
+  stopDiscussionAutopilot,
   updateDiscussionAutopilotRule,
 } from "./discussionLoopState";
+import { formatDiscussionAutopilotBindingChanges } from "./DiscussionAutopilotStatusBar";
+import { DiscussionStartBranchSelector } from "./DiscussionStartBranchSelector";
+import { DiscussionStartPointPreview } from "./DiscussionStartPointPreview";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { ProviderModelPicker } from "./ProviderModelPicker";
 import {
@@ -89,6 +101,7 @@ export interface DiscussionAutopilotDraftConfig {
 
 export interface DiscussionAutopilotDialogProps {
   readonly environmentId: EnvironmentId;
+  readonly projectId?: string | null | undefined;
   readonly gitCwd: string | null;
   readonly runId: string | null;
   readonly discussionInput: DiscussionInput | null;
@@ -103,6 +116,8 @@ export interface DiscussionAutopilotDialogProps {
   readonly pickerOptions: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>;
   readonly autopilotRecord: DiscussionAutopilotRecord | null;
   readonly autopilotSeq?: number | null | undefined;
+  readonly resumePreflight?: DiscussionAutopilotResumePreflightResult | null | undefined;
+  readonly forceStartNew?: boolean | undefined;
   readonly draftConfig?: DiscussionAutopilotDraftConfig | null | undefined;
   readonly initialRuntimeMode: RuntimeMode;
   readonly onOpenProviderSetup?: ((instanceId: ProviderInstanceId) => void) | undefined;
@@ -140,10 +155,22 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
     props.autopilotSeq ?? resolveDiscussionAutopilotWithSeq(props.steps)?.seq ?? null;
   const isEditingLiveRule =
     !isDraftMode &&
+    props.forceStartNew !== true &&
     existing !== null &&
     (existing.status === "running" ||
       existing.status === "waiting_on_user" ||
       existing.status === "paused");
+  const mustStopExistingBeforeStart =
+    !isDraftMode &&
+    !isEditingLiveRule &&
+    existing !== null &&
+    (existing.status === "running" ||
+      existing.status === "waiting_on_user" ||
+      existing.status === "paused");
+  const [replaceAutopilotId] = useState<string | null>(() =>
+    mustStopExistingBeforeStart && existing ? existing.autopilotId : null,
+  );
+  const stoppedReplaceAutopilotIdRef = useRef<string | null>(null);
 
   const supportsDiscussionAutopilotContinue =
     environment?.serverConfig?.environment.capabilities.discussionAutopilotContinue === true;
@@ -154,17 +181,32 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
         ? EMPTY_IMPLEMENTATION_THREADS
         : (props.threadsById ?? EMPTY_IMPLEMENTATION_THREADS),
   });
+  const isCleanedUpWorktreeCandidate = (
+    item: (typeof resolvedImplementations.continueCandidates)[number],
+  ): boolean =>
+    item.thread?.worktreePath === null &&
+    (item.link.workspace === "worktree" ||
+      (item.link.workspace === undefined && Boolean(item.thread.branch?.trim())));
+  const eligibleContinueCandidates = resolvedImplementations.continueCandidates.filter(
+    (item) => item.canContinue && !isCleanedUpWorktreeCandidate(item),
+  );
+  const eligibleDefaultContinueTarget =
+    resolvedImplementations.defaultContinueTarget !== null &&
+    resolvedImplementations.defaultContinueTarget.canContinue &&
+    !isCleanedUpWorktreeCandidate(resolvedImplementations.defaultContinueTarget)
+      ? resolvedImplementations.defaultContinueTarget
+      : null;
   const continueTargetResolution = resolveDiscussionAutopilotContinueTargets({
     supportsContinue: supportsDiscussionAutopilotContinue,
     isDraftMode,
     isEditingLiveRule,
-    continueCandidates: resolvedImplementations.continueCandidates,
-    defaultContinueTarget: resolvedImplementations.defaultContinueTarget,
+    continueCandidates: eligibleContinueCandidates,
+    defaultContinueTarget: eligibleDefaultContinueTarget,
     preferredThreadIds: [seedImplementer?.continueThreadId, existing?.activeThreadId],
   });
   const { continueCandidates, initialTargetMode, initialContinueThreadId } =
     continueTargetResolution;
-  const { defaultContinueTarget } = resolvedImplementations;
+  const defaultContinueTarget = eligibleDefaultContinueTarget;
   const [targetMode, setTargetMode] = useState<DiscussionImplementationMode>(initialTargetMode);
   const [selectedContinueThreadId, setSelectedContinueThreadId] = useState<ThreadId | null>(
     initialContinueThreadId,
@@ -213,6 +255,9 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
   const [otherModelPickerOpen, setOtherModelPickerOpen] = useState(false);
   const [workspace, setWorkspace] = useState<"worktree" | "root">(
     seedImplementer?.workspace ?? "worktree",
+  );
+  const [selectedBaseRef, setSelectedBaseRef] = useState<string | null>(
+    seedImplementer?.baseRef ?? null,
   );
   const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>(
     seedImplementer?.runtimeMode ?? props.initialRuntimeMode,
@@ -298,6 +343,43 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
   const effectiveUseSwarm = showSwarmToggle && useSwarm;
   const supportsDiscussionMemberFork =
     environment?.serverConfig?.environment.capabilities.discussionMemberFork === true;
+  const startPointProjectId = props.projectId ?? props.discussionInput?.project ?? null;
+  const trimmedSelectedBaseRef = selectedBaseRef?.trim() || null;
+  const needsStartPointVerification =
+    !isEditingLiveRule &&
+    effectiveTargetMode === "new" &&
+    workspace === "worktree" &&
+    startPointProjectId !== null;
+  const startPointQuery = useEnvironmentQuery(
+    needsStartPointVerification
+      ? serverEnvironment.discussionImplementationStartPoint({
+          environmentId: props.environmentId,
+          input: {
+            project: startPointProjectId,
+            ...(props.runId ? { runId: props.runId } : {}),
+            ...(trimmedSelectedBaseRef ? { baseRef: trimmedSelectedBaseRef } : {}),
+          },
+        })
+      : null,
+  );
+  const startPointMatchesSelection =
+    startPointQuery.error === null &&
+    startPointQuery.data !== null &&
+    startPointQuery.data.source !== "unavailable" &&
+    startPointQuery.data.commitOid !== null &&
+    (trimmedSelectedBaseRef !== null
+      ? startPointQuery.data.source === "selected_ref"
+      : startPointQuery.data.source === "workspace_head" ||
+        startPointQuery.data.source === "discussion_base");
+  const startPointPending =
+    needsStartPointVerification &&
+    startPointQuery.error === null &&
+    (startPointQuery.isPending || startPointQuery.data === null);
+  const startPointUnavailable =
+    needsStartPointVerification &&
+    !startPointPending &&
+    (startPointQuery.error !== null || !startPointMatchesSelection);
+  const startPointBlocksSubmit = startPointPending || startPointUnavailable;
 
   const memberMemoryEligibility =
     supportsDiscussionMemberFork && props.discussionInput
@@ -393,34 +475,130 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
     }
   };
 
+  const [livePreflightOverride, setLivePreflightOverride] = useState<{
+    readonly forProp: DiscussionAutopilotResumePreflightResult | null | undefined;
+    readonly result: DiscussionAutopilotResumePreflightResult;
+  } | null>(null);
+  const effectiveResumePreflight =
+    livePreflightOverride !== null && livePreflightOverride.forProp === props.resumePreflight
+      ? livePreflightOverride.result
+      : (props.resumePreflight ?? null);
+  const matchedResumePreflight =
+    existing !== null &&
+    effectiveResumePreflight !== null &&
+    (effectiveResumePreflight.autopilotId === undefined ||
+      effectiveResumePreflight.autopilotId === existing.autopilotId)
+      ? effectiveResumePreflight
+      : null;
+  const dialogBindingChanges = formatDiscussionAutopilotBindingChanges({
+    preflight: matchedResumePreflight,
+    providers: props.providers,
+    options: props.options,
+    resolve: m,
+  });
+  const dialogResumeUnrecoverableReason =
+    matchedResumePreflight?._tag === "unrecoverable"
+      ? formatDiscussionAutopilotResumeUnrecoverableReason(
+          matchedResumePreflight.reasonCode,
+          matchedResumePreflight.reason,
+          m,
+        )
+      : null;
+
   const handleUpdateRule = async (andResume: boolean) => {
     if (submitting || props.runId === null) return;
     setSubmitting(true);
     setError(null);
     const trimmed = pauseRule.trim();
-    const resumeIdempotencyKey = andResume ? (pendingIdempotencyKey ?? randomUUID()) : undefined;
-    if (andResume && resumeIdempotencyKey !== undefined && pendingIdempotencyKey === null) {
+    if (!andResume) {
+      const outcome = await updateDiscussionAutopilotRule({
+        environmentId: props.environmentId,
+        runId: props.runId,
+        pauseRule: trimmed ? trimmed : null,
+        onUpdated: props.onUpdated,
+      });
+      setSubmitting(false);
+      if (!outcome.ok) {
+        if (!outcome.cancelled && outcome.error) setError(outcome.error);
+        return;
+      }
+      setPendingIdempotencyKey(null);
+      props.onClose();
+      return;
+    }
+
+    let confirmedBinding =
+      matchedResumePreflight?._tag === "reauthorize"
+        ? matchedResumePreflight.currentBinding
+        : undefined;
+    let targetPausedSeq =
+      matchedResumePreflight?._tag === "reauthorize" || matchedResumePreflight?._tag === "ready"
+        ? matchedResumePreflight.pausedSeq
+        : (resolvedAutopilotSeq ?? undefined);
+    if (confirmedBinding === undefined) {
+      const check = await preflightDiscussionAutopilotResume({
+        environmentId: props.environmentId,
+        runId: props.runId,
+      });
+      if (check.ok) {
+        setLivePreflightOverride({ forProp: props.resumePreflight, result: check.preflight });
+        appAtomRegistry.refresh(
+          serverEnvironment.discussionAutopilotResumePreflight({
+            environmentId: props.environmentId,
+            input: { runId: props.runId },
+          }),
+        );
+        if (check.preflight._tag === "unrecoverable") {
+          setSubmitting(false);
+          setError(
+            formatDiscussionAutopilotResumeUnrecoverableReason(
+              check.preflight.reasonCode,
+              check.preflight.reason,
+              m,
+            ),
+          );
+          return;
+        }
+        if (check.preflight._tag === "reauthorize") {
+          setSubmitting(false);
+          return;
+        }
+        targetPausedSeq = check.preflight.pausedSeq;
+        confirmedBinding = check.preflight.binding;
+      }
+    }
+
+    const resumeIdempotencyKey = pendingIdempotencyKey ?? randomUUID();
+    if (pendingIdempotencyKey === null) {
       setPendingIdempotencyKey(resumeIdempotencyKey);
     }
-    const outcome = andResume
-      ? await resumeDiscussionAutopilot({
-          environmentId: props.environmentId,
-          runId: props.runId,
-          idempotencyKey: resumeIdempotencyKey,
-          pauseRule: trimmed ? trimmed : null,
-          expectedAutopilotId: existing?.autopilotId,
-          expectedPausedSeq: resolvedAutopilotSeq ?? undefined,
-          onUpdated: props.onUpdated,
-          reportToast: false,
-        })
-      : await updateDiscussionAutopilotRule({
-          environmentId: props.environmentId,
-          runId: props.runId,
-          pauseRule: trimmed ? trimmed : null,
-          onUpdated: props.onUpdated,
-        });
+    const outcome = await resumeDiscussionAutopilot({
+      environmentId: props.environmentId,
+      runId: props.runId,
+      idempotencyKey: resumeIdempotencyKey,
+      pauseRule: trimmed ? trimmed : null,
+      expectedAutopilotId: existing?.autopilotId,
+      expectedPausedSeq: targetPausedSeq,
+      ...(confirmedBinding === undefined ? {} : { confirmedBinding }),
+      onUpdated: props.onUpdated,
+      reportToast: false,
+    });
     setSubmitting(false);
     if (!outcome.ok) {
+      const refreshed = await preflightDiscussionAutopilotResume({
+        environmentId: props.environmentId,
+        runId: props.runId,
+      });
+      if (refreshed.ok) {
+        setLivePreflightOverride({ forProp: props.resumePreflight, result: refreshed.preflight });
+        appAtomRegistry.refresh(
+          serverEnvironment.discussionAutopilotResumePreflight({
+            environmentId: props.environmentId,
+            input: { runId: props.runId },
+          }),
+        );
+        invalidateIdempotencyKey();
+      }
       if (!outcome.cancelled && outcome.error) setError(outcome.error);
       return;
     }
@@ -430,6 +608,27 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
 
   const handleStart = async () => {
     if (submitting) return;
+    const stopReplacedAutopilotIfNeeded = async (): Promise<boolean> => {
+      if (
+        replaceAutopilotId === null ||
+        stoppedReplaceAutopilotIdRef.current === replaceAutopilotId ||
+        existing?.autopilotId !== replaceAutopilotId ||
+        (existing.status !== "running" &&
+          existing.status !== "waiting_on_user" &&
+          existing.status !== "paused")
+      ) {
+        return true;
+      }
+      const stopped = await stopDiscussionAutopilot({
+        environmentId: props.environmentId,
+        runId: props.runId!,
+        reason: "Replaced with a new Autopilot run.",
+      });
+      if (stopped) {
+        stoppedReplaceAutopilotIdRef.current = replaceAutopilotId;
+      }
+      return stopped;
+    };
     if (supportsDiscussionAutopilotContinue && !isDraftMode && effectiveTargetMode === "continue") {
       if (!selectedContinueCandidate || !selectedContinueShell) {
         setError(gt`Choose an active thread`);
@@ -467,6 +666,10 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
       setPendingIdempotencyKey(idempotencyKey);
       setSubmitting(true);
       setError(null);
+      if (!(await stopReplacedAutopilotIfNeeded())) {
+        setSubmitting(false);
+        return;
+      }
       const outcome = await startDiscussionAutopilot({
         environmentId: props.environmentId,
         runId: props.runId!,
@@ -501,6 +704,14 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
       setError(activeRuntimeDenial);
       return;
     }
+    if (startPointBlocksSubmit) {
+      setError(
+        startPointPending
+          ? gt`Checking the Git start point. Wait a moment and try again.`
+          : gt`Could not verify the Git start point. Refresh the preview or switch to Current workspace.`,
+      );
+      return;
+    }
     const providerState = getComposerProviderState({
       provider: activeProvider.driverKind,
       model: activeSelection.model,
@@ -513,6 +724,10 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
       activeSelection.model,
       providerState.modelOptionsForDispatch,
     );
+    const resolvedExpectedStartOid =
+      workspace === "worktree" && startPointMatchesSelection
+        ? (startPointQuery.data.commitOid ?? undefined)
+        : undefined;
     const implementer: DiscussionAutopilotImplementerConfig = {
       ...(selectedMemberIndex !== null ? { member: selectedMemberIndex } : {}),
       modelSelection: effectiveModelSelection,
@@ -521,6 +736,12 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
       inheritMemberMemory: effectiveInheritMemberMemory,
       followUps,
       ...(effectiveUseSwarm ? { useSwarm: true } : {}),
+      ...(workspace === "worktree" && trimmedSelectedBaseRef !== null
+        ? { baseRef: trimmedSelectedBaseRef }
+        : {}),
+      ...(workspace === "worktree" && resolvedExpectedStartOid !== undefined
+        ? { expectedStartOid: resolvedExpectedStartOid }
+        : {}),
     };
     if (isDraftMode) {
       const trimmedPauseRule = pauseRule.trim();
@@ -535,6 +756,10 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
     setPendingIdempotencyKey(idempotencyKey);
     setSubmitting(true);
     setError(null);
+    if (!(await stopReplacedAutopilotIfNeeded())) {
+      setSubmitting(false);
+      return;
+    }
     const outcome = await startDiscussionAutopilot({
       environmentId: props.environmentId,
       runId: props.runId!,
@@ -569,12 +794,30 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
     return null;
   })();
 
+  const existingImplementerAccount = (() => {
+    if (!existing) return null;
+    const member =
+      existing.implementer.member !== undefined
+        ? props.members[existing.implementer.member]
+        : undefined;
+    const instanceId = existing.implementer.modelSelection?.instanceId ?? member?.instanceId;
+    if (!instanceId) return null;
+    return resolveDiscussionAccountDisplay({
+      instanceId,
+      providers: props.providers,
+      protocolName: member?.name,
+      peerInstanceIds: props.members.map((item) => item.instanceId),
+    });
+  })();
+
   const existingThreadBranch = existing?.activeThreadId
     ? (props.threadsById?.get(existing.activeThreadId)?.branch ??
       readThreadShell(scopeThreadRef(props.environmentId, existing.activeThreadId))?.branch ??
       null)
     : null;
-  const canStartNew = activeSelection !== null && activeRuntimeDenial === undefined;
+  const existingDeliveryCompare = resolveAutopilotDeliveryCompareBase(existing);
+  const canStartNew =
+    activeSelection !== null && activeRuntimeDenial === undefined && !startPointBlocksSubmit;
   const canStartContinue =
     selectedContinueCandidate !== null &&
     selectedContinueShell !== undefined &&
@@ -619,6 +862,11 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
                     {existingImplementerLabel}
                   </Badge>
                 ) : null}
+                {existingImplementerAccount?.tag ? (
+                  <Badge size="sm" variant="outline">
+                    {existingImplementerAccount.tag}
+                  </Badge>
+                ) : null}
                 <Badge size="sm" variant="secondary">
                   {existingThreadBranch ? (
                     existingThreadBranch
@@ -631,6 +879,15 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
                 <Badge size="sm" variant="secondary">
                   {resolveRuntimeModeOption(existing.implementer.runtimeMode, m).label}
                 </Badge>
+                {existingDeliveryCompare.differsFromStart &&
+                (existingDeliveryCompare.refName || existingDeliveryCompare.oid) ? (
+                  <Badge size="sm" variant="outline">
+                    {gt`Compare: ${{
+                      target:
+                        existingDeliveryCompare.refName ?? existingDeliveryCompare.oid!.slice(0, 7),
+                    }}`}
+                  </Badge>
+                ) : null}
               </div>
             ) : (
               <>
@@ -764,15 +1021,37 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
                     selectedContinueShell ? (
                       <>
                         <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border/60 bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
-                          {continueProvider ? (
-                            <ProviderInstanceIcon
-                              {...continueProvider}
-                              className="size-3.5 shrink-0"
-                              iconClassName="size-3.5"
-                            />
-                          ) : (
-                            <BotIcon className="size-3.5 shrink-0 text-info" aria-hidden />
-                          )}
+                          {(() => {
+                            const continueAccount = resolveDiscussionAccountDisplay({
+                              instanceId: selectedContinueShell.modelSelection.instanceId,
+                              providers: props.providers,
+                            });
+                            return (
+                              <>
+                                {continueProvider ? (
+                                  <ProviderInstanceIcon
+                                    {...continueProvider}
+                                    size="compact"
+                                    showBadge={continueAccount.showIconBadge}
+                                    badgeText={continueAccount.iconBadgeText}
+                                    className="shrink-0"
+                                    iconClassName="size-3.5"
+                                  />
+                                ) : (
+                                  <BotIcon className="size-3.5 shrink-0 text-info" aria-hidden />
+                                )}
+                                {continueAccount.tag ? (
+                                  <Badge
+                                    size="sm"
+                                    variant="secondary"
+                                    title={continueAccount.fullLabel}
+                                  >
+                                    {continueAccount.tag}
+                                  </Badge>
+                                ) : null}
+                              </>
+                            );
+                          })()}
                           <Badge size="sm" variant="secondary">
                             {modelDisplayName(
                               selectedContinueShell.modelSelection,
@@ -845,6 +1124,12 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
                           const modelName = selection
                             ? modelDisplayName(selection, props.providers, props.options)
                             : member.model;
+                          const account = resolveDiscussionAccountDisplay({
+                            instanceId: member.instanceId,
+                            providers: props.providers,
+                            protocolName: member.name,
+                            peerInstanceIds: props.members.map((item) => item.instanceId),
+                          });
                           const isSelected = selectedMemberIndex === memberIndex;
                           const memberReady =
                             provider !== undefined && isProviderInstancePickerReady(provider);
@@ -855,19 +1140,33 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
                               variant={isSelected ? "secondary" : "outline"}
                               disabled={submitting || !memberReady}
                               aria-pressed={isSelected}
-                              title={`${member.name} · ${modelName}`}
+                              title={[
+                                member.name,
+                                account.tag ? account.fullLabel : null,
+                                modelName,
+                              ]
+                                .filter(Boolean)
+                                .join(" · ")}
                               onClick={() => handleSelectMember(memberIndex)}
                             >
                               {provider ? (
                                 <ProviderInstanceIcon
                                   {...provider}
-                                  className="size-3.5 shrink-0"
+                                  size="compact"
+                                  showBadge={account.showIconBadge}
+                                  badgeText={account.iconBadgeText}
+                                  className="shrink-0"
                                   iconClassName="size-3.5"
                                 />
                               ) : null}
                               <span className="max-w-36 truncate" dir="auto">
                                 {member.name}
                               </span>
+                              {account.tag ? (
+                                <span className="max-w-24 truncate text-3xs font-normal text-muted-foreground">
+                                  {account.tag}
+                                </span>
+                              ) : null}
                             </Button>
                           );
                         })}
@@ -994,6 +1293,29 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
                         </label>
                       ) : null}
                     </div>
+
+                    {workspace === "worktree" && startPointProjectId !== null ? (
+                      <div className="grid gap-2">
+                        <DiscussionStartBranchSelector
+                          environmentId={props.environmentId}
+                          gitCwd={props.gitCwd}
+                          value={selectedBaseRef}
+                          disabled={submitting}
+                          onValueChange={(next) => {
+                            setSelectedBaseRef(next);
+                            invalidateIdempotencyKey();
+                            if (error) setError(null);
+                          }}
+                        />
+                        <DiscussionStartPointPreview
+                          environmentId={props.environmentId}
+                          projectId={startPointProjectId}
+                          runId={props.runId}
+                          baseRef={selectedBaseRef}
+                          showDeliveryCompareTarget
+                        />
+                      </div>
+                    ) : null}
 
                     {workspace === "root" ? (
                       <p className="flex items-start gap-1.5 text-2xs leading-relaxed text-warning">
@@ -1173,6 +1495,45 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
               </p>
             </div>
 
+            {isEditingLiveRule &&
+            existing?.status === "paused" &&
+            dialogBindingChanges.length > 0 ? (
+              <div className="grid gap-1.5 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-xs">
+                <span className="font-medium text-warning-foreground">
+                  <T>Implementation thread settings changed:</T>
+                </span>
+                <ul className="m-0 flex list-none flex-col gap-1 p-0">
+                  {dialogBindingChanges.map((change) => (
+                    <li
+                      key={change.field}
+                      className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 text-2xs"
+                    >
+                      <span className="font-medium text-foreground/90">{change.label}:</span>
+                      <span className="text-muted-foreground line-through" dir="auto">
+                        {change.previous}
+                      </span>
+                      <span aria-hidden className="text-muted-foreground">
+                        →
+                      </span>
+                      <span className="font-medium text-foreground" dir="auto">
+                        {change.current}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+            {isEditingLiveRule &&
+            existing?.status === "paused" &&
+            dialogResumeUnrecoverableReason !== null ? (
+              <p
+                role="alert"
+                className="flex items-start gap-1.5 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning-foreground"
+              >
+                <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+                <span>{dialogResumeUnrecoverableReason}</span>
+              </p>
+            ) : null}
             {error ? (
               <p role="alert" className="text-xs text-destructive">
                 {error}
@@ -1194,9 +1555,15 @@ export function DiscussionAutopilotDialog(props: DiscussionAutopilotDialogProps)
                 >
                   <T>Update rule</T>
                 </Button>
-                <Button disabled={submitting} onClick={() => void handleUpdateRule(true)}>
-                  {submitting ? gt`Saving…` : gt`Save & resume`}
-                </Button>
+                {dialogResumeUnrecoverableReason === null ? (
+                  <Button disabled={submitting} onClick={() => void handleUpdateRule(true)}>
+                    {submitting
+                      ? gt`Saving…`
+                      : dialogBindingChanges.length > 0
+                        ? gt`Save, confirm & resume`
+                        : gt`Save & resume`}
+                  </Button>
+                ) : null}
               </>
             ) : (
               <Button disabled={submitting} onClick={() => void handleUpdateRule(false)}>

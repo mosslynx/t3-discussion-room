@@ -2125,6 +2125,61 @@ describe("P0-2 unified final-delivery acceptance and goal completion", () => {
         },
       ),
     ).toMatchObject({ _tag: "pause", pauseTriggered: false });
+
+    // P1-1: When Autopilot starts on a feature branch (initialBaseRef !== deliveryCompareBase),
+    // final delivery acceptance MUST verify against deliveryCompareBase rather than initialBaseRef.
+    const deliverySha = "c".repeat(40);
+    const splitAutopilot = {
+      ...validAutopilot,
+      initialBaseRef: baseSha,
+      deliveryCompareBase: deliverySha,
+    };
+    const splitReview = {
+      ...validReview,
+      preparedCompareBase: deliverySha,
+    };
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        autopilot: splitAutopilot,
+        review: splitReview,
+        expectedReviewId: "review-final",
+        expectedRunId: settledRunId,
+        actualCompareBase: deliverySha,
+        actualSnapshotOid: snapSha,
+        singleSelfReview: false,
+        validIndependentReviewCount: 2,
+      }),
+    ).toEqual({ accepted: true, action: "deliver" });
+    expect(
+      decideAutopilot(splitAutopilot, {
+        phase: "implementing",
+        reviewId: "review-final",
+        report: { ...baseReport, goalCompleted: true, remainingStages: [] },
+        verdict: { ...passVerdict, goalCompleted: true },
+        snapshotOid: snapSha,
+        actualCompareBase: deliverySha,
+        singleSelfReview: false,
+        validIndependentReviewCount: 2,
+        isFinalAudit: true,
+      }),
+    ).toMatchObject({ _tag: "deliver" });
+    // Auditing only against feature start commit (initialBaseRef) when deliveryCompareBase differs is rejected.
+    expect(
+      evaluateAutopilotFinalDeliveryAcceptance({
+        autopilot: splitAutopilot,
+        review: validReview,
+        expectedReviewId: "review-final",
+        expectedRunId: settledRunId,
+        actualCompareBase: baseSha,
+        actualSnapshotOid: snapSha,
+        singleSelfReview: false,
+        validIndependentReviewCount: 2,
+      }),
+    ).toMatchObject({
+      accepted: false,
+      action: "re_audit",
+      code: "compare_base_mismatch",
+    });
   });
 });
 

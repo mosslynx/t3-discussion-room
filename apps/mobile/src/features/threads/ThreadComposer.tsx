@@ -14,6 +14,8 @@ import { clampFileAttachmentUploadBytes } from "@t3tools/client-runtime/state/at
 import { pastedTextDisposition, replaceTextSelection } from "@t3tools/client-runtime/text-paste";
 import {
   AuthOrchestrationOperateScope,
+  DISCUSSION_WORKFLOW,
+  isDiscussionArchived,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   type EnvironmentId,
@@ -81,6 +83,7 @@ import {
 } from "../../state/queued-run-edit";
 import type { ComposerDocumentAttachment } from "../../lib/composerContext";
 import { useProject, useProjects, useVisibleThreadShells } from "../../state/entities";
+import { useEnvironmentQuery } from "../../state/query";
 import { useMentionableEnvironments } from "../../state/environments";
 import { useLinkedEnvironments } from "../../state/peerLinks";
 import { useEnvironmentScopeDenied } from "../../state/session";
@@ -459,6 +462,21 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   }, [currentModelSelection, props.serverConfig, onShowUsageLimits, gt]);
 
   const mentionableEnvironments = useMentionableEnvironments();
+  const hasAtTrigger = draftMessage.includes("@");
+  const mentionWorkflowsLive = useEnvironmentQuery(
+    hasAtTrigger && props.serverConfig?.settings.workflowsEnabled === true
+      ? serverEnvironment.workflowsLive({ environmentId: props.environmentId, input: {} })
+      : null,
+  );
+  const mentionDiscussions = (mentionWorkflowsLive.data?.runs ?? [])
+    .filter((run) => run.workflow === DISCUSSION_WORKFLOW)
+    .map((run) => ({
+      environmentId: props.environmentId,
+      runId: run.runId,
+      title: run.title,
+      updatedAt: run.updatedAt,
+      archived: isDiscussionArchived(run),
+    }));
   // Mentions name any model for the agent, so they aren't limited to models this thread can switch to.
   const mentionModelOptions = buildModelOptions(
     props.serverConfig,
@@ -471,7 +489,8 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     draftMessage: draftMessage,
     ownerKey: composerDraftKey,
     environmentId: props.environmentId,
-    threadShells: useVisibleThreadShells(draftMessage.includes("@")),
+    threadShells: useVisibleThreadShells(hasAtTrigger),
+    discussions: mentionDiscussions,
     environments: offersLinkedEnvironments(props.serverConfig)
       ? mentionableEnvironments
       : NO_MACHINES,

@@ -15,6 +15,8 @@ import {
   DiscussionDeliveryMemberRecord,
   DiscussionImplementationInheritanceMode,
   DiscussionImplementationLink,
+  DiscussionImplementationStartPointInput,
+  DiscussionImplementationStartPointResult,
   DiscussionInput,
   DiscussionMessage,
   DiscussionPlanVerdict,
@@ -207,6 +209,59 @@ describe("discussion implementation & review workflow contracts", () => {
       link1Other,
       link2Continue,
     ]);
+
+    // R5-P2-4: Backfilling workspace: "worktree" on an earlier turn preserves chronological order
+    // so the latest turn's label and turn number stay last.
+    const tMulti = ThreadId.make("thread-multi-backfill");
+    const backfillSteps = [
+      {
+        name: discussionImplStep(0),
+        status: "completed",
+        result: {
+          threadId: tMulti,
+          turn: 0,
+          label: "label-0",
+          linkedAt: "2026-06-01T10:00:00.000Z",
+        },
+      },
+      {
+        name: discussionImplStep(1),
+        status: "completed",
+        result: {
+          threadId: tMulti,
+          turn: 1,
+          label: "label-1",
+          workspace: "worktree",
+          linkedAt: "2026-06-01T10:05:00.000Z",
+        },
+      },
+      {
+        name: discussionImplStep(2),
+        status: "completed",
+        result: {
+          threadId: tMulti,
+          turn: 0,
+          label: "label-0",
+          workspace: "worktree",
+          linkedAt: "2026-06-01T10:00:00.000Z",
+        },
+      },
+    ];
+    const resolvedBackfill = resolveDiscussionImplementations(backfillSteps);
+    expect(
+      resolvedBackfill.map((item) => ({
+        turn: item.turn,
+        label: item.label,
+        workspace: item.workspace,
+      })),
+    ).toEqual([
+      { turn: 0, label: "label-0", workspace: "worktree" },
+      { turn: 1, label: "label-1", workspace: "worktree" },
+    ]);
+    const latestThreadLink = resolveDiscussionImplementationThreads(backfillSteps)[0];
+    expect(latestThreadLink?.turn).toBe(1);
+    expect(latestThreadLink?.label).toBe("label-1");
+    expect(latestThreadLink?.workspace).toBe("worktree");
   });
 
   it("resolves review snapshots for completed review-<turn> steps only", () => {
@@ -880,5 +935,79 @@ describe("discussion implementation & review workflow contracts", () => {
         }),
       ),
     ).toBe(true);
+  });
+
+  it("decodes selectable start-branch preview and split Autopilot start vs delivery compare base with legacy compat", () => {
+    const decodeStartInput = Schema.decodeSync(DiscussionImplementationStartPointInput);
+    const decodeStartResult = Schema.decodeSync(DiscussionImplementationStartPointResult);
+    expect(decodeStartInput({ project: "proj-1", baseRef: "  feature/auth  " })).toEqual({
+      project: "proj-1",
+      baseRef: "feature/auth",
+    });
+    expect(
+      decodeStartResult({
+        source: "selected_ref",
+        branch: "feature/auth",
+        commitOid: "a".repeat(40),
+        dirty: true,
+        isDetached: false,
+        defaultBranch: "main",
+        deliveryCompareRef: "main",
+        deliveryCompareOid: "b".repeat(40),
+      }),
+    ).toMatchObject({
+      source: "selected_ref",
+      branch: "feature/auth",
+      deliveryCompareRef: "main",
+    });
+
+    const splitRecord = decodeAutopilotRecord({
+      autopilotId: "ap-split",
+      status: "running",
+      phase: "implementing",
+      implementer: {
+        workspace: "worktree",
+        runtimeMode: "full-access",
+        inheritMemberMemory: false,
+        followUps: 2,
+        baseRef: "feature/auth",
+        expectedStartOid: "a".repeat(40),
+      },
+      initialBaseRef: "a".repeat(40),
+      startBranch: "feature/auth",
+      deliveryCompareBase: "b".repeat(40),
+      deliveryCompareRef: "main",
+      stageCount: 0,
+      revisionCount: 0,
+      discussionRoundCount: 1,
+      createdAt: "2026-06-01T10:00:00.000Z",
+      updatedAt: "2026-06-01T10:00:00.000Z",
+    });
+    expect(splitRecord.initialBaseRef).toBe("a".repeat(40));
+    expect(splitRecord.deliveryCompareBase).toBe("b".repeat(40));
+    expect(splitRecord.deliveryCompareRef).toBe("main");
+    expect(splitRecord.startBranch).toBe("feature/auth");
+
+    // Legacy persisted Autopilot records without split fields must still decode cleanly.
+    const legacyRecord = decodeAutopilotRecord({
+      autopilotId: "ap-legacy",
+      status: "running",
+      phase: "implementing",
+      implementer: {
+        workspace: "worktree",
+        runtimeMode: "full-access",
+        inheritMemberMemory: false,
+        followUps: 2,
+      },
+      initialBaseRef: "c".repeat(40),
+      stageCount: 1,
+      revisionCount: 0,
+      discussionRoundCount: 1,
+      createdAt: "2026-06-01T10:00:00.000Z",
+      updatedAt: "2026-06-01T10:00:00.000Z",
+    });
+    expect(legacyRecord.initialBaseRef).toBe("c".repeat(40));
+    expect(legacyRecord.deliveryCompareBase).toBeUndefined();
+    expect(legacyRecord.deliveryCompareRef).toBeUndefined();
   });
 });

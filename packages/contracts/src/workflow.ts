@@ -15,7 +15,7 @@ import { IssueRef } from "./issue.ts";
 import { ProviderOptionSelection } from "./model.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
-import { RuntimeMode } from "./providerPolicy.ts";
+import { ProviderInteractionMode, RuntimeMode } from "./providerPolicy.ts";
 import { PullRequestRef } from "./pullRequest.ts";
 
 export const DISCUSSION_WORKFLOW = "t3.discussion";
@@ -214,6 +214,9 @@ export const DiscussionAutopilotImplementerConfig = Schema.Struct({
   inheritMemberMemory: Schema.Boolean,
   followUps: DiscussionStageReviewFollowUps,
   useSwarm: Schema.optionalKey(Schema.Boolean),
+  baseRef: Schema.optionalKey(TrimmedNonEmptyString),
+  expectedStartOid: Schema.optionalKey(TrimmedNonEmptyString),
+  deliveryCompareBase: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type DiscussionAutopilotImplementerConfig = typeof DiscussionAutopilotImplementerConfig.Type;
 
@@ -243,6 +246,104 @@ export const DiscussionAutopilotTurn = Schema.Struct({
 });
 export type DiscussionAutopilotTurn = typeof DiscussionAutopilotTurn.Type;
 
+export const DiscussionAutopilotBindingSnapshot = Schema.Struct({
+  threadId: Schema.optionalKey(ThreadId),
+  workspace: Schema.Literals(["worktree", "root"]),
+  modelSelection: ModelSelection,
+  runtimeMode: RuntimeMode,
+  interactionMode: ProviderInteractionMode,
+});
+export type DiscussionAutopilotBindingSnapshot = typeof DiscussionAutopilotBindingSnapshot.Type;
+
+export const DiscussionAutopilotBindingChangeField = Schema.Literals([
+  "instance",
+  "model",
+  "modelOptions",
+  "runtimeMode",
+  "interactionMode",
+]);
+export type DiscussionAutopilotBindingChangeField =
+  typeof DiscussionAutopilotBindingChangeField.Type;
+
+export const DiscussionAutopilotResumeUnrecoverableReason = Schema.Literals([
+  "discussion_inactive",
+  "not_paused",
+  "emergency_stopped",
+  "auth_missing",
+  "thread_unlinked",
+  "thread_missing",
+  "thread_archived_or_deleted",
+  "thread_settled",
+  "thread_project_mismatch",
+  "thread_no_runs",
+  "worktree_unverifiable",
+  "workspace_changed",
+  "worktree_path_changed",
+  "runtime_mode_ceiling",
+  "root_workspace_busy",
+]);
+export type DiscussionAutopilotResumeUnrecoverableReason =
+  typeof DiscussionAutopilotResumeUnrecoverableReason.Type;
+
+export const DiscussionAutopilotResumePreflightInput = Schema.Struct({
+  runId: TrimmedNonEmptyString,
+});
+export type DiscussionAutopilotResumePreflightInput =
+  typeof DiscussionAutopilotResumePreflightInput.Type;
+
+export const DiscussionAutopilotResumePreflightResult = Schema.Union([
+  Schema.TaggedStruct("ready", {
+    autopilotId: TrimmedNonEmptyString,
+    pausedSeq: NonNegativeInt,
+    binding: DiscussionAutopilotBindingSnapshot,
+  }),
+  Schema.TaggedStruct("reauthorize", {
+    autopilotId: TrimmedNonEmptyString,
+    pausedSeq: NonNegativeInt,
+    previousBinding: DiscussionAutopilotBindingSnapshot,
+    currentBinding: DiscussionAutopilotBindingSnapshot,
+    changedFields: Schema.Array(DiscussionAutopilotBindingChangeField).check(Schema.isMinLength(1)),
+  }),
+  Schema.TaggedStruct("unrecoverable", {
+    autopilotId: Schema.optionalKey(TrimmedNonEmptyString),
+    pausedSeq: Schema.optionalKey(NonNegativeInt),
+    reasonCode: DiscussionAutopilotResumeUnrecoverableReason,
+    reason: TrimmedNonEmptyString,
+  }),
+]);
+export type DiscussionAutopilotResumePreflightResult =
+  typeof DiscussionAutopilotResumePreflightResult.Type;
+
+export const DiscussionImplementationStartPointInput = Schema.Struct({
+  project: TrimmedNonEmptyString,
+  runId: Schema.optionalKey(TrimmedNonEmptyString),
+  baseRef: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type DiscussionImplementationStartPointInput =
+  typeof DiscussionImplementationStartPointInput.Type;
+
+export const DiscussionImplementationStartPointSource = Schema.Literals([
+  "selected_ref",
+  "workspace_head",
+  "discussion_base",
+  "unavailable",
+]);
+export type DiscussionImplementationStartPointSource =
+  typeof DiscussionImplementationStartPointSource.Type;
+
+export const DiscussionImplementationStartPointResult = Schema.Struct({
+  source: DiscussionImplementationStartPointSource,
+  branch: Schema.NullOr(TrimmedNonEmptyString),
+  commitOid: Schema.NullOr(TrimmedNonEmptyString),
+  dirty: Schema.NullOr(Schema.Boolean),
+  isDetached: Schema.Boolean,
+  defaultBranch: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+  deliveryCompareRef: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+  deliveryCompareOid: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+});
+export type DiscussionImplementationStartPointResult =
+  typeof DiscussionImplementationStartPointResult.Type;
+
 export const DiscussionAutopilotRecord = Schema.Struct({
   autopilotId: TrimmedNonEmptyString,
   status: DiscussionAutopilotStatus,
@@ -250,6 +351,9 @@ export const DiscussionAutopilotRecord = Schema.Struct({
   implementer: DiscussionAutopilotImplementerConfig,
   pauseRule: Schema.optionalKey(DiscussionAutopilotPauseRule),
   initialBaseRef: Schema.optionalKey(TrimmedNonEmptyString),
+  startBranch: Schema.optionalKey(TrimmedNonEmptyString),
+  deliveryCompareBase: Schema.optionalKey(TrimmedNonEmptyString),
+  deliveryCompareRef: Schema.optionalKey(TrimmedNonEmptyString),
   activeThreadId: Schema.optionalKey(ThreadId),
   activeReviewId: Schema.optionalKey(TrimmedNonEmptyString),
   stageCount: NonNegativeInt,
@@ -536,6 +640,7 @@ export const DiscussionImplementationLink = Schema.Struct({
   turn: NonNegativeInt,
   label: Schema.optionalKey(TrimmedNonEmptyString),
   member: Schema.optionalKey(NonNegativeInt),
+  workspace: Schema.optionalKey(Schema.Literals(["worktree", "root"])),
   inheritedFrom: Schema.optionalKey(DiscussionImplementationInheritedFrom),
   linkedAt: Schema.String,
 });
@@ -558,6 +663,7 @@ export const WorkflowStartDiscussionImplementationInput = Schema.Struct({
   runtimeMode: RuntimeMode,
   workspace: Schema.Literals(["worktree", "root"]),
   baseRef: Schema.optionalKey(TrimmedNonEmptyString),
+  expectedStartOid: Schema.optionalKey(TrimmedNonEmptyString),
   label: Schema.optionalKey(TrimmedNonEmptyString),
   member: Schema.optionalKey(NonNegativeInt),
   inheritMemberMemory: Schema.optionalKey(Schema.Boolean),
@@ -968,10 +1074,22 @@ export function resolveDiscussionImplementations(
       continue;
     }
     const key = `${entry.link.threadId}\0${entry.link.turn}`;
-    byThreadTurn.delete(key);
+    // Update in place so backfilling metadata on an earlier turn preserves chronological order.
     byThreadTurn.set(key, entry.link);
   }
-  return [...byThreadTurn.values()];
+  const resolved = [...byThreadTurn.values()];
+  const worktreeThreadIds = new Set<ThreadId>();
+  for (const link of resolved) {
+    if (link.workspace === "worktree") {
+      worktreeThreadIds.add(link.threadId);
+    }
+  }
+  if (worktreeThreadIds.size === 0) return resolved;
+  return resolved.map((link) =>
+    link.workspace !== "worktree" && worktreeThreadIds.has(link.threadId)
+      ? { ...link, workspace: "worktree" as const }
+      : link,
+  );
 }
 
 /**
@@ -1157,6 +1275,7 @@ export const DiscussionAction = Schema.Struct({
       turn: NonNegativeInt,
       label: Schema.optionalKey(TrimmedNonEmptyString),
       member: Schema.optionalKey(NonNegativeInt),
+      workspace: Schema.optionalKey(Schema.Literals(["worktree", "root"])),
       inheritedFrom: Schema.optionalKey(DiscussionImplementationInheritedFrom),
     }),
     Schema.TaggedStruct("unlinkImplementation", {
@@ -1186,6 +1305,7 @@ export const DiscussionAction = Schema.Struct({
       pauseRule: Schema.optionalKey(Schema.NullOr(DiscussionAutopilotPauseRuleInput)),
       expectedAutopilotId: Schema.optionalKey(TrimmedNonEmptyString),
       expectedPausedSeq: Schema.optionalKey(NonNegativeInt),
+      confirmedBinding: Schema.optionalKey(DiscussionAutopilotBindingSnapshot),
     }),
     Schema.TaggedStruct("stopAutopilot", {
       reason: Schema.optionalKey(TrimmedString),

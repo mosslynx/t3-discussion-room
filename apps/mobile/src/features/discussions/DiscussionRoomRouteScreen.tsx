@@ -1,11 +1,18 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   appendMissingStageVerdictBlockers,
+  canConfirmDiscussionImplementationMerge,
+  canConfirmDiscussionWorktreeCleanup,
   canUseDiscussionSwarmToggle,
   clampDiscussionFollowUps,
   deriveDiscussionAutopilotDisplay,
   deriveDiscussionStageReviewDisplay,
+  formatDiscussionAutopilotBindingFieldLabel,
+  formatDiscussionAutopilotInteractionModeLabel,
+  formatDiscussionAutopilotModelOptionsSummary,
+  formatDiscussionAutopilotResumeUnrecoverableReason,
   isDiscussionAutopilotOwningStageReviewBanner,
+  resolveAutopilotDeliveryCompareBase,
   resolveDiscussionAutopilotContinueTargets,
   resolveDiscussionAutopilotWithSeq,
   stageReviewNeedsOverride,
@@ -27,6 +34,7 @@ import {
   formatDiscussionStageReviewReason,
   formatDiscussionStageReviewStage,
   hasDiscussionReviewAfterFailedStageReview,
+  isDiscussionAutopilotActive,
   isDiscussionPublicTurn,
   isDiscussionTurnRunning,
   nextDiscussionMemberName,
@@ -50,6 +58,10 @@ import {
   threadRuntimeIsActive,
   type EnvironmentThreadStructure,
 } from "@t3tools/client-runtime/state/models";
+import {
+  resolveDiscussionAccountDisplay,
+  serverProvidersToDiscussionAccountEntries,
+} from "@t3tools/client-runtime/state/provider-instance-display";
 import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
 import { threadErrorText, type ThreadSyncError } from "@t3tools/client-runtime/state/threads";
 import { discussionChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
@@ -73,6 +85,7 @@ import {
   type ModelSelection,
   type ProviderOptionSelection,
   type RuntimeMode,
+  type VcsImplementationStatusItem,
   type WorkflowRunDetail,
 } from "@t3tools/contracts";
 import { LegendList, type LegendListRef } from "@legendapp/list/react-native";
@@ -125,17 +138,24 @@ import {
   useProjects,
   useQuietThreadShell,
   useServerConfigs,
+  useVisibleThreadShells,
 } from "../../state/entities";
 import { orchestrationEnvironment } from "../../state/orchestration";
+import { useDebouncedValue, usePaginatedBranches } from "../../state/queries";
 import { formatEnvironmentQueryError, useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
-import { environmentThreadDetails, environmentThreads } from "../../state/threads";
+import {
+  environmentThreadDetails,
+  environmentThreadShells,
+  environmentThreads,
+} from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { vcsEnvironment } from "../../state/vcs";
 import { useWorkspaceState } from "../../state/workspace";
 import { useWorkspacePaneState } from "../layout/AdaptiveWorkspaceLayout";
 import { useWorkspaceBackNavigation } from "../layout/workspace/useAndroidWorkspaceNavigation";
+import { PullRequestGlyph } from "../pull-requests/pullRequestGlyphs";
 import { useNewTaskProjectDefaults } from "../threads/use-new-task-project-defaults";
 import { useMessageTimeFormatter } from "../threads/useMessageTimeFormatter";
 import type {
@@ -152,13 +172,20 @@ import {
 import {
   applyDiscussionImplementCustomModelOptions,
   applyDiscussionImplementCustomModelSelection,
+  applyDiscussionMergeSheetRefreshError,
+  applyDiscussionMergeSheetRefreshStart,
+  applyDiscussionMergeSheetRefreshSuccess,
   areDraftMentionTargetsStale,
   audienceScopeKey,
   buildDiscussionFeedRows,
   buildDiscussionImplementDefaultBrief,
   buildDiscussionMessagePayload,
+  extractDiscussionConversationReferencesFromText,
+  type DiscussionConversationReference,
   buildDiscussionProcessToggleOverrides,
+  canOfferDiscussionImplementationMergeAction,
   canReopenDiscussion,
+  canReviewDiscussionImplementation,
   createDraftMentionPin,
   createInitialComposerRoomState,
   deriveInitialDraftSelections,
@@ -173,9 +200,13 @@ import {
   findFeedRowIndexByKey,
   formatAudienceLabel,
   formatDiscussionImplementationLabel,
+  formatDiscussionMergeBlockReason,
+  formatDiscussionWorktreeCleanupBlockReason,
+  formatShortCommitOid,
   hasUnrestorableQueuedPayload,
   insertMemberMention,
   isDestructiveSnapshotUnchanged,
+  isDiscussionMergeAbortConfirmationActive,
   isDiscussionRunActiveForArchive,
   latestReplyKeyByThread,
   modelDisplayLabel,
@@ -191,9 +222,13 @@ import {
   resolveDiscussionJumpPlan,
   resolveDiscussionMainRoomFocusWindow,
   resolveDiscussionMemberMemoryToggleState,
+  resolveDiscussionMergeSheetActiveConflict,
   resolveDiscussionPublicTurns,
   resolveDiscussionRuntimeModeState,
+  resolveDiscussionStartBranchOptions,
+  resolveDiscussionStartPointSubmission,
   resolveDiscussionTopStrip,
+  resolveDiscussionWorktreeStartSubmitGate,
   resolveDiscussionTurnJumpRowKey,
   resolveDiscussionTurnWindow,
   resolveDiscussionTurnWindowForJump,
@@ -223,10 +258,15 @@ import {
   type DraftMentionPin,
 } from "./discussionHelpers";
 import {
+  abortDiscussionImplementationMerge,
   cancelDiscussionStageReview,
+  cleanupDiscussionImplementationWorktree,
   deleteAndUnlinkDiscussionImplementation,
   dispatchDiscussionImplementation,
+  fetchDiscussionImplementationStatus,
+  mergeDiscussionImplementationBranch,
   pauseDiscussionAutopilot,
+  preflightDiscussionAutopilotResume,
   rearmDiscussionStageReview,
   reopenAndStageDiscussionReview,
   rerunDiscussionStageReview,
@@ -245,9 +285,15 @@ import {
   DiscussionImplementSheet,
   type DiscussionImplementDraft,
 } from "./DiscussionImplementSheet";
+import { DiscussionReferencePickerSheet } from "./DiscussionReferencePickerSheet";
 import { validateDiscussionRouteParams } from "./discussionLinking";
 import { loadSavedDiscussionLineup, saveDiscussionLineup } from "./discussionPrefs";
-import { DiscussionRoomSheet, type DiscussionRoomSheetTab } from "./DiscussionRoomSheet";
+import {
+  DiscussionMergeBranchSheet,
+  DiscussionRoomSheet,
+  type DiscussionMergeSheetState,
+  type DiscussionRoomSheetTab,
+} from "./DiscussionRoomSheet";
 import {
   cancelPendingDiscussionModelPicker,
   clearDiscussionModelPickerSessionsForOwner,
@@ -256,6 +302,7 @@ import {
   fetchFreshDiscussionDetail,
   openDiscussionModelPicker,
   openImplementationThreadRoute,
+  openSourceDiscussionRoute,
   scheduleDiscussionModelPicker,
   setDiscussionDraftForScope,
   updateDiscussionDraftsForRun,
@@ -547,6 +594,24 @@ function DiscussionNewView(props: {
   const [autoSummarize, setAutoSummarize] = useState(false);
   const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>("approval-required");
   const [optionsSheetOpen, setOptionsSheetOpen] = useState(false);
+  const [referencePickerOpen, setReferencePickerOpen] = useState(false);
+  const [selectedReferences, setSelectedReferences] = useState<
+    ReadonlyArray<DiscussionConversationReference>
+  >([]);
+  const pickerThreadShells = useVisibleThreadShells(referencePickerOpen);
+  const pickerDiscussions = useMemo(
+    () =>
+      (live.data?.runs ?? [])
+        .filter((candidate) => candidate.workflow === DISCUSSION_WORKFLOW)
+        .map((candidate) => ({
+          environmentId: props.environmentId,
+          runId: candidate.runId,
+          title: candidate.title,
+          updatedAt: candidate.updatedAt,
+          archived: isDiscussionArchived(candidate),
+        })),
+    [live.data?.runs, props.environmentId],
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const attemptRef = useRef<{ readonly payload: string; readonly id: string } | null>(null);
@@ -751,8 +816,15 @@ function DiscussionNewView(props: {
     ) {
       return;
     }
+    const extracted = extractDiscussionConversationReferencesFromText({
+      text: trimmed,
+      environmentId: project.environmentId,
+      selectedReferences,
+      readThreadShell: (ref) => appAtomRegistry.get(environmentThreadShells.threadShellAtom(ref)),
+      readDiscussionTitle: (ref) => serverEnvironment.readCachedDiscussionTitle(ref),
+    });
     const { routing } = buildDiscussionMessagePayload({
-      question: trimmed,
+      question: extracted.text,
       audience: null,
       recipients: firstRecipientsResult.recipients,
       responseMode,
@@ -761,11 +833,12 @@ function DiscussionNewView(props: {
       includeHistory: false,
       runtimeMode: effectiveRuntimeMode,
       selections,
+      materials: extracted.materials,
     });
     const initial = discussionInput(
       String(project.id),
       effectiveBaseRef,
-      trimmed,
+      extracted.text,
       "chat",
       selections,
       names,
@@ -997,9 +1070,19 @@ function DiscussionNewView(props: {
               }}
               mentionMembers={previewMembers.map((member, index) => {
                 const provider = providerForInstance(serverConfig, member.instanceId);
+                const account = resolveDiscussionAccountDisplay({
+                  instanceId: member.instanceId,
+                  providers: serverProvidersToDiscussionAccountEntries(
+                    serverConfig?.providers ?? [],
+                    serverConfig?.settings.providerInstances,
+                  ),
+                  protocolName: member.name,
+                  peerInstanceIds: previewMembers.map((item) => item.instanceId),
+                });
                 return {
                   index,
                   name: member.name,
+                  accountTag: account.tag,
                   ...(provider
                     ? { provider: { driver: provider.driver, iconUrl: provider.iconUrl } }
                     : {}),
@@ -1008,12 +1091,30 @@ function DiscussionNewView(props: {
               allMembers={previewMembers}
               queuedMessage={null}
               canStop={false}
+              selectedReferences={selectedReferences}
+              onRemoveReference={(contextId) =>
+                setSelectedReferences((current) =>
+                  current.filter((item) => item.contextId !== contextId),
+                )
+              }
+              onOpenReferencePicker={() => setReferencePickerOpen(true)}
               busy={busy}
               disabledReason={disabledReason}
               onSend={() => void handleStart()}
               bottomInset={composerBottomInset}
             />
           </KeyboardStickyView>
+
+          {referencePickerOpen ? (
+            <DiscussionReferencePickerSheet
+              environmentId={props.environmentId}
+              threadShells={pickerThreadShells}
+              discussions={pickerDiscussions}
+              selectedReferences={selectedReferences}
+              onChangeReferences={setSelectedReferences}
+              onClose={() => setReferencePickerOpen(false)}
+            />
+          ) : null}
 
           {optionsSheetOpen ? (
             <DiscussionTurnOptionsSheet
@@ -1075,6 +1176,12 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const canStartDiscussionImplementation = useAtomValue(
     serverEnvironment.startDiscussionImplementation.permissionAtom(environmentId),
   );
+  const canMergeBranch = useAtomValue(vcsEnvironment.mergeBranch.permissionAtom(environmentId));
+  const canAbortMerge = useAtomValue(vcsEnvironment.abortMerge.permissionAtom(environmentId));
+  const canRemoveWorktree = useAtomValue(
+    vcsEnvironment.removeWorktree.permissionAtom(environmentId),
+  );
+  const canCleanupWorktree = canRemoveWorktree && canDeleteThread;
   const updateDiscussion = useAtomCommand(serverEnvironment.updateDiscussion, {
     label: "discussion update",
     reportFailure: false,
@@ -1243,15 +1350,39 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const [sheetOpen, setSheetOpen] = useState(false);
   const [sheetTab, setSheetTab] = useState<DiscussionRoomSheetTab>("channels");
   const [optionsSheetOpen, setOptionsSheetOpen] = useState(false);
+  const [referencePickerOpen, setReferencePickerOpen] = useState(false);
+  const [selectedReferencesByScope, setSelectedReferencesByScope] = useState<
+    Readonly<Record<string, ReadonlyArray<DiscussionConversationReference>>>
+  >({});
+  const pickerThreadShells = useVisibleThreadShells(referencePickerOpen);
+  const pickerDiscussions = useMemo(
+    () =>
+      (live.data?.runs ?? [])
+        .filter((candidate) => candidate.workflow === DISCUSSION_WORKFLOW)
+        .map((candidate) => ({
+          environmentId,
+          runId: candidate.runId,
+          title: candidate.title,
+          updatedAt: candidate.updatedAt,
+          archived: isDiscussionArchived(candidate),
+        })),
+    [live.data?.runs, environmentId],
+  );
   const [implementDraft, setImplementDraft] = useState<DiscussionImplementDraft | null>(null);
   const [implementSheetOpen, setImplementSheetOpen] = useState(false);
   const [implementSubmitting, setImplementSubmitting] = useState(false);
   const [implementError, setImplementError] = useState<string | null>(null);
+  const [startBranchSearchQuery, setStartBranchSearchQuery] = useState("");
+  const debouncedStartBranchSearchQuery = useDebouncedValue(startBranchSearchQuery.trim(), 150);
   const [autopilotDraft, setAutopilotDraft] = useState<DiscussionAutopilotDraft | null>(null);
   const [autopilotSheetOpen, setAutopilotSheetOpen] = useState(false);
+  const [autopilotSheetForceNew, setAutopilotSheetForceNew] = useState(false);
+  const [autopilotStoppedReplaceId, setAutopilotStoppedReplaceId] = useState<string | null>(null);
   const [autopilotSubmitting, setAutopilotSubmitting] = useState(false);
   const [autopilotError, setAutopilotError] = useState<string | null>(null);
   const [mutatingAutopilot, setMutatingAutopilot] = useState(false);
+  const [mergeSheet, setMergeSheet] = useState<DiscussionMergeSheetState | null>(null);
+  const mergeSheetRequestSeqRef = useRef(0);
   const [implementPendingLink, setImplementPendingLink] =
     useState<DiscussionImplementPendingLinkRetry | null>(null);
   const [consumedReviewStagedAt, setConsumedReviewStagedAt] = useState<number | null>(null);
@@ -1337,10 +1468,20 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   );
 
   useHardwareBack(
-    sheetOpen || optionsSheetOpen || implementSheetOpen || autopilotSheetOpen || statusSheetOpen,
+    sheetOpen ||
+      optionsSheetOpen ||
+      referencePickerOpen ||
+      implementSheetOpen ||
+      autopilotSheetOpen ||
+      statusSheetOpen ||
+      mergeSheet !== null,
     () => {
       cancelPendingDiscussionModelPicker(ownerKey);
-      if (autopilotSheetOpen) {
+      if (mergeSheet !== null) {
+        if (!mergeSheet.submitting && !mergeSheet.aborting && !mergeSheet.cleaningUp) {
+          setMergeSheet(null);
+        }
+      } else if (autopilotSheetOpen) {
         if (!autopilotSubmitting) {
           setAutopilotSheetOpen(false);
         }
@@ -1348,6 +1489,8 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         if (!implementSubmitting) {
           setImplementSheetOpen(false);
         }
+      } else if (referencePickerOpen) {
+        setReferencePickerOpen(false);
       } else if (statusSheetOpen) {
         setStatusSheetOpen(false);
       } else if (optionsSheetOpen) {
@@ -1462,6 +1605,13 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       ? processOpenOverridesState.overrides
       : EMPTY_PROCESS_OVERRIDES;
   const currentPrompt = draftsByScope[scope] ?? "";
+  const currentSelectedReferences = selectedReferencesByScope[scope] ?? [];
+  const setSelectedReferencesForScope = (
+    targetScope: string,
+    next: ReadonlyArray<DiscussionConversationReference>,
+  ) => {
+    setSelectedReferencesByScope((current) => ({ ...current, [targetScope]: next }));
+  };
   const setPromptForScope = (targetScope: string, value: string) => {
     setDiscussionDraftForScope(environmentId, runId, targetScope, value);
   };
@@ -1573,15 +1723,6 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     supportsDiscussionAutopilot && data ? resolveDiscussionAutopilotWithSeq(data.steps) : null;
   const autopilotRecord = autopilotState?.record ?? null;
   const autopilotSeq = autopilotState?.seq ?? null;
-  const autopilotDisplay = deriveDiscussionAutopilotDisplay(autopilotRecord, m, {
-    hasPendingDiscussionRequest: pendingApprovalReplyKeys.size > 0,
-  });
-  const autopilotOwnsStageReviewBanner = (
-    stageReview: DiscussionStageReviewRecord | null | undefined,
-  ): boolean =>
-    supportsDiscussionAutopilot &&
-    audience === null &&
-    isDiscussionAutopilotOwningStageReviewBanner(autopilotRecord, stageReview);
   const canMutateAutopilot = Boolean(
     supportsDiscussionAutopilot &&
     run &&
@@ -1591,6 +1732,147 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     canUpdate &&
     canDeleteThread,
   );
+  const shouldPreflightAutopilotResume = canMutateAutopilot && autopilotRecord?.status === "paused";
+  const autopilotResumePreflightQuery = useEnvironmentQuery(
+    shouldPreflightAutopilotResume && run
+      ? serverEnvironment.discussionAutopilotResumePreflight({
+          environmentId,
+          input: { runId: run.runId },
+        })
+      : null,
+  );
+  const autopilotResumePreflight =
+    shouldPreflightAutopilotResume && autopilotResumePreflightQuery.data
+      ? autopilotResumePreflightQuery.data
+      : null;
+  const shouldPreviewImplementationStart = Boolean(
+    run &&
+    input &&
+    ((implementSheetOpen &&
+      implementDraft !== null &&
+      implementDraft.mode === "new" &&
+      implementDraft.workspaceMode === "worktree") ||
+      (autopilotSheetOpen &&
+        autopilotDraft !== null &&
+        (autopilotSheetForceNew || !isDiscussionAutopilotActive(autopilotRecord)) &&
+        !(supportsDiscussionAutopilotContinue && autopilotDraft.targetMode === "continue") &&
+        autopilotDraft.workspace === "worktree")),
+  );
+  const selectedStartBranchForPreview =
+    implementSheetOpen &&
+    implementDraft !== null &&
+    implementDraft.mode === "new" &&
+    implementDraft.workspaceMode === "worktree"
+      ? implementDraft.startBranch
+      : autopilotSheetOpen &&
+          autopilotDraft !== null &&
+          (autopilotSheetForceNew || !isDiscussionAutopilotActive(autopilotRecord)) &&
+          !(supportsDiscussionAutopilotContinue && autopilotDraft.targetMode === "continue") &&
+          autopilotDraft.workspace === "worktree"
+        ? autopilotDraft.startBranch
+        : null;
+  const implementationStartPointQuery = useEnvironmentQuery(
+    shouldPreviewImplementationStart && run && input
+      ? serverEnvironment.discussionImplementationStartPoint({
+          environmentId,
+          input: {
+            project: input.project,
+            runId: run.runId,
+            ...(selectedStartBranchForPreview !== null
+              ? { baseRef: selectedStartBranchForPreview }
+              : {}),
+          },
+        })
+      : null,
+  );
+  const implementationStartPointPreview =
+    shouldPreviewImplementationStart && implementationStartPointQuery.data
+      ? implementationStartPointQuery.data
+      : null;
+  const implementationStartPointLoading =
+    shouldPreviewImplementationStart && implementationStartPointQuery.isPending;
+  const implementationStartPointError =
+    shouldPreviewImplementationStart && implementationStartPointQuery.error
+      ? implementationStartPointQuery.error
+      : null;
+  const unfilteredStartBranches = usePaginatedBranches({
+    environmentId: shouldPreviewImplementationStart ? environmentId : null,
+    cwd: project?.workspaceRoot ?? null,
+    query: null,
+    refKind: "local",
+  });
+  const searchedStartBranches = usePaginatedBranches({
+    environmentId:
+      shouldPreviewImplementationStart && debouncedStartBranchSearchQuery.length > 0
+        ? environmentId
+        : null,
+    cwd: project?.workspaceRoot ?? null,
+    query: debouncedStartBranchSearchQuery.length > 0 ? debouncedStartBranchSearchQuery : null,
+    refKind: "local",
+  });
+  const activeStartBranchPages =
+    debouncedStartBranchSearchQuery.length > 0 ? searchedStartBranches : unfilteredStartBranches;
+  const autopilotDeliveryCompare = autopilotRecord
+    ? resolveAutopilotDeliveryCompareBase(autopilotRecord)
+    : null;
+  const autopilotDeliveredImplementation =
+    autopilotRecord?.status === "delivered" && autopilotRecord.activeThreadId
+      ? (resolvedImplementations.implementations.find(
+          (item) => item.link.threadId === autopilotRecord.activeThreadId,
+        ) ?? null)
+      : null;
+  const canMergeDeliveredAutopilot =
+    autopilotDeliveredImplementation !== null &&
+    canOfferDiscussionImplementationMergeAction({
+      impl: autopilotDeliveredImplementation,
+      canMergeBranch,
+      hasProjectCwd: Boolean(project?.workspaceRoot),
+    });
+  const autopilotTargetThreadId =
+    autopilotRecord?.activeThreadId ?? autopilotRecord?.implementer.continueThreadId;
+  const autopilotTargetShell =
+    autopilotTargetThreadId !== undefined
+      ? (implThreadsById.get(autopilotTargetThreadId) ?? null)
+      : null;
+  const autopilotTargetBindingKey =
+    shouldPreflightAutopilotResume && autopilotRecord
+      ? JSON.stringify([
+          autopilotRecord.autopilotId,
+          autopilotSeq,
+          autopilotTargetThreadId ?? null,
+          autopilotTargetShell?.modelSelection ?? null,
+          autopilotTargetShell?.runtimeMode ?? null,
+          autopilotTargetShell?.interactionMode ?? null,
+          autopilotTargetShell?.worktreePath ?? null,
+          autopilotTargetShell?.archivedAt ?? null,
+          autopilotTargetShell?.deletedAt ?? null,
+          autopilotTargetShell?.settledOverride ?? null,
+        ])
+      : null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- refreshes Autopilot resume preflight when the bound implementation thread changes while paused
+  useEffect(() => {
+    if (!shouldPreflightAutopilotResume || !run || autopilotTargetBindingKey === null) return;
+    appAtomRegistry.refresh(
+      serverEnvironment.discussionAutopilotResumePreflight({
+        environmentId,
+        input: { runId: run.runId },
+      }),
+    );
+  }, [autopilotTargetBindingKey, environmentId, run, shouldPreflightAutopilotResume]);
+  const autopilotDisplay = deriveDiscussionAutopilotDisplay(autopilotRecord, m, {
+    hasPendingDiscussionRequest: pendingApprovalReplyKeys.size > 0,
+    resumePreflight: autopilotResumePreflight,
+  });
+  const autopilotAccountProviders = serverProvidersToDiscussionAccountEntries(
+    serverConfig?.providers ?? [],
+    serverConfig?.settings.providerInstances,
+  );
+  const autopilotOwnsStageReviewBanner = (
+    stageReview: DiscussionStageReviewRecord | null | undefined,
+  ): boolean =>
+    supportsDiscussionAutopilot &&
+    audience === null &&
+    isDiscussionAutopilotOwningStageReviewBanner(autopilotRecord, stageReview);
   const canStopActiveAutopilot = Boolean(
     supportsDiscussionAutopilot &&
     run &&
@@ -1601,6 +1883,12 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   );
   const canConfigureAutopilot = Boolean(
     canMutateAutopilot && audience === null && project !== null,
+  );
+  const canStartNewAutopilot = Boolean(
+    canConfigureAutopilot &&
+    (autopilotRecord === null ||
+      !isDiscussionAutopilotActive(autopilotRecord) ||
+      canStopActiveAutopilot),
   );
   const autopilotEffectiveTargetMode =
     supportsDiscussionAutopilotContinue && autopilotDraft !== null
@@ -1653,6 +1941,41 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     providerLimitsState: autopilotProviderLimitsState,
     resolve: m,
   });
+  const formatAutopilotBindingChangeLines = (
+    preflight: typeof autopilotResumePreflight,
+  ): ReadonlyArray<string> => {
+    if (!preflight || preflight._tag !== "reauthorize") return [];
+    const { previousBinding, currentBinding, changedFields } = preflight;
+    const formatRuntimeLabel = (mode: RuntimeMode) => {
+      const choice = autopilotRuntimeModeState.choices.find((item) => item.mode === mode);
+      return choice ? m(choice.label) : mode;
+    };
+    return changedFields.map((field) => {
+      const label = formatDiscussionAutopilotBindingFieldLabel(field, m);
+      switch (field) {
+        case "instance": {
+          const prev = resolveDiscussionAccountDisplay({
+            instanceId: previousBinding.modelSelection.instanceId,
+            providers: autopilotAccountProviders,
+          }).fullLabel;
+          const next = resolveDiscussionAccountDisplay({
+            instanceId: currentBinding.modelSelection.instanceId,
+            providers: autopilotAccountProviders,
+          }).fullLabel;
+          return `${label}: ${prev} → ${next}`;
+        }
+        case "model":
+          return `${label}: ${modelDisplayLabel(serverConfig, previousBinding.modelSelection)} → ${modelDisplayLabel(serverConfig, currentBinding.modelSelection)}`;
+        case "modelOptions":
+          return `${label}: ${formatDiscussionAutopilotModelOptionsSummary(previousBinding.modelSelection.options, m)} → ${formatDiscussionAutopilotModelOptionsSummary(currentBinding.modelSelection.options, m)}`;
+        case "runtimeMode":
+          return `${label}: ${formatRuntimeLabel(previousBinding.runtimeMode)} → ${formatRuntimeLabel(currentBinding.runtimeMode)}`;
+        case "interactionMode":
+          return `${label}: ${formatDiscussionAutopilotInteractionModeLabel(previousBinding.interactionMode, m)} → ${formatDiscussionAutopilotInteractionModeLabel(currentBinding.interactionMode, m)}`;
+      }
+    });
+  };
+  const autopilotBindingChangeLines = formatAutopilotBindingChangeLines(autopilotResumePreflight);
   const stageReviewIndex = data ? indexDiscussionStageReviews(data.steps) : null;
   const deliveriesByTurn = data ? resolveDiscussionTurnDeliveries(data.steps) : null;
   const activeStageReview = stageReviewIndex?.active ?? null;
@@ -1754,6 +2077,48 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         })
       : null,
   );
+  const hasAttachedVcsBranch = Boolean(implementVcsStatus.data?.refName?.trim());
+  const isWorkspaceDetached =
+    (implementationStartPointPreview?.source === "workspace_head" &&
+      implementationStartPointPreview.isDetached) ||
+    (!hasAttachedVcsBranch &&
+      unfilteredStartBranches.data !== null &&
+      unfilteredStartBranches.refs.some((branch) => !branch.isRemote) &&
+      !unfilteredStartBranches.refs.some((branch) => !branch.isRemote && branch.current));
+  const resolvedUnfilteredStartBranches = resolveDiscussionStartBranchOptions({
+    refs: unfilteredStartBranches.refs,
+    currentWorkspaceBranch: isWorkspaceDetached
+      ? null
+      : implementationStartPointPreview?.source === "workspace_head"
+        ? implementationStartPointPreview.branch
+        : (implementVcsStatus.data?.refName ?? null),
+    isDetached: isWorkspaceDetached,
+    defaultBranch: implementationStartPointPreview?.defaultBranch ?? null,
+    selectedStartBranch: selectedStartBranchForPreview,
+  });
+  const resolvedStartBranches =
+    debouncedStartBranchSearchQuery.length > 0
+      ? resolveDiscussionStartBranchOptions({
+          refs: searchedStartBranches.refs,
+          currentWorkspaceBranch: resolvedUnfilteredStartBranches.currentBranch,
+          isDetached: isWorkspaceDetached,
+          defaultBranch: implementationStartPointPreview?.defaultBranch ?? null,
+        })
+      : resolvedUnfilteredStartBranches;
+  const startBranchLoading =
+    shouldPreviewImplementationStart &&
+    unfilteredStartBranches.isPending &&
+    resolvedUnfilteredStartBranches.options.length === 0;
+  const startBranchSearching =
+    shouldPreviewImplementationStart &&
+    (startBranchSearchQuery.trim() !== debouncedStartBranchSearchQuery ||
+      (debouncedStartBranchSearchQuery.length > 0 && searchedStartBranches.isPending));
+  const hasMoreStartBranches = activeStartBranchPages.data?.nextCursor != null;
+  const startBranchTotalCount =
+    debouncedStartBranchSearchQuery.length > 0
+      ? (searchedStartBranches.data?.totalCount ?? resolvedStartBranches.options.length)
+      : (unfilteredStartBranches.data?.totalCount ??
+        resolvedUnfilteredStartBranches.options.length);
   const implementMemberMemoryEligibility =
     implementDraft !== null && input && data
       ? resolveDiscussionMemberMemoryEligibility(input, data.steps, {
@@ -2384,8 +2749,16 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       setError(runtimeModeState.denialReason);
       return;
     }
+    const extracted = extractDiscussionConversationReferencesFromText({
+      text: trimmed,
+      environmentId,
+      currentRunId: run.runId,
+      selectedReferences: currentSelectedReferences,
+      readThreadShell: (ref) => appAtomRegistry.get(environmentThreadShells.threadShellAtom(ref)),
+      readDiscussionTitle: (ref) => serverEnvironment.readCachedDiscussionTitle(ref),
+    });
     const { message } = buildDiscussionMessagePayload({
-      question: trimmed,
+      question: extracted.text,
       audience,
       recipients,
       responseMode: effectiveResponseMode,
@@ -2394,6 +2767,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       includeHistory: includeHistory && priorRoundCount > 0,
       runtimeMode: effectiveRuntimeMode,
       selections,
+      materials: extracted.materials,
       reviewTarget:
         audience === null && stagedReview !== null
           ? { threadId: stagedReview.threadId }
@@ -2430,6 +2804,9 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     pendingJumpRef.current = null;
     clearStagedDiscussionReview(environmentId, runId);
     setPromptForScope(scope, "");
+    if (currentSelectedReferences.length > 0) {
+      setSelectedReferencesForScope(scope, []);
+    }
     if (!resolvedWindow.isAtLatest) {
       pendingScrollToEndScopeRef.current = viewScopeKey;
       setTurnWindowState({ scopeKey: viewScopeKey, window: null });
@@ -2967,6 +3344,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       selectedMemberIndex: defaults.selectedMemberIndex,
       customModelSelection: null,
       workspaceMode: "worktree",
+      startBranch: null,
       inheritMemberMemory: true,
       useSwarm: false,
       stageReviewEnabled: false,
@@ -2983,11 +3361,14 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     });
     setImplementError(null);
     setImplementPendingLink(null);
+    setStartBranchSearchQuery("");
     setImplementSheetOpen(true);
   };
 
-  const openAutopilotSheet = () => {
-    if (!canConfigureAutopilot || !run || !input) return;
+  const openAutopilotSheet = (options?: { readonly forceStartNew?: boolean | undefined }) => {
+    const forceStartNew = options?.forceStartNew === true;
+    if (!run || !input) return;
+    if (forceStartNew ? !canStartNewAutopilot : !canConfigureAutopilot) return;
     const prev = autopilotRecord?.implementer;
     const prevMember =
       prev?.member !== undefined && activeMembers.includes(prev.member) && members[prev.member]
@@ -3000,10 +3381,21 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
           ? null
           : (activeMembers[0] ?? null);
     const isEditingLiveRule =
+      !forceStartNew &&
       autopilotRecord !== null &&
       (autopilotRecord.status === "running" ||
         autopilotRecord.status === "waiting_on_user" ||
         autopilotRecord.status === "paused");
+    const replaceAutopilotId =
+      forceStartNew &&
+      autopilotRecord !== null &&
+      (autopilotRecord.status === "running" ||
+        autopilotRecord.status === "waiting_on_user" ||
+        autopilotRecord.status === "paused")
+        ? autopilotRecord.autopilotId
+        : null;
+    setAutopilotStoppedReplaceId(null);
+    setAutopilotSheetForceNew(forceStartNew);
     const continueTargets = resolveDiscussionAutopilotContinueTargets({
       supportsContinue: supportsDiscussionAutopilotContinue,
       isEditingLiveRule,
@@ -3013,11 +3405,13 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     });
     setAutopilotDraft({
       idempotencyKey: uuidv4(),
+      replaceAutopilotId,
       targetMode: continueTargets.initialTargetMode,
       continueThreadId: continueTargets.initialContinueThreadId,
       selectedMemberIndex: initialMemberIndex,
       customModelSelection: initialMemberIndex === null ? (prev?.modelSelection ?? null) : null,
       workspace: prev?.workspace ?? "worktree",
+      startBranch: null,
       runtimeMode:
         prev?.runtimeMode ??
         projectDefaults.projectSettings.settings.defaultRuntimeMode ??
@@ -3028,6 +3422,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       pauseRule: autopilotRecord?.pauseRule ?? "",
     });
     setAutopilotError(null);
+    setStartBranchSearchQuery("");
     setAutopilotSheetOpen(true);
   };
 
@@ -3088,6 +3483,31 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
 
   const handleSubmitStartAutopilot = async () => {
     if (!autopilotDraft || !run || autopilotSubmitting || !canMutateAutopilot) return;
+    const stopReplacedAutopilotIfNeeded = async (): Promise<boolean> => {
+      const targetId = autopilotDraft.replaceAutopilotId ?? null;
+      if (
+        targetId === null ||
+        autopilotStoppedReplaceId === targetId ||
+        autopilotRecord?.autopilotId !== targetId ||
+        (autopilotRecord.status !== "running" &&
+          autopilotRecord.status !== "waiting_on_user" &&
+          autopilotRecord.status !== "paused")
+      ) {
+        return true;
+      }
+      const stopped = await stopDiscussionAutopilot({
+        environmentId,
+        runId: run.runId,
+        reason: "Replaced with a new Autopilot run.",
+        resolve: m,
+      });
+      if (!stopped.ok) {
+        setAutopilotError(stopped.error);
+        return false;
+      }
+      setAutopilotStoppedReplaceId(targetId);
+      return true;
+    };
     if (supportsDiscussionAutopilotContinue && autopilotEffectiveTargetMode === "continue") {
       if (!autopilotContinueCandidate || !autopilotContinueShell) {
         setAutopilotError(
@@ -3103,6 +3523,10 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         autopilotContinueShell.worktreePath === null ? "root" : "worktree";
       setAutopilotSubmitting(true);
       setAutopilotError(null);
+      if (!(await stopReplacedAutopilotIfNeeded())) {
+        setAutopilotSubmitting(false);
+        return;
+      }
       const result = await startDiscussionAutopilot({
         environmentId,
         runId: run.runId,
@@ -3126,7 +3550,9 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         if (!result.interrupted && result.error) setAutopilotError(result.error);
         return;
       }
+      setAutopilotStoppedReplaceId(null);
       setAutopilotSheetOpen(false);
+      setAutopilotSheetForceNew(false);
       setAutopilotDraft(null);
       detail.refresh();
       return;
@@ -3144,12 +3570,37 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       setAutopilotError(autopilotRuntimeModeState.denialReason);
       return;
     }
+    const autopilotStartPointGate = resolveDiscussionWorktreeStartSubmitGate({
+      isWorktreeNew: autopilotDraft.workspace === "worktree",
+      selectedStartBranch: autopilotDraft.startBranch,
+      preview: implementationStartPointPreview,
+      previewLoading: implementationStartPointLoading,
+      previewError: implementationStartPointError,
+    });
+    if (autopilotStartPointGate.blocked) {
+      setAutopilotError(
+        autopilotStartPointGate.reason === "loading" ||
+          autopilotStartPointGate.reason === "stale_preview"
+          ? gt`Wait for the Git start point to finish verifying.`
+          : gt`Could not verify the Git start point for this workspace.`,
+      );
+      return;
+    }
     const driver = providerForInstance(serverConfig, modelSelection.instanceId)?.driver ?? null;
     const useSwarm = canUseDiscussionSwarmToggle(driver, "new") && autopilotDraft.useSwarm;
     const memberIndex =
       autopilotDraft.customModelSelection === null ? autopilotDraft.selectedMemberIndex : null;
     setAutopilotSubmitting(true);
     setAutopilotError(null);
+    if (!(await stopReplacedAutopilotIfNeeded())) {
+      setAutopilotSubmitting(false);
+      return;
+    }
+    const startPointSubmission = resolveDiscussionStartPointSubmission({
+      workspaceMode: autopilotDraft.workspace,
+      selectedStartBranch: autopilotDraft.startBranch,
+      startPointPreview: implementationStartPointPreview,
+    });
     const result = await startDiscussionAutopilot({
       environmentId,
       runId: run.runId,
@@ -3158,6 +3609,12 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         ...(memberIndex !== null ? { member: memberIndex } : {}),
         modelSelection,
         workspace: autopilotDraft.workspace,
+        ...(startPointSubmission.baseRef !== undefined
+          ? { baseRef: startPointSubmission.baseRef }
+          : {}),
+        ...(startPointSubmission.expectedStartOid !== undefined
+          ? { expectedStartOid: startPointSubmission.expectedStartOid }
+          : {}),
         runtimeMode: autopilotRuntimeModeState.effectiveMode,
         inheritMemberMemory:
           supportsDiscussionMemberFork &&
@@ -3174,7 +3631,9 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       if (!result.interrupted && result.error) setAutopilotError(result.error);
       return;
     }
+    setAutopilotStoppedReplaceId(null);
     setAutopilotSheetOpen(false);
+    setAutopilotSheetForceNew(false);
     setAutopilotDraft(null);
     detail.refresh();
   };
@@ -3184,22 +3643,82 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
     setAutopilotSubmitting(true);
     setAutopilotError(null);
     const trimmed = autopilotDraft.pauseRule.trim();
-    const result = andResume
-      ? await resumeDiscussionAutopilot({
-          environmentId,
-          runId: run.runId,
-          idempotencyKey: autopilotDraft.idempotencyKey,
-          pauseRule: trimmed ? trimmed : null,
-          expectedAutopilotId: autopilotRecord?.autopilotId,
-          expectedPausedSeq: autopilotSeq ?? undefined,
-          resolve: m,
-        })
-      : await updateDiscussionAutopilotRule({
-          environmentId,
-          runId: run.runId,
-          pauseRule: trimmed ? trimmed : null,
-          resolve: m,
-        });
+    if (!andResume) {
+      const result = await updateDiscussionAutopilotRule({
+        environmentId,
+        runId: run.runId,
+        pauseRule: trimmed ? trimmed : null,
+        resolve: m,
+      });
+      setAutopilotSubmitting(false);
+      if (!result.ok) {
+        if (!result.interrupted && result.error) setAutopilotError(result.error);
+        return;
+      }
+      setAutopilotSheetOpen(false);
+      setAutopilotDraft(null);
+      detail.refresh();
+      return;
+    }
+
+    let expectedAutopilotId = autopilotRecord?.autopilotId;
+    let expectedPausedSeq = autopilotSeq ?? undefined;
+    let confirmedBinding =
+      autopilotResumePreflight?._tag === "reauthorize" &&
+      autopilotResumePreflight.autopilotId === autopilotRecord?.autopilotId &&
+      autopilotResumePreflight.pausedSeq === autopilotSeq
+        ? autopilotResumePreflight.currentBinding
+        : undefined;
+    if (confirmedBinding === undefined) {
+      const check = await preflightDiscussionAutopilotResume({
+        environmentId,
+        runId: run.runId,
+        resolve: m,
+      });
+      if (check.ok) {
+        if (check.preflight._tag === "unrecoverable") {
+          appAtomRegistry.refresh(
+            serverEnvironment.discussionAutopilotResumePreflight({
+              environmentId,
+              input: { runId: run.runId },
+            }),
+          );
+          setAutopilotSubmitting(false);
+          setAutopilotError(
+            formatDiscussionAutopilotResumeUnrecoverableReason(
+              check.preflight.reasonCode,
+              check.preflight.reason,
+              m,
+            ),
+          );
+          return;
+        }
+        if (check.preflight._tag === "reauthorize") {
+          appAtomRegistry.refresh(
+            serverEnvironment.discussionAutopilotResumePreflight({
+              environmentId,
+              input: { runId: run.runId },
+            }),
+          );
+          setAutopilotSubmitting(false);
+          return;
+        }
+        expectedAutopilotId = check.preflight.autopilotId;
+        expectedPausedSeq = check.preflight.pausedSeq;
+        confirmedBinding = check.preflight.binding;
+      }
+    }
+
+    const result = await resumeDiscussionAutopilot({
+      environmentId,
+      runId: run.runId,
+      idempotencyKey: autopilotDraft.idempotencyKey,
+      pauseRule: trimmed ? trimmed : null,
+      expectedAutopilotId,
+      expectedPausedSeq,
+      ...(confirmedBinding === undefined ? {} : { confirmedBinding }),
+      resolve: m,
+    });
     setAutopilotSubmitting(false);
     if (!result.ok) {
       if (!result.interrupted && result.error) setAutopilotError(result.error);
@@ -3229,11 +3748,62 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
   const handleResumeAutopilot = async () => {
     if (!run || !canMutateAutopilot || mutatingAutopilot) return;
     setMutatingAutopilot(true);
+    const check = await preflightDiscussionAutopilotResume({
+      environmentId,
+      runId: run.runId,
+      resolve: m,
+    });
+    let expectedAutopilotId = autopilotRecord?.autopilotId;
+    let expectedPausedSeq = autopilotSeq ?? undefined;
+    let confirmedBinding = undefined;
+    if (check.ok) {
+      if (check.preflight._tag === "unrecoverable") {
+        appAtomRegistry.refresh(
+          serverEnvironment.discussionAutopilotResumePreflight({
+            environmentId,
+            input: { runId: run.runId },
+          }),
+        );
+        setMutatingAutopilot(false);
+        Dialog.alert(
+          gt`Could not resume Autopilot`,
+          formatDiscussionAutopilotResumeUnrecoverableReason(
+            check.preflight.reasonCode,
+            check.preflight.reason,
+            m,
+          ),
+        );
+        return;
+      }
+      if (check.preflight._tag === "reauthorize") {
+        const lines = formatAutopilotBindingChangeLines(check.preflight);
+        setMutatingAutopilot(false);
+        const approved = await new Promise<boolean>((resolve) => {
+          void Dialog.confirm({
+            title: gt`Confirm updated Autopilot settings`,
+            message: lines.join("\n"),
+            confirmText: gt`Confirm & resume`,
+            onConfirm: () => resolve(true),
+            onCancel: () => resolve(false),
+          });
+        });
+        if (!approved) return;
+        setMutatingAutopilot(true);
+        expectedAutopilotId = check.preflight.autopilotId;
+        expectedPausedSeq = check.preflight.pausedSeq;
+        confirmedBinding = check.preflight.currentBinding;
+      } else {
+        expectedAutopilotId = check.preflight.autopilotId;
+        expectedPausedSeq = check.preflight.pausedSeq;
+        confirmedBinding = check.preflight.binding;
+      }
+    }
     const result = await resumeDiscussionAutopilot({
       environmentId,
       runId: run.runId,
-      expectedAutopilotId: autopilotRecord?.autopilotId,
-      expectedPausedSeq: autopilotSeq ?? undefined,
+      expectedAutopilotId,
+      expectedPausedSeq,
+      ...(confirmedBinding === undefined ? {} : { confirmedBinding }),
       resolve: m,
     });
     setMutatingAutopilot(false);
@@ -3607,12 +4177,29 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       const useSwarm = canUseDiscussionSwarmToggle(driverKind, "new") && implementDraft.useSwarm;
       const inheritMemberMemory =
         supportsDiscussionMemberFork && memoryToggle.effectiveInheritMemberMemory;
-      const effectiveBaseRef =
-        implementDraft.workspaceMode === "worktree"
-          ? (normalizeBaseRefSha(implementVcsStatus.data?.headSha ?? null) ??
-            input?.baseRef?.trim() ??
-            undefined)
-          : undefined;
+      const implementStartPointGate = resolveDiscussionWorktreeStartSubmitGate({
+        isWorktreeNew: implementDraft.workspaceMode === "worktree",
+        selectedStartBranch: implementDraft.startBranch,
+        preview: implementationStartPointPreview,
+        previewLoading: implementationStartPointLoading,
+        previewError: implementationStartPointError,
+      });
+      if (implementStartPointGate.blocked) {
+        setImplementSubmitting(false);
+        setImplementError(
+          implementStartPointGate.reason === "loading" ||
+            implementStartPointGate.reason === "stale_preview"
+            ? gt`Wait for the Git start point to finish verifying.`
+            : gt`Could not verify the Git start point for this workspace.`,
+        );
+        return;
+      }
+      const startPointSubmission = resolveDiscussionStartPointSubmission({
+        workspaceMode: implementDraft.workspaceMode,
+        selectedStartBranch: implementDraft.startBranch,
+        startPointPreview: implementationStartPointPreview,
+        fallbackHeadSha: implementVcsStatus.data?.headSha ?? null,
+      });
       const summaryMarkdown = implementDraft.briefIncludesSummarySeed
         ? undefined
         : implementDraft.summaryMarkdown;
@@ -3629,7 +4216,8 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         runtimeMode: implRuntimeMode,
         driverKind,
         workspaceMode: implementDraft.workspaceMode,
-        baseRef: effectiveBaseRef,
+        baseRef: startPointSubmission.baseRef,
+        expectedStartOid: startPointSubmission.expectedStartOid,
         idempotencyKey: uuidv4(),
         supportsMemberMemoryFork: supportsDiscussionMemberFork,
         inheritMemberMemory,
@@ -3678,6 +4266,413 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
 
   const handleOpenImplementationThread = (threadId: ThreadId) => {
     openImplementationThreadRoute(navigation, environmentId, threadId);
+  };
+
+  const buildStatusQueryItemForImplementation = (
+    impl: DiscussionLinkableImplementation,
+  ): {
+    readonly id: string;
+    readonly projectCwd: string;
+    readonly worktreePath?: string | null;
+    readonly branch?: string | null;
+    readonly compareTargetRef?: string | null;
+  } | null => {
+    const projectCwd = project?.workspaceRoot?.trim();
+    if (!projectCwd) return null;
+    const isAutopilotTarget =
+      autopilotRecord !== null &&
+      (autopilotRecord.activeThreadId === impl.link.threadId ||
+        autopilotRecord.implementer.continueThreadId === impl.link.threadId);
+    const compareTargetRef = isAutopilotTarget
+      ? (autopilotDeliveryCompare?.refName ?? autopilotDeliveryCompare?.oid ?? null)
+      : null;
+    const worktreePath = impl.thread?.worktreePath?.trim() || null;
+    const branch = impl.thread?.branch?.trim() || null;
+    return {
+      id: impl.link.threadId,
+      projectCwd,
+      ...(worktreePath !== null ? { worktreePath } : {}),
+      ...(branch !== null ? { branch } : {}),
+      ...(compareTargetRef !== null ? { compareTargetRef } : {}),
+    };
+  };
+
+  const refreshMergeSheetStatus = async (impl: DiscussionLinkableImplementation) => {
+    const item = buildStatusQueryItemForImplementation(impl);
+    if (!item) return;
+    const reqSeq = ++mergeSheetRequestSeqRef.current;
+    setMergeSheet((current) =>
+      current && current.impl.link.threadId === impl.link.threadId
+        ? applyDiscussionMergeSheetRefreshStart(current)
+        : current,
+    );
+    const fetched = await fetchDiscussionImplementationStatus({
+      environmentId,
+      item,
+      refresh: true,
+      resolve: m,
+    });
+    if (mergeSheetRequestSeqRef.current !== reqSeq) return;
+    setMergeSheet((current) => {
+      if (!current || current.impl.link.threadId !== impl.link.threadId) return current;
+      if (!fetched.ok) {
+        return applyDiscussionMergeSheetRefreshError(
+          current,
+          !fetched.interrupted ? fetched.error : null,
+        );
+      }
+      return applyDiscussionMergeSheetRefreshSuccess(current, {
+        nextStatus: fetched.status,
+        fallbackOperationId: uuidv4(),
+        unverifiedStatusError: formatDiscussionMergeBlockReason({
+          reason: "status_unavailable",
+          resolve: m,
+        }),
+      });
+    });
+  };
+
+  const openMergeSheet = (
+    impl: DiscussionLinkableImplementation,
+    initialStatus?: VcsImplementationStatusItem | null,
+  ) => {
+    if (!project?.workspaceRoot || (!canMergeBranch && !canAbortMerge)) return;
+    const label =
+      impl.thread?.title?.trim() ||
+      formatDiscussionImplementationLabel(impl, members, gt`Implementation`);
+    setSheetOpen(false);
+    setStatusSheetOpen(false);
+    setMergeSheet({
+      impl,
+      label,
+      operationId: initialStatus?.activeMergeOperationId ?? uuidv4(),
+      status: initialStatus ?? null,
+      refreshing: true,
+      submitting: false,
+      aborting: false,
+      cleaningUp: false,
+      error: null,
+      result: null,
+      confirmingAbort: null,
+      worktreeRemoved: false,
+    });
+    void refreshMergeSheetStatus(impl);
+  };
+
+  const handleConfirmLocalMerge = async () => {
+    if (!mergeSheet || !canMergeBranch || mergeSheet.submitting || mergeSheet.refreshing) return;
+    const readiness = canConfirmDiscussionImplementationMerge(mergeSheet.status);
+    if (
+      !readiness.allowed ||
+      !readiness.targetCheckoutPath ||
+      !readiness.sourceRef ||
+      !readiness.targetRef ||
+      !readiness.sourceOid ||
+      !readiness.targetOid
+    ) {
+      setMergeSheet((current) =>
+        current
+          ? {
+              ...current,
+              error: formatDiscussionMergeBlockReason({
+                reason: readiness.blockReason ?? "status_unavailable",
+                resolve: m,
+              }),
+            }
+          : current,
+      );
+      return;
+    }
+
+    const activeTargetThreadId = mergeSheet.impl.link.threadId;
+    const activeOperationId = mergeSheet.operationId;
+    setMergeSheet((current) =>
+      current && current.impl.link.threadId === activeTargetThreadId
+        ? { ...current, submitting: true, error: null }
+        : current,
+    );
+    const outcome = await mergeDiscussionImplementationBranch({
+      environmentId,
+      cwd: readiness.targetCheckoutPath,
+      sourceWorktreePath: mergeSheet.status?.worktreePresent
+        ? (mergeSheet.impl.thread?.worktreePath ?? null)
+        : null,
+      sourceRef: readiness.sourceRef,
+      targetRef: readiness.targetRef,
+      expectedSourceOid: readiness.sourceOid,
+      expectedTargetOid: readiness.targetOid,
+      operationId: activeOperationId,
+      resolve: m,
+    });
+    if (!outcome.ok) {
+      setMergeSheet((current) =>
+        current && current.impl.link.threadId === activeTargetThreadId
+          ? {
+              ...current,
+              submitting: false,
+              error: !outcome.interrupted ? outcome.error : current.error,
+            }
+          : current,
+      );
+      return;
+    }
+
+    if (outcome.result._tag === "blocked") {
+      const blockedResult = outcome.result;
+      setMergeSheet((current) =>
+        current && current.impl.link.threadId === activeTargetThreadId
+          ? {
+              ...current,
+              submitting: false,
+              error: formatDiscussionMergeBlockReason({
+                reason: blockedResult.reason,
+                detail: blockedResult.detail,
+                resolve: m,
+              }),
+            }
+          : current,
+      );
+      return;
+    }
+
+    const mergeResult = outcome.result;
+    setMergeSheet((current) =>
+      current && current.impl.link.threadId === activeTargetThreadId
+        ? {
+            ...current,
+            submitting: false,
+            error: null,
+            result: mergeResult,
+            confirmingAbort: null,
+          }
+        : current,
+    );
+    if (mergeResult._tag === "merged") {
+      showCopyToast(
+        gt`Merged ${{ source: mergeResult.sourceRef }} into ${{ target: mergeResult.targetRef }}`,
+      );
+      void refreshMergeSheetStatus(mergeSheet.impl);
+    }
+  };
+
+  const executeAbortMerge = async (
+    targetCheckoutPath: string,
+    operationId: string,
+    options?: {
+      readonly impl?: DiscussionLinkableImplementation | undefined;
+      readonly fromMergeSheet?: boolean | undefined;
+    },
+  ) => {
+    const targetThreadId = options?.impl?.link.threadId ?? null;
+    const matchesSheet = (current: DiscussionMergeSheetState | null): boolean =>
+      current !== null &&
+      (targetThreadId === null || current.impl.link.threadId === targetThreadId);
+
+    setMergeSheet((current) =>
+      matchesSheet(current) && current
+        ? { ...current, aborting: true, error: null, confirmingAbort: null }
+        : current,
+    );
+    const outcome = await abortDiscussionImplementationMerge({
+      environmentId,
+      cwd: targetCheckoutPath,
+      operationId,
+      resolve: m,
+    });
+    if (!outcome.ok) {
+      setMergeSheet((current) =>
+        matchesSheet(current) && current
+          ? {
+              ...current,
+              aborting: false,
+              confirmingAbort: null,
+              error: !outcome.interrupted ? outcome.error : current.error,
+            }
+          : current,
+      );
+      if (!outcome.interrupted && outcome.error && !options?.fromMergeSheet) {
+        Dialog.alert(gt`Could not abort merge`, outcome.error);
+      }
+      return;
+    }
+    if (outcome.result._tag === "blocked") {
+      const blockedMessage = formatDiscussionMergeBlockReason({
+        reason: outcome.result.reason,
+        detail: outcome.result.detail,
+        resolve: m,
+      });
+      setMergeSheet((current) =>
+        matchesSheet(current) && current
+          ? { ...current, aborting: false, confirmingAbort: null, error: blockedMessage }
+          : current,
+      );
+      if (!options?.fromMergeSheet) {
+        Dialog.alert(gt`Could not abort merge`, blockedMessage);
+      }
+      return;
+    }
+    showCopyToast(gt`Merge aborted. Target checkout restored.`);
+    setMergeSheet((current) =>
+      matchesSheet(current) && current
+        ? { ...current, aborting: false, result: null, confirmingAbort: null, error: null }
+        : current,
+    );
+    const targetImpl = options?.impl ?? mergeSheet?.impl;
+    if (targetImpl && (options?.fromMergeSheet || mergeSheet !== null)) {
+      void refreshMergeSheetStatus(targetImpl);
+    }
+  };
+
+  const handleRequestAbortMerge = (
+    targetCheckoutPath: string,
+    operationId: string,
+    options?: { readonly impl?: DiscussionLinkableImplementation | undefined },
+  ) => {
+    if (!canAbortMerge) return;
+    void Dialog.confirm({
+      title: gt`Abort merge?`,
+      message: gt`Abort the in-progress merge in ${{ path: targetCheckoutPath }} and restore its previous state? Your implementation branch and worktree will be kept.`,
+      confirmText: gt`Abort merge`,
+      destructive: true,
+      onConfirm: () => {
+        void executeAbortMerge(targetCheckoutPath, operationId, {
+          impl: options?.impl,
+          fromMergeSheet: false,
+        });
+      },
+    });
+  };
+
+  const handleConfirmSheetAbortMerge = (targetCheckoutPath: string, operationId: string) => {
+    if (!canAbortMerge || !mergeSheet || mergeSheet.refreshing || mergeSheet.aborting) return;
+    const activeConflict = resolveDiscussionMergeSheetActiveConflict({
+      result: mergeSheet.result,
+      status: mergeSheet.status,
+    });
+    if (
+      !isDiscussionMergeAbortConfirmationActive({
+        confirmingAbort: mergeSheet.confirmingAbort,
+        targetCheckoutPath,
+        operationId,
+      }) ||
+      !isDiscussionMergeAbortConfirmationActive({
+        confirmingAbort: mergeSheet.confirmingAbort,
+        targetCheckoutPath: activeConflict.targetCheckoutPath,
+        operationId: activeConflict.operationId,
+      })
+    ) {
+      setMergeSheet((current) => (current ? { ...current, confirmingAbort: null } : null));
+      return;
+    }
+    void executeAbortMerge(targetCheckoutPath, operationId, {
+      impl: mergeSheet.impl,
+      fromMergeSheet: true,
+    });
+  };
+
+  const handleRequestCleanupWorktree = (
+    impl: DiscussionLinkableImplementation,
+    initialStatus?: VcsImplementationStatusItem | null,
+  ) => {
+    const projectCwd = project?.workspaceRoot?.trim();
+    const worktreePath = impl.thread?.worktreePath?.trim();
+    if (!canCleanupWorktree || !projectCwd || !worktreePath) return;
+    const isBoundActiveAutopilot =
+      isDiscussionAutopilotActive(autopilotRecord) &&
+      (autopilotRecord?.activeThreadId === impl.link.threadId ||
+        autopilotRecord?.implementer.continueThreadId === impl.link.threadId);
+    if (isBoundActiveAutopilot) {
+      const message = gt`Stop Autopilot before removing its implementation worktree.`;
+      if (mergeSheet !== null && mergeSheet.impl.link.threadId === impl.link.threadId) {
+        setMergeSheet((current) => (current ? { ...current, error: message } : null));
+      } else {
+        Dialog.alert(gt`Cannot remove worktree`, message);
+      }
+      return;
+    }
+    const isThreadActive = impl.status === "implementing" || impl.status === "needs_approval";
+    const runPrompt = (verifiedStatus: VcsImplementationStatusItem | null) => {
+      const readiness = canConfirmDiscussionWorktreeCleanup(verifiedStatus, { isThreadActive });
+      if (!readiness.allowed && readiness.blockReason !== null) {
+        const message = formatDiscussionWorktreeCleanupBlockReason(readiness.blockReason, m);
+        if (mergeSheet !== null && mergeSheet.impl.link.threadId === impl.link.threadId) {
+          setMergeSheet((current) => (current ? { ...current, error: message } : null));
+        } else {
+          Dialog.alert(gt`Cannot remove worktree`, message);
+        }
+        return;
+      }
+      const branchLabel = verifiedStatus?.branch?.trim() || impl.thread?.branch?.trim() || null;
+      void Dialog.confirm({
+        title: gt`Clean up worktree?`,
+        message: branchLabel
+          ? gt`Remove the clean worktree at ${{ path: worktreePath }}? The local branch ${{ branch: branchLabel }} and thread history will be kept.`
+          : gt`Remove the clean worktree at ${{ path: worktreePath }}? Your local Git branches and thread history will be kept.`,
+        confirmText: gt`Remove worktree`,
+        destructive: true,
+        onConfirm: () => {
+          void (async () => {
+            setMergeSheet((current) =>
+              current && current.impl.link.threadId === impl.link.threadId
+                ? { ...current, cleaningUp: true, error: null }
+                : current,
+            );
+            const outcome = await cleanupDiscussionImplementationWorktree({
+              environmentId,
+              projectCwd,
+              worktreePath,
+              detachIdleThreadId: impl.link.threadId,
+              resolve: m,
+            });
+            if (!outcome.ok) {
+              setMergeSheet((current) =>
+                current && current.impl.link.threadId === impl.link.threadId
+                  ? {
+                      ...current,
+                      cleaningUp: false,
+                      error: !outcome.interrupted ? outcome.error : current.error,
+                    }
+                  : current,
+              );
+              if (!outcome.interrupted && outcome.error && mergeSheet === null) {
+                Dialog.alert(gt`Could not remove worktree`, outcome.error);
+              }
+              return;
+            }
+            showCopyToast(gt`Worktree removed. Local branch kept.`);
+            setMergeSheet((current) =>
+              current && current.impl.link.threadId === impl.link.threadId
+                ? { ...current, cleaningUp: false, worktreeRemoved: true, error: null }
+                : current,
+            );
+            if (mergeSheet !== null && mergeSheet.impl.link.threadId === impl.link.threadId) {
+              void refreshMergeSheetStatus(impl);
+            }
+          })();
+        },
+      });
+    };
+
+    if (initialStatus !== undefined && initialStatus !== null) {
+      runPrompt(initialStatus);
+      return;
+    }
+    const queryItem = buildStatusQueryItemForImplementation(impl);
+    if (!queryItem) return;
+    void fetchDiscussionImplementationStatus({
+      environmentId,
+      item: queryItem,
+      refresh: true,
+      resolve: m,
+    }).then((fetched) => {
+      if (!fetched.ok) {
+        if (!fetched.interrupted && fetched.error) {
+          Dialog.alert(gt`Could not check worktree`, fetched.error);
+        }
+        return;
+      }
+      runPrompt(fetched.status);
+    });
   };
 
   const handleRemoveImplementation = (impl: DiscussionLinkableImplementation) => {
@@ -3738,6 +4733,12 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
 
   const handleStageReviewForImplementation = async (impl: DiscussionLinkableImplementation) => {
     if (!run) return;
+    if (!canReviewDiscussionImplementation(impl)) {
+      setError(
+        gt`This implementation worktree was removed and cannot be reviewed until checked out again.`,
+      );
+      return;
+    }
     if (ended && !allowReopen) {
       setError(gt`This legacy discussion has ended and cannot be reopened.`);
       return;
@@ -3801,6 +4802,15 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
           ? gt`Private · ${{ channel: scopeLabel }}`
           : gt`Group · ${{ channel: scopeLabel }}`
       : undefined;
+
+  const openRoomSheet = (nextTab: DiscussionRoomSheetTab) => {
+    cancelPendingDiscussionModelPicker(ownerKey);
+    if (nextTab === "channels") {
+      vcsEnvironment.invalidateImplementationStatuses(appAtomRegistry, environmentId);
+    }
+    setSheetTab(nextTab);
+    setSheetOpen(true);
+  };
 
   // Keep titleMenu item ids stable so AndroidAnchoredMenu never remounts mid-stream and iOS stays steady.
   const titleMenuItems: AppBarMenuItem[] = [];
@@ -3873,9 +4883,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       icon: "list.bullet.indent",
       onPress: () => {
         void Haptics.selectionAsync();
-        cancelPendingDiscussionModelPicker(ownerKey);
-        setSheetTab("rounds");
-        setSheetOpen(true);
+        openRoomSheet("rounds");
       },
     });
     titleMenuItems.push({
@@ -3884,9 +4892,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       icon: "slider.horizontal.3",
       onPress: () => {
         void Haptics.selectionAsync();
-        cancelPendingDiscussionModelPicker(ownerKey);
-        setSheetTab("channels");
-        setSheetOpen(true);
+        openRoomSheet("channels");
       },
     });
   }
@@ -3899,9 +4905,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       icon: "person.2",
       onPress: () => {
         void Haptics.selectionAsync();
-        cancelPendingDiscussionModelPicker(ownerKey);
-        setSheetTab("members");
-        setSheetOpen(true);
+        openRoomSheet("members");
       },
     });
   }
@@ -3947,9 +4951,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
       icon: "list.bullet.indent",
       onPress: () => {
         void Haptics.selectionAsync();
-        cancelPendingDiscussionModelPicker(ownerKey);
-        setSheetTab("rounds");
-        setSheetOpen(true);
+        openRoomSheet("rounds");
       },
     });
     if (canImplement) {
@@ -3963,14 +4965,14 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
         },
       });
     }
-    if (canConfigureAutopilot) {
+    if (autopilotDisplay?.canEditRule ? canConfigureAutopilot : canStartNewAutopilot) {
       roomMenuItems.push({
         id: "autopilot",
         title: autopilotDisplay?.canEditRule ? gt`Edit Autopilot rule…` : gt`Autopilot…`,
         icon: "bolt.circle",
         onPress: () => {
           void Haptics.selectionAsync();
-          openAutopilotSheet();
+          openAutopilotSheet({ forceStartNew: !autopilotDisplay?.canEditRule });
         },
       });
     }
@@ -4183,6 +5185,12 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
           pendingReplyNames={isObservedTurn ? pendingReplyNamesForLatestTurn : undefined}
           onSelectIndependentTab={handleSelectIndependentTab}
           onJumpToRow={handleJumpToRow}
+          onOpenReferencedThread={(ref) =>
+            openImplementationThreadRoute(navigation, ref.environmentId, ref.threadId)
+          }
+          onOpenReferencedDiscussion={(ref) =>
+            openSourceDiscussionRoute(navigation, ref.environmentId, ref.runId)
+          }
         />
       );
     }
@@ -4501,7 +5509,28 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                       </Text>
                     </Pressable>
                     <View className="shrink-0 flex-row items-center gap-2">
-                      {canStageReview || canReopenForReview ? (
+                      {canOfferDiscussionImplementationMergeAction({
+                        impl: effectiveTopStrip.implementation,
+                        canMergeBranch,
+                        hasProjectCwd: Boolean(project?.workspaceRoot),
+                      }) ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={gt`Merge local branch`}
+                          hitSlop={6}
+                          onPress={() => {
+                            void Haptics.selectionAsync();
+                            openMergeSheet(effectiveTopStrip.implementation);
+                          }}
+                          className="h-6 items-center justify-center rounded-full border border-border bg-card px-2.5 py-0 active:opacity-75"
+                        >
+                          <Text className="font-t3-medium text-2xs leading-none text-foreground">
+                            {gt({ context: "verb, opens local branch merge confirmation" })`Merge`}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                      {canReviewDiscussionImplementation(effectiveTopStrip.implementation) &&
+                      (canStageReview || canReopenForReview) ? (
                         <Pressable
                           accessibilityRole="button"
                           accessibilityLabel={ended ? gt`Reopen and review` : gt`Review changes`}
@@ -4852,9 +5881,13 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                       {canMutateAutopilot && autopilotDisplay.canResume ? (
                         <Pressable
                           accessibilityRole="button"
-                          accessibilityLabel={gt({
-                            context: "verb, resumes discussion autopilot",
-                          })`Resume`}
+                          accessibilityLabel={
+                            autopilotDisplay.resumeActionKind === "reauthorize"
+                              ? gt`Confirm & resume`
+                              : gt({
+                                  context: "verb, resumes discussion autopilot",
+                                })`Resume`
+                          }
                           disabled={mutatingAutopilot}
                           hitSlop={4}
                           onPress={() => {
@@ -4866,7 +5899,9 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                           }`}
                         >
                           <Text className="font-t3-semibold text-2xs text-primary-foreground">
-                            {gt({ context: "verb, resumes discussion autopilot" })`Resume`}
+                            {autopilotDisplay.resumeActionKind === "reauthorize"
+                              ? gt`Confirm & resume`
+                              : gt({ context: "verb, resumes discussion autopilot" })`Resume`}
                           </Text>
                         </Pressable>
                       ) : null}
@@ -4900,7 +5935,23 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                           </Text>
                         </Pressable>
                       ) : null}
-                      {canConfigureAutopilot &&
+                      {canMergeDeliveredAutopilot && autopilotDeliveredImplementation ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={gt`Merge local branch`}
+                          hitSlop={4}
+                          onPress={() => {
+                            void Haptics.selectionAsync();
+                            openMergeSheet(autopilotDeliveredImplementation);
+                          }}
+                          className="h-7 items-center justify-center rounded-full border border-border bg-card px-2.5 active:opacity-75"
+                        >
+                          <Text className="font-t3-medium text-2xs text-foreground">
+                            {gt({ context: "verb, opens local branch merge confirmation" })`Merge`}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                      {canStartNewAutopilot &&
                       autopilotDisplay.canStart &&
                       !autopilotDisplay.canStop ? (
                         <Pressable
@@ -4910,7 +5961,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                           hitSlop={4}
                           onPress={() => {
                             void Haptics.selectionAsync();
-                            openAutopilotSheet();
+                            openAutopilotSheet({ forceStartNew: true });
                           }}
                           className={`h-7 items-center justify-center rounded-full bg-primary px-2.5 active:opacity-75 ${
                             mutatingAutopilot ? "opacity-50" : ""
@@ -5139,10 +6190,17 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                   const member = members[index];
                   if (!member) return [];
                   const provider = providerForInstance(serverConfig, member.instanceId);
+                  const account = resolveDiscussionAccountDisplay({
+                    instanceId: member.instanceId,
+                    providers: autopilotAccountProviders,
+                    protocolName: member.name,
+                    peerInstanceIds: members.map((item) => item.instanceId),
+                  });
                   return [
                     {
                       index,
                       name: member.name,
+                      accountTag: account.tag,
                       ...(provider
                         ? { provider: { driver: provider.driver, iconUrl: provider.iconUrl } }
                         : {}),
@@ -5168,12 +6226,32 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 runningProgress={runningProgress}
                 stagedReview={audience === null && !ended ? stagedReview : null}
                 onClearStagedReview={() => clearStagedDiscussionReview(environmentId, runId)}
+                selectedReferences={currentSelectedReferences}
+                onRemoveReference={(contextId) =>
+                  setSelectedReferencesForScope(
+                    scope,
+                    currentSelectedReferences.filter((item) => item.contextId !== contextId),
+                  )
+                }
+                onOpenReferencePicker={!ended ? () => setReferencePickerOpen(true) : undefined}
                 busy={busy}
                 disabledReason={composerDisabledReason}
                 onSend={(opts) => void handleSend(opts)}
                 bottomInset={composerBottomInset}
               />
             </KeyboardStickyView>
+
+            {referencePickerOpen ? (
+              <DiscussionReferencePickerSheet
+                environmentId={environmentId}
+                currentRunId={runId}
+                threadShells={pickerThreadShells}
+                discussions={pickerDiscussions}
+                selectedReferences={currentSelectedReferences}
+                onChangeReferences={(next) => setSelectedReferencesForScope(scope, next)}
+                onClose={() => setReferencePickerOpen(false)}
+              />
+            ) : null}
 
             {/* Turn options native Sheet */}
             {optionsSheetOpen ? (
@@ -5242,12 +6320,73 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 onEditSummaryModel={openSummaryModelPicker}
                 onClearSummaryModel={() => void handleSetSummaryModel(null)}
                 implementations={resolvedImplementations.implementations}
+                projectCwd={project?.workspaceRoot ?? null}
+                autopilotRecord={autopilotRecord}
                 canStageReview={canStageReview}
                 canReopenForReview={canReopenForReview}
+                canMergeBranch={canMergeBranch}
+                canAbortMerge={canAbortMerge}
+                canRemoveWorktree={canCleanupWorktree}
                 onOpenImplementation={handleOpenImplementationThread}
                 onReviewImplementation={(impl) => void handleStageReviewForImplementation(impl)}
+                onMergeImplementation={(impl, status) => openMergeSheet(impl, status)}
+                onAbortImplementationMerge={(impl, status) => {
+                  if (status.targetCheckoutPath && status.activeMergeOperationId) {
+                    handleRequestAbortMerge(
+                      status.targetCheckoutPath,
+                      status.activeMergeOperationId,
+                      { impl },
+                    );
+                  }
+                }}
+                onCleanupImplementationWorktree={(impl, status) =>
+                  handleRequestCleanupWorktree(impl, status)
+                }
                 onRemoveImplementation={run && canUpdate ? handleRemoveImplementation : undefined}
                 onClose={() => setSheetOpen(false)}
+              />
+            ) : null}
+
+            {/* Local branch merge confirmation & conflict resolution Sheet */}
+            {!sheetOpen && !statusSheetOpen && mergeSheet !== null ? (
+              <DiscussionMergeBranchSheet
+                state={mergeSheet}
+                canMergeBranch={canMergeBranch}
+                canAbortMerge={canAbortMerge}
+                canRemoveWorktree={
+                  canCleanupWorktree &&
+                  !(
+                    isDiscussionAutopilotActive(autopilotRecord) &&
+                    (autopilotRecord?.activeThreadId === mergeSheet.impl.link.threadId ||
+                      autopilotRecord?.implementer.continueThreadId ===
+                        mergeSheet.impl.link.threadId)
+                  )
+                }
+                onRefreshStatus={() => void refreshMergeSheetStatus(mergeSheet.impl)}
+                onConfirmMerge={() => void handleConfirmLocalMerge()}
+                onStartAbortConfirm={(targetCheckoutPath, operationId) => {
+                  setMergeSheet((current) =>
+                    current && current.impl.link.threadId === mergeSheet.impl.link.threadId
+                      ? { ...current, confirmingAbort: { targetCheckoutPath, operationId } }
+                      : current,
+                  );
+                }}
+                onCancelAbortConfirm={() => {
+                  setMergeSheet((current) =>
+                    current ? { ...current, confirmingAbort: null } : null,
+                  );
+                }}
+                onConfirmAbort={(targetCheckoutPath, operationId) =>
+                  handleConfirmSheetAbortMerge(targetCheckoutPath, operationId)
+                }
+                onRequestCleanupWorktree={() =>
+                  handleRequestCleanupWorktree(mergeSheet.impl, mergeSheet.status)
+                }
+                onClose={() => {
+                  if (!mergeSheet.submitting && !mergeSheet.aborting && !mergeSheet.cleaningUp) {
+                    setMergeSheet(null);
+                  }
+                }}
               />
             ) : null}
 
@@ -5312,6 +6451,29 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                       </Pressable>
                       <View className="shrink-0 flex-row items-center gap-2">
                         {topStrip.kind === "impl-ready" &&
+                        canOfferDiscussionImplementationMergeAction({
+                          impl: topStrip.implementation,
+                          canMergeBranch,
+                          hasProjectCwd: Boolean(project?.workspaceRoot),
+                        }) ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={gt`Merge local branch`}
+                            onPress={() => {
+                              void Haptics.selectionAsync();
+                              openMergeSheet(topStrip.implementation);
+                            }}
+                            className="h-7 items-center justify-center rounded-full border border-border bg-card px-2.5 active:opacity-75"
+                          >
+                            <Text className="font-t3-medium text-2xs text-foreground">
+                              {gt({
+                                context: "verb, opens local branch merge confirmation",
+                              })`Merge`}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                        {topStrip.kind === "impl-ready" &&
+                        canReviewDiscussionImplementation(topStrip.implementation) &&
                         (canStageReview || canReopenForReview) ? (
                           <Pressable
                             accessibilityRole="button"
@@ -5447,6 +6609,41 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                           </Text>
                         ) : null}
 
+                        {autopilotDeliveryCompare?.differsFromStart &&
+                        (autopilotDeliveryCompare.refName || autopilotDeliveryCompare.oid) ? (
+                          <Text
+                            className={`text-2xs ${
+                              autopilotDisplay.tone === "warning"
+                                ? "text-warning-foreground"
+                                : "text-foreground-muted"
+                            }`}
+                          >
+                            {(() => {
+                              const startLabel =
+                                autopilotRecord.startBranch?.trim() ||
+                                formatShortCommitOid(autopilotRecord.initialBaseRef) ||
+                                null;
+                              const compareLabel =
+                                autopilotDeliveryCompare.refName ||
+                                formatShortCommitOid(autopilotDeliveryCompare.oid) ||
+                                "";
+                              return startLabel
+                                ? gt`Start: ${{ start: startLabel }} · Delivery compare: ${{ target: compareLabel }}`
+                                : gt`Delivery compare: ${{ target: compareLabel }}`;
+                            })()}
+                          </Text>
+                        ) : null}
+
+                        {autopilotBindingChangeLines.length > 0 ? (
+                          <View className="gap-1 rounded-xl border border-warning-border bg-card/70 px-2.5 py-1.5">
+                            {autopilotBindingChangeLines.map((line) => (
+                              <Text key={line} className="text-2xs leading-relaxed text-foreground">
+                                {line}
+                              </Text>
+                            ))}
+                          </View>
+                        ) : null}
+
                         {autopilotRecord.pauseEvidence ? (
                           <View className="rounded-xl border border-warning-border bg-card/70 px-2.5 py-1.5">
                             <Text className="text-2xs leading-relaxed text-foreground">
@@ -5479,6 +6676,27 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                       </View>
 
                       <View className="flex-row flex-wrap items-center gap-1.5">
+                        {canMergeDeliveredAutopilot && autopilotDeliveredImplementation ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={gt`Merge local branch`}
+                            hitSlop={4}
+                            onPress={() => {
+                              void Haptics.selectionAsync();
+                              openMergeSheet(autopilotDeliveredImplementation);
+                            }}
+                            className="h-8 flex-row items-center justify-center gap-1 rounded-full bg-primary px-3 active:opacity-75"
+                          >
+                            <SymbolView
+                              name={PullRequestGlyph.merged}
+                              size={12}
+                              tintColorClassName="accent-primary-foreground"
+                            />
+                            <Text className="font-t3-semibold text-xs text-primary-foreground">
+                              {gt`Merge branch`}
+                            </Text>
+                          </Pressable>
+                        ) : null}
                         {autopilotRecord.activeThreadId ? (
                           <Pressable
                             accessibilityRole="button"
@@ -5533,9 +6751,13 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                         {canMutateAutopilot && autopilotDisplay.canResume ? (
                           <Pressable
                             accessibilityRole="button"
-                            accessibilityLabel={gt({
-                              context: "verb, resumes discussion autopilot",
-                            })`Resume`}
+                            accessibilityLabel={
+                              autopilotDisplay.resumeActionKind === "reauthorize"
+                                ? gt`Confirm & resume`
+                                : gt({
+                                    context: "verb, resumes discussion autopilot",
+                                  })`Resume`
+                            }
                             disabled={mutatingAutopilot}
                             hitSlop={4}
                             onPress={() => {
@@ -5548,7 +6770,9 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                             }`}
                           >
                             <Text className="font-t3-semibold text-xs text-primary-foreground">
-                              {gt({ context: "verb, resumes discussion autopilot" })`Resume`}
+                              {autopilotDisplay.resumeActionKind === "reauthorize"
+                                ? gt`Confirm & resume`
+                                : gt({ context: "verb, resumes discussion autopilot" })`Resume`}
                             </Text>
                           </Pressable>
                         ) : null}
@@ -5603,7 +6827,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                             </Text>
                           </Pressable>
                         ) : null}
-                        {canConfigureAutopilot && autopilotDisplay.canStart ? (
+                        {canStartNewAutopilot && autopilotDisplay.canStart ? (
                           <Pressable
                             accessibilityRole="button"
                             accessibilityLabel={gt`Autopilot…`}
@@ -5612,7 +6836,7 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                             onPress={() => {
                               void Haptics.selectionAsync();
                               setStatusSheetOpen(false);
-                              openAutopilotSheet();
+                              openAutopilotSheet({ forceStartNew: true });
                             }}
                             className={`h-8 items-center justify-center rounded-full bg-primary px-3 active:opacity-75 ${
                               mutatingAutopilot ? "opacity-50" : ""
@@ -5942,6 +7166,22 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
               <DiscussionAutopilotSheet
                 draft={autopilotDraft}
                 autopilotRecord={autopilotRecord}
+                resumePreflight={autopilotResumePreflight}
+                startBranchOptions={resolvedStartBranches.options}
+                defaultStartBranchLabel={resolvedUnfilteredStartBranches.currentBranch}
+                isDetachedStartHead={isWorkspaceDetached}
+                startBranchLoading={startBranchLoading}
+                startBranchSearchQuery={startBranchSearchQuery}
+                onChangeStartBranchSearchQuery={setStartBranchSearchQuery}
+                startBranchTotalCount={startBranchTotalCount}
+                hasMoreStartBranches={hasMoreStartBranches}
+                loadingMoreStartBranches={activeStartBranchPages.isFetchingNextPage}
+                searchingStartBranches={startBranchSearching}
+                onLoadMoreStartBranches={activeStartBranchPages.loadNext}
+                startPointPreview={implementationStartPointPreview}
+                startPointPreviewLoading={implementationStartPointLoading}
+                startPointPreviewError={implementationStartPointError}
+                forceStartNew={autopilotSheetForceNew}
                 supportsContinue={supportsDiscussionAutopilotContinue}
                 existingThreadBranch={
                   autopilotRecord?.activeThreadId
@@ -5986,7 +7226,9 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 onSubmitUpdateRule={(andResume) => void handleSubmitUpdateAutopilotRule(andResume)}
                 onClose={() => {
                   if (!autopilotSubmitting) {
+                    setAutopilotStoppedReplaceId(null);
                     setAutopilotSheetOpen(false);
+                    setAutopilotSheetForceNew(false);
                   }
                 }}
               />
@@ -6009,6 +7251,20 @@ export function DiscussionRoomView(props: DiscussionRoomViewProps) {
                 }
                 memberMemoryEligibility={implementMemberMemoryEligibility}
                 continueCandidates={resolvedImplementations.continueCandidates}
+                startBranchOptions={resolvedStartBranches.options}
+                defaultStartBranchLabel={resolvedUnfilteredStartBranches.currentBranch}
+                isDetachedStartHead={isWorkspaceDetached}
+                startBranchLoading={startBranchLoading}
+                startBranchSearchQuery={startBranchSearchQuery}
+                onChangeStartBranchSearchQuery={setStartBranchSearchQuery}
+                startBranchTotalCount={startBranchTotalCount}
+                hasMoreStartBranches={hasMoreStartBranches}
+                loadingMoreStartBranches={activeStartBranchPages.isFetchingNextPage}
+                searchingStartBranches={startBranchSearching}
+                onLoadMoreStartBranches={activeStartBranchPages.loadNext}
+                startPointPreview={implementationStartPointPreview}
+                startPointPreviewLoading={implementationStartPointLoading}
+                startPointPreviewError={implementationStartPointError}
                 submitting={implementSubmitting}
                 error={implementError}
                 pendingLinkThreadId={

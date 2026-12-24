@@ -92,6 +92,7 @@ describe("buildSidebarThreadMenuItems", () => {
       canTriage: true,
       grouped: false,
       branch: "main",
+      canAddToChat: true,
       canShareWithGuest: true,
       canContinueElsewhere: true,
       canMoveWorkspace: true,
@@ -102,6 +103,7 @@ describe("buildSidebarThreadMenuItems", () => {
         ...(item.disabled ? [item.id] : []),
         ...disabled(item.children ?? []),
       ]);
+    expect(items.some((item) => item.id === "add-to-chat" && !item.disabled)).toBe(true);
     expect(disabled(items)).toEqual([
       "pin",
       "rename",

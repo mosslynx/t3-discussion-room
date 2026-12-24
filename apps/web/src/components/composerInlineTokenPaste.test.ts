@@ -11,8 +11,9 @@ import {
   discussionContextRecord,
   threadContextRecord,
 } from "@t3tools/shared/composerContextReferences";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
+import { serverEnvironment } from "~/state/server";
 import { importPastedComposerText, readPastedComposerClipboard } from "./composerInlineTokenPaste";
 
 const thread = {
@@ -101,6 +102,20 @@ describe("importPastedComposerText", () => {
     expect(importPastedComposerText(bareDeepLink, importAll([]))).toBe(
       `Check ${discussionChip("Discussion")} please`,
     );
+
+    const spy = vi
+      .spyOn(serverEnvironment, "readCachedDiscussionTitle")
+      .mockReturnValue("Cached architecture review");
+    try {
+      const bareWithCachedTitle = clipboard({
+        "text/plain": "Check t3code://discussions/env-1/run-1 please",
+      });
+      expect(importPastedComposerText(bareWithCachedTitle, importAll([]))).toBe(
+        `Check ${discussionChip("Cached architecture review")} please`,
+      );
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("imports CRLF and CR clipboard text with LF line breaks", () => {

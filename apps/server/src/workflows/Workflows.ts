@@ -2,6 +2,11 @@ import {
   type AuthEnvironmentScope,
   type AuthSessionId,
   type DiscussionAction,
+  type DiscussionAutopilotResumePreflightInput,
+  type DiscussionAutopilotResumePreflightResult,
+  type DiscussionImplementationStartPointInput,
+  type DiscussionImplementationStartPointResult,
+  type ThreadId,
   type WorkflowCounts,
   type WorkflowHook,
   WorkflowQuestion,
@@ -138,6 +143,21 @@ export class Workflows extends Context.Service<
       input: WorkflowStartDiscussionImplementationInput,
       callerAuth?: StageReviewCallerAuthorization,
     ) => Effect.Effect<WorkflowStartDiscussionImplementationResult, WorkflowError>;
+    readonly previewDiscussionImplementationStart: (
+      input: DiscussionImplementationStartPointInput,
+    ) => Effect.Effect<DiscussionImplementationStartPointResult, WorkflowError>;
+    readonly preflightDiscussionAutopilotResume: (
+      input: DiscussionAutopilotResumePreflightInput,
+      callerAuth?: StageReviewCallerAuthorization,
+    ) => Effect.Effect<DiscussionAutopilotResumePreflightResult, WorkflowError>;
+    /** Returns a user-facing reason when an active discussion Autopilot or stage review blocks worktree cleanup. */
+    readonly getThreadWorktreeCleanupBlocker: (
+      threadId: ThreadId,
+    ) => Effect.Effect<string | null, never>;
+    /** Marks any discussion implementation links targeting `threadId` with `workspace: "worktree"` on cleanup. */
+    readonly markImplementationWorktreeCleanedUp: (
+      threadId: ThreadId,
+    ) => Effect.Effect<void, never>;
     /** Run a paused run's failed step again. */
     readonly resume: (runId: string) => Effect.Effect<void, WorkflowError>;
     readonly cancel: (runId: string, reason?: string) => Effect.Effect<void, WorkflowError>;
@@ -241,6 +261,18 @@ export const disabled = Workflows.of({
   signal: refuse,
   updateDiscussion: refuse,
   startDiscussionImplementation: refuse,
+  previewDiscussionImplementationStart: refuse,
+  preflightDiscussionAutopilotResume: refuse,
+  getThreadWorktreeCleanupBlocker: Effect.fn("Workflows.getThreadWorktreeCleanupBlocker")(
+    function* () {
+      return yield* Effect.succeed<string | null>(null);
+    },
+  ),
+  markImplementationWorktreeCleanedUp: Effect.fn("Workflows.markImplementationWorktreeCleanedUp")(
+    function* () {
+      return yield* Effect.void;
+    },
+  ),
   answer: refuse,
   resume: refuse,
   cancel: refuse,
@@ -302,6 +334,8 @@ export const off = Workflows.of({
   signal: refuseOff,
   updateDiscussion: refuseOff,
   startDiscussionImplementation: refuseOff,
+  previewDiscussionImplementationStart: refuseOff,
+  preflightDiscussionAutopilotResume: refuseOff,
   answer: refuseOff,
   resume: refuseOff,
   cancel: refuseOff,

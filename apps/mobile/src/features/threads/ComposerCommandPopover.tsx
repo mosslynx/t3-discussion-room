@@ -52,6 +52,16 @@ export type ComposerCommandItem =
     }
   | {
       readonly id: string;
+      readonly type: "discussion";
+      readonly discussion: {
+        readonly environmentId: EnvironmentId;
+        readonly runId: string;
+      };
+      readonly label: string;
+      readonly description: string;
+    }
+  | {
+      readonly id: string;
       readonly type: "environment";
       readonly environmentId: EnvironmentId;
       readonly machine: EnvironmentMachineKind;
@@ -137,6 +147,8 @@ function itemIcon(item: ComposerCommandItem, m: M): AppSymbolName | null {
       return null;
     case "thread":
       return "text.bubble";
+    case "discussion":
+      return "bubble.left.and.bubble.right";
     case "environment":
       return ENVIRONMENT_MACHINE_SYMBOLS[item.machine];
   }
@@ -224,7 +236,7 @@ const CommandRow = memo(function CommandRow(props: {
       <Text
         className={cn(
           "shrink-0 text-base font-t3-medium text-foreground",
-          props.item.type === "thread" && "max-w-[45%]",
+          (props.item.type === "thread" || props.item.type === "discussion") && "max-w-[45%]",
         )}
         numberOfLines={1}
       >

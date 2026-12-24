@@ -2,9 +2,11 @@ import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  matchComposerDiscussionItems,
   matchComposerEnvironmentItems,
   matchComposerProjectItems,
   matchComposerThreadItems,
+  type ComposerDiscussionCandidate,
   type ComposerProjectCandidate,
   type ComposerThreadCandidate,
 } from "./composerThreadItems.ts";
@@ -200,5 +202,138 @@ describe("matchComposerEnvironmentItems", () => {
       }).map((item) => item.label);
     expect(labelsFor("Ada’s MacBook Pro", "ada's")).toEqual(["Ada’s MacBook Pro"]);
     expect(labelsFor("Café Mac", "cafe")).toEqual(["Café Mac"]);
+  });
+});
+
+it("excludes internal discussion member threads when excludeDiscussionMemberThreads is set", () => {
+  const items = matchComposerThreadItems({
+    threadOpens: makeThreadOpenLedger(),
+    shells: [
+      shell("regular", "Auth refactor notes"),
+      shell("member", "Auth refactor member", {
+        workflowRun: {
+          environmentId,
+          runId: "disc-1",
+          workflow: "t3.discussion",
+          step: "reply-0-0-0",
+          discussion: true,
+        },
+      }),
+      shell("impl", "Auth refactor impl", {
+        workflowRun: {
+          environmentId,
+          runId: "disc-1",
+          workflow: "t3.discussion",
+          step: "impl-1",
+        },
+      }),
+    ],
+    environmentId,
+    linkedEnvironments: new Map(),
+    excludeThreadId: null,
+    excludeDiscussionMemberThreads: true,
+    query: "auth",
+    now: Date.parse("2026-10-23T00:00:00.000Z"),
+  });
+  expect(items.map((item) => item.thread.threadId)).toEqual(["regular", "impl"]);
+});
+
+describe("matchComposerDiscussionItems", () => {
+  const vps = EnvironmentId.make("env-vps");
+  const discussions: ReadonlyArray<ComposerDiscussionCandidate> = [
+    {
+      environmentId,
+      runId: "run-current",
+      title: "WAL caching architecture",
+      updatedAt: "2026-10-22T00:00:00.000Z",
+    },
+    {
+      environmentId,
+      runId: "run-prefix",
+      title: "WAL mode rollout plan",
+      updatedAt: "2026-10-20T00:00:00.000Z",
+    },
+    {
+      environmentId,
+      runId: "run-sub",
+      title: "Compare SQLite WAL tuning",
+      updatedAt: "2026-10-21T00:00:00.000Z",
+    },
+    {
+      environmentId,
+      runId: "run-archived",
+      title: "WAL legacy notes",
+      updatedAt: "2026-10-22T12:00:00.000Z",
+      archived: true,
+    },
+    {
+      environmentId: vps,
+      runId: "run-remote",
+      title: "WAL remote benchmark",
+      updatedAt: "2026-10-19T00:00:00.000Z",
+    },
+    {
+      environmentId: EnvironmentId.make("env-unlinked"),
+      runId: "run-unlinked",
+      title: "WAL unlinked",
+      updatedAt: "2026-10-22T00:00:00.000Z",
+    },
+  ];
+
+  it("matches local and linked discussions, excludes self and archived, and ranks prefix ahead of word match", () => {
+    const items = matchComposerDiscussionItems({
+      discussions,
+      environmentId,
+      linkedEnvironments: new Map([[vps, "Hetzner VPS"]]),
+      excludeRunId: "run-current",
+      query: "wal",
+      now: Date.parse("2026-10-23T00:00:00.000Z"),
+    });
+    expect(items).toEqual([
+      {
+        id: `discussion:${environmentId}:run-prefix`,
+        type: "discussion",
+        discussion: { environmentId, runId: "run-prefix" },
+        label: "WAL mode rollout plan",
+        description: "Discussion",
+      },
+      {
+        id: `discussion:${vps}:run-remote`,
+        type: "discussion",
+        discussion: { environmentId: vps, runId: "run-remote" },
+        label: "WAL remote benchmark",
+        description: "Discussion on Hetzner VPS",
+      },
+      {
+        id: `discussion:${environmentId}:run-sub`,
+        type: "discussion",
+        discussion: { environmentId, runId: "run-sub" },
+        label: "Compare SQLite WAL tuning",
+        description: "Discussion",
+      },
+    ]);
+  });
+
+  it("returns empty on blank query unless allowEmptyQuery is set (for mobile touch pickers)", () => {
+    expect(
+      matchComposerDiscussionItems({
+        discussions,
+        environmentId,
+        linkedEnvironments: new Map(),
+        excludeRunId: "run-current",
+        query: "",
+        now: Date.parse("2026-10-23T00:00:00.000Z"),
+      }),
+    ).toEqual([]);
+    const recent = matchComposerDiscussionItems({
+      discussions,
+      environmentId,
+      linkedEnvironments: new Map(),
+      excludeRunId: "run-current",
+      allowEmptyQuery: true,
+      query: "",
+      now: Date.parse("2026-10-23T00:00:00.000Z"),
+    });
+    expect(recent.map((item) => item.discussion.runId)).toEqual(["run-sub", "run-prefix"]);
   });
 });

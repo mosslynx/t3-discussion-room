@@ -5,8 +5,13 @@ import {
   type DiscussionMemberMemoryEligibility,
 } from "@t3tools/client-runtime/discussion";
 import {
+  resolveDiscussionAccountDisplay,
+  serverProvidersToDiscussionAccountEntries,
+} from "@t3tools/client-runtime/state/provider-instance-display";
+import {
   DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS,
   DISCUSSION_STAGE_REVIEW_MAX_AUTO_REVISIONS_PRESETS,
+  type DiscussionImplementationStartPointResult,
   type DiscussionStageReviewFollowUps,
   type DiscussionStageReviewMaxAutoRevisions,
   type DiscussionInput,
@@ -35,7 +40,13 @@ import {
   modelDisplayLabel,
   providerForInstance,
   resolveDiscussionMemberMemoryToggleState,
+  resolveDiscussionWorktreeStartSubmitGate,
+  type DiscussionStartBranchOption,
 } from "./discussionHelpers";
+import {
+  DiscussionStartBranchPicker,
+  DiscussionStartPointBanner,
+} from "./DiscussionStartPointBanner";
 
 export interface DiscussionImplementDraft {
   readonly draftId: string;
@@ -46,6 +57,7 @@ export interface DiscussionImplementDraft {
   readonly selectedMemberIndex: number | null;
   readonly customModelSelection: ModelSelection | null;
   readonly workspaceMode: "worktree" | "local";
+  readonly startBranch: string | null;
   readonly inheritMemberMemory: boolean;
   readonly useSwarm: boolean;
   readonly stageReviewEnabled: boolean;
@@ -74,6 +86,20 @@ export interface DiscussionImplementSheetProps {
   readonly hasBlockingStageReview?: boolean;
   readonly memberMemoryEligibility: ReadonlyMap<number, DiscussionMemberMemoryEligibility>;
   readonly continueCandidates: ReadonlyArray<DiscussionLinkableImplementation>;
+  readonly startBranchOptions?: ReadonlyArray<DiscussionStartBranchOption> | undefined;
+  readonly defaultStartBranchLabel?: string | null | undefined;
+  readonly isDetachedStartHead?: boolean | undefined;
+  readonly startBranchLoading?: boolean | undefined;
+  readonly startBranchSearchQuery?: string | undefined;
+  readonly onChangeStartBranchSearchQuery?: ((query: string) => void) | undefined;
+  readonly startBranchTotalCount?: number | undefined;
+  readonly hasMoreStartBranches?: boolean | undefined;
+  readonly loadingMoreStartBranches?: boolean | undefined;
+  readonly searchingStartBranches?: boolean | undefined;
+  readonly onLoadMoreStartBranches?: (() => void) | undefined;
+  readonly startPointPreview?: DiscussionImplementationStartPointResult | null | undefined;
+  readonly startPointPreviewLoading?: boolean | undefined;
+  readonly startPointPreviewError?: string | null | undefined;
   readonly submitting: boolean;
   readonly error: string | null;
   readonly pendingLinkThreadId?: ThreadId | null;
@@ -89,7 +115,8 @@ export interface DiscussionImplementSheetProps {
 
 export function DiscussionImplementSheet(props: DiscussionImplementSheetProps) {
   const gt = useGT();
-  const { draft, continueCandidates, members, activeMembers, selections, serverConfig } = props;
+  const { draft, members, activeMembers, selections, serverConfig } = props;
+  const continueCandidates = props.continueCandidates.filter((item) => item.canContinue);
   const disabled = props.submitting;
   const effectiveMode: DiscussionImplementationMode = draft.mode;
   const showTargetSection = continueCandidates.length > 0 || effectiveMode === "continue";
@@ -214,8 +241,17 @@ export function DiscussionImplementSheet(props: DiscussionImplementSheetProps) {
     props.onChangeDraft((current) => ({ ...current, workspaceMode }));
   };
 
+  const startPointGate = resolveDiscussionWorktreeStartSubmitGate({
+    isWorktreeNew: effectiveMode === "new" && draft.workspaceMode === "worktree",
+    selectedStartBranch: draft.startBranch,
+    preview: props.startPointPreview,
+    previewLoading: props.startPointPreviewLoading === true,
+    previewError: props.startPointPreviewError,
+  });
+
   const canSubmit =
     !disabled &&
+    !startPointGate.blocked &&
     draft.brief.trim().length > 0 &&
     (effectiveMode === "continue"
       ? selectedContinueTarget !== null
@@ -441,7 +477,18 @@ export function DiscussionImplementSheet(props: DiscussionImplementSheetProps) {
                         selected ? "text-primary-foreground" : "text-foreground",
                       )}
                     >
-                      {member.name}
+                      {(() => {
+                        const account = resolveDiscussionAccountDisplay({
+                          instanceId: member.instanceId,
+                          providers: serverProvidersToDiscussionAccountEntries(
+                            serverConfig?.providers ?? [],
+                            serverConfig?.settings.providerInstances,
+                          ),
+                          protocolName: member.name,
+                          peerInstanceIds: members.map((item) => item.instanceId),
+                        });
+                        return account.tag ? `${member.name} · ${account.tag}` : member.name;
+                      })()}
                     </Text>
                   </Pressable>
                 );
@@ -612,6 +659,34 @@ export function DiscussionImplementSheet(props: DiscussionImplementSheetProps) {
                 />
               </View>
             ) : null}
+          </View>
+        ) : null}
+
+        {draft.mode === "new" && draft.workspaceMode === "worktree" ? (
+          <View className="gap-2">
+            <DiscussionStartBranchPicker
+              branches={props.startBranchOptions ?? []}
+              selectedBranch={draft.startBranch}
+              defaultBranchLabel={props.defaultStartBranchLabel ?? null}
+              isDetachedHead={props.isDetachedStartHead}
+              loading={props.startBranchLoading}
+              disabled={disabled}
+              searchQuery={props.startBranchSearchQuery}
+              onChangeSearchQuery={props.onChangeStartBranchSearchQuery}
+              totalBranchCount={props.startBranchTotalCount}
+              hasMoreBranches={props.hasMoreStartBranches}
+              loadingMoreBranches={props.loadingMoreStartBranches}
+              searchingBranches={props.searchingStartBranches}
+              onLoadMoreBranches={props.onLoadMoreStartBranches}
+              onSelectBranch={(nextBranch) =>
+                props.onChangeDraft((current) => ({ ...current, startBranch: nextBranch }))
+              }
+            />
+            <DiscussionStartPointBanner
+              preview={props.startPointPreview}
+              loading={props.startPointPreviewLoading}
+              error={props.startPointPreviewError}
+            />
           </View>
         ) : null}
 

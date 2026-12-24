@@ -1,12 +1,24 @@
 import {
   canUseDiscussionSwarmToggle,
+  formatDiscussionAutopilotBindingFieldLabel,
+  formatDiscussionAutopilotInteractionModeLabel,
+  formatDiscussionAutopilotModelOptionsSummary,
+  formatDiscussionAutopilotResumeUnrecoverableReason,
+  resolveAutopilotDeliveryCompareBase,
   type DiscussionImplementationMode,
   type DiscussionLinkableImplementation,
 } from "@t3tools/client-runtime/discussion";
 import {
+  resolveDiscussionAccountDisplay,
+  serverProvidersToDiscussionAccountEntries,
+} from "@t3tools/client-runtime/state/provider-instance-display";
+import {
   DISCUSSION_AUTOPILOT_MAX_PAUSE_RULE_CHARS,
   DISCUSSION_STAGE_REVIEW_FOLLOW_UP_PRESETS,
+  type DiscussionAutopilotBindingChangeField,
   type DiscussionAutopilotRecord,
+  type DiscussionAutopilotResumePreflightResult,
+  type DiscussionImplementationStartPointResult,
   type DiscussionInput,
   type DiscussionStageReviewFollowUps,
   type ModelSelection,
@@ -31,17 +43,26 @@ import { cn } from "../../lib/cn";
 import type { RuntimeModeChoice } from "../threads/thread-settings-options";
 import {
   formatDiscussionImplementationLabel,
+  formatShortCommitOid,
   modelDisplayLabel,
   providerForInstance,
+  resolveDiscussionWorktreeStartSubmitGate,
+  type DiscussionStartBranchOption,
 } from "./discussionHelpers";
+import {
+  DiscussionStartBranchPicker,
+  DiscussionStartPointBanner,
+} from "./DiscussionStartPointBanner";
 
 export interface DiscussionAutopilotDraft {
   readonly idempotencyKey: string;
+  readonly replaceAutopilotId?: string | null | undefined;
   readonly targetMode: DiscussionImplementationMode;
   readonly continueThreadId: ThreadId | null;
   readonly selectedMemberIndex: number | null;
   readonly customModelSelection: ModelSelection | null;
   readonly workspace: "worktree" | "root";
+  readonly startBranch: string | null;
   readonly runtimeMode: RuntimeMode;
   readonly inheritMemberMemory: boolean;
   readonly followUps: DiscussionStageReviewFollowUps;
@@ -52,6 +73,22 @@ export interface DiscussionAutopilotDraft {
 export interface DiscussionAutopilotSheetProps {
   readonly draft: DiscussionAutopilotDraft;
   readonly autopilotRecord: DiscussionAutopilotRecord | null;
+  readonly resumePreflight?: DiscussionAutopilotResumePreflightResult | null | undefined;
+  readonly startBranchOptions?: ReadonlyArray<DiscussionStartBranchOption> | undefined;
+  readonly defaultStartBranchLabel?: string | null | undefined;
+  readonly isDetachedStartHead?: boolean | undefined;
+  readonly startBranchLoading?: boolean | undefined;
+  readonly startBranchSearchQuery?: string | undefined;
+  readonly onChangeStartBranchSearchQuery?: ((query: string) => void) | undefined;
+  readonly startBranchTotalCount?: number | undefined;
+  readonly hasMoreStartBranches?: boolean | undefined;
+  readonly loadingMoreStartBranches?: boolean | undefined;
+  readonly searchingStartBranches?: boolean | undefined;
+  readonly onLoadMoreStartBranches?: (() => void) | undefined;
+  readonly startPointPreview?: DiscussionImplementationStartPointResult | null | undefined;
+  readonly startPointPreviewLoading?: boolean | undefined;
+  readonly startPointPreviewError?: string | null | undefined;
+  readonly forceStartNew?: boolean | undefined;
   readonly supportsContinue?: boolean | undefined;
   readonly existingThreadBranch?: string | null | undefined;
   readonly continueCandidates: ReadonlyArray<DiscussionLinkableImplementation>;
@@ -89,15 +126,16 @@ export function DiscussionAutopilotSheet(props: DiscussionAutopilotSheetProps) {
   const {
     draft,
     autopilotRecord,
-    continueCandidates,
     selectedContinueDetails,
     members,
     activeMembers,
     selections,
     serverConfig,
   } = props;
+  const continueCandidates = props.continueCandidates.filter((item) => item.canContinue);
   const disabled = props.submitting;
   const isEditingLiveRule =
+    props.forceStartNew !== true &&
     autopilotRecord !== null &&
     (autopilotRecord.status === "running" ||
       autopilotRecord.status === "waiting_on_user" ||
@@ -175,15 +213,124 @@ export function DiscussionAutopilotSheet(props: DiscussionAutopilotSheetProps) {
         (choice) => choice.mode === autopilotRecord.implementer.runtimeMode,
       )
     : undefined;
+  const accountProviders = serverProvidersToDiscussionAccountEntries(
+    serverConfig?.providers ?? [],
+    serverConfig?.settings.providerInstances,
+  );
+  const matchedResumePreflight =
+    autopilotRecord !== null &&
+    props.resumePreflight != null &&
+    (props.resumePreflight.autopilotId === undefined ||
+      props.resumePreflight.autopilotId === autopilotRecord.autopilotId)
+      ? props.resumePreflight
+      : null;
+  const resumeUnrecoverableReason =
+    matchedResumePreflight?._tag === "unrecoverable"
+      ? formatDiscussionAutopilotResumeUnrecoverableReason(
+          matchedResumePreflight.reasonCode,
+          matchedResumePreflight.reason,
+          m,
+        )
+      : null;
+  const bindingChanges: ReadonlyArray<{
+    readonly field: DiscussionAutopilotBindingChangeField;
+    readonly label: string;
+    readonly previous: string;
+    readonly current: string;
+  }> =
+    matchedResumePreflight?._tag === "reauthorize"
+      ? matchedResumePreflight.changedFields.map((field) => {
+          const label = formatDiscussionAutopilotBindingFieldLabel(field, m);
+          const { previousBinding, currentBinding } = matchedResumePreflight;
+          const formatRuntimeMode = (mode: RuntimeMode) => {
+            const choice = props.runtimeModeChoices.find((item) => item.mode === mode);
+            return choice ? m(choice.label) : mode;
+          };
+          switch (field) {
+            case "instance":
+              return {
+                field,
+                label,
+                previous: resolveDiscussionAccountDisplay({
+                  instanceId: previousBinding.modelSelection.instanceId,
+                  providers: accountProviders,
+                }).fullLabel,
+                current: resolveDiscussionAccountDisplay({
+                  instanceId: currentBinding.modelSelection.instanceId,
+                  providers: accountProviders,
+                }).fullLabel,
+              };
+            case "model":
+              return {
+                field,
+                label,
+                previous: modelDisplayLabel(serverConfig, previousBinding.modelSelection),
+                current: modelDisplayLabel(serverConfig, currentBinding.modelSelection),
+              };
+            case "modelOptions":
+              return {
+                field,
+                label,
+                previous: formatDiscussionAutopilotModelOptionsSummary(
+                  previousBinding.modelSelection.options,
+                  m,
+                ),
+                current: formatDiscussionAutopilotModelOptionsSummary(
+                  currentBinding.modelSelection.options,
+                  m,
+                ),
+              };
+            case "runtimeMode":
+              return {
+                field,
+                label,
+                previous: formatRuntimeMode(previousBinding.runtimeMode),
+                current: formatRuntimeMode(currentBinding.runtimeMode),
+              };
+            case "interactionMode":
+              return {
+                field,
+                label,
+                previous: formatDiscussionAutopilotInteractionModeLabel(
+                  previousBinding.interactionMode,
+                  m,
+                ),
+                current: formatDiscussionAutopilotInteractionModeLabel(
+                  currentBinding.interactionMode,
+                  m,
+                ),
+              };
+          }
+        })
+      : [];
+
+  const startPointGate = resolveDiscussionWorktreeStartSubmitGate({
+    isWorktreeNew:
+      !isEditingLiveRule && effectiveTargetMode === "new" && draft.workspace === "worktree",
+    selectedStartBranch: draft.startBranch,
+    preview: props.startPointPreview,
+    previewLoading: props.startPointPreviewLoading === true,
+    previewError: props.startPointPreviewError,
+  });
 
   const canSubmitStart =
     !disabled &&
+    !startPointGate.blocked &&
     props.runtimeModeDenialReason === null &&
     (effectiveTargetMode === "continue"
       ? selectedContinueCandidate !== null &&
         selectedContinueDetails !== null &&
         selectedContinueDetails !== undefined
       : activeModelSelection !== null);
+  const existingDeliveryCompare = autopilotRecord
+    ? resolveAutopilotDeliveryCompareBase(autopilotRecord)
+    : null;
+  const existingStartLabel =
+    autopilotRecord?.startBranch?.trim() ||
+    formatShortCommitOid(autopilotRecord?.initialBaseRef) ||
+    null;
+  const existingCompareLabel =
+    existingDeliveryCompare?.refName || formatShortCommitOid(existingDeliveryCompare?.oid) || null;
 
   return (
     <Sheet
@@ -203,23 +350,32 @@ export function DiscussionAutopilotSheet(props: DiscussionAutopilotSheetProps) {
         {props.error ? <ErrorBanner message={props.error} /> : null}
 
         {isEditingLiveRule && autopilotRecord ? (
-          <View className="flex-row flex-wrap items-center gap-1.5 rounded-2xl border border-border-subtle bg-grouped-card px-3 py-2.5">
-            <SymbolView name="bolt.circle" size={14} tintColorClassName="accent-primary" />
-            {existingImplementerLabel ? (
-              <Text className="font-t3-semibold text-xs text-foreground">
-                {existingImplementerLabel}
-              </Text>
-            ) : null}
-            <Text className="text-2xs text-foreground-muted">
-              {props.existingThreadBranch
-                ? props.existingThreadBranch
-                : autopilotRecord.implementer.workspace === "worktree"
-                  ? gt`New worktree`
-                  : gt`Current workspace`}
-            </Text>
-            {existingRuntimeChoice ? (
+          <View className="gap-1 rounded-2xl border border-border-subtle bg-grouped-card px-3 py-2.5">
+            <View className="flex-row flex-wrap items-center gap-1.5">
+              <SymbolView name="bolt.circle" size={14} tintColorClassName="accent-primary" />
+              {existingImplementerLabel ? (
+                <Text className="font-t3-semibold text-xs text-foreground">
+                  {existingImplementerLabel}
+                </Text>
+              ) : null}
               <Text className="text-2xs text-foreground-muted">
-                {`· ${m(existingRuntimeChoice.label)}`}
+                {props.existingThreadBranch
+                  ? props.existingThreadBranch
+                  : autopilotRecord.implementer.workspace === "worktree"
+                    ? gt`New worktree`
+                    : gt`Current workspace`}
+              </Text>
+              {existingRuntimeChoice ? (
+                <Text className="text-2xs text-foreground-muted">
+                  {`· ${m(existingRuntimeChoice.label)}`}
+                </Text>
+              ) : null}
+            </View>
+            {existingDeliveryCompare?.differsFromStart && existingCompareLabel ? (
+              <Text className="text-2xs text-foreground-muted">
+                {existingStartLabel
+                  ? gt`Start: ${{ start: existingStartLabel }} · Delivery compare: ${{ target: existingCompareLabel }}`
+                  : gt`Delivery compare: ${{ target: existingCompareLabel }}`}
               </Text>
             ) : null}
           </View>
@@ -467,7 +623,15 @@ export function DiscussionAutopilotSheet(props: DiscussionAutopilotSheetProps) {
                               selected ? "text-primary-foreground" : "text-foreground",
                             )}
                           >
-                            {member.name}
+                            {(() => {
+                              const account = resolveDiscussionAccountDisplay({
+                                instanceId: member.instanceId,
+                                providers: accountProviders,
+                                protocolName: member.name,
+                                peerInstanceIds: members.map((item) => item.instanceId),
+                              });
+                              return account.tag ? `${member.name} · ${account.tag}` : member.name;
+                            })()}
                           </Text>
                         </Pressable>
                       );
@@ -613,6 +777,37 @@ export function DiscussionAutopilotSheet(props: DiscussionAutopilotSheetProps) {
                       </View>
                     ) : null}
                   </View>
+                  {draft.workspace === "worktree" ? (
+                    <View className="gap-2 pt-1">
+                      <DiscussionStartBranchPicker
+                        branches={props.startBranchOptions ?? []}
+                        selectedBranch={draft.startBranch}
+                        defaultBranchLabel={props.defaultStartBranchLabel ?? null}
+                        isDetachedHead={props.isDetachedStartHead}
+                        loading={props.startBranchLoading}
+                        disabled={disabled}
+                        searchQuery={props.startBranchSearchQuery}
+                        onChangeSearchQuery={props.onChangeStartBranchSearchQuery}
+                        totalBranchCount={props.startBranchTotalCount}
+                        hasMoreBranches={props.hasMoreStartBranches}
+                        loadingMoreBranches={props.loadingMoreStartBranches}
+                        searchingBranches={props.searchingStartBranches}
+                        onLoadMoreBranches={props.onLoadMoreStartBranches}
+                        onSelectBranch={(nextBranch) =>
+                          props.onChangeDraft((current) => ({
+                            ...current,
+                            startBranch: nextBranch,
+                          }))
+                        }
+                      />
+                      <DiscussionStartPointBanner
+                        preview={props.startPointPreview}
+                        loading={props.startPointPreviewLoading}
+                        error={props.startPointPreviewError}
+                        showDeliveryCompareNote
+                      />
+                    </View>
+                  ) : null}
                   {draft.workspace === "root" ? (
                     <Text className="text-2xs leading-relaxed text-warning-foreground">
                       {gt`Current workspace requires clean commits between stages. Prefer a new worktree for uninterrupted Autopilot runs.`}
@@ -783,19 +978,50 @@ export function DiscussionAutopilotSheet(props: DiscussionAutopilotSheetProps) {
           </Text>
         </View>
 
+        {isEditingLiveRule && autopilotRecord?.status === "paused" && bindingChanges.length > 0 ? (
+          <View className="gap-1.5 rounded-2xl border border-warning-border bg-warning px-3 py-2.5">
+            <Text className="font-t3-semibold text-xs text-warning-foreground">
+              {gt`Implementation thread settings changed`}
+            </Text>
+            {bindingChanges.map((change) => (
+              <Text key={change.field} className="text-2xs text-warning-foreground">
+                {`${change.label}: ${change.previous} → ${change.current}`}
+              </Text>
+            ))}
+          </View>
+        ) : null}
+
+        {isEditingLiveRule &&
+        autopilotRecord?.status === "paused" &&
+        resumeUnrecoverableReason !== null ? (
+          <View className="rounded-2xl border border-warning-border bg-warning px-3 py-2.5">
+            <Text className="text-2xs leading-relaxed text-warning-foreground">
+              {resumeUnrecoverableReason}
+            </Text>
+          </View>
+        ) : null}
+
         {/* Actions */}
         <View className="gap-2 pt-1">
           {isEditingLiveRule ? (
             autopilotRecord?.status === "paused" ? (
               <>
-                <Button
-                  tone="primary"
-                  fullWidth
-                  label={disabled ? gt`Saving…` : gt`Save & resume`}
-                  loading={disabled}
-                  disabled={disabled}
-                  onPress={() => props.onSubmitUpdateRule(true)}
-                />
+                {resumeUnrecoverableReason === null ? (
+                  <Button
+                    tone="primary"
+                    fullWidth
+                    label={
+                      disabled
+                        ? gt`Saving…`
+                        : bindingChanges.length > 0
+                          ? gt`Save, confirm & resume`
+                          : gt`Save & resume`
+                    }
+                    loading={disabled}
+                    disabled={disabled}
+                    onPress={() => props.onSubmitUpdateRule(true)}
+                  />
+                ) : null}
                 <Button
                   tone="secondary"
                   fullWidth

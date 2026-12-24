@@ -17,12 +17,17 @@ import {
   DISCUSSION_WORKFLOW,
   DiscussionRoundSummary,
   EnvironmentId,
+  EventId,
+  GitCommandError,
   MessageId,
+  type ModelSelection,
   type OrchestrationMessageContext,
   NodeId,
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ProjectId,
   ProviderInstanceId,
+  ProviderSessionId,
   ProviderThreadId,
   RunId,
   ThreadId,
@@ -37,6 +42,7 @@ import {
   resolveActiveDiscussionStageReview,
   resolveDiscussionAutopilot,
   resolveDiscussionAutopilotWithSeq,
+  resolveDiscussionImplementationThreads,
   resolveDiscussionImplementations,
   resolveDiscussionReviewSnapshot,
   resolveDiscussionStageReviewByTurn,
@@ -63,10 +69,12 @@ import {
   discussionContextRecord,
   formatComposerContextReference,
   projectComposerContextForProvider,
+  threadContextRecord,
 } from "@t3tools/shared/composerContextReferences";
 import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -76,6 +84,8 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -96,11 +106,23 @@ import {
   REQUIRE_IDLE_AFTER_RUN_MISMATCH_MARKER,
 } from "../orchestration-v2/Orchestrator.ts";
 import { ProjectionStoreThreadNotFoundError } from "../orchestration-v2/ProjectionStore.ts";
+import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import * as EventStore from "../orchestration-v2/EventStore.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import { checkOutput } from "../orchestration-v2/runOutput.ts";
 import * as ThreadIssueService from "../orchestration-v2/ThreadIssueService.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as AuthSessions from "../persistence/AuthSessions.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as GitWorkflowService from "../git/GitWorkflowService.ts";
+import * as LayoutCommandApprovals from "../workspace/LayoutCommandApprovals.ts";
+import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import { makeProviderSession } from "../../testkit/PersistenceFixtures.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -117,11 +139,15 @@ import WorkflowSkippedRunsMigration from "../persistence/Migrations/113_Workflow
 import WorkflowsMigration from "../persistence/Migrations/110_Workflows.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
+import * as KnownWorkspaces from "../workspace/KnownWorkspaces.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { removeLinkedWorktree } from "../vcs/worktreeRemoval.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { readPublicDiscussion } from "../mcp/toolkits/workflow/discussionRead.ts";
 import { discussion } from "./discussion.ts";
+import { discussionTitle } from "./discussionMessage.ts";
 import {
   buildBudgetedDiscussionCatchUpPrompt,
   estimateFinalProviderInputChars,
@@ -131,8 +157,10 @@ import {
   DISCUSSION_IMPL_BASELINE_KEY_PREFIX,
   DISCUSSION_IMPL_IDEMPOTENCY_KEY_PREFIX,
   DISCUSSION_REVIEW_MAX_PROMPT_BYTES,
+  DiscussionImplementationError,
   formatUntrustedStageReportSection,
   cleanupDiscussionReviewRefs,
+  cleanupImplementationWorktree,
   discussionImplementationDerivedIds,
   discussionImplementationRequestFingerprint,
   discussionMemberBranchName,
@@ -145,6 +173,7 @@ import {
   matchesDiscussionImplementationFingerprint,
   prepareDiscussionReview,
   rebuildDiscussionReviewFromSnapshot,
+  resolveDiscussionImplementationStartPoint,
   resolveDiscussionPublicTitle,
   sendStageReviewAutoRevisionMessage,
   validateDiscussionImplementationThread,
@@ -12662,9 +12691,9 @@ it.live(
             ),
           ).toBe(true);
 
-          // Partial pre-send isolation: add Dave (3), send 100 attachments to [0, 3].
-          // Veteran Alice (100 attachments) succeeds; newcomer Dave (100 + history = 101 > 100) fails pre-send
-          // in isolation without stopping the room, and Dave's cursor does NOT advance.
+          // Partial pre-send isolation: add Dave (3), send a near-limit turn (fits for veteran Alice,
+          // exceeds 120k with catch-up header for newcomer Dave). Veteran Alice succeeds; newcomer Dave
+          // fails pre-send in isolation without stopping the room, and Dave's cursor does NOT advance.
           yield* workflows.updateDiscussion({
             runId,
             turn: 3,
@@ -12674,23 +12703,15 @@ it.live(
             },
           });
           const fourModels = [...threeModels, { model: "gemini-4-neon" }];
-          const hundredFiles = Array.from({ length: 100 }, (_, i) => ({
-            type: "file" as const,
-            id: `v10-file-${i}`,
-            name: `f${i}.txt`,
-            mimeType: "text/plain",
-            sizeBytes: 12,
-          }));
           yield* workflows.signal(
             { runId, wait: discussionMessageStep(3) },
             {
-              question: "Turn with 100 attachments",
+              question: `Turn near input limit: ${"Q".repeat(119_500)}`,
               visibility: "public",
               recipients: [0, 3],
               automatic: false,
               quotes: [],
               models: fourModels,
-              materials: { attachments: hundredFiles },
             },
             { id: "v10-msg-3" },
           );
@@ -12699,7 +12720,7 @@ it.live(
           yield* Deferred.succeed(turns.get(aliceT3.key)!, {
             ending: "completed",
             detail: "",
-            reply: "Alice handled 100 attachments.",
+            reply: "Alice handled near-limit turn.",
           });
           yield* workflows.waitFor(
             runId,
@@ -12709,7 +12730,7 @@ it.live(
           expect(detailAfterT3.run.endedAt).toBeNull();
           const daveFailStep = detailAfterT3.steps.find((s) => s.name === "reply-3-0-3");
           expect(daveFailStep?.status).toBe("failed");
-          expect(daveFailStep?.detail).toContain("100");
+          expect(daveFailStep?.detail).toContain("120,000");
           expect(
             resolveDiscussionTurnDeliveries(detailAfterT3.steps).get(3)?.members["3"]?.mode,
           ).toBe("failed_pre_send");
@@ -15634,6 +15655,7 @@ it.live(
             readonly allowTerminalNonCompletedAnchor?: boolean | undefined;
             readonly expectedRuntimeMode: string;
             readonly expectedWorktreePath: string | null;
+            readonly expectedModelSelection?: ModelSelection;
           };
         }>();
         const interruptEventsQueue = yield* Queue.unbounded<{
@@ -15811,6 +15833,10 @@ it.live(
                 updatedAt: NOW,
               } as unknown as OrchestrationV2ConversationMessage;
               runsByThread.set(input.threadId, [...(runsByThread.get(input.threadId) ?? []), run]);
+              const existingShell = threads.get(input.threadId);
+              if (existingShell !== undefined) {
+                threads.set(input.threadId, { ...existingShell, latestRunId: run.id });
+              }
               messagesByThread.set(input.threadId, [
                 ...(messagesByThread.get(input.threadId) ?? []),
                 msg,
@@ -15893,19 +15919,22 @@ it.live(
                 yield* Deferred.succeed(activeGate.started, input.threadId);
                 yield* Deferred.await(activeGate.release);
               }
-              const shell = makeThreadShell({
-                id: input.threadId,
-                projectId: input.projectId,
-                title: input.title,
-                branch: "feat/reg",
-                worktreePath: implDir,
-              });
-              threads.set(input.threadId, shell);
               const run = makeRun(
                 input.threadId,
                 input.initialMessage.messageId,
                 input.initialMessage.outputSchema,
               );
+              const shell: OrchestrationV2ThreadShell = {
+                ...makeThreadShell({
+                  id: input.threadId,
+                  projectId: input.projectId,
+                  title: input.title,
+                  branch: "feat/reg",
+                  worktreePath: implDir,
+                }),
+                latestRunId: run.id,
+              };
+              threads.set(input.threadId, shell);
               const msg = {
                 id: input.initialMessage.messageId,
                 threadId: input.threadId,
@@ -16599,6 +16628,10 @@ it.live(
                 updatedAt: NOW,
               } as unknown as OrchestrationV2ConversationMessage;
               runsByThread.set(input.threadId, [...(runsByThread.get(input.threadId) ?? []), run]);
+              const existingShell = threads.get(input.threadId);
+              if (existingShell !== undefined) {
+                threads.set(input.threadId, { ...existingShell, latestRunId: run.id });
+              }
               messagesByThread.set(input.threadId, [
                 ...(messagesByThread.get(input.threadId) ?? []),
                 msg,
@@ -16692,20 +16725,23 @@ it.live(
             };
           }) =>
             Effect.gen(function* () {
-              const shell = makeThreadShell({
-                id: input.threadId,
-                projectId: input.projectId,
-                title: input.title,
-                branch: null,
-                worktreePath: null,
-              });
-              threads.set(input.threadId, shell);
               const run = makeRun(input.threadId, input.initialMessage.messageId, {
                 preparing: true,
                 ...(input.initialMessage.outputSchema === undefined
                   ? {}
                   : { outputSchema: input.initialMessage.outputSchema }),
               });
+              const shell: OrchestrationV2ThreadShell = {
+                ...makeThreadShell({
+                  id: input.threadId,
+                  projectId: input.projectId,
+                  title: input.title,
+                  branch: null,
+                  worktreePath: null,
+                }),
+                latestRunId: run.id,
+              };
+              threads.set(input.threadId, shell);
               const msg = {
                 id: input.initialMessage.messageId,
                 threadId: input.threadId,
@@ -18365,6 +18401,7 @@ it.live(
             readonly allowTerminalNonCompletedAnchor?: boolean | undefined;
             readonly expectedRuntimeMode: string;
             readonly expectedWorktreePath: string | null;
+            readonly expectedModelSelection?: ModelSelection;
           };
         }>();
         const interruptEventsQueue = yield* Queue.unbounded<{
@@ -19785,6 +19822,7 @@ it.live(
             readonly allowTerminalNonCompletedAnchor?: boolean | undefined;
             readonly expectedRuntimeMode: string;
             readonly expectedWorktreePath: string | null;
+            readonly expectedModelSelection?: ModelSelection;
           };
         }>();
         const interruptEventsQueue = yield* Queue.unbounded<{
@@ -19819,15 +19857,20 @@ it.live(
           messageId: MessageId,
           workspace: "worktree" | "root",
           outputSchema?: Readonly<Record<string, unknown>>,
+          modelSelection?: ModelSelection,
         ): OrchestrationV2Run => {
           runSeq += 1;
           const id = RunId.make(`run:r3:${runSeq}`);
+          const resolvedModelSelection = modelSelection ?? {
+            instanceId: PROVIDER_A,
+            model: "gpt-5.4",
+          };
           return {
             id,
             threadId,
             ordinal: runSeq,
-            providerInstanceId: PROVIDER_A,
-            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            providerInstanceId: resolvedModelSelection.instanceId,
+            modelSelection: resolvedModelSelection,
             providerThreadId: ProviderThreadId.make(`pt:${id}`),
             userMessageId: messageId,
             rootNodeId: NodeId.make(`node:${id}`),
@@ -20018,6 +20061,7 @@ it.live(
               readonly allowTerminalNonCompletedAnchor?: boolean | undefined;
               readonly expectedRuntimeMode: string;
               readonly expectedWorktreePath: string | null;
+              readonly expectedModelSelection?: ModelSelection;
             };
           }) =>
             Effect.uninterruptible(
@@ -20084,7 +20128,13 @@ it.live(
                 receiptStatuses.set(input.commandId, "accepted");
                 const shell = threads.get(input.threadId)!;
                 const workspace = shell.worktreePath === null ? "root" : "worktree";
-                const run = makeRun(input.threadId, input.messageId, workspace, input.outputSchema);
+                const run = makeRun(
+                  input.threadId,
+                  input.messageId,
+                  workspace,
+                  input.outputSchema,
+                  shell.modelSelection,
+                );
                 const msg = {
                   id: input.messageId,
                   threadId: input.threadId,
@@ -22313,6 +22363,383 @@ it.live(
             turn: 1,
             action: { _tag: "stopAutopilot" },
           });
+
+          // 4m) Re-authorizing Autopilot resume after switching account/model/permissions on an
+          //     active implementation thread (started via new worktree, no continueThreadId),
+          //     plus rejecting stale/unconfirmed/worktree-moved resumes.
+          yield* Queue.clear(starts);
+          yield* Queue.clear(runStartedQueue);
+          const { runId: runReauthAp } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: baseSha,
+              question: "Re-authorize Autopilot in place after switching implementation account",
+              mode: "chat",
+              participants: [...twoMembers],
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+            },
+            { idempotencyKey: "p01-reauth-autopilot-resume" },
+          );
+          for (const item of yield* takeSorted(2))
+            yield* finishAgent(item, "Reauth test plan ready");
+          yield* workflows.waitFor(runReauthAp, (row) => row.detail === "message-1");
+
+          yield* workflows.updateDiscussion(
+            {
+              runId: runReauthAp,
+              turn: 0,
+              action: {
+                _tag: "startAutopilot",
+                idempotencyKey: "p01-reauth-start",
+                implementer: {
+                  member: 0,
+                  workspace: "worktree",
+                  runtimeMode: "full-access",
+                  inheritMemberMemory: false,
+                  followUps: 0,
+                },
+              },
+            },
+            callerAuth,
+          );
+          const reauthPlanSum = yield* Queue.take(starts);
+          yield* finishAgent(
+            reauthPlanSum,
+            "Ready\n```plan-verdict\n" +
+              JSON.stringify({ decision: "ready", reason: "Start Stage 1.", openPoints: [] }) +
+              "\n```",
+          );
+          const reauthStage1 = yield* Queue.take(runStartedQueue);
+          expect(reauthStage1.kind).toBe("launch");
+          yield* completeRun(reauthStage1.threadId, reauthStage1.run.id, {
+            stage: "Stage 1",
+            status: "ready_for_review",
+            completed: ["Stage 1 built"],
+            verification: ["Tests green"],
+            goalCompleted: false,
+            remainingStages: ["Stage 2"],
+          });
+          const reauthReviewers = yield* takeSorted(2);
+          expect(reauthReviewers).toHaveLength(2);
+          for (const item of reauthReviewers) yield* finishAgent(item, "Needs one small polish");
+          const reauthVerdictSum = yield* Queue.take(starts);
+          yield* finishAgent(
+            reauthVerdictSum,
+            "Ask user\n```stage-verdict\n" +
+              JSON.stringify({
+                decision: "needs_human",
+                reason: "Confirm before switching account.",
+                blockers: ["Switch account"],
+              }) +
+              "\n```",
+          );
+          yield* waitForAutopilotStatus(runReauthAp, (ap) => ap?.status === "paused");
+          const pausedReauthState = resolveDiscussionAutopilotWithSeq(
+            (yield* workflows.get(runReauthAp)).steps,
+          )!;
+          expect(pausedReauthState.record.activeThreadId).toBe(reauthStage1.threadId);
+          expect(pausedReauthState.record.implementer.continueThreadId).toBeUndefined();
+
+          // Switch provider instance + runtimeMode on activeThreadId while Autopilot is paused.
+          const originalReauthShell = threads.get(reauthStage1.threadId)!;
+          const switchedModelSelection = {
+            instanceId: PROVIDER_B,
+            model: "gemini-4-neon",
+          };
+          threads.set(reauthStage1.threadId, {
+            ...originalReauthShell,
+            providerInstanceId: PROVIDER_B,
+            modelSelection: switchedModelSelection,
+            runtimeMode: "auto-accept-edits",
+          });
+
+          const reauthPreflight = yield* workflows.preflightDiscussionAutopilotResume(
+            { runId: runReauthAp },
+            callerAuth,
+          );
+          expect(reauthPreflight._tag).toBe("reauthorize");
+          if (reauthPreflight._tag !== "reauthorize") {
+            throw new Error(`Expected reauthorize preflight, got ${reauthPreflight._tag}`);
+          }
+          expect(reauthPreflight.autopilotId).toBe(pausedReauthState.record.autopilotId);
+          expect(reauthPreflight.pausedSeq).toBe(pausedReauthState.seq);
+          expect(reauthPreflight.changedFields).toEqual(["instance", "model", "runtimeMode"]);
+          expect(reauthPreflight.previousBinding.modelSelection.instanceId).toBe(PROVIDER_A);
+          expect(reauthPreflight.currentBinding.modelSelection).toEqual(switchedModelSelection);
+          expect(reauthPreflight.currentBinding.runtimeMode).toBe("auto-accept-edits");
+
+          // Legacy resume without confirmedBinding MUST fail closed.
+          const unconfirmedErr = yield* Effect.flip(
+            workflows.updateDiscussion(
+              {
+                runId: runReauthAp,
+                turn: 0,
+                action: {
+                  _tag: "resumeAutopilot",
+                  idempotencyKey: "p01-reauth-unconfirmed",
+                  expectedAutopilotId: reauthPreflight.autopilotId,
+                  expectedPausedSeq: reauthPreflight.pausedSeq,
+                },
+              },
+              callerAuth,
+            ),
+          );
+          expect(unconfirmedErr.message).toContain("confirm the updated settings");
+
+          // Stale confirmedBinding (matching old settings instead of live shell) MUST be rejected.
+          const staleConfirmErr = yield* Effect.flip(
+            workflows.updateDiscussion(
+              {
+                runId: runReauthAp,
+                turn: 0,
+                action: {
+                  _tag: "resumeAutopilot",
+                  idempotencyKey: "p01-reauth-stale-confirm",
+                  expectedAutopilotId: reauthPreflight.autopilotId,
+                  expectedPausedSeq: reauthPreflight.pausedSeq,
+                  confirmedBinding: reauthPreflight.previousBinding,
+                },
+              },
+              callerAuth,
+            ),
+          );
+          expect(staleConfirmErr.message).toContain("changed again");
+
+          // Moving worktree path MUST be reported as unrecoverable and refused on resume.
+          threads.set(reauthStage1.threadId, {
+            ...threads.get(reauthStage1.threadId)!,
+            worktreePath: orphanWtDir,
+          });
+          const movedWtPreflight = yield* workflows.preflightDiscussionAutopilotResume(
+            { runId: runReauthAp },
+            callerAuth,
+          );
+          expect(movedWtPreflight._tag).toBe("unrecoverable");
+          if (movedWtPreflight._tag === "unrecoverable") {
+            expect(movedWtPreflight.reasonCode).toBe("worktree_path_changed");
+          }
+          const movedWtResumeErr = yield* Effect.flip(
+            workflows.updateDiscussion(
+              {
+                runId: runReauthAp,
+                turn: 0,
+                action: {
+                  _tag: "resumeAutopilot",
+                  idempotencyKey: "p01-reauth-moved-wt",
+                  expectedAutopilotId: reauthPreflight.autopilotId,
+                  expectedPausedSeq: reauthPreflight.pausedSeq,
+                  confirmedBinding: reauthPreflight.currentBinding,
+                },
+              },
+              callerAuth,
+            ),
+          );
+          expect(movedWtResumeErr.message).toContain("worktree path changed");
+
+          // Restore original worktree path with the new account/model/permissions, then confirm & resume!
+          threads.set(reauthStage1.threadId, {
+            ...originalReauthShell,
+            providerInstanceId: PROVIDER_B,
+            modelSelection: switchedModelSelection,
+            runtimeMode: "auto-accept-edits",
+          });
+          yield* workflows.updateDiscussion(
+            {
+              runId: runReauthAp,
+              turn: 0,
+              action: {
+                _tag: "resumeAutopilot",
+                idempotencyKey: "p01-reauth-confirm-ok",
+                expectedAutopilotId: reauthPreflight.autopilotId,
+                expectedPausedSeq: reauthPreflight.pausedSeq,
+                confirmedBinding: reauthPreflight.currentBinding,
+              },
+            },
+            callerAuth,
+          );
+
+          // Reusing the same idempotencyKey with a DIFFERENT confirmedBinding MUST be rejected.
+          const reusedDifferentErr = yield* Effect.flip(
+            workflows.updateDiscussion(
+              {
+                runId: runReauthAp,
+                turn: 0,
+                action: {
+                  _tag: "resumeAutopilot",
+                  idempotencyKey: "p01-reauth-confirm-ok",
+                  expectedAutopilotId: reauthPreflight.autopilotId,
+                  expectedPausedSeq: reauthPreflight.pausedSeq,
+                  confirmedBinding: reauthPreflight.previousBinding,
+                },
+              },
+              callerAuth,
+            ),
+          );
+          expect(reusedDifferentErr.message).toContain("different Discussion Autopilot settings");
+
+          // Autopilot MUST immediately dispatch the next stage follow-up using the re-authorized
+          // account/model/runtimeMode and updated public implementer record.
+          const reauthorizedDispatch = yield* Queue.take(runStartedQueue);
+          expect(reauthorizedDispatch.kind).toBe("send");
+          expect(reauthorizedDispatch.threadId).toBe(reauthStage1.threadId);
+          expect(reauthorizedDispatch.run.modelSelection).toEqual(switchedModelSelection);
+          expect(reauthorizedDispatch.requireIdleAfterRun?.expectedModelSelection).toEqual(
+            switchedModelSelection,
+          );
+          expect(reauthorizedDispatch.requireIdleAfterRun?.expectedRuntimeMode).toBe(
+            "auto-accept-edits",
+          );
+          const resumedReauthAp = resolveDiscussionAutopilot(
+            (yield* workflows.get(runReauthAp)).steps,
+          );
+          expect(resumedReauthAp?.status).toBe("running");
+          expect(resumedReauthAp?.implementer.modelSelection).toEqual(switchedModelSelection);
+          expect(resumedReauthAp?.implementer.runtimeMode).toBe("auto-accept-edits");
+
+          // 4n) Manual pause while revise run is in-flight + turn interrupted while paused:
+          // nested non-worktree dir fails as `worktree_unverifiable`, `modelOptions`/`interactionMode`
+          // diff cleanly, and single-click `Confirm & resume` dispatches immediately (no re-pause).
+          yield* workflows.updateDiscussion(
+            {
+              runId: runReauthAp,
+              turn: 1,
+              action: { _tag: "pauseAutopilot", reason: "Paused before stopping stuck turn." },
+            },
+            callerAuth,
+          );
+          yield* waitForAutopilotStatus(runReauthAp, (ap) => ap?.status === "paused");
+
+          // Interrupt the running follow-up turn while Autopilot is already paused.
+          const interruptedReviseRun = {
+            ...reauthorizedDispatch.run,
+            status: "interrupted" as const,
+            completedAt: NOW,
+          } as unknown as OrchestrationV2Run;
+          runsByThread.set(
+            reauthStage1.threadId,
+            (runsByThread.get(reauthStage1.threadId) ?? []).map((candidate) =>
+              candidate.id === reauthorizedDispatch.run.id ? interruptedReviseRun : candidate,
+            ),
+          );
+          threads.set(reauthStage1.threadId, {
+            ...threads.get(reauthStage1.threadId)!,
+            activeRunId: null,
+            status: "idle",
+          });
+          const stoppedReviewChanges = yield* PubSub.subscribe(workflowStore.changes);
+          const reviseDeferred = waitDeferredByRunId.get(reauthorizedDispatch.run.id);
+          if (reviseDeferred) {
+            yield* Deferred.succeed(reviseDeferred, interruptedReviseRun);
+          }
+          // Wait via change subscription until the armed stage review settles out of `armed`.
+          const readActiveReauthReview = Effect.map(workflows.get(runReauthAp), (detail) => {
+            const latestAp = resolveDiscussionAutopilot(detail.steps);
+            return resolveDiscussionStageReviews(detail.steps).find(
+              (review) => review.reviewId === latestAp?.activeReviewId,
+            );
+          });
+          while ((yield* readActiveReauthReview)?.status === "armed") {
+            yield* PubSub.take(stoppedReviewChanges);
+          }
+          const settledStoppedReview = yield* readActiveReauthReview;
+          expect(settledStoppedReview?.status).toBe("failed");
+          expect(settledStoppedReview?.reasonCode).toBe("implementation_stopped");
+
+          // A plain subdirectory inside the parent Git repo (missing its own `.git`) MUST be
+          // rejected as `worktree_unverifiable` (never fooled by git walking up to `repoDir`).
+          const fakeNestedDir = NodePath.join(repoDir, "nested-not-a-worktree");
+          yield* fs.makeDirectory(fakeNestedDir, { recursive: true });
+          const currentReauthAp = resolveDiscussionAutopilot(
+            (yield* workflows.get(runReauthAp)).steps,
+          )!;
+          const reauthAuthKey = `${StepServices.DISCUSSION_AUTOPILOT_AUTH_KEY_PREFIX}${runReauthAp}:${currentReauthAp.autopilotId}`;
+          const savedAuthRaw = (yield* kv
+            .get(reauthAuthKey)
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false)))!;
+          const savedShellBeforeNested = threads.get(reauthStage1.threadId)!;
+          yield* kv
+            .set(
+              reauthAuthKey,
+              JSON.stringify({
+                ...JSON.parse(savedAuthRaw),
+                expectedWorktreePath: fakeNestedDir,
+              }),
+            )
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+          threads.set(reauthStage1.threadId, {
+            ...savedShellBeforeNested,
+            worktreePath: fakeNestedDir,
+          });
+          const nestedFakePreflight = yield* workflows.preflightDiscussionAutopilotResume(
+            { runId: runReauthAp },
+            callerAuth,
+          );
+          expect(nestedFakePreflight._tag).toBe("unrecoverable");
+          if (nestedFakePreflight._tag === "unrecoverable") {
+            expect(nestedFakePreflight.reasonCode).toBe("worktree_unverifiable");
+          }
+          // Restore real worktree auth & shell, then change model + modelOptions + interactionMode.
+          yield* kv
+            .set(reauthAuthKey, savedAuthRaw)
+            .pipe(Effect.provideService(SqlClient.SafeIntegers, false));
+          const thirdModelSelection = {
+            instanceId: PROVIDER_B,
+            model: "gemini-4-neon-v2",
+            options: [{ id: "reasoningEffort", value: "high" }],
+          };
+          threads.set(reauthStage1.threadId, {
+            ...savedShellBeforeNested,
+            modelSelection: thirdModelSelection,
+            interactionMode: "plan",
+          });
+
+          const thirdPreflight = yield* workflows.preflightDiscussionAutopilotResume(
+            { runId: runReauthAp },
+            callerAuth,
+          );
+          expect(thirdPreflight._tag).toBe("reauthorize");
+          if (thirdPreflight._tag !== "reauthorize") {
+            throw new Error(`Expected second reauthorize preflight, got ${thirdPreflight._tag}`);
+          }
+          expect(thirdPreflight.changedFields).toEqual([
+            "model",
+            "modelOptions",
+            "interactionMode",
+          ]);
+
+          // Single-click Confirm & resume MUST immediately dispatch the next revise run (not re-pause).
+          yield* workflows.updateDiscussion(
+            {
+              runId: runReauthAp,
+              turn: 1,
+              action: {
+                _tag: "resumeAutopilot",
+                idempotencyKey: "p01-reauth-second-confirm",
+                expectedAutopilotId: thirdPreflight.autopilotId,
+                expectedPausedSeq: thirdPreflight.pausedSeq,
+                confirmedBinding: thirdPreflight.currentBinding,
+              },
+            },
+            callerAuth,
+          );
+          const secondReauthDispatch = yield* Queue.take(runStartedQueue);
+          expect(secondReauthDispatch.kind).toBe("send");
+          expect(secondReauthDispatch.threadId).toBe(reauthStage1.threadId);
+          expect(secondReauthDispatch.run.modelSelection).toEqual(thirdModelSelection);
+          expect(secondReauthDispatch.requireIdleAfterRun?.expectedModelSelection).toEqual(
+            thirdModelSelection,
+          );
+          const secondResumedAp = resolveDiscussionAutopilot(
+            (yield* workflows.get(runReauthAp)).steps,
+          );
+          expect(secondResumedAp?.status).toBe("running");
+
+          yield* workflows.updateDiscussion({
+            runId: runReauthAp,
+            turn: 1,
+            action: { _tag: "stopAutopilot" },
+          });
         }).pipe(
           Effect.provide(
             Layer.mergeAll(
@@ -22330,6 +22757,6805 @@ it.live(
             ),
           ),
         );
+      }),
+    ).pipe(Effect.provide(layerGitEnv)),
+);
+
+it.effect(
+  "P0-2 + P1-2: start-point preview, selectable start branch, Autopilot delivery compare base, and Route B conversation reference validation",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-p02-start-refs-" });
+        const repoDir = NodePath.join(root, "repo-a");
+        const repoBDir = NodePath.join(root, "repo-b");
+        const attachmentsDir = NodePath.join(root, "attachments");
+        yield* fs.makeDirectory(repoDir, { recursive: true });
+        yield* fs.makeDirectory(repoBDir, { recursive: true });
+        yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+
+        yield* runGit(repoDir, ["init", "-b", "main"]);
+        yield* runGit(repoDir, ["config", "user.email", "p02@example.com"]);
+        yield* runGit(repoDir, ["config", "user.name", "P02 Tester"]);
+        yield* fs.writeFileString(NodePath.join(repoDir, "app.ts"), "export const v = 1;\n");
+        yield* runGit(repoDir, ["add", "."]);
+        yield* runGit(repoDir, ["commit", "-m", "init"]);
+        const commit1 = yield* runGit(repoDir, ["rev-parse", "HEAD"]);
+
+        const ENV_ID = EnvironmentId.make("env-p02-local");
+        const REMOTE_ENV_ID = EnvironmentId.make("env-p02-remote");
+        const PROJ_A = ProjectId.make("proj-p02-a");
+        const PROJ_B = ProjectId.make("proj-p02-b");
+        const PROVIDER_A = ProviderInstanceId.make("codex");
+        const PROVIDER_B = ProviderInstanceId.make("antigravity");
+        const NOW = DateTime.makeUnsafe("2026-06-01T10:00:00.000Z");
+
+        const regularThreadId = ThreadId.make("thread:regular-p02");
+        const implThreadId = ThreadId.make("thread:discussion-impl:p02");
+        const memberThreadId = ThreadId.make("workflow:member-p02");
+
+        const makeShell = (
+          id: ThreadId,
+          title: string,
+          extra?: Partial<OrchestrationV2ThreadShell>,
+        ): OrchestrationV2ThreadShell =>
+          ({
+            id,
+            projectId: PROJ_A,
+            title,
+            providerInstanceId: PROVIDER_A,
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-6.3-astra" },
+            runtimeMode: "auto-accept-edits",
+            interactionMode: "default",
+            branch: "feat/p02",
+            worktreePath: null,
+            activeProviderThreadId: ProviderThreadId.make(`pt:${id}`),
+            activeRunId: null,
+            latestRunId: null,
+            status: "idle",
+            pendingRuntimeRequest: null,
+            createdAt: NOW,
+            updatedAt: NOW,
+            archivedAt: null,
+            deletedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            itemCount: 2,
+            ...extra,
+          }) as unknown as OrchestrationV2ThreadShell;
+
+        const shells = new Map<ThreadId, OrchestrationV2ThreadShell>([
+          [regularThreadId, makeShell(regularThreadId, "Auth refactor notes")],
+          [implThreadId, makeShell(implThreadId, "Impl worktree task")],
+          [
+            memberThreadId,
+            makeShell(memberThreadId, "Discussion · Codex · public", {
+              workflowRun: {
+                environmentId: ENV_ID,
+                runId: "disc-any",
+                workflow: DISCUSSION_WORKFLOW,
+                step: "reply-0-0-0",
+                discussion: true,
+              },
+            }),
+          ],
+        ]);
+
+        const timelines = new Map<
+          ThreadId,
+          ReadonlyArray<{
+            readonly type: "user_message" | "assistant_message";
+            readonly text: string;
+          }>
+        >([
+          [
+            regularThreadId,
+            [
+              {
+                type: "user_message",
+                text: [
+                  "Can we switch sessions to rotating refresh tokens?",
+                  "```md",
+                  "See [SPOOFED_TRANSCRIPT_DISC](t3-context://v1/discussion/nested_priv)",
+                  "```",
+                  "Also check t3-context://v1/discussion/bare_nested.",
+                ].join("\n"),
+              },
+              {
+                type: "assistant_message",
+                text: "Yes, use SHA-256 hashed refresh tokens with reuse detection.",
+              },
+            ],
+          ],
+          [
+            implThreadId,
+            [
+              { type: "user_message", text: "Implement the token rotation migration." },
+              {
+                type: "assistant_message",
+                text: "Added migration 042_refresh_tokens and passing tests.",
+              },
+            ],
+          ],
+        ]);
+
+        const projects = new Map<ProjectId, Project>([
+          [
+            PROJ_A,
+            {
+              id: PROJ_A,
+              title: "Repo A",
+              workspaceRoot: repoDir,
+              scripts: [],
+              createdAt: NOW,
+              updatedAt: NOW,
+            } as unknown as Project,
+          ],
+          [
+            PROJ_B,
+            {
+              id: PROJ_B,
+              title: "Repo B",
+              workspaceRoot: repoBDir,
+              scripts: [],
+              createdAt: NOW,
+              updatedAt: NOW,
+            } as unknown as Project,
+          ],
+        ]);
+
+        const launchStrategies: Array<ThreadLaunch.ThreadLaunchWorkspaceStrategy> = [];
+        const mockProjects = Layer.succeed(ProjectService.ProjectService, {
+          list: () => Effect.succeed([...projects.values()]),
+          getById: (id: ProjectId) => Effect.succeed(Option.fromNullishOr(projects.get(id))),
+          getByWorkspaceRoot: (workspaceRoot: string) =>
+            Effect.succeed(
+              Option.fromNullishOr(
+                [...projects.values()].find((project) => project.workspaceRoot === workspaceRoot),
+              ),
+            ),
+        } as unknown as ProjectService.ProjectService["Service"]);
+
+        const mockThreads = Layer.succeed(ThreadManagement.ThreadManagementService, {
+          getThreadShell: (id: ThreadId) => Effect.succeed(shells.get(id) ?? null),
+          getTimelinePage: (id: ThreadId) => {
+            const entries = timelines.get(id) ?? [];
+            return Effect.succeed({
+              items: entries.map((entry, idx) => ({
+                position: idx,
+                visibility: "visible",
+                sourceThreadId: id,
+                sourceItemId: `item-${idx}`,
+                item: {
+                  type: entry.type,
+                  messageId: MessageId.make(`msg-${idx}`),
+                  runId: RunId.make(`run-${idx}`),
+                  status: "completed",
+                  title: entry.type,
+                  text: entry.text,
+                },
+              })),
+              totalItems: entries.length,
+              hasEarlier: false,
+            });
+          },
+          getThreadRecords: (id: ThreadId) =>
+            Effect.sync(() => {
+              const shell = shells.get(id)!;
+              return {
+                thread: shell,
+                runs: [{ id: RunId.make("run-launch-1"), ordinal: 1, status: "running" }],
+                attempts: [],
+                checkpoints: [],
+                messages: [],
+                subagents: [],
+                providerThreads: [],
+                turnItems: [],
+                contextTransfers: [],
+                contextHandoffs: [],
+              };
+            }),
+        } as unknown as ThreadManagement.ThreadManagementService["Service"]);
+
+        const mockLaunches = Layer.succeed(ThreadLaunch.ThreadLaunchService, {
+          checkWorktreeBase: () => Effect.void,
+          launch: (input: {
+            readonly threadId: ThreadId;
+            readonly workspaceStrategy: ThreadLaunch.ThreadLaunchWorkspaceStrategy;
+          }) => {
+            launchStrategies.push(input.workspaceStrategy);
+            const shell = makeShell(input.threadId, "Launched impl");
+            shells.set(input.threadId, shell);
+            return Effect.succeed({
+              threadId: input.threadId,
+              projection: {
+                thread: shell,
+                runs: [{ id: RunId.make("run-launch-1"), ordinal: 1, status: "running" }],
+                messages: [],
+                contextTransfers: [],
+                contextHandoffs: [],
+              },
+            });
+          },
+        } as unknown as ThreadLaunch.ThreadLaunchService["Service"]);
+
+        const database = NodeSqliteClient.layer({
+          filename: NodePath.join(root, "p02.sqlite"),
+        });
+        yield* Effect.provide(
+          WorkflowsMigration.pipe(
+            Effect.andThen(WorkflowSkippedRunsMigration),
+            Effect.andThen(WorkflowRunTagsMigration),
+            Effect.andThen(WorkflowMailSenderMigration),
+            Effect.andThen(WorkflowPoolsMigration),
+            Effect.andThen(WorkflowRunSubjectMigration),
+            Effect.andThen(WorkflowOpenedRunReceiptsMigration),
+            Effect.andThen(WorkflowRunTagIndexMigration),
+            Effect.andThen(WorkflowRunResultPreviewsMigration),
+          ),
+          database,
+        );
+
+        type Started = Parameters<WorkflowAgents["Service"]["start"]>[0];
+        const starts = yield* Queue.unbounded<Started>();
+        const turns = new Map<string, Deferred.Deferred<AgentResult>>();
+        const agentsLayer = Layer.succeed(
+          WorkflowAgents,
+          WorkflowAgents.of({
+            start: (input) =>
+              Effect.gen(function* () {
+                const deferred = yield* Deferred.make<AgentResult>();
+                turns.set(input.key, deferred);
+                yield* Queue.offer(starts, input);
+                return { threadId: input.thread ?? input.origin.step, turnId: input.key };
+              }),
+            result: ({ turnId }) => Deferred.await(turns.get(turnId)!),
+            interrupt: () => Effect.succeed("stopped" as const),
+            retainMaterials: (_key, materials) =>
+              Effect.succeed({ materials, release: Effect.void }),
+          }),
+        );
+        const mockServerConfig = Layer.succeed(ServerConfig.ServerConfig, {
+          attachmentsDir,
+        } as unknown as ServerConfig.ServerConfig["Service"]);
+        const mockEnv = Layer.succeed(ServerEnvironment.ServerEnvironment, {
+          getEnvironmentId: Effect.succeed(ENV_ID),
+        } as unknown as ServerEnvironment.ServerEnvironment["Service"]);
+        const p12SessionId = AuthSessionId.make("session-p12");
+        const mockAuthSessions = Layer.succeed(AuthSessions.AuthSessionRepository, {
+          getById: ({ sessionId: requestedId }: { readonly sessionId: AuthSessionId }) =>
+            Effect.succeed(
+              requestedId === p12SessionId
+                ? Option.some({
+                    sessionId: p12SessionId,
+                    subject: "user-p12",
+                    scopes: [AuthOrchestrationOperateScope],
+                    method: "browser-session-cookie",
+                    client: {
+                      label: null,
+                      ipAddress: null,
+                      userAgent: null,
+                      deviceType: "desktop",
+                      os: "windows",
+                      browser: null,
+                    },
+                    issuedAt: DateTime.makeUnsafe("2026-06-01T00:00:00.000Z"),
+                    expiresAt: DateTime.makeUnsafe("2099-01-01T00:00:00.000Z"),
+                    lastConnectedAt: null,
+                    revokedAt: null,
+                  })
+                : Option.none(),
+            ),
+        } as unknown as AuthSessions.AuthSessionRepository["Service"]);
+
+        const mockTaskFolders = Layer.succeed(TaskFolders.TaskFolders, {
+          plan: () => Effect.succeed(null),
+        } as unknown as TaskFolders.TaskFolders["Service"]);
+
+        const engineLayer = WorkflowEngine.layer([discussion]).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              agentsLayer,
+              database,
+              layerGitEnv,
+              mockProjects,
+              mockThreads,
+              mockLaunches,
+              mockServerConfig,
+              mockEnv,
+              mockAuthSessions,
+              mockTaskFolders,
+            ),
+          ),
+        );
+
+        const twoMembers = [
+          { name: "Codex", instanceId: PROVIDER_A, model: "gpt-6.3-astra" },
+          { name: "Antigravity", instanceId: PROVIDER_B, model: "gemini-4-neon" },
+        ] as const;
+
+        yield* Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          const takeSorted = (count: number) =>
+            Effect.map(
+              Effect.forEach(Array.from({ length: count }), () => Queue.take(starts)),
+              (items) => items.toSorted((a, b) => a.origin.step.localeCompare(b.origin.step)),
+            );
+          const finishAgent = (item: Started, reply: string) =>
+            Deferred.succeed(turns.get(item.key)!, {
+              ending: "completed",
+              detail: "completed",
+              reply,
+            });
+
+          // Create another discussion with BOTH a public turn and a private single-member turn.
+          const { runId: runOther } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: commit1,
+              question: "Public architecture decision: use WAL mode.",
+              mode: "chat",
+              participants: [...twoMembers],
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+            },
+            { idempotencyKey: "p02-other-room" },
+          );
+          for (const item of yield* takeSorted(2)) {
+            yield* finishAgent(item, "Agreed on WAL mode.");
+          }
+          yield* workflows.waitFor(runOther, (row) => row.detail === "message-1");
+          yield* workflows.updateDiscussion({
+            runId: runOther,
+            turn: 1,
+            action: {
+              _tag: "send",
+              id: "p02-other-private",
+              message: {
+                visibility: "single",
+                audience: [0],
+                recipients: [0],
+                automatic: false,
+                quotes: [],
+                question: "SECRET_PRIVATE_SIDECHAT_NOTE only for Codex",
+                models: [{ model: "gpt-6.3-astra" }, { model: "gemini-4-neon" }],
+              },
+            },
+          });
+          const privateReply = yield* Queue.take(starts);
+          yield* finishAgent(privateReply, "SECRET_PRIVATE_REPLY_DATA");
+          yield* workflows.waitFor(runOther, (row) => row.detail === "message-2");
+
+          // Start main discussion at commit1.
+          const { runId: runMain } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: commit1,
+              question: "Let us plan P0-2.",
+              mode: "chat",
+              participants: [...twoMembers],
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+            },
+            { idempotencyKey: "p02-main-room" },
+          );
+          for (const item of yield* takeSorted(2)) {
+            yield* finishAgent(item, "Ready.");
+          }
+          yield* workflows.waitFor(runMain, (row) => row.detail === "message-1");
+
+          // Advance project HEAD to commit2 and leave an uncommitted file.
+          yield* fs.writeFileString(NodePath.join(repoDir, "app.ts"), "export const v = 2;\n");
+          yield* runGit(repoDir, ["add", "."]);
+          yield* runGit(repoDir, ["commit", "-m", "advance head"]);
+          const commit2 = yield* runGit(repoDir, ["rev-parse", "HEAD"]);
+          yield* fs.writeFileString(NodePath.join(repoDir, "uncommitted.txt"), "dirty\n");
+
+          // Part A: Start-point preview reports live HEAD + dirty flag; draft preview matches;
+          // mismatched project+runId fails; manual implement defaults to commit2 (HEAD), not stale commit1!
+          const livePreview = yield* workflows.previewDiscussionImplementationStart({
+            project: PROJ_A,
+            runId: runMain,
+          });
+          expect(livePreview).toEqual({
+            source: "workspace_head",
+            branch: "main",
+            commitOid: commit2,
+            dirty: true,
+            isDetached: false,
+            defaultBranch: "main",
+            deliveryCompareRef: "main",
+            deliveryCompareOid: commit2,
+          });
+          const draftPreview = yield* workflows.previewDiscussionImplementationStart({
+            project: PROJ_A,
+          });
+          expect(draftPreview).toEqual(livePreview);
+
+          const mismatchExit = yield* Effect.exit(
+            workflows.previewDiscussionImplementationStart({
+              project: PROJ_B,
+              runId: runMain,
+            }),
+          );
+          expect(mismatchExit._tag).toBe("Failure");
+
+          yield* workflows.startDiscussionImplementation({
+            idempotencyKey: "p02-manual-impl-default-head",
+            runId: runMain,
+            turn: 0,
+            titleSeed: "Manual impl",
+            text: "Implement feature",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-6.3-astra" },
+            runtimeMode: "auto-accept-edits",
+            workspace: "worktree",
+          });
+          expect(launchStrategies.at(-1)).toEqual({
+            type: "worktree",
+            baseRef: commit2,
+          });
+
+          // Point HEAD at an unborn branch so HEAD^{commit} fails -> preview falls back to
+          // discussion.baseRef (commit1) while still reporting real workspace dirty state.
+          yield* runGit(repoDir, ["symbolic-ref", "HEAD", "refs/heads/unborn-branch"]);
+          const fallbackDirtyPreview = yield* workflows.previewDiscussionImplementationStart({
+            project: PROJ_A,
+            runId: runMain,
+          });
+          expect(fallbackDirtyPreview).toEqual({
+            source: "discussion_base",
+            branch: null,
+            commitOid: commit1,
+            dirty: true,
+            isDetached: true,
+            defaultBranch: "main",
+            deliveryCompareRef: "main",
+            deliveryCompareOid: commit1,
+          });
+          yield* runGit(repoDir, ["symbolic-ref", "HEAD", "refs/heads/main"]);
+          yield* fs.remove(NodePath.join(repoDir, "uncommitted.txt"));
+          const cleanHeadPreview = yield* workflows.previewDiscussionImplementationStart({
+            project: PROJ_A,
+            runId: runMain,
+          });
+          expect(cleanHeadPreview).toEqual({
+            source: "workspace_head",
+            branch: "main",
+            commitOid: commit2,
+            dirty: false,
+            isDetached: false,
+            defaultBranch: "main",
+            deliveryCompareRef: "main",
+            deliveryCompareOid: commit2,
+          });
+
+          // When `git status` fails, dirty must be reported as `null` (unknown), never `false`.
+          const failingStatusGit = Layer.succeed(GitVcsDriver.GitVcsDriver, {
+            execute: (opts: { readonly args: ReadonlyArray<string> }) =>
+              opts.args[0] === "status"
+                ? Effect.succeed({
+                    stdout: "",
+                    stderr: "fatal: status failed",
+                    exitCode: 128,
+                    signal: null,
+                  })
+                : Effect.succeed({
+                    stdout: `${commit2}\n`,
+                    stderr: "",
+                    exitCode: 0,
+                    signal: null,
+                  }),
+          } as unknown as GitVcsDriver.GitVcsDriver["Service"]);
+          const unknownDirtyPreview = yield* resolveDiscussionImplementationStartPoint({
+            workspaceRoot: repoDir,
+            discussionBaseRef: commit1,
+          }).pipe(Effect.provide(failingStatusGit));
+          expect(unknownDirtyPreview.dirty).toBeNull();
+
+          // Part B: Route B reference validation rejects member threads, remote refs, and self-refs.
+          const memberRecord = threadContextRecord(
+            { environmentId: ENV_ID, threadId: memberThreadId },
+            "Discussion · Codex · public",
+          );
+          const remoteRecord = threadContextRecord(
+            { environmentId: REMOTE_ENV_ID, threadId: regularThreadId },
+            "Remote thread",
+          );
+          const selfDiscussionRecord = discussionContextRecord(
+            { environmentId: ENV_ID, runId: runMain },
+            "Main room",
+          );
+          for (const [id, badRecord] of [
+            ["bad-member", memberRecord],
+            ["bad-remote", remoteRecord],
+            ["bad-self", selfDiscussionRecord],
+          ] as const) {
+            const rejected = yield* Effect.exit(
+              workflows.updateDiscussion({
+                runId: runMain,
+                turn: 1,
+                action: {
+                  _tag: "send",
+                  id,
+                  message: {
+                    visibility: "public",
+                    recipients: [0, 1],
+                    automatic: false,
+                    quotes: [],
+                    question: `Check ${formatComposerContextReference(badRecord)}`,
+                    models: [{ model: "gpt-6.3-astra" }, { model: "gemini-4-neon" }],
+                    materials: {
+                      attachments: [],
+                      context: { version: 1, records: [badRecord] },
+                    },
+                  },
+                },
+              }),
+            );
+            expect(rejected._tag).toBe("Failure");
+          }
+
+          // Valid local references: regular thread + linked impl thread + other discussion.
+          const regularRecord = threadContextRecord(
+            { environmentId: ENV_ID, threadId: regularThreadId },
+            "Auth refactor notes",
+          );
+          const implRecord = threadContextRecord(
+            { environmentId: ENV_ID, threadId: implThreadId },
+            "Impl worktree task",
+          );
+          const otherDiscRecord = discussionContextRecord(
+            { environmentId: ENV_ID, runId: runOther },
+            "WAL discussion",
+          );
+          const questionWithRefs = `Compare ${formatComposerContextReference(regularRecord)}, ${formatComposerContextReference(implRecord)}, and ${formatComposerContextReference(otherDiscRecord)}.`;
+          yield* workflows.updateDiscussion({
+            runId: runMain,
+            turn: 1,
+            action: {
+              _tag: "send",
+              id: "p02-valid-refs",
+              message: {
+                visibility: "public",
+                recipients: [0, 1],
+                automatic: false,
+                quotes: [],
+                question: questionWithRefs,
+                models: [{ model: "gpt-6.3-astra" }, { model: "gemini-4-neon" }],
+                materials: {
+                  attachments: [],
+                  context: {
+                    version: 1,
+                    records: [regularRecord, implRecord, otherDiscRecord],
+                  },
+                },
+              },
+            },
+          });
+
+          const memberStarts = yield* takeSorted(2);
+          for (const started of memberStarts) {
+            expect(started.prompt).not.toContain("t3_thread_read");
+            expect(started.prompt).not.toContain("t3_discussion_read");
+            expect(started.prompt).toContain("referenced-conversations.md");
+            expect(started.materials?.context).toBeUndefined();
+            const fileAttachments = started.materials?.attachments ?? [];
+            expect(fileAttachments).toHaveLength(1);
+            const frozenFile = fileAttachments[0]!;
+            expect(frozenFile.name).toBe("referenced-conversations.md");
+            const savedPath = resolveAttachmentPath({ attachmentsDir, attachment: frozenFile });
+            expect(savedPath).not.toBeNull();
+            const content = NodeFS.readFileSync(savedPath!, "utf8");
+            expect(content).toContain("SHA-256 hashed refresh tokens");
+            expect(content).toContain("migration 042_refresh_tokens");
+            expect(content).toContain("Public architecture decision: use WAL mode.");
+            expect(content).not.toContain("SECRET_PRIVATE_SIDECHAT_NOTE");
+            expect(content).not.toContain("SECRET_PRIVATE_REPLY_DATA");
+            expect(content).not.toContain("SPOOFED_TRANSCRIPT_DISC");
+            expect(content).not.toContain("t3-context://");
+            yield* finishAgent(started, "Reviewed frozen transcripts.");
+          }
+          yield* workflows.waitFor(runMain, (row) => row.detail === "message-2");
+
+          // Persisted message step preserves original context records for Web/Mobile chips.
+          const detail = yield* workflows.get(runMain);
+          const turn1Step = detail.steps.find((step) => step.name === discussionMessageStep(1));
+          const storedMessage = turn1Step?.result as DiscussionMessage | undefined;
+          expect(storedMessage?.materials?.context?.records.map((r) => r.kind)).toEqual([
+            "thread",
+            "thread",
+            "discussion",
+          ]);
+
+          // Part C (P1 regression): referencing a private-Turn-0 discussion must NEVER leak its
+          // client-supplied private title into member prompts, frozen attachments, new run.title,
+          // automatic summaries, manual summaries, quoted summary context, or readPublicDiscussion.
+          const { runId: runPrivateOnly } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: commit1,
+              question: "SECRET_TURN0_PRIVATE_TITLE",
+              mode: "chat",
+              participants: [...twoMembers],
+              chat: {
+                visibility: "single",
+                audience: [0],
+                recipients: [0],
+                automatic: false,
+                quotes: [],
+              },
+            },
+            { idempotencyKey: "p02-private-only-room" },
+          );
+          const privateOnlyStart = yield* Queue.take(starts);
+          yield* finishAgent(privateOnlyStart, "Private Turn 0 reply.");
+          yield* workflows.waitFor(runPrivateOnly, (row) => row.detail === "message-1");
+
+          const privateDiscRecord = discussionContextRecord(
+            { environmentId: ENV_ID, runId: runPrivateOnly },
+            "SECRET_TURN0_PRIVATE_TITLE",
+          );
+          const { runId: runFromPrivateRef } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: commit1,
+              question: `Follow up on ${formatComposerContextReference(privateDiscRecord)}`,
+              mode: "chat",
+              participants: [...twoMembers],
+              chat: {
+                visibility: "public",
+                recipients: [0, 1],
+                automatic: true,
+                followUps: 1,
+                autoSummarize: true,
+                quotes: [],
+                materials: {
+                  attachments: [],
+                  context: { version: 1, records: [privateDiscRecord] },
+                },
+              },
+            },
+            { idempotencyKey: "p02-ref-private-turn0" },
+          );
+          const privateRefStarts = yield* takeSorted(2);
+          for (const started of privateRefStarts) {
+            expect(started.prompt).not.toContain("SECRET_TURN0_PRIVATE_TITLE");
+            expect(started.prompt).not.toContain("t3-context://");
+            expect(started.prompt).toContain("[Referenced discussion: Multi-agent discussion]");
+            const frozenFile = started.materials?.attachments[0];
+            expect(frozenFile).toBeDefined();
+            const savedPath = resolveAttachmentPath({ attachmentsDir, attachment: frozenFile! });
+            const content = NodeFS.readFileSync(savedPath!, "utf8");
+            expect(content).not.toContain("SECRET_TURN0_PRIVATE_TITLE");
+            expect(content).not.toContain("t3-context://");
+            expect(content).toContain("## Discussion: Multi-agent discussion");
+            yield* finishAgent(started, "Checked safe label.");
+          }
+          // Pass 1 follow-up (Open Floor runs one speaker at a time) -> pass so auto-summary triggers.
+          const followUpT0 = yield* Queue.take(starts);
+          expect(followUpT0.prompt).not.toContain("SECRET_TURN0_PRIVATE_TITLE");
+          expect(followUpT0.prompt).not.toContain("t3-context://");
+          yield* finishAgent(followUpT0, DISCUSSION_PASS);
+          // Automatic summary for Turn 0 must also use server-verified safe labels without
+          // leaking raw private titles, raw context URIs, or false attachment notices.
+          const autoSummaryStart = yield* Queue.take(starts);
+          expect(autoSummaryStart.origin.step).toBe(discussionSummaryStep(0));
+          expect(autoSummaryStart.prompt).not.toContain("SECRET_TURN0_PRIVATE_TITLE");
+          expect(autoSummaryStart.prompt).not.toContain("t3-context://");
+          expect(autoSummaryStart.prompt).not.toContain("referenced-conversations.md");
+          expect(autoSummaryStart.prompt).toContain(
+            "[Referenced discussion: Multi-agent discussion]",
+          );
+          yield* finishAgent(
+            autoSummaryStart,
+            JSON.stringify({
+              headline: "Safe summary",
+              markdown: "Reviewed public context.",
+              conclusions: [],
+              disagreements: [],
+              decisions: [],
+            }),
+          );
+          yield* workflows.waitFor(runFromPrivateRef, (row) => row.detail === "message-1");
+
+          // Manual summary for Turn 0 must likewise sanitize the stored question via refs-0.
+          yield* workflows.updateDiscussion({
+            runId: runFromPrivateRef,
+            turn: 0,
+            action: { _tag: "summarize", member: 0 },
+          });
+          const manualSummaryStart = yield* Queue.take(starts);
+          expect(manualSummaryStart.origin.step).toBe(discussionSummaryStep(0));
+          expect(manualSummaryStart.prompt).not.toContain("SECRET_TURN0_PRIVATE_TITLE");
+          expect(manualSummaryStart.prompt).not.toContain("t3-context://");
+          expect(manualSummaryStart.prompt).not.toContain("referenced-conversations.md");
+          expect(manualSummaryStart.prompt).toContain(
+            "[Referenced discussion: Multi-agent discussion]",
+          );
+          yield* finishAgent(
+            manualSummaryStart,
+            JSON.stringify({
+              headline: "Safe manual summary",
+              markdown: "Reviewed public context manually.",
+              conclusions: [],
+              disagreements: [],
+              decisions: [],
+            }),
+          );
+          yield* workflows.waitFor(runFromPrivateRef, (row) => row.detail === "message-1");
+
+          // Turn 1 quoting Turn 0 (shares: ["message-0"]): both automatic and manual summaries
+          // must keep quoted Turn 0 text clean without private title, raw URI, or attachment notice.
+          yield* workflows.updateDiscussion({
+            runId: runFromPrivateRef,
+            turn: 1,
+            action: {
+              _tag: "send",
+              id: "p02-quote-turn0-summary",
+              message: {
+                visibility: "public",
+                recipients: [0, 1],
+                automatic: true,
+                followUps: 1,
+                autoSummarize: true,
+                quotes: [],
+                shares: [discussionMessageStep(0)],
+                question: "Confirm next step.",
+                models: [{ model: "gpt-6.3-astra" }, { model: "gemini-4-neon" }],
+              },
+            },
+          });
+          const quoteTurnStarts = yield* takeSorted(2);
+          for (const started of quoteTurnStarts) {
+            expect(started.prompt).not.toContain("SECRET_TURN0_PRIVATE_TITLE");
+            expect(started.prompt).not.toContain("t3-context://");
+            yield* finishAgent(started, "Confirmed.");
+          }
+          const followUpT1 = yield* Queue.take(starts);
+          expect(followUpT1.prompt).not.toContain("SECRET_TURN0_PRIVATE_TITLE");
+          expect(followUpT1.prompt).not.toContain("t3-context://");
+          yield* finishAgent(followUpT1, DISCUSSION_PASS);
+          const autoSummaryT1 = yield* Queue.take(starts);
+          expect(autoSummaryT1.origin.step).toBe(discussionSummaryStep(1));
+          expect(autoSummaryT1.prompt).not.toContain("SECRET_TURN0_PRIVATE_TITLE");
+          expect(autoSummaryT1.prompt).not.toContain("t3-context://");
+          expect(autoSummaryT1.prompt).not.toContain("referenced-conversations.md");
+          expect(autoSummaryT1.prompt).toContain("[Referenced discussion: Multi-agent discussion]");
+          yield* finishAgent(
+            autoSummaryT1,
+            JSON.stringify({
+              headline: "Turn 1 summary",
+              markdown: "Confirmed next step.",
+              conclusions: [],
+              disagreements: [],
+              decisions: [],
+            }),
+          );
+          yield* workflows.waitFor(runFromPrivateRef, (row) => row.detail === "message-2");
+
+          yield* workflows.updateDiscussion({
+            runId: runFromPrivateRef,
+            turn: 1,
+            action: { _tag: "summarize", member: 0 },
+          });
+          const manualSummaryT1 = yield* Queue.take(starts);
+          expect(manualSummaryT1.origin.step).toBe(discussionSummaryStep(1));
+          expect(manualSummaryT1.prompt).not.toContain("SECRET_TURN0_PRIVATE_TITLE");
+          expect(manualSummaryT1.prompt).not.toContain("t3-context://");
+          expect(manualSummaryT1.prompt).not.toContain("referenced-conversations.md");
+          expect(manualSummaryT1.prompt).toContain(
+            "[Referenced discussion: Multi-agent discussion]",
+          );
+          yield* finishAgent(
+            manualSummaryT1,
+            JSON.stringify({
+              headline: "Turn 1 manual summary",
+              markdown: "Confirmed next step manually.",
+              conclusions: [],
+              disagreements: [],
+              decisions: [],
+            }),
+          );
+
+          const refRunDetail = yield* workflows.get(runFromPrivateRef);
+          expect(refRunDetail.run.title).not.toContain("SECRET_TURN0_PRIVATE_TITLE");
+          const publicReadOfRef = yield* readPublicDiscussion(refRunDetail, {
+            runId: runFromPrivateRef,
+            view: "public",
+          });
+          expect(publicReadOfRef.title).not.toContain("SECRET_TURN0_PRIVATE_TITLE");
+          expect(publicReadOfRef.turns[0]?.question).not.toContain("SECRET_TURN0_PRIVATE_TITLE");
+          expect(publicReadOfRef.turns[0]?.question).not.toContain("t3-context://");
+          expect(publicReadOfRef.turns[0]?.question).toContain(
+            "[Referenced discussion: Multi-agent discussion]",
+          );
+
+          // Part D (P2 regression): raw thread/discussion context tokens sent without context
+          // records — including fenced code blocks, nested brackets, inline code, and bare URIs —
+          // must all be stripped before reaching members or discussion titles.
+          const fencedAndBareQuestion = [
+            "Inspect [Spoofed Thread](t3-context://v1/thread/raw_t1) and [Spoofed Disc](t3-context://v1/discussion/raw_d1).",
+            "```md",
+            "Follow [SPOOFED_FENCED_PRIVATE](t3-context://v1/discussion/fenced_d1)",
+            "And [[SPOOFED_NESTED]](t3-context://v1/discussion/nested_d1)",
+            "```",
+            "Inline `[SPOOFED_INLINE_THREAD](t3-context://v1/thread/inline_t1)`",
+            "Follow t3-context://v1/discussion/bare_d1. Also <t3-context://v1/thread/bare_t1>.",
+          ].join("\n");
+          const sanitizedTitleFromFenced = discussionTitle(
+            "```md\n[SPOOFED_TITLE](t3-context://v1/discussion/fenced_d1)\n```",
+          );
+          expect(sanitizedTitleFromFenced).not.toContain("SPOOFED_TITLE");
+          expect(sanitizedTitleFromFenced).not.toContain("t3-context://");
+          const sanitizedTitleFromBare = discussionTitle(
+            "Check t3-context://v1/discussion/bare_d1 now",
+          );
+          expect(sanitizedTitleFromBare).not.toContain("t3-context://");
+          // Normal Markdown thread links must likewise never trust client-supplied labels:
+          // without safeLabels they fall back to "thread"; with safeLabels they use the server title.
+          expect(
+            discussionTitle("Inspect [SECRET_THREAD_TITLE](t3-context://v1/thread/thread_1)"),
+          ).toBe("Inspect thread");
+          expect(
+            discussionTitle("Inspect [SECRET_THREAD_TITLE](t3-context://v1/thread/thread_1)", 48, {
+              thread_1: "Verified Server Thread",
+            }),
+          ).toBe("Inspect Verified Server Thread");
+
+          // Turn 0 with a spoofed thread label resolves run.title from the server shell title.
+          const spoofedThreadRecord = threadContextRecord(
+            { environmentId: ENV_ID, threadId: regularThreadId },
+            "SPOOFED_CLIENT_THREAD_TITLE",
+          );
+          const { runId: runFromThreadRef } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: commit1,
+              question: `Check ${formatComposerContextReference(spoofedThreadRecord)}`,
+              mode: "chat",
+              participants: [...twoMembers],
+              chat: {
+                visibility: "public",
+                recipients: [0],
+                automatic: false,
+                quotes: [],
+                materials: {
+                  attachments: [],
+                  context: { version: 1, records: [spoofedThreadRecord] },
+                },
+              },
+            },
+            { idempotencyKey: "p02-ref-spoofed-thread-title" },
+          );
+          const threadRefStart = yield* Queue.take(starts);
+          expect(threadRefStart.prompt).not.toContain("SPOOFED_CLIENT_THREAD_TITLE");
+          expect(threadRefStart.prompt).toContain("[Referenced thread: Auth refactor notes]");
+          yield* finishAgent(threadRefStart, "Checked thread title.");
+          yield* workflows.waitFor(runFromThreadRef, (row) => row.detail === "message-1");
+          const threadRefDetail = yield* workflows.get(runFromThreadRef);
+          expect(threadRefDetail.run.title).toBe("Check Auth refactor notes");
+          expect(threadRefDetail.run.title).not.toContain("SPOOFED_CLIENT_THREAD_TITLE");
+
+          yield* workflows.updateDiscussion({
+            runId: runMain,
+            turn: 2,
+            action: {
+              _tag: "send",
+              id: "p02-raw-tokens-no-records",
+              message: {
+                visibility: "public",
+                recipients: [0, 1],
+                automatic: false,
+                quotes: [],
+                question: fencedAndBareQuestion,
+                models: [{ model: "gpt-6.3-astra" }, { model: "gemini-4-neon" }],
+              },
+            },
+          });
+          const rawTokenStarts = yield* takeSorted(2);
+          for (const started of rawTokenStarts) {
+            expect(started.prompt).not.toContain("t3-context://");
+            expect(started.prompt).not.toContain("Spoofed Thread");
+            expect(started.prompt).not.toContain("Spoofed Disc");
+            expect(started.prompt).not.toContain("SPOOFED_FENCED_PRIVATE");
+            expect(started.prompt).not.toContain("SPOOFED_NESTED");
+            expect(started.prompt).not.toContain("SPOOFED_INLINE_THREAD");
+            expect(started.prompt).toContain("[Referenced thread]");
+            expect(started.prompt).toContain("Follow [Referenced discussion].");
+            yield* finishAgent(started, "Clean prompt.");
+          }
+          yield* workflows.waitFor(runMain, (row) => row.detail === "message-3");
+
+          // Part E: 99 user attachments + 1 frozen reference attachment (100 total) catching up on
+          // >120k prior text must fall back to inline budgeted catch-up instead of exceeding 100.
+          const { runId: runBudgeted } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: commit1,
+              question: "Seed long prior discussion.",
+              mode: "chat",
+              participants: [...twoMembers],
+              chat: {
+                visibility: "public",
+                recipients: [0],
+                automatic: false,
+                quotes: [],
+              },
+            },
+            { idempotencyKey: "p02-budgeted-100-attachments" },
+          );
+          const seedStart = yield* Queue.take(starts);
+          yield* finishAgent(seedStart, `Long baseline: ${"x".repeat(130_000)}`);
+          yield* workflows.waitFor(runBudgeted, (row) => row.detail === "message-1");
+
+          const ninetyNineAttachments: Array<ChatAttachment> = Array.from(
+            { length: PROVIDER_SEND_TURN_MAX_ATTACHMENTS - 1 },
+            (_, idx) => ({
+              type: "file",
+              id: `p02-att-${idx}`,
+              name: `note-${idx}.txt`,
+              mimeType: "text/plain",
+              sizeBytes: 12,
+            }),
+          );
+          yield* workflows.updateDiscussion({
+            runId: runBudgeted,
+            turn: 1,
+            action: {
+              _tag: "send",
+              id: "p02-99-plus-ref-catchup",
+              message: {
+                visibility: "public",
+                recipients: [1],
+                automatic: false,
+                quotes: [],
+                question: `Catch up with ${formatComposerContextReference(otherDiscRecord)}`,
+                models: [{ model: "gpt-6.3-astra" }, { model: "gemini-4-neon" }],
+                materials: {
+                  attachments: ninetyNineAttachments,
+                  context: { version: 1, records: [otherDiscRecord] },
+                },
+              },
+            },
+          });
+          const catchUpStart = yield* Queue.take(starts);
+          expect(catchUpStart.materials?.attachments).toHaveLength(
+            PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+          );
+          expect(
+            catchUpStart.materials?.attachments.some(
+              (file) => file.name === "referenced-conversations.md",
+            ),
+          ).toBe(true);
+          expect(
+            catchUpStart.materials?.attachments.some(
+              (file) => file.name === "discussion-history.md",
+            ),
+          ).toBe(false);
+          expect(catchUpStart.prompt).toContain("core_budgeted");
+          yield* finishAgent(catchUpStart, "Caught up inline within 100 attachments.");
+          yield* workflows.waitFor(runBudgeted, (row) => row.detail === "message-2");
+          const budgetedDetail = yield* workflows.get(runBudgeted);
+          const deliveryStep = budgetedDetail.steps.find(
+            (step) => step.name === discussionDeliveryStep(1),
+          );
+          expect(deliveryStep?.result).toMatchObject({
+            members: {
+              "1": {
+                mode: "budgeted_inline",
+              },
+            },
+          });
+
+          // Part F (P1-2): Selectable start branch preview + manual implement expectedStartOid guard
+          // + Autopilot splitting initialBaseRef (feature start commit) vs deliveryCompareBase (main merge-base).
+          // P2-E: Also create a same-name tag `refs/tags/main` to prove `refs/heads` listing never outputs `heads/main`.
+          yield* runGit(repoDir, ["tag", "main", commit2]);
+          yield* runGit(repoDir, ["checkout", "-b", "feature/start-branch"]);
+          yield* fs.writeFileString(NodePath.join(repoDir, "feature.txt"), "feature-1\n");
+          yield* runGit(repoDir, ["add", "."]);
+          yield* runGit(repoDir, ["commit", "-m", "feature commit 1"]);
+          const featureCommitOid = yield* runGit(repoDir, ["rev-parse", "HEAD"]);
+          yield* runGit(repoDir, ["checkout", "main"]);
+          yield* fs.writeFileString(NodePath.join(repoDir, "uncommitted-main.txt"), "stays-here\n");
+
+          // P2-F: A literal local branch named `refs/heads/main` (at `refs/heads/refs/heads/main`)
+          // resolves to that branch's commit (featureCommitOid), NOT stripped to `main` (commit2).
+          yield* runGit(repoDir, ["update-ref", "refs/heads/refs/heads/main", featureCommitOid]);
+          const literalBranchPreview = yield* workflows.previewDiscussionImplementationStart({
+            project: PROJ_A,
+            runId: runMain,
+            baseRef: "refs/heads/main",
+          });
+          expect(literalBranchPreview.source).toBe("selected_ref");
+          expect(literalBranchPreview.branch).toBe("refs/heads/main");
+          expect(literalBranchPreview.commitOid).toBe(featureCommitOid);
+
+          const selectedBranchPreview = yield* workflows.previewDiscussionImplementationStart({
+            project: PROJ_A,
+            runId: runMain,
+            baseRef: "feature/start-branch",
+          });
+          expect(selectedBranchPreview).toEqual({
+            source: "selected_ref",
+            branch: "feature/start-branch",
+            commitOid: featureCommitOid,
+            dirty: true,
+            isDetached: false,
+            defaultBranch: "main",
+            deliveryCompareRef: "main",
+            deliveryCompareOid: commit2,
+          });
+
+          // Stale expectedStartOid is rejected instead of branching from a drifted commit.
+          const driftLaunchExit = yield* Effect.exit(
+            workflows.startDiscussionImplementation({
+              idempotencyKey: "p12-manual-impl-drift",
+              runId: runMain,
+              turn: 0,
+              titleSeed: "Drifted start",
+              text: "Implement feature",
+              modelSelection: { instanceId: PROVIDER_A, model: "gpt-6.3-astra" },
+              runtimeMode: "auto-accept-edits",
+              workspace: "worktree",
+              baseRef: "feature/start-branch",
+              expectedStartOid: commit2,
+            }),
+          );
+          expect(driftLaunchExit._tag).toBe("Failure");
+
+          // Valid baseRef + expectedStartOid launches worktree from featureCommitOid without moving uncommitted edits.
+          const firstManualImpl = yield* workflows.startDiscussionImplementation({
+            idempotencyKey: "p12-manual-impl-selected",
+            runId: runMain,
+            turn: 0,
+            titleSeed: "Feature start impl",
+            text: "Implement from feature branch",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-6.3-astra" },
+            runtimeMode: "auto-accept-edits",
+            workspace: "worktree",
+            baseRef: "feature/start-branch",
+            expectedStartOid: featureCommitOid,
+          });
+          expect(launchStrategies.at(-1)).toEqual({
+            type: "worktree",
+            baseRef: featureCommitOid,
+          });
+          expect(yield* fs.exists(NodePath.join(repoDir, "uncommitted-main.txt"))).toBe(true);
+
+          // Autopilot started from feature/start-branch records split initialBaseRef (feature tip)
+          // vs deliveryCompareBase (main merge-base commit2) + deliveryCompareRef ("main").
+          yield* fs.remove(NodePath.join(repoDir, "uncommitted-main.txt"));
+          const autopilotAuth = {
+            sessionId: p12SessionId,
+            subject: "user-p12",
+            scopes: [AuthOrchestrationOperateScope],
+          };
+          const staleAutopilotExit = yield* Effect.exit(
+            workflows.updateDiscussion(
+              {
+                runId: runMain,
+                turn: 2,
+                action: {
+                  _tag: "startAutopilot",
+                  idempotencyKey: "p12-autopilot-stale",
+                  implementer: {
+                    member: 0,
+                    workspace: "worktree",
+                    runtimeMode: "auto-accept-edits",
+                    inheritMemberMemory: false,
+                    followUps: 0,
+                    baseRef: "feature/start-branch",
+                    expectedStartOid: commit2,
+                  },
+                },
+              },
+              autopilotAuth,
+            ),
+          );
+          expect(staleAutopilotExit._tag).toBe("Failure");
+
+          yield* workflows.updateDiscussion(
+            {
+              runId: runMain,
+              turn: 2,
+              action: {
+                _tag: "startAutopilot",
+                idempotencyKey: "p12-autopilot-split",
+                implementer: {
+                  member: 0,
+                  workspace: "worktree",
+                  runtimeMode: "auto-accept-edits",
+                  inheritMemberMemory: false,
+                  followUps: 0,
+                  baseRef: "feature/start-branch",
+                  expectedStartOid: featureCommitOid,
+                },
+              },
+            },
+            autopilotAuth,
+          );
+          const autopilotDetail = yield* workflows.get(runMain);
+          const autopilotRecord = resolveDiscussionAutopilot(autopilotDetail.steps);
+          expect(autopilotRecord).toMatchObject({
+            initialBaseRef: featureCommitOid,
+            startBranch: "feature/start-branch",
+            deliveryCompareBase: commit2,
+            deliveryCompareRef: "main",
+          });
+
+          // P2-7: Advance feature/start-branch to a new commit; idempotent retries of BOTH
+          // startDiscussionImplementation and startAutopilot with the original expectedStartOid
+          // MUST still succeed idempotently instead of failing with branch-drift!
+          yield* runGit(repoDir, ["checkout", "feature/start-branch"]);
+          yield* fs.writeFileString(NodePath.join(repoDir, "feature.txt"), "feature-2\n");
+          yield* runGit(repoDir, ["add", "."]);
+          yield* runGit(repoDir, ["commit", "-m", "feature commit 2"]);
+          yield* runGit(repoDir, ["checkout", "main"]);
+
+          const manualRetry = yield* workflows.startDiscussionImplementation({
+            idempotencyKey: "p12-manual-impl-selected",
+            runId: runMain,
+            turn: 0,
+            titleSeed: "Feature start impl",
+            text: "Implement from feature branch",
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-6.3-astra" },
+            runtimeMode: "auto-accept-edits",
+            workspace: "worktree",
+            baseRef: "feature/start-branch",
+            expectedStartOid: featureCommitOid,
+          });
+          expect(manualRetry.threadId).toBe(firstManualImpl.threadId);
+
+          yield* workflows.updateDiscussion(
+            {
+              runId: runMain,
+              turn: 2,
+              action: {
+                _tag: "startAutopilot",
+                idempotencyKey: "p12-autopilot-split",
+                implementer: {
+                  member: 0,
+                  workspace: "worktree",
+                  runtimeMode: "auto-accept-edits",
+                  inheritMemberMemory: false,
+                  followUps: 0,
+                  baseRef: "feature/start-branch",
+                  expectedStartOid: featureCommitOid,
+                },
+              },
+            },
+            autopilotAuth,
+          );
+
+          // Cleanly stop autopilot so the test finishes deterministically.
+          yield* workflows.updateDiscussion(
+            {
+              runId: runMain,
+              turn: 2,
+              action: { _tag: "stopAutopilot" },
+            },
+            autopilotAuth,
+          );
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              engineLayer,
+              database,
+              mockProjects,
+              mockThreads,
+              mockLaunches,
+              mockServerConfig,
+              mockEnv,
+              WorkflowStore.layer.pipe(Layer.provide(database)),
+            ),
+          ),
+        );
+      }),
+    ).pipe(Effect.provide(layerGitEnv)),
+);
+
+it.live(
+  "P1-1 E2E: Autopilot started on feature branch audits final_audit against deliveryCompareBase and reaches delivered",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-p11-split-e2e-" });
+        const repoDir = NodePath.join(root, "repo");
+        const implDir = NodePath.join(root, "impl-wt");
+        yield* fs.makeDirectory(repoDir, { recursive: true });
+
+        yield* runGit(repoDir, ["init", "-b", "main"]);
+        yield* runGit(repoDir, ["config", "user.email", "p11@example.com"]);
+        yield* runGit(repoDir, ["config", "user.name", "P11 Tester"]);
+        yield* fs.writeFileString(NodePath.join(repoDir, "app.ts"), "export const v = 0;\n");
+        yield* runGit(repoDir, ["add", "."]);
+        yield* runGit(repoDir, ["commit", "-m", "main base commit B"]);
+        const mainCommitB = yield* runGit(repoDir, ["rev-parse", "HEAD"]);
+
+        // Feature branch adds commit A ahead of main commit B.
+        yield* runGit(repoDir, ["checkout", "-b", "feature/start"]);
+        yield* fs.writeFileString(
+          NodePath.join(repoDir, "preexisting-feature.ts"),
+          "export const preexisting = true;\n",
+        );
+        yield* runGit(repoDir, ["add", "."]);
+        yield* runGit(repoDir, ["commit", "-m", "feature start commit A"]);
+        const featureCommitA = yield* runGit(repoDir, ["rev-parse", "HEAD"]);
+        yield* runGit(repoDir, ["checkout", "main"]);
+
+        // Create implementation worktree starting at featureCommitA (as ThreadLaunch would).
+        yield* runGit(repoDir, ["worktree", "add", "-b", "feat/p11-impl", implDir, featureCommitA]);
+
+        const ENV_ID = EnvironmentId.make("env-p11-e2e");
+        const PROJ_A = ProjectId.make("proj-p11-e2e");
+        const PROVIDER_A = ProviderInstanceId.make("codex");
+        const NOW = DateTime.makeUnsafe("2026-06-01T10:00:00.000Z");
+
+        const threads = new Map<ThreadId, OrchestrationV2ThreadShell>();
+        const runsByThread = new Map<ThreadId, Array<OrchestrationV2Run>>();
+        const messagesByThread = new Map<ThreadId, Array<OrchestrationV2ConversationMessage>>();
+        const waitDeferredByRunId = new Map<RunId, Deferred.Deferred<OrchestrationV2Run>>();
+        const runStartedQueue = yield* Queue.unbounded<{
+          readonly threadId: ThreadId;
+          readonly run: OrchestrationV2Run;
+          readonly launchBaseRef?: string;
+        }>();
+        let runSeq = 0;
+
+        const makeRun = (
+          threadId: ThreadId,
+          messageId: MessageId,
+          outputSchema?: Readonly<Record<string, unknown>>,
+        ): OrchestrationV2Run => {
+          runSeq += 1;
+          return {
+            id: RunId.make(`run:p11:${runSeq}`),
+            threadId,
+            ordinal: runSeq,
+            providerInstanceId: PROVIDER_A,
+            modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+            providerThreadId: ProviderThreadId.make(`pt:${threadId}`),
+            userMessageId: messageId,
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: NOW,
+            startedAt: NOW,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+            boundWorktreePath: implDir,
+            boundWorkspaceRoot: repoDir,
+            ...(outputSchema === undefined ? {} : { outputSchema }),
+          } as unknown as OrchestrationV2Run;
+        };
+
+        const completeRun = (threadId: ThreadId, runId: RunId, output: DiscussionStageReport) =>
+          Effect.gen(function* () {
+            const list = runsByThread.get(threadId) ?? [];
+            let updated: OrchestrationV2Run | undefined;
+            runsByThread.set(
+              threadId,
+              list.map((candidate) => {
+                if (candidate.id !== runId) return candidate;
+                updated = {
+                  ...candidate,
+                  status: "completed" as const,
+                  completedAt: NOW,
+                  output: { value: output },
+                } as unknown as OrchestrationV2Run;
+                return updated;
+              }),
+            );
+            const shell = threads.get(threadId);
+            if (shell !== undefined) {
+              threads.set(threadId, {
+                ...shell,
+                activeRunId: null,
+                status: "idle",
+                updatedAt: DateTime.makeUnsafe("2026-06-01T10:05:00.000Z"),
+              });
+            }
+            const deferred = waitDeferredByRunId.get(runId);
+            if (deferred && updated) {
+              yield* Deferred.succeed(deferred, updated);
+            }
+          });
+
+        const sessionId = AuthSessionId.make("session-p11");
+        const callerAuth = {
+          sessionId,
+          subject: "user-p11",
+          scopes: [AuthOrchestrationOperateScope],
+        } as const;
+        const mockAuthSessions = Layer.succeed(AuthSessions.AuthSessionRepository, {
+          getById: ({ sessionId: requestedId }: { readonly sessionId: AuthSessionId }) =>
+            Effect.succeed(
+              requestedId === sessionId
+                ? Option.some({
+                    sessionId,
+                    subject: "user-p11",
+                    scopes: [AuthOrchestrationOperateScope],
+                    method: "browser-session-cookie",
+                    client: {
+                      label: null,
+                      ipAddress: null,
+                      userAgent: null,
+                      deviceType: "desktop",
+                      os: "windows",
+                      browser: null,
+                    },
+                    issuedAt: DateTime.makeUnsafe("2026-06-01T00:00:00.000Z"),
+                    expiresAt: DateTime.makeUnsafe("2099-01-01T00:00:00.000Z"),
+                    lastConnectedAt: null,
+                    revokedAt: null,
+                  })
+                : Option.none(),
+            ),
+        } as unknown as AuthSessions.AuthSessionRepository["Service"]);
+
+        const project: Project = makeProject(PROJ_A, repoDir);
+        const mockProjects = Layer.succeed(ProjectService.ProjectService, {
+          listProjects: Effect.succeed([project]),
+          getById: (id: ProjectId) =>
+            Effect.succeed(id === PROJ_A ? Option.some(project) : Option.none()),
+        } as unknown as ProjectService.ProjectService["Service"]);
+
+        const mockWorktreeRestore = Layer.succeed(ThreadWorktreeRestore, {
+          restore: () => Effect.void,
+          restoreLeased: () => Effect.void,
+          markSetupPending: () => Effect.void,
+          pendingSetup: () => Effect.undefined,
+          setupState: () => Effect.succeed("clear" as const),
+          setupDone: () => Effect.void,
+          runSetupOnce: (_wt, setup) => setup,
+        });
+
+        const mockThreads = Layer.succeed(ThreadManagement.ThreadManagementService, {
+          getThreadShell: (id: ThreadId) => Effect.sync(() => threads.get(id) ?? null),
+          getThreadRecords: (
+            id: ThreadId,
+            fields?: ReadonlyArray<string>,
+            filter?: { readonly messageIds?: ReadonlyArray<MessageId> },
+          ) =>
+            Effect.sync(() => {
+              const allMessages = messagesByThread.get(id) ?? [];
+              const filteredMessages =
+                filter?.messageIds !== undefined
+                  ? allMessages.filter((message) => filter.messageIds!.includes(message.id))
+                  : allMessages;
+              const shell = threads.get(id)!;
+              return {
+                thread: shell,
+                runs: runsByThread.get(id) ?? [],
+                attempts: [],
+                checkpoints: [],
+                ...(fields === undefined || fields.includes("messages")
+                  ? { messages: filteredMessages }
+                  : {}),
+                subagents: [],
+                providerThreads: [
+                  {
+                    id: shell.activeProviderThreadId,
+                    appThreadId: id,
+                    providerInstanceId: PROVIDER_A,
+                    pendingBackgroundTasks: [],
+                  },
+                ],
+                turnItems: [],
+                contextTransfers: [],
+                contextHandoffs: [],
+              };
+            }),
+          commandReceiptStatus: () => Effect.succeed("missing" as const),
+          withThreadCommandLock: <A, E, R>(_threadId: ThreadId, effect: Effect.Effect<A, E, R>) =>
+            effect,
+          waitForThread: (input: {
+            readonly threadId: ThreadId;
+            readonly runId?: RunId;
+            readonly untilOutput?: boolean;
+          }) =>
+            Effect.gen(function* () {
+              const current = (runsByThread.get(input.threadId) ?? []).find(
+                (r) => r.id === input.runId,
+              );
+              if (input.untilOutput === true) {
+                return {
+                  threadId: input.threadId,
+                  run: current ?? null,
+                  resultRun: current ?? undefined,
+                  timedOut: current?.output === undefined,
+                };
+              }
+              const deferred = input.runId ? waitDeferredByRunId.get(input.runId) : undefined;
+              if (!deferred) {
+                return { threadId: input.threadId, run: current ?? null, timedOut: false };
+              }
+              const settled = yield* Deferred.await(deferred);
+              return {
+                threadId: input.threadId,
+                run: settled,
+                resultRun: settled,
+                timedOut: false,
+              };
+            }),
+          interruptThread: () => Effect.succeed({ type: "no_active_run" as const }),
+          stopDelegatedTasks: () => Effect.void,
+        } as unknown as ThreadManagement.ThreadManagementService["Service"]);
+
+        const mockLaunches = Layer.succeed(ThreadLaunch.ThreadLaunchService, {
+          checkWorktreeBase: () => Effect.void,
+          prepareRun: () => Effect.void,
+          retryPreparation: () => Effect.succeed({ sequence: 1, storedEvents: [] }),
+          launch: (input: {
+            readonly threadId: ThreadId;
+            readonly projectId: ProjectId;
+            readonly title: string;
+            readonly workspaceStrategy: { readonly type: "worktree"; readonly baseRef: string };
+            readonly initialMessage: {
+              readonly messageId: MessageId;
+              readonly text: string;
+              readonly outputSchema?: Readonly<Record<string, unknown>>;
+            };
+          }) =>
+            Effect.gen(function* () {
+              const run = makeRun(
+                input.threadId,
+                input.initialMessage.messageId,
+                input.initialMessage.outputSchema,
+              );
+              const shell = {
+                id: input.threadId,
+                projectId: input.projectId,
+                title: input.title,
+                providerInstanceId: PROVIDER_A,
+                modelSelection: { instanceId: PROVIDER_A, model: "gpt-5.4" },
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                branch: "feat/p11-impl",
+                worktreePath: implDir,
+                activeProviderThreadId: ProviderThreadId.make(`pt:${input.threadId}`),
+                activeRunId: run.id,
+                latestRunId: run.id,
+                status: "running",
+                pendingRuntimeRequest: null,
+                createdAt: NOW,
+                updatedAt: NOW,
+                archivedAt: null,
+                deletedAt: null,
+                settledOverride: null,
+                settledAt: null,
+                itemCount: 1,
+                lineage: {
+                  parentThreadId: null,
+                  relationshipToParent: null,
+                  rootThreadId: input.threadId,
+                },
+              } as unknown as OrchestrationV2ThreadShell;
+              threads.set(input.threadId, shell);
+              const msg = {
+                id: input.initialMessage.messageId,
+                threadId: input.threadId,
+                runId: run.id,
+                nodeId: null,
+                role: "user",
+                createdBy: "system",
+                creationSource: "server",
+                text: input.initialMessage.text,
+                attachments: [],
+                streaming: false,
+                createdAt: NOW,
+                updatedAt: NOW,
+              } as unknown as OrchestrationV2ConversationMessage;
+              runsByThread.set(input.threadId, [run]);
+              messagesByThread.set(input.threadId, [msg]);
+              waitDeferredByRunId.set(run.id, yield* Deferred.make<OrchestrationV2Run>());
+              yield* Queue.offer(runStartedQueue, {
+                threadId: input.threadId,
+                run,
+                launchBaseRef: input.workspaceStrategy.baseRef,
+              });
+              return {
+                threadId: input.threadId,
+                projection: {
+                  thread: shell,
+                  runs: [run],
+                  messages: [msg],
+                  contextTransfers: [],
+                  contextHandoffs: [],
+                },
+              };
+            }),
+        } as unknown as ThreadLaunch.ThreadLaunchService["Service"]);
+
+        const database = NodeSqliteClient.layer({
+          filename: NodePath.join(root, "p11-split.sqlite"),
+        });
+        yield* Effect.provide(
+          WorkflowsMigration.pipe(
+            Effect.andThen(WorkflowSkippedRunsMigration),
+            Effect.andThen(WorkflowRunTagsMigration),
+            Effect.andThen(WorkflowMailSenderMigration),
+            Effect.andThen(WorkflowPoolsMigration),
+            Effect.andThen(WorkflowRunSubjectMigration),
+            Effect.andThen(WorkflowOpenedRunReceiptsMigration),
+            Effect.andThen(WorkflowRunTagIndexMigration),
+            Effect.andThen(WorkflowRunResultPreviewsMigration),
+          ),
+          database,
+        );
+
+        type Started = Parameters<WorkflowAgents["Service"]["start"]>[0];
+        const starts = yield* Queue.unbounded<Started>();
+        const turns = new Map<string, Deferred.Deferred<AgentResult>>();
+        const agentsLayer = Layer.succeed(
+          WorkflowAgents,
+          WorkflowAgents.of({
+            start: (input) =>
+              Effect.gen(function* () {
+                const deferred = yield* Deferred.make<AgentResult>();
+                turns.set(input.key, deferred);
+                yield* Queue.offer(starts, input);
+                return { threadId: input.thread ?? input.origin.step, turnId: input.key };
+              }),
+            result: ({ turnId }) => Deferred.await(turns.get(turnId)!),
+            interrupt: ({ turnId }) =>
+              Effect.gen(function* () {
+                if (turnId && turns.has(turnId)) {
+                  yield* Deferred.succeed(turns.get(turnId)!, {
+                    ending: "stopped",
+                    detail: "stopped",
+                    reply: "",
+                  });
+                }
+                return "stopped" as const;
+              }),
+          }),
+        );
+        const mockTaskFolders = Layer.succeed(TaskFolders.TaskFolders, {
+          plan: () => Effect.succeed(null),
+        } as unknown as TaskFolders.TaskFolders["Service"]);
+        const mockEnv = Layer.succeed(ServerEnvironment.ServerEnvironment, {
+          getEnvironmentId: Effect.succeed(ENV_ID),
+        } as unknown as ServerEnvironment.ServerEnvironment["Service"]);
+
+        const engineLayer = WorkflowEngine.layer([discussion]).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              agentsLayer,
+              database,
+              layerGitEnv,
+              mockProjects,
+              mockThreads,
+              mockLaunches,
+              mockTaskFolders,
+              mockWorktreeRestore,
+              mockAuthSessions,
+              mockEnv,
+            ),
+          ),
+        );
+
+        const takeSorted = (count: number) =>
+          Effect.map(
+            Effect.forEach(Array.from({ length: count }), () => Queue.take(starts)),
+            (items) => items.toSorted((a, b) => a.origin.step.localeCompare(b.origin.step)),
+          );
+        const finishAgent = (item: Started, reply: string) =>
+          Deferred.succeed(turns.get(item.key)!, {
+            ending: "completed",
+            detail: "completed",
+            reply,
+          });
+
+        yield* Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          const waitForAutopilotStatus = (
+            targetRunId: string,
+            predicate: (ap: ReturnType<typeof resolveDiscussionAutopilot>) => boolean,
+          ) =>
+            Stream.concat(Stream.succeed(undefined), workflows.watch).pipe(
+              Stream.mapEffect(() => workflows.get(targetRunId)),
+              Stream.map((detail) => resolveDiscussionAutopilot(detail.steps)),
+              Stream.filter(predicate),
+              Stream.runHead,
+              Effect.map(Option.getOrNull),
+            );
+          const { runId } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: mainCommitB,
+              question: "Implement feature starting from feature/start branch",
+              mode: "chat",
+              participants: [
+                { name: "Codex", instanceId: PROVIDER_A, model: "gpt-5.4" },
+                { name: "Claude", instanceId: PROVIDER_A, model: "claude-sonnet" },
+              ],
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+            },
+            { idempotencyKey: "p11-split-e2e-disc" },
+          );
+          for (const item of yield* takeSorted(2)) yield* finishAgent(item, "Plan ready.");
+          yield* workflows.waitFor(runId, (row) => row.detail === "message-1");
+
+          // Start Autopilot from feature/start (commit A), distinct from main (commit B).
+          yield* workflows.updateDiscussion(
+            {
+              runId,
+              turn: 0,
+              action: {
+                _tag: "startAutopilot",
+                idempotencyKey: "p11-split-e2e-ap",
+                implementer: {
+                  member: 0,
+                  workspace: "worktree",
+                  runtimeMode: "full-access",
+                  inheritMemberMemory: false,
+                  followUps: 0,
+                  baseRef: "feature/start",
+                  expectedStartOid: featureCommitA,
+                },
+              },
+            },
+            callerAuth,
+          );
+          const startedAp = resolveDiscussionAutopilot((yield* workflows.get(runId)).steps);
+          expect(startedAp).toMatchObject({
+            initialBaseRef: featureCommitA,
+            startBranch: "feature/start",
+            deliveryCompareBase: mainCommitB,
+            deliveryCompareRef: "main",
+          });
+
+          // Plan verdict passes -> launches worktree from featureCommitA.
+          const planSum = yield* Queue.take(starts);
+          yield* finishAgent(
+            planSum,
+            "Ready to implement.\n```plan-verdict\n" +
+              JSON.stringify({ decision: "ready", reason: "Plan converged.", openPoints: [] }) +
+              "\n```",
+          );
+          const launched = yield* Queue.take(runStartedQueue);
+          expect(launched.launchBaseRef).toBe(featureCommitA);
+
+          // Implementer commits work (commit C) on top of featureCommitA and reports goalCompleted.
+          yield* fs.writeFileString(
+            NodePath.join(implDir, "new-work.ts"),
+            "export const work = 1;\n",
+          );
+          yield* runGit(implDir, ["add", "."]);
+          yield* runGit(implDir, ["commit", "-m", "impl commit C"]);
+          yield* completeRun(launched.threadId, launched.run.id, {
+            stage: "Stage 1",
+            status: "ready_for_review",
+            completed: ["Added new-work.ts on top of feature/start"],
+            verification: ["Tests green"],
+            goalCompleted: true,
+          });
+
+          // Stage 1 review passes -> Autopilot automatically launches final_audit!
+          for (const item of yield* takeSorted(2)) {
+            yield* finishAgent(item, "Stage 1 looks good.");
+          }
+          const stage1Sum = yield* Queue.take(starts);
+          yield* finishAgent(
+            stage1Sum,
+            "Stage 1 passed.\n```stage-verdict\n" +
+              JSON.stringify({
+                decision: "pass",
+                reason: "Stage 1 verified.",
+                blockers: [],
+                goalCompleted: true,
+              }) +
+              "\n```",
+          );
+
+          // Final audit reviewers MUST receive diff against deliveryCompareBase (mainCommitB),
+          // including BOTH preexisting-feature.ts (commit A) AND new-work.ts (commit C)!
+          for (const item of yield* takeSorted(2)) {
+            expect(item.prompt).toContain("preexisting-feature.ts");
+            expect(item.prompt).toContain("new-work.ts");
+            yield* finishAgent(item, "Full delivery diff verified against main.");
+          }
+          const finalAuditDetail = yield* workflows.get(runId);
+          const finalAuditReview = resolveDiscussionStageReviews(finalAuditDetail.steps).find(
+            (review) => review.isFinalAudit === true,
+          );
+          expect(finalAuditReview?.preparedCompareBase).toBe(mainCommitB);
+          expect(finalAuditReview?.reviewTurn).toBeDefined();
+          const finalSnapshot = resolveDiscussionReviewSnapshot(
+            finalAuditDetail.steps,
+            finalAuditReview!.reviewTurn!,
+          );
+          expect(finalSnapshot?.compareBase).toBe(mainCommitB);
+
+          const finalSum = yield* Queue.take(starts);
+          yield* finishAgent(
+            finalSum,
+            "Delivery verified.\n```stage-verdict\n" +
+              JSON.stringify({
+                decision: "pass",
+                reason: "All delivery requirements verified.",
+                blockers: [],
+                goalCompleted: true,
+              }) +
+              "\n```",
+          );
+
+          // Autopilot MUST reach status="delivered" (not fail with compare_base_mismatch)!
+          const delivered = yield* waitForAutopilotStatus(
+            runId,
+            (ap) => ap?.status === "delivered",
+          );
+          expect(delivered?.status).toBe("delivered");
+          expect(delivered?.deliveryCompareBase).toBe(mainCommitB);
+          expect(delivered?.initialBaseRef).toBe(featureCommitA);
+          yield* workflows.cancel(runId);
+        }).pipe(Effect.provide(engineLayer));
+      }),
+    ).pipe(Effect.provide(layerGitEnv)),
+);
+
+it.live(
+  "P1-2 real integration: cleanupImplementationWorktree atomically detaches single idle thread and rejects dirty, active, autopilot-owned, shared/archived, force, and untrusted cases",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-p12-cleanup-real-" }),
+        );
+        const repoDir = path.join(root, "repo");
+        const subdir = path.join(repoDir, "nested");
+        const wtDir = path.join(root, "wt-impl");
+        yield* fs.makeDirectory(subdir, { recursive: true });
+
+        yield* runGit(repoDir, ["init", "-b", "main"]);
+        yield* runGit(repoDir, ["config", "user.email", "cleanup@example.com"]);
+        yield* runGit(repoDir, ["config", "user.name", "Cleanup Tester"]);
+        yield* fs.writeFileString(path.join(repoDir, "README.md"), "base\n");
+        yield* fs.writeFileString(path.join(subdir, "note.txt"), "nested\n");
+        yield* runGit(repoDir, ["add", "."]);
+        yield* runGit(repoDir, ["commit", "-m", "initial"]);
+        const baseSha = yield* runGit(repoDir, ["rev-parse", "HEAD"]);
+
+        yield* runGit(repoDir, ["worktree", "add", "-b", "feature/impl-cleanup", wtDir, "main"]);
+        const realWtDir = yield* fs.realPath(wtDir);
+        yield* fs.writeFileString(path.join(realWtDir, "impl.txt"), "done\n");
+        yield* runGit(realWtDir, ["add", "."]);
+        yield* runGit(realWtDir, ["commit", "-m", "impl commit"]);
+
+        // Real SQLite + real Orchestrator + real ThreadManagementService + real TaskFolders +
+        // real GitWorkflowService + real GitVcsDriver + real WorkflowEngine!
+        const databaseLayer = SqlitePersistence.layerMemory;
+        const layerPlatform = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
+        const layerServerConfig = ServerConfig.layerTest(root, {
+          prefix: "t3-p12-cleanup-cfg-",
+        }).pipe(Layer.provide(layerPlatform));
+        const layerServerSettings = ServerSettings.layerTest(DEFAULT_SERVER_SETTINGS);
+        const layerVcsProcess = VcsProcess.layer.pipe(Layer.provide(layerPlatform));
+        const layerGitDriver = GitVcsDriver.layer.pipe(
+          Layer.provideMerge(layerVcsProcess),
+          Layer.provideMerge(layerServerConfig),
+          Layer.provideMerge(layerPlatform),
+        );
+        const layerVcsRegistry = VcsDriverRegistry.layer.pipe(Layer.provide(layerGitDriver));
+        const layerGitWorkflow = GitWorkflowService.layerGitOnly.pipe(
+          Layer.provide(layerVcsRegistry),
+          Layer.provideMerge(layerGitDriver),
+        );
+        const layerOrchestrator = ProviderReplayHarness.layerWithRegistry(
+          { name: "p12-cleanup-real" },
+          ProviderAdapterRegistry.layerFromAdapters([]),
+          { databaseLayer, runEffectWorker: false },
+        );
+        const layerThreadManagement = ThreadManagement.layer.pipe(
+          Layer.provideMerge(layerOrchestrator),
+          Layer.provideMerge(CommandReceiptStore.layer),
+          Layer.provideMerge(databaseLayer),
+          Layer.provideMerge(layerServerSettings),
+          Layer.provideMerge(layerPlatform),
+        );
+        const layerTaskFolders = TaskFolders.layer.pipe(
+          Layer.provideMerge(TaskFolderStore.layer),
+          Layer.provideMerge(LayoutCommandApprovals.layer),
+          Layer.provideMerge(ProjectStore.layer),
+          Layer.provideMerge(ProjectionStore.layer),
+          Layer.provideMerge(ManagedPolicy.layerTest()),
+          Layer.provideMerge(layerGitWorkflow),
+          Layer.provideMerge(layerServerSettings),
+          Layer.provideMerge(layerServerConfig),
+          Layer.provideMerge(databaseLayer),
+          Layer.provideMerge(layerPlatform),
+        );
+
+        const PROJ_ID = ProjectId.make("proj:p12-cleanup");
+        const PROVIDER_ID = ProviderInstanceId.make("codex");
+        const MODEL = { instanceId: PROVIDER_ID, model: "gpt-5.4" } as const;
+        const NOW_ISO = "2026-08-01T00:00:00.000Z";
+        const NOW = DateTime.makeUnsafe(NOW_ISO);
+        const implThreadId = ThreadId.make("thread:p12-cleanup-impl");
+        const archivedSiblingId = ThreadId.make("thread:p12-cleanup-archived-sibling");
+        const activeRunId = RunId.make("run:p12-cleanup-active");
+        const completedRunId = RunId.make("run:p12-cleanup-done");
+        const sessionId = AuthSessionId.make("session-p12-cleanup");
+        const callerAuth = {
+          sessionId,
+          subject: "user-cleanup",
+          scopes: [AuthOrchestrationOperateScope],
+        } as const;
+
+        type Started = Parameters<WorkflowAgents["Service"]["start"]>[0];
+        const starts = yield* Queue.unbounded<Started>();
+        const turns = new Map<string, Deferred.Deferred<AgentResult>>();
+        const agentsLayer = Layer.succeed(
+          WorkflowAgents,
+          WorkflowAgents.of({
+            start: (input) =>
+              Effect.gen(function* () {
+                const deferred = yield* Deferred.make<AgentResult>();
+                turns.set(input.key, deferred);
+                yield* Queue.offer(starts, input);
+                return { threadId: input.thread ?? input.origin.step, turnId: input.key };
+              }),
+            result: ({ turnId }) => Deferred.await(turns.get(turnId)!),
+            interrupt: ({ turnId }) =>
+              Effect.gen(function* () {
+                if (turnId && turns.has(turnId)) {
+                  yield* Deferred.succeed(turns.get(turnId)!, {
+                    ending: "stopped",
+                    detail: "stopped",
+                    reply: "",
+                  });
+                }
+                return "stopped" as const;
+              }),
+          }),
+        );
+        const project: Project = makeProject(PROJ_ID, repoDir);
+        const mockProjects = Layer.succeed(ProjectService.ProjectService, {
+          listProjects: Effect.succeed([project]),
+          getById: (id: ProjectId) =>
+            Effect.succeed(id === PROJ_ID ? Option.some(project) : Option.none()),
+        } as unknown as ProjectService.ProjectService["Service"]);
+        const mockAuthSessions = Layer.succeed(AuthSessions.AuthSessionRepository, {
+          getById: ({ sessionId: requestedId }: { readonly sessionId: AuthSessionId }) =>
+            Effect.succeed(
+              requestedId === sessionId
+                ? Option.some({
+                    sessionId,
+                    subject: "user-cleanup",
+                    scopes: [AuthOrchestrationOperateScope],
+                    method: "browser-session-cookie",
+                    client: {
+                      label: null,
+                      ipAddress: null,
+                      userAgent: null,
+                      deviceType: "desktop",
+                      os: "windows",
+                      browser: null,
+                    },
+                    issuedAt: NOW,
+                    expiresAt: DateTime.makeUnsafe("2099-01-01T00:00:00.000Z"),
+                    lastConnectedAt: null,
+                    revokedAt: null,
+                  })
+                : Option.none(),
+            ),
+        } as unknown as AuthSessions.AuthSessionRepository["Service"]);
+        const mockEnv = Layer.succeed(ServerEnvironment.ServerEnvironment, {
+          getEnvironmentId: Effect.succeed(EnvironmentId.make("env-p12-cleanup")),
+        } as unknown as ServerEnvironment.ServerEnvironment["Service"]);
+
+        const layerWorkflows = WorkflowEngine.layer([discussion]).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              agentsLayer,
+              databaseLayer,
+              layerGitDriver,
+              mockProjects,
+              layerThreadManagement,
+              layerTaskFolders,
+              mockAuthSessions,
+              mockEnv,
+            ),
+          ),
+        );
+
+        const layerKnownWorkspaces = KnownWorkspaces.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              layerServerConfig,
+              layerServerSettings,
+              ProjectStore.layer.pipe(Layer.provide(databaseLayer)),
+              databaseLayer,
+              layerGitDriver,
+              layerPlatform,
+            ),
+          ),
+        );
+
+        const fullLayer = Layer.mergeAll(
+          layerPlatform,
+          databaseLayer,
+          EventStore.layer.pipe(Layer.provide(databaseLayer)),
+          ProjectStore.layer.pipe(Layer.provide(databaseLayer)),
+          ProjectionStore.layer.pipe(Layer.provide(databaseLayer), Layer.provide(layerPlatform)),
+          layerGitWorkflow,
+          layerThreadManagement,
+          layerTaskFolders,
+          layerKnownWorkspaces,
+          layerWorkflows,
+          WorkflowStore.layer.pipe(Layer.provide(databaseLayer)),
+        );
+
+        yield* Effect.gen(function* () {
+          const projectStore = yield* ProjectStore.ProjectStoreV2;
+          const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+          const taskFolderStore = yield* TaskFolderStore.TaskFolderStore;
+          const eventStore = yield* EventStore.EventStoreV2;
+          const threadManagement = yield* ThreadManagement.ThreadManagementService;
+          const workflows = yield* Workflows.Workflows;
+          const gitWorkflow = yield* GitWorkflowService.GitWorkflowService;
+
+          const realRepo = yield* fs.realPath(repoDir);
+          const realSubdir = yield* fs.realPath(subdir);
+          const allowRepoAndWorktree = (candidate: string) =>
+            fs.realPath(path.resolve(candidate)).pipe(
+              Effect.map((resolved) => resolved === realRepo || resolved === realWtDir),
+              Effect.orElseSucceed(() => false),
+            );
+          const allowSubdirOnly = (candidate: string) =>
+            fs.realPath(path.resolve(candidate)).pipe(
+              Effect.map((resolved) => resolved === realSubdir),
+              Effect.orElseSucceed(() => false),
+            );
+
+          // Seed real project + implementation thread (with completed run + message) in real SQLite.
+          yield* projectStore.apply({
+            sequence: 1,
+            eventId: EventId.make("evt:proj:cleanup"),
+            aggregateKind: "project",
+            aggregateId: PROJ_ID,
+            commandId: null,
+            causationEventId: null,
+            correlationId: null,
+            metadata: {},
+            type: "project.created",
+            occurredAt: NOW_ISO,
+            payload: {
+              projectId: PROJ_ID,
+              title: "Cleanup Repo",
+              workspaceRoot: repoDir,
+              defaultModelSelection: null,
+              scripts: [],
+              trackedFolders: [],
+              createdAt: NOW_ISO,
+              updatedAt: NOW_ISO,
+            },
+          });
+          yield* projectionStore.apply({
+            id: EventId.make("evt:thread:impl"),
+            type: "thread.created",
+            threadId: implThreadId,
+            providerInstanceId: PROVIDER_ID,
+            occurredAt: NOW,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: implThreadId,
+              projectId: PROJ_ID,
+              title: "Impl thread",
+              providerInstanceId: PROVIDER_ID,
+              modelSelection: MODEL,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: "feature/impl-cleanup",
+              worktreePath: realWtDir,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: implThreadId,
+              },
+              forkedFrom: null,
+              createdAt: NOW,
+              updatedAt: NOW,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          yield* projectionStore.apply({
+            id: EventId.make("evt:msg:impl"),
+            type: "message.updated",
+            threadId: implThreadId,
+            runId: completedRunId,
+            occurredAt: NOW,
+            payload: {
+              id: MessageId.make("msg:p12-cleanup-1"),
+              threadId: implThreadId,
+              runId: completedRunId,
+              nodeId: null,
+              role: "user",
+              createdBy: "user",
+              creationSource: "web",
+              text: "Preserve this implementation history",
+              attachments: [],
+              streaming: false,
+              createdAt: NOW,
+              updatedAt: NOW,
+            },
+          });
+          yield* projectionStore.apply({
+            id: EventId.make("evt:run:done"),
+            type: "run.created",
+            threadId: implThreadId,
+            runId: completedRunId,
+            occurredAt: NOW,
+            payload: {
+              id: completedRunId,
+              threadId: implThreadId,
+              ordinal: 1,
+              providerInstanceId: PROVIDER_ID,
+              modelSelection: MODEL,
+              providerThreadId: null,
+              userMessageId: MessageId.make("msg:p12-cleanup-1"),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: "completed",
+              requestedAt: NOW,
+              startedAt: NOW,
+              completedAt: NOW,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          });
+
+          // 1. force: true is rejected.
+          const forceExit = yield* Effect.exit(
+            cleanupImplementationWorktree({
+              cwd: repoDir,
+              path: realWtDir,
+              force: true,
+              detachIdleThreadId: implThreadId,
+              projectCommands: "request-not-permitted",
+              isKnownWorkspace: allowRepoAndWorktree,
+            }),
+          );
+          expect(forceExit._tag).toBe("Failure");
+
+          // 2. Untrusted canonical repo root (trusting only subdir) is rejected.
+          const untrustedExit = yield* Effect.exit(
+            cleanupImplementationWorktree({
+              cwd: subdir,
+              path: realWtDir,
+              detachIdleThreadId: implThreadId,
+              projectCommands: "request-not-permitted",
+              isKnownWorkspace: allowSubdirOnly,
+            }),
+          );
+          expect(untrustedExit._tag).toBe("Failure");
+
+          // 3. Dirty worktree is rejected without detaching thread or deleting worktree.
+          yield* fs.writeFileString(path.join(realWtDir, "dirty.txt"), "uncommitted\n");
+          const dirtyExit = yield* Effect.exit(
+            cleanupImplementationWorktree({
+              cwd: repoDir,
+              path: realWtDir,
+              detachIdleThreadId: implThreadId,
+              projectCommands: "request-not-permitted",
+              isKnownWorkspace: allowRepoAndWorktree,
+            }),
+          );
+          expect(dirtyExit._tag).toBe("Failure");
+          expect(yield* fs.exists(realWtDir)).toBe(true);
+          expect((yield* threadManagement.getThreadShell(implThreadId))?.worktreePath).toBe(
+            realWtDir,
+          );
+          yield* fs.remove(path.join(realWtDir, "dirty.txt"));
+
+          // 4. Running thread is rejected without detaching thread, deleting worktree, or emitting
+          // provider-session.detached (P1-E atomic requireIdle inside Orchestrator.ts).
+          const attachedSession = makeProviderSession(
+            ProviderSessionId.make("ps:p12-cleanup-live"),
+            NOW,
+            {
+              providerInstanceId: PROVIDER_ID,
+              status: "running",
+              cwd: realWtDir,
+              model: MODEL.model,
+            },
+          );
+          yield* projectionStore.apply({
+            id: EventId.make("evt:ps:attached"),
+            type: "provider-session.attached",
+            threadId: implThreadId,
+            providerInstanceId: PROVIDER_ID,
+            occurredAt: NOW,
+            payload: attachedSession,
+          });
+          yield* projectionStore.apply({
+            id: EventId.make("evt:run:active"),
+            type: "run.created",
+            threadId: implThreadId,
+            runId: activeRunId,
+            occurredAt: NOW,
+            payload: {
+              id: activeRunId,
+              threadId: implThreadId,
+              ordinal: 2,
+              providerInstanceId: PROVIDER_ID,
+              modelSelection: MODEL,
+              providerThreadId: null,
+              userMessageId: MessageId.make("msg:p12-cleanup-2"),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: "running",
+              requestedAt: NOW,
+              startedAt: NOW,
+              completedAt: null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          });
+          // Direct atomic Orchestrator dispatch with requireIdle: true MUST reject with 0 detach events.
+          const atomicDetachExit = yield* Effect.exit(
+            threadManagement.dispatch({
+              type: "thread.metadata.update",
+              commandId: CommandId.make("cmd:p1e-atomic-require-idle"),
+              threadId: implThreadId,
+              worktreePath: null,
+              expectedWorktreePath: realWtDir,
+              requireIdle: true,
+            }),
+          );
+          expect(atomicDetachExit._tag).toBe("Failure");
+          const detachedEvents = yield* Stream.runCollect(
+            eventStore.read({
+              threadId: implThreadId,
+              eventType: "provider-session.detached",
+            }),
+          );
+          expect(detachedEvents.length).toBe(0);
+          expect((yield* threadManagement.getThreadShell(implThreadId))?.worktreePath).toBe(
+            realWtDir,
+          );
+
+          const runningExit = yield* Effect.exit(
+            cleanupImplementationWorktree({
+              cwd: repoDir,
+              path: realWtDir,
+              detachIdleThreadId: implThreadId,
+              projectCommands: "request-not-permitted",
+              isKnownWorkspace: allowRepoAndWorktree,
+            }),
+          );
+          expect(runningExit._tag).toBe("Failure");
+          expect(yield* fs.exists(realWtDir)).toBe(true);
+          expect((yield* threadManagement.getThreadShell(implThreadId))?.worktreePath).toBe(
+            realWtDir,
+          );
+          yield* projectionStore.apply({
+            id: EventId.make("evt:run:active:complete"),
+            type: "run.updated",
+            threadId: implThreadId,
+            runId: activeRunId,
+            occurredAt: NOW,
+            payload: {
+              id: activeRunId,
+              threadId: implThreadId,
+              ordinal: 2,
+              providerInstanceId: PROVIDER_ID,
+              modelSelection: MODEL,
+              providerThreadId: null,
+              userMessageId: MessageId.make("msg:p12-cleanup-2"),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: "completed",
+              requestedAt: NOW,
+              startedAt: NOW,
+              completedAt: NOW,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          });
+
+          // 5. Active Autopilot owning this implementation thread blocks cleanup.
+          const { runId: discRunId } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_ID,
+              baseRef: baseSha,
+              question: "Autopilot owns implThreadId",
+              mode: "chat",
+              participants: [
+                { name: "Codex", instanceId: PROVIDER_ID, model: "gpt-5.4" },
+                { name: "Claude", instanceId: PROVIDER_ID, model: "claude-sonnet" },
+              ],
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+            },
+            { idempotencyKey: "p12-cleanup-disc" },
+          );
+          for (const item of [yield* Queue.take(starts), yield* Queue.take(starts)]) {
+            yield* Deferred.succeed(turns.get(item.key)!, {
+              ending: "completed",
+              detail: "completed",
+              reply: "Ready.",
+            });
+          }
+          yield* workflows.waitFor(discRunId, (row) => row.detail === "message-1");
+          yield* workflows.updateDiscussion({
+            runId: discRunId,
+            turn: 0,
+            action: {
+              _tag: "linkImplementation",
+              threadId: implThreadId,
+              turn: 0,
+            },
+          });
+          yield* workflows.updateDiscussion(
+            {
+              runId: discRunId,
+              turn: 0,
+              action: {
+                _tag: "startAutopilot",
+                idempotencyKey: "p12-cleanup-ap",
+                implementer: {
+                  continueThreadId: implThreadId,
+                  workspace: "worktree",
+                  runtimeMode: "full-access",
+                  inheritMemberMemory: false,
+                  followUps: 0,
+                },
+              },
+            },
+            callerAuth,
+          );
+          const autopilotExit = yield* Effect.exit(
+            cleanupImplementationWorktree({
+              cwd: repoDir,
+              path: realWtDir,
+              detachIdleThreadId: implThreadId,
+              projectCommands: "request-not-permitted",
+              isKnownWorkspace: allowRepoAndWorktree,
+            }),
+          );
+          expect(autopilotExit._tag).toBe("Failure");
+          expect(yield* fs.exists(realWtDir)).toBe(true);
+          expect((yield* threadManagement.getThreadShell(implThreadId))?.worktreePath).toBe(
+            realWtDir,
+          );
+          yield* workflows.updateDiscussion(
+            { runId: discRunId, turn: 0, action: { _tag: "stopAutopilot" } },
+            callerAuth,
+          );
+          yield* workflows.cancel(discRunId);
+          // Drain any queued plan-summary start emitted before stopAutopilot cancelled the watcher.
+          yield* Queue.takeAll(starts);
+
+          // 6. Another ARCHIVED thread bound to the same worktree blocks cleanup.
+          yield* projectionStore.apply({
+            id: EventId.make("evt:thread:archived"),
+            type: "thread.created",
+            threadId: archivedSiblingId,
+            providerInstanceId: PROVIDER_ID,
+            occurredAt: NOW,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: archivedSiblingId,
+              projectId: PROJ_ID,
+              title: "Archived sibling",
+              providerInstanceId: PROVIDER_ID,
+              modelSelection: MODEL,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: "feature/impl-cleanup",
+              worktreePath: realWtDir,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: archivedSiblingId,
+              },
+              forkedFrom: null,
+              createdAt: NOW,
+              updatedAt: NOW,
+              archivedAt: NOW,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          const sharedArchivedExit = yield* Effect.exit(
+            cleanupImplementationWorktree({
+              cwd: repoDir,
+              path: realWtDir,
+              detachIdleThreadId: implThreadId,
+              projectCommands: "request-not-permitted",
+              isKnownWorkspace: allowRepoAndWorktree,
+            }),
+          );
+          expect(sharedArchivedExit._tag).toBe("Failure");
+          expect(yield* fs.exists(realWtDir)).toBe(true);
+          expect((yield* threadManagement.getThreadShell(implThreadId))?.worktreePath).toBe(
+            realWtDir,
+          );
+
+          // Detach archived sibling so implThreadId is the SOLE idle thread bound to the clean worktree.
+          yield* threadManagement.dispatch({
+            type: "thread.metadata.update",
+            commandId: CommandId.make("cmd:detach-archived-sibling"),
+            threadId: archivedSiblingId,
+            worktreePath: null,
+            expectedWorktreePath: realWtDir,
+          });
+
+          // 7. Single idle thread on clean linked worktree succeeds, detaching worktreePath
+          // while preserving branch, run/message history, and the local Git branch.
+          yield* cleanupImplementationWorktree({
+            cwd: repoDir,
+            path: realWtDir,
+            detachIdleThreadId: implThreadId,
+            projectCommands: "request-not-permitted",
+            isKnownWorkspace: allowRepoAndWorktree,
+          });
+          expect(yield* fs.exists(realWtDir)).toBe(false);
+          const cleanedShell = yield* threadManagement.getThreadShell(implThreadId);
+          expect(cleanedShell?.worktreePath).toBeNull();
+          expect(cleanedShell?.branch).toBe("feature/impl-cleanup");
+          const cleanedRecords = yield* threadManagement.getThreadRecords(implThreadId, [
+            "runs",
+            "messages",
+          ]);
+          expect(cleanedRecords.runs.length).toBe(2);
+          expect(
+            cleanedRecords.messages.some((m) =>
+              m.text.includes("Preserve this implementation history"),
+            ),
+          ).toBe(true);
+          expect(
+            yield* gitWorkflow.hasRefNamed({ cwd: repoDir, refName: "feature/impl-cleanup" }),
+          ).toBe(true);
+
+          // 8. P1-F: Clean linked worktree on an unreferenced detached HEAD commit is rejected.
+          const orphanWtDir = path.join(root, "wt-orphan-detached");
+          yield* runGit(repoDir, ["worktree", "add", "--detach", orphanWtDir, "main"]);
+          const realOrphanWtDir = yield* fs.realPath(orphanWtDir);
+          yield* fs.writeFileString(path.join(realOrphanWtDir, "orphan.txt"), "detached\n");
+          yield* runGit(realOrphanWtDir, ["add", "."]);
+          yield* runGit(realOrphanWtDir, ["commit", "-m", "unreferenced detached commit"]);
+          const orphanThreadId = ThreadId.make("thread:p12-cleanup-orphan");
+          yield* projectionStore.apply({
+            id: EventId.make("evt:thread:orphan"),
+            type: "thread.created",
+            threadId: orphanThreadId,
+            providerInstanceId: PROVIDER_ID,
+            occurredAt: NOW,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: orphanThreadId,
+              projectId: PROJ_ID,
+              title: "Orphan detached thread",
+              providerInstanceId: PROVIDER_ID,
+              modelSelection: MODEL,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: realOrphanWtDir,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: orphanThreadId,
+              },
+              forkedFrom: null,
+              createdAt: NOW,
+              updatedAt: NOW,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          const allowWithOrphan = (candidate: string) =>
+            fs.realPath(path.resolve(candidate)).pipe(
+              Effect.map((resolved) => resolved === realRepo || resolved === realOrphanWtDir),
+              Effect.orElseSucceed(() => false),
+            );
+          const orphanCleanupExit = yield* Effect.exit(
+            cleanupImplementationWorktree({
+              cwd: repoDir,
+              path: realOrphanWtDir,
+              detachIdleThreadId: orphanThreadId,
+              projectCommands: "request-not-permitted",
+              isKnownWorkspace: allowWithOrphan,
+            }),
+          );
+          expect(orphanCleanupExit._tag).toBe("Failure");
+          expect(yield* fs.exists(realOrphanWtDir)).toBe(true);
+          expect((yield* threadManagement.getThreadShell(orphanThreadId))?.worktreePath).toBe(
+            realOrphanWtDir,
+          );
+
+          // 9. P1-G: After worktree cleanup (`worktreePath: null`, `branch: "feature/impl-cleanup"`),
+          // server MUST refuse reviewing `project.workspaceRoot` (`main`) as `feature/impl-cleanup`.
+          const reviewValidateExit = yield* Effect.exit(
+            validateDiscussionImplementationThread({
+              discussionProject: PROJ_ID,
+              threadId: implThreadId,
+              forReview: true,
+            }).pipe(Effect.provide(mockProjects)),
+          );
+          expect(reviewValidateExit._tag).toBe("Failure");
+
+          const reviewPrepareExit = yield* Effect.exit(
+            prepareDiscussionReview({
+              runId: "run-p1g-review",
+              turn: 1,
+              discussionProject: PROJ_ID,
+              baseRef: baseSha,
+              previousReviewOid: null,
+              reviewTarget: { threadId: implThreadId },
+              recipients: [],
+            }).pipe(Effect.provide(mockProjects)),
+          );
+          expect(reviewPrepareExit._tag).toBe("Failure");
+
+          const { runId: discReviewRunId } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_ID,
+              baseRef: baseSha,
+              question: "P1-G cleaned-up worktree review rejection",
+              mode: "chat",
+              participants: [
+                { name: "Codex", instanceId: PROVIDER_ID, model: "gpt-5.4" },
+                { name: "Claude", instanceId: PROVIDER_ID, model: "claude-sonnet" },
+              ],
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+            },
+            { idempotencyKey: "p1g-cleanup-review-disc" },
+          );
+          for (const item of [yield* Queue.take(starts), yield* Queue.take(starts)]) {
+            yield* Deferred.succeed(turns.get(item.key)!, {
+              ending: "completed",
+              detail: "completed",
+              reply: "Ready.",
+            });
+          }
+          yield* workflows.waitFor(discReviewRunId, (row) => row.detail === "message-1");
+          const sendReviewExit = yield* Effect.exit(
+            workflows.updateDiscussion({
+              runId: discReviewRunId,
+              turn: 1,
+              action: {
+                _tag: "send",
+                id: "p1g-review-cleaned-wt",
+                message: {
+                  question: "Review the cleaned-up branch",
+                  visibility: "public",
+                  recipients: [0, 1],
+                  models: [],
+                  automatic: false,
+                  quotes: [],
+                  reviewTarget: { threadId: implThreadId },
+                },
+              },
+            }),
+          );
+          expect(sendReviewExit._tag).toBe("Failure");
+
+          // 10. NEW-P1-2: Server rejects continuing a cleaned-up worktree thread in Autopilot
+          // and in launchDiscussionImplementation instead of running in workspace="root".
+          yield* workflows.updateDiscussion({
+            runId: discReviewRunId,
+            turn: 0,
+            action: {
+              _tag: "linkImplementation",
+              threadId: implThreadId,
+              turn: 0,
+              workspace: "worktree",
+            },
+          });
+          const continueAutopilotExit = yield* Effect.exit(
+            workflows.updateDiscussion(
+              {
+                runId: discReviewRunId,
+                turn: 0,
+                action: {
+                  _tag: "startAutopilot",
+                  idempotencyKey: "new-p12-continue-cleaned-ap",
+                  implementer: {
+                    continueThreadId: implThreadId,
+                    workspace: "root",
+                    runtimeMode: "full-access",
+                    inheritMemberMemory: false,
+                    followUps: 0,
+                  },
+                },
+              },
+              callerAuth,
+            ),
+          );
+          expect(continueAutopilotExit._tag).toBe("Failure");
+          const wfStore = yield* WorkflowStore.WorkflowStore;
+          const continueManualLayer = Layer.mergeAll(
+            mockProjects,
+            mockEnv,
+            Layer.succeed(ThreadLaunch.ThreadLaunchService, {
+              checkWorktreeBase: () => Effect.void,
+            } as unknown as ThreadLaunch.ThreadLaunchService["Service"]),
+            Layer.succeed(ThreadWorktreeRestore, {
+              restore: () => Effect.void,
+              restoreLeased: () => Effect.void,
+              markSetupPending: () => Effect.void,
+              pendingSetup: () => Effect.undefined,
+              setupState: () => Effect.succeed("clear" as const),
+              setupDone: () => Effect.void,
+              runSetupOnce: (_wt, setup) => setup,
+            }),
+          );
+          const continueManualExit = yield* Effect.exit(
+            launchDiscussionImplementation({
+              input: {
+                idempotencyKey: "new-p12-continue-cleaned-manual",
+                runId: discReviewRunId,
+                turn: 0,
+                titleSeed: "Should refuse continue",
+                text: "Continue on root",
+                modelSelection: MODEL,
+                runtimeMode: "full-access",
+                workspace: "root",
+                continueThreadId: implThreadId,
+              },
+              discussion: {
+                project: PROJ_ID,
+                baseRef: baseSha,
+                question: "P1-G cleaned-up worktree review rejection",
+                mode: "chat",
+                participants: [
+                  { name: "Codex", instanceId: PROVIDER_ID, model: "gpt-5.4" },
+                  { name: "Claude", instanceId: PROVIDER_ID, model: "claude-sonnet" },
+                ],
+                chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+              },
+              steps: yield* wfStore.steps(discReviewRunId),
+              discussionTitle: "P1-G cleaned-up worktree review rejection",
+              linkImplementation: () => Effect.void,
+            }).pipe(Effect.provide(continueManualLayer)),
+          );
+          expect(continueManualExit._tag).toBe("Failure");
+
+          // 11. P1-G (a): Bound worktree switched to another branch (`main` instead of recorded
+          // `feature/switched-expected`) MUST refuse live Review!
+          const switchedWtDir = path.join(root, "wt-switched-branch");
+          yield* runGit(repoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feature/switched-expected",
+            switchedWtDir,
+            "main",
+          ]);
+          const realSwitchedWtDir = yield* fs.realPath(switchedWtDir);
+          yield* runGit(realSwitchedWtDir, ["checkout", "--detach", "HEAD"]);
+          const switchedThreadId = ThreadId.make("thread:p1g-switched-wt");
+          yield* projectionStore.apply({
+            id: EventId.make("evt:thread:switched"),
+            type: "thread.created",
+            threadId: switchedThreadId,
+            providerInstanceId: PROVIDER_ID,
+            occurredAt: NOW,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: switchedThreadId,
+              projectId: PROJ_ID,
+              title: "Switched branch thread",
+              providerInstanceId: PROVIDER_ID,
+              modelSelection: MODEL,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: "feature/switched-expected",
+              worktreePath: realSwitchedWtDir,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: switchedThreadId,
+              },
+              forkedFrom: null,
+              createdAt: NOW,
+              updatedAt: NOW,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          const switchedReviewExit = yield* Effect.exit(
+            prepareDiscussionReview({
+              runId: "run-p1g-switched",
+              turn: 1,
+              discussionProject: PROJ_ID,
+              baseRef: baseSha,
+              previousReviewOid: null,
+              reviewTarget: { threadId: switchedThreadId },
+              recipients: [],
+            }).pipe(Effect.provide(mockProjects)),
+          );
+          expect(switchedReviewExit._tag).toBe("Failure");
+
+          // 12. P1-G (b): Legacy link (no `workspace` field) on a branch-contained detached-HEAD
+          // worktree (`branch: null`): cleanupImplementationWorktree stamps `workspace: "worktree"`
+          // onto the discussion link so subsequent Review and Continue are BOTH refused!
+          const detachedSafeWtDir = path.join(root, "wt-detached-contained");
+          yield* runGit(repoDir, ["worktree", "add", "--detach", detachedSafeWtDir, "main"]);
+          const realDetachedSafeWtDir = yield* fs.realPath(detachedSafeWtDir);
+          const legacyDetachedThreadId = ThreadId.make("thread:p1g-legacy-detached");
+          yield* projectionStore.apply({
+            id: EventId.make("evt:thread:legacy-detached"),
+            type: "thread.created",
+            threadId: legacyDetachedThreadId,
+            providerInstanceId: PROVIDER_ID,
+            occurredAt: NOW,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: legacyDetachedThreadId,
+              projectId: PROJ_ID,
+              title: "Legacy detached thread",
+              providerInstanceId: PROVIDER_ID,
+              modelSelection: MODEL,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: realDetachedSafeWtDir,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: legacyDetachedThreadId,
+              },
+              forkedFrom: null,
+              createdAt: NOW,
+              updatedAt: NOW,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          // Seed a legacy impl link WITHOUT `workspace` directly in WorkflowStore.
+          const legacyNextSeq =
+            (yield* wfStore.steps(discReviewRunId)).filter((s) => s.name.startsWith("impl-"))
+              .length + 1;
+          yield* wfStore.recordDiscussionChange(
+            discReviewRunId,
+            discussionImplStep(legacyNextSeq),
+            {
+              threadId: legacyDetachedThreadId,
+              turn: 0,
+              linkedAt: NOW_ISO,
+            },
+          );
+          const allowDetachedSafe = (candidate: string) =>
+            fs.realPath(path.resolve(candidate)).pipe(
+              Effect.map((resolved) => resolved === realRepo || resolved === realDetachedSafeWtDir),
+              Effect.orElseSucceed(() => false),
+            );
+          yield* cleanupImplementationWorktree({
+            cwd: repoDir,
+            path: realDetachedSafeWtDir,
+            detachIdleThreadId: legacyDetachedThreadId,
+            projectCommands: "request-not-permitted",
+            isKnownWorkspace: allowDetachedSafe,
+          });
+          expect(yield* fs.exists(realDetachedSafeWtDir)).toBe(false);
+          const stampedLinks = resolveDiscussionImplementations(
+            (yield* workflows.get(discReviewRunId)).steps.map((step) => ({
+              name: step.name,
+              status: step.status,
+              result: step.result,
+            })),
+          );
+          expect(
+            stampedLinks.findLast((item) => item.threadId === legacyDetachedThreadId)?.workspace,
+          ).toBe("worktree");
+          const legacyDetachedReviewExit = yield* Effect.exit(
+            workflows.updateDiscussion({
+              runId: discReviewRunId,
+              turn: 1,
+              action: {
+                _tag: "send",
+                id: "p1g-review-legacy-detached",
+                message: {
+                  question: "Review cleaned-up legacy detached thread",
+                  visibility: "public",
+                  recipients: [0, 1],
+                  models: [],
+                  automatic: false,
+                  quotes: [],
+                  reviewTarget: { threadId: legacyDetachedThreadId },
+                },
+              },
+            }),
+          );
+          expect(legacyDetachedReviewExit._tag).toBe("Failure");
+          yield* workflows.cancel(discReviewRunId);
+
+          // 13. P1-F (multi-repo task folder all-or-nothing pre-remove inspect) + P1-E (rollback
+          // passes requireIdle: true with ZERO provider-session.detached events):
+          const companionRepoDir = path.join(root, "companion-repo");
+          yield* fs.makeDirectory(companionRepoDir, { recursive: true });
+          yield* runGit(companionRepoDir, ["init", "-b", "main"]);
+          yield* runGit(companionRepoDir, ["config", "user.email", "cleanup@example.com"]);
+          yield* runGit(companionRepoDir, ["config", "user.name", "Cleanup Tester"]);
+          yield* fs.writeFileString(path.join(companionRepoDir, "lib.txt"), "base\n");
+          yield* runGit(companionRepoDir, ["add", "."]);
+          yield* runGit(companionRepoDir, ["commit", "-m", "companion init"]);
+
+          const tfPrimaryWtDir = path.join(root, "tf-multi-primary");
+          const tfCompanionWtDir = path.join(root, "tf-multi-companion");
+          yield* runGit(repoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/tf-primary",
+            tfPrimaryWtDir,
+            "main",
+          ]);
+          yield* runGit(companionRepoDir, [
+            "worktree",
+            "add",
+            "--detach",
+            tfCompanionWtDir,
+            "main",
+          ]);
+          const realTfPrimaryWtDir = yield* fs.realPath(tfPrimaryWtDir);
+          const realTfCompanionWtDir = yield* fs.realPath(tfCompanionWtDir);
+          const realCompanionRepoDir = yield* fs.realPath(companionRepoDir);
+          // Give the companion worktree an UNREFERENCED detached HEAD commit!
+          yield* fs.writeFileString(path.join(realTfCompanionWtDir, "orphan-comp.txt"), "x\n");
+          yield* runGit(realTfCompanionWtDir, ["add", "."]);
+          yield* runGit(realTfCompanionWtDir, ["commit", "-m", "unreferenced companion commit"]);
+
+          yield* taskFolderStore.put({
+            root: realTfPrimaryWtDir,
+            projectId: PROJ_ID,
+            projectRoot: realRepo,
+            anchor: "/",
+            projectPath: realTfPrimaryWtDir,
+            projectIsWorktree: true,
+            repositories: [
+              {
+                repositoryPath: realCompanionRepoDir,
+                worktreePath: realTfCompanionWtDir,
+                name: "companion",
+              },
+            ],
+          });
+          const tfThreadId = ThreadId.make("thread:p1f-multirepo");
+          yield* projectionStore.apply({
+            id: EventId.make("evt:thread:multirepo"),
+            type: "thread.created",
+            threadId: tfThreadId,
+            providerInstanceId: PROVIDER_ID,
+            occurredAt: NOW,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: tfThreadId,
+              projectId: PROJ_ID,
+              title: "Multi-repo task folder thread",
+              providerInstanceId: PROVIDER_ID,
+              modelSelection: MODEL,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: "feat/tf-primary",
+              worktreePath: realTfPrimaryWtDir,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: tfThreadId,
+              },
+              forkedFrom: null,
+              createdAt: NOW,
+              updatedAt: NOW,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          const allowMultiRepo = (candidate: string) =>
+            fs.realPath(path.resolve(candidate)).pipe(
+              Effect.map(
+                (resolved) =>
+                  resolved === realRepo ||
+                  resolved === realCompanionRepoDir ||
+                  resolved === realTfPrimaryWtDir ||
+                  resolved === realTfCompanionWtDir,
+              ),
+              Effect.orElseSucceed(() => false),
+            );
+          const multiRepoCleanupExit = yield* Effect.exit(
+            cleanupImplementationWorktree({
+              cwd: repoDir,
+              path: realTfPrimaryWtDir,
+              detachIdleThreadId: tfThreadId,
+              projectCommands: "request-not-permitted",
+              isKnownWorkspace: allowMultiRepo,
+            }),
+          );
+          // Companion unreferenced detached commit blocks cleanup BEFORE deleting primary OR companion!
+          expect(multiRepoCleanupExit._tag).toBe("Failure");
+          expect(yield* fs.exists(realTfPrimaryWtDir)).toBe(true);
+          expect(yield* fs.exists(realTfCompanionWtDir)).toBe(true);
+          expect((yield* threadManagement.getThreadShell(tfThreadId))?.worktreePath).toBe(
+            realTfPrimaryWtDir,
+          );
+
+          // P1-E rollback guard + P1-F TOCTOU: simulate a concurrent unreferenced detached commit
+          // AND a new running turn + provider session starting AFTER forward detach, right before
+          // removeWorktree runs -> inspect blocks removal AND rollback refuses atomically with
+          // requireIdle: true (ZERO provider-session.detached events emitted!).
+          const toctouWtDir = path.join(root, "wt-toctou-rollback");
+          yield* runGit(repoDir, ["worktree", "add", "--detach", toctouWtDir, "main"]);
+          const realToctouWtDir = yield* fs.realPath(toctouWtDir);
+          const toctouThreadId = ThreadId.make("thread:p1e-toctou-rollback");
+          yield* projectionStore.apply({
+            id: EventId.make("evt:thread:toctou"),
+            type: "thread.created",
+            threadId: toctouThreadId,
+            providerInstanceId: PROVIDER_ID,
+            occurredAt: NOW,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: toctouThreadId,
+              projectId: PROJ_ID,
+              title: "TOCTOU rollback thread",
+              providerInstanceId: PROVIDER_ID,
+              modelSelection: MODEL,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: realToctouWtDir,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: toctouThreadId,
+              },
+              forkedFrom: null,
+              createdAt: NOW,
+              updatedAt: NOW,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          const realTaskFolders = yield* TaskFolders.TaskFolders;
+          const gitDriverForRace = yield* GitVcsDriver.GitVcsDriver;
+          const racingTaskFolders = TaskFolders.TaskFolders.of({
+            ...realTaskFolders,
+            removeWorktree: (rmInput) =>
+              Effect.gen(function* () {
+                // Race 1 (P1-F TOCTOU): CLI adds unreferenced detached commit right before removal.
+                yield* fs
+                  .writeFileString(path.join(realToctouWtDir, "late-orphan.txt"), "late\n")
+                  .pipe(Effect.orDie);
+                yield* gitDriverForRace
+                  .execute({
+                    operation: "test.r3.toctouAdd",
+                    cwd: realToctouWtDir,
+                    args: ["add", "."],
+                  })
+                  .pipe(Effect.orDie);
+                yield* gitDriverForRace
+                  .execute({
+                    operation: "test.r3.toctouCommit",
+                    cwd: realToctouWtDir,
+                    args: ["commit", "-m", "late unreferenced commit"],
+                  })
+                  .pipe(Effect.orDie);
+                // Race 2 (P1-E rollback): A new run + provider session starts on the detached thread.
+                const lateSession = makeProviderSession(
+                  ProviderSessionId.make("ps:p1e-late-run"),
+                  NOW,
+                  {
+                    providerInstanceId: PROVIDER_ID,
+                    status: "running",
+                    cwd: repoDir,
+                    model: MODEL.model,
+                  },
+                );
+                yield* projectionStore
+                  .apply({
+                    id: EventId.make("evt:ps:toctou-late"),
+                    type: "provider-session.attached",
+                    threadId: toctouThreadId,
+                    providerInstanceId: PROVIDER_ID,
+                    occurredAt: NOW,
+                    payload: lateSession,
+                  })
+                  .pipe(Effect.orDie);
+                yield* projectionStore
+                  .apply({
+                    id: EventId.make("evt:run:toctou-late"),
+                    type: "run.created",
+                    threadId: toctouThreadId,
+                    runId: RunId.make("run:p1e-toctou-late"),
+                    occurredAt: NOW,
+                    payload: {
+                      id: RunId.make("run:p1e-toctou-late"),
+                      threadId: toctouThreadId,
+                      ordinal: 1,
+                      providerInstanceId: PROVIDER_ID,
+                      modelSelection: MODEL,
+                      providerThreadId: null,
+                      userMessageId: MessageId.make("msg:p1e-toctou-late"),
+                      rootNodeId: null,
+                      activeAttemptId: null,
+                      status: "running",
+                      requestedAt: NOW,
+                      startedAt: NOW,
+                      completedAt: null,
+                      checkpointId: null,
+                      contextHandoffId: null,
+                    },
+                  })
+                  .pipe(Effect.orDie);
+                return yield* realTaskFolders.removeWorktree(rmInput);
+              }),
+          });
+          const allowToctou = (candidate: string) =>
+            fs.realPath(path.resolve(candidate)).pipe(
+              Effect.map((resolved) => resolved === realRepo || resolved === realToctouWtDir),
+              Effect.orElseSucceed(() => false),
+            );
+          const toctouExit = yield* Effect.exit(
+            cleanupImplementationWorktree({
+              cwd: repoDir,
+              path: realToctouWtDir,
+              detachIdleThreadId: toctouThreadId,
+              projectCommands: "request-not-permitted",
+              isKnownWorkspace: allowToctou,
+            }).pipe(Effect.provideService(TaskFolders.TaskFolders, racingTaskFolders)),
+          );
+          expect(toctouExit._tag).toBe("Failure");
+          // Pre-remove inspect blocked deletion BEFORE `git worktree remove` could delete the worktree!
+          expect(yield* fs.exists(realToctouWtDir)).toBe(true);
+          // Rollback used `requireIdle: true`, so it did NOT detach the newly active provider session!
+          const toctouDetachedEvents = yield* Stream.runCollect(
+            eventStore.read({
+              threadId: toctouThreadId,
+              eventType: "provider-session.detached",
+            }),
+          );
+          expect(toctouDetachedEvents.length).toBe(0);
+          expect((yield* threadManagement.getThreadShell(toctouThreadId))?.worktreePath).toBeNull();
+
+          // 14. R4-P1-4: worktreeRemoval.ts final detached-HEAD unreferenced commit race AFTER
+          // TaskFolders.inspect passes -> removeLinkedWorktree (requireHeadReachableFromBranch:true)
+          // refuses before deleting the directory!
+          const lateDetachedWtDir = path.join(root, "wt-r4-late-detached");
+          yield* runGit(repoDir, ["worktree", "add", "--detach", lateDetachedWtDir, "main"]);
+          const realLateDetachedWtDir = yield* fs.realPath(lateDetachedWtDir);
+          yield* fs.writeFileString(path.join(realLateDetachedWtDir, "unreach.txt"), "u\n");
+          yield* runGit(realLateDetachedWtDir, ["add", "."]);
+          yield* runGit(realLateDetachedWtDir, ["commit", "-m", "late unreferenced commit"]);
+          const directRemoveExit = yield* Effect.exit(
+            gitDriverForRace.removeWorktree({
+              cwd: realRepo,
+              path: realLateDetachedWtDir,
+              force: false,
+              requireHeadReachableFromBranch: true,
+            }),
+          );
+          expect(directRemoveExit._tag).toBe("Failure");
+          expect(yield* fs.exists(realLateDetachedWtDir)).toBe(true);
+
+          // 15. R4-P1-5: Multi-repo task folder with clean-but-LOCKED companion + clean primary:
+          // pre-inspect refuses with ZERO partial deletions (primary + companion both preserved!).
+          const tfLockedPrimaryDir = path.join(root, "tf-r4-locked-primary");
+          const tfLockedCompanionDir = path.join(root, "tf-r4-locked-companion");
+          yield* runGit(repoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r4-locked-primary",
+            tfLockedPrimaryDir,
+            "main",
+          ]);
+          yield* runGit(companionRepoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r4-locked-companion",
+            tfLockedCompanionDir,
+            "main",
+          ]);
+          const realTfLockedPrimaryDir = yield* fs.realPath(tfLockedPrimaryDir);
+          const realTfLockedCompanionDir = yield* fs.realPath(tfLockedCompanionDir);
+          yield* runGit(companionRepoDir, [
+            "worktree",
+            "lock",
+            "--reason",
+            "keep-companion",
+            realTfLockedCompanionDir,
+          ]);
+          yield* taskFolderStore.put({
+            root: realTfLockedPrimaryDir,
+            projectId: PROJ_ID,
+            projectRoot: realRepo,
+            anchor: "/",
+            projectPath: realTfLockedPrimaryDir,
+            projectIsWorktree: true,
+            repositories: [
+              {
+                repositoryPath: realCompanionRepoDir,
+                worktreePath: realTfLockedCompanionDir,
+                name: "companion-locked",
+              },
+            ],
+          });
+          const tfLockedThreadId = ThreadId.make("thread:r4-p1-5-locked");
+          yield* projectionStore.apply({
+            id: EventId.make("evt:thread:r4-locked"),
+            type: "thread.created",
+            threadId: tfLockedThreadId,
+            providerInstanceId: PROVIDER_ID,
+            occurredAt: NOW,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: tfLockedThreadId,
+              projectId: PROJ_ID,
+              title: "Multi-repo locked companion thread",
+              providerInstanceId: PROVIDER_ID,
+              modelSelection: MODEL,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: "feat/r4-locked-primary",
+              worktreePath: realTfLockedPrimaryDir,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: tfLockedThreadId,
+              },
+              forkedFrom: null,
+              createdAt: NOW,
+              updatedAt: NOW,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          const allowLockedMulti = (candidate: string) =>
+            fs.realPath(path.resolve(candidate)).pipe(
+              Effect.map(
+                (resolved) =>
+                  resolved === realRepo ||
+                  resolved === realCompanionRepoDir ||
+                  resolved === realTfLockedPrimaryDir ||
+                  resolved === realTfLockedCompanionDir,
+              ),
+              Effect.orElseSucceed(() => false),
+            );
+          const lockedMultiExit = yield* Effect.exit(
+            cleanupImplementationWorktree({
+              cwd: repoDir,
+              path: realTfLockedPrimaryDir,
+              detachIdleThreadId: tfLockedThreadId,
+              projectCommands: "request-not-permitted",
+              isKnownWorkspace: allowLockedMulti,
+            }),
+          );
+          expect(lockedMultiExit._tag).toBe("Failure");
+          expect(yield* fs.exists(realTfLockedPrimaryDir)).toBe(true);
+          expect(yield* fs.exists(realTfLockedCompanionDir)).toBe(true);
+          expect((yield* threadManagement.getThreadShell(tfLockedThreadId))?.worktreePath).toBe(
+            realTfLockedPrimaryDir,
+          );
+
+          // Also verify TaskFolders.removeWorktree's mid-loop abort if companion locks right AFTER
+          // allOrNothingInspect passes and right BEFORE removeOne deletes companion!
+          yield* threadManagement.dispatch({
+            type: "thread.metadata.update",
+            commandId: CommandId.make("cmd:r4-detach-locked-test"),
+            threadId: tfLockedThreadId,
+            worktreePath: null,
+            expectedWorktreePath: realTfLockedPrimaryDir,
+          });
+          yield* runGit(companionRepoDir, ["worktree", "unlock", realTfLockedCompanionDir]);
+          let inspectCalls = 0;
+          const lockedMidRemoveUnusedExit = yield* Effect.exit(
+            realTaskFolders.removeWorktree({
+              cwd: realRepo,
+              path: realTfLockedPrimaryDir,
+              force: false,
+              projectCommands: "request-not-permitted",
+              inspect: (checkout) =>
+                Effect.gen(function* () {
+                  inspectCalls += 1;
+                  // Lock companion during Phase 1 inspect while returning ok so Two-Phase staging
+                  // moves both checkouts, post-stage lock check catches it, and rolls BOTH back!
+                  if (checkout.worktreePath === realTfLockedCompanionDir) {
+                    yield* gitDriverForRace
+                      .execute({
+                        operation: "test.r4.lateLock",
+                        cwd: companionRepoDir,
+                        args: [
+                          "worktree",
+                          "lock",
+                          "--reason",
+                          "late-lock",
+                          realTfLockedCompanionDir,
+                        ],
+                      })
+                      .pipe(Effect.orDie);
+                  }
+                  return { keep: null, force: false, allowUntracked: false };
+                }),
+            }),
+          );
+          expect(lockedMidRemoveUnusedExit._tag).toBe("Failure");
+          expect(inspectCalls).toBe(2);
+          // Primary MUST STILL EXIST (zero partial deletion when companion fails during removal)!
+          expect(yield* fs.exists(realTfLockedPrimaryDir)).toBe(true);
+          expect(yield* fs.exists(realTfLockedCompanionDir)).toBe(true);
+
+          // 16. R4-P2-1: Cleanup of an external linked worktree ONLY registered via the detached
+          // thread's worktreePath using REAL KnownWorkspaces MUST SUCCEED!
+          const knownWorkspaces = yield* KnownWorkspaces.KnownWorkspaces;
+          const externalWtDir = path.join(root, "external-wt-real-known");
+          yield* runGit(repoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r4-external-known",
+            externalWtDir,
+            "main",
+          ]);
+          const realExternalWtDir = yield* fs.realPath(externalWtDir);
+          // Before attaching to a thread, REAL KnownWorkspaces does NOT know externalWtDir!
+          expect(yield* knownWorkspaces.contains(realExternalWtDir)).toBe(false);
+          const externalThreadId = ThreadId.make("thread:r4-p2-1-external");
+          yield* projectionStore.apply({
+            id: EventId.make("evt:thread:r4-external"),
+            type: "thread.created",
+            threadId: externalThreadId,
+            providerInstanceId: PROVIDER_ID,
+            occurredAt: NOW,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: externalThreadId,
+              projectId: PROJ_ID,
+              title: "External linked worktree thread",
+              providerInstanceId: PROVIDER_ID,
+              modelSelection: MODEL,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: "feat/r4-external-known",
+              worktreePath: realExternalWtDir,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: externalThreadId,
+              },
+              forkedFrom: null,
+              createdAt: NOW,
+              updatedAt: NOW,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          // Once attached to the thread, REAL KnownWorkspaces recognizes it.
+          expect(yield* knownWorkspaces.contains(realExternalWtDir)).toBe(true);
+          yield* cleanupImplementationWorktree({
+            cwd: repoDir,
+            path: realExternalWtDir,
+            detachIdleThreadId: externalThreadId,
+            projectCommands: "request-not-permitted",
+            isKnownWorkspace: knownWorkspaces.contains,
+          });
+          expect(yield* fs.exists(realExternalWtDir)).toBe(false);
+          expect(
+            (yield* threadManagement.getThreadShell(externalThreadId))?.worktreePath,
+          ).toBeNull();
+
+          // 17. R4-P1-6 & R4-P2-2: Multi-round legacy (workspace: undefined, branch: null) links
+          // are ALL stamped workspace: "worktree" BEFORE detach — so even when cleanup fails AND a
+          // concurrent run rejects rollback, Review & Continue BOTH reject root fallback immediately!
+          const { runId: r4DiscRunId } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_ID,
+              baseRef: baseSha,
+              question: "R4 P1-6 and P2-2 legacy multi-round test",
+              mode: "chat",
+              participants: [
+                { name: "Codex", instanceId: PROVIDER_ID, model: "gpt-5.4" },
+                { name: "Claude", instanceId: PROVIDER_ID, model: "claude-sonnet" },
+              ],
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+            },
+            { idempotencyKey: "r4-p16-p22-disc" },
+          );
+          for (const item of [yield* Queue.take(starts), yield* Queue.take(starts)]) {
+            yield* Deferred.succeed(turns.get(item.key)!, {
+              ending: "completed",
+              detail: "completed",
+              reply: "Ready.",
+            });
+          }
+          yield* workflows.waitFor(r4DiscRunId, (row) => row.detail === "message-1");
+
+          const r4LegacyWtDir = path.join(root, "wt-r4-legacy-multiround");
+          yield* runGit(repoDir, ["worktree", "add", "--detach", r4LegacyWtDir, "main"]);
+          const realR4LegacyWtDir = yield* fs.realPath(r4LegacyWtDir);
+          const r4LegacyThreadId = ThreadId.make("thread:r4-p16-legacy-multi");
+          yield* projectionStore.apply({
+            id: EventId.make("evt:thread:r4-legacy-multi"),
+            type: "thread.created",
+            threadId: r4LegacyThreadId,
+            providerInstanceId: PROVIDER_ID,
+            occurredAt: NOW,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: r4LegacyThreadId,
+              projectId: PROJ_ID,
+              title: "Legacy multi-round detached thread",
+              providerInstanceId: PROVIDER_ID,
+              modelSelection: MODEL,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: realR4LegacyWtDir,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: r4LegacyThreadId,
+              },
+              forkedFrom: null,
+              createdAt: NOW,
+              updatedAt: NOW,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          // Seed TWO legacy links (turn 0 and turn 1) WITHOUT `workspace`.
+          yield* wfStore.recordDiscussionChange(r4DiscRunId, discussionImplStep(0), {
+            threadId: r4LegacyThreadId,
+            turn: 0,
+            linkedAt: NOW_ISO,
+          });
+          yield* wfStore.recordDiscussionChange(r4DiscRunId, discussionImplStep(1), {
+            threadId: r4LegacyThreadId,
+            turn: 1,
+            linkedAt: NOW_ISO,
+          });
+          // Simulate cleanup failing AND a concurrent run starting right after detach so rollback
+          // (requireIdle: true) is rejected and the thread stays worktreePath: null, branch: null!
+          const failAndRaceRunTaskFolders = TaskFolders.TaskFolders.of({
+            ...realTaskFolders,
+            removeWorktree: () =>
+              Effect.gen(function* () {
+                yield* projectionStore
+                  .apply({
+                    id: EventId.make("evt:run:r4-reject-rollback"),
+                    type: "run.created",
+                    threadId: r4LegacyThreadId,
+                    runId: RunId.make("run:r4-reject-rollback"),
+                    occurredAt: NOW,
+                    payload: {
+                      id: RunId.make("run:r4-reject-rollback"),
+                      threadId: r4LegacyThreadId,
+                      ordinal: 1,
+                      providerInstanceId: PROVIDER_ID,
+                      modelSelection: MODEL,
+                      providerThreadId: null,
+                      userMessageId: MessageId.make("msg:r4-reject-rollback"),
+                      rootNodeId: null,
+                      activeAttemptId: null,
+                      status: "running",
+                      requestedAt: NOW,
+                      startedAt: NOW,
+                      completedAt: null,
+                      checkpointId: null,
+                      contextHandoffId: null,
+                    },
+                  })
+                  .pipe(Effect.orDie);
+                return yield* new GitCommandError({
+                  operation: "test.r4.removeFail",
+                  command: "git worktree remove",
+                  cwd: realRepo,
+                  detail: "simulated removal failure",
+                });
+              }),
+          });
+          const r4CleanupFailExit = yield* Effect.exit(
+            cleanupImplementationWorktree({
+              cwd: repoDir,
+              path: realR4LegacyWtDir,
+              detachIdleThreadId: r4LegacyThreadId,
+              projectCommands: "request-not-permitted",
+              isKnownWorkspace: knownWorkspaces.contains,
+            }).pipe(Effect.provideService(TaskFolders.TaskFolders, failAndRaceRunTaskFolders)),
+          );
+          expect(r4CleanupFailExit._tag).toBe("Failure");
+          // Rollback was rejected (worktreePath stayed null, branch is null), YET BOTH round 0 and
+          // round 1 links were ALREADY stamped workspace: "worktree" BEFORE detach!
+          expect(
+            (yield* threadManagement.getThreadShell(r4LegacyThreadId))?.worktreePath,
+          ).toBeNull();
+          const r4Steps = (yield* workflows.get(r4DiscRunId)).steps;
+          const r4ImplSteps = r4Steps.filter((step) => step.name.startsWith("impl-"));
+          // 2 original legacy steps + 2 stamped steps (one per round!).
+          expect(r4ImplSteps.length).toBe(4);
+          const r4ResolvedLinks = resolveDiscussionImplementations(
+            r4Steps.map((step) => ({ name: step.name, status: step.status, result: step.result })),
+          ).filter((link) => link.threadId === r4LegacyThreadId);
+          expect(
+            r4ResolvedLinks.map((link) => ({ turn: link.turn, workspace: link.workspace })),
+          ).toEqual([
+            { turn: 0, workspace: "worktree" },
+            { turn: 1, workspace: "worktree" },
+          ]);
+          // Review and Continue BOTH reject root fallback immediately!
+          const r4ReviewRejected = yield* Effect.exit(
+            workflows.updateDiscussion({
+              runId: r4DiscRunId,
+              turn: 1,
+              action: {
+                _tag: "send",
+                id: "r4-review-after-failed-cleanup",
+                message: {
+                  question: "Review after rejected rollback",
+                  visibility: "public",
+                  recipients: [0, 1],
+                  models: [],
+                  automatic: false,
+                  quotes: [],
+                  reviewTarget: { threadId: r4LegacyThreadId },
+                },
+              },
+            }),
+          );
+          expect(r4ReviewRejected._tag).toBe("Failure");
+          const r4AutopilotRejected = yield* Effect.exit(
+            workflows.updateDiscussion(
+              {
+                runId: r4DiscRunId,
+                turn: 0,
+                action: {
+                  _tag: "startAutopilot",
+                  idempotencyKey: "r4-continue-after-failed-cleanup",
+                  implementer: {
+                    continueThreadId: r4LegacyThreadId,
+                    workspace: "root",
+                    runtimeMode: "full-access",
+                    inheritMemberMemory: false,
+                    followUps: 0,
+                  },
+                },
+              },
+              callerAuth,
+            ),
+          );
+          expect(r4AutopilotRejected._tag).toBe("Failure");
+          yield* workflows.cancel(r4DiscRunId);
+
+          // 18. R4-P1-7: Live review MUST fail closed on rev-parse error AND refuse mid-capture
+          // branch switch (`feature/r4-live` -> `release-r4-switch`), never stamping stale branch!
+          const r4LiveWtDir = path.join(root, "wt-r4-live-review");
+          yield* runGit(repoDir, ["worktree", "add", "-b", "feature/r4-live", r4LiveWtDir, "main"]);
+          const realR4LiveWtDir = yield* fs.realPath(r4LiveWtDir);
+          yield* runGit(repoDir, ["branch", "release-r4-switch", "main"]);
+          const r4LiveThreadId = ThreadId.make("thread:r4-p1-7-live-review");
+          yield* projectionStore.apply({
+            id: EventId.make("evt:thread:r4-live-review"),
+            type: "thread.created",
+            threadId: r4LiveThreadId,
+            providerInstanceId: PROVIDER_ID,
+            occurredAt: NOW,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: r4LiveThreadId,
+              projectId: PROJ_ID,
+              title: "Live review branch guard thread",
+              providerInstanceId: PROVIDER_ID,
+              modelSelection: MODEL,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: "feature/r4-live",
+              worktreePath: realR4LiveWtDir,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: r4LiveThreadId,
+              },
+              forkedFrom: null,
+              createdAt: NOW,
+              updatedAt: NOW,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          // Case A: rev-parse error in resolveImplementationThread fails closed (never skips check).
+          const failingRevParseGit = GitVcsDriver.GitVcsDriver.of({
+            ...gitDriverForRace,
+            execute: (input) =>
+              input.operation === "DiscussionImplementation.checkWorktreeIsGitForReview"
+                ? Effect.fail(
+                    new GitCommandError({
+                      operation: input.operation,
+                      command: "git rev-parse --is-inside-work-tree",
+                      cwd: input.cwd,
+                      detail: "simulated rev-parse timeout",
+                    }),
+                  )
+                : gitDriverForRace.execute(input),
+          });
+          const revParseFailExit = yield* Effect.exit(
+            validateDiscussionImplementationThread({
+              discussionProject: PROJ_ID,
+              threadId: r4LiveThreadId,
+              forReview: true,
+            }).pipe(
+              Effect.provide(
+                Layer.mergeAll(
+                  mockProjects,
+                  Layer.succeed(GitVcsDriver.GitVcsDriver, failingRevParseGit),
+                ),
+              ),
+            ),
+          );
+          expect(revParseFailExit._tag).toBe("Failure");
+
+          // Case B: Mid-capture branch switch (`feature/r4-live` -> `release-r4-switch`) inside
+          // prepareDiscussionReview refuses instead of stamping `branch="feature/r4-live"` on release!
+          const switchingCheckpoints = CheckpointStore.CheckpointStore.of({
+            isGitRepository: () => Effect.succeed(true),
+            resolveCleanHead: (cwd: string) =>
+              Effect.gen(function* () {
+                yield* gitDriverForRace.execute({
+                  operation: "test.r4.midCaptureSwitch",
+                  cwd,
+                  args: ["checkout", "release-r4-switch"],
+                });
+                const oidRes = yield* gitDriverForRace.execute({
+                  operation: "test.r4.midCaptureHead",
+                  cwd,
+                  args: ["rev-parse", "HEAD"],
+                });
+                return oidRes.stdout.trim();
+              }).pipe(Effect.orDie),
+          } as unknown as CheckpointStore.CheckpointStore["Service"]);
+          const midCaptureSwitchExit = yield* Effect.exit(
+            prepareDiscussionReview({
+              runId: "run-r4-mid-capture-switch",
+              turn: 1,
+              discussionProject: PROJ_ID,
+              baseRef: baseSha,
+              previousReviewOid: null,
+              reviewTarget: { threadId: r4LiveThreadId },
+              recipients: [],
+            }).pipe(
+              Effect.provide(
+                Layer.mergeAll(
+                  mockProjects,
+                  Layer.succeed(CheckpointStore.CheckpointStore, switchingCheckpoints),
+                ),
+              ),
+            ),
+          );
+          expect(midCaptureSwitchExit._tag).toBe("Failure");
+
+          // 19. R5-P1-3: worktreeRemoval.ts `.git` stat PermissionDenied with
+          // requireHeadReachableFromBranch: true MUST refuse and NEVER call `git worktree remove`!
+          const r5StatDeniedWtDir = path.join(root, "wt-r5-stat-denied");
+          yield* runGit(repoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r5-stat-denied",
+            r5StatDeniedWtDir,
+            "main",
+          ]);
+          const realR5StatDeniedWtDir = yield* fs.realPath(r5StatDeniedWtDir);
+          let fallbackRunCalls = 0;
+          const statDeniedFs = FileSystem.makeNoop({
+            ...fs,
+            stat: (targetPath) =>
+              targetPath.endsWith(`${path.sep}.git`) || targetPath.endsWith("/.git")
+                ? Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "PermissionDenied",
+                      module: "FileSystem",
+                      method: "stat",
+                      pathOrDescriptor: targetPath,
+                    }),
+                  )
+                : fs.stat(targetPath),
+          });
+          const statDeniedExit = yield* Effect.exit(
+            removeLinkedWorktree({
+              operation: "test.r5.statDenied",
+              cwd: realRepo,
+              worktreePath: realR5StatDeniedWtDir,
+              force: false,
+              requireHeadReachableFromBranch: true,
+              execute: gitDriverForRace.execute,
+              run: () =>
+                Effect.sync(() => {
+                  fallbackRunCalls += 1;
+                }),
+            }).pipe(Effect.provideService(FileSystem.FileSystem, statDeniedFs)),
+          );
+          expect(statDeniedExit._tag).toBe("Failure");
+          expect(fallbackRunCalls).toBe(0);
+          expect(yield* fs.exists(realR5StatDeniedWtDir)).toBe(true);
+
+          // 20. R5-P1-4: 3-checkout (companionA, companionB, primary) multi-repo Two-Phase
+          // Stage-and-Commit cleanup — locking companionA, companionB, OR primary (even mid-inspect!)
+          // leaves removed = [], all 3 checkouts intact on disk, and taskFolder.repositories intact!
+          const companionBRepoDir = path.join(root, "companion-b-repo");
+          yield* fs.makeDirectory(companionBRepoDir, { recursive: true });
+          yield* runGit(companionBRepoDir, ["init", "-b", "main"]);
+          yield* runGit(companionBRepoDir, ["config", "user.email", "cleanup@example.com"]);
+          yield* runGit(companionBRepoDir, ["config", "user.name", "Cleanup Tester"]);
+          yield* fs.writeFileString(path.join(companionBRepoDir, "b.txt"), "base-b\n");
+          yield* runGit(companionBRepoDir, ["add", "."]);
+          yield* runGit(companionBRepoDir, ["commit", "-m", "companion B init"]);
+          const realCompanionBRepoDir = yield* fs.realPath(companionBRepoDir);
+
+          const tf3PrimaryDir = path.join(root, "tf3-primary");
+          const tf3CompADir = path.join(root, "tf3-comp-a");
+          const tf3CompBDir = path.join(root, "tf3-comp-b");
+          yield* runGit(repoDir, ["worktree", "add", "-b", "feat/tf3-p", tf3PrimaryDir, "main"]);
+          yield* runGit(companionRepoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/tf3-a",
+            tf3CompADir,
+            "main",
+          ]);
+          yield* runGit(companionBRepoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/tf3-b",
+            tf3CompBDir,
+            "main",
+          ]);
+          const realTf3Primary = yield* fs.realPath(tf3PrimaryDir);
+          const realTf3CompA = yield* fs.realPath(tf3CompADir);
+          const realTf3CompB = yield* fs.realPath(tf3CompBDir);
+
+          yield* taskFolderStore.put({
+            root: realTf3Primary,
+            projectId: PROJ_ID,
+            projectRoot: realRepo,
+            anchor: "/",
+            projectPath: realTf3Primary,
+            projectIsWorktree: true,
+            repositories: [
+              {
+                repositoryPath: realCompanionRepoDir,
+                worktreePath: realTf3CompA,
+                name: "companionA",
+              },
+              {
+                repositoryPath: realCompanionBRepoDir,
+                worktreePath: realTf3CompB,
+                name: "companionB",
+              },
+            ],
+          });
+          // Test locking each of the 3 checkouts DURING inspect (so inspect returns ok, Phase 1
+          // moves all 3 into staging, post-stage lock check catches it, and rolls ALL 3 back!).
+          for (const target of [
+            { label: "companionA", repo: realCompanionRepoDir, wt: realTf3CompA },
+            { label: "companionB", repo: realCompanionBRepoDir, wt: realTf3CompB },
+            { label: "primary", repo: realRepo, wt: realTf3Primary },
+          ] as const) {
+            let lockedOnce = false;
+            const tf3LockExit = yield* Effect.exit(
+              realTaskFolders.removeWorktree({
+                cwd: realRepo,
+                path: realTf3Primary,
+                force: false,
+                requireHeadReachableFromBranch: true,
+                projectCommands: "request-not-permitted",
+                inspect: (checkout) =>
+                  Effect.gen(function* () {
+                    if (!lockedOnce && checkout.worktreePath === target.wt) {
+                      lockedOnce = true;
+                      yield* gitDriverForRace
+                        .execute({
+                          operation: `test.r5.tf3Lock.${target.label}`,
+                          cwd: target.repo,
+                          args: ["worktree", "lock", "--reason", `lock-${target.label}`, target.wt],
+                        })
+                        .pipe(Effect.orDie);
+                    }
+                    return { keep: null, force: false, allowUntracked: false };
+                  }),
+              }),
+            );
+            expect(tf3LockExit._tag).toBe("Failure");
+            expect(yield* fs.exists(realTf3Primary)).toBe(true);
+            expect(yield* fs.exists(realTf3CompA)).toBe(true);
+            expect(yield* fs.exists(realTf3CompB)).toBe(true);
+            const stillStored = yield* taskFolderStore.findContaining(realTf3Primary);
+            expect(stillStored?.repositories.map((repo) => repo.name).sort()).toEqual([
+              "companionA",
+              "companionB",
+            ]);
+            // Zero leftover staging directories beside realTf3Primary.
+            const parentEntries = yield* fs.readDirectory(path.dirname(realTf3Primary));
+            expect(parentEntries.some((entry) => entry.startsWith(".t3-stage-rm-"))).toBe(false);
+            yield* runGit(target.repo, ["worktree", "unlock", target.wt]);
+          }
+
+          // R6-P1-2: All 5 multi-checkout failure cases on 3 checkouts (`compB`/`A`, `compA`/`B`,
+          // `Primary`): Phase 1 PermissionDenied, Phase 2A lock on A/B/Primary, and A metadata
+          // removal failure — asserting all 3 worktrees, adminDirs, and `TaskFolderStore` intact.
+          const outerSql = yield* SqlClient.SqlClient;
+          const assertAllThreeCheckoutsIntact = Effect.gen(function* () {
+            expect(yield* fs.exists(realTf3Primary)).toBe(true);
+            expect(yield* fs.exists(realTf3CompA)).toBe(true);
+            expect(yield* fs.exists(realTf3CompB)).toBe(true);
+            expect(yield* fs.exists(path.join(realTf3CompB, "b.txt"))).toBe(true);
+            // Verify EVERY checkout is still a valid, clean registered Git worktree!
+            expect(yield* runGit(realTf3Primary, ["status", "--porcelain"])).toBe("");
+            expect(yield* runGit(realTf3CompA, ["status", "--porcelain"])).toBe("");
+            expect(yield* runGit(realTf3CompB, ["status", "--porcelain"])).toBe("");
+            expect(
+              yield* runGit(realCompanionRepoDir, ["worktree", "list", "--porcelain"]),
+            ).toContain("tf3-comp-a");
+            expect(
+              yield* runGit(realCompanionBRepoDir, ["worktree", "list", "--porcelain"]),
+            ).toContain("tf3-comp-b");
+            const stored = yield* taskFolderStore.findContaining(realTf3Primary);
+            expect(stored?.repositories.map((repo) => repo.name).sort()).toEqual([
+              "companionA",
+              "companionB",
+            ]);
+            const parentEntries = yield* fs.readDirectory(path.dirname(realTf3Primary));
+            expect(parentEntries.some((entry) => entry.startsWith(".t3-stage-rm-"))).toBe(false);
+          });
+
+          const buildIsolatedTaskFolders = (opts: {
+            readonly customGitWorkflow?: GitWorkflowService.GitWorkflowService["Service"];
+            readonly customGitDriver?: GitVcsDriver.GitVcsDriver["Service"];
+            readonly customFs?: FileSystem.FileSystem;
+            readonly customTaskFolderStore?: TaskFolderStore.TaskFolderStore["Service"];
+          }) =>
+            Layer.build(
+              Layer.fresh(TaskFolders.layer).pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    layerServerConfig,
+                    layerServerSettings,
+                    Layer.succeed(ProjectStore.ProjectStoreV2, projectStore),
+                    Layer.succeed(ProjectionStore.ProjectionStoreV2, projectionStore),
+                    Layer.succeed(
+                      TaskFolderStore.TaskFolderStore,
+                      opts.customTaskFolderStore ?? taskFolderStore,
+                    ),
+                    LayoutCommandApprovals.layer.pipe(
+                      Layer.provide(Layer.succeed(SqlClient.SqlClient, outerSql)),
+                    ),
+                    ManagedPolicy.layerTest(),
+                    Layer.succeed(
+                      GitWorkflowService.GitWorkflowService,
+                      opts.customGitWorkflow ?? gitWorkflow,
+                    ),
+                    Layer.succeed(
+                      GitVcsDriver.GitVcsDriver,
+                      opts.customGitDriver ?? gitDriverForRace,
+                    ),
+                    VcsProcess.layer.pipe(Layer.provide(layerPlatform)),
+                  ),
+                ),
+                Layer.provide(
+                  opts.customFs === undefined
+                    ? layerPlatform
+                    : Layer.mergeAll(
+                        layerPlatform,
+                        Layer.succeed(FileSystem.FileSystem, opts.customFs),
+                      ),
+                ),
+              ),
+            ).pipe(Effect.map((env) => Context.get(env, TaskFolders.TaskFolders)));
+
+          // Case (1): `PermissionDenied` probing `compA` (`B`) in Phase 1 MUST abort immediately
+          // (never swallow PermissionDenied via `exists()`!) with zero deletions.
+          const permDeniedCompAFs = FileSystem.makeNoop({
+            ...fs,
+            lstat: (targetPath) =>
+              path.resolve(targetPath).toLowerCase() === path.resolve(realTf3CompA).toLowerCase()
+                ? Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "PermissionDenied",
+                      module: "FileSystem",
+                      method: "lstat",
+                      pathOrDescriptor: targetPath,
+                    }),
+                  )
+                : fs.lstat(targetPath),
+          });
+          const permPhase1TaskFolders = yield* buildIsolatedTaskFolders({
+            customFs: permDeniedCompAFs,
+          });
+          const permPhase1Exit = yield* Effect.exit(
+            permPhase1TaskFolders.removeWorktree({
+              cwd: realRepo,
+              path: realTf3Primary,
+              force: false,
+              requireHeadReachableFromBranch: true,
+              projectCommands: "request-not-permitted",
+              inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+            }),
+          );
+          expect(permPhase1Exit._tag).toBe("Failure");
+          yield* assertAllThreeCheckoutsIntact;
+
+          // Cases (2), (3), (4): Phase 2A lock failure on `wt-0` (A/compB), `wt-1` (B/compA AFTER
+          // A's adminDir was pruned!), and `wt-2` (Primary AFTER BOTH A & B adminDirs were pruned!).
+          for (const failAtCall of [1, 2, 3] as const) {
+            let removeCalls = 0;
+            let injectedLockFile: string | null = null;
+            const phase2LockWorkflow = GitWorkflowService.GitWorkflowService.of({
+              ...gitWorkflow,
+              removeWorktree: (rmInput) =>
+                Effect.gen(function* () {
+                  if (rmInput.preStaged !== undefined) {
+                    removeCalls += 1;
+                    if (removeCalls === failAtCall) {
+                      injectedLockFile = path.join(rmInput.preStaged.adminDir, "locked");
+                      yield* fs
+                        .writeFileString(injectedLockFile, `phase2-lock-${failAtCall}\n`)
+                        .pipe(Effect.orDie);
+                    }
+                  }
+                  return yield* gitWorkflow.removeWorktree(rmInput);
+                }),
+            });
+            const isolatedTf = yield* buildIsolatedTaskFolders({
+              customGitWorkflow: phase2LockWorkflow,
+            });
+            const phase2Exit = yield* Effect.exit(
+              isolatedTf.removeWorktree({
+                cwd: realRepo,
+                path: realTf3Primary,
+                force: false,
+                requireHeadReachableFromBranch: true,
+                projectCommands: "request-not-permitted",
+                inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+              }),
+            );
+            expect(injectedLockFile).not.toBeNull();
+            expect(removeCalls).toBe(failAtCall);
+            expect(phase2Exit._tag).toBe("Failure");
+            yield* fs.remove(injectedLockFile!, { force: true });
+            yield* assertAllThreeCheckoutsIntact;
+          }
+
+          // Case (5): `A` (`wt-0`) metadata removal fails AFTER deleting `adminDir` -> backup
+          // restores `A`'s adminDir and ALL 3 checkouts & `TaskFolderStore` stay 100% intact!
+          let metadataFailInjected = false;
+          const phase2MetadataFailWorkflow = GitWorkflowService.GitWorkflowService.of({
+            ...gitWorkflow,
+            removeWorktree: (rmInput) =>
+              Effect.gen(function* () {
+                if (!metadataFailInjected && rmInput.preStaged !== undefined) {
+                  metadataFailInjected = true;
+                  // Simulate git deleting adminDir before failing with exit 128.
+                  yield* fs
+                    .remove(rmInput.preStaged.adminDir, { recursive: true, force: true })
+                    .pipe(Effect.orDie);
+                  return yield* new GitCommandError({
+                    operation: "test.r6.phase2MetadataFail",
+                    command: "git worktree remove",
+                    cwd: rmInput.cwd,
+                    detail: "fatal: simulated git worktree remove metadata failure",
+                  });
+                }
+                return yield* gitWorkflow.removeWorktree(rmInput);
+              }),
+          });
+          const metaFailTf = yield* buildIsolatedTaskFolders({
+            customGitWorkflow: phase2MetadataFailWorkflow,
+          });
+          const metaFailExit = yield* Effect.exit(
+            metaFailTf.removeWorktree({
+              cwd: realRepo,
+              path: realTf3Primary,
+              force: false,
+              requireHeadReachableFromBranch: true,
+              projectCommands: "request-not-permitted",
+              inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+            }),
+          );
+          expect(metadataFailInjected).toBe(true);
+          expect(metaFailExit._tag).toBe("Failure");
+          yield* assertAllThreeCheckoutsIntact;
+
+          // R7-P1-2: Partial `adminDir` deletion (`commondir`, then `index`, while `HEAD` &
+          // `gitdir` stay intact) -> recursive backup restore repairs missing entries cleanly.
+          for (const partialFile of ["commondir", "index"] as const) {
+            let partialDeleted = false;
+            const partialAdminFailWorkflow = GitWorkflowService.GitWorkflowService.of({
+              ...gitWorkflow,
+              removeWorktree: (rmInput) =>
+                Effect.gen(function* () {
+                  if (!partialDeleted && rmInput.preStaged !== undefined) {
+                    partialDeleted = true;
+                    yield* fs
+                      .remove(path.join(rmInput.preStaged.adminDir, partialFile), { force: true })
+                      .pipe(Effect.orDie);
+                    return yield* new GitCommandError({
+                      operation: `test.r7.partialAdmin.${partialFile}`,
+                      command: "git worktree remove",
+                      cwd: rmInput.cwd,
+                      detail: `fatal: simulated partial adminDir deletion of ${partialFile}`,
+                    });
+                  }
+                  return yield* gitWorkflow.removeWorktree(rmInput);
+                }),
+            });
+            const partialTf = yield* buildIsolatedTaskFolders({
+              customGitWorkflow: partialAdminFailWorkflow,
+            });
+            const partialExit = yield* Effect.exit(
+              partialTf.removeWorktree({
+                cwd: realRepo,
+                path: realTf3Primary,
+                force: false,
+                requireHeadReachableFromBranch: true,
+                projectCommands: "request-not-permitted",
+                inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+              }),
+            );
+            expect(partialDeleted).toBe(true);
+            expect(partialExit._tag).toBe("Failure");
+            yield* assertAllThreeCheckoutsIntact;
+          }
+
+          // R7-P1-2 (restore failure): if copying missing `commondir` back fails, keep backup!
+          let restoreFailDeleted = false;
+          let restoreFailedAdminDir: string | null = null;
+          const restoreFailWorkflow = GitWorkflowService.GitWorkflowService.of({
+            ...gitWorkflow,
+            removeWorktree: (rmInput) =>
+              Effect.gen(function* () {
+                if (!restoreFailDeleted && rmInput.preStaged !== undefined) {
+                  restoreFailDeleted = true;
+                  restoreFailedAdminDir = rmInput.preStaged.adminDir;
+                  yield* fs
+                    .remove(path.join(rmInput.preStaged.adminDir, "commondir"), { force: true })
+                    .pipe(Effect.orDie);
+                  return yield* new GitCommandError({
+                    operation: "test.r7.restoreFail",
+                    command: "git worktree remove",
+                    cwd: rmInput.cwd,
+                    detail: "fatal: simulated partial adminDir failure",
+                  });
+                }
+                return yield* gitWorkflow.removeWorktree(rmInput);
+              }),
+          });
+          const denyRestoreCommondirFs = FileSystem.makeNoop({
+            ...fs,
+            copy: (fromPath, toPath, opts) =>
+              toPath.endsWith(`${path.sep}commondir`) || toPath.endsWith("/commondir")
+                ? Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "PermissionDenied",
+                      module: "FileSystem",
+                      method: "copy",
+                      pathOrDescriptor: toPath,
+                    }),
+                  )
+                : fs.copy(fromPath, toPath, opts),
+          });
+          const restoreFailTf = yield* buildIsolatedTaskFolders({
+            customGitWorkflow: restoreFailWorkflow,
+            customFs: denyRestoreCommondirFs,
+          });
+          const restoreFailExit = yield* Effect.exit(
+            restoreFailTf.removeWorktree({
+              cwd: realRepo,
+              path: realTf3Primary,
+              force: false,
+              requireHeadReachableFromBranch: true,
+              projectCommands: "request-not-permitted",
+              inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+            }),
+          );
+          expect(restoreFailExit._tag).toBe("Failure");
+          const leftoverStageDirs = (yield* fs.readDirectory(path.dirname(realTf3Primary))).filter(
+            (entry) => entry.startsWith(".t3-stage-rm-"),
+          );
+          expect(leftoverStageDirs.length).toBe(1);
+          const preservedStageDir = path.join(path.dirname(realTf3Primary), leftoverStageDirs[0]!);
+          const preservedBackupCommondir = path.join(preservedStageDir, "admin-0", "commondir");
+          expect(yield* fs.exists(preservedBackupCommondir)).toBe(true);
+          yield* fs.copy(preservedBackupCommondir, path.join(restoreFailedAdminDir!, "commondir"));
+          yield* fs.remove(preservedStageDir, { recursive: true, force: true });
+          yield* assertAllThreeCheckoutsIntact;
+
+          // R7-P1-3 Part A: Phase 2B `PermissionDenied` deleting `staged[1]` (`B`/`compA`) after
+          // `staged[0]` (`A`/`compB`) was removed -> stops before `Primary`, restores `B` &
+          // `Primary` + adminDirs, and reconciles `TaskFolderStore` (`A` dropped, `B` kept)!
+          let blockedPhase2BRemove = false;
+          const phase2BFailOnBFs = FileSystem.makeNoop({
+            ...fs,
+            remove: (targetPath, opts) => {
+              if (
+                !blockedPhase2BRemove &&
+                (targetPath.endsWith(`${path.sep}wt-1`) || targetPath.endsWith("/wt-1"))
+              ) {
+                blockedPhase2BRemove = true;
+                return Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "remove",
+                    pathOrDescriptor: targetPath,
+                  }),
+                );
+              }
+              return fs.remove(targetPath, opts);
+            },
+          });
+          const phase2BFailTf = yield* buildIsolatedTaskFolders({
+            customFs: phase2BFailOnBFs,
+          });
+          const phase2BFailExit = yield* Effect.exit(
+            phase2BFailTf.removeWorktree({
+              cwd: realRepo,
+              path: realTf3Primary,
+              force: false,
+              requireHeadReachableFromBranch: true,
+              projectCommands: "request-not-permitted",
+              inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+            }),
+          );
+          expect(blockedPhase2BRemove).toBe(true);
+          expect(phase2BFailExit._tag).toBe("Failure");
+          // `staged[0]` (`companionA`) was deleted, while `staged[1]` (`companionB`) AND
+          // `staged[2]` (`Primary`) are restored with valid adminDirs and reconciled store!
+          expect(yield* fs.exists(realTf3CompA)).toBe(false);
+          expect(yield* fs.exists(realTf3CompB)).toBe(true);
+          expect(yield* fs.exists(realTf3Primary)).toBe(true);
+          expect(yield* runGit(realTf3CompB, ["status", "--porcelain"])).toBe("");
+          expect(yield* runGit(realTf3Primary, ["status", "--porcelain"])).toBe("");
+          const reconciledStore = yield* taskFolderStore.findContaining(realTf3Primary);
+          expect(reconciledStore?.repositories.map((repo) => repo.name)).toEqual(["companionB"]);
+          const parentEntriesAfterPhase2B = yield* fs.readDirectory(path.dirname(realTf3Primary));
+          expect(parentEntriesAfterPhase2B.some((entry) => entry.startsWith(".t3-stage-rm-"))).toBe(
+            false,
+          );
+
+          // R7-P1-3 Part B: `removeLinks` hitting `PermissionDenied` on `root` AFTER initial
+          // `lstat(root)` succeeded MUST return `false` and NEVER call `store.remove`!
+          const tfRootPermDir = path.join(root, "tf-r7-root-perm");
+          const tfRootPermCompADir = path.join(tfRootPermDir, "comp-a");
+          yield* fs.makeDirectory(tfRootPermDir, { recursive: true });
+          yield* runGit(companionRepoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r7-root-perm",
+            tfRootPermCompADir,
+            "main",
+          ]);
+          const realTfRootPermDir = yield* fs.realPath(tfRootPermDir);
+          const realTfRootPermCompA = yield* fs.realPath(tfRootPermCompADir);
+          yield* taskFolderStore.put({
+            root: realTfRootPermDir,
+            projectId: PROJ_ID,
+            projectRoot: realRepo,
+            anchor: "/",
+            projectPath: realTfRootPermDir,
+            projectIsWorktree: false,
+            repositories: [
+              {
+                repositoryPath: realCompanionRepoDir,
+                worktreePath: realTfRootPermCompA,
+                name: "companionA",
+              },
+            ],
+          });
+          let rootLstatCount = 0;
+          const denyRemoveLinksLstatFs = FileSystem.makeNoop({
+            ...fs,
+            lstat: (targetPath) => {
+              if (
+                path.resolve(targetPath).toLowerCase() ===
+                path.resolve(realTfRootPermDir).toLowerCase()
+              ) {
+                rootLstatCount += 1;
+                if (rootLstatCount >= 2) {
+                  return Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "PermissionDenied",
+                      module: "FileSystem",
+                      method: "lstat",
+                      pathOrDescriptor: targetPath,
+                    }),
+                  );
+                }
+              }
+              return fs.lstat(targetPath);
+            },
+          });
+          const rootPermTf = yield* buildIsolatedTaskFolders({
+            customFs: denyRemoveLinksLstatFs,
+          });
+          const rootPermExit = yield* Effect.exit(
+            rootPermTf.removeWorktree({
+              cwd: realRepo,
+              path: realTfRootPermDir,
+              force: false,
+              projectCommands: "request-not-permitted",
+              inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+            }),
+          );
+          expect(rootLstatCount).toBeGreaterThanOrEqual(2);
+          expect(rootPermExit._tag).toBe("Failure");
+          expect(yield* taskFolderStore.findContaining(realTfRootPermDir)).not.toBeNull();
+          yield* taskFolderStore.remove(realTfRootPermDir);
+          yield* fs.remove(realTfRootPermDir, { recursive: true, force: true });
+
+          // R8-P2-3 (direct `removeLinks` on `root`): with `projectPath` absent (`holdsOnlyLinks`
+          // skipped), `removeLinks(taskFolder.root)` directly hits `PermissionDenied` on `root`
+          // and MUST return `false` without calling `store.remove`!
+          const tfDirectRmLinksDir = path.join(root, "tf-r8-direct-rm-links");
+          const tfDirectRmLinksCompDir = path.join(tfDirectRmLinksDir, "comp-a");
+          yield* fs.makeDirectory(tfDirectRmLinksDir, { recursive: true });
+          yield* runGit(companionRepoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r8-direct-rm-links",
+            tfDirectRmLinksCompDir,
+            "main",
+          ]);
+          const realTfDirectRmLinksDir = yield* fs.realPath(tfDirectRmLinksDir);
+          const realTfDirectRmLinksComp = yield* fs.realPath(tfDirectRmLinksCompDir);
+          yield* taskFolderStore.put({
+            root: realTfDirectRmLinksDir,
+            projectId: PROJ_ID,
+            projectRoot: realRepo,
+            anchor: "/",
+            projectPath: path.join(realTfDirectRmLinksDir, "nonexistent-project-subdir"),
+            projectIsWorktree: false,
+            repositories: [
+              {
+                repositoryPath: realCompanionRepoDir,
+                worktreePath: realTfDirectRmLinksComp,
+                name: "companionA",
+              },
+            ],
+          });
+          let directRootLstatCount = 0;
+          const denyDirectRemoveLinksFs = FileSystem.makeNoop({
+            ...fs,
+            lstat: (targetPath) => {
+              if (
+                path.resolve(targetPath).toLowerCase() ===
+                path.resolve(realTfDirectRmLinksDir).toLowerCase()
+              ) {
+                directRootLstatCount += 1;
+                if (directRootLstatCount >= 2) {
+                  return Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "PermissionDenied",
+                      module: "FileSystem",
+                      method: "lstat",
+                      pathOrDescriptor: targetPath,
+                    }),
+                  );
+                }
+              }
+              return fs.lstat(targetPath);
+            },
+          });
+          const directRmLinksTf = yield* buildIsolatedTaskFolders({
+            customFs: denyDirectRemoveLinksFs,
+          });
+          const directRmLinksExit = yield* Effect.exit(
+            directRmLinksTf.removeWorktree({
+              cwd: realRepo,
+              path: realTfDirectRmLinksDir,
+              force: false,
+              projectCommands: "request-not-permitted",
+              inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+            }),
+          );
+          expect(directRootLstatCount).toBeGreaterThanOrEqual(2);
+          expect(directRmLinksExit._tag).toBe("Failure");
+          // R9-P2-4: `companionA` was removed in Phase 2B before `removeLinks(root)` failed ->
+          // `taskFolder` record stays (root exists) with `repositories: []` (no stale deleted comp)!
+          const directRmLinksStored = yield* taskFolderStore.findContaining(realTfDirectRmLinksDir);
+          expect(directRmLinksStored).not.toBeNull();
+          expect(directRmLinksStored?.repositories).toEqual([]);
+          yield* taskFolderStore.remove(realTfDirectRmLinksDir);
+          yield* fs.remove(realTfDirectRmLinksDir, { recursive: true, force: true });
+
+          // R8-P2-3 (Phase 2B interrupt): interrupting mid-Phase 2B at `staged[1]` after
+          // `staged[0]` succeeded MUST restore `staged[1]` & `Primary` + reconcile `TaskFolderStore`!
+          const r8IntPrimaryDir = path.join(root, "tf-r8-int-primary");
+          const r8IntCompADir = path.join(root, "tf-r8-int-comp-a");
+          const r8IntCompBDir = path.join(root, "tf-r8-int-comp-b");
+          yield* runGit(repoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r8-int-p",
+            r8IntPrimaryDir,
+            "main",
+          ]);
+          yield* runGit(companionRepoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r8-int-a",
+            r8IntCompADir,
+            "main",
+          ]);
+          yield* runGit(companionBRepoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r8-int-b",
+            r8IntCompBDir,
+            "main",
+          ]);
+          const realR8IntPrimary = yield* fs.realPath(r8IntPrimaryDir);
+          const realR8IntCompA = yield* fs.realPath(r8IntCompADir);
+          const realR8IntCompB = yield* fs.realPath(r8IntCompBDir);
+          yield* taskFolderStore.put({
+            root: realR8IntPrimary,
+            projectId: PROJ_ID,
+            projectRoot: realRepo,
+            anchor: "/",
+            projectPath: realR8IntPrimary,
+            projectIsWorktree: true,
+            repositories: [
+              {
+                repositoryPath: realCompanionRepoDir,
+                worktreePath: realR8IntCompA,
+                name: "companionA",
+              },
+              {
+                repositoryPath: realCompanionBRepoDir,
+                worktreePath: realR8IntCompB,
+                name: "companionB",
+              },
+            ],
+          });
+          const enteredPhase2BWt1 = yield* Deferred.make<void>();
+          const interruptAtWt1Fs = FileSystem.makeNoop({
+            ...fs,
+            remove: (targetPath, opts) => {
+              if (targetPath.endsWith(`${path.sep}wt-1`) || targetPath.endsWith("/wt-1")) {
+                return Deferred.succeed(enteredPhase2BWt1, undefined).pipe(
+                  Effect.andThen(Effect.never),
+                );
+              }
+              return fs.remove(targetPath, opts);
+            },
+          });
+          const interruptPhase2BTf = yield* buildIsolatedTaskFolders({
+            customFs: interruptAtWt1Fs,
+          });
+          const intFiber = yield* Effect.forkChild(
+            interruptPhase2BTf.removeWorktree({
+              cwd: realRepo,
+              path: realR8IntPrimary,
+              force: false,
+              requireHeadReachableFromBranch: true,
+              projectCommands: "request-not-permitted",
+              inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+            }),
+          );
+          yield* Deferred.await(enteredPhase2BWt1);
+          yield* Fiber.interrupt(intFiber);
+          expect(yield* fs.exists(realR8IntCompA)).toBe(false);
+          expect(yield* fs.exists(realR8IntCompB)).toBe(true);
+          expect(yield* fs.exists(realR8IntPrimary)).toBe(true);
+          expect(yield* runGit(realR8IntCompB, ["status", "--porcelain"])).toBe("");
+          expect(yield* runGit(realR8IntPrimary, ["status", "--porcelain"])).toBe("");
+          const intReconciled = yield* taskFolderStore.findContaining(realR8IntPrimary);
+          expect(intReconciled?.repositories.map((repo) => repo.name)).toEqual(["companionB"]);
+          yield* realTaskFolders.removeWorktree({
+            cwd: realRepo,
+            path: realR8IntPrimary,
+            force: false,
+            requireHeadReachableFromBranch: true,
+            projectCommands: "request-not-permitted",
+            inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+          });
+
+          // R8-P1-1: Partial recursive deletion on `Primary` (deletes `stagedPath/.git` then fails
+          // with `PermissionDenied`) -> MUST NOT restore mangled `.git`-less dir or its `adminDir`,
+          // AND `cleanupImplementationWorktree` MUST keep `thread.worktreePath === null`!
+          const r8PartialPrimaryDir = path.join(root, "tf-r8-partial-primary");
+          yield* runGit(repoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r8-partial-p",
+            r8PartialPrimaryDir,
+            "main",
+          ]);
+          const realR8PartialPrimary = yield* fs.realPath(r8PartialPrimaryDir);
+          const r8PartialAdminDir = yield* runGit(realR8PartialPrimary, [
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+          ]);
+          yield* taskFolderStore.put({
+            root: realR8PartialPrimary,
+            projectId: PROJ_ID,
+            projectRoot: realRepo,
+            anchor: "/",
+            projectPath: realR8PartialPrimary,
+            projectIsWorktree: true,
+            repositories: [],
+          });
+          const r8PartialThreadId = ThreadId.make("thread:r8-p1-1-partial");
+          yield* projectionStore.apply({
+            id: EventId.make("evt:thread:r8-partial"),
+            type: "thread.created",
+            threadId: r8PartialThreadId,
+            providerInstanceId: PROVIDER_ID,
+            occurredAt: NOW,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: r8PartialThreadId,
+              projectId: PROJ_ID,
+              title: "R8-P1-1 partial deletion primary thread",
+              providerInstanceId: PROVIDER_ID,
+              modelSelection: MODEL,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: "feat/r8-partial-p",
+              worktreePath: realR8PartialPrimary,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: r8PartialThreadId,
+              },
+              forkedFrom: null,
+              createdAt: NOW,
+              updatedAt: NOW,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          let partialDeletedPrimaryGit = false;
+          const partialDeletePrimaryFs = FileSystem.makeNoop({
+            ...fs,
+            remove: (targetPath, opts) => {
+              if (
+                !partialDeletedPrimaryGit &&
+                (targetPath.endsWith(`${path.sep}wt-0`) || targetPath.endsWith("/wt-0"))
+              ) {
+                partialDeletedPrimaryGit = true;
+                return fs.remove(path.join(targetPath, ".git"), { force: true }).pipe(
+                  Effect.orDie,
+                  Effect.andThen(
+                    Effect.fail(
+                      PlatformError.systemError({
+                        _tag: "PermissionDenied",
+                        module: "FileSystem",
+                        method: "remove",
+                        pathOrDescriptor: targetPath,
+                      }),
+                    ),
+                  ),
+                );
+              }
+              return fs.remove(targetPath, opts);
+            },
+          });
+          const partialPrimaryTf = yield* buildIsolatedTaskFolders({
+            customFs: partialDeletePrimaryFs,
+          });
+          const partialPrimaryExit = yield* Effect.exit(
+            cleanupImplementationWorktree({
+              cwd: repoDir,
+              path: realR8PartialPrimary,
+              detachIdleThreadId: r8PartialThreadId,
+              projectCommands: "request-not-permitted",
+              isKnownWorkspace: knownWorkspaces.contains,
+            }).pipe(Effect.provideService(TaskFolders.TaskFolders, partialPrimaryTf)),
+          );
+          expect(partialDeletedPrimaryGit).toBe(true);
+          expect(partialPrimaryExit._tag).toBe("Failure");
+          expect(yield* fs.exists(realR8PartialPrimary)).toBe(false);
+          expect(yield* fs.exists(r8PartialAdminDir)).toBe(false);
+          const partialThreadAfter = yield* threadManagement.getThreadShell(r8PartialThreadId);
+          expect(partialThreadAfter?.worktreePath).toBeNull();
+          for (const entry of yield* fs.readDirectory(path.dirname(realR8PartialPrimary))) {
+            if (entry.startsWith(".t3-stage-rm-")) {
+              yield* fs.remove(path.join(path.dirname(realR8PartialPrimary), entry), {
+                recursive: true,
+                force: true,
+              });
+            }
+          }
+
+          // R8-P1-1 defense-in-depth: even if a damaged `.git`-less directory exists at
+          // `verified.worktreeTopLevel` on `removeWorktree` failure, `rollbackWorktreePath` MUST
+          // keep `thread.worktreePath === null`!
+          const r8DamagedWtDir = path.join(root, "tf-r8-damaged-defense");
+          yield* runGit(repoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r8-damaged-def",
+            r8DamagedWtDir,
+            "main",
+          ]);
+          const realR8DamagedWt = yield* fs.realPath(r8DamagedWtDir);
+          const r8DamagedThreadId = ThreadId.make("thread:r8-damaged-def");
+          yield* projectionStore.apply({
+            id: EventId.make("evt:thread:r8-damaged-def"),
+            type: "thread.created",
+            threadId: r8DamagedThreadId,
+            providerInstanceId: PROVIDER_ID,
+            occurredAt: NOW,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: r8DamagedThreadId,
+              projectId: PROJ_ID,
+              title: "R8-P1-1 rollback defense thread",
+              providerInstanceId: PROVIDER_ID,
+              modelSelection: MODEL,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: "feat/r8-damaged-def",
+              worktreePath: realR8DamagedWt,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: r8DamagedThreadId,
+              },
+              forkedFrom: null,
+              createdAt: NOW,
+              updatedAt: NOW,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          const damagedDirTaskFolders = TaskFolders.TaskFolders.of({
+            ...realTaskFolders,
+            removeWorktree: () =>
+              fs.remove(path.join(realR8DamagedWt, ".git"), { force: true }).pipe(
+                Effect.orDie,
+                Effect.andThen(
+                  Effect.fail(
+                    new GitCommandError({
+                      operation: "test.r8.damagedDefense",
+                      command: "git worktree remove",
+                      cwd: repoDir,
+                      detail: "simulated partial deletion leaving .git-less directory",
+                    }),
+                  ),
+                ),
+              ),
+          });
+          const damagedDefExit = yield* Effect.exit(
+            cleanupImplementationWorktree({
+              cwd: repoDir,
+              path: realR8DamagedWt,
+              detachIdleThreadId: r8DamagedThreadId,
+              projectCommands: "request-not-permitted",
+              isKnownWorkspace: knownWorkspaces.contains,
+            }).pipe(Effect.provideService(TaskFolders.TaskFolders, damagedDirTaskFolders)),
+          );
+          expect(damagedDefExit._tag).toBe("Failure");
+          expect(yield* fs.exists(realR8DamagedWt)).toBe(true);
+          expect(yield* fs.exists(path.join(realR8DamagedWt, ".git"))).toBe(false);
+          const damagedThreadAfter = yield* threadManagement.getThreadShell(r8DamagedThreadId);
+          expect(damagedThreadAfter?.worktreePath).toBeNull();
+          yield* fs.remove(realR8DamagedWt, { recursive: true, force: true });
+          yield* runGit(repoDir, ["worktree", "prune"]);
+
+          // R9-P1-1: Interrupt arriving during `verifyIntactDiff` AFTER normal `PermissionDenied`
+          // on `B` -> `Effect.uninterruptible` completes rollback restoring `B` & `Primary` +
+          // reconciling `TaskFolderStore` (`repositories: ["companionB"]`).
+          const r9IntPrimaryDir = path.join(root, "tf-r9-int-p");
+          const r9IntCompADir = path.join(root, "tf-r9-int-a");
+          const r9IntCompBDir = path.join(root, "tf-r9-int-b");
+          yield* runGit(repoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r9-int-p",
+            r9IntPrimaryDir,
+            "main",
+          ]);
+          yield* runGit(companionRepoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r9-int-a",
+            r9IntCompADir,
+            "main",
+          ]);
+          yield* runGit(companionBRepoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r9-int-b",
+            r9IntCompBDir,
+            "main",
+          ]);
+          const realR9IntPrimary = yield* fs.realPath(r9IntPrimaryDir);
+          const realR9IntCompA = yield* fs.realPath(r9IntCompADir);
+          const realR9IntCompB = yield* fs.realPath(r9IntCompBDir);
+          yield* taskFolderStore.put({
+            root: realR9IntPrimary,
+            projectId: PROJ_ID,
+            projectRoot: realRepo,
+            anchor: "/",
+            projectPath: realR9IntPrimary,
+            projectIsWorktree: true,
+            repositories: [
+              {
+                repositoryPath: realCompanionRepoDir,
+                worktreePath: realR9IntCompA,
+                name: "companionA",
+              },
+              {
+                repositoryPath: realCompanionBRepoDir,
+                worktreePath: realR9IntCompB,
+                name: "companionB",
+              },
+            ],
+          });
+          const enteredR9VerifyDiff = yield* Deferred.make<void>();
+          const releaseR9VerifyDiff = yield* Deferred.make<void>();
+          const r9DenyWt1Fs = FileSystem.makeNoop({
+            ...fs,
+            remove: (targetPath, opts) =>
+              targetPath.endsWith(`${path.sep}wt-1`) || targetPath.endsWith("/wt-1")
+                ? Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "PermissionDenied",
+                      module: "FileSystem",
+                      method: "remove",
+                      pathOrDescriptor: targetPath,
+                    }),
+                  )
+                : fs.remove(targetPath, opts),
+          });
+          const r9GateVerifyDiffDriver = GitVcsDriver.GitVcsDriver.of({
+            ...gitDriverForRace,
+            execute: (execInput) =>
+              execInput.operation === "TaskFolders.phase2B.verifyIntactDiff"
+                ? Deferred.succeed(enteredR9VerifyDiff, undefined).pipe(
+                    Effect.andThen(Deferred.await(releaseR9VerifyDiff)),
+                    Effect.andThen(gitDriverForRace.execute(execInput)),
+                  )
+                : gitDriverForRace.execute(execInput),
+          });
+          const r9UnintTf = yield* buildIsolatedTaskFolders({
+            customFs: r9DenyWt1Fs,
+            customGitDriver: r9GateVerifyDiffDriver,
+          });
+          const r9RmFiber = yield* Effect.forkChild(
+            r9UnintTf.removeWorktree({
+              cwd: realRepo,
+              path: realR9IntPrimary,
+              force: false,
+              requireHeadReachableFromBranch: true,
+              projectCommands: "request-not-permitted",
+              inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+            }),
+          );
+          yield* Deferred.await(enteredR9VerifyDiff);
+          const r9InterruptFiber = yield* Effect.forkChild(Fiber.interrupt(r9RmFiber));
+          yield* Effect.yieldNow;
+          yield* Deferred.succeed(releaseR9VerifyDiff, undefined);
+          yield* Fiber.await(r9InterruptFiber);
+          expect(yield* fs.exists(realR9IntCompA)).toBe(false);
+          expect(yield* fs.exists(realR9IntCompB)).toBe(true);
+          expect(yield* fs.exists(realR9IntPrimary)).toBe(true);
+          expect(yield* runGit(realR9IntCompB, ["status", "--porcelain"])).toBe("");
+          expect(yield* runGit(realR9IntPrimary, ["status", "--porcelain"])).toBe("");
+          expect(
+            (yield* taskFolderStore.findContaining(realR9IntPrimary))?.repositories.map(
+              (repo) => repo.name,
+            ),
+          ).toEqual(["companionB"]);
+
+          // R9-P2-3: Timeout on `verifyIntactDiff` after intact `PermissionDenied` on `B` ->
+          // returns `"unverified"`, keeps `adminBackupPath` intact on disk, leaves unverified dir
+          // out of `worktreePath`, restores untouched `Primary`, and reconciles store.
+          const r9DenyWt0Fs = FileSystem.makeNoop({
+            ...fs,
+            remove: (targetPath, opts) =>
+              targetPath.endsWith(`${path.sep}wt-0`) || targetPath.endsWith("/wt-0")
+                ? Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "PermissionDenied",
+                      module: "FileSystem",
+                      method: "remove",
+                      pathOrDescriptor: targetPath,
+                    }),
+                  )
+                : fs.remove(targetPath, opts),
+          });
+          const r9TimeoutVerifyDiffDriver = GitVcsDriver.GitVcsDriver.of({
+            ...gitDriverForRace,
+            execute: (execInput) =>
+              execInput.operation === "TaskFolders.phase2B.verifyIntactDiff"
+                ? Effect.fail(
+                    new GitCommandError({
+                      operation: execInput.operation,
+                      command: "git diff-files --quiet",
+                      cwd: execInput.cwd,
+                      detail: "simulated verifyIntactDiff timeout",
+                    }),
+                  )
+                : gitDriverForRace.execute(execInput),
+          });
+          const r9UnverifiedTf = yield* buildIsolatedTaskFolders({
+            customFs: r9DenyWt0Fs,
+            customGitDriver: r9TimeoutVerifyDiffDriver,
+          });
+          const r9UnverifiedExit = yield* Effect.exit(
+            r9UnverifiedTf.removeWorktree({
+              cwd: realRepo,
+              path: realR9IntPrimary,
+              force: false,
+              requireHeadReachableFromBranch: true,
+              projectCommands: "request-not-permitted",
+              inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+            }),
+          );
+          expect(r9UnverifiedExit._tag).toBe("Failure");
+          expect(yield* fs.exists(realR9IntCompB)).toBe(false);
+          expect(yield* fs.exists(realR9IntPrimary)).toBe(true);
+          expect(yield* runGit(realR9IntPrimary, ["status", "--porcelain"])).toBe("");
+          expect((yield* taskFolderStore.findContaining(realR9IntPrimary))?.repositories).toEqual(
+            [],
+          );
+          const r9UnvStageDirs = (yield* fs.readDirectory(path.dirname(realR9IntPrimary))).filter(
+            (entry) => entry.startsWith(".t3-stage-rm-"),
+          );
+          expect(r9UnvStageDirs.length).toBe(1);
+          const r9UnvStageDir = path.join(path.dirname(realR9IntPrimary), r9UnvStageDirs[0]!);
+          expect(yield* fs.exists(path.join(r9UnvStageDir, "admin-0", "HEAD"))).toBe(true);
+          yield* fs.remove(r9UnvStageDir, { recursive: true, force: true });
+          yield* realTaskFolders.removeWorktree({
+            cwd: realRepo,
+            path: realR9IntPrimary,
+            force: false,
+            requireHeadReachableFromBranch: true,
+            projectCommands: "request-not-permitted",
+            inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+          });
+
+          // R9-P2-4 (rename failure in `rollbackEntries`): failing `rename(wt-0 -> compA)` during
+          // rollback drops `compA` from `TaskFolderStore` and preserves `compA`'s `admin-0` backup!
+          const r9RenPrimaryDir = path.join(root, "tf-r9-ren-p");
+          const r9RenCompADir = path.join(root, "tf-r9-ren-a");
+          yield* runGit(repoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r9-ren-p",
+            r9RenPrimaryDir,
+            "main",
+          ]);
+          yield* runGit(companionRepoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r9-ren-a",
+            r9RenCompADir,
+            "main",
+          ]);
+          const realR9RenPrimary = yield* fs.realPath(r9RenPrimaryDir);
+          const realR9RenCompA = yield* fs.realPath(r9RenCompADir);
+          yield* taskFolderStore.put({
+            root: realR9RenPrimary,
+            projectId: PROJ_ID,
+            projectRoot: realRepo,
+            anchor: "/",
+            projectPath: realR9RenPrimary,
+            projectIsWorktree: true,
+            repositories: [
+              {
+                repositoryPath: realCompanionRepoDir,
+                worktreePath: realR9RenCompA,
+                name: "companionA",
+              },
+            ],
+          });
+          const r9FailRemoveAndRenameFs = FileSystem.makeNoop({
+            ...fs,
+            remove: (targetPath, opts) =>
+              targetPath.endsWith(`${path.sep}wt-0`) || targetPath.endsWith("/wt-0")
+                ? Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "PermissionDenied",
+                      module: "FileSystem",
+                      method: "remove",
+                      pathOrDescriptor: targetPath,
+                    }),
+                  )
+                : fs.remove(targetPath, opts),
+            rename: (fromPath, toPath) =>
+              path.resolve(toPath).toLowerCase() === path.resolve(realR9RenCompA).toLowerCase()
+                ? Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "PermissionDenied",
+                      module: "FileSystem",
+                      method: "rename",
+                      pathOrDescriptor: toPath,
+                    }),
+                  )
+                : fs.rename(fromPath, toPath),
+          });
+          const r9RenTf = yield* buildIsolatedTaskFolders({ customFs: r9FailRemoveAndRenameFs });
+          const r9RenExit = yield* Effect.exit(
+            r9RenTf.removeWorktree({
+              cwd: realRepo,
+              path: realR9RenPrimary,
+              force: false,
+              requireHeadReachableFromBranch: true,
+              projectCommands: "request-not-permitted",
+              inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+            }),
+          );
+          expect(r9RenExit._tag).toBe("Failure");
+          expect(yield* fs.exists(realR9RenPrimary)).toBe(true);
+          expect(yield* fs.exists(realR9RenCompA)).toBe(false);
+          expect((yield* taskFolderStore.findContaining(realR9RenPrimary))?.repositories).toEqual(
+            [],
+          );
+          const r9RenStageDirs = (yield* fs.readDirectory(path.dirname(realR9RenPrimary))).filter(
+            (entry) => entry.startsWith(".t3-stage-rm-"),
+          );
+          expect(r9RenStageDirs.length).toBe(1);
+          const r9RenStageDir = path.join(path.dirname(realR9RenPrimary), r9RenStageDirs[0]!);
+          expect(yield* fs.exists(path.join(r9RenStageDir, "admin-0", "HEAD"))).toBe(true);
+          yield* fs.remove(r9RenStageDir, { recursive: true, force: true });
+          yield* realTaskFolders.removeWorktree({
+            cwd: realRepo,
+            path: realR9RenPrimary,
+            force: false,
+            requireHeadReachableFromBranch: true,
+            projectCommands: "request-not-permitted",
+            inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+          });
+
+          // R10-P2-1 (Phase 1 rollback): `compA` fails to rename back (`PermissionDenied`) ->
+          // `rollbackStagedAndMetadata` reconciles `TaskFolderStore` to `["companionB"]`.
+          const r10P1PrimaryDir = path.join(root, "tf-r10-p1-p");
+          const r10P1CompADir = path.join(root, "tf-r10-p1-a");
+          const r10P1CompBDir = path.join(root, "tf-r10-p1-b");
+          yield* runGit(repoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r10-p1-p",
+            r10P1PrimaryDir,
+            "main",
+          ]);
+          yield* runGit(companionRepoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r10-p1-a",
+            r10P1CompADir,
+            "main",
+          ]);
+          yield* runGit(companionBRepoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r10-p1-b",
+            r10P1CompBDir,
+            "main",
+          ]);
+          const realR10P1Primary = yield* fs.realPath(r10P1PrimaryDir);
+          const realR10P1CompA = yield* fs.realPath(r10P1CompADir);
+          const realR10P1CompB = yield* fs.realPath(r10P1CompBDir);
+          yield* taskFolderStore.put({
+            root: realR10P1Primary,
+            projectId: PROJ_ID,
+            projectRoot: realRepo,
+            anchor: "/",
+            projectPath: realR10P1Primary,
+            projectIsWorktree: true,
+            repositories: [
+              {
+                repositoryPath: realCompanionRepoDir,
+                worktreePath: realR10P1CompA,
+                name: "companionA",
+              },
+              {
+                repositoryPath: realCompanionBRepoDir,
+                worktreePath: realR10P1CompB,
+                name: "companionB",
+              },
+            ],
+          });
+          const r10Phase1FailFs = FileSystem.makeNoop({
+            ...fs,
+            copy: (fromPath, toPath, opts) =>
+              toPath.endsWith(`${path.sep}admin-1`) || toPath.endsWith("/admin-1")
+                ? Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "PermissionDenied",
+                      module: "FileSystem",
+                      method: "copy",
+                      pathOrDescriptor: toPath,
+                    }),
+                  )
+                : fs.copy(fromPath, toPath, opts),
+            rename: (fromPath, toPath) =>
+              path.resolve(toPath).toLowerCase() === path.resolve(realR10P1CompA).toLowerCase()
+                ? Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "PermissionDenied",
+                      module: "FileSystem",
+                      method: "rename",
+                      pathOrDescriptor: toPath,
+                    }),
+                  )
+                : fs.rename(fromPath, toPath),
+          });
+          const r10Phase1Tf = yield* buildIsolatedTaskFolders({ customFs: r10Phase1FailFs });
+          const r10Phase1Exit = yield* Effect.exit(
+            r10Phase1Tf.removeWorktree({
+              cwd: realRepo,
+              path: realR10P1Primary,
+              force: false,
+              requireHeadReachableFromBranch: true,
+              projectCommands: "request-not-permitted",
+              inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+            }),
+          );
+          expect(r10Phase1Exit._tag).toBe("Failure");
+          expect(yield* fs.exists(realR10P1Primary)).toBe(true);
+          expect(yield* fs.exists(realR10P1CompB)).toBe(true);
+          expect(yield* fs.exists(realR10P1CompA)).toBe(false);
+          expect(
+            (yield* taskFolderStore.findContaining(realR10P1Primary))?.repositories.map(
+              (repo) => repo.name,
+            ),
+          ).toEqual(["companionB"]);
+          const r10P1StageDirs = (yield* fs.readDirectory(path.dirname(realR10P1Primary))).filter(
+            (entry) => entry.startsWith(".t3-stage-rm-"),
+          );
+          expect(r10P1StageDirs.length).toBe(1);
+          const r10P1StageDir = path.join(path.dirname(realR10P1Primary), r10P1StageDirs[0]!);
+          expect(yield* fs.exists(path.join(r10P1StageDir, "admin-0", "HEAD"))).toBe(true);
+          yield* fs.remove(r10P1StageDir, { recursive: true, force: true });
+          yield* runGit(companionRepoDir, ["worktree", "prune"]);
+          yield* realTaskFolders.removeWorktree({
+            cwd: realRepo,
+            path: realR10P1Primary,
+            force: false,
+            requireHeadReachableFromBranch: true,
+            projectCommands: "request-not-permitted",
+            inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+          });
+
+          // R10-P2-1 (Phase 2A rollback): `compB` fails in Phase 2A after `compA` was pruned, and
+          // `compA` fails to rename back (`PermissionDenied`) -> store reconciles to `["companionB"]`.
+          const r10P2APrimaryDir = path.join(root, "tf-r10-p2a-p");
+          const r10P2ACompADir = path.join(root, "tf-r10-p2a-a");
+          const r10P2ACompBDir = path.join(root, "tf-r10-p2a-b");
+          yield* runGit(repoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r10-p2a-p",
+            r10P2APrimaryDir,
+            "main",
+          ]);
+          yield* runGit(companionRepoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r10-p2a-a",
+            r10P2ACompADir,
+            "main",
+          ]);
+          yield* runGit(companionBRepoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r10-p2a-b",
+            r10P2ACompBDir,
+            "main",
+          ]);
+          const realR10P2APrimary = yield* fs.realPath(r10P2APrimaryDir);
+          const realR10P2ACompA = yield* fs.realPath(r10P2ACompADir);
+          const realR10P2ACompB = yield* fs.realPath(r10P2ACompBDir);
+          yield* taskFolderStore.put({
+            root: realR10P2APrimary,
+            projectId: PROJ_ID,
+            projectRoot: realRepo,
+            anchor: "/",
+            projectPath: realR10P2APrimary,
+            projectIsWorktree: true,
+            repositories: [
+              {
+                repositoryPath: realCompanionRepoDir,
+                worktreePath: realR10P2ACompA,
+                name: "companionA",
+              },
+              {
+                repositoryPath: realCompanionBRepoDir,
+                worktreePath: realR10P2ACompB,
+                name: "companionB",
+              },
+            ],
+          });
+          let r10P2ARemoveCalls = 0;
+          let r10P2ALockFile: string | null = null;
+          const r10Phase2ALockWorkflow = GitWorkflowService.GitWorkflowService.of({
+            ...gitWorkflow,
+            removeWorktree: (rmInput) =>
+              Effect.gen(function* () {
+                if (rmInput.preStaged !== undefined) {
+                  r10P2ARemoveCalls += 1;
+                  if (r10P2ARemoveCalls === 2) {
+                    r10P2ALockFile = path.join(rmInput.preStaged.adminDir, "locked");
+                    yield* fs
+                      .writeFileString(r10P2ALockFile, "r10-phase2a-lock\n")
+                      .pipe(Effect.orDie);
+                  }
+                }
+                return yield* gitWorkflow.removeWorktree(rmInput);
+              }),
+          });
+          const r10Phase2ADenyRenameFs = FileSystem.makeNoop({
+            ...fs,
+            rename: (fromPath, toPath) =>
+              path.resolve(toPath).toLowerCase() === path.resolve(realR10P2ACompA).toLowerCase()
+                ? Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "PermissionDenied",
+                      module: "FileSystem",
+                      method: "rename",
+                      pathOrDescriptor: toPath,
+                    }),
+                  )
+                : fs.rename(fromPath, toPath),
+          });
+          const r10Phase2ATf = yield* buildIsolatedTaskFolders({
+            customGitWorkflow: r10Phase2ALockWorkflow,
+            customFs: r10Phase2ADenyRenameFs,
+          });
+          const r10Phase2AExit = yield* Effect.exit(
+            r10Phase2ATf.removeWorktree({
+              cwd: realRepo,
+              path: realR10P2APrimary,
+              force: false,
+              requireHeadReachableFromBranch: true,
+              projectCommands: "request-not-permitted",
+              inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+            }),
+          );
+          expect(r10P2ARemoveCalls).toBe(2);
+          expect(r10P2ALockFile).not.toBeNull();
+          expect(r10Phase2AExit._tag).toBe("Failure");
+          expect(yield* fs.exists(realR10P2APrimary)).toBe(true);
+          expect(yield* fs.exists(realR10P2ACompB)).toBe(true);
+          expect(yield* fs.exists(realR10P2ACompA)).toBe(false);
+          expect(yield* runGit(realR10P2ACompB, ["status", "--porcelain"])).toBe("");
+          expect(yield* runGit(realR10P2APrimary, ["status", "--porcelain"])).toBe("");
+          expect(
+            (yield* taskFolderStore.findContaining(realR10P2APrimary))?.repositories.map(
+              (repo) => repo.name,
+            ),
+          ).toEqual(["companionB"]);
+          const r10P2AStageDirs = (yield* fs.readDirectory(path.dirname(realR10P2APrimary))).filter(
+            (entry) => entry.startsWith(".t3-stage-rm-"),
+          );
+          expect(r10P2AStageDirs.length).toBe(1);
+          const r10P2AStageDir = path.join(path.dirname(realR10P2APrimary), r10P2AStageDirs[0]!);
+          expect(yield* fs.exists(path.join(r10P2AStageDir, "admin-0", "HEAD"))).toBe(true);
+          yield* fs.remove(r10P2ALockFile!, { force: true });
+          yield* fs.remove(r10P2AStageDir, { recursive: true, force: true });
+          yield* runGit(companionRepoDir, ["worktree", "prune"]);
+          yield* realTaskFolders.removeWorktree({
+            cwd: realRepo,
+            path: realR10P2APrimary,
+            force: false,
+            requireHeadReachableFromBranch: true,
+            projectCommands: "request-not-permitted",
+            inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+          });
+
+          // R10-P2-2: External `Fiber.interrupt` while `store.remove(taskFolder.root)` is running
+          // (after `removeLinks(root)` succeeded) -> `store.remove` finishes uninterruptibly and
+          // `store.put` is NEVER called (record stays deleted).
+          const r10IntRmRootDir = path.join(root, "tf-r10-int-store-rm");
+          const r10IntRmCompDir = path.join(r10IntRmRootDir, "comp-a");
+          yield* fs.makeDirectory(r10IntRmRootDir, { recursive: true });
+          yield* runGit(companionRepoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r10-int-store-rm",
+            r10IntRmCompDir,
+            "main",
+          ]);
+          const realR10IntRmRoot = yield* fs.realPath(r10IntRmRootDir);
+          const realR10IntRmComp = yield* fs.realPath(r10IntRmCompDir);
+          yield* taskFolderStore.put({
+            root: realR10IntRmRoot,
+            projectId: PROJ_ID,
+            projectRoot: realRepo,
+            anchor: "/",
+            projectPath: path.join(realR10IntRmRoot, "nonexistent-project-subdir"),
+            projectIsWorktree: false,
+            repositories: [
+              {
+                repositoryPath: realCompanionRepoDir,
+                worktreePath: realR10IntRmComp,
+                name: "companionA",
+              },
+            ],
+          });
+          const enteredStoreRemove = yield* Deferred.make<void>();
+          const releaseStoreRemove = yield* Deferred.make<void>();
+          let storePutCallsOnIntRm = 0;
+          let storeRemoveFinished = false;
+          const gatedRemoveStore = TaskFolderStore.TaskFolderStore.of({
+            ...taskFolderStore,
+            put: (folder) =>
+              Effect.sync(() => {
+                storePutCallsOnIntRm += 1;
+              }).pipe(Effect.andThen(taskFolderStore.put(folder))),
+            remove: (targetRoot) =>
+              Deferred.succeed(enteredStoreRemove, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseStoreRemove)),
+                Effect.andThen(taskFolderStore.remove(targetRoot)),
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    storeRemoveFinished = true;
+                  }),
+                ),
+              ),
+          });
+          const r10IntStoreRmTf = yield* buildIsolatedTaskFolders({
+            customTaskFolderStore: gatedRemoveStore,
+          });
+          const r10IntStoreRmFiber = yield* Effect.forkChild(
+            r10IntStoreRmTf.removeWorktree({
+              cwd: realRepo,
+              path: realR10IntRmRoot,
+              force: false,
+              projectCommands: "request-not-permitted",
+              inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+            }),
+          );
+          yield* Deferred.await(enteredStoreRemove);
+          expect(yield* fs.exists(realR10IntRmRoot)).toBe(false);
+          const r10IntStoreRmCancelFiber = yield* Effect.forkChild(
+            Fiber.interrupt(r10IntStoreRmFiber),
+          );
+          yield* Effect.yieldNow;
+          yield* Deferred.succeed(releaseStoreRemove, undefined);
+          yield* Fiber.await(r10IntStoreRmCancelFiber);
+          expect(storeRemoveFinished).toBe(true);
+          expect(storePutCallsOnIntRm).toBe(0);
+          expect(yield* taskFolderStore.findContaining(realR10IntRmRoot)).toBeNull();
+
+          // R10-P2-3: Store has `[companionA (already absent on disk), companionB]` + `Primary`;
+          // `companionB` & `Primary` delete cleanly, then `removeLinks(root)` hits `PermissionDenied`
+          // -> store retains taskFolder record with `repositories: []` (NOT `["companionA"]`).
+          const r10AbsentRootDir = path.join(root, "tf-r10-absent-a");
+          const r10AbsentPrimaryDir = path.join(r10AbsentRootDir, "primary");
+          const r10AbsentCompBDir = path.join(r10AbsentRootDir, "comp-b");
+          yield* fs.makeDirectory(r10AbsentRootDir, { recursive: true });
+          yield* runGit(repoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r10-absent-p",
+            r10AbsentPrimaryDir,
+            "main",
+          ]);
+          yield* runGit(companionBRepoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r10-absent-b",
+            r10AbsentCompBDir,
+            "main",
+          ]);
+          const realR10AbsentRoot = yield* fs.realPath(r10AbsentRootDir);
+          const realR10AbsentPrimary = yield* fs.realPath(r10AbsentPrimaryDir);
+          const realR10AbsentCompB = yield* fs.realPath(r10AbsentCompBDir);
+          const missingCompAPath = path.join(realR10AbsentRoot, "already-missing-comp-a");
+          yield* taskFolderStore.put({
+            root: realR10AbsentRoot,
+            projectId: PROJ_ID,
+            projectRoot: realRepo,
+            anchor: "/",
+            projectPath: realR10AbsentPrimary,
+            projectIsWorktree: true,
+            repositories: [
+              {
+                repositoryPath: realCompanionRepoDir,
+                worktreePath: missingCompAPath,
+                name: "companionA",
+              },
+              {
+                repositoryPath: realCompanionBRepoDir,
+                worktreePath: realR10AbsentCompB,
+                name: "companionB",
+              },
+            ],
+          });
+          let r10AbsentRootLstatCount = 0;
+          const r10DenyAbsentRootLinksFs = FileSystem.makeNoop({
+            ...fs,
+            lstat: (targetPath) => {
+              if (
+                path.resolve(targetPath).toLowerCase() ===
+                path.resolve(realR10AbsentRoot).toLowerCase()
+              ) {
+                r10AbsentRootLstatCount += 1;
+                if (r10AbsentRootLstatCount >= 2) {
+                  return Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "PermissionDenied",
+                      module: "FileSystem",
+                      method: "lstat",
+                      pathOrDescriptor: targetPath,
+                    }),
+                  );
+                }
+              }
+              return fs.lstat(targetPath);
+            },
+          });
+          const r10AbsentRootTf = yield* buildIsolatedTaskFolders({
+            customFs: r10DenyAbsentRootLinksFs,
+          });
+          const r10AbsentRootExit = yield* Effect.exit(
+            r10AbsentRootTf.removeWorktree({
+              cwd: realRepo,
+              path: realR10AbsentRoot,
+              force: false,
+              requireHeadReachableFromBranch: true,
+              projectCommands: "request-not-permitted",
+              inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+            }),
+          );
+          expect(r10AbsentRootLstatCount).toBeGreaterThanOrEqual(2);
+          expect(r10AbsentRootExit._tag).toBe("Failure");
+          expect(yield* fs.exists(realR10AbsentCompB)).toBe(false);
+          expect(yield* fs.exists(realR10AbsentPrimary)).toBe(false);
+          const r10AbsentStored = yield* taskFolderStore.findContaining(realR10AbsentRoot);
+          expect(r10AbsentStored).not.toBeNull();
+          expect(r10AbsentStored?.repositories).toEqual([]);
+          yield* taskFolderStore.remove(realR10AbsentRoot);
+          yield* fs.remove(realR10AbsentRoot, { recursive: true, force: true });
+
+          // R11-P2-1: Single-checkout `root === projectPath` (Primary only): Phase 2B deletes
+          // Primary cleanly, then external `Fiber.interrupt` fires during `admin-0` backup cleanup ->
+          // `reconcileTaskFolderStore` sees `root` absent, runs `store.remove(root)` (`store.put` 0).
+          const r11P21PrimaryDir = path.join(root, "tf-r11-p21-primary");
+          yield* runGit(repoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r11-p21-primary",
+            r11P21PrimaryDir,
+            "main",
+          ]);
+          const realR11P21Primary = yield* fs.realPath(r11P21PrimaryDir);
+          yield* taskFolderStore.put({
+            root: realR11P21Primary,
+            projectId: PROJ_ID,
+            projectRoot: realRepo,
+            anchor: "/",
+            projectPath: realR11P21Primary,
+            projectIsWorktree: true,
+            repositories: [],
+          });
+          const enteredR11Admin0Remove = yield* Deferred.make<void>();
+          let r11P21PutCalls = 0;
+          let r11P21RemoveCalls = 0;
+          const r11P21Store = TaskFolderStore.TaskFolderStore.of({
+            ...taskFolderStore,
+            put: (folder) =>
+              Effect.sync(() => {
+                r11P21PutCalls += 1;
+              }).pipe(Effect.andThen(taskFolderStore.put(folder))),
+            remove: (targetRoot) =>
+              Effect.sync(() => {
+                r11P21RemoveCalls += 1;
+              }).pipe(Effect.andThen(taskFolderStore.remove(targetRoot))),
+          });
+          const r11P21IntAdmin0Fs = FileSystem.makeNoop({
+            ...fs,
+            remove: (targetPath, opts) =>
+              targetPath.endsWith(`${path.sep}admin-0`) || targetPath.endsWith("/admin-0")
+                ? Deferred.succeed(enteredR11Admin0Remove, undefined).pipe(
+                    Effect.andThen(Effect.never),
+                  )
+                : fs.remove(targetPath, opts),
+          });
+          const r11P21Tf = yield* buildIsolatedTaskFolders({
+            customFs: r11P21IntAdmin0Fs,
+            customTaskFolderStore: r11P21Store,
+          });
+          const r11P21Fiber = yield* Effect.forkChild(
+            r11P21Tf.removeWorktree({
+              cwd: realRepo,
+              path: realR11P21Primary,
+              force: false,
+              requireHeadReachableFromBranch: true,
+              projectCommands: "request-not-permitted",
+              inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+            }),
+          );
+          yield* Deferred.await(enteredR11Admin0Remove);
+          expect(yield* fs.exists(realR11P21Primary)).toBe(false);
+          yield* Fiber.interrupt(r11P21Fiber);
+          expect(r11P21RemoveCalls).toBe(1);
+          expect(r11P21PutCalls).toBe(0);
+          expect(yield* taskFolderStore.findContaining(realR11P21Primary)).toBeNull();
+          for (const entry of yield* fs.readDirectory(path.dirname(realR11P21Primary))) {
+            if (entry.startsWith(".t3-stage-rm-")) {
+              yield* fs.remove(path.join(path.dirname(realR11P21Primary), entry), {
+                recursive: true,
+                force: true,
+              });
+            }
+          }
+
+          // R11-P2-2: Store `[companionA (absent before Phase 1), companionB]` + `Primary`:
+          // Phase 1 full rollback, Phase 2A full rollback, and pre-staging early exit ALL reconcile
+          // store to `["companionB"]` matching disk truth!
+          const r11P22PrimaryDir = path.join(root, "tf-r11-p22-p");
+          const r11P22CompBDir = path.join(root, "tf-r11-p22-b");
+          const r11P22MissingCompA = path.join(root, "tf-r11-p22-missing-a");
+          yield* runGit(repoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r11-p22-p",
+            r11P22PrimaryDir,
+            "main",
+          ]);
+          yield* runGit(companionBRepoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r11-p22-b",
+            r11P22CompBDir,
+            "main",
+          ]);
+          const realR11P22Primary = yield* fs.realPath(r11P22PrimaryDir);
+          const realR11P22CompB = yield* fs.realPath(r11P22CompBDir);
+          const seedR11P22Store = taskFolderStore.put({
+            root: realR11P22Primary,
+            projectId: PROJ_ID,
+            projectRoot: realRepo,
+            anchor: "/",
+            projectPath: realR11P22Primary,
+            projectIsWorktree: true,
+            repositories: [
+              {
+                repositoryPath: realCompanionRepoDir,
+                worktreePath: r11P22MissingCompA,
+                name: "companionA",
+              },
+              {
+                repositoryPath: realCompanionBRepoDir,
+                worktreePath: realR11P22CompB,
+                name: "companionB",
+              },
+            ],
+          });
+
+          // (a) Phase 1 full rollback (`copy` fails on `admin-1`, all staged checkouts restore).
+          yield* seedR11P22Store;
+          const r11P22Phase1Fs = FileSystem.makeNoop({
+            ...fs,
+            copy: (fromPath, toPath, opts) =>
+              toPath.endsWith(`${path.sep}admin-1`) || toPath.endsWith("/admin-1")
+                ? Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "PermissionDenied",
+                      module: "FileSystem",
+                      method: "copy",
+                      pathOrDescriptor: toPath,
+                    }),
+                  )
+                : fs.copy(fromPath, toPath, opts),
+          });
+          const r11P22Phase1Tf = yield* buildIsolatedTaskFolders({ customFs: r11P22Phase1Fs });
+          const r11P22Phase1Exit = yield* Effect.exit(
+            r11P22Phase1Tf.removeWorktree({
+              cwd: realRepo,
+              path: realR11P22Primary,
+              force: false,
+              requireHeadReachableFromBranch: true,
+              projectCommands: "request-not-permitted",
+              inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+            }),
+          );
+          expect(r11P22Phase1Exit._tag).toBe("Failure");
+          expect(yield* fs.exists(realR11P22Primary)).toBe(true);
+          expect(yield* fs.exists(realR11P22CompB)).toBe(true);
+          expect(yield* runGit(realR11P22Primary, ["status", "--porcelain"])).toBe("");
+          expect(yield* runGit(realR11P22CompB, ["status", "--porcelain"])).toBe("");
+          expect(
+            (yield* taskFolderStore.findContaining(realR11P22Primary))?.repositories.map(
+              (repo) => repo.name,
+            ),
+          ).toEqual(["companionB"]);
+
+          // (b) Phase 2A full rollback (`Primary` locked after `companionB` pruned; all restore).
+          yield* seedR11P22Store;
+          let r11P22Phase2ACalls = 0;
+          let r11P22LockFile: string | null = null;
+          const r11P22Phase2AWorkflow = GitWorkflowService.GitWorkflowService.of({
+            ...gitWorkflow,
+            removeWorktree: (rmInput) =>
+              Effect.gen(function* () {
+                if (rmInput.preStaged !== undefined) {
+                  r11P22Phase2ACalls += 1;
+                  if (r11P22Phase2ACalls === 2) {
+                    r11P22LockFile = path.join(rmInput.preStaged.adminDir, "locked");
+                    yield* fs
+                      .writeFileString(r11P22LockFile, "r11-p22-phase2a-lock\n")
+                      .pipe(Effect.orDie);
+                  }
+                }
+                return yield* gitWorkflow.removeWorktree(rmInput);
+              }),
+          });
+          const r11P22Phase2ATf = yield* buildIsolatedTaskFolders({
+            customGitWorkflow: r11P22Phase2AWorkflow,
+          });
+          const r11P22Phase2AExit = yield* Effect.exit(
+            r11P22Phase2ATf.removeWorktree({
+              cwd: realRepo,
+              path: realR11P22Primary,
+              force: false,
+              requireHeadReachableFromBranch: true,
+              projectCommands: "request-not-permitted",
+              inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+            }),
+          );
+          expect(r11P22Phase2ACalls).toBe(2);
+          expect(r11P22LockFile).not.toBeNull();
+          expect(r11P22Phase2AExit._tag).toBe("Failure");
+          yield* fs.remove(r11P22LockFile!, { force: true });
+          expect(yield* fs.exists(realR11P22Primary)).toBe(true);
+          expect(yield* fs.exists(realR11P22CompB)).toBe(true);
+          expect(yield* runGit(realR11P22Primary, ["status", "--porcelain"])).toBe("");
+          expect(yield* runGit(realR11P22CompB, ["status", "--porcelain"])).toBe("");
+          expect(
+            (yield* taskFolderStore.findContaining(realR11P22Primary))?.repositories.map(
+              (repo) => repo.name,
+            ),
+          ).toEqual(["companionB"]);
+
+          // (c) Pre-staging early exit (`inspect` keeps `companionB`) reconciles absent `companionA`.
+          yield* seedR11P22Store;
+          const r11P22PreStageExit = yield* Effect.exit(
+            realTaskFolders.removeWorktree({
+              cwd: realRepo,
+              path: realR11P22Primary,
+              force: false,
+              requireHeadReachableFromBranch: true,
+              projectCommands: "request-not-permitted",
+              inspect: (checkout) =>
+                Effect.succeed({
+                  keep:
+                    path.resolve(checkout.worktreePath).toLowerCase() ===
+                    path.resolve(realR11P22CompB).toLowerCase()
+                      ? "simulated dirty companionB"
+                      : null,
+                  force: false,
+                  allowUntracked: false,
+                }),
+            }),
+          );
+          expect(r11P22PreStageExit._tag).toBe("Failure");
+          expect(
+            (yield* taskFolderStore.findContaining(realR11P22Primary))?.repositories.map(
+              (repo) => repo.name,
+            ),
+          ).toEqual(["companionB"]);
+
+          // R12-P2-2: Store ordered `[companionB (present, unreadable), companionA (absent)]` +
+          // `Primary` (unreadable probed BEFORE absent) -> never runs `inspect` or staging, and
+          // still reconciles store to `["companionB"]` (order-independent!).
+          yield* taskFolderStore.put({
+            root: realR11P22Primary,
+            projectId: PROJ_ID,
+            projectRoot: realRepo,
+            anchor: "/",
+            projectPath: realR11P22Primary,
+            projectIsWorktree: true,
+            repositories: [
+              {
+                repositoryPath: realCompanionBRepoDir,
+                worktreePath: realR11P22CompB,
+                name: "companionB",
+              },
+              {
+                repositoryPath: realCompanionRepoDir,
+                worktreePath: r11P22MissingCompA,
+                name: "companionA",
+              },
+            ],
+          });
+          const r12P22ProbedOrder: string[] = [];
+          let r12P22InspectCalls = 0;
+          let r12P22RenameCalls = 0;
+          const r12P22UnreadableBFs = FileSystem.makeNoop({
+            ...fs,
+            lstat: (targetPath) => {
+              const resolved = path.resolve(targetPath).toLowerCase();
+              if (resolved === path.resolve(realR11P22CompB).toLowerCase()) {
+                r12P22ProbedOrder.push("companionB");
+                return Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "lstat",
+                    pathOrDescriptor: targetPath,
+                  }),
+                );
+              }
+              if (resolved === path.resolve(r11P22MissingCompA).toLowerCase()) {
+                r12P22ProbedOrder.push("companionA");
+              }
+              return fs.lstat(targetPath);
+            },
+            rename: (fromPath, toPath) => {
+              r12P22RenameCalls += 1;
+              return fs.rename(fromPath, toPath);
+            },
+          });
+          const r12P22Tf = yield* buildIsolatedTaskFolders({ customFs: r12P22UnreadableBFs });
+          const r12P22Exit = yield* Effect.exit(
+            r12P22Tf.removeWorktree({
+              cwd: realRepo,
+              path: realR11P22Primary,
+              force: false,
+              requireHeadReachableFromBranch: true,
+              projectCommands: "request-not-permitted",
+              inspect: () => {
+                r12P22InspectCalls += 1;
+                return Effect.succeed({ keep: null, force: false, allowUntracked: false });
+              },
+            }),
+          );
+          expect(r12P22Exit._tag).toBe("Failure");
+          expect(r12P22ProbedOrder).toEqual(["companionB", "companionA"]);
+          expect(r12P22InspectCalls).toBe(0);
+          expect(r12P22RenameCalls).toBe(0);
+          expect(
+            (yield* taskFolderStore.findContaining(realR11P22Primary))?.repositories.map(
+              (repo) => repo.name,
+            ),
+          ).toEqual(["companionB"]);
+
+          yield* realTaskFolders.removeWorktree({
+            cwd: realRepo,
+            path: realR11P22Primary,
+            force: false,
+            requireHeadReachableFromBranch: true,
+            projectCommands: "request-not-permitted",
+            inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+          });
+          expect(yield* taskFolderStore.findContaining(realR11P22Primary)).toBeNull();
+
+          // R12-P2-1: `Primary`-only (`root === projectPath`) Phase 2B `admin-0` interrupt when
+          // `lstat(taskFolder.root)` returns `PermissionDenied` -> `rootGoneConfirmed` already set
+          // on Phase 2B deletion so `store.remove === 1`, `store.put === 0`, record deleted!
+          const r12P21PrimaryDir = path.join(root, "tf-r12-p21-primary");
+          yield* runGit(repoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r12-p21-primary",
+            r12P21PrimaryDir,
+            "main",
+          ]);
+          const realR12P21Primary = yield* fs.realPath(r12P21PrimaryDir);
+          yield* taskFolderStore.put({
+            root: realR12P21Primary,
+            projectId: PROJ_ID,
+            projectRoot: realRepo,
+            anchor: "/",
+            projectPath: realR12P21Primary,
+            projectIsWorktree: true,
+            repositories: [],
+          });
+          const enteredR12Admin0Remove = yield* Deferred.make<void>();
+          let r12DenyRootLstat = false;
+          let r12P21PutCalls = 0;
+          let r12P21RemoveCalls = 0;
+          const r12P21Store = TaskFolderStore.TaskFolderStore.of({
+            ...taskFolderStore,
+            put: (folder) =>
+              Effect.sync(() => {
+                r12P21PutCalls += 1;
+              }).pipe(Effect.andThen(taskFolderStore.put(folder))),
+            remove: (targetRoot) =>
+              Effect.sync(() => {
+                r12P21RemoveCalls += 1;
+              }).pipe(Effect.andThen(taskFolderStore.remove(targetRoot))),
+          });
+          const r12P21Fs = FileSystem.makeNoop({
+            ...fs,
+            lstat: (targetPath) =>
+              r12DenyRootLstat &&
+              path.resolve(targetPath).toLowerCase() ===
+                path.resolve(realR12P21Primary).toLowerCase()
+                ? Effect.fail(
+                    PlatformError.systemError({
+                      _tag: "PermissionDenied",
+                      module: "FileSystem",
+                      method: "lstat",
+                      pathOrDescriptor: targetPath,
+                    }),
+                  )
+                : fs.lstat(targetPath),
+            remove: (targetPath, opts) => {
+              if (targetPath.endsWith(`${path.sep}admin-0`) || targetPath.endsWith("/admin-0")) {
+                r12DenyRootLstat = true;
+                return Deferred.succeed(enteredR12Admin0Remove, undefined).pipe(
+                  Effect.andThen(Effect.never),
+                );
+              }
+              return fs.remove(targetPath, opts);
+            },
+          });
+          const r12P21Tf = yield* buildIsolatedTaskFolders({
+            customFs: r12P21Fs,
+            customTaskFolderStore: r12P21Store,
+          });
+          const r12P21Fiber = yield* Effect.forkChild(
+            r12P21Tf.removeWorktree({
+              cwd: realRepo,
+              path: realR12P21Primary,
+              force: false,
+              requireHeadReachableFromBranch: true,
+              projectCommands: "request-not-permitted",
+              inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+            }),
+          );
+          yield* Deferred.await(enteredR12Admin0Remove);
+          yield* Fiber.interrupt(r12P21Fiber);
+          expect(r12P21RemoveCalls).toBe(1);
+          expect(r12P21PutCalls).toBe(0);
+          expect(yield* taskFolderStore.findContaining(realR12P21Primary)).toBeNull();
+          for (const entry of yield* fs.readDirectory(path.dirname(realR12P21Primary))) {
+            if (entry.startsWith(".t3-stage-rm-")) {
+              yield* fs.remove(path.join(path.dirname(realR12P21Primary), entry), {
+                recursive: true,
+                force: true,
+              });
+            }
+          }
+
+          // R9-P1-2 (1): Alias/junction `originalWorktreePath` repointed to another directory
+          // before rollback -> `rollbackWorktreePath` validates `originalWorktreePath` itself and
+          // keeps `thread.worktreePath === null`!
+          const r9AliasTargetADir = path.join(root, "wt-r9-alias-a");
+          const r9AliasTargetBDir = path.join(root, "wt-r9-alias-b");
+          const r9AliasLinkPath = path.join(root, "wt-r9-alias-link");
+          yield* runGit(repoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r9-alias-a",
+            r9AliasTargetADir,
+            "main",
+          ]);
+          yield* runGit(repoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r9-alias-b",
+            r9AliasTargetBDir,
+            "main",
+          ]);
+          const realR9AliasA = yield* fs.realPath(r9AliasTargetADir);
+          const realR9AliasB = yield* fs.realPath(r9AliasTargetBDir);
+          const aliasLinkType = (yield* HostProcess.isWindows) ? "junction" : "dir";
+          NodeFS.symlinkSync(realR9AliasA, r9AliasLinkPath, aliasLinkType);
+          const r9AliasThreadId = ThreadId.make("thread:r9-p1-2-alias");
+          yield* projectionStore.apply({
+            id: EventId.make("evt:thread:r9-alias"),
+            type: "thread.created",
+            threadId: r9AliasThreadId,
+            providerInstanceId: PROVIDER_ID,
+            occurredAt: NOW,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: r9AliasThreadId,
+              projectId: PROJ_ID,
+              title: "R9-P1-2 repointed alias thread",
+              providerInstanceId: PROVIDER_ID,
+              modelSelection: MODEL,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: "feat/r9-alias-a",
+              worktreePath: r9AliasLinkPath,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: r9AliasThreadId,
+              },
+              forkedFrom: null,
+              createdAt: NOW,
+              updatedAt: NOW,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          const repointAliasTaskFolders = TaskFolders.TaskFolders.of({
+            ...realTaskFolders,
+            removeWorktree: () =>
+              Effect.sync(() => {
+                NodeFS.unlinkSync(r9AliasLinkPath);
+                NodeFS.symlinkSync(realR9AliasB, r9AliasLinkPath, aliasLinkType);
+              }).pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new GitCommandError({
+                      operation: "test.r9.repointAlias",
+                      command: "git worktree remove",
+                      cwd: repoDir,
+                      detail: "simulated removal failure after alias repoint",
+                    }),
+                  ),
+                ),
+              ),
+          });
+          const repointAliasExit = yield* Effect.exit(
+            cleanupImplementationWorktree({
+              cwd: repoDir,
+              path: r9AliasLinkPath,
+              detachIdleThreadId: r9AliasThreadId,
+              projectCommands: "request-not-permitted",
+              isKnownWorkspace: knownWorkspaces.contains,
+            }).pipe(Effect.provideService(TaskFolders.TaskFolders, repointAliasTaskFolders)),
+          );
+          expect(repointAliasExit._tag).toBe("Failure");
+          expect(
+            (yield* threadManagement.getThreadShell(r9AliasThreadId))?.worktreePath,
+          ).toBeNull();
+          NodeFS.unlinkSync(r9AliasLinkPath);
+          yield* runGit(repoDir, ["worktree", "remove", "--force", realR9AliasA]);
+          yield* runGit(repoDir, ["worktree", "remove", "--force", realR9AliasB]);
+
+          // R9-P1-2 (2): `liveRepoIdentity === null` (original repo unreadable during rollback)
+          // MUST fail closed and keep `thread.worktreePath === null` (never skip commonGitDir)!
+          const r9NullRepoWtDir = path.join(root, "wt-r9-null-repo");
+          yield* runGit(repoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r9-null-repo",
+            r9NullRepoWtDir,
+            "main",
+          ]);
+          const realR9NullRepoWt = yield* fs.realPath(r9NullRepoWtDir);
+          const r9NullRepoThreadId = ThreadId.make("thread:r9-p1-2-null-repo");
+          yield* projectionStore.apply({
+            id: EventId.make("evt:thread:r9-null-repo"),
+            type: "thread.created",
+            threadId: r9NullRepoThreadId,
+            providerInstanceId: PROVIDER_ID,
+            occurredAt: NOW,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: r9NullRepoThreadId,
+              projectId: PROJ_ID,
+              title: "R9-P1-2 null repo identity thread",
+              providerInstanceId: PROVIDER_ID,
+              modelSelection: MODEL,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: "feat/r9-null-repo",
+              worktreePath: realR9NullRepoWt,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: r9NullRepoThreadId,
+              },
+              forkedFrom: null,
+              createdAt: NOW,
+              updatedAt: NOW,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          let failRepoIdentityDuringRollback = false;
+          const nullRepoOnRollbackDriver = GitVcsDriver.GitVcsDriver.of({
+            ...gitDriverForRace,
+            execute: (execInput) =>
+              failRepoIdentityDuringRollback &&
+              path.resolve(execInput.cwd).toLowerCase() === path.resolve(realRepo).toLowerCase()
+                ? Effect.fail(
+                    new GitCommandError({
+                      operation: execInput.operation,
+                      command: "git rev-parse",
+                      cwd: execInput.cwd,
+                      detail: "simulated unreadable repo during rollback",
+                    }),
+                  )
+                : gitDriverForRace.execute(execInput),
+          });
+          const failForNullRepoTaskFolders = TaskFolders.TaskFolders.of({
+            ...realTaskFolders,
+            removeWorktree: () =>
+              Effect.sync(() => {
+                failRepoIdentityDuringRollback = true;
+              }).pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new GitCommandError({
+                      operation: "test.r9.nullRepoRollback",
+                      command: "git worktree remove",
+                      cwd: repoDir,
+                      detail: "simulated removal failure with unreadable repo",
+                    }),
+                  ),
+                ),
+              ),
+          });
+          const nullRepoRollbackExit = yield* Effect.exit(
+            cleanupImplementationWorktree({
+              cwd: repoDir,
+              path: realR9NullRepoWt,
+              detachIdleThreadId: r9NullRepoThreadId,
+              projectCommands: "request-not-permitted",
+              isKnownWorkspace: knownWorkspaces.contains,
+            }).pipe(
+              Effect.provideService(TaskFolders.TaskFolders, failForNullRepoTaskFolders),
+              Effect.provideService(GitVcsDriver.GitVcsDriver, nullRepoOnRollbackDriver),
+            ),
+          );
+          expect(nullRepoRollbackExit._tag).toBe("Failure");
+          expect(
+            (yield* threadManagement.getThreadShell(r9NullRepoThreadId))?.worktreePath,
+          ).toBeNull();
+          yield* runGit(repoDir, ["worktree", "remove", "--force", realR9NullRepoWt]);
+
+          // Cleanly remove the remaining 2 checkouts (`compB` + `Primary`) + store record!
+          yield* realTaskFolders.removeWorktree({
+            cwd: realRepo,
+            path: realTf3Primary,
+            force: false,
+            requireHeadReachableFromBranch: true,
+            projectCommands: "request-not-permitted",
+            inspect: () => Effect.succeed({ keep: null, force: false, allowUntracked: false }),
+          });
+          expect(yield* fs.exists(realTf3Primary)).toBe(false);
+          expect(yield* fs.exists(realTf3CompA)).toBe(false);
+          expect(yield* fs.exists(realTf3CompB)).toBe(false);
+          expect(yield* taskFolderStore.findContaining(realTf3Primary)).toBeNull();
+          const parentEntriesAfterFinalRm = yield* fs.readDirectory(path.dirname(realTf3Primary));
+          expect(parentEntriesAfterFinalRm.some((entry) => entry.startsWith(".t3-stage-rm-"))).toBe(
+            false,
+          );
+
+          // 21. R5-P1-5: Stale-steps Continue & Review race after cleanup on legacy
+          // (workspace: undefined, branch: null) link + manual Continue `expectedWorktreePath`!
+          const { runId: r5RaceDiscRunId } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_ID,
+              baseRef: baseSha,
+              question: "R5-P1-5 stale steps & expectedWorktreePath race",
+              mode: "chat",
+              participants: [
+                { name: "Codex", instanceId: PROVIDER_ID, model: "gpt-5.4" },
+                { name: "Claude", instanceId: PROVIDER_ID, model: "claude-sonnet" },
+              ],
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+            },
+            { idempotencyKey: "r5-p15-stale-steps-disc" },
+          );
+          for (const item of [yield* Queue.take(starts), yield* Queue.take(starts)]) {
+            yield* Deferred.succeed(turns.get(item.key)!, {
+              ending: "completed",
+              detail: "completed",
+              reply: "Ready.",
+            });
+          }
+          yield* workflows.waitFor(r5RaceDiscRunId, (row) => row.detail === "message-1");
+
+          const r5StaleWtDir = path.join(root, "wt-r5-stale-steps");
+          yield* runGit(repoDir, ["worktree", "add", "--detach", r5StaleWtDir, "main"]);
+          const realR5StaleWtDir = yield* fs.realPath(r5StaleWtDir);
+          const r5StaleThreadId = ThreadId.make("thread:r5-p15-stale");
+          yield* projectionStore.apply({
+            id: EventId.make("evt:thread:r5-stale"),
+            type: "thread.created",
+            threadId: r5StaleThreadId,
+            providerInstanceId: PROVIDER_ID,
+            occurredAt: NOW,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: r5StaleThreadId,
+              projectId: PROJ_ID,
+              title: "Stale steps race thread",
+              providerInstanceId: PROVIDER_ID,
+              modelSelection: MODEL,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: realR5StaleWtDir,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: r5StaleThreadId,
+              },
+              forkedFrom: null,
+              createdAt: NOW,
+              updatedAt: NOW,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          // Seed multi-round links (R5-P2-4: turn 0 legacy label-0, turn 1 worktree label-1) +
+          // capture STALE steps for a second legacy-only thread BEFORE cleanup!
+          yield* wfStore.recordDiscussionChange(r5RaceDiscRunId, discussionImplStep(0), {
+            threadId: r5StaleThreadId,
+            turn: 0,
+            label: "legacy-round-0",
+            linkedAt: NOW_ISO,
+          });
+          const staleStepsBeforeCleanup = yield* wfStore.steps(r5RaceDiscRunId);
+          yield* cleanupImplementationWorktree({
+            cwd: repoDir,
+            path: realR5StaleWtDir,
+            detachIdleThreadId: r5StaleThreadId,
+            projectCommands: "request-not-permitted",
+            isKnownWorkspace: knownWorkspaces.contains,
+          });
+          // Pass STALE steps (where workspace is still undefined!) into BOTH Continue and Review:
+          const staleContinueExit = yield* Effect.exit(
+            launchDiscussionImplementation({
+              input: {
+                idempotencyKey: "r5-stale-continue",
+                runId: r5RaceDiscRunId,
+                turn: 0,
+                titleSeed: "Stale continue",
+                text: "Continue using stale steps",
+                modelSelection: MODEL,
+                runtimeMode: "full-access",
+                workspace: "root",
+                continueThreadId: r5StaleThreadId,
+              },
+              discussion: {
+                project: PROJ_ID,
+                baseRef: baseSha,
+                question: "R5-P1-5 stale steps & expectedWorktreePath race",
+                mode: "chat",
+                participants: [
+                  { name: "Codex", instanceId: PROVIDER_ID, model: "gpt-5.4" },
+                  { name: "Claude", instanceId: PROVIDER_ID, model: "claude-sonnet" },
+                ],
+                chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+              },
+              steps: staleStepsBeforeCleanup,
+              discussionTitle: "R5-P1-5 stale steps & expectedWorktreePath race",
+              linkImplementation: () => Effect.void,
+            }).pipe(Effect.provide(continueManualLayer)),
+          );
+          expect(staleContinueExit._tag).toBe("Failure");
+
+          const staleReviewExit = yield* Effect.exit(
+            prepareDiscussionReview({
+              runId: r5RaceDiscRunId,
+              turn: 1,
+              discussionProject: PROJ_ID,
+              baseRef: baseSha,
+              previousReviewOid: null,
+              reviewTarget: { threadId: r5StaleThreadId },
+              recipients: [],
+              linkedWorkspace: undefined,
+            }).pipe(Effect.provide(mockProjects)),
+          );
+          expect(staleReviewExit._tag).toBe("Failure");
+
+          // Manual Continue `expectedWorktreePath` enforcement under Orchestrator lock:
+          const staleSendExit = yield* Effect.exit(
+            threadManagement.sendToThread({
+              projectId: PROJ_ID,
+              commandId: CommandId.make("cmd:r5-stale-send-wt"),
+              threadId: r5StaleThreadId,
+              messageId: MessageId.make("msg:r5-stale-send-wt"),
+              text: "Should be rejected by expectedWorktreePath",
+              attachments: [],
+              mode: "queue",
+              expectedWorktreePath: realR5StaleWtDir,
+              createdBy: "user",
+              creationSource: "web",
+            }),
+          );
+          expect(staleSendExit._tag).toBe("Failure");
+
+          // R6-P1-3: Legacy `(workspace: undefined, branch: null)` link -> cleanup + `unlink`
+          // concurrent race -> stale-steps Review AND stale-steps manual Continue MUST BOTH fail
+          // closed (never touching `/project-root` or dispatching with `expectedWorktreePath: null`)!
+          const r6UnlinkWtDir = path.join(root, "wt-r6-unlink-race");
+          yield* runGit(repoDir, ["worktree", "add", "--detach", r6UnlinkWtDir, "main"]);
+          const realR6UnlinkWtDir = yield* fs.realPath(r6UnlinkWtDir);
+          const r6UnlinkThreadId = ThreadId.make("thread:r6-p1-3-unlink");
+          yield* projectionStore.apply({
+            id: EventId.make("evt:thread:r6-unlink"),
+            type: "thread.created",
+            threadId: r6UnlinkThreadId,
+            providerInstanceId: PROVIDER_ID,
+            occurredAt: NOW,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: r6UnlinkThreadId,
+              projectId: PROJ_ID,
+              title: "R6-P1-3 legacy unlink race thread",
+              providerInstanceId: PROVIDER_ID,
+              modelSelection: MODEL,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: realR6UnlinkWtDir,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: r6UnlinkThreadId,
+              },
+              forkedFrom: null,
+              createdAt: NOW,
+              updatedAt: NOW,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          yield* wfStore.recordDiscussionChange(r5RaceDiscRunId, discussionImplStep(2), {
+            threadId: r6UnlinkThreadId,
+            turn: 0,
+            label: "legacy-unlink-target",
+            linkedAt: NOW_ISO,
+          });
+          const staleStepsBeforeUnlink = yield* wfStore.steps(r5RaceDiscRunId);
+          // Cleanup detaches worktree (stamping impl-3), then user unlinks the thread concurrently!
+          yield* cleanupImplementationWorktree({
+            cwd: repoDir,
+            path: realR6UnlinkWtDir,
+            detachIdleThreadId: r6UnlinkThreadId,
+            projectCommands: "request-not-permitted",
+            isKnownWorkspace: knownWorkspaces.contains,
+          });
+          yield* wfStore.recordDiscussionChange(r5RaceDiscRunId, discussionImplStep(4), {
+            _tag: "unlink",
+            threadId: r6UnlinkThreadId,
+            unlinkedAt: NOW_ISO,
+          });
+          const staleUnlinkContinueErr = yield* launchDiscussionImplementation({
+            input: {
+              idempotencyKey: "r6-stale-unlink-continue",
+              runId: r5RaceDiscRunId,
+              turn: 0,
+              titleSeed: "Stale unlink continue",
+              text: "Must NOT dispatch into project root after unlink",
+              modelSelection: MODEL,
+              runtimeMode: "full-access",
+              workspace: "root",
+              continueThreadId: r6UnlinkThreadId,
+            },
+            discussion: {
+              project: PROJ_ID,
+              baseRef: baseSha,
+              question: "R6-P1-3 cleanup + unlink race",
+              mode: "chat",
+              participants: [
+                { name: "Codex", instanceId: PROVIDER_ID, model: "gpt-5.4" },
+                { name: "Claude", instanceId: PROVIDER_ID, model: "claude-sonnet" },
+              ],
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+            },
+            steps: staleStepsBeforeUnlink,
+            continueWasLinked: true,
+            discussionTitle: "R6-P1-3 cleanup + unlink race",
+            linkImplementation: () => Effect.void,
+          }).pipe(Effect.provide(continueManualLayer), Effect.flip);
+          expect(staleUnlinkContinueErr.reason).toBe(
+            "This implementation thread is no longer linked to the discussion.",
+          );
+          const afterUnlinkContinueRecords = yield* threadManagement.getThreadRecords(
+            r6UnlinkThreadId,
+            ["runs", "messages"],
+          );
+          expect(afterUnlinkContinueRecords.runs.length).toBe(0);
+          expect(afterUnlinkContinueRecords.messages.length).toBe(0);
+
+          const staleUnlinkReviewErr = yield* prepareDiscussionReview({
+            runId: r5RaceDiscRunId,
+            turn: 1,
+            discussionProject: PROJ_ID,
+            baseRef: baseSha,
+            previousReviewOid: null,
+            reviewTarget: { threadId: r6UnlinkThreadId },
+            recipients: [],
+            linkedWorkspace: undefined,
+            wasLinked: true,
+          }).pipe(Effect.provide(mockProjects), Effect.flip);
+          expect(staleUnlinkReviewErr.reason).toBe(
+            "This implementation thread is no longer linked to the discussion.",
+          );
+
+          // R7-P2-3: Unlink rejection on a STILL-LIVE (non-cleaned-up) worktree thread so cleanup
+          // cannot mask the unlink branch!
+          const r7LiveUnlinkWtDir = path.join(root, "wt-r7-live-unlink");
+          yield* runGit(repoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r7-live-unlink",
+            r7LiveUnlinkWtDir,
+            "main",
+          ]);
+          const realR7LiveUnlinkWtDir = yield* fs.realPath(r7LiveUnlinkWtDir);
+          const r7LiveUnlinkThreadId = ThreadId.make("thread:r7-live-unlink");
+          yield* projectionStore.apply({
+            id: EventId.make("evt:thread:r7-live-unlink"),
+            type: "thread.created",
+            threadId: r7LiveUnlinkThreadId,
+            providerInstanceId: PROVIDER_ID,
+            occurredAt: NOW,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: r7LiveUnlinkThreadId,
+              projectId: PROJ_ID,
+              title: "R7-P2-3 live unlink thread",
+              providerInstanceId: PROVIDER_ID,
+              modelSelection: MODEL,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: "feat/r7-live-unlink",
+              worktreePath: realR7LiveUnlinkWtDir,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: r7LiveUnlinkThreadId,
+              },
+              forkedFrom: null,
+              createdAt: NOW,
+              updatedAt: NOW,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          yield* wfStore.recordDiscussionChange(r5RaceDiscRunId, discussionImplStep(10), {
+            threadId: r7LiveUnlinkThreadId,
+            turn: 0,
+            label: "live-unlink-target",
+            workspace: "worktree",
+            linkedAt: NOW_ISO,
+          });
+          const staleStepsLiveBeforeUnlink = yield* wfStore.steps(r5RaceDiscRunId);
+          yield* wfStore.recordDiscussionChange(r5RaceDiscRunId, discussionImplStep(11), {
+            _tag: "unlink",
+            threadId: r7LiveUnlinkThreadId,
+            unlinkedAt: NOW_ISO,
+          });
+          const liveUnlinkReviewErr = yield* prepareDiscussionReview({
+            runId: r5RaceDiscRunId,
+            turn: 1,
+            discussionProject: PROJ_ID,
+            baseRef: baseSha,
+            previousReviewOid: null,
+            reviewTarget: { threadId: r7LiveUnlinkThreadId },
+            recipients: [],
+            linkedWorkspace: "worktree",
+            wasLinked: true,
+          }).pipe(Effect.provide(mockProjects), Effect.flip);
+          expect(liveUnlinkReviewErr.reason).toBe(
+            "This implementation thread is no longer linked to the discussion.",
+          );
+          const liveUnlinkContinueErr = yield* launchDiscussionImplementation({
+            input: {
+              idempotencyKey: "r7-live-unlink-continue",
+              runId: r5RaceDiscRunId,
+              turn: 0,
+              titleSeed: "Live unlink continue",
+              text: "Must reject even while worktree is live",
+              modelSelection: MODEL,
+              runtimeMode: "full-access",
+              workspace: "worktree",
+              continueThreadId: r7LiveUnlinkThreadId,
+            },
+            discussion: {
+              project: PROJ_ID,
+              baseRef: baseSha,
+              question: "R7-P2-3 live unlink check",
+              mode: "chat",
+              participants: [
+                { name: "Codex", instanceId: PROVIDER_ID, model: "gpt-5.4" },
+                { name: "Claude", instanceId: PROVIDER_ID, model: "claude-sonnet" },
+              ],
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+            },
+            steps: staleStepsLiveBeforeUnlink,
+            continueWasLinked: true,
+            discussionTitle: "R7-P2-3 live unlink check",
+            linkImplementation: () => Effect.void,
+          }).pipe(Effect.provide(continueManualLayer), Effect.flip);
+          expect(liveUnlinkContinueErr.reason).toBe(
+            "This implementation thread is no longer linked to the discussion.",
+          );
+
+          // R7-P1-4: Manual Review queued while linked, then cleanup + production `_tag: "unlink"`
+          // happen before Turn 1 executes -> `discussion.ts` clears `speakers = []` (0 starts) and
+          // records an honest `stopReason` in `discussionDeliveryStep(1)`.
+          const { runId: r7ManualRevRunId } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_ID,
+              baseRef: baseSha,
+              question: "R7-P1-4 manual review fails closed on unlink",
+              mode: "chat",
+              participants: [
+                { name: "Codex", instanceId: PROVIDER_ID, model: "gpt-5.4" },
+                { name: "Claude", instanceId: PROVIDER_ID, model: "claude-sonnet" },
+              ],
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+            },
+            { idempotencyKey: "r7-p14-manual-review-fail-closed" },
+          );
+          const r7Turn0Starts = [yield* Queue.take(starts), yield* Queue.take(starts)];
+          yield* workflows.updateDiscussion({
+            runId: r7ManualRevRunId,
+            turn: 0,
+            action: {
+              _tag: "linkImplementation",
+              threadId: r7LiveUnlinkThreadId,
+              turn: 0,
+              label: "r7-manual-review-target",
+              workspace: "worktree",
+            },
+          });
+          yield* workflows.updateDiscussion({
+            runId: r7ManualRevRunId,
+            turn: 1,
+            action: {
+              _tag: "send",
+              id: "r7-queued-manual-review",
+              message: {
+                visibility: "public",
+                recipients: [0, 1],
+                automatic: false,
+                quotes: [],
+                question: "Review the linked worktree",
+                models: [{ model: "gpt-5.4" }, { model: "claude-sonnet" }],
+                reviewTarget: { threadId: r7LiveUnlinkThreadId },
+              },
+            },
+          });
+          yield* cleanupImplementationWorktree({
+            cwd: repoDir,
+            path: realR7LiveUnlinkWtDir,
+            detachIdleThreadId: r7LiveUnlinkThreadId,
+            projectCommands: "request-not-permitted",
+            isKnownWorkspace: knownWorkspaces.contains,
+          });
+          yield* workflows.updateDiscussion({
+            runId: r7ManualRevRunId,
+            turn: 0,
+            action: { _tag: "unlinkImplementation", threadId: r7LiveUnlinkThreadId },
+          });
+          for (const item of r7Turn0Starts) {
+            yield* Deferred.succeed(turns.get(item.key)!, {
+              ending: "completed",
+              detail: "completed",
+              reply: "Turn 0 complete.",
+            });
+          }
+          yield* workflows.waitFor(
+            r7ManualRevRunId,
+            (row) => row.status === "waiting" && row.detail === "message-2",
+          );
+          expect(yield* Queue.size(starts)).toBe(0);
+          const r7ManualRevDetail = yield* workflows.get(r7ManualRevRunId);
+          const r7Delivery1 = r7ManualRevDetail.steps.find(
+            (step) => step.name === discussionDeliveryStep(1),
+          );
+          expect(r7Delivery1?.result).toMatchObject({
+            turn: 1,
+            members: {},
+            stopReason:
+              "Implementation review snapshot was unavailable; no replies were requested.",
+          });
+          yield* workflows.cancel(r7ManualRevRunId);
+
+          // R8-P1-2: Production queued manual Review after UNLINK-ONLY (worktree STILL EXISTS on
+          // disk, NO `wasLinked: true` passed manually!) -> MUST clear `speakers = []` (0 starts)
+          // and record `delivery-1`; meanwhile a never-linked project thread remains allowed!
+          const r8UnlinkOnlyWtDir = path.join(root, "wt-r8-unlink-only");
+          yield* runGit(repoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r8-unlink-only",
+            r8UnlinkOnlyWtDir,
+            "main",
+          ]);
+          const realR8UnlinkOnlyWtDir = yield* fs.realPath(r8UnlinkOnlyWtDir);
+          const r8UnlinkOnlyThreadId = ThreadId.make("thread:r8-p1-2-unlink-only");
+          yield* projectionStore.apply({
+            id: EventId.make("evt:thread:r8-unlink-only"),
+            type: "thread.created",
+            threadId: r8UnlinkOnlyThreadId,
+            providerInstanceId: PROVIDER_ID,
+            occurredAt: NOW,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: r8UnlinkOnlyThreadId,
+              projectId: PROJ_ID,
+              title: "R8-P1-2 unlink-only live worktree thread",
+              providerInstanceId: PROVIDER_ID,
+              modelSelection: MODEL,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: "feat/r8-unlink-only",
+              worktreePath: realR8UnlinkOnlyWtDir,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: r8UnlinkOnlyThreadId,
+              },
+              forkedFrom: null,
+              createdAt: NOW,
+              updatedAt: NOW,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          const { runId: r8UnlinkOnlyRunId } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_ID,
+              baseRef: baseSha,
+              question: "R8-P1-2 queued manual review unlink-only while worktree lives",
+              mode: "chat",
+              participants: [
+                { name: "Codex", instanceId: PROVIDER_ID, model: "gpt-5.4" },
+                { name: "Claude", instanceId: PROVIDER_ID, model: "claude-sonnet" },
+              ],
+              chat: { visibility: "public", recipients: [0, 1], automatic: false, quotes: [] },
+            },
+            { idempotencyKey: "r8-p12-unlink-only-live-wt" },
+          );
+          const r8Turn0Starts = [yield* Queue.take(starts), yield* Queue.take(starts)];
+          yield* workflows.updateDiscussion({
+            runId: r8UnlinkOnlyRunId,
+            turn: 0,
+            action: {
+              _tag: "linkImplementation",
+              threadId: r8UnlinkOnlyThreadId,
+              turn: 0,
+              label: "r8-unlink-only-target",
+              workspace: "worktree",
+            },
+          });
+          yield* workflows.updateDiscussion({
+            runId: r8UnlinkOnlyRunId,
+            turn: 1,
+            action: {
+              _tag: "send",
+              id: "r8-queued-unlink-only-review",
+              message: {
+                visibility: "public",
+                recipients: [0, 1],
+                automatic: false,
+                quotes: [],
+                question: "Review unlink-only worktree",
+                models: [{ model: "gpt-5.4" }, { model: "claude-sonnet" }],
+                reviewTarget: { threadId: r8UnlinkOnlyThreadId },
+              },
+            },
+          });
+          // Unlink ONLY (do NOT clean up worktree — `worktreePath` stays non-null on disk!).
+          yield* workflows.updateDiscussion({
+            runId: r8UnlinkOnlyRunId,
+            turn: 0,
+            action: { _tag: "unlinkImplementation", threadId: r8UnlinkOnlyThreadId },
+          });
+          for (const item of r8Turn0Starts) {
+            yield* Deferred.succeed(turns.get(item.key)!, {
+              ending: "completed",
+              detail: "completed",
+              reply: "Turn 0 done.",
+            });
+          }
+          yield* workflows.waitFor(
+            r8UnlinkOnlyRunId,
+            (row) => row.status === "waiting" && row.detail === "message-2",
+          );
+          expect(yield* Queue.size(starts)).toBe(0);
+          const r8Detail = yield* workflows.get(r8UnlinkOnlyRunId);
+          const r8Delivery1 = r8Detail.steps.find(
+            (step) => step.name === discussionDeliveryStep(1),
+          );
+          expect(r8Delivery1?.result).toMatchObject({
+            turn: 1,
+            members: {},
+            stopReason:
+              "Implementation review snapshot was unavailable; no replies were requested.",
+          });
+
+          // Never-linked project thread in `r8UnlinkOnlyRunId` remains allowed!
+          const r8NeverLinkedWtDir = path.join(root, "wt-r8-never-linked");
+          yield* runGit(repoDir, [
+            "worktree",
+            "add",
+            "-b",
+            "feat/r8-never-linked",
+            r8NeverLinkedWtDir,
+            "main",
+          ]);
+          const realR8NeverLinkedWtDir = yield* fs.realPath(r8NeverLinkedWtDir);
+          const r8NeverLinkedThreadId = ThreadId.make("thread:r8-never-linked");
+          yield* projectionStore.apply({
+            id: EventId.make("evt:thread:r8-never-linked"),
+            type: "thread.created",
+            threadId: r8NeverLinkedThreadId,
+            providerInstanceId: PROVIDER_ID,
+            occurredAt: NOW,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: r8NeverLinkedThreadId,
+              projectId: PROJ_ID,
+              title: "R8 never-linked thread",
+              providerInstanceId: PROVIDER_ID,
+              modelSelection: MODEL,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: "feat/r8-never-linked",
+              worktreePath: realR8NeverLinkedWtDir,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: r8NeverLinkedThreadId,
+              },
+              forkedFrom: null,
+              createdAt: NOW,
+              updatedAt: NOW,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+          const neverLinkedPrepared = yield* prepareDiscussionReview({
+            runId: r8UnlinkOnlyRunId,
+            turn: 2,
+            discussionProject: PROJ_ID,
+            baseRef: baseSha,
+            previousReviewOid: null,
+            reviewTarget: { threadId: r8NeverLinkedThreadId },
+            recipients: [],
+          }).pipe(Effect.provide(mockProjects));
+          expect(neverLinkedPrepared.snapshot.targetOid).toBe(baseSha);
+          yield* workflows.cancel(r8UnlinkOnlyRunId);
+
+          // Store read error (`readFreshImplSteps` failing -> `{ _tag: "unverified" }`) MUST fail
+          // closed on BOTH Review and Continue (never swallow into `[]`)!
+          const unverifiedReviewExit = yield* Effect.exit(
+            prepareDiscussionReview({
+              runId: r5RaceDiscRunId,
+              turn: 1,
+              discussionProject: PROJ_ID,
+              baseRef: baseSha,
+              previousReviewOid: null,
+              reviewTarget: { threadId: r6UnlinkThreadId },
+              recipients: [],
+              linkedWorkspace: undefined,
+              wasLinked: true,
+              readFreshImplSteps: () =>
+                Effect.fail(new DiscussionImplementationError({ reason: "simulated store error" })),
+            }).pipe(Effect.provide(mockProjects)),
+          );
+          expect(unverifiedReviewExit._tag).toBe("Failure");
+
+          // R5-P2-4: Multi-round backfill (turn 0: undefined/label-0, turn 1: worktree/label-1)
+          // stamps turn 0 while preserving order [0, 1] and keeping latest label = "label-1"!
+          const r5OrderThreadId = ThreadId.make("thread:r5-p2-4-order");
+          yield* wfStore.recordDiscussionChange(r5RaceDiscRunId, discussionImplStep(5), {
+            threadId: r5OrderThreadId,
+            turn: 0,
+            label: "label-0",
+            linkedAt: NOW_ISO,
+          });
+          yield* wfStore.recordDiscussionChange(r5RaceDiscRunId, discussionImplStep(6), {
+            threadId: r5OrderThreadId,
+            turn: 1,
+            label: "label-1",
+            workspace: "worktree",
+            linkedAt: NOW_ISO,
+          });
+          yield* workflows.markImplementationWorktreeCleanedUp(r5OrderThreadId);
+          const r5OrderSteps = (yield* workflows.get(r5RaceDiscRunId)).steps.map((step) => ({
+            name: step.name,
+            status: step.status,
+            result: step.result,
+          }));
+          const r5OrderLinks = resolveDiscussionImplementations(r5OrderSteps).filter(
+            (link) => link.threadId === r5OrderThreadId,
+          );
+          expect(
+            r5OrderLinks.map((link) => ({
+              turn: link.turn,
+              label: link.label,
+              workspace: link.workspace,
+            })),
+          ).toEqual([
+            { turn: 0, label: "label-0", workspace: "worktree" },
+            { turn: 1, label: "label-1", workspace: "worktree" },
+          ]);
+          const r5OrderLatest = resolveDiscussionImplementationThreads(r5OrderSteps).find(
+            (link) => link.threadId === r5OrderThreadId,
+          );
+          expect(r5OrderLatest?.turn).toBe(1);
+          expect(r5OrderLatest?.label).toBe("label-1");
+          yield* workflows.cancel(r5RaceDiscRunId);
+
+          // 22. R5-P1-6: Live review ABA branch switch (`feature@A -> release@B -> feature@A`) on
+          // BOTH clean and dirty paths refused; `isGitRepository` error on bound worktree fails closed!
+          const r5AbaWtDir = path.join(root, "wt-r5-aba");
+          yield* runGit(repoDir, ["worktree", "add", "-b", "feature/r5-aba", r5AbaWtDir, "main"]);
+          const realR5AbaWtDir = yield* fs.realPath(r5AbaWtDir);
+          yield* fs.writeFileString(path.join(realR5AbaWtDir, "aba-feat.txt"), "featA\n");
+          yield* runGit(realR5AbaWtDir, ["add", "."]);
+          yield* runGit(realR5AbaWtDir, ["commit", "-m", "feature A"]);
+          const featureAOid = yield* runGit(realR5AbaWtDir, ["rev-parse", "HEAD"]);
+          yield* runGit(repoDir, ["branch", "release-r5-aba", baseSha]);
+          const releaseBOid = yield* runGit(repoDir, ["rev-parse", "refs/heads/release-r5-aba"]);
+          expect(featureAOid).not.toBe(releaseBOid);
+
+          const r5AbaThreadId = ThreadId.make("thread:r5-p1-6-aba");
+          yield* projectionStore.apply({
+            id: EventId.make("evt:thread:r5-aba"),
+            type: "thread.created",
+            threadId: r5AbaThreadId,
+            providerInstanceId: PROVIDER_ID,
+            occurredAt: NOW,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: r5AbaThreadId,
+              projectId: PROJ_ID,
+              title: "ABA branch switch thread",
+              providerInstanceId: PROVIDER_ID,
+              modelSelection: MODEL,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: "feature/r5-aba",
+              worktreePath: realR5AbaWtDir,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: r5AbaThreadId,
+              },
+              forkedFrom: null,
+              createdAt: NOW,
+              updatedAt: NOW,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+
+          // Case 22a: Clean-path ABA — `resolveCleanHeadWithBranch` observes `release-r5-aba@B`
+          // even though HEAD is `feature/r5-aba@A` before & after!
+          const cleanAbaCheckpoints = CheckpointStore.CheckpointStore.of({
+            isGitRepository: () => Effect.succeed(true),
+            resolveCleanHead: () => Effect.succeed(releaseBOid),
+            resolveCleanHeadWithBranch: () =>
+              Effect.succeed({ oid: releaseBOid, branch: "release-r5-aba" }),
+          } as unknown as CheckpointStore.CheckpointStore["Service"]);
+          const cleanAbaExit = yield* Effect.exit(
+            prepareDiscussionReview({
+              runId: "run-r5-clean-aba",
+              turn: 1,
+              discussionProject: PROJ_ID,
+              baseRef: baseSha,
+              previousReviewOid: null,
+              reviewTarget: { threadId: r5AbaThreadId },
+              recipients: [],
+            }).pipe(
+              Effect.provide(
+                Layer.mergeAll(
+                  mockProjects,
+                  Layer.succeed(CheckpointStore.CheckpointStore, cleanAbaCheckpoints),
+                ),
+              ),
+            ),
+          );
+          expect(cleanAbaExit._tag).toBe("Failure");
+
+          // Case 22b: Dirty-path ABA (`feature@A -> release@B -> feature@A` inside captureCheckpoint):
+          // `liveBranchBefore === feature/r5-aba` AND `liveBranchAfter === feature/r5-aba`, YET
+          // captured checkpoint parent is `releaseBOid !== featureAOid` -> MUST refuse!
+          let deletedBadRefs: ReadonlyArray<string> = [];
+          const dirtyAbaCheckpoints = CheckpointStore.CheckpointStore.of({
+            isGitRepository: () => Effect.succeed(true),
+            resolveCleanHead: () => Effect.succeed(null),
+            resolveCleanHeadWithBranch: () => Effect.succeed(null),
+            captureCheckpoint: (capInput: {
+              readonly cwd: string;
+              readonly checkpointRef: string;
+            }) =>
+              Effect.gen(function* () {
+                // Switch to release@B, create checkpoint commit with parent releaseBOid, switch back to feature@A!
+                const treeRes = yield* gitDriverForRace.execute({
+                  operation: "test.r5.abaTree",
+                  cwd: capInput.cwd,
+                  args: ["rev-parse", "refs/heads/release-r5-aba^{tree}"],
+                });
+                const commitRes = yield* gitDriverForRace.execute({
+                  operation: "test.r5.abaCommit",
+                  cwd: capInput.cwd,
+                  args: [
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "user.name=t",
+                    "commit-tree",
+                    treeRes.stdout.trim(),
+                    "-p",
+                    releaseBOid,
+                    "-m",
+                    "aba release checkpoint",
+                  ],
+                });
+                yield* gitDriverForRace.execute({
+                  operation: "test.r5.abaUpdateRef",
+                  cwd: capInput.cwd,
+                  args: ["update-ref", capInput.checkpointRef, commitRes.stdout.trim()],
+                });
+                return null;
+              }).pipe(Effect.orDie),
+            deleteCheckpointRefs: (delInput: {
+              readonly cwd: string;
+              readonly checkpointRefs: ReadonlyArray<string>;
+            }) =>
+              Effect.sync(() => {
+                deletedBadRefs = delInput.checkpointRefs;
+              }),
+          } as unknown as CheckpointStore.CheckpointStore["Service"]);
+          const dirtyAbaExit = yield* Effect.exit(
+            prepareDiscussionReview({
+              runId: "run-r5-dirty-aba",
+              turn: 1,
+              discussionProject: PROJ_ID,
+              baseRef: baseSha,
+              previousReviewOid: null,
+              reviewTarget: { threadId: r5AbaThreadId },
+              recipients: [],
+            }).pipe(
+              Effect.provide(
+                Layer.mergeAll(
+                  mockProjects,
+                  Layer.succeed(CheckpointStore.CheckpointStore, dirtyAbaCheckpoints),
+                ),
+              ),
+            ),
+          );
+          expect(dirtyAbaExit._tag).toBe("Failure");
+          expect(deletedBadRefs.length).toBe(1);
+
+          // Case 22c: `isGitRepository` error on bound worktree MUST fail closed (no empty snapshot)!
+          const failingIsGitCheckpoints = CheckpointStore.CheckpointStore.of({
+            isGitRepository: () =>
+              Effect.fail(
+                new GitCommandError({
+                  operation: "test.r5.isGitFail",
+                  command: "git rev-parse",
+                  cwd: realR5AbaWtDir,
+                  detail: "simulated git probe failure",
+                }),
+              ),
+          } as unknown as CheckpointStore.CheckpointStore["Service"]);
+          const isGitErrorExit = yield* Effect.exit(
+            prepareDiscussionReview({
+              runId: "run-r5-is-git-fail",
+              turn: 1,
+              discussionProject: PROJ_ID,
+              baseRef: baseSha,
+              previousReviewOid: null,
+              reviewTarget: { threadId: r5AbaThreadId },
+              recipients: [],
+            }).pipe(
+              Effect.provide(
+                Layer.mergeAll(
+                  mockProjects,
+                  Layer.succeed(CheckpointStore.CheckpointStore, failingIsGitCheckpoints),
+                ),
+              ),
+            ),
+          );
+          expect(isGitErrorExit._tag).toBe("Failure");
+
+          // Case 22d (R6-P1-4 real Windows Git dirty capture): bound worktree with modified tracked
+          // file + newly created untracked file + deleted tracked file MUST succeed with
+          // `expectedBranch` held under `<realGitDir>/index.lock` + `git diff-files --quiet` exit 0!
+          yield* fs.writeFileString(path.join(realR5AbaWtDir, "to-delete.txt"), "delete-me\n");
+          yield* runGit(realR5AbaWtDir, ["add", "to-delete.txt"]);
+          yield* runGit(realR5AbaWtDir, ["commit", "-m", "add to-delete"]);
+          const featureAWithDelOid = yield* runGit(realR5AbaWtDir, ["rev-parse", "HEAD"]);
+          yield* fs.writeFileString(path.join(realR5AbaWtDir, "aba-feat.txt"), "featA-dirty\n");
+          yield* fs.writeFileString(
+            path.join(realR5AbaWtDir, "untracked-dirty.txt"),
+            "brand-new-untracked\n",
+          );
+          yield* fs.remove(path.join(realR5AbaWtDir, "to-delete.txt"), { force: true });
+
+          const realDirtyPrepared = yield* prepareDiscussionReview({
+            runId: "run-r6-real-dirty-capture",
+            turn: 1,
+            discussionProject: PROJ_ID,
+            baseRef: baseSha,
+            previousReviewOid: null,
+            reviewTarget: { threadId: r5AbaThreadId },
+            recipients: [],
+          }).pipe(Effect.provide(mockProjects));
+          expect(realDirtyPrepared.snapshot.dirty).toBe(true);
+          expect(realDirtyPrepared.snapshot.branch).toBe("feature/r5-aba");
+          expect(realDirtyPrepared.snapshot.snapshotRef).not.toBeNull();
+          expect(realDirtyPrepared.snapshot.targetOid).not.toBeNull();
+          expect(
+            yield* runGit(realR5AbaWtDir, [
+              "rev-parse",
+              `${realDirtyPrepared.snapshot.snapshotRef!}^1`,
+            ]),
+          ).toBe(featureAWithDelOid);
+          const realR5AbaGitDir = yield* runGit(realR5AbaWtDir, [
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+          ]);
+          expect(yield* fs.exists(path.join(realR5AbaGitDir, "index.lock"))).toBe(false);
+
+          // Case 22e (R6-P1-4 omniscient ABA `feature@A -> release@B -> feature@A`):
+          // `beforeHead === afterHead === feature@A` and `parentHead === A`, yet `git add -A`
+          // stages `release@B`'s tree before live files return to `feature@A` -> MUST reject!
+          const realVcsProcess = yield* VcsProcess.VcsProcess;
+          let injectedAbaDuringAdd = false;
+          const abaVcsProcess = VcsProcess.VcsProcess.of({
+            ...realVcsProcess,
+            run: (runInput) => {
+              if (
+                !injectedAbaDuringAdd &&
+                path.resolve(runInput.cwd).toLowerCase() ===
+                  path.resolve(realR5AbaWtDir).toLowerCase() &&
+                runInput.args.includes("add") &&
+                runInput.args.includes("-A")
+              ) {
+                injectedAbaDuringAdd = true;
+                const abaFile = path.join(realR5AbaWtDir, "aba-feat.txt");
+                const releaseOnlyFile = path.join(realR5AbaWtDir, "release-b-only.txt");
+                return Effect.gen(function* () {
+                  yield* fs.writeFileString(abaFile, "release-B-injected\n").pipe(Effect.orDie);
+                  yield* fs
+                    .writeFileString(releaseOnlyFile, "only-on-release-B\n")
+                    .pipe(Effect.orDie);
+                  const addRes = yield* realVcsProcess.run(runInput);
+                  // Restore live working tree back to feature@A right after `git add -A` finishes!
+                  yield* fs.writeFileString(abaFile, "featA-dirty\n").pipe(Effect.orDie);
+                  yield* fs.remove(releaseOnlyFile, { force: true }).pipe(Effect.orDie);
+                  return addRes;
+                });
+              }
+              return realVcsProcess.run(runInput);
+            },
+          });
+          const abaCheckpointsLayer = Layer.fresh(CheckpointStore.layer).pipe(
+            Layer.provide(
+              Layer.fresh(VcsDriverRegistry.layer).pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    layerPlatform,
+                    layerServerConfig,
+                    Layer.succeed(VcsProcess.VcsProcess, abaVcsProcess),
+                  ),
+                ),
+              ),
+            ),
+            Layer.provide(layerPlatform),
+          );
+          const realAbaRef = discussionReviewRef("run-r6-real-aba-tree", 1);
+          const realAbaExit = yield* Effect.exit(
+            prepareDiscussionReview({
+              runId: "run-r6-real-aba-tree",
+              turn: 1,
+              discussionProject: PROJ_ID,
+              baseRef: baseSha,
+              previousReviewOid: null,
+              reviewTarget: { threadId: r5AbaThreadId },
+              recipients: [],
+            }).pipe(Effect.provide(Layer.mergeAll(mockProjects, abaCheckpointsLayer))),
+          );
+          expect(injectedAbaDuringAdd).toBe(true);
+          expect(realAbaExit._tag).toBe("Failure");
+          // Checkpoint ref MUST NOT have been created/published, and index.lock MUST be released!
+          const abaRefCheck = yield* gitDriverForRace.execute({
+            operation: "test.r6.checkAbaRefAbsent",
+            cwd: realR5AbaWtDir,
+            args: ["rev-parse", "--verify", "--quiet", realAbaRef],
+            allowNonZeroExit: true,
+          });
+          expect(abaRefCheck.exitCode).not.toBe(0);
+          expect(yield* fs.exists(path.join(realR5AbaGitDir, "index.lock"))).toBe(false);
+
+          // Case 22f (R7-P1-5): If `resolveCommitOid` returns `null` right after
+          // `captureCheckpoint` publishes `ref` on a bound worktree, delete `ref` and fail closed!
+          const r7PostCaptureRef = discussionReviewRef("run-r7-post-capture-revparse-null", 1);
+          let blockedPostCaptureRevParse = false;
+          const failPostCaptureGitDriver = GitVcsDriver.GitVcsDriver.of({
+            ...gitDriverForRace,
+            execute: (execInput) => {
+              if (execInput.args.includes(`${r7PostCaptureRef}^{commit}`)) {
+                blockedPostCaptureRevParse = true;
+                return Effect.fail(
+                  new GitCommandError({
+                    operation: execInput.operation,
+                    command: "git rev-parse",
+                    cwd: execInput.cwd,
+                    detail: "simulated post-capture rev-parse timeout",
+                  }),
+                );
+              }
+              return gitDriverForRace.execute(execInput);
+            },
+          });
+          const postCaptureErr = yield* prepareDiscussionReview({
+            runId: "run-r7-post-capture-revparse-null",
+            turn: 1,
+            discussionProject: PROJ_ID,
+            baseRef: baseSha,
+            previousReviewOid: null,
+            reviewTarget: { threadId: r5AbaThreadId },
+            recipients: [],
+          }).pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                mockProjects,
+                Layer.succeed(GitVcsDriver.GitVcsDriver, failPostCaptureGitDriver),
+              ),
+            ),
+            Effect.flip,
+          );
+          expect(blockedPostCaptureRevParse).toBe(true);
+          expect(postCaptureErr.reason).toContain(
+            "Could not resolve the captured review snapshot commit",
+          );
+          const r7PostCaptureRefCheck = yield* gitDriverForRace.execute({
+            operation: "test.r7.checkPostCaptureRefDeleted",
+            cwd: realR5AbaWtDir,
+            args: ["rev-parse", "--verify", "--quiet", r7PostCaptureRef],
+            allowNonZeroExit: true,
+          });
+          expect(r7PostCaptureRefCheck.exitCode).not.toBe(0);
+        }).pipe(Effect.provide(fullLayer));
       }),
     ).pipe(Effect.provide(layerGitEnv)),
 );

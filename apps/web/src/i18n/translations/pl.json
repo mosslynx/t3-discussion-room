@@ -8,6 +8,8 @@
   "80b5e637e4e2b99b": "Komentarze muszą być przypisane do wiersza w diffie.",
   "ee478f4526b4ca8f": "Wątek",
   "e059497cb4d3306a": ["Wątek na ", ["machine"]],
+  "f3ede0dcb3c55710": "Dyskusja",
+  "ca45d57b2ac7df62": ["Dyskusja na ", ["machine"]],
   "921d084f1108785b": "Komputer",
   "d168aa43f84324d6": "Sprawdź projekt i gałąź bazową",
   "246f4ced8ab2303e": "Pobieranie gałęzi bazowej",
@@ -10551,7 +10553,15 @@
   "b764659e41b91f22": "Nie udało się odczytać upuszczonego wątku",
   "7caa0727e1cf8198": "Ten wątek przekracza limit rozmiaru załącznika. Wypróbuj krótszy wątek.",
   "c19f375703739cc3": "Sprawdź, czy jego środowisko jest połączone i aktualne, a następnie spróbuj ponownie.",
+  "335651935fb8d908": "Do wątku można dodać tylko dyskusje z tego lub powiązanego komputera.",
   "880f88aeff828c3d": "Nie udało się dodać wątku",
+  "dd74f067aa9e5f6f": "W dyskusji można odwoływać się tylko do wątków i dyskusji z tego komputera.",
+  "a9641ce4f997edba": "Nie można bezpośrednio odwoływać się do wątków uczestników dyskusji.",
+  "91247473411dcbf1": "Osiągnięto limit odwołań",
+  "9e13610625381872": "Do jednej wiadomości można dołączyć maksymalnie 5 odwołań do wątków lub dyskusji.",
+  "ba3fb119bb7b2007": "Nie udało się dodać dyskusji",
+  "f5dc22d23a0ab668": "Już w kontekście",
+  "b826256e009fb69d": "Ta dyskusja znajduje się już w kontekście.",
   "e2255e49d1938b75": "Ten serwer nie obsługuje załączników plików.",
   "986d460ef539bde2": "Rozwiń kompozytor",
   "8c0b1d41a7ce30df": "Włącz dostawcę w Ustawieniach",
@@ -11523,6 +11533,7 @@
   "ded43a280aed9f20": "Otwórz wątek",
   "98dd70ee67990861": "Edytuj regułę",
   "458ab15fd7fa1a2d": "Wstrzymaj",
+  "f06f85958c993498": "Potwierdź i wznów",
   "85f0584059bc66c8": "Wznów",
   "dfe4b1bbc1cf57d8": "Zatrzymanie awaryjne",
   "590feb09c4180665": "Zatrzymaj",
@@ -13703,6 +13714,7 @@
   "b0e67819483ba238": "Nie udało się skopiować wzmianki",
   "95acc5776c80a51d": "Otwórz czat dla tego projektu i spróbuj ponownie.",
   "da538f16f19de0d3": "Wczytywanie…",
+  "349c4cca5c58656e": "Wczytaj więcej gałęzi",
   "4a60f865b23293c1": ["Szukaj plików ", ["projectName"]],
   "2a318dcf1e4415f9": [["error"], " Kliknij, aby ponowić próbę."],
   "2610f6db57c5e312": ["Pliki ", ["projectName"]],
@@ -16853,6 +16865,74 @@
   "37819cf9b549b56b": "Rozwiązano",
   "068936885f990c0e": "Odrzucono przegląd",
   "dc828161fb5bae3d": "Brak aktywności.",
+  "75581eabeaf0ff2d": "To połączenie nie ma uprawnień do usuwania worktree Git.",
+  "cffdde938b2ca7b5": "Inny wątek lub checkout projektu korzysta z tego folderu worktree.",
+  "b1bfa2944e0b7ab6": "Nie udało się sprawdzić, czy inny wątek korzysta z tego worktree.",
+  "654bb1db03b2d2d1": "Nie udało się usunąć worktree.",
+  "6de5c6209ed9171a": "Usunięto worktree",
+  "251a0a34bb5cb9fb": [
+    "Usunięto ",
+    ["folder"],
+    ". Lokalna gałąź ",
+    ["branch"],
+    " została zachowana."
+  ],
+  "1571fd1ddd9eeb9c": ["Usunięto ", ["folder"], ". Lokalna gałąź została zachowana."],
+  "b1332e35db7b40af": "Usuwanie worktree…",
+  "0b3f4d8b1d156503": "Usuń worktree",
+  "18abe79c0e5ea82f": "Ten folder worktree już nie istnieje lub jest niedostępny.",
+  "36e0d33ba672944f": "Ten wątek implementacji jest obecnie aktywny. Poczekaj na zakończenie przed wyczyszczeniem worktree.",
+  "c244dda4fdb96e75": "Trwa scalanie Git. Rozwiąż je lub przerwij przed wyczyszczeniem worktree.",
+  "b7638b750662cdd4": "To worktree ma niezatwierdzone zmiany. Zatwierdź je, odłóż do schowka lub odrzuć przed czyszczeniem.",
+  "b9434403eeea8232": "Ten worktree znajduje się na commicie detached HEAD, który nie należy do żadnej lokalnej gałęzi. Najpierw utwórz gałąź, aby jego commity nie zostały osierocone po usunięciu worktree.",
+  "c239309a3748f5ab": "Nie udało się sprawdzić, czy to worktree jest czyste. Odśwież stan przed czyszczeniem.",
+  "5a4c2cb67559436e": "Wyczyść worktree",
+  "2a98bb34922faf02": [
+    "Tego worktree dla ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " nie można jeszcze usunąć, ponieważ jego commit detached HEAD nie jest zapisany na żadnej lokalnej gałęzi."
+  ],
+  "f14afc03dc2b1f30": [
+    "Usuń checkout worktree dla ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ", zachowując lokalną gałąź Git."
+  ],
+  "fb2f44e8e5439c93": "Odśwież",
+  "9787c1e31b64d856": [
+    "Zachowana gałąź lokalna:",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "d0c997a80d0a4a23": "Sprawdzanie stanu i zajętości worktree…",
+  "e4496e80ad348152": "Commity z tej gałęzi nie są jeszcze potwierdzone jako włączone do gałęzi docelowej. Usunięcie samego worktree zachowuje lokalną gałąź i jej commity.",
+  "29ed3ed965ea1aab": [
+    "Usuwa wyłącznie folder worktree z dysku. Lokalna gałąź",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    " ",
+    "oraz historia wątku nie są usuwane."
+  ],
+  "16cafe29dbce5e49": "Usuwa wyłącznie folder worktree z dysku. Lokalna gałąź Git oraz historia wątku nie są usuwane.",
   "1b6b154e03250c1c": "Powiązany element nie znajduje się we wczytanej aktywności.",
   "af31ac2ec89b2b15": "Nie udało się zapisać tytułu",
   "c91dc386a8716928": "Host odrzucił nowy tytuł.",
@@ -22938,6 +23018,75 @@
   "0808c6b8c472116f": "Auto-przegląd",
   "94113b24658324b2": "Przeglądanie…",
   "0b22cb15740a2a75": "Gotowe do decyzji",
+  "527a7032fcdd54d9": "W docelowym checkoutcie trwa konflikt scalania.",
+  "92076d163d7dae5f": ["Potwierdzono w historii Git: ten commit znajduje się w ", ["target"], "."],
+  "7964483d7a512637": "Potwierdzono w historii Git: ten commit znajduje się w gałęzi docelowej.",
+  "055f0a9250d028db": ["W ", ["target"]],
+  "f58c95f180ebece0": "Scalono",
+  "c6658c6bcd8bdbbf": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          ["count"],
+          " commit przed ",
+          ["target"],
+          " według historii Git. Nie wykrywa scaleń squash ani cherry-pick."
+        ],
+        "few": [
+          ["count"],
+          " commity przed ",
+          ["target"],
+          " według historii Git. Nie wykrywa scaleń squash ani cherry-pick."
+        ],
+        "many": [
+          ["count"],
+          " commitów przed ",
+          ["target"],
+          " według historii Git. Nie wykrywa scaleń squash ani cherry-pick."
+        ],
+        "other": [
+          ["count"],
+          " commita przed ",
+          ["target"],
+          " według historii Git. Nie wykrywa scaleń squash ani cherry-pick."
+        ]
+      }
+    ]
+  ],
+  "4027c6d8baade379": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          ["count"],
+          " commit do przodu według historii Git. Nie wykrywa scaleń squash ani cherry-pick."
+        ],
+        "few": [
+          ["count"],
+          " commity do przodu według historii Git. Nie wykrywa scaleń squash ani cherry-pick."
+        ],
+        "many": [
+          ["count"],
+          " commitów do przodu według historii Git. Nie wykrywa scaleń squash ani cherry-pick."
+        ],
+        "other": [
+          ["count"],
+          " commita do przodu według historii Git. Nie wykrywa scaleń squash ani cherry-pick."
+        ]
+      }
+    ]
+  ],
+  "6e467ea5178eb130": ["+", ["count"], " do przodu"],
+  "05810b278c195dce": "To worktree ma niezatwierdzone zmiany.",
+  "0498db9b85428f88": "Nie udało się sprawdzić stanu Git względem gałęzi docelowej.",
+  "a57d821895ec02ba": ["Akcje Git dla ", ["label"]],
+  "7980f7c98022ba55": "Rozwiąż lub przerwij scalanie…",
+  "6811a36c015a99fa": ["Scal do ", ["target"], "…"],
+  "80452105da33a74d": "Scal gałąź…",
+  "d420a3aec6ff6867": ["Dodaj ", ["label"], " do czatu"],
   "0d3e6dcf9adcff76": ["Open ", ["label"], " in all threads"],
   "2fbeff7722c1fa43": "Open in all threads",
   "d659486fcc3a2f0b": [
@@ -23484,7 +23633,10 @@
   "c3fd7899505ddf1b": "Pokój główny",
   "236aa5114c46229c": "Kliknij +, aby rozpocząć prywatny lub grupowy czat",
   "5d1a5b5b5dd1fa27": "Implementation",
+  "8b0867894aa11cb4": "Scalone",
   "364883750b4887b9": "Review",
+  "156e211925e576eb": "Połączenie tylko do odczytu",
+  "3be18295ad8b7299": "Wyczyść worktree…",
   "381504467600d58c": "Oś czasu",
   "5affb17cee84a9d4": "Zwiń wszystko",
   "a0330feaeb33fc9a": "Rozwiń wszystko",
@@ -25835,6 +25987,7 @@
   "01605bd50b9f42f8": "Nie udało się przywrócić członka",
   "7e26ec7df171cc52": "Wybierz rozmówców spośród odbiorców.",
   "6fa50f0ff8b9be39": "Udostępnij zaznaczony tekst zamiast linku do innego wątku.",
+  "05f6c9679bb65480": "Usuń załącznik, zanim dodasz odwołanie do kolejnego wątku lub dyskusji.",
   "12ddd7225f98af94": "Aby uruchomić to polecenie, otwórz wątek uczestnika.",
   "0c48ba8af6ec42ff": "Zakończ bez udostępniania",
   "4edb542f7a9a946d": "Wszyscy",
@@ -25878,6 +26031,118 @@
   "c3b8868d5440b2df": "Wybierz wiadomości",
   "4035d39a0be72138": "Cała rozmowa",
   "92635e569c6f3839": "Dodaj do wersji roboczej",
+  "ce61893e3b036d0f": "Bieżący HEAD przestrzeni roboczej",
+  "dfc94cdb98d29f20": [["branch"], " (bieżąca)"],
+  "8c862ba72559e1df": "Gałąź startowa",
+  "bc9aad59df10daee": "Szukaj lokalnych gałęzi",
+  "19133b6661806dcf": "Szukaj lokalnych gałęzi…",
+  "0a369f8c83a65ace": [
+    [
+      "total",
+      "plural",
+      {
+        "one": ["Wyświetlanie ", ["shown"], " z ", ["total"], " gałęzi"],
+        "few": ["Wyświetlanie ", ["shown"], " z ", ["total"], " gałęzi"],
+        "many": ["Wyświetlanie ", ["shown"], " z ", ["total"], " gałęzi"],
+        "other": ["Wyświetlanie ", ["shown"], " z ", ["total"], " gałęzi"]
+      }
+    ]
+  ],
+  "efa162727f794125": "Gałąź startowa",
+  "d307ab5c1f696141": "Bieżący HEAD przestrzeni roboczej",
+  "ef6d379c8ed56d9a": "Brak pasujących lokalnych gałęzi.",
+  "5f0257d528c6e8c4": "Sprawdzanie punktu startowego Git…",
+  "266872ac86f1b61e": "Nie udało się zweryfikować punktu startowego Git dla tego obszaru roboczego.",
+  "8abc882577f5aef8": [
+    "Nowy worktree startuje od",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "0e83c4418461f960": [
+    "Nowy worktree startuje od",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    " ",
+    "(odłączony HEAD)"
+  ],
+  "ded49b3480699785": [
+    "Nowy worktree startuje od punktu bazowego dyskusji",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "d5e7ac3b6fcfd965": [
+    "Cel porównania dostawy:",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    " ",
+    "(",
+    {
+      "t": "span",
+      "i": 3,
+      "c": {
+        "i": 4,
+        "v": "v"
+      }
+    },
+    "). Nowe worktree startuje od powyższego commita."
+  ],
+  "e5d87f06d3b1b0f9": [
+    "Cel porównania dostawy:",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    ". Nowe worktree startuje od powyższego commita."
+  ],
+  "0b1c5ebfd9082f47": [
+    "Baza porównania dostawy:",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    ". Nowe worktree startuje od powyższego commita."
+  ],
+  "66af110f6cb06bca": "Niezatwierdzone zmiany zostają w bieżącej przestrzeni roboczej i nie są przenoszone; nowe worktree startuje z tego commita.",
+  "d60f5b9ab5dcb052": "Nie udało się sprawdzić niezatwierdzonych zmian; wszelkie niezatwierdzone zmiany zostają w bieżącej przestrzeni roboczej i nie są przenoszone.",
+  "18daeff4447ed508": "Niezatwierdzone zmiany zostają w bieżącej przestrzeni roboczej i nie są przenoszone do nowego worktree.",
   "61fe3c858b583af6": "Publiczny",
   "f20d4fa397b35bef": ["Zwiń rundę ", ["number"]],
   "b231893b96e31e41": ["Rozwiń rundę ", ["number"]],
@@ -25891,6 +26156,31 @@
   "b355615798399629": "Przejrzyj migawkę ponownie",
   "53219dc15e8ba803": "Historia na żądanie",
   "6dcf64cdcf049fb9": "Wysłano podstawowy kontekst z widoczną historią do nadrobienia załączoną jako discussion-history.md.",
+  "2a08bca29468d4e0": "Konto",
+  "f9cc0e2cde44bdf3": "Model",
+  "867511281a0aa170": "Opcje modelu",
+  "9fa77c7eb8f67d9e": "Uprawnienia",
+  "c21e36b1e3a9d7b6": "Tryb interakcji",
+  "b17ceaf8a10f8503": "Plan",
+  "82a659b9caac96d4": "Domyślny",
+  "5993aa841eb9ff0c": "Domyślny",
+  "9841b0d9f80d2268": [["option"], " wył."],
+  "d3e40cadd0dcc122": "Autopilot nie może zostać wznowiony, gdy dyskusja jest zakończona, wstrzymana lub zarchiwizowana.",
+  "e5fe80fd35459b91": "Wznowić można tylko wstrzymanego Autopilota.",
+  "67c634fefe736431": "Ten Autopilot został zatrzymany awaryjnie i nie można go wznowić. Rozpocznij nowe uruchomienie.",
+  "3bd49aa741ce4eee": "Autoryzacja Autopilota nie jest już dostępna. Rozpocznij nowe uruchomienie, aby kontynuować.",
+  "b2b5920d77236656": "Wątek implementacji został odłączony od tej dyskusji. Rozpocznij nowe uruchomienie.",
+  "3cdb477b90c5b79d": "Nie można już znaleźć wątku implementacji. Rozpocznij nowe uruchomienie.",
+  "0e99272986fae330": "Wątek implementacji został zarchiwizowany lub usunięty. Przywróć go lub rozpocznij nowe uruchomienie.",
+  "d8ea7639854867f5": "Wątek implementacji został oznaczony jako zakończony. Otwórz go ponownie lub rozpocznij nowe uruchomienie.",
+  "56e701d676cbbb62": "Wątek implementacji należy do innego projektu. Rozpocznij nowe uruchomienie.",
+  "58935de12afa9955": "Wątek implementacji nie ma jeszcze historii uruchomień. Poczekaj na pierwszy przebieg lub rozpocznij nowy.",
+  "b0d2e3d7e9e4fe59": "Nie udało się zweryfikować worktree implementacji w Git. Przywróć je lub rozpocznij nowe uruchomienie.",
+  "2c949c7947c66cc5": "Wątek implementacji przełączył się między worktree a współdzielonym obszarem roboczym. Przywróć pierwotny obszar lub rozpocznij nowe uruchomienie.",
+  "83c16eb9dffcb0bb": "Wątek implementacji został przeniesiony do innej ścieżki worktree. Przywróć pierwotne worktree lub rozpocznij nowe uruchomienie.",
+  "09901612bc18bef0": "Limity trybu wykonania administratora nie pozwalają na ten tryb.",
+  "bf42077b67af0952": "Inny aktywny Autopilot używa obecnie współdzielonego obszaru roboczego. Poczekaj na jego zakończenie lub uruchom nowy w worktree.",
+  "1c177e4f2f09d154": "Nie można wznowić Autopilota. Rozpocznij nowe uruchomienie.",
   "8e573c2ebb55b9f4": "Implementacja nie powiodła się przed przesłaniem raportu etapu. Wznów, aby kontynuować, lub przejrzyj zmiany ręcznie.",
   "b147219b46c54a7b": "Implementacja została przerwana przed przesłaniem raportu etapu. Wznów, aby kontynuować, lub przejrzyj zmiany ręcznie.",
   "2dfe54e259ef9a25": "Implementacja została anulowana przed przesłaniem raportu etapu. Wznów, aby kontynuować, lub przejrzyj zmiany ręcznie.",
@@ -25929,6 +26219,9 @@
   "f453c5c09e5cfa24": "Oczekiwanie",
   "e9fba13156b12e19": "Autopilot jest wstrzymany. Wznów, aby kontynuować, lub zatrzymaj, aby zakończyć to uruchomienie.",
   "9017992e3aed6fde": "Autopilot · Wstrzymany",
+  "6da544fa44ec6364": "Nie można wznowić",
+  "719b194fc27e49d3": "Ustawienia wątku implementacji zmieniły się. Potwierdź zmiany poniżej, aby kontynuować ten przebieg Autopilota.",
+  "f18c2b4e199a0a87": "Ustawienia zmienione",
   "1252b5afb39bae93": "Dopasowano regułę",
   "111799a1a048b6ab": "Wstrzymany",
   "71a476e54b5eb7d4": "Autopilot · Dostarczono",
@@ -26113,7 +26406,9 @@
   "4b6fcafd351f47a2": ["Członkowie (", ["count"], ")"],
   "34a24d32220115ac": "Członkowie",
   "fa625677c60894e1": "Kanały dyskusji",
+  "4ee48d74bd048e53": "Odśwież status Git implementacji",
   "384741942eefbb1d": "Linked implementation threads",
+  "ca8ab4a30369e48e": "Scalone wątki implementacji",
   "d99831fc659c1b81": "Implementing…",
   "5ee2df7385dad175": "Zwiń wszystkie dyskusje",
   "b55ce68c92447697": "Rozwiń wszystkie dyskusje",
@@ -26126,6 +26421,10 @@
     " or only remove it from this discussion?"
   ],
   "0946ce07515c5007": ["Remove ", ["label"], " from this discussion's implementation list?"],
+  "9b054a0d9c3116c8": "Autopilot",
+  "cbbee7d103f37bd4": "Konflikt",
+  "48edc94166b3b469": "Niezatwierdzone",
+  "1b7494da22e37c28": "Stan niedostępny",
   "d66e1eb8eddaf178": ["Members · ", ["count"], " replying"],
   "7cbb077c92b90863": "Members",
   "4533e5bb0ee480d2": "Discussion members",
@@ -26147,15 +26446,148 @@
   "24d5399708e9867d": "Remove from list",
   "190f901b8540f02f": "Delete thread",
   "aadef200ee4bf417": "Matches in other views:",
+  "45ebddbb67831a45": "Nie udało się scalić gałęzi.",
+  "2d27333c2892f24e": [["source"], " znajduje się już w ", ["target"], "."],
+  "aeea1d0189437214": ["Przesunięto ", ["target"], " (fast-forward) do ", ["source"], "."],
+  "60e889ffd080360f": ["Lokalnie scalono ", ["source"], " do ", ["target"], "."],
+  "b2fab2cdbd47bdf7": ["Scalono do ", ["target"]],
+  "f83be8122642e84c": "Nie udało się przerwać scalania.",
+  "645317b8a5b13314": "Scalanie przerwane",
+  "a3218366c7190d75": ["Przywrócono ", ["path"], " do stanu sprzed scalania."],
+  "e43907d37b3e92b0": "Nieznana gałąź",
+  "a43da805ecc6be2d": "Nieznany cel",
+  "d66935506a5db588": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " commit przed ", ["target"], " według historii Git."],
+        "few": [["count"], " commity przed ", ["target"], " według historii Git."],
+        "many": [["count"], " commitów przed ", ["target"], " według historii Git."],
+        "other": [["count"], " commita przed ", ["target"], " według historii Git."]
+      }
+    ]
+  ],
+  "00bd336704a8680c": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " plik z konfliktem"],
+        "few": [["count"], " pliki z konfliktami"],
+        "many": [["count"], " plików z konfliktami"],
+        "other": [["count"], " pliku z konfliktem"]
+      }
+    ]
+  ],
+  "21f50ae884f99efd": ["Wyświetlono ", ["shown"], " z ", ["total"], " plików z konfliktami."],
+  "caa9dd8cef64c920": [
+    "Wyświetlanie pierwszych ",
+    ["shown"],
+    " plików z konfliktami; nie udało się wylistować dodatkowych plików z konfliktami."
+  ],
+  "5839c5d598c8ac16": "Przerywanie scalania…",
+  "465d005d7eee430d": "Potwierdź przerwanie scalania",
+  "6918728f87efdcf5": "Scalanie…",
+  "35c4dd05de46ba05": ["Scal do ", ["target"]],
+  "18bd73747fce5ed3": "Potwierdź scalanie",
+  "6b98172b10e28ab9": "Gałąź implementacji przesunęła się na nowszy commit od otwarcia tego okna. Sprawdź zaktualizowane commity i potwierdź ponownie.",
+  "8a21992d9cfa5f91": "Gałąź docelowa przesunęła się na nowszy commit od otwarcia tego okna. Sprawdź zaktualizowane commity i potwierdź ponownie.",
+  "c4885a42cd07cceb": "Worktree implementacji ma niezatwierdzone zmiany. Zatwierdź je lub odłóż do schowka przed scaleniem.",
+  "ff7e0fe5a0a774cb": "Docelowy checkout ma niezatwierdzone zmiany. Zatwierdź je lub odłóż do schowka przed scaleniem.",
+  "c61727026b36ed55": "Gałąź docelowa nie jest już wybraną gałęzią w docelowej przestrzeni roboczej.",
+  "c67792327ad94e80": "Gałąź docelowa jest otwarta w innym worktree. Przełącz się lub scal z tamtego checkoutu.",
+  "7804378e2f180171": "W docelowym checkoutcie trwa już operacja Git.",
+  "bef1aa254109c156": "W tym checkoutcie działa inna operacja Git. Poczekaj na jej zakończenie i spróbuj ponownie.",
+  "f1da339522aabcd7": "Ten konflikt scalania został uruchomiony przez inną operację i nie można go stąd przerwać.",
+  "e92a24300617f091": "Nie ma żadnego trwającego scalania do przerwania.",
+  "88412f2582f04ed4": "Gałąź implementacji i gałąź docelowa to ta sama gałąź.",
+  "7a35c2d9b4cb9be4": "Worktree implementacji nie należy do tego samego repozytorium Git co docelowy checkout.",
+  "71c77f3b34a1152e": "Ta przestrzeń robocza nie ma uprawnień do lokalnych scaleń Git.",
+  "8819a319b7632281": "Ścieżka docelowa nie jest repozytorium Git.",
+  "3d765da1b93dbfa4": "Nie znaleziono gałęzi implementacji w tym repozytorium.",
+  "6eff4d7794a7a739": "Nie znaleziono gałęzi docelowej w tym repozytorium.",
+  "6fbb0910a92708f0": "Nie udało się ustalić gałęzi implementacji ani jej ostatniego commita.",
+  "f80494142fb3ea97": "Nie udało się ustalić checkoutu gałęzi docelowej w tym repozytorium.",
+  "d103f67216b5187d": "Gałąź docelowa nie jest obecnie wybrana w docelowej przestrzeni roboczej.",
+  "fb92b663aff82915": "W docelowym checkoutcie trwa już scalanie Git lub inna operacja repozytorium.",
+  "5fad15e80dff247f": "Nie udało się sprawdzić stanu Git. Odśwież stan przed scaleniem.",
+  "3c957710bf98f5d5": "Scalanie zatrzymane przez konflikty",
+  "73494d816f8fe548": "Scal gałąź implementacji",
+  "bc024d86afb88ba5": "Konflikt scalania został zachowany w docelowym checkoutcie, aby można go było rozwiązać ręcznie lub przerwać scalanie.",
+  "6d33e8283edaacf8": [
+    "Sprawdź lokalne commity źródłowy i docelowy dla ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " ",
+    "przed scaleniem."
+  ],
+  "483a9dcf4a0bb9be": [
+    "Docelowy checkout:",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    }
+  ],
+  "0edfa1649de3bb34": "Odśwież",
+  "8acb56d2e2f28ae6": "Sprawdzanie lokalnego stanu gałęzi…",
+  "9fa44cc9bb150c90": "Stan konfliktu zachowany w docelowym checkoutcie",
+  "e2a95d4d082d445c": [
+    "Otwórz",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    " ",
+    "aby ręcznie rozwiązać konflikty, lub przerwij scalanie poniżej, aby przywrócić docelowy checkout."
+  ],
+  "5ce01a512271904c": "Pliki z konfliktami",
+  "c11b791884f5f0da": "Niektórych ścieżek z konfliktami nie udało się automatycznie wylistować. Sprawdź git status w docelowym katalogu roboczym, aby przejrzeć wszystkie konflikty.",
+  "58b2274dde3d4b71": "To scalanie nie zostało uruchomione z tej akcji. Rozwiąż je lub przerwij bezpośrednio w docelowym checkoutcie.",
+  "6ef9b3e1bb2eed06": "To połączenie nie ma uprawnień do przerywania scaleń Git.",
+  "7bfcb1723704d604": "Przerwać to scalanie i odrzucić postęp rozwiązywania konfliktów w docelowym checkoutcie?",
+  "140092367a7f0504": "Zachowaj konflikt",
+  "3ed47fbb6ff5e2fb": [
+    "Potwierdzono w historii Git: ten commit znajduje się już w",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    "."
+  ],
+  "3029f19d7034123f": "To połączenie nie ma uprawnień do lokalnego scalania gałęzi Git.",
+  "288174d9bdda04cb": "Tylko lokalne scalanie. Nic nie zostanie wypchnięte do zdalnego repozytorium, a lokalna gałąź ani jej worktree nie zostaną usunięte.",
+  "712ee9a373eee0dd": "Zamknij (rozwiąż ręcznie)",
+  "6af3c04672ac11fb": "Przerwij scalanie",
   "65d92859af29b781": "Implement the agreed approach from the discussion.",
   "7af9f16742a88967": "Apply the latest revisions from the discussion.",
   "5bc4df24f3e46e1a": "Enter implementation instructions before dispatching.",
   "3b54075cc5c2a734": "The selected implementation thread is no longer active.",
   "300a517ce30a7907": "Enter follow-up instructions before sending.",
   "8f46de5de62fc5a8": "Choose an available model to implement with.",
+  "0b47e90f52d71751": "Sprawdzanie punktu startowego Git. Poczekaj chwilę i spróbuj ponownie.",
+  "338259d6ec1b8349": "Nie można zweryfikować punktu startowego Git. Odśwież podgląd lub przełącz na Bieżący obszar roboczy.",
   "3493f8d7f1ba11f6": "This project workspace is not available for creating a worktree.",
   "4b155ec368397cd9": "Implementation",
   "5695b5118fea3184": "Other model…",
+  "cf0e2a41cc9d7222": ["Porównanie: ", ["target"]],
   "8c685a97caaca527": "Queue revisions",
   "5fe013c520daa19e": "Send revisions",
   "1196d28e95669af7": "Start implementation",
@@ -26170,6 +26602,7 @@
   "9888dd2741a03e2c": "Rundy uzupełniające dyskusji",
   "031d07b90f5bd2c9": [["count"], " rundy"],
   "1514525565752a07": "Opcjonalnie: pozostaw puste, aby działać autonomicznie do ukończenia",
+  "64389e2e3a24cb76": "Zapisz, potwierdź i wznów",
   "b4bcc1eeec448662": "Zapisz i wznów",
   "49565e102b8eb176": "Zaktualizuj regułę",
   "ae366c03031024fe": "Uruchom autopilota",
@@ -26261,6 +26694,7 @@
   "f561b65c0a07d61e": "Jedna runda",
   "15981ae6ef5ed1e5": "Wstrzymaj i zapytaj mnie, gdy…",
   "790a2d46570f6d11": "Pozostaw puste, aby przejść w pełni przez planowanie, implementację, przegląd i końcowy audyt.",
+  "8f2f39c323bf164e": "Zmieniono ustawienia wątku implementacji:",
   "cce309ec4b310808": "Zaktualizuj regułę",
   "a780192787ba0339": "Wyłącz",
   "e16f2229ab0d5497": "Zapisz Autopilota",
@@ -26500,6 +26934,7 @@
       }
     ]
   ],
+  "c7fb337d2974f1c6": "Scal…",
   "72ee914c9f4daed0": "Dyskusja wielu agentów",
   "58b8167017271424": "Edytuj regułę autopilota…",
   "65b09bf61448db6f": "Autopilot dyskusji…",

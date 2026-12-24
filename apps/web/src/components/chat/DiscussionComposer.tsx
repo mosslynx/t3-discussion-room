@@ -12,6 +12,7 @@ import {
   isDiscussionArchived,
   type EnvironmentId,
   PROVIDER_DISPLAY_NAMES,
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   resolveDiscussionRoster,
   resolveDiscussionSummaryModel,
   ThreadId,
@@ -28,6 +29,7 @@ import {
 import {
   deriveDiscussionAutopilotDisplay,
   deriveDiscussionStageReviewDisplay,
+  formatDiscussionAutopilotResumeUnrecoverableReason,
   formatDiscussionStageReviewStage,
   isDiscussionAutopilotActive,
   isDiscussionAutopilotOwningStageReviewBanner,
@@ -40,6 +42,7 @@ import {
   type DiscussionStageReviewRerunPlan,
 } from "@t3tools/client-runtime/discussion";
 import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/models";
+import { resolveDiscussionAccountDisplay } from "@t3tools/client-runtime/state/provider-instance-display";
 import { useRouter } from "@tanstack/react-router";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react";
 import {
@@ -113,8 +116,12 @@ import {
   isProviderInstancePickerVisible,
 } from "../../providerInstances";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
-import { useQuietThreadProjection } from "../../state/entities";
-import { formatEnvironmentQueryError } from "../../state/query";
+import {
+  readThreadShell,
+  useQuietThreadProjection,
+  useQuietThreadShell,
+} from "../../state/entities";
+import { formatEnvironmentQueryError, useEnvironmentQuery } from "../../state/query";
 import { useManagedPolicy } from "../../state/managedPolicy";
 import {
   RuntimeModeLimitsTargetContext,
@@ -135,7 +142,7 @@ import {
 } from "../sidebar/discussionSidebarSlot";
 import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import { useSidebarMobile } from "../ui/sidebar";
+import { useSidebarMobile, useSidebarVisibility } from "../ui/sidebar";
 import { toastManager } from "../ui/toast";
 
 import { hasAvailableCompactionProvider } from "./compaction.logic";
@@ -227,6 +234,7 @@ import {
   clearStagedDiscussionAudience,
   clearStagedDiscussionReview,
   pauseDiscussionAutopilot,
+  preflightDiscussionAutopilotResume,
   readStagedDiscussionAudience,
   readStagedDiscussionReview,
   rearmDiscussionStageReview,
@@ -366,6 +374,7 @@ export function DiscussionComposer({
   const router = useRouter();
   const discussionSidebarSlot = useDiscussionSidebarSlot();
   const { isMobile, setOpenMobile } = useSidebarMobile();
+  const sidebarVisible = useSidebarVisibility();
   const settings = useEnvironmentSettings(environmentId);
   const managedPolicy = useManagedPolicy(environmentId);
   const canOperateThread = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
@@ -419,7 +428,7 @@ export function DiscussionComposer({
   const [activeTurn, setActiveTurn] = useState<number | null>(null);
   const [implementDialogRequest, setImplementDialogRequest] =
     useState<DiscussionImplementDialogRequest | null>(null);
-  const [autopilotDialogOpen, setAutopilotDialogOpen] = useState(false);
+  const [autopilotDialogMode, setAutopilotDialogMode] = useState<"edit" | "start" | null>(null);
   const draftAutopilotOwnerKey = `${environmentId}\0${project}\0${threadKey}`;
   const [draftAutopilotState, setDraftAutopilotState] = useState<{
     readonly ownerKey: string;
@@ -1189,8 +1198,8 @@ export function DiscussionComposer({
     if (value !== null && implementDialogRequest !== null) {
       setImplementDialogRequest(null);
     }
-    if (value !== null && autopilotDialogOpen) {
-      setAutopilotDialogOpen(false);
+    if (value !== null && autopilotDialogMode !== null) {
+      setAutopilotDialogMode(null);
     }
     setError(null);
     setShowScrollToBottom(false);
@@ -1300,42 +1309,69 @@ export function DiscussionComposer({
     unsupported.length > 0 && effectiveResponse !== "share"
       ? gt`May not be installed for ${{ members: unsupported.join(", ") }} (you can still send).`
       : null;
+  const activeThreadRefs = referencedThreadContexts(currentDraft);
+  const activeDiscussionRefs = referencedDiscussionContexts(currentDraft);
+  const distinctConversationRefCount = new Set<string>([
+    ...activeThreadRefs.map((record) => `thread:${record.environmentId}/${record.threadId}`),
+    ...activeDiscussionRefs.map((record) => `discussion:${record.environmentId}/${record.runId}`),
+  ]).size;
+  const totalDraftAttachmentCount =
+    currentDraft.images.length +
+    currentDraft.files.length +
+    currentDraft.persistedAttachments.length;
+  const hasUnsupportedConversationRef =
+    currentDraft.environmentContexts.length > 0 ||
+    activeThreadRefs.some((record) => {
+      if (record.environmentId !== environmentId) return true;
+      const shell = readThreadShell({
+        environmentId: record.environmentId,
+        threadId: record.threadId,
+      });
+      return shell !== null && (shell.deletedAt !== null || shell.workflowRun?.discussion === true);
+    }) ||
+    activeDiscussionRefs.some(
+      (record) =>
+        record.environmentId !== environmentId || (run != null && record.runId === run.runId),
+    );
   const blocked = recipients.some((i) => !activeEligible.includes(i))
     ? gt`Choose speakers within the audience.`
-    : referencedThreadContexts(currentDraft).length ||
-        referencedDiscussionContexts(currentDraft).length ||
-        currentDraft.environmentContexts.length
+    : hasUnsupportedConversationRef
       ? gt`Share selected text instead of linking another thread.`
-      : discussionUnsupportedSlashCommand({
-            question,
-            allowUsageLimits: discussionUsageLimitsCommand !== undefined,
-            allowSideChat: sideChatCommandAvailable,
-            allowCompact: privateCompactEnabled && !discussionHasNonPromptContent,
-          })
-        ? gt`Open the member thread to run this command.`
-        : !(run ? canUpdate : canStart)
-          ? run
-            ? gt`You don’t have permission to update this discussion.`
-            : gt`You don’t have permission to start a discussion.`
-          : available === false
-            ? gt`This server doesn’t support discussions.`
-            : !input && !baseRef
-              ? gt`Open a Git project with at least one commit.`
-              : !entries.length || unavailable
-                ? gt`Choose available models.`
-                : runtimeModeCeilingDenial
-                  ? runtimeModeCeilingDenial
-                  : invalidMentionError !== null
-                    ? invalidMentionError
-                    : selections.length < 2
-                      ? null
-                      : mode === "single" && recipients.length !== 1
-                        ? gt`Choose one person`
-                        : mode === "independent" && recipients.length < 2
-                          ? gt`Choose at least two models`
-                          : !recipients.length
-                            ? gt`Who should respond?`
-                            : null;
+      : distinctConversationRefCount > 5
+        ? gt`Attach at most 5 referenced threads or discussions per message.`
+        : distinctConversationRefCount > 0 &&
+            totalDraftAttachmentCount >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS
+          ? gt`Remove an attachment before referencing another thread or discussion.`
+          : discussionUnsupportedSlashCommand({
+                question,
+                allowUsageLimits: discussionUsageLimitsCommand !== undefined,
+                allowSideChat: sideChatCommandAvailable,
+                allowCompact: privateCompactEnabled && !discussionHasNonPromptContent,
+              })
+            ? gt`Open the member thread to run this command.`
+            : !(run ? canUpdate : canStart)
+              ? run
+                ? gt`You don’t have permission to update this discussion.`
+                : gt`You don’t have permission to start a discussion.`
+              : available === false
+                ? gt`This server doesn’t support discussions.`
+                : !input && !baseRef
+                  ? gt`Open a Git project with at least one commit.`
+                  : !entries.length || unavailable
+                    ? gt`Choose available models.`
+                    : runtimeModeCeilingDenial
+                      ? runtimeModeCeilingDenial
+                      : invalidMentionError !== null
+                        ? invalidMentionError
+                        : selections.length < 2
+                          ? null
+                          : mode === "single" && recipients.length !== 1
+                            ? gt`Choose one person`
+                            : mode === "independent" && recipients.length < 2
+                              ? gt`Choose at least two models`
+                              : !recipients.length
+                                ? gt`Who should respond?`
+                                : null;
   const clearSent = (sent: typeof currentDraft) => {
     const store = useComposerDraftStore.getState();
     if (
@@ -1594,9 +1630,6 @@ export function DiscussionComposer({
       autopilotRecord?.status === "running" &&
       autopilotRecord.phase === "discussing",
   );
-  const autopilotDisplay = deriveDiscussionAutopilotDisplay(autopilotRecord, m, {
-    hasPendingDiscussionRequest,
-  });
   const canMutateAutopilot =
     supportsDiscussionAutopilot &&
     !!run &&
@@ -1606,6 +1639,55 @@ export function DiscussionComposer({
     run.status !== "paused" &&
     canOperateThread &&
     canUpdate;
+  const shouldPreflightAutopilotResume = canMutateAutopilot && autopilotRecord?.status === "paused";
+  const autopilotTargetThreadId =
+    autopilotRecord?.activeThreadId ?? autopilotRecord?.implementer.continueThreadId;
+  const autopilotTargetShell = useQuietThreadShell(
+    shouldPreflightAutopilotResume && autopilotTargetThreadId !== undefined
+      ? scopeThreadRef(environmentId, autopilotTargetThreadId)
+      : null,
+  );
+  const autopilotResumePreflightQuery = useEnvironmentQuery(
+    shouldPreflightAutopilotResume && run
+      ? serverEnvironment.discussionAutopilotResumePreflight({
+          environmentId,
+          input: { runId: run.runId },
+        })
+      : null,
+  );
+  const autopilotResumePreflight =
+    shouldPreflightAutopilotResume && autopilotResumePreflightQuery.data
+      ? autopilotResumePreflightQuery.data
+      : null;
+  const autopilotTargetBindingKey =
+    shouldPreflightAutopilotResume && autopilotRecord
+      ? JSON.stringify([
+          autopilotRecord.autopilotId,
+          autopilotSeq,
+          autopilotTargetThreadId ?? null,
+          autopilotTargetShell?.modelSelection ?? null,
+          autopilotTargetShell?.runtimeMode ?? null,
+          autopilotTargetShell?.interactionMode ?? null,
+          autopilotTargetShell?.worktreePath ?? null,
+          autopilotTargetShell?.archivedAt ?? null,
+          autopilotTargetShell?.deletedAt ?? null,
+          autopilotTargetShell?.settledOverride ?? null,
+        ])
+      : null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- refreshes Autopilot resume preflight when the bound implementation thread changes while paused
+  useEffect(() => {
+    if (!shouldPreflightAutopilotResume || !run || autopilotTargetBindingKey === null) return;
+    appAtomRegistry.refresh(
+      serverEnvironment.discussionAutopilotResumePreflight({
+        environmentId,
+        input: { runId: run.runId },
+      }),
+    );
+  }, [autopilotTargetBindingKey, environmentId, run, shouldPreflightAutopilotResume]);
+  const autopilotDisplay = deriveDiscussionAutopilotDisplay(autopilotRecord, m, {
+    hasPendingDiscussionRequest,
+    resumePreflight: autopilotResumePreflight,
+  });
   const canStopActiveAutopilot =
     supportsDiscussionAutopilot &&
     !!run &&
@@ -1626,6 +1708,11 @@ export function DiscussionComposer({
     canMutateAutopilot &&
     audience === null &&
     (autopilotDisplay?.canEditRule === true || entries.length > 0);
+  const canStartNewAutopilot =
+    canConfigureAutopilot &&
+    (autopilotRecord === null ||
+      !isDiscussionAutopilotActive(autopilotRecord) ||
+      canStopActiveAutopilot);
   const autopilotOwnsStageReviewBanner = (
     stageReview: Pick<DiscussionStageReviewRecord, "reviewId" | "autopilotId"> | null | undefined,
   ) =>
@@ -1643,14 +1730,71 @@ export function DiscussionComposer({
     setMutatingAutopilot(false);
     return ok;
   };
-  const handleResumeAutopilot = async () => {
+  const handleResumeAutopilot = async (resumeOptions?: {
+    readonly confirmedReauthorization?: boolean | undefined;
+  }) => {
     if (!run || !canMutateAutopilot || mutatingAutopilot) return false;
     setMutatingAutopilot(true);
+    let expectedAutopilotId = autopilotRecord?.autopilotId;
+    let expectedPausedSeq = autopilotSeq ?? undefined;
+    let confirmedBinding =
+      resumeOptions?.confirmedReauthorization === true &&
+      autopilotResumePreflight?._tag === "reauthorize" &&
+      autopilotResumePreflight.autopilotId === autopilotRecord?.autopilotId &&
+      autopilotResumePreflight.pausedSeq === autopilotSeq
+        ? autopilotResumePreflight.currentBinding
+        : undefined;
+    if (confirmedBinding === undefined) {
+      const check = await preflightDiscussionAutopilotResume({
+        environmentId,
+        runId: run.runId,
+      });
+      if (check.ok) {
+        if (check.preflight._tag === "unrecoverable") {
+          appAtomRegistry.refresh(
+            serverEnvironment.discussionAutopilotResumePreflight({
+              environmentId,
+              input: { runId: run.runId },
+            }),
+          );
+          toastManager.add({
+            type: "error",
+            title: gt`Could not resume Autopilot`,
+            description: formatDiscussionAutopilotResumeUnrecoverableReason(
+              check.preflight.reasonCode,
+              check.preflight.reason,
+              m,
+            ),
+          });
+          setMutatingAutopilot(false);
+          return false;
+        }
+        if (check.preflight._tag === "reauthorize") {
+          appAtomRegistry.refresh(
+            serverEnvironment.discussionAutopilotResumePreflight({
+              environmentId,
+              input: { runId: run.runId },
+            }),
+          );
+          // Never confirm updated bindings from an unconfirmed entry point (e.g., Command Palette);
+          // open the confirmation dialog so the user reviews the exact Old -> New diff first.
+          if (canConfigureAutopilot) {
+            setAutopilotDialogMode("edit");
+          }
+          setMutatingAutopilot(false);
+          return false;
+        }
+        expectedAutopilotId = check.preflight.autopilotId;
+        expectedPausedSeq = check.preflight.pausedSeq;
+        confirmedBinding = check.preflight.binding;
+      }
+    }
     const outcome = await resumeDiscussionAutopilot({
       environmentId,
       runId: run.runId,
-      expectedAutopilotId: autopilotRecord?.autopilotId,
-      expectedPausedSeq: autopilotSeq ?? undefined,
+      expectedAutopilotId,
+      expectedPausedSeq,
+      ...(confirmedBinding === undefined ? {} : { confirmedBinding }),
       onUpdated: refresh,
     });
     setMutatingAutopilot(false);
@@ -1668,11 +1812,16 @@ export function DiscussionComposer({
     return ok;
   };
   const openAutopilotConfigStable = useStableCallback(() => {
-    if (!canConfigureAutopilot) return;
-    setAutopilotDialogOpen(true);
+    if (autopilotDisplay?.canEditRule === true) {
+      if (!canConfigureAutopilot) return;
+      setAutopilotDialogMode("edit");
+      return;
+    }
+    if (!canStartNewAutopilot) return;
+    setAutopilotDialogMode("start");
   });
   const pauseAutopilotStable = useStableCallback(handlePauseAutopilot);
-  const resumeAutopilotStable = useStableCallback(handleResumeAutopilot);
+  const resumeAutopilotStable = useStableCallback(() => handleResumeAutopilot());
   const stopAutopilotStable = useStableCallback(handleStopAutopilot);
   const autopilotControllerCanPause = canMutateAutopilot && autopilotDisplay?.canPause === true;
   const autopilotControllerCanResume = canMutateAutopilot && autopilotDisplay?.canResume === true;
@@ -2042,6 +2191,15 @@ export function DiscussionComposer({
       const ids = boundAttachmentIds(attachments, snapshot.attachments);
       const context = buildMessageContext({
         ...snapshot,
+        threadContexts: referencedThreadContexts({
+          prompt: text,
+          threadContexts: snapshot.threadContexts,
+        }),
+        discussionContexts: referencedDiscussionContexts({
+          prompt: text,
+          discussionContexts: snapshot.discussionContexts,
+        }),
+        environmentContexts: [],
         attachments: snapshot.attachments.map((attachment, index) => ({
           attachment,
           attachmentId: ids[index]!,
@@ -2374,14 +2532,26 @@ export function DiscussionComposer({
     <RuntimeModeLimitsTargetContext value={runtimeModeLimitsFor}>
       {members.length > 0 && (input || members.length > 1) ? (
         <DiscussionAudience
-          members={members.map(({ name, instanceId }, i) => ({
-            name,
-            provider: providers.find((item) => item.instanceId === instanceId),
-            selection: selections[i]!,
-            modelLabel:
-              options.get(instanceId)?.find((option) => option.slug === selections[i]?.model)
-                ?.name ?? selections[i]!.model,
-          }))}
+          members={members.map(({ name, instanceId }, i) => {
+            const account = resolveDiscussionAccountDisplay({
+              instanceId,
+              providers,
+              protocolName: name,
+              peerInstanceIds: members.map((item) => item.instanceId),
+            });
+            return {
+              name,
+              accountTag: account.tag,
+              accountFullLabel: account.fullLabel,
+              showIconBadge: account.showIconBadge,
+              iconBadgeText: account.iconBadgeText,
+              provider: providers.find((item) => item.instanceId === instanceId),
+              selection: selections[i]!,
+              modelLabel:
+                options.get(instanceId)?.find((option) => option.slug === selections[i]?.model)
+                  ?.name ?? selections[i]!.model,
+            };
+          })}
           recipients={recipients}
           disabled={busy}
           mentioned={!!mentioned?.length || effectiveResponse === "share"}
@@ -3031,10 +3201,11 @@ export function DiscussionComposer({
           onClose={() => setImplementDialogRequest(null)}
         />
       ) : null}
-      {autopilotDialogOpen &&
+      {autopilotDialogMode !== null &&
       ((canConfigureAutopilot && run && input && data) || canPreConfigureAutopilot) ? (
         <DiscussionAutopilotDialog
           environmentId={environmentId}
+          projectId={project}
           gitCwd={gitCwd ?? null}
           runId={run ? run.runId : null}
           discussionInput={input ?? null}
@@ -3049,12 +3220,14 @@ export function DiscussionComposer({
           pickerOptions={pickerOptions}
           autopilotRecord={run ? autopilotRecord : null}
           autopilotSeq={run ? autopilotSeq : null}
+          resumePreflight={run ? autopilotResumePreflight : null}
+          forceStartNew={autopilotDialogMode === "start"}
           draftConfig={!run ? draftAutopilotConfig : null}
           initialRuntimeMode={compatibleRuntimeMode}
           onOpenProviderSetup={onOpenProviderSetup}
           onUpdated={refresh}
           onSaveDraft={!run ? setDraftAutopilotConfig : undefined}
-          onClose={() => setAutopilotDialogOpen(false)}
+          onClose={() => setAutopilotDialogMode(null)}
         />
       ) : null}
       {sideChatPickerOpen && canStartSideChat ? (
@@ -3233,16 +3406,31 @@ export function DiscussionComposer({
           {supportsDiscussionAutopilot && autopilotRecord && audience === null ? (
             <div className="mx-auto w-full min-w-0 max-w-(--chat-content-max-width) pt-2">
               <DiscussionAutopilotStatusBar
+                environmentId={environmentId}
+                gitCwd={gitCwd ?? null}
                 record={autopilotRecord}
+                resumePreflight={autopilotResumePreflight}
+                providers={providers}
+                options={options}
                 canMutate={canMutateAutopilot}
                 canStopActive={canStopActiveAutopilot}
                 mutating={mutatingAutopilot}
                 onOpenThread={handleOpenImplementationThread}
-                onEditRule={canConfigureAutopilot ? () => setAutopilotDialogOpen(true) : undefined}
+                onEditRule={
+                  canConfigureAutopilot ? () => setAutopilotDialogMode("edit") : undefined
+                }
                 onPause={canMutateAutopilot ? () => void handlePauseAutopilot() : undefined}
-                onResume={canMutateAutopilot ? () => void handleResumeAutopilot() : undefined}
+                onResume={
+                  canMutateAutopilot
+                    ? () =>
+                        void handleResumeAutopilot({
+                          confirmedReauthorization:
+                            autopilotDisplay?.resumeActionKind === "reauthorize",
+                        })
+                    : undefined
+                }
                 onStop={canStopActiveAutopilot ? () => void handleStopAutopilot() : undefined}
-                onStart={canConfigureAutopilot ? () => setAutopilotDialogOpen(true) : undefined}
+                onStart={canStartNewAutopilot ? () => setAutopilotDialogMode("start") : undefined}
               />
             </div>
           ) : null}
@@ -3353,19 +3541,34 @@ export function DiscussionComposer({
               <div className="relative min-w-0">
                 {supportsDiscussionAutopilot && autopilotRecord && audience === null ? (
                   <DiscussionAutopilotStatusBar
+                    environmentId={environmentId}
+                    gitCwd={gitCwd ?? null}
                     record={autopilotRecord}
                     hasPendingDiscussionRequest={hasPendingDiscussionRequest}
+                    resumePreflight={autopilotResumePreflight}
+                    providers={providers}
+                    options={options}
                     canMutate={canMutateAutopilot}
                     canStopActive={canStopActiveAutopilot}
                     mutating={mutatingAutopilot}
                     onOpenThread={handleOpenImplementationThread}
                     onEditRule={
-                      canConfigureAutopilot ? () => setAutopilotDialogOpen(true) : undefined
+                      canConfigureAutopilot ? () => setAutopilotDialogMode("edit") : undefined
                     }
                     onPause={canMutateAutopilot ? () => void handlePauseAutopilot() : undefined}
-                    onResume={canMutateAutopilot ? () => void handleResumeAutopilot() : undefined}
+                    onResume={
+                      canMutateAutopilot
+                        ? () =>
+                            void handleResumeAutopilot({
+                              confirmedReauthorization:
+                                autopilotDisplay?.resumeActionKind === "reauthorize",
+                            })
+                        : undefined
+                    }
                     onStop={canStopActiveAutopilot ? () => void handleStopAutopilot() : undefined}
-                    onStart={canConfigureAutopilot ? () => setAutopilotDialogOpen(true) : undefined}
+                    onStart={
+                      canStartNewAutopilot ? () => setAutopilotDialogMode("start") : undefined
+                    }
                   />
                 ) : null}
                 <div
@@ -3390,7 +3593,7 @@ export function DiscussionComposer({
                     (canConfigureAutopilot && autopilotRecord === null) || canPreConfigureAutopilot
                   }
                   autopilotArmed={!run && draftAutopilotConfig !== null}
-                  onOpenAutopilot={() => setAutopilotDialogOpen(true)}
+                  onOpenAutopilot={() => setAutopilotDialogMode("start")}
                   onSelectGroup={() => {
                     if (effectiveResponse === "normal" || effectiveResponse === "free") return;
                     setResponse(canUseMultiMemberModes ? lastGroupResponse : "normal");
@@ -3611,14 +3814,27 @@ export function DiscussionComposer({
                             })),
                         }),
                         discussion: {
+                          runId: run?.runId ?? null,
                           controls: controlsBar,
                           members:
                             mode === "single" || mode === "independent"
                               ? []
-                              : activeEligible.map((index) => ({
-                                  index,
-                                  name: members[index]?.name ?? "",
-                                })),
+                              : activeEligible.map((index) => {
+                                  const member = members[index];
+                                  const account = member
+                                    ? resolveDiscussionAccountDisplay({
+                                        instanceId: member.instanceId,
+                                        providers,
+                                        protocolName: member.name,
+                                        peerInstanceIds: members.map((item) => item.instanceId),
+                                      })
+                                    : null;
+                                  return {
+                                    index,
+                                    name: member?.name ?? "",
+                                    accountTag: account?.tag ?? null,
+                                  };
+                                }),
                           promptTokenOptions,
                           skills,
                           onModel: () => setPicker("members"),
@@ -3753,6 +3969,7 @@ export function DiscussionComposer({
               onUnarchiveDiscussion={run && !ended && archived ? unarchiveDiscussion : undefined}
               onReopenDiscussion={run && ended ? reopenDiscussion : undefined}
               onCloseMobile={isMobile ? () => setOpenMobile(false) : undefined}
+              visible={sidebarVisible}
               implementations={linkableImplementations.implementations}
               onImplementWithMember={
                 canDispatchImplementation

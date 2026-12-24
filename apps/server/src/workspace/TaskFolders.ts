@@ -27,6 +27,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
+import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -38,6 +39,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
@@ -247,6 +249,15 @@ export class TaskFolders extends Context.Service<
       readonly path: string;
       readonly force: boolean;
       readonly projectCommands: ProjectCommandsNow;
+      readonly requireHeadReachableFromBranch?: boolean;
+      readonly inspect?: (
+        checkout: TaskFolderCheckout,
+        phase: "teardown" | "remove",
+      ) => Effect.Effect<{
+        readonly keep: string | null;
+        readonly force: boolean;
+        readonly allowUntracked?: boolean;
+      }>;
     }) => Effect.Effect<void, TaskFolderError | GitCommandError>;
     /**
      * Threads using the worktree at `worktreePath`, archived ones included: at it or in a folder
@@ -456,6 +467,15 @@ const make = Effect.gen(function* () {
 
   const exists = (target: string) =>
     fileSystem.exists(target).pipe(Effect.orElseSucceed(() => false));
+  const probePath = (targetPath: string) =>
+    fileSystem.lstat(targetPath).pipe(
+      Effect.as("present" as const),
+      Effect.catch((error) =>
+        Effect.succeed(
+          error.reason._tag === "NotFound" ? ("absent" as const) : ("unreadable" as const),
+        ),
+      ),
+    );
   // Git needs a gitfile or a `.git` directory with HEAD; tools can leave just `.git/info/exclude`.
   const isRepository = Effect.fnUntraced(function* (folder: string) {
     const entry = path.join(folder, ".git");
@@ -944,7 +964,9 @@ const make = Effect.gen(function* () {
         yield* fileSystem.remove(target);
         return true;
       }
-      if (!(yield* exists(target))) return true;
+      const presence = yield* probePath(target);
+      if (presence === "absent") return true;
+      if (presence === "unreadable") return false;
       if ((yield* fileSystem.stat(target)).type !== "Directory") return false;
       if (yield* isRepository(target)) return false;
       let empty = true;
@@ -958,7 +980,9 @@ const make = Effect.gen(function* () {
   const holdsOnlyLinks: (target: string) => Effect.Effect<boolean, PlatformError.PlatformError> =
     Effect.fnUntraced(function* (target) {
       if (Option.isSome(yield* fileSystem.readLink(target).pipe(Effect.option))) return true;
-      if (!(yield* exists(target))) return true;
+      const presence = yield* probePath(target);
+      if (presence === "absent") return true;
+      if (presence === "unreadable") return false;
       if ((yield* fileSystem.stat(target)).type !== "Directory") return false;
       if (yield* isRepository(target)) return false;
       for (const { name, type } of yield* fileSystem.readDirectoryEntries(target)) {
@@ -1024,12 +1048,21 @@ const make = Effect.gen(function* () {
     force: boolean,
     deleteBranch: string | undefined,
     allowUntracked = false,
+    requireHeadReachableFromBranch = false,
+    preStaged?: {
+      readonly stagedPath: string;
+      readonly adminDir: string;
+      readonly commonDir: string;
+      readonly skipPhysicalDelete?: boolean;
+    },
   ) {
     yield* git.removeWorktree({
       cwd: checkout.repositoryPath,
       path: checkout.worktreePath,
       force,
       allowUntracked,
+      ...(requireHeadReachableFromBranch ? { requireHeadReachableFromBranch: true } : {}),
+      ...(preStaged === undefined ? {} : { preStaged }),
     });
     if (deleteBranch !== undefined) {
       yield* git
@@ -1046,6 +1079,9 @@ const make = Effect.gen(function* () {
     taskFolder: TaskFolder,
     input: Omit<Parameters<TaskFolders["Service"]["remove"]>[0], "root"> & {
       readonly checkUnused?: Effect.Effect<void, TaskFolderError>;
+      /** When true, pre-inspects every checkout before deleting any one so failures leave zero partial deletions. */
+      readonly allOrNothingInspect?: boolean;
+      readonly requireHeadReachableFromBranch?: boolean;
     },
     /** Repositories whose `deleteBranch` is not this folder's to delete. */
     keepBranchIn: ReadonlySet<string> = new Set(),
@@ -1099,6 +1135,744 @@ const make = Effect.gen(function* () {
     }
     // Teardown can take minutes. A thread may have joined before Git gets its turn.
     if (input.checkUnused) yield* input.checkUnused;
+    if (input.allOrNothingInspect === true && input.inspect !== undefined) {
+      // True Two-Phase Stage-and-Commit across ALL checkouts: inspect every checkout, move every
+      // existing checkout deepest-first into a sibling staging dir, re-verify lock/dirty/op/HEAD
+      // reachability on EVERY staged checkout before deleting ANY checkout or updating `store`.
+      const orderedCheckouts: ReadonlyArray<TaskFolderCheckout & { readonly isProject: boolean }> =
+        [
+          ...taskFolder.repositories
+            .toSorted((left, right) => depth(right.worktreePath) - depth(left.worktreePath))
+            .map((repo) => ({ ...repo, isProject: false })),
+          ...(taskFolder.projectIsWorktree
+            ? [
+                {
+                  worktreePath: taskFolder.projectPath,
+                  repositoryPath: taskFolder.projectRoot,
+                  isProject: true,
+                },
+              ]
+            : []),
+        ];
+      const existingCheckouts: Array<{
+        readonly checkout: TaskFolderCheckout & { readonly isProject: boolean };
+        readonly force: boolean;
+        readonly allowUntracked: boolean;
+      }> = [];
+      const absentBeforeRemovalPaths = new Set<string>();
+      const unrestoredPaths = new Set<string>();
+      let rootGoneConfirmed = false;
+      let rootStoreRemoved = false;
+      let storeReconciled = false;
+
+      const isTaskFolderRootPath = (targetPath: string) =>
+        isWithinRoot(path, taskFolder.root, targetPath) &&
+        isWithinRoot(path, targetPath, taskFolder.root);
+
+      const removeRootFromStore = Effect.gen(function* () {
+        if (rootStoreRemoved || !input.forget) return;
+        yield* store.remove(taskFolder.root);
+        rootStoreRemoved = true;
+        storeReconciled = true;
+        neverLaidOut.delete(taskFolder.root);
+      }).pipe(Effect.uninterruptible);
+
+      const reconcileTaskFolderStore = Effect.gen(function* () {
+        if (storeReconciled || rootStoreRemoved || !input.forget) return;
+        const rootAbsent = rootGoneConfirmed || (yield* probePath(taskFolder.root)) === "absent";
+        if (rootAbsent) {
+          yield* removeRootFromStore;
+          return;
+        }
+        const droppedPaths = [...removed, ...unrestoredPaths, ...absentBeforeRemovalPaths];
+        if (droppedPaths.length === 0) return;
+        storeReconciled = true;
+        const remainingRepos = taskFolder.repositories.filter(
+          (repo) =>
+            !droppedPaths.some((droppedPath) => isWithinRoot(path, repo.worktreePath, droppedPath)),
+        );
+        yield* store.put({ ...taskFolder, repositories: remainingRepos });
+      }).pipe(Effect.uninterruptible);
+
+      const resolvedMeta: Array<{
+        readonly checkout: TaskFolderCheckout & { readonly isProject: boolean };
+        readonly force: boolean;
+        readonly allowUntracked: boolean;
+        readonly adminDir: string;
+        readonly commonDir: string;
+      }> = [];
+      const stageToken = (yield* randomUuidV4).replace(/-/g, "").slice(0, 16);
+      const stagingDir = path.join(path.dirname(taskFolder.root), `.t3-stage-rm-${stageToken}`);
+
+      const preStagePassed = yield* Effect.gen(function* () {
+        let hasUnreadableCheckout = false;
+        for (const checkout of orderedCheckouts) {
+          const presence = yield* probePath(checkout.worktreePath);
+          if (presence === "absent") {
+            absentBeforeRemovalPaths.add(checkout.worktreePath);
+            if (isTaskFolderRootPath(checkout.worktreePath)) {
+              rootGoneConfirmed = true;
+            }
+            continue;
+          }
+          if (presence === "unreadable") {
+            hasUnreadableCheckout = true;
+            kept.push({
+              path: checkout.worktreePath,
+              reason: "Could not inspect worktree directory.",
+            });
+            continue;
+          }
+          if (hasUnreadableCheckout) continue;
+          const verdict = yield* inspect(checkout, "remove");
+          if (verdict.keep !== null) {
+            kept.push({ path: checkout.worktreePath, reason: verdict.keep });
+          } else {
+            existingCheckouts.push({
+              checkout,
+              force: verdict.force,
+              allowUntracked: verdict.allowUntracked === true,
+            });
+          }
+        }
+        if (hasUnreadableCheckout || kept.length > 0) {
+          return false;
+        }
+        for (const entry of existingCheckouts) {
+          const revRes = yield* gitDriver
+            .execute({
+              operation: "TaskFolders.stageRemove.resolveGitDirs",
+              cwd: entry.checkout.worktreePath,
+              args: ["rev-parse", "--absolute-git-dir", "--git-common-dir"],
+              allowNonZeroExit: true,
+              timeoutMs: 30_000,
+            })
+            .pipe(Effect.orElseSucceed(() => null));
+          const lines =
+            revRes !== null && revRes.exitCode === 0
+              ? revRes.stdout
+                  .split(/\r?\n/)
+                  .map((line) => line.trim())
+                  .filter((line) => line.length > 0)
+              : [];
+          if (lines.length < 2) {
+            kept.push({
+              path: entry.checkout.worktreePath,
+              reason: "Could not resolve Git worktree metadata before removal.",
+            });
+            return false;
+          }
+          resolvedMeta.push({
+            ...entry,
+            adminDir: path.resolve(entry.checkout.worktreePath, lines[0]!),
+            commonDir: path.resolve(entry.checkout.worktreePath, lines[1]!),
+          });
+        }
+        return yield* fileSystem.makeDirectory(stagingDir, { recursive: true }).pipe(
+          Effect.as(true),
+          Effect.catch((cause) => {
+            kept.push({ path: taskFolder.root, reason: failureDetail(cause) });
+            return Effect.succeed(false);
+          }),
+        );
+      }).pipe(
+        Effect.onExit((exit) =>
+          (Exit.isFailure(exit) || !exit.value) && absentBeforeRemovalPaths.size > 0
+            ? reconcileTaskFolderStore.pipe(Effect.ignoreCause({ log: true }))
+            : Effect.void,
+        ),
+      );
+      if (!preStagePassed) {
+        return { removed: [], kept };
+      }
+
+      const staged: Array<{
+        readonly checkout: TaskFolderCheckout & { readonly isProject: boolean };
+        readonly force: boolean;
+        readonly allowUntracked: boolean;
+        readonly adminDir: string;
+        readonly commonDir: string;
+        readonly stagedPath: string;
+        readonly adminBackupPath: string;
+      }> = [];
+      const restoreMissingBackupEntries: (
+        backupDir: string,
+        destDir: string,
+      ) => Effect.Effect<boolean> = Effect.fnUntraced(function* (backupDir, destDir) {
+        const backupPresence = yield* probePath(backupDir);
+        if (backupPresence !== "present") return false;
+        const destPresence = yield* probePath(destDir);
+        if (destPresence === "unreadable") return false;
+        if (destPresence === "absent") {
+          const copied = yield* Effect.result(fileSystem.copy(backupDir, destDir));
+          return Result.isSuccess(copied);
+        }
+        const entriesRes = yield* Effect.result(fileSystem.readDirectoryEntries(backupDir));
+        if (Result.isFailure(entriesRes)) return false;
+        let allRestored = true;
+        for (const entry of entriesRes.success) {
+          const src = path.join(backupDir, entry.name);
+          const dst = path.join(destDir, entry.name);
+          const dstPresence = yield* probePath(dst);
+          if (dstPresence === "unreadable") {
+            allRestored = false;
+            continue;
+          }
+          if (entry.type === "Directory") {
+            if (dstPresence === "absent") {
+              const copiedDir = yield* Effect.result(fileSystem.copy(src, dst));
+              if (Result.isFailure(copiedDir)) allRestored = false;
+            } else {
+              const subOk = yield* restoreMissingBackupEntries(src, dst);
+              if (!subOk) allRestored = false;
+            }
+            continue;
+          }
+          // Preserve intact files in `destDir` (such as a live user `locked` file).
+          if (dstPresence === "present") continue;
+          const copiedFile = yield* Effect.result(fileSystem.copy(src, dst));
+          if (Result.isFailure(copiedFile)) allRestored = false;
+        }
+        return allRestored;
+      });
+
+      const rollbackEntries = Effect.fnUntraced(function* (
+        entriesToRestore: ReadonlyArray<(typeof staged)[number]>,
+      ): Effect.fn.Return<ReadonlyArray<string>> {
+        const restoredBackupByStagedPath = new Map<string, string>();
+        const failedRenameWorktreePaths: string[] = [];
+        for (const entry of entriesToRestore) {
+          const backupPresence = yield* probePath(entry.adminBackupPath);
+          if (backupPresence !== "present") continue;
+          const restoredOk = yield* restoreMissingBackupEntries(
+            entry.adminBackupPath,
+            entry.adminDir,
+          );
+          if (restoredOk) {
+            restoredBackupByStagedPath.set(entry.stagedPath, entry.adminBackupPath);
+          }
+        }
+        // Restore shallowest-first (reverse of deepest-first staging) so parent directories exist
+        // before nested companion worktrees move back inside them.
+        for (let index = entriesToRestore.length - 1; index >= 0; index -= 1) {
+          const entry = entriesToRestore[index]!;
+          if ((yield* probePath(entry.stagedPath)) === "absent") continue;
+          const renameRes = yield* Effect.result(
+            fileSystem.rename(entry.stagedPath, entry.checkout.worktreePath),
+          );
+          if (Result.isFailure(renameRes)) {
+            failedRenameWorktreePaths.push(entry.checkout.worktreePath);
+            restoredBackupByStagedPath.delete(entry.stagedPath);
+            const renameReason = `Failed to restore staged worktree to '${entry.checkout.worktreePath}': ${failureDetail(renameRes.failure)}`;
+            const existingKept = kept.find((item) => item.path === entry.checkout.worktreePath);
+            if (existingKept !== undefined) {
+              existingKept.reason = renameReason;
+            } else {
+              kept.push({ path: entry.checkout.worktreePath, reason: renameReason });
+            }
+          }
+        }
+        // Delete ONLY backups whose adminDir AND staged directory were both restored cleanly.
+        for (const backupPath of restoredBackupByStagedPath.values()) {
+          yield* fileSystem
+            .remove(backupPath, { recursive: true, force: true })
+            .pipe(Effect.ignoreCause({ log: true }));
+        }
+        yield* removeEmptyDirectory(stagingDir).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.ignoreCause({ log: true }),
+        );
+        return failedRenameWorktreePaths;
+      }, Effect.uninterruptible);
+
+      const inspectStagedCheckoutIntegrity = Effect.fnUntraced(function* (
+        entry: (typeof staged)[number],
+      ): Effect.fn.Return<"intact" | "damaged" | "unverified"> {
+        const gitFilePresence = yield* probePath(path.join(entry.stagedPath, ".git"));
+        if (gitFilePresence === "absent") return "damaged";
+        if (gitFilePresence === "unreadable") return "unverified";
+        const backupPresence = yield* probePath(entry.adminBackupPath);
+        if (backupPresence === "unreadable") return "unverified";
+        const gitDirForCheck =
+          backupPresence === "present" ? entry.adminBackupPath : entry.adminDir;
+        const boundEnv = {
+          GIT_DIR: gitDirForCheck,
+          GIT_COMMON_DIR: entry.commonDir,
+          GIT_WORK_TREE: entry.stagedPath,
+          GIT_OPTIONAL_LOCKS: "0",
+        };
+        const diffRes = yield* gitDriver
+          .execute({
+            operation: "TaskFolders.phase2B.verifyIntactDiff",
+            cwd: entry.stagedPath,
+            args: ["diff-files", "--quiet"],
+            env: boundEnv,
+            allowNonZeroExit: true,
+            timeoutMs: 30_000,
+          })
+          .pipe(Effect.orElseSucceed(() => null));
+        if (diffRes === null) return "unverified";
+        if (diffRes.exitCode === 1) return "damaged";
+        if (diffRes.exitCode !== 0) return "unverified";
+        if (!entry.allowUntracked) {
+          const othersRes = yield* gitDriver
+            .execute({
+              operation: "TaskFolders.phase2B.verifyIntactUntracked",
+              cwd: entry.stagedPath,
+              args: ["ls-files", "--others", "--exclude-standard", "-z"],
+              env: boundEnv,
+              allowNonZeroExit: true,
+              maxOutputBytes: 4_096,
+              timeoutMs: 30_000,
+            })
+            .pipe(Effect.orElseSucceed(() => null));
+          if (othersRes === null || othersRes.exitCode !== 0 || othersRes.stdoutTruncated) {
+            return "unverified";
+          }
+          if (othersRes.stdout.length > 0) return "damaged";
+        }
+        return "intact";
+      });
+
+      const rollbackStagedAndMetadata = Effect.gen(function* () {
+        const failedRenames = yield* rollbackEntries(staged);
+        for (const failedPath of failedRenames) {
+          unrestoredPaths.add(failedPath);
+        }
+        if (unrestoredPaths.size > 0 || absentBeforeRemovalPaths.size > 0) {
+          yield* reconcileTaskFolderStore.pipe(Effect.ignoreCause({ log: true }));
+        }
+      }).pipe(Effect.uninterruptible);
+
+      const verifyStagedCheckout = Effect.fnUntraced(function* (
+        entry: (typeof staged)[number],
+      ): Effect.fn.Return<string | null> {
+        const lockPresence = yield* probePath(path.join(entry.adminDir, "locked"));
+        if (lockPresence !== "absent") {
+          return lockPresence === "present"
+            ? "Worktree is locked. Unlock it before removing the worktree."
+            : "Could not inspect the worktree lock state.";
+        }
+        const modulesPresence = yield* probePath(path.join(entry.adminDir, "modules"));
+        if (modulesPresence !== "absent") {
+          return "Worktrees containing submodules cannot be removed.";
+        }
+        for (const marker of [
+          "MERGE_HEAD",
+          "REBASE_HEAD",
+          "CHERRY_PICK_HEAD",
+          "REVERT_HEAD",
+          "BISECT_LOG",
+          "BISECT_START",
+          "rebase-merge",
+          "rebase-apply",
+        ]) {
+          const presence = yield* probePath(path.join(entry.adminDir, marker));
+          if (presence !== "absent") {
+            return `Worktree has an in-progress or unreadable Git operation (${marker}).`;
+          }
+        }
+        const seqPath = path.join(entry.adminDir, "sequencer");
+        const seqPresence = yield* probePath(seqPath);
+        if (seqPresence === "unreadable") {
+          return "Worktree has unreadable Git sequencer state.";
+        }
+        if (seqPresence === "present") {
+          const entries = yield* fileSystem
+            .readDirectory(seqPath)
+            .pipe(Effect.orElseSucceed(() => null));
+          if (entries === null || entries.length > 0) {
+            return "Worktree has an in-progress Git sequencer operation.";
+          }
+        }
+        const boundEnv = {
+          GIT_DIR: entry.adminDir,
+          GIT_WORK_TREE: entry.stagedPath,
+          GIT_OPTIONAL_LOCKS: "0",
+        };
+        const statusRes = yield* gitDriver
+          .execute({
+            operation: "TaskFolders.stageRemove.status",
+            cwd: entry.stagedPath,
+            args: [
+              "status",
+              "--porcelain",
+              entry.allowUntracked ? "--untracked-files=no" : "--untracked-files=normal",
+              "--ignore-submodules=none",
+            ],
+            env: boundEnv,
+            allowNonZeroExit: true,
+            timeoutMs: 30_000,
+          })
+          .pipe(Effect.orElseSucceed(() => null));
+        if (
+          statusRes === null ||
+          statusRes.exitCode !== 0 ||
+          statusRes.stdout !== "" ||
+          statusRes.stdoutTruncated
+        ) {
+          return "Worktree has uncommitted or unreadable changes.";
+        }
+        if (input.requireHeadReachableFromBranch === true) {
+          const symRef = yield* gitDriver
+            .execute({
+              operation: "TaskFolders.stageRemove.headBranch",
+              cwd: entry.stagedPath,
+              args: ["symbolic-ref", "--quiet", "HEAD"],
+              env: boundEnv,
+              allowNonZeroExit: true,
+              timeoutMs: 30_000,
+            })
+            .pipe(Effect.orElseSucceed(() => null));
+          if (symRef === null) {
+            return "Could not verify worktree HEAD branch.";
+          }
+          if (symRef.exitCode !== 0) {
+            const headRes = yield* gitDriver
+              .execute({
+                operation: "TaskFolders.stageRemove.headOid",
+                cwd: entry.stagedPath,
+                args: ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+                env: boundEnv,
+                allowNonZeroExit: true,
+                timeoutMs: 30_000,
+              })
+              .pipe(Effect.orElseSucceed(() => null));
+            const headOid = headRes !== null && headRes.exitCode === 0 ? headRes.stdout.trim() : "";
+            if (!/^[0-9a-f]{40,64}$/i.test(headOid)) {
+              return "Worktree has an unreadable detached HEAD commit.";
+            }
+            const containsRes = yield* gitDriver
+              .execute({
+                operation: "TaskFolders.stageRemove.headReachable",
+                cwd: entry.stagedPath,
+                args: [
+                  "for-each-ref",
+                  "--count=1",
+                  "--contains",
+                  headOid,
+                  "--format=%(refname)",
+                  "refs/heads",
+                ],
+                env: boundEnv,
+                allowNonZeroExit: true,
+                timeoutMs: 30_000,
+              })
+              .pipe(Effect.orElseSucceed(() => null));
+            if (
+              containsRes === null ||
+              containsRes.exitCode !== 0 ||
+              containsRes.stdout.trim().length === 0
+            ) {
+              return "Worktree is on a detached HEAD commit not contained in any local branch.";
+            }
+          }
+        }
+        return null;
+      });
+
+      const phase1Passed = yield* Effect.gen(function* () {
+        for (let index = 0; index < resolvedMeta.length; index += 1) {
+          const entry = resolvedMeta[index]!;
+          const stagedPath = path.join(stagingDir, `wt-${index}`);
+          const adminBackupPath = path.join(stagingDir, `admin-${index}`);
+          const renamed = yield* Effect.result(
+            fileSystem.rename(entry.checkout.worktreePath, stagedPath),
+          );
+          if (Result.isFailure(renamed)) {
+            kept.push({
+              path: entry.checkout.worktreePath,
+              reason: failureDetail(renamed.failure),
+            });
+            return false;
+          }
+          staged.push({ ...entry, stagedPath, adminBackupPath });
+        }
+        // Re-verify every staged checkout, back up each adminDir for atomic Phase 2A rollback,
+        // and perform a final lock sweep across all adminDirs BEFORE Phase 2A commit.
+        for (const entry of staged) {
+          const problem = yield* verifyStagedCheckout(entry);
+          if (problem !== null) {
+            kept.push({ path: entry.checkout.worktreePath, reason: problem });
+            return false;
+          }
+        }
+        for (const entry of staged) {
+          const lockPresence = yield* probePath(path.join(entry.adminDir, "locked"));
+          if (lockPresence !== "absent") {
+            kept.push({
+              path: entry.checkout.worktreePath,
+              reason:
+                lockPresence === "present"
+                  ? "Worktree is locked. Unlock it before removing the worktree."
+                  : "Could not inspect the worktree lock state.",
+            });
+            return false;
+          }
+          const backedUp = yield* Effect.result(
+            fileSystem.copy(entry.adminDir, entry.adminBackupPath),
+          );
+          if (Result.isFailure(backedUp)) {
+            kept.push({
+              path: entry.checkout.worktreePath,
+              reason: failureDetail(backedUp.failure),
+            });
+            return false;
+          }
+        }
+        for (const entry of staged) {
+          const lockPresence = yield* probePath(path.join(entry.adminDir, "locked"));
+          if (lockPresence !== "absent") {
+            kept.push({
+              path: entry.checkout.worktreePath,
+              reason:
+                lockPresence === "present"
+                  ? "Worktree is locked. Unlock it before removing the worktree."
+                  : "Could not inspect the worktree lock state.",
+            });
+            return false;
+          }
+        }
+        return true;
+      }).pipe(
+        Effect.onExit((exit) =>
+          Exit.isFailure(exit) || !exit.value ? rollbackStagedAndMetadata : Effect.void,
+        ),
+      );
+
+      if (!phase1Passed) {
+        return { removed: [], kept };
+      }
+
+      // Phase 2A (Metadata prune FIRST): run `git worktree remove` with `skipPhysicalDelete`
+      // across ALL checkouts before deleting ANY staged directory or local branch. Any failure
+      // restores every pruned adminDir and renames every staged checkout back cleanly.
+      let phase2APassed = true;
+      yield* Effect.gen(function* () {
+        for (const entry of staged) {
+          const ok = yield* removeCheckout(
+            entry.checkout,
+            entry.force,
+            undefined,
+            entry.allowUntracked,
+            input.requireHeadReachableFromBranch === true,
+            {
+              stagedPath: entry.stagedPath,
+              adminDir: entry.adminDir,
+              commonDir: entry.commonDir,
+              skipPhysicalDelete: true,
+            },
+          ).pipe(
+            Effect.as(true),
+            Effect.catch((cause) =>
+              Effect.sync(() => {
+                kept.push({ path: entry.checkout.worktreePath, reason: failureDetail(cause) });
+                return false;
+              }),
+            ),
+          );
+          if (!ok) {
+            phase2APassed = false;
+            break;
+          }
+        }
+      }).pipe(
+        Effect.onExit((exit) =>
+          Exit.isFailure(exit) || !phase2APassed || kept.length > 0
+            ? rollbackStagedAndMetadata
+            : Effect.void,
+        ),
+      );
+
+      if (!phase2APassed || kept.length > 0) {
+        return { removed: [], kept } satisfies TaskFolderRemoval;
+      }
+
+      // Phase 2B (Physical delete): ALL Git worktree metadata removals succeeded above. Delete
+      // staged directories one-by-one; on ANY failure or interrupt stop immediately, verify
+      // failed-entry integrity before restoring it, restore all untouched checkouts + adminDirs,
+      // and reconcile `TaskFolderStore` with exact disk truth.
+      let phase2BFailedIndex: number | null = null;
+      let phase2BNextIndex = 0;
+
+      const rollbackPhase2BFrom = Effect.fnUntraced(function* (failedIndex: number) {
+        const failedEntry = staged[failedIndex];
+        const untouchedEntries = staged.slice(failedIndex + 1);
+        if (failedEntry === undefined) {
+          const failedRenames = yield* rollbackEntries(untouchedEntries);
+          for (const failedPath of failedRenames) unrestoredPaths.add(failedPath);
+          yield* reconcileTaskFolderStore;
+          return;
+        }
+        const integrity = yield* inspectStagedCheckoutIntegrity(failedEntry);
+        if (integrity === "intact") {
+          const failedRenames = yield* rollbackEntries(staged.slice(failedIndex));
+          for (const failedPath of failedRenames) unrestoredPaths.add(failedPath);
+          yield* reconcileTaskFolderStore;
+          return;
+        }
+        unrestoredPaths.add(failedEntry.checkout.worktreePath);
+        const existingKept = kept.find((item) => item.path === failedEntry.checkout.worktreePath);
+        if (integrity === "unverified") {
+          // Preserve BOTH staging copy and `adminBackupPath` when integrity could not be verified.
+          const unverifiedDetail =
+            "Worktree integrity could not be verified after removal failed; staging copy and Git metadata backup were preserved.";
+          if (existingKept !== undefined) {
+            existingKept.reason = unverifiedDetail;
+          } else {
+            kept.push({ path: failedEntry.checkout.worktreePath, reason: unverifiedDetail });
+          }
+        } else {
+          // Confirmed partial deletion: do NOT restore its adminDir or move it onto `worktreePath`.
+          const partialDetail =
+            "Worktree was partially deleted and could not be restored cleanly; remnant left in staging directory.";
+          if (existingKept !== undefined) {
+            existingKept.reason = partialDetail;
+          } else {
+            kept.push({ path: failedEntry.checkout.worktreePath, reason: partialDetail });
+          }
+          yield* fileSystem
+            .remove(failedEntry.adminBackupPath, { recursive: true, force: true })
+            .pipe(Effect.ignoreCause({ log: true }));
+        }
+        const failedRenames = yield* rollbackEntries(untouchedEntries);
+        for (const failedPath of failedRenames) unrestoredPaths.add(failedPath);
+        yield* reconcileTaskFolderStore;
+      }, Effect.uninterruptible);
+
+      yield* Effect.gen(function* () {
+        for (let index = 0; index < staged.length; index += 1) {
+          phase2BNextIndex = index;
+          const entry = staged[index]!;
+          const deleteRes = yield* Effect.result(
+            fileSystem.remove(entry.stagedPath, { recursive: true, force: true }),
+          );
+          if (Result.isFailure(deleteRes)) {
+            kept.push({
+              path: entry.checkout.worktreePath,
+              reason: failureDetail(deleteRes.failure),
+            });
+            phase2BFailedIndex = index;
+            break;
+          }
+          phase2BNextIndex = index + 1;
+          removed.push(entry.checkout.worktreePath);
+          if (isTaskFolderRootPath(entry.checkout.worktreePath)) {
+            rootGoneConfirmed = true;
+          }
+          if (
+            input.deleteBranch !== undefined &&
+            !keepBranchIn.has(entry.checkout.repositoryPath)
+          ) {
+            yield* git
+              .deleteLocalBranch({
+                cwd: entry.checkout.repositoryPath,
+                refName: input.deleteBranch,
+                force: true,
+              })
+              .pipe(Effect.ignoreCause({ log: true }));
+          }
+          yield* fileSystem
+            .remove(entry.adminBackupPath, { recursive: true, force: true })
+            .pipe(Effect.ignoreCause({ log: true }));
+        }
+      }).pipe(
+        Effect.onExit((exit) =>
+          Exit.isFailure(exit)
+            ? rollbackPhase2BFrom(phase2BNextIndex).pipe(Effect.ignoreCause({ log: true }))
+            : phase2BFailedIndex !== null
+              ? rollbackPhase2BFrom(phase2BFailedIndex)
+              : Effect.void,
+        ),
+      );
+
+      if (phase2BFailedIndex !== null) {
+        return { removed, kept } satisfies TaskFolderRemoval;
+      }
+
+      yield* Effect.gen(function* () {
+        // Prune any repositories whose folder was already missing before Phase 1.
+        if (laidOut) {
+          const stagedPaths = new Set(staged.map((entry) => entry.checkout.worktreePath));
+          for (const checkout of orderedCheckouts) {
+            if (stagedPaths.has(checkout.worktreePath)) continue;
+            yield* git
+              .pruneWorktrees({ cwd: checkout.repositoryPath })
+              .pipe(Effect.ignoreCause({ log: true }));
+          }
+        }
+        // Remove stagingDir ONLY if empty (never recursively).
+        yield* removeEmptyDirectory(stagingDir).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.ignoreCause({ log: true }),
+        );
+        if (kept.length === 0) {
+          if (!taskFolder.projectIsWorktree) {
+            const projectPresence = yield* probePath(taskFolder.projectPath);
+            if (projectPresence === "unreadable") {
+              kept.push({
+                path: taskFolder.projectPath,
+                reason: "Could not inspect worktree directory.",
+              });
+            } else if (projectPresence === "present") {
+              const projectGone = yield* holdsOnlyLinks(taskFolder.projectPath).pipe(
+                Effect.flatMap((onlyLinks) =>
+                  onlyLinks ? removeLinks(taskFolder.projectPath) : Effect.succeed(false),
+                ),
+                Effect.orElseSucceed(() => false),
+              );
+              if (projectGone) removed.push(taskFolder.projectPath);
+              else
+                kept.push({
+                  path: taskFolder.projectPath,
+                  reason: "has files that exist only in this folder",
+                });
+            }
+          }
+          if (kept.length === 0) {
+            const rootPresence = yield* probePath(taskFolder.root);
+            const rootGone =
+              rootPresence === "absent" ||
+              (rootPresence === "present" &&
+                (yield* removeLinks(taskFolder.root).pipe(Effect.orElseSucceed(() => false))));
+            if (!rootGone) {
+              kept.push({
+                path: taskFolder.root,
+                reason:
+                  rootPresence === "unreadable"
+                    ? "Could not inspect worktree directory."
+                    : "has files that exist only in this folder",
+              });
+            } else {
+              rootGoneConfirmed = true;
+              yield* removeRootFromStore;
+            }
+          }
+        }
+      }).pipe(
+        Effect.onExit((exit) => {
+          if (rootGoneConfirmed) {
+            return !rootStoreRemoved && input.forget
+              ? removeRootFromStore.pipe(Effect.ignoreCause({ log: true }))
+              : Effect.void;
+          }
+          if (
+            !rootStoreRemoved &&
+            (Exit.isFailure(exit) ||
+              (kept.length > 0 &&
+                (removed.length > 0 ||
+                  absentBeforeRemovalPaths.size > 0 ||
+                  unrestoredPaths.size > 0)))
+          ) {
+            return Exit.isFailure(exit)
+              ? reconcileTaskFolderStore.pipe(Effect.ignoreCause({ log: true }))
+              : reconcileTaskFolderStore;
+          }
+          return Effect.void;
+        }),
+      );
+      return { removed, kept } satisfies TaskFolderRemoval;
+    }
     const removeOne = Effect.fnUntraced(function* (checkout: TaskFolderCheckout) {
       if (!(yield* exists(checkout.worktreePath))) {
         // Before layout, a missing checkout is one Git never made. A prune then could delete a
@@ -1120,6 +1894,7 @@ const make = Effect.gen(function* () {
         force,
         keepBranchIn.has(checkout.repositoryPath) ? undefined : input.deleteBranch,
         allowUntracked,
+        input.requireHeadReachableFromBranch === true,
       ).pipe(
         Effect.as(true),
         Effect.tap(() => Effect.sync(() => removed.push(checkout.worktreePath))),
@@ -1155,16 +1930,22 @@ const make = Effect.gen(function* () {
         kept.push({ path: repository.worktreePath, reason: "holds a repository that was kept" });
         continue;
       }
-      if (!(yield* removeOne(repository))) continue;
+      if (!(yield* removeOne(repository))) {
+        if (input.allOrNothingInspect === true) break;
+        continue;
+      }
       // A checkout held by another stays recorded until that one goes: the holder's next check
       // reads the missing gitlink as this folder's own, not as an uncommitted change.
       if (holders.some((holder) => holds(holder, repository.worktreePath))) continue;
       yield* forgetWithin(repository.worktreePath);
     }
+    const abortRemaining = input.allOrNothingInspect === true && kept.length > 0;
     const projectPath = taskFolder.projectPath;
     const projectHoldsKept = kept.some((entry) => isWithinRoot(path, entry.path, projectPath));
     let projectGone = false;
-    if (taskFolder.projectIsWorktree) {
+    if (abortRemaining) {
+      // Do not remove the primary project checkout when an earlier companion removal failed.
+    } else if (taskFolder.projectIsWorktree) {
       if (projectHoldsKept) {
         if (yield* exists(projectPath))
           kept.push({ path: projectPath, reason: "holds a repository that was kept" });
@@ -1884,13 +2665,36 @@ const make = Effect.gen(function* () {
     });
     if (taskFolder === null) {
       yield* checkUnused;
-      return yield* git.removeWorktree({ cwd: input.cwd, path: input.path, force: input.force });
+      if (input.inspect !== undefined) {
+        const verdict = yield* input.inspect(
+          { repositoryPath: input.cwd, worktreePath: target },
+          "remove",
+        );
+        if (verdict.keep !== null) {
+          return yield* new TaskFolderError({
+            operation: "remove",
+            detail: verdict.keep,
+          });
+        }
+      }
+      return yield* git.removeWorktree({
+        cwd: input.cwd,
+        path: input.path,
+        force: input.force,
+        ...(input.requireHeadReachableFromBranch === true
+          ? { requireHeadReachableFromBranch: true }
+          : {}),
+      });
     }
     const { kept } = yield* removeLocked(taskFolder, {
       checkUnused,
       force: input.force,
       forget: true,
       projectCommands: input.projectCommands,
+      ...(input.requireHeadReachableFromBranch === true
+        ? { requireHeadReachableFromBranch: true }
+        : {}),
+      ...(input.inspect === undefined ? {} : { inspect: input.inspect, allOrNothingInspect: true }),
     });
     if (kept.length > 0) {
       return yield* new TaskFolderError({

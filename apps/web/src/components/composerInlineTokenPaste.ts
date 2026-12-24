@@ -1,9 +1,11 @@
+import { discussionDisplayTitle } from "@t3tools/client-runtime/discussion";
 import { ComposerContextId } from "@t3tools/contracts";
 import type {
   ComposerContextClipboardFragment,
   ComposerContextRecord,
   ScopedThreadRef,
 } from "@t3tools/contracts";
+import type { DiscussionLinkRef } from "@t3tools/shared/discussionLinks";
 import {
   COMPOSER_CONTEXT_CLIPBOARD_MIME,
   decodeComposerContextFragment,
@@ -21,9 +23,13 @@ import { restorePastedMarkdownLinks } from "@t3tools/shared/markdownClipboard";
 
 import { configuredHostedAppUrl } from "~/hostedPairing";
 import { readThreadShell } from "~/state/entities";
+import { serverEnvironment } from "~/state/server";
 
 const threadTitle = (ref: ScopedThreadRef) => readThreadShell(ref)?.title;
-const discussionTitle = () => undefined;
+const discussionTitle = (ref: DiscussionLinkRef) => {
+  const cached = serverEnvironment.readCachedDiscussionTitle(ref);
+  return cached ? discussionDisplayTitle(cached) || undefined : undefined;
+};
 const discussionLinkOrigins = (): ReadonlyArray<string> =>
   typeof window === "undefined"
     ? [configuredHostedAppUrl()]

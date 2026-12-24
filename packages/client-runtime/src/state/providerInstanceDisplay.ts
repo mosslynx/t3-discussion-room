@@ -2,6 +2,7 @@ import {
   defaultInstanceIdForDriver,
   PROVIDER_DISPLAY_NAMES,
   type ProviderDriverKind,
+  type ServerConfig,
   type ServerProvider,
 } from "@t3tools/contracts";
 import { graphemeCutIndex } from "@t3tools/shared/String";
@@ -185,4 +186,262 @@ export function shouldShowInstanceBadge(
     if (isBadgeSibling(entry, candidate) && ++sharedProviderCount > 1) return true;
   }
   return false;
+}
+
+export interface DiscussionAccountProviderEntry {
+  readonly instanceId: string;
+  readonly driverKind: ProviderDriverKind;
+  readonly displayName: string;
+  readonly accentColor?: string | undefined;
+  readonly acpRegistryAgentId?: string | undefined;
+  readonly enabled: boolean;
+}
+
+export interface DiscussionAccountDisplay {
+  /** Compact local-only account tag for multi-instance disambiguation (null when unambiguous). */
+  readonly tag: string | null;
+  /** Full local account/instance label for tooltips and confirmation previews. */
+  readonly fullLabel: string;
+  /** Whether the provider icon should render its disambiguation badge. */
+  readonly showIconBadge: boolean;
+  /** Initials text for the provider icon badge when shown. */
+  readonly iconBadgeText: string | undefined;
+}
+
+function stripNumberedParticipantSuffix(name: string): string {
+  return name.trim().replace(/\s+\(\d+\)$/u, "");
+}
+
+function emailLocalPart(label: string): string | null {
+  const atIndex = label.indexOf("@");
+  if (atIndex <= 0 || atIndex === label.length - 1) return null;
+  const local = label.slice(0, atIndex).trim();
+  return local.length > 0 ? local : null;
+}
+
+function fallbackAccountTagFromInstanceId(
+  instanceId: string,
+  protocolName?: string | undefined,
+): string | null {
+  const trimmedId = instanceId.trim();
+  if (!trimmedId) return null;
+  const baseProtocol = protocolName ? stripNumberedParticipantSuffix(protocolName) : "";
+  const separatorMatch =
+    /^([a-z0-9-]+?)[_:](.+)$/iu.exec(trimmedId) ?? /^([a-z0-9]+)-(.+)$/iu.exec(trimmedId);
+  const candidate =
+    separatorMatch && separatorMatch[2]
+      ? separatorMatch[2].trim()
+      : humanizeSlug(trimmedId) || trimmedId;
+  if (!candidate) return null;
+  if (baseProtocol && candidate.toLowerCase() === baseProtocol.toLowerCase()) return null;
+  if (baseProtocol && humanizeSlug(trimmedId).toLowerCase() === baseProtocol.toLowerCase()) {
+    return null;
+  }
+  return candidate;
+}
+
+function resolveDisambiguatedFullLabels(
+  sameDriverProviders: ReadonlyArray<DiscussionAccountProviderEntry>,
+  kindLabel: string,
+): ReadonlyMap<string, string> {
+  const uniqueEntries = [
+    ...new Map(sameDriverProviders.map((entry) => [entry.instanceId, entry])).values(),
+  ];
+  const rawLabelFor = (entry: DiscussionAccountProviderEntry) =>
+    entry.displayName.trim() ||
+    (PROVIDER_DISPLAY_NAMES[entry.driverKind] ?? humanizeSlug(entry.driverKind));
+  const suffixFor = (entry: DiscussionAccountProviderEntry) =>
+    fallbackAccountTagFromInstanceId(entry.instanceId, kindLabel) ?? entry.instanceId;
+
+  const resolved = new Map<string, string>();
+  for (const entry of uniqueEntries) {
+    const rawLabel = rawLabelFor(entry);
+    const lowerRaw = rawLabel.toLowerCase();
+    const sameLabelSiblings = uniqueEntries.filter(
+      (sibling) =>
+        sibling.instanceId !== entry.instanceId && rawLabelFor(sibling).toLowerCase() === lowerRaw,
+    );
+    if (sameLabelSiblings.length === 0) {
+      resolved.set(entry.instanceId, rawLabel);
+      continue;
+    }
+    const shortSuffix = suffixFor(entry);
+    const shortCandidate = `${rawLabel} (${shortSuffix})`;
+    const lowerShortSuffix = shortSuffix.toLowerCase();
+    const lowerShortCandidate = shortCandidate.toLowerCase();
+    const shortSuffixCollides =
+      sameLabelSiblings.some((sibling) => suffixFor(sibling).toLowerCase() === lowerShortSuffix) ||
+      uniqueEntries.some(
+        (sibling) =>
+          sibling.instanceId !== entry.instanceId &&
+          rawLabelFor(sibling).toLowerCase() === lowerShortCandidate,
+      );
+    resolved.set(
+      entry.instanceId,
+      shortSuffixCollides ? `${rawLabel} (${entry.instanceId})` : shortCandidate,
+    );
+  }
+
+  // Close any transitive collision (e.g. a sibling literally named `Work (codex-work)`).
+  for (let pass = 0; pass < uniqueEntries.length; pass += 1) {
+    const counts = new Map<string, number>();
+    for (const label of resolved.values()) {
+      const key = label.toLowerCase();
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    let changed = false;
+    for (const entry of uniqueEntries) {
+      const current = resolved.get(entry.instanceId)!;
+      if ((counts.get(current.toLowerCase()) ?? 0) <= 1) continue;
+      const withInstanceId = `${rawLabelFor(entry)} (${entry.instanceId})`;
+      if (current !== withInstanceId) {
+        resolved.set(entry.instanceId, withInstanceId);
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+
+  const remainingByLower = new Map<string, Array<DiscussionAccountProviderEntry>>();
+  for (const entry of uniqueEntries) {
+    const key = resolved.get(entry.instanceId)!.toLowerCase();
+    const bucket = remainingByLower.get(key);
+    if (bucket) bucket.push(entry);
+    else remainingByLower.set(key, [entry]);
+  }
+  const usedLower = new Set<string>(remainingByLower.keys());
+  for (const bucket of remainingByLower.values()) {
+    if (bucket.length <= 1) continue;
+    const sorted = [...bucket].sort((left, right) =>
+      left.instanceId.localeCompare(right.instanceId),
+    );
+    for (const entry of sorted) {
+      const base = resolved.get(entry.instanceId)!;
+      let candidate = `${base} [${entry.instanceId}]`;
+      let counter = 2;
+      while (usedLower.has(candidate.toLowerCase())) {
+        candidate = `${base} [${entry.instanceId} #${counter}]`;
+        counter += 1;
+      }
+      resolved.set(entry.instanceId, candidate);
+      usedLower.add(candidate.toLowerCase());
+    }
+  }
+
+  return resolved;
+}
+
+/**
+ * Resolves local-only account disambiguation for discussion UI without leaking emails into
+ * persisted participant names or cross-provider prompts.
+ */
+export function resolveDiscussionAccountDisplay(input: {
+  readonly instanceId: string;
+  readonly providers: ReadonlyArray<DiscussionAccountProviderEntry>;
+  readonly protocolName?: string | undefined;
+  readonly peerInstanceIds?: ReadonlyArray<string> | undefined;
+}): DiscussionAccountDisplay {
+  const provider = input.providers.find((item) => item.instanceId === input.instanceId);
+  if (!provider) {
+    const fallbackTag = fallbackAccountTagFromInstanceId(input.instanceId, input.protocolName);
+    const fullLabel = fallbackTag ?? (humanizeSlug(input.instanceId) || input.instanceId);
+    return {
+      tag: fallbackTag,
+      fullLabel,
+      showIconBadge: false,
+      iconBadgeText: undefined,
+    };
+  }
+
+  const kindLabel =
+    PROVIDER_DISPLAY_NAMES[provider.driverKind] ?? humanizeSlug(provider.driverKind);
+  const fullLabel = provider.displayName.trim() || kindLabel;
+  const sameDriverProviders = input.providers.filter(
+    (candidate) =>
+      candidate.driverKind === provider.driverKind &&
+      (provider.driverKind !== "acpRegistry" ||
+        candidate.acpRegistryAgentId === provider.acpRegistryAgentId),
+  );
+  const hasMultipleSameDriver =
+    sameDriverProviders.length > 1 ||
+    (input.peerInstanceIds !== undefined &&
+      input.peerInstanceIds.some((peerId) => {
+        if (peerId === input.instanceId) return false;
+        const peer = input.providers.find((item) => item.instanceId === peerId);
+        return (
+          peer !== undefined &&
+          peer.driverKind === provider.driverKind &&
+          (provider.driverKind !== "acpRegistry" ||
+            peer.acpRegistryAgentId === provider.acpRegistryAgentId)
+        );
+      }));
+
+  const isDefaultWithGenericName =
+    provider.instanceId === defaultInstanceIdForDriver(provider.driverKind) &&
+    fullLabel.toLowerCase() === kindLabel.toLowerCase();
+
+  const labelFor = (entry: DiscussionAccountProviderEntry) =>
+    entry.displayName.trim() ||
+    (PROVIDER_DISPLAY_NAMES[entry.driverKind] ?? humanizeSlug(entry.driverKind));
+  const compactTagFor = (entry: DiscussionAccountProviderEntry) => {
+    const label = labelFor(entry);
+    return emailLocalPart(label) ?? label;
+  };
+  const resolvedFullLabels = resolveDisambiguatedFullLabels(sameDriverProviders, kindLabel);
+  const resolvedFullLabel = resolvedFullLabels.get(provider.instanceId) ?? fullLabel;
+  const compactCandidate = emailLocalPart(fullLabel) ?? fullLabel;
+
+  let tag: string | null = null;
+  if (!isDefaultWithGenericName && hasMultipleSameDriver) {
+    const lowerCandidate = compactCandidate.toLowerCase();
+    const compactCollides = sameDriverProviders.some(
+      (sibling) =>
+        sibling.instanceId !== provider.instanceId &&
+        (compactTagFor(sibling).toLowerCase() === lowerCandidate ||
+          (resolvedFullLabels.get(sibling.instanceId) ?? labelFor(sibling)).toLowerCase() ===
+            lowerCandidate),
+    );
+    tag = compactCollides ? resolvedFullLabel : compactCandidate;
+  }
+
+  const showIconBadge = shouldShowInstanceBadge(provider, input.providers);
+  const iconBadgeText = showIconBadge
+    ? resolveProviderInstanceInitials(provider, input.providers)
+    : undefined;
+
+  return {
+    tag,
+    fullLabel: resolvedFullLabel,
+    showIconBadge,
+    iconBadgeText,
+  };
+}
+
+function resolveAcpRegistryAgentId(
+  snapshot: ServerProvider & { readonly acpRegistryAgentId?: string | undefined },
+  providerInstancesConfig?: ServerConfig["settings"]["providerInstances"] | undefined,
+): string | undefined {
+  if (typeof snapshot.acpRegistryAgentId === "string" && snapshot.acpRegistryAgentId.trim()) {
+    return snapshot.acpRegistryAgentId.trim();
+  }
+  if (snapshot.driver !== "acpRegistry") return undefined;
+  const instanceConfig = providerInstancesConfig?.[snapshot.instanceId]?.config;
+  if (instanceConfig === null || typeof instanceConfig !== "object") return undefined;
+  if ("source" in instanceConfig && instanceConfig.source === "local") return undefined;
+  const agentId = "agentId" in instanceConfig ? instanceConfig.agentId : undefined;
+  return typeof agentId === "string" ? agentId.trim() || undefined : undefined;
+}
+
+export function serverProvidersToDiscussionAccountEntries(
+  providers: ReadonlyArray<ServerProvider & { readonly acpRegistryAgentId?: string | undefined }>,
+  providerInstancesConfig?: ServerConfig["settings"]["providerInstances"] | undefined,
+): ReadonlyArray<DiscussionAccountProviderEntry> {
+  return providers.map((snapshot) => ({
+    instanceId: snapshot.instanceId,
+    driverKind: snapshot.driver,
+    displayName: resolveProviderInstanceDisplayName(snapshot),
+    accentColor: normalizeProviderAccentColor(snapshot.accentColor),
+    acpRegistryAgentId: resolveAcpRegistryAgentId(snapshot, providerInstancesConfig),
+    enabled: snapshot.enabled,
+  }));
 }

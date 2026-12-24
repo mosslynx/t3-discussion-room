@@ -1,6 +1,9 @@
 import {
   type EnvironmentId,
   type ThreadId,
+  VCS_IMPLEMENTATION_STATUS_MAX_BATCH,
+  type VcsImplementationStatusItem,
+  type VcsImplementationStatusesInput,
   type VcsListRefsInput,
   type VcsListRefsResult,
   type VcsRefreshStatusResponse,
@@ -18,7 +21,11 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { Atom, AtomRegistry } from "effect/reactivity";
 
-import { createEnvironmentRpcCommand, createEnvironmentSubscriptionAtomFamily } from "./runtime.ts";
+import {
+  createEnvironmentRpcCommand,
+  createEnvironmentRpcQueryAtomFamily,
+  createEnvironmentSubscriptionAtomFamily,
+} from "./runtime.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import { safeErrorLogAttributes } from "../errors/safeLog.ts";
@@ -43,6 +50,9 @@ import * as VcsStatuses from "./vcsStatuses.ts";
 
 // Share freshness across search and pagination keys, but keep it local to this registry.
 const serverRefsRevisionAtom = Atom.family((_key: string) => Atom.make(0).pipe(Atom.keepAlive));
+const implementationStatusesRevisionAtom = Atom.family((_environmentId: EnvironmentId) =>
+  Atom.make(0).pipe(Atom.keepAlive),
+);
 
 type VcsRefsTarget = {
   readonly environmentId: EnvironmentId;
@@ -261,7 +271,8 @@ function cachedVcsRefsChanges(
   );
 }
 
-// A background fetch moves refs without any client command, so lists already open reload on it.
+// A background fetch or local commit moves refs/HEAD without a sidebar mutation, so open
+// branch pickers and visible implementation status lists reload on it (no polling when unmounted).
 const reloadRefsWhenRevisionMoves =
   (environmentId: EnvironmentId, cwd: string) =>
   <E, R>(statuses: Stream.Stream<VcsStatusResult, E, R>) =>
@@ -269,19 +280,76 @@ const reloadRefsWhenRevisionMoves =
       Effect.gen(function* () {
         const registry = yield* AtomRegistry.AtomRegistry;
         let started = false;
-        let seen: number | undefined;
+        let seenRefsRevision: number | undefined;
+        let seenHeadSha: string | undefined;
+        let seenRefName: string | null = null;
+        let seenDirty = false;
         return statuses.pipe(
           Stream.tap((status) => {
-            const previous = seen;
-            seen = status.refsRevision ?? previous;
-            // A status cached before any poll has no revision, so the first one can follow a fetch.
-            const moved = started && seen !== previous;
+            const previousRefsRevision = seenRefsRevision;
+            seenRefsRevision = status.refsRevision ?? previousRefsRevision;
+            const refsMoved = started && seenRefsRevision !== previousRefsRevision;
+            const localMoved =
+              started &&
+              (status.headSha !== seenHeadSha ||
+                status.refName !== seenRefName ||
+                status.hasWorkingTreeChanges !== seenDirty);
+            seenHeadSha = status.headSha;
+            seenRefName = status.refName;
+            seenDirty = status.hasWorkingTreeChanges;
             started = true;
-            return moved ? invalidateCachedVcsRefs(registry, { environmentId, cwd }) : Effect.void;
+            if (refsMoved) {
+              return invalidateCachedVcsRefs(registry, { environmentId, cwd }).pipe(
+                Effect.andThen(
+                  Effect.sync(() => {
+                    registry.update(
+                      implementationStatusesRevisionAtom(environmentId),
+                      (rev) => rev + 1,
+                    );
+                  }),
+                ),
+              );
+            }
+            if (localMoved) {
+              return Effect.sync(() => {
+                registry.update(
+                  implementationStatusesRevisionAtom(environmentId),
+                  (rev) => rev + 1,
+                );
+              });
+            }
+            return Effect.void;
           }),
         );
       }),
     );
+
+const MAX_CHUNKED_IMPLEMENTATION_STATUS_ITEMS = VCS_IMPLEMENTATION_STATUS_MAX_BATCH * 5;
+
+// Untraced: each chunk calls the traced RPC client request directly.
+const executeChunkedImplementationStatuses = Effect.fnUntraced(function* (
+  input: VcsImplementationStatusesInput,
+) {
+  const capped = input.items.slice(0, MAX_CHUNKED_IMPLEMENTATION_STATUS_ITEMS);
+  if (capped.length <= VCS_IMPLEMENTATION_STATUS_MAX_BATCH) {
+    return yield* request(WS_METHODS.vcsGetImplementationStatuses, {
+      items: capped,
+      ...(input.refresh === undefined ? {} : { refresh: input.refresh }),
+    });
+  }
+  const merged: VcsImplementationStatusItem[] = [];
+  for (let offset = 0; offset < capped.length; offset += VCS_IMPLEMENTATION_STATUS_MAX_BATCH) {
+    const chunk = capped.slice(offset, offset + VCS_IMPLEMENTATION_STATUS_MAX_BATCH);
+    const response = yield* request(WS_METHODS.vcsGetImplementationStatuses, {
+      items: chunk,
+      ...(input.refresh === undefined ? {} : { refresh: input.refresh }),
+    });
+    for (const item of response.items) {
+      merged.push(item);
+    }
+  }
+  return { items: merged };
+});
 
 export function createVcsEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<
@@ -358,6 +426,20 @@ export function createVcsEnvironmentAtoms<R, E>(
       environmentId: target.environmentId,
       cwd: target.input.cwd,
     });
+  const bumpImplementationStatusesRevision = (
+    environmentId: EnvironmentId,
+    registry: AtomRegistry.AtomRegistry,
+  ) =>
+    Effect.sync(() => {
+      registry.update(implementationStatusesRevisionAtom(environmentId), (rev) => rev + 1);
+    });
+  const invalidateRefsAndImplementationStatuses = (
+    target: VcsRefsTarget,
+    registry: AtomRegistry.AtomRegistry,
+  ) =>
+    invalidateRefs(target, registry).pipe(
+      Effect.andThen(bumpImplementationStatusesRevision(target.environmentId, registry)),
+    );
 
   const refreshStatusChangedRefs = {
     onStart: (target: VcsRefsTarget, registry: AtomRegistry.AtomRegistry) =>
@@ -405,6 +487,8 @@ export function createVcsEnvironmentAtoms<R, E>(
       execute: refreshVcsBranch,
       scheduler: vcsCommandScheduler,
       concurrency: vcsCommandConcurrency,
+      onSettled: (target, registry) =>
+        bumpImplementationStatusesRevision(target.environmentId, registry),
     }),
     status: (target: {
       readonly environmentId: EnvironmentId;
@@ -425,7 +509,7 @@ export function createVcsEnvironmentAtoms<R, E>(
       tag: WS_METHODS.vcsPull,
       scheduler: vcsCommandScheduler,
       concurrency: vcsCommandConcurrency,
-      onSettled: invalidateRefs,
+      onSettled: invalidateRefsAndImplementationStatuses,
     }),
     refreshStatus: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:vcs:refresh-status",
@@ -452,7 +536,7 @@ export function createVcsEnvironmentAtoms<R, E>(
       tag: WS_METHODS.vcsCreateWorktree,
       scheduler: vcsCommandScheduler,
       concurrency: vcsCommandConcurrency,
-      onSettled: invalidateRefs,
+      onSettled: invalidateRefsAndImplementationStatuses,
     }),
     worktreeSetup: createEnvironmentSubscriptionAtomFamily(runtime, {
       label: "environment-data:vcs:worktree-setup",
@@ -469,21 +553,21 @@ export function createVcsEnvironmentAtoms<R, E>(
       tag: WS_METHODS.vcsRemoveWorktree,
       scheduler: vcsCommandScheduler,
       concurrency: vcsCommandConcurrency,
-      onSettled: invalidateRefs,
+      onSettled: invalidateRefsAndImplementationStatuses,
     }),
     createRef: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:vcs:create-ref",
       tag: WS_METHODS.vcsCreateRef,
       scheduler: vcsCommandScheduler,
       concurrency: vcsCommandConcurrency,
-      onSettled: invalidateRefs,
+      onSettled: invalidateRefsAndImplementationStatuses,
     }),
     switchRef: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:vcs:switch-ref",
       tag: WS_METHODS.vcsSwitchRef,
       scheduler: vcsCommandScheduler,
       concurrency: vcsCommandConcurrency,
-      onSettled: invalidateRefs,
+      onSettled: invalidateRefsAndImplementationStatuses,
     }),
     init: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:vcs:init",
@@ -492,6 +576,43 @@ export function createVcsEnvironmentAtoms<R, E>(
       concurrency: vcsCommandConcurrency,
       onSettled: invalidateRefs,
     }),
+    mergeBranch: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:vcs:merge-branch",
+      tag: WS_METHODS.vcsMergeBranch,
+      scheduler: vcsCommandScheduler,
+      concurrency: vcsCommandConcurrency,
+      onSettled: invalidateRefsAndImplementationStatuses,
+    }),
+    abortMerge: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:vcs:abort-merge",
+      tag: WS_METHODS.vcsAbortMerge,
+      scheduler: vcsCommandScheduler,
+      concurrency: vcsCommandConcurrency,
+      onSettled: invalidateRefsAndImplementationStatuses,
+    }),
+    implementationStatuses: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:vcs:implementation-statuses",
+      tag: WS_METHODS.vcsGetImplementationStatuses,
+      execute: (input) => executeChunkedImplementationStatuses(input),
+      staleTimeMs: 5_000,
+      idleTtlMs: 15_000,
+      refreshTrigger: ({ environmentId }) =>
+        Atom.make(
+          (get) =>
+            `${get(implementationStatusesRevisionAtom(environmentId))}:${get(vcsRefsCacheStateAtom({ environmentId })).revision}`,
+        ),
+    }),
+    readImplementationStatuses: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:vcs:read-implementation-statuses",
+      tag: WS_METHODS.vcsGetImplementationStatuses,
+      execute: (input) => executeChunkedImplementationStatuses(input),
+    }),
+    invalidateImplementationStatuses: (
+      registry: AtomRegistry.AtomRegistry,
+      environmentId: EnvironmentId,
+    ) => {
+      registry.update(implementationStatusesRevisionAtom(environmentId), (rev) => rev + 1);
+    },
   };
 }
 

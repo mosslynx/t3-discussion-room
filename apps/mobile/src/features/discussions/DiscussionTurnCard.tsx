@@ -18,18 +18,25 @@ import {
   type DiscussionLinkableImplementation,
 } from "@t3tools/client-runtime/discussion";
 import {
+  resolveDiscussionAccountDisplay,
+  serverProvidersToDiscussionAccountEntries,
+} from "@t3tools/client-runtime/state/provider-instance-display";
+import {
   DISCUSSION_PASS,
   resolveDiscussionReviewSnapshot,
   type ChatAttachment,
+  type DiscussionContextRecord,
   type DiscussionInput,
   type DiscussionMessage,
   type EnvironmentId,
   type ModelSelection,
   type ServerConfig,
+  type ThreadContextRecord,
   type ThreadId,
   type WorkflowRun,
   type WorkflowStep,
 } from "@t3tools/contracts";
+import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import type { MenuAction } from "@react-native-menu/menu";
 import * as Haptics from "expo-haptics";
 import { Image } from "expo-image";
@@ -246,6 +253,14 @@ export interface DiscussionTurnPromptRowProps {
     selection: DiscussionIndependentTabSelection,
   ) => void;
   readonly onJumpToRow: (rowKey: string) => void;
+  readonly onOpenReferencedThread?: (ref: {
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+  }) => void;
+  readonly onOpenReferencedDiscussion?: (ref: {
+    readonly environmentId: EnvironmentId;
+    readonly runId: string;
+  }) => void;
 }
 
 export function DiscussionTurnPromptRow(props: DiscussionTurnPromptRowProps) {
@@ -305,8 +320,16 @@ export function DiscussionTurnPromptRow(props: DiscussionTurnPromptRowProps) {
   const showStrip =
     visibleReplies.length >= 2 && (jumpItems.length >= 2 || summaryState.status !== null);
   const mentionLinkCustomization = createDiscussionMentionLinkCustomization(props.members);
-  const annotatedQuestion = annotateDiscussionMemberMentionsMarkdown(
+  const conversationRefs = (message.materials?.context?.records ?? []).filter(
+    (record): record is ThreadContextRecord | DiscussionContextRecord =>
+      !("payload" in record) && (record.kind === "thread" || record.kind === "discussion"),
+  );
+  const displayQuestion = replaceComposerContextReferences(
     message.question,
+    (entry) => entry.label,
+  );
+  const annotatedQuestion = annotateDiscussionMemberMentionsMarkdown(
+    displayQuestion,
     props.members,
   );
   const handlePromptLinkPress = (href: string) => {
@@ -528,6 +551,46 @@ export function DiscussionTurnPromptRow(props: DiscussionTurnPromptRowProps) {
             <Text className="font-t3-semibold text-3xs uppercase tracking-wide text-user-bubble-foreground-muted">
               {visibilityBadge}
             </Text>
+          ) : null}
+          {conversationRefs.length > 0 ? (
+            <View className="flex-row flex-wrap gap-1.5">
+              {conversationRefs.map((ref) => (
+                <Pressable
+                  key={ref.contextId}
+                  accessibilityRole="button"
+                  accessibilityLabel={ref.title || ref.label}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    if (ref.kind === "thread") {
+                      props.onOpenReferencedThread?.({
+                        environmentId: ref.environmentId,
+                        threadId: ref.threadId,
+                      });
+                    } else {
+                      props.onOpenReferencedDiscussion?.({
+                        environmentId: ref.environmentId,
+                        runId: ref.runId,
+                      });
+                    }
+                  }}
+                  className="max-w-full flex-row items-center gap-1 rounded-full border border-border-subtle bg-screen/90 px-2.5 py-1 active:opacity-75"
+                >
+                  <SymbolView
+                    name={
+                      ref.kind === "discussion" ? "bubble.left.and.bubble.right" : "bubble.left"
+                    }
+                    size={11}
+                    tintColorClassName="accent-foreground-secondary"
+                  />
+                  <Text
+                    numberOfLines={1}
+                    className="shrink font-t3-medium text-2xs text-foreground"
+                  >
+                    {ref.title || ref.label}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
           ) : null}
           <SelectableMarkdownText
             markdown={annotatedQuestion}
@@ -1083,13 +1146,26 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
       ? props.formatMessageTime(rawReplyTimestamp) || null
       : null;
 
+  const replyAccount = participant
+    ? resolveDiscussionAccountDisplay({
+        instanceId: participant.instanceId,
+        providers: serverProvidersToDiscussionAccountEntries(
+          props.serverConfig?.providers ?? [],
+          props.serverConfig?.settings.providerInstances,
+        ),
+        protocolName: memberName,
+        peerInstanceIds: props.members.map((item) => item.instanceId),
+      })
+    : null;
+  const replyMetaLabel = [replyAccount?.tag ?? null, modelLabel].filter(Boolean).join(" · ");
+
   return (
     <View className="gap-2 border-b border-border-subtle bg-screen px-3.5 py-3">
       {/* Fat-thumb safe header: left cluster opens native Menu, right edge has Activity toggle + collapse chevron */}
       <View className="flex-row items-center justify-between gap-1.5">
         <View className="min-w-0 flex-1">
           <Menu
-            title={memberName}
+            title={replyAccount?.tag ? `${memberName} (${replyAccount.fullLabel})` : memberName}
             actions={headerMenuActions}
             accessibilityLabel={gt`Actions for ${{ name: memberName }}`}
             onPressAction={({ nativeEvent }) => handleHeaderMenuAction(nativeEvent.event)}
@@ -1107,9 +1183,9 @@ export function DiscussionReplyRow(props: DiscussionReplyRowProps) {
                 >
                   {memberName}
                 </Text>
-                {modelLabel ? (
+                {replyMetaLabel ? (
                   <Text numberOfLines={1} className="min-w-0 shrink text-2xs text-foreground-muted">
-                    {`· ${modelLabel}`}
+                    {`· ${replyMetaLabel}`}
                   </Text>
                 ) : null}
                 {deliveryBadge ? (

@@ -2,10 +2,15 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 
 import {
   GitManagerError,
   GitCommandError,
+  type VcsAbortMergeInput,
+  type VcsAbortMergeResult,
+  type VcsMergeBranchInput,
+  type VcsMergeBranchResult,
   type VcsSwitchRefInput,
   type VcsSwitchRefResult,
   type VcsCreateRefInput,
@@ -165,6 +170,36 @@ export class GitWorkflowService extends Context.Service<
       readonly oldBranch: string;
       readonly newBranch: string;
     }) => Effect.Effect<{ readonly branch: string }, GitManagerServiceError>;
+    readonly mergeBranch: (
+      input: VcsMergeBranchInput,
+      options?: GitVcsDriver.LocalMergeGuardOptions,
+    ) => Effect.Effect<VcsMergeBranchResult, GitManagerServiceError>;
+    readonly abortMerge: (
+      input: VcsAbortMergeInput,
+      options?: GitVcsDriver.LocalMergeGuardOptions,
+    ) => Effect.Effect<VcsAbortMergeResult, GitManagerServiceError>;
+    readonly verifyCleanLinkedWorktreeForRemoval: (input: {
+      readonly cwd: string;
+      readonly path: string;
+      readonly isKnownWorkspace?: (cwd: string) => Effect.Effect<boolean>;
+    }) => Effect.Effect<GitVcsDriver.VerifyCleanLinkedWorktreeResult>;
+    readonly inspectImplementationRepoSnapshot: (
+      projectCwd: string,
+      options?: GitVcsDriver.LocalMergeGuardOptions,
+    ) => Effect.Effect<GitVcsDriver.ImplementationRepoSnapshot>;
+    readonly inspectImplementationWorktree: (input: {
+      readonly worktreePath: string;
+      readonly expectedCommonGitDir: string;
+    }) => Effect.Effect<GitVcsDriver.ImplementationWorktreeInspection>;
+    readonly checkImplementationAncestry: (input: {
+      readonly cwd: string;
+      readonly sourceOid: string;
+      readonly targetOid: string;
+    }) => Effect.Effect<GitVcsDriver.ImplementationAncestryCheckResult>;
+    readonly resolveImplementationCommitOid: (input: {
+      readonly cwd: string;
+      readonly revision: string;
+    }) => Effect.Effect<string | null>;
   }
 >()("t3/git/GitWorkflowService") {}
 
@@ -228,6 +263,28 @@ const makeWithGitManager = Effect.fn("GitWorkflowService.makeWithGitManager")(fu
   const registry = yield* VcsDriverRegistry.VcsDriverRegistry;
   const git = yield* GitVcsDriver.GitVcsDriver;
   const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const provideFsPath = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>) =>
+    effect.pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+    );
+  // Bounded in-memory idempotency cache for recently completed local branch merges.
+  const completedMergeResults = new Map<
+    string,
+    Extract<VcsMergeBranchResult, { readonly _tag: "merged" }>
+  >();
+  const recordCompletedMerge = (
+    key: string,
+    result: Extract<VcsMergeBranchResult, { readonly _tag: "merged" }>,
+  ) => {
+    completedMergeResults.delete(key);
+    completedMergeResults.set(key, result);
+    if (completedMergeResults.size > 128) {
+      const oldest = completedMergeResults.keys().next().value;
+      if (oldest !== undefined) completedMergeResults.delete(oldest);
+    }
+  };
 
   // Nested projects and path aliases must share the checkout's branch-mutation lease.
   const checkoutRoot = (rootPath: string) =>
@@ -632,6 +689,131 @@ const makeWithGitManager = Effect.fn("GitWorkflowService.makeWithGitManager")(fu
         Effect.andThen(git.renameBranch(input)),
       );
     }),
+    mergeBranch: Effect.fn("GitWorkflowService.mergeBranch")(function* (input, options) {
+      const detected = yield* registry.detect({ cwd: input.cwd }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new GitManagerError({
+              operation: "GitWorkflowService.mergeBranch",
+              cwd: input.cwd,
+              detail: "Failed to detect a VCS repository for local branch merge.",
+              cause,
+            }),
+        ),
+      );
+      if (!detected || detected.kind !== "git") {
+        return {
+          _tag: "blocked" as const,
+          operationId: input.operationId,
+          reason: "not_a_repository" as const,
+          detail: "Target workspace is not a Git repository.",
+        };
+      }
+      const root = yield* checkoutRoot(detected.repository.rootPath);
+      if (options?.isKnownWorkspace !== undefined && !(yield* options.isKnownWorkspace(root))) {
+        return {
+          _tag: "blocked" as const,
+          operationId: input.operationId,
+          reason: "untrusted_workspace" as const,
+          detail: "The resolved target Git repository root is not a registered workspace.",
+        };
+      }
+      const idempotencyKey = `${root}\0${input.operationId}`;
+      return yield* withCheckoutLease(
+        detected.repository.rootPath,
+        Effect.gen(function* () {
+          const matchesStoredBranch = (storedBranch: string, requestedRef: string): boolean => {
+            const trimmed = requestedRef.trim();
+            return storedBranch === trimmed || `refs/heads/${storedBranch}` === trimmed;
+          };
+          const prior = completedMergeResults.get(idempotencyKey);
+          if (
+            prior !== undefined &&
+            matchesStoredBranch(prior.sourceRef, input.sourceRef) &&
+            matchesStoredBranch(prior.targetRef, input.targetRef) &&
+            prior.sourceOid.toLowerCase() === input.expectedSourceOid.trim().toLowerCase() &&
+            prior.previousTargetOid.toLowerCase() === input.expectedTargetOid.trim().toLowerCase()
+          ) {
+            return prior;
+          }
+          const result = yield* provideFsPath(GitVcsDriver.mergeLocalBranch(git, input, options));
+          if (result._tag === "merged") {
+            recordCompletedMerge(idempotencyKey, result);
+            yield* gitManager.invalidateStatus(input.cwd);
+          } else if (result._tag === "conflict") {
+            yield* gitManager.invalidateLocalStatus(input.cwd);
+          }
+          return result;
+        }),
+      );
+    }),
+    abortMerge: Effect.fn("GitWorkflowService.abortMerge")(function* (input, options) {
+      const detected = yield* registry.detect({ cwd: input.cwd }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new GitManagerError({
+              operation: "GitWorkflowService.abortMerge",
+              cwd: input.cwd,
+              detail: "Failed to detect a VCS repository for merge abort.",
+              cause,
+            }),
+        ),
+      );
+      if (!detected || detected.kind !== "git") {
+        return {
+          _tag: "blocked" as const,
+          operationId: input.operationId,
+          reason: "not_a_repository" as const,
+          detail: "Target workspace is not a Git repository.",
+        };
+      }
+      const root = yield* checkoutRoot(detected.repository.rootPath);
+      if (options?.isKnownWorkspace !== undefined && !(yield* options.isKnownWorkspace(root))) {
+        return {
+          _tag: "blocked" as const,
+          operationId: input.operationId,
+          reason: "untrusted_workspace" as const,
+          detail: "The resolved target Git repository root is not a registered workspace.",
+        };
+      }
+      return yield* withCheckoutLease(
+        detected.repository.rootPath,
+        Effect.gen(function* () {
+          const result = yield* provideFsPath(GitVcsDriver.abortLocalMerge(git, input, options));
+          if (result._tag === "aborted") {
+            yield* gitManager.invalidateStatus(input.cwd);
+          }
+          return result;
+        }),
+      );
+    }),
+    verifyCleanLinkedWorktreeForRemoval: Effect.fn(
+      "GitWorkflowService.verifyCleanLinkedWorktreeForRemoval",
+    )(function (input) {
+      return provideFsPath(GitVcsDriver.verifyCleanLinkedWorktreeForRemoval(git, input));
+    }),
+    inspectImplementationRepoSnapshot: Effect.fn(
+      "GitWorkflowService.inspectImplementationRepoSnapshot",
+    )(function (projectCwd, options) {
+      return provideFsPath(
+        GitVcsDriver.inspectImplementationRepoSnapshot(git, projectCwd, options),
+      );
+    }),
+    inspectImplementationWorktree: Effect.fn("GitWorkflowService.inspectImplementationWorktree")(
+      function (input) {
+        return provideFsPath(GitVcsDriver.inspectImplementationWorktree(git, input));
+      },
+    ),
+    checkImplementationAncestry: Effect.fn("GitWorkflowService.checkImplementationAncestry")(
+      function (input) {
+        return GitVcsDriver.checkImplementationAncestry(git, input);
+      },
+    ),
+    resolveImplementationCommitOid: Effect.fn("GitWorkflowService.resolveImplementationCommitOid")(
+      function (input) {
+        return GitVcsDriver.resolveImplementationCommitOid(git, input.cwd, input.revision);
+      },
+    ),
   });
 });
 

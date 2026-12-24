@@ -5,6 +5,8 @@ import { attachSidebarTree } from "../lib/sidebarTree";
 import { type EnvironmentId, type ScopedProjectRef } from "@t3tools/contracts";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import {
+  addConversationToActiveChat,
+  canAddConversationToActiveChat,
   dropThreadContext,
   endThreadContextDrag,
   moveThreadContextDrag as moveThreadContextDragGhost,
@@ -1824,6 +1826,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           isPinned:
             status !== "archived" && status !== "ended" && isDiscussionPinned(discussion.run),
           canUpdate,
+          canAddToChat: canAddConversationToActiveChat({
+            kind: "discussion",
+            environmentId: discussion.environmentId,
+            runId: discussion.run.runId,
+            title: discussion.run.title,
+          }),
           confirmsDelete: confirmThreadDelete,
           fromSearch,
           hasPath: discussionWorkspacePath !== null,
@@ -1843,6 +1851,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               to: "/workflows",
               search: { env: discussion.environmentId, run: discussion.run.runId },
             });
+            return;
+          case "add-to-chat":
+            if (isMobile) setOpenMobile(false);
+            addConversationToActiveChat([
+              {
+                kind: "discussion",
+                environmentId: discussion.environmentId,
+                runId: discussion.run.runId,
+                title: discussionDisplayTitle(discussion.run.title) || gt`Multi-agent discussion`,
+              },
+            ]);
             return;
           case "copy-link":
             void copyThreadReference(
@@ -3955,6 +3974,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                   readCanMoveThreads(threadRef.environmentId),
                 canTurnIntoProject: canTurnThreadIntoProject(threadRef),
                 canRename: !fromSearch,
+                canAddToChat: canAddConversationToActiveChat({
+                  environmentId: threadRef.environmentId,
+                  threadId: threadRef.threadId,
+                  title: thread.title,
+                }),
                 // With Labs off, an open window still offers its way back.
                 canPopout: threadPopoutsSupported && (threadPopoutWindowsEnabled || wasPoppedOut),
                 isPoppedOut: wasPoppedOut,
@@ -4089,6 +4113,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             if (thread.branch) {
               copyBranchToClipboard(thread.branch, { branch: thread.branch });
             }
+            return;
+          case "add-to-chat":
+            if (isMobile) setOpenMobile(false);
+            addConversationToActiveChat([
+              {
+                environmentId: threadRef.environmentId,
+                threadId: threadRef.threadId,
+                title: thread.title,
+              },
+            ]);
             return;
           case "copy-thread":
             void copyThreadReference(

@@ -15,6 +15,7 @@ import {
   EnvironmentId,
   isDiscussionArchived,
   isDiscussionPinned,
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ProviderInstanceId,
   resolveDiscussionRoster,
@@ -1165,7 +1166,7 @@ it("discussion accepts automatic selection and validates explicit summary member
   assert.isString(problem({ ...sharedPost, autoSummarize: 0 }));
   assert.isString(problem({ ...group, autoSummarize: 2 }));
   assert.isString(problem({ ...group, autoSummarize: panel.length }));
-  assert.isString(
+  assert.isNull(
     problem({
       ...sharedPost,
       materials: {
@@ -1180,6 +1181,74 @@ it("discussion accepts automatic selection and validates explicit summary member
               label: "Other room",
               environmentId: EnvironmentId.make("env-1"),
               runId: "disc-1",
+              title: "Other room",
+            },
+          ],
+        },
+      },
+    }),
+  );
+  assert.isString(
+    problem({
+      ...sharedPost,
+      materials: {
+        attachments: [],
+        context: {
+          version: 1,
+          records: [
+            {
+              version: 1,
+              kind: "environment",
+              contextId: ComposerContextId.make("environment_1"),
+              label: "Remote VPS",
+              environmentId: EnvironmentId.make("env-remote"),
+            },
+          ],
+        },
+      },
+    }),
+  );
+  assert.isString(
+    problem({
+      ...sharedPost,
+      materials: {
+        attachments: [],
+        context: {
+          version: 1,
+          records: Array.from({ length: 6 }, (_, index) => ({
+            version: 1 as const,
+            kind: "discussion" as const,
+            contextId: ComposerContextId.make(`discussion_${index}`),
+            label: `Room ${index}`,
+            environmentId: EnvironmentId.make("env-1"),
+            runId: `disc-${index}`,
+            title: `Room ${index}`,
+          })),
+        },
+      },
+    }),
+  );
+  assert.isString(
+    problem({
+      ...sharedPost,
+      materials: {
+        attachments: Array.from({ length: PROVIDER_SEND_TURN_MAX_ATTACHMENTS }, (_, index) => ({
+          type: "file" as const,
+          id: `file-${index}`,
+          name: `file-${index}.txt`,
+          mimeType: "text/plain",
+          sizeBytes: 10,
+        })),
+        context: {
+          version: 1,
+          records: [
+            {
+              version: 1,
+              kind: "discussion",
+              contextId: ComposerContextId.make("discussion_slot_check"),
+              label: "Other room",
+              environmentId: EnvironmentId.make("env-1"),
+              runId: "disc-slot",
               title: "Other room",
             },
           ],

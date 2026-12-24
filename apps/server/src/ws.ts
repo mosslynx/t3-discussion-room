@@ -172,6 +172,7 @@ import * as DocumentText from "./provider/DocumentText.ts";
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as Workflows from "./workflows/Workflows.ts";
 import * as WorkflowRuntime from "./workflows/WorkflowRuntime.ts";
+import { cleanupImplementationWorktree } from "./workflows/discussionImplementation.ts";
 import * as SecretRequests from "./secrets/SecretRequests.ts";
 import * as FeedbackStore from "./feedback/FeedbackStore.ts";
 import * as GuestShareService from "./guest/GuestShareService.ts";
@@ -3433,6 +3434,9 @@ const layerWsRpc = (
         const layoutCommandApprovalWrites =
           yield* LayoutCommandApprovalWrites.LayoutCommandApprovalWrites;
         const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const knownWorkspaces = yield* KnownWorkspaces.KnownWorkspaces;
         const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
         const usageLimitSources = yield* UsageLimitSources.UsageLimitSources;
         const sourceControlDiscovery = yield* SourceControlDiscovery.SourceControlDiscovery;
@@ -3919,6 +3923,18 @@ const layerWsRpc = (
           [WS_METHODS.workflowsStartDiscussionImplementation]: (input) =>
             workflows
               .startDiscussionImplementation(input, {
+                sessionId: currentSession.sessionId,
+                subject: currentSession.subject,
+                scopes: currentSession.scopes,
+              })
+              .pipe(Effect.mapError(toWorkflowRequestError)),
+          [WS_METHODS.workflowsPreviewDiscussionImplementationStart]: (input) =>
+            workflows
+              .previewDiscussionImplementationStart(input)
+              .pipe(Effect.mapError(toWorkflowRequestError)),
+          [WS_METHODS.workflowsPreflightDiscussionAutopilotResume]: (input) =>
+            workflows
+              .preflightDiscussionAutopilotResume(input, {
                 sessionId: currentSession.sessionId,
                 subject: currentSession.subject,
                 scopes: currentSession.scopes,
@@ -4921,8 +4937,42 @@ const layerWsRpc = (
               ),
               Effect.tap(() => refreshStatusForCwd(input.cwd)),
             ),
-          [WS_METHODS.vcsRemoveWorktree]: (input) =>
-            taskFolders
+          // Untraced: RpcInstrumentation owns the span for each RPC call.
+          [WS_METHODS.vcsRemoveWorktree]: Effect.fnUntraced(function* (input) {
+            if (input.detachIdleThreadId !== undefined) {
+              const isKnownWorkspace = (cwd: string) =>
+                knownWorkspaces.assertContains(cwd).pipe(
+                  Effect.as(true),
+                  Effect.orElseSucceed(() => false),
+                );
+              yield* assertCheckoutIdle("DiscussionImplementation.cleanupWorktree", input.path);
+              yield* cleanupImplementationWorktree({
+                cwd: input.cwd,
+                path: input.path,
+                force: input.force,
+                detachIdleThreadId: input.detachIdleThreadId,
+                projectCommands,
+                isKnownWorkspace,
+              }).pipe(
+                Effect.provideService(GitWorkflowService.GitWorkflowService, gitWorkflow),
+                Effect.provideService(
+                  ThreadManagementService.ThreadManagementService,
+                  threadManagement,
+                ),
+                Effect.provideService(Workflows.Workflows, workflows),
+                Effect.provideService(TaskFolders.TaskFolders, taskFolders),
+                Effect.provideService(FileSystem.FileSystem, fileSystem),
+                Effect.provideService(Path.Path, path),
+              );
+              yield* vcsStatusBroadcaster
+                .invalidateImplementationStatuses(input.cwd)
+                .pipe(Effect.ignore({ log: true }));
+              yield* vcsStatusBroadcaster
+                .refreshLocalStatus(input.path)
+                .pipe(Effect.ignoreCause({ log: true }), Effect.forkDetach, Effect.asVoid);
+              return;
+            }
+            yield* taskFolders
               .removeWorktree({
                 cwd: input.cwd,
                 path: input.path,
@@ -4940,6 +4990,11 @@ const layerWsRpc = (
                       })
                     : cause,
                 ),
+                Effect.tap(() =>
+                  vcsStatusBroadcaster
+                    .invalidateImplementationStatuses(input.cwd)
+                    .pipe(Effect.ignore({ log: true })),
+                ),
                 // No project-root refresh here: the client awaits vcs.refreshStatus right after, and a
                 // second refresh would queue behind this one and reread an unchanged repository.
                 // Subscribers of the removed checkout learn it is no longer a repository.
@@ -4948,7 +5003,8 @@ const layerWsRpc = (
                     .refreshLocalStatus(input.path)
                     .pipe(Effect.ignoreCause({ log: true }), Effect.forkDetach, Effect.asVoid),
                 ),
-              ),
+              );
+          }),
           [WS_METHODS.vcsCreateRef]: (input) =>
             (input.switchRef
               ? assertCheckoutIdle("GitWorkflowService.createRef", input.cwd)
@@ -4970,6 +5026,104 @@ const layerWsRpc = (
             vcsProvisioning
               .initRepository(input)
               .pipe(Effect.tap(() => refreshStatusForCwd(input.cwd))),
+          // Untraced: RpcInstrumentation owns the span for each RPC call.
+          [WS_METHODS.vcsMergeBranch]: Effect.fnUntraced(function* (input) {
+            const isKnownWorkspace = (cwd: string) =>
+              knownWorkspaces.assertContains(cwd).pipe(
+                Effect.as(true),
+                Effect.orElseSucceed(() => false),
+              );
+            const targetAllowed = yield* isKnownWorkspace(input.cwd);
+            const sourceAllowed =
+              input.sourceWorktreePath === undefined
+                ? true
+                : yield* isKnownWorkspace(input.sourceWorktreePath);
+            if (!targetAllowed || !sourceAllowed) {
+              return {
+                _tag: "blocked" as const,
+                operationId: input.operationId,
+                reason: "untrusted_workspace" as const,
+                detail: "The requested workspace path is not a registered workspace.",
+              };
+            }
+            const idleCheck = yield* assertCheckoutIdle(
+              "GitWorkflowService.mergeBranch",
+              input.cwd,
+            ).pipe(
+              Effect.as(true),
+              Effect.orElseSucceed(() => false),
+            );
+            if (!idleCheck) {
+              return {
+                _tag: "blocked" as const,
+                operationId: input.operationId,
+                reason: "checkout_busy" as const,
+                detail:
+                  "Another operation is running in the target checkout. Wait for it to finish before merging.",
+              };
+            }
+            const result = yield* gitWorkflow.mergeBranch(input, { isKnownWorkspace });
+            if (result._tag === "merged" || result._tag === "conflict") {
+              yield* vcsStatusBroadcaster
+                .invalidateImplementationStatuses(input.cwd)
+                .pipe(Effect.ignore({ log: true }));
+              yield* vcsStatusBroadcaster
+                .refreshLocalStatus(input.cwd)
+                .pipe(Effect.ignore({ log: true }));
+            }
+            return result;
+          }),
+          // Untraced: RpcInstrumentation owns the span for each RPC call.
+          [WS_METHODS.vcsAbortMerge]: Effect.fnUntraced(function* (input) {
+            const isKnownWorkspace = (cwd: string) =>
+              knownWorkspaces.assertContains(cwd).pipe(
+                Effect.as(true),
+                Effect.orElseSucceed(() => false),
+              );
+            const targetAllowed = yield* isKnownWorkspace(input.cwd);
+            if (!targetAllowed) {
+              return {
+                _tag: "blocked" as const,
+                operationId: input.operationId,
+                reason: "untrusted_workspace" as const,
+                detail: "The requested workspace path is not a registered workspace.",
+              };
+            }
+            const idleCheck = yield* assertCheckoutIdle(
+              "GitWorkflowService.abortMerge",
+              input.cwd,
+            ).pipe(
+              Effect.as(true),
+              Effect.orElseSucceed(() => false),
+            );
+            if (!idleCheck) {
+              return {
+                _tag: "blocked" as const,
+                operationId: input.operationId,
+                reason: "checkout_busy" as const,
+                detail:
+                  "Another operation is running in the target checkout. Wait for it to finish before aborting the merge.",
+              };
+            }
+            const result = yield* gitWorkflow.abortMerge(input, { isKnownWorkspace });
+            if (result._tag === "aborted") {
+              yield* vcsStatusBroadcaster
+                .invalidateImplementationStatuses(input.cwd)
+                .pipe(Effect.ignore({ log: true }));
+              yield* vcsStatusBroadcaster
+                .refreshLocalStatus(input.cwd)
+                .pipe(Effect.ignore({ log: true }));
+            }
+            return result;
+          }),
+          [WS_METHODS.vcsGetImplementationStatuses]: (input) =>
+            vcsStatusBroadcaster.getImplementationStatuses(input, {
+              isKnownWorkspace: (cwd) =>
+                knownWorkspaces.assertContains(cwd).pipe(
+                  Effect.as(true),
+                  Effect.orElseSucceed(() => false),
+                ),
+            }),
           [WS_METHODS.reviewGetBranchCommits]: (input) => review.getBranchCommits(input),
           [WS_METHODS.reviewGetDiffFileContents]: (input) => review.getDiffFileContents(input),
           [WS_METHODS.previewOpen]: (input) => previewManager.open(input),

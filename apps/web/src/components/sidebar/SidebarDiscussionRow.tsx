@@ -21,6 +21,7 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
 } from "react";
 
 import { cn } from "~/lib/utils";
@@ -30,6 +31,12 @@ import { serverEnvironment } from "../../state/server";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { resolveSidebarRowAccessibility } from "../Sidebar.logic";
+import { SidebarPointerSensor } from "../Sidebar.pointer";
+import {
+  dropThreadContext,
+  endThreadContextDrag,
+  moveThreadContextDrag,
+} from "../chat/threadContextDrag";
 import { ThreadHoverCard, ThreadHoverCardTrigger } from "../ThreadHoverCard";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import {
@@ -261,6 +268,49 @@ function isCoarsePointer(): boolean {
     typeof window.matchMedia === "function" &&
     window.matchMedia("(pointer: coarse)").matches
   );
+}
+
+function startSidebarDiscussionDrag(
+  event: ReactPointerEvent,
+  discussion: SidebarDiscussionItem,
+  title: string,
+  onStart?: () => void,
+) {
+  const native = event.nativeEvent;
+  if (!native.isPrimary || native.button !== 0 || native.pointerType === "touch") return;
+  if ((event.target as HTMLElement | null)?.closest("button, a, input")) return;
+  const ownerDocument =
+    native.target instanceof Node ? (native.target.ownerDocument ?? document) : document;
+  return new SidebarPointerSensor({
+    event: native,
+    active: sidebarDiscussionKey(discussion.environmentId, discussion.run.runId),
+    options: {
+      distance: 6,
+      onAttach: () => {},
+      onFinish: endThreadContextDrag,
+      onDrop: (point) =>
+        dropThreadContext(
+          point,
+          [
+            {
+              kind: "discussion",
+              environmentId: discussion.environmentId,
+              runId: discussion.run.runId,
+              title,
+            },
+          ],
+          ownerDocument,
+        ),
+    },
+    onStart: () => {
+      onStart?.();
+    },
+    onMove: (point) => moveThreadContextDrag(point, { title, count: 1 }, ownerDocument),
+    onPending: () => {},
+    onAbort: () => {},
+    onCancel: () => {},
+    onEnd: () => {},
+  });
 }
 
 type DiscussionHoverAction = "archive" | "unarchive" | "reopen";
@@ -565,6 +615,10 @@ export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
                     ? "flex h-9 items-center gap-2.5 px-2.5"
                     : "flex h-9 items-center gap-2 px-2.5 ps-9",
               )}
+              onPointerDown={(event) => {
+                if (isRenaming) return;
+                startSidebarDiscussionDrag(event, discussion, displayTitle, clearPendingOpen);
+              }}
               onClick={handleActivate}
               onDoubleClick={handleDoubleClick}
               onKeyDown={handleKeyDown}
@@ -676,6 +730,10 @@ export const SidebarDiscussionRow = memo(function SidebarDiscussionRow(props: {
             aria-current={accessibility.current}
             data-testid="sidebar-discussion-row"
             className={rowSurfaceClassName}
+            onPointerDown={(event) => {
+              if (isRenaming) return;
+              startSidebarDiscussionDrag(event, discussion, displayTitle, clearPendingOpen);
+            }}
             onClick={handleActivate}
             onDoubleClick={handleDoubleClick}
             onKeyDown={handleKeyDown}
@@ -871,9 +929,46 @@ export const SidebarDiscussionSearchResultRow = memo(
               aria-label={accessibility.label}
               data-testid="sidebar-discussion-search-result"
               onMouseMove={props.onHighlight}
-              // Keep focus in the search input, matching normal thread search results.
+              // Keep focus in the search input, matching normal thread search results, while still allowing drag-to-chat.
               onPointerDown={(event) => {
                 event.preventDefault();
+                const native = event.nativeEvent;
+                if (!native.isPrimary || native.button !== 0 || native.pointerType === "touch") {
+                  return;
+                }
+                const ownerDocument =
+                  native.target instanceof Node
+                    ? (native.target.ownerDocument ?? document)
+                    : document;
+                return new SidebarPointerSensor({
+                  event: native,
+                  active: sidebarDiscussionKey(discussion.environmentId, discussion.run.runId),
+                  options: {
+                    distance: 6,
+                    onAttach: () => {},
+                    onFinish: endThreadContextDrag,
+                    onDrop: (point) =>
+                      dropThreadContext(
+                        point,
+                        [
+                          {
+                            kind: "discussion",
+                            environmentId: discussion.environmentId,
+                            runId: discussion.run.runId,
+                            title: displayTitle,
+                          },
+                        ],
+                        ownerDocument,
+                      ),
+                  },
+                  onStart: () => {},
+                  onMove: (point) =>
+                    moveThreadContextDrag(point, { title: displayTitle, count: 1 }, ownerDocument),
+                  onPending: () => {},
+                  onAbort: () => {},
+                  onCancel: () => {},
+                  onEnd: () => {},
+                });
               }}
               onClick={props.onSelect}
               onContextMenu={(event) => {

@@ -65,7 +65,7 @@ import {
   MenuSubTrigger,
   MenuTrigger,
 } from "../ui/menu";
-import { useSidebarMobile } from "../ui/sidebar";
+import { useSidebarMobile, useSidebarVisibility } from "../ui/sidebar";
 import { toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import type { DiscussionProps } from "./DiscussionButton";
@@ -492,6 +492,7 @@ export default function DiscussionChat(props: DiscussionProps) {
   } = props;
   const discussionSidebarSlot = useDiscussionSidebarSlot();
   const { isMobile, setOpenMobile } = useSidebarMobile();
+  const sidebarVisible = useSidebarVisibility();
   const updateDiscussion = useAtomCommand(serverEnvironment.updateDiscussion, {
     reportFailure: false,
   });
@@ -561,6 +562,7 @@ export default function DiscussionChat(props: DiscussionProps) {
             runStartedAt={data?.run.startedAt}
             runActive={data ? data.run.endedAt === null : false}
             isStarted={Boolean(data?.discussion)}
+            visible={sidebarVisible}
             canEditModels={false}
             canManageMembers={false}
             audience={null}

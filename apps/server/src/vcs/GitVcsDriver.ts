@@ -1,4 +1,8 @@
 import * as NodeBuffer from "node:buffer";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- synchronous SHA-256 over MERGE_MSG bytes.
+import * as NodeCrypto from "node:crypto";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- nanosecond MERGE_HEAD inode and timestamp fingerprint.
+import * as NodeFSP from "node:fs/promises";
 
 import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
@@ -11,15 +15,23 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { ChildProcessSpawner } from "effect/process";
 
 import {
   GitCommandError,
+  VCS_MERGE_CONFLICT_MAX_PATHS,
   VcsCheckpointStorageError,
   VcsProcessExitError,
   VcsRepositoryDetectionError,
   VcsUnsupportedOperationError,
+  type VcsAbortMergeInput,
+  type VcsAbortMergeResult,
+  type VcsImplementationMergeConfidence,
+  type VcsImplementationMergeState,
+  type VcsMergeBranchInput,
+  type VcsMergeBranchResult,
   type VcsSwitchRefInput,
   type VcsSwitchRefResult,
   type VcsCreateRefInput,
@@ -45,7 +57,9 @@ import {
 import { isMissingExecutable } from "@t3tools/source-control-core/server/discovery";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
+import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import { parseGitfileTarget } from "../project/worktreeContainer.ts";
+import { branchNameFromHeadRef } from "./gitRefs.ts";
 import {
   makeGitVcsDriverCore,
   PATCH_RENDER_PREFIX_ARGS,
@@ -598,7 +612,16 @@ export class GitVcsDriver extends Context.Service<
       input: GitWriteConfigValueInput,
     ) => Effect.Effect<void, GitCommandError>;
     readonly removeWorktree: (
-      input: VcsRemoveWorktreeInput & { readonly allowUntracked?: boolean },
+      input: VcsRemoveWorktreeInput & {
+        readonly allowUntracked?: boolean;
+        readonly requireHeadReachableFromBranch?: boolean;
+        readonly preStaged?: {
+          readonly stagedPath: string;
+          readonly adminDir: string;
+          readonly commonDir: string;
+          readonly skipPhysicalDelete?: boolean;
+        };
+      },
     ) => Effect.Effect<void, GitCommandError>;
     readonly pruneWorktrees: (input: {
       readonly cwd: string;
@@ -1507,6 +1530,86 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   } = {
     once: Effect.fn("GitVcsDriver.checkpoints.captureCheckpoint")(function* (input: CaptureInput) {
       const operation = VcsProcess.CHECKPOINT_CAPTURE_OPERATION;
+      const expectedBranch = input.expectedBranch;
+      let guardedBeforeHeadOid: string | undefined;
+      if (expectedBranch !== undefined) {
+        const gitDirRes = yield* execute({
+          operation,
+          cwd: input.cwd,
+          args: ["rev-parse", "--path-format=absolute", "--git-dir"],
+          allowNonZeroExit: true,
+        });
+        const realGitDir = gitDirRes.exitCode === 0 ? gitDirRes.stdout.trim() : "";
+        if (realGitDir.length === 0) {
+          return yield* new VcsProcessExitError({
+            operation,
+            command: "git rev-parse --git-dir",
+            cwd: input.cwd,
+            exitCode: gitDirRes.exitCode,
+            detail: `Could not resolve Git directory before capturing checkpoint for branch '${expectedBranch}'.`,
+          });
+        }
+        const indexLockPath = path.join(realGitDir, "index.lock");
+        const lockAcquired = yield* Effect.acquireRelease(
+          Effect.tryPromise({
+            try: async () => {
+              const handle = await NodeFSP.open(indexLockPath, "wx");
+              try {
+                return true;
+              } finally {
+                await handle.close();
+              }
+            },
+            catch: () => false,
+          }).pipe(Effect.orElseSucceed(() => false)),
+          (acquired) =>
+            acquired
+              ? Effect.tryPromise({
+                  try: () => NodeFSP.unlink(indexLockPath),
+                  catch: () => undefined,
+                }).pipe(Effect.ignore)
+              : Effect.void,
+        );
+        if (!lockAcquired) {
+          return yield* new VcsProcessExitError({
+            operation,
+            command: "git index.lock",
+            cwd: input.cwd,
+            exitCode: 128,
+            detail: `Another Git operation currently holds the repository index lock while capturing expected branch '${expectedBranch}'.`,
+          });
+        }
+        const [beforeSymRef, beforeHeadRes] = yield* Effect.all(
+          [
+            execute({
+              operation,
+              cwd: input.cwd,
+              args: ["symbolic-ref", "--quiet", "HEAD"],
+              allowNonZeroExit: true,
+            }),
+            execute({
+              operation,
+              cwd: input.cwd,
+              args: ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+              allowNonZeroExit: true,
+            }),
+          ],
+          { concurrency: 2 },
+        );
+        const beforeBranch =
+          beforeSymRef.exitCode === 0 ? branchNameFromHeadRef(beforeSymRef.stdout.trim()) : null;
+        const beforeHead = beforeHeadRes.exitCode === 0 ? beforeHeadRes.stdout.trim() : "";
+        if (beforeBranch !== expectedBranch || !COMMIT_OID_PATTERN.test(beforeHead)) {
+          return yield* new VcsProcessExitError({
+            operation,
+            command: "git symbolic-ref HEAD",
+            cwd: input.cwd,
+            exitCode: 1,
+            detail: `Expected branch '${expectedBranch}' before capturing checkpoint, found '${beforeBranch ?? "detached"}'.`,
+          });
+        }
+        guardedBeforeHeadOid = beforeHead;
+      }
       // git add rejects a pathspec naming an ignored folder, and skips that folder anyway.
       const exclusionPathspecs = excludedPathspecs(
         input.excludePaths === undefined || input.excludePaths.length === 0
@@ -1515,6 +1618,19 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       );
       const { gitCommonDir, indexPath, topLevel, prefix, headExists, head } =
         yield* resolveCaptureRepository(input.cwd);
+      if (
+        guardedBeforeHeadOid !== undefined &&
+        head !== undefined &&
+        head.toLowerCase() !== guardedBeforeHeadOid.toLowerCase()
+      ) {
+        return yield* new VcsProcessExitError({
+          operation,
+          command: "git rev-parse HEAD",
+          cwd: input.cwd,
+          exitCode: 1,
+          detail: `Expected HEAD commit moved before staging branch '${expectedBranch}'.`,
+        });
+      }
       const preparing = input.prepareObjectsIn !== undefined;
       if (preparing && input.prepareObjectsIn !== gitCommonDir) return null;
       // Read the reflog alongside scratch index preparation, but finish before staging so a
@@ -1669,6 +1785,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         }
         const captureIndex =
           preparing ||
+          expectedBranch !== undefined ||
           head === undefined ||
           topLevel === undefined ||
           sparseCheckout ||
@@ -1738,7 +1855,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             yield* execute({
               operation,
               cwd: input.cwd,
-              args: [...indexConfig, "read-tree", "--reset", "HEAD"],
+              args: [...indexConfig, "read-tree", "--reset", guardedBeforeHeadOid ?? "HEAD"],
               env: commitEnv,
             });
             // read-tree can rewrite the index, so restore its racy timestamp afterward.
@@ -1863,8 +1980,15 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
               operation,
               cwd: input.cwd,
               args: sparseCheckout
-                ? [...indexConfig, "-c", "index.sparse=true", "read-tree", "--reset", "HEAD"]
-                : [...indexConfig, "read-tree", "HEAD"],
+                ? [
+                    ...indexConfig,
+                    "-c",
+                    "index.sparse=true",
+                    "read-tree",
+                    "--reset",
+                    guardedBeforeHeadOid ?? "HEAD",
+                  ]
+                : [...indexConfig, "read-tree", guardedBeforeHeadOid ?? "HEAD"],
               env: commitEnv,
             });
           }
@@ -2071,6 +2195,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             ? `${lastMove.at} ${headMoves.filter((move) => move.at === lastMove.at).length}`
             : undefined;
 
+        let effectiveStageExclusions: ReadonlyArray<string> = [];
         yield* stageFiles([]).pipe(
           Effect.catchTags({
             VcsProcessExitError: (error) =>
@@ -2122,6 +2247,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
                     exclusions.push(`:(exclude,literal)${entry}`);
                   }
                 }
+                effectiveStageExclusions = exclusions;
                 return yield* stageFiles(exclusions, true);
               }).pipe(
                 Effect.timeoutOrElse({
@@ -2160,6 +2286,92 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             exitCode: 0,
             detail: "git write-tree returned an empty tree oid.",
           });
+        }
+        // Still inside `<realGitDir>/index.lock`: re-verify branch, HEAD OID, and that the live
+        // working tree still matches the staged scratch index so ABA switches during staging fail.
+        if (expectedBranch !== undefined) {
+          const [afterSymRef, afterHeadRes, diffFilesRes, untrackedAfterRes] = yield* Effect.all(
+            [
+              execute({
+                operation,
+                cwd: input.cwd,
+                args: ["symbolic-ref", "--quiet", "HEAD"],
+                allowNonZeroExit: true,
+              }),
+              execute({
+                operation,
+                cwd: input.cwd,
+                args: ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+                allowNonZeroExit: true,
+              }),
+              execute({
+                operation,
+                cwd: input.cwd,
+                args: [
+                  ...indexConfig,
+                  ...longPaths,
+                  "diff-files",
+                  "--quiet",
+                  "--",
+                  ".",
+                  ...exclusionPathspecs,
+                  ...effectiveStageExclusions,
+                ],
+                env: { ...commitEnv, GIT_OPTIONAL_LOCKS: "0" },
+                allowNonZeroExit: true,
+              }),
+              execute({
+                operation,
+                cwd: input.cwd,
+                args: [
+                  ...indexConfig,
+                  ...longPaths,
+                  "ls-files",
+                  "--others",
+                  "--exclude-standard",
+                  "-z",
+                  "--",
+                  ".",
+                  ...exclusionPathspecs,
+                  ...effectiveStageExclusions,
+                ],
+                env: { ...commitEnv, GIT_OPTIONAL_LOCKS: "0" },
+                allowNonZeroExit: true,
+                maxOutputBytes: 4_096,
+              }),
+            ],
+            { concurrency: 4 },
+          );
+          const afterBranch =
+            afterSymRef.exitCode === 0 ? branchNameFromHeadRef(afterSymRef.stdout.trim()) : null;
+          const afterHead = afterHeadRes.exitCode === 0 ? afterHeadRes.stdout.trim() : "";
+          if (
+            afterBranch !== expectedBranch ||
+            guardedBeforeHeadOid === undefined ||
+            afterHead.toLowerCase() !== guardedBeforeHeadOid.toLowerCase()
+          ) {
+            return yield* new VcsProcessExitError({
+              operation,
+              command: "git symbolic-ref HEAD",
+              cwd: input.cwd,
+              exitCode: 1,
+              detail: `Expected branch '${expectedBranch}' changed during checkpoint capture.`,
+            });
+          }
+          if (
+            diffFilesRes.exitCode !== 0 ||
+            untrackedAfterRes.exitCode !== 0 ||
+            untrackedAfterRes.stdout.length > 0 ||
+            untrackedAfterRes.stdoutTruncated
+          ) {
+            return yield* new VcsProcessExitError({
+              operation,
+              command: "git diff-files --quiet",
+              cwd: input.cwd,
+              exitCode: diffFilesRes.exitCode !== 0 ? diffFilesRes.exitCode : 1,
+              detail: `Working tree diverged from staged checkpoint tree while capturing expected branch '${expectedBranch}'.`,
+            });
+          }
         }
         // Git converts a file whose stat is unchanged by the rules it was first hashed under.
         if (
@@ -2336,11 +2548,12 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         }`;
         // Git before 2.31 leaves `head` unread; a range names the parent the commit got.
         const parentHead =
-          !headExists || head !== undefined
+          guardedBeforeHeadOid ??
+          (!headExists || head !== undefined
             ? (head ?? "")
             : previous === null
               ? ""
-              : ((yield* resolveHeadCommit(input.cwd)) ?? "");
+              : ((yield* resolveHeadCommit(input.cwd)) ?? ""));
         // HEAD is the first parent so listAuthoredPaths can see how HEAD moved between checkpoints.
         const commitTreeResult = yield* execute({
           operation,
@@ -2445,31 +2658,57 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         Effect.catchTags({ StaleCaptureIndex: (error) => Effect.die(error) }),
       ),
 
+    resolveCleanHeadWithBranch: Effect.fn("GitVcsDriver.checkpoints.resolveCleanHeadWithBranch")(
+      function* (cwd) {
+        // One status reads head OID, branch name, and cleanliness atomically so ABA branch
+        // switches cannot pair one branch name with another branch's commit OID.
+        const status = yield* execute({
+          operation: "GitVcsDriver.checkpoints.resolveCleanHead",
+          cwd,
+          args: [
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--untracked-files=normal",
+            "--ignore-submodules=none",
+          ],
+          // A status that refreshes the index would take the lock a user's Git command needs.
+          env: { GIT_OPTIONAL_LOCKS: "0" },
+          maxOutputBytes: 4_096,
+          outputMode: "truncate",
+        });
+        if (status.stdoutTruncated) return null;
+        const lines = status.stdout
+          .split(/\r?\n/)
+          .map((line) => line.trimEnd())
+          .filter((line) => line.length > 0);
+        if (lines.some((line) => !line.startsWith("# "))) return null;
+        const oid = lines
+          .find((line) => line.startsWith("# branch.oid "))
+          ?.slice(13)
+          ?.trim();
+        if (oid === undefined || !/^[0-9a-f]{40,64}$/.test(oid)) return null;
+        if (yield* hasFlaggedIndexEntries(cwd)) return null;
+        const rawHead = lines
+          .find((line) => line.startsWith("# branch.head "))
+          ?.slice(14)
+          ?.trim();
+        const branch =
+          rawHead === undefined ||
+          rawHead.length === 0 ||
+          rawHead === "(detached)" ||
+          rawHead === "(initial)"
+            ? null
+            : rawHead;
+        return { oid, branch };
+      },
+    ),
+
     resolveCleanHead: Effect.fn("GitVcsDriver.checkpoints.resolveCleanHead")(function* (cwd) {
-      // One status reads both, so a moving HEAD cannot pair one commit with another's cleanliness.
-      const status = yield* execute({
-        operation: "GitVcsDriver.checkpoints.resolveCleanHead",
-        cwd,
-        args: [
-          "-c",
-          "core.fsmonitor=false",
-          "status",
-          "--porcelain=v2",
-          "--branch",
-          "--untracked-files=normal",
-          "--ignore-submodules=none",
-        ],
-        // A status that refreshes the index would take the lock a user's Git command needs.
-        env: { GIT_OPTIONAL_LOCKS: "0" },
-        maxOutputBytes: 4_096,
-        outputMode: "truncate",
-      });
-      if (status.stdoutTruncated) return null;
-      const lines = status.stdout.split("\n").filter((line) => line.length > 0);
-      if (lines.some((line) => !line.startsWith("# "))) return null;
-      const head = lines.find((line) => line.startsWith("# branch.oid "))?.slice(13);
-      if (head === undefined || !/^[0-9a-f]{40,64}$/.test(head)) return null;
-      return (yield* hasFlaggedIndexEntries(cwd)) ? null : head;
+      const clean = yield* checkpoints.resolveCleanHeadWithBranch!(cwd);
+      return clean?.oid ?? null;
     }),
 
     captureHeadCheckpoint: Effect.fn("GitVcsDriver.checkpoints.captureHeadCheckpoint")(
@@ -3276,3 +3515,2654 @@ export const make = Effect.gen(function* () {
 
 export const layerVcs = Layer.effect(VcsDriver.VcsDriver, makeVcsDriver);
 export const layer = Layer.effect(GitVcsDriver, make).pipe(Layer.provide(CheckoutCloner.layer));
+
+const COMMIT_OID_PATTERN = /^[0-9a-f]{40,64}$/i;
+const MERGE_OPERATION_METADATA_FILE = "t3-merge-operation.json";
+const LOCAL_GIT_OPERATION_TIMEOUT_MS = 30_000;
+const WORKTREE_INDEX_LIST_MAX_BYTES = 64 * 1024 * 1024;
+const NO_PROMPT_GIT_ENV: NodeJS.ProcessEnv = {
+  LC_ALL: "C",
+  GCM_INTERACTIVE: "never",
+  GIT_ASKPASS: "",
+  GIT_OPTIONAL_LOCKS: "0",
+  GIT_TERMINAL_PROMPT: "0",
+  SSH_ASKPASS: "",
+  SSH_ASKPASS_REQUIRE: "never",
+};
+
+const MergeOperationOwnershipV2 = Schema.Struct({
+  version: Schema.Literal(2),
+  operationId: Schema.String,
+  targetTopLevel: Schema.String,
+  sourceRef: Schema.String,
+  targetRef: Schema.String,
+  targetHeadOid: Schema.String,
+  sourceOid: Schema.String,
+  targetOid: Schema.String,
+  mergeHead: Schema.String,
+  mergeHeadIno: Schema.NullOr(Schema.String),
+  mergeHeadBirthtimeNs: Schema.NullOr(Schema.String),
+  mergeHeadMtimeNs: Schema.NullOr(Schema.String),
+  mergeMsgSha256: Schema.NullOr(Schema.String),
+});
+const MergeOperationOwnershipV3 = Schema.Struct({
+  ...MergeOperationOwnershipV2.fields,
+  version: Schema.Literal(3),
+  mergeOpToken: Schema.String,
+});
+const MergeOperationOwnership = Schema.Union([
+  MergeOperationOwnershipV3,
+  MergeOperationOwnershipV2,
+]);
+type MergeOperationOwnership = typeof MergeOperationOwnership.Type;
+
+interface LiveMergeHeadFingerprint {
+  readonly mergeHead: string;
+  readonly ino: string | null;
+  readonly birthtimeNs: string | null;
+  readonly mtimeNs: string | null;
+  readonly mergeMsgSha256: string | null;
+  readonly mergeMsgRaw: string | null;
+}
+
+type DetachedWorktreeOperationState =
+  | { readonly kind: "idle" }
+  | { readonly kind: "known_branch"; readonly branch: string }
+  | { readonly kind: "unknown_in_progress"; readonly detail: string };
+
+const MergeOperationOwnershipJson = Schema.fromJsonString(MergeOperationOwnership);
+const decodeMergeOperationOwnership = Schema.decodeUnknownOption(MergeOperationOwnershipJson);
+const encodeMergeOperationOwnershipJson = Schema.encodeEffect(MergeOperationOwnershipJson);
+
+interface CanonicalCheckoutIdentity {
+  readonly realTopLevel: string;
+  readonly topLevel: string;
+  readonly realGitDir: string;
+  readonly gitDir: string;
+  readonly realCommonGitDir: string;
+  readonly commonGitDir: string;
+}
+
+interface ParsedWorktreeEntry {
+  readonly rawPath: string;
+  readonly realPath: string;
+  readonly normalizedPath: string;
+  readonly headOid: string | null;
+  readonly branch: string | null;
+  readonly detachedOperation: DetachedWorktreeOperationState;
+}
+
+export interface LocalMergeGuardOptions {
+  readonly isKnownWorkspace?: (cwd: string) => Effect.Effect<boolean>;
+}
+
+export type VerifyCleanLinkedWorktreeResult =
+  | {
+      readonly ok: true;
+      readonly repoTopLevel: string;
+      readonly worktreeTopLevel: string;
+      readonly normalizedWorktreeTopLevel: string;
+    }
+  | {
+      readonly ok: false;
+      readonly detail: string;
+    };
+
+export interface ImplementationRepoSnapshot {
+  readonly isRepo: boolean;
+  readonly commonGitDir: string | null;
+  readonly realTopLevel: string | null;
+  readonly targetBranch: string | null;
+  readonly targetBranchOid: string | null;
+  readonly targetDirty: boolean | null;
+  readonly targetMergeInProgress: boolean;
+  readonly activeMergeOperation: {
+    readonly operationId: string;
+    readonly sourceRef: string;
+    readonly targetRef: string;
+    readonly sourceOid: string;
+    readonly targetOid: string;
+  } | null;
+  readonly defaultBranch: string | null;
+  readonly localBranches: ReadonlyMap<string, string>;
+  readonly worktrees: ReadonlyMap<
+    string,
+    {
+      readonly realPath: string;
+      readonly headOid: string | null;
+      readonly branch: string | null;
+    }
+  >;
+}
+
+export interface ImplementationWorktreeInspection {
+  readonly present: boolean;
+  readonly sameRepo: boolean;
+  readonly branch: string | null;
+  readonly headOid: string | null;
+  readonly dirty: boolean | null;
+  readonly mergeInProgress: boolean;
+  readonly headDetachedUnreferenced?: boolean;
+}
+
+export interface ImplementationAncestryCheckResult {
+  readonly mergeState: VcsImplementationMergeState;
+  readonly confidence: VcsImplementationMergeConfidence;
+  readonly aheadCount: number | null;
+  readonly behindCount: number | null;
+}
+
+function sanitizeLocalBranchInput(rawRef: string): string | null {
+  const trimmed = rawRef.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.startsWith("-") ||
+    trimmed.includes("..") ||
+    trimmed.includes("@{") ||
+    /[~^:\\\x00-\x1f\x7f\s]/.test(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+const resolveRequestedLocalBranchName = Effect.fn("GitVcsDriver.resolveRequestedLocalBranchName")(
+  function* (
+    git: GitVcsDriver["Service"],
+    cwd: string,
+    rawRef: string,
+  ): Effect.fn.Return<string | null> {
+    const candidate = sanitizeLocalBranchInput(rawRef);
+    if (candidate === null) return null;
+    // Check refs/heads/<candidate> first so a branch literally named `refs/heads/main`
+    // (stored at `refs/heads/refs/heads/main`) is never mangled into `main`.
+    const directOid = yield* resolveLocalCommitOid(git, cwd, `refs/heads/${candidate}`);
+    if (directOid !== null) return candidate;
+    if (candidate.startsWith("refs/heads/")) {
+      const stripped = candidate.slice("refs/heads/".length);
+      if (stripped.length > 0 && !stripped.startsWith("-")) {
+        const strippedOid = yield* resolveLocalCommitOid(git, cwd, `refs/heads/${stripped}`);
+        if (strippedOid !== null) return stripped;
+      }
+      return null;
+    }
+    if (candidate.startsWith("refs/")) return null;
+    return candidate;
+  },
+);
+
+const resolveCanonicalCheckoutIdentity = Effect.fn("GitVcsDriver.resolveCanonicalCheckoutIdentity")(
+  function* (
+    git: GitVcsDriver["Service"],
+    fs: FileSystem.FileSystem,
+    path: Path.Path,
+    cwd: string,
+  ): Effect.fn.Return<CanonicalCheckoutIdentity | null> {
+    let result = yield* git
+      .execute({
+        operation: "GitVcsDriver.resolveCanonicalCheckoutIdentity",
+        cwd,
+        args: [
+          "rev-parse",
+          "--path-format=absolute",
+          "--show-toplevel",
+          "--git-dir",
+          "--git-common-dir",
+        ],
+        env: NO_PROMPT_GIT_ENV,
+        allowNonZeroExit: true,
+        timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+      })
+      .pipe(Effect.orElseSucceed(() => null));
+    let absolute = true;
+    if (result === null || result.exitCode !== 0) {
+      absolute = false;
+      result = yield* git
+        .execute({
+          operation: "GitVcsDriver.resolveCanonicalCheckoutIdentityFallback",
+          cwd,
+          args: ["rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir"],
+          env: NO_PROMPT_GIT_ENV,
+          allowNonZeroExit: true,
+          timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+        })
+        .pipe(Effect.orElseSucceed(() => null));
+    }
+    if (result === null || result.exitCode !== 0) return null;
+    const lines = result.stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    if (lines.length < 3) return null;
+    const resolveRaw = (raw: string) => (absolute ? raw : path.resolve(cwd, raw));
+    const [realTopLevel, realGitDir, realCommonGitDir] = yield* Effect.all(
+      [
+        fs.realPath(resolveRaw(lines[0]!)).pipe(Effect.orElseSucceed(() => resolveRaw(lines[0]!))),
+        fs.realPath(resolveRaw(lines[1]!)).pipe(Effect.orElseSucceed(() => resolveRaw(lines[1]!))),
+        fs.realPath(resolveRaw(lines[2]!)).pipe(Effect.orElseSucceed(() => resolveRaw(lines[2]!))),
+      ],
+      { concurrency: 3 },
+    );
+    return {
+      realTopLevel,
+      topLevel: normalizeProjectPathForComparison(realTopLevel),
+      realGitDir,
+      gitDir: normalizeProjectPathForComparison(realGitDir),
+      realCommonGitDir,
+      commonGitDir: normalizeProjectPathForComparison(realCommonGitDir),
+    };
+  },
+);
+
+const readCheckoutDirtyState = Effect.fn("GitVcsDriver.readCheckoutDirtyState")(function* (
+  git: GitVcsDriver["Service"],
+  cwd: string,
+): Effect.fn.Return<boolean | null> {
+  const result = yield* git
+    .execute({
+      operation: "GitVcsDriver.readCheckoutDirtyState",
+      cwd,
+      args: ["status", "--porcelain", "--untracked-files=normal"],
+      env: NO_PROMPT_GIT_ENV,
+      allowNonZeroExit: true,
+      timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+    })
+    .pipe(Effect.orElseSucceed(() => null));
+  if (result === null || result.exitCode !== 0) return null;
+  return result.stdout.trim().length > 0;
+});
+
+const readCheckedOutLocalBranch = Effect.fn("GitVcsDriver.readCheckedOutLocalBranch")(function* (
+  git: GitVcsDriver["Service"],
+  cwd: string,
+): Effect.fn.Return<string | null> {
+  const result = yield* git
+    .execute({
+      operation: "GitVcsDriver.readCheckedOutLocalBranch",
+      cwd,
+      args: ["symbolic-ref", "--quiet", "HEAD"],
+      env: NO_PROMPT_GIT_ENV,
+      allowNonZeroExit: true,
+      timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+    })
+    .pipe(Effect.orElseSucceed(() => null));
+  if (result === null || result.exitCode !== 0) return null;
+  return branchNameFromHeadRef(result.stdout);
+});
+
+const resolveLocalCommitOid = Effect.fn("GitVcsDriver.resolveLocalCommitOid")(function* (
+  git: GitVcsDriver["Service"],
+  cwd: string,
+  revision: string,
+): Effect.fn.Return<string | null> {
+  const result = yield* git
+    .execute({
+      operation: "GitVcsDriver.resolveLocalCommitOid",
+      cwd,
+      args: ["rev-parse", "--verify", "--quiet", `${revision}^{commit}`],
+      env: NO_PROMPT_GIT_ENV,
+      allowNonZeroExit: true,
+      timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+    })
+    .pipe(Effect.orElseSucceed(() => null));
+  if (result === null || result.exitCode !== 0) return null;
+  const oid = result.stdout.trim();
+  return COMMIT_OID_PATTERN.test(oid) ? oid : null;
+});
+
+const readMergeHeadOid = Effect.fn("GitVcsDriver.readMergeHeadOid")(function* (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  realGitDir: string,
+): Effect.fn.Return<string | null> {
+  const raw = yield* fs
+    .readFileString(path.join(realGitDir, "MERGE_HEAD"))
+    .pipe(Effect.orElseSucceed(() => null));
+  if (raw === null) return null;
+  const firstLine = raw.split(/\r?\n/, 1)[0]?.trim() ?? "";
+  return COMMIT_OID_PATTERN.test(firstLine) ? firstLine : null;
+});
+
+const readLiveMergeHeadFingerprint = Effect.fn("GitVcsDriver.readLiveMergeHeadFingerprint")(
+  function* (
+    fs: FileSystem.FileSystem,
+    path: Path.Path,
+    realGitDir: string,
+  ): Effect.fn.Return<LiveMergeHeadFingerprint | null> {
+    const mergeHeadPath = path.join(realGitDir, "MERGE_HEAD");
+    const raw = yield* fs.readFileString(mergeHeadPath).pipe(Effect.orElseSucceed(() => null));
+    if (raw === null) return null;
+    const firstLine = raw.split(/\r?\n/, 1)[0]?.trim() ?? "";
+    if (!COMMIT_OID_PATTERN.test(firstLine)) return null;
+
+    const bigStat = yield* Effect.tryPromise({
+      try: () => NodeFSP.stat(mergeHeadPath, { bigint: true }),
+      catch: () => null,
+    }).pipe(Effect.orElseSucceed(() => null));
+    let ino: string | null = null;
+    let birthtimeNs: string | null = null;
+    let mtimeNs: string | null = null;
+    if (bigStat !== null) {
+      ino = String(bigStat.ino);
+      birthtimeNs = String(bigStat.birthtimeNs);
+      mtimeNs = String(bigStat.mtimeNs);
+    } else {
+      const fallbackStat = yield* fs.stat(mergeHeadPath).pipe(Effect.orElseSucceed(() => null));
+      if (fallbackStat !== null) {
+        ino = Option.match(fallbackStat.ino, { onNone: () => null, onSome: String });
+        birthtimeNs = Option.match(fallbackStat.birthtime, {
+          onNone: () => null,
+          onSome: (date) => String(date.getTime()),
+        });
+        mtimeNs = Option.match(fallbackStat.mtime, {
+          onNone: () => null,
+          onSome: (date) => String(date.getTime()),
+        });
+      }
+    }
+
+    const mergeMsgBytes = yield* fs
+      .readFile(path.join(realGitDir, "MERGE_MSG"))
+      .pipe(Effect.orElseSucceed(() => null));
+    const mergeMsgSha256 =
+      mergeMsgBytes === null
+        ? null
+        : NodeCrypto.createHash("sha256").update(mergeMsgBytes).digest("hex");
+    const mergeMsgRaw =
+      mergeMsgBytes === null ? null : NodeBuffer.Buffer.from(mergeMsgBytes).toString("utf8");
+
+    return {
+      mergeHead: firstLine,
+      ino,
+      birthtimeNs,
+      mtimeNs,
+      mergeMsgSha256,
+      mergeMsgRaw,
+    };
+  },
+);
+
+const readRawMergeMsg = Effect.fn("GitVcsDriver.readRawMergeMsg")(function* (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  realGitDir: string,
+): Effect.fn.Return<string | null> {
+  return yield* fs
+    .readFileString(path.join(realGitDir, "MERGE_MSG"))
+    .pipe(Effect.orElseSucceed(() => null));
+});
+
+function liveMergeMsgHasExactLine(mergeMsgRaw: string | null, token: string): boolean {
+  if (mergeMsgRaw === null || token.length === 0) return false;
+  return mergeMsgRaw.split(/\r?\n/).some((line) => line === token);
+}
+
+/**
+ * Holds Git's own `<realGitDir>/HEAD.lock` (files backend only) around critical checkout updates
+ * so concurrent `git checkout` / `git switch` cannot switch HEAD mid-operation.
+ */
+type IndexLockOutcome<A> =
+  | { readonly _tag: "ran"; readonly value: A }
+  | { readonly _tag: "already_locked" };
+
+/**
+ * Holds Git's own `<realGitDir>/index.lock` exclusively around checkout/index mutations so no
+ * concurrent CLI `git checkout`/`switch`/`merge`/`merge --abort`/`reset`/`add`/`commit` can race.
+ * Also manages an isolated temp index file (`GIT_INDEX_FILE`) for atomic swap onto `index`.
+ */
+const withExclusiveIndexLock = Effect.fn("GitVcsDriver.withExclusiveIndexLock")(function* <A, E, R>(
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  realGitDir: string,
+  prefix: string,
+  body: (context: {
+    readonly realIndexPath: string;
+    readonly tempIndexPath: string;
+    readonly commitTempIndex: (requirePresent?: boolean) => Effect.Effect<boolean>;
+  }) => Effect.Effect<A, E, R>,
+): Effect.fn.Return<IndexLockOutcome<A>, E, R> {
+  const indexLockPath = path.join(realGitDir, "index.lock");
+  const realIndexPath = path.join(realGitDir, "index");
+  const tempIndexPath = path.join(realGitDir, `${prefix}-${NodeCrypto.randomUUID()}.tmp`);
+  return yield* Effect.acquireUseRelease(
+    Effect.tryPromise({
+      try: async () => {
+        const handle = await NodeFSP.open(indexLockPath, "wx");
+        try {
+          return true;
+        } finally {
+          await handle.close();
+        }
+      },
+      catch: () => false,
+    }).pipe(Effect.orElseSucceed(() => false)),
+    (acquired): Effect.Effect<IndexLockOutcome<A>, E, R> => {
+      if (!acquired) {
+        return Effect.succeed<IndexLockOutcome<A>>({ _tag: "already_locked" });
+      }
+      return Effect.acquireUseRelease(
+        Effect.gen(function* () {
+          const indexPresence = yield* probePathPresence(fs, realIndexPath);
+          if (indexPresence === "present") {
+            return yield* fs.copyFile(realIndexPath, tempIndexPath).pipe(
+              Effect.as(true),
+              Effect.orElseSucceed(() => false),
+            );
+          }
+          return indexPresence === "absent";
+        }),
+        (prepared): Effect.Effect<IndexLockOutcome<A>, E, R> => {
+          if (!prepared) {
+            return Effect.succeed<IndexLockOutcome<A>>({ _tag: "already_locked" });
+          }
+          const commitTempIndex = Effect.fn("GitVcsDriver.withExclusiveIndexLock.commitTempIndex")(
+            function* (requirePresent = false) {
+              const tempPresence = yield* probePathPresence(fs, tempIndexPath);
+              if (tempPresence === "absent") return !requirePresent;
+              if (tempPresence === "unreadable") return false;
+              return yield* fs.rename(tempIndexPath, realIndexPath).pipe(
+                Effect.as(true),
+                Effect.orElseSucceed(() => false),
+              );
+            },
+          );
+          return Effect.map(
+            body({ realIndexPath, tempIndexPath, commitTempIndex }),
+            (value): IndexLockOutcome<A> => ({ _tag: "ran", value }),
+          );
+        },
+        () =>
+          Effect.tryPromise({
+            try: () => NodeFSP.unlink(tempIndexPath),
+            catch: () => undefined,
+          }).pipe(Effect.ignore),
+      );
+    },
+    (acquired) =>
+      acquired
+        ? Effect.tryPromise({
+            try: () => NodeFSP.unlink(indexLockPath),
+            catch: () => undefined,
+          }).pipe(Effect.ignore)
+        : Effect.void,
+  );
+});
+
+type OwnedMergeAbortResult =
+  | { readonly _tag: "aborted" }
+  | { readonly _tag: "not_in_progress" }
+  | { readonly _tag: "mismatch" }
+  | { readonly _tag: "already_locked" }
+  | { readonly _tag: "abort_failed"; readonly detail: string };
+
+/**
+ * Atomically verifies live merge ownership INSIDE `<realGitDir>/index.lock` and aborts via an
+ * isolated `GIT_INDEX_FILE` copy + atomic rename so no CLI merge can be swapped in before abort.
+ */
+const abortOwnedMergeUnderIndexLock = Effect.fn("GitVcsDriver.abortOwnedMergeUnderIndexLock")(
+  function* (
+    git: GitVcsDriver["Service"],
+    fs: FileSystem.FileSystem,
+    path: Path.Path,
+    targetIdentity: CanonicalCheckoutIdentity,
+    mode:
+      | { readonly _tag: "operation"; readonly operationId: string }
+      | { readonly _tag: "token"; readonly mergeOpToken: string },
+  ): Effect.fn.Return<OwnedMergeAbortResult, GitCommandError> {
+    const locked = yield* withExclusiveIndexLock(
+      fs,
+      path,
+      targetIdentity.realGitDir,
+      "t3-abort-index",
+      ({ tempIndexPath, commitTempIndex }) =>
+        Effect.gen(function* () {
+          const [mergeHeadPresence, liveFingerprint, liveRawMergeMsg, liveBranch, liveHeadOid] =
+            yield* Effect.all(
+              [
+                probePathPresence(fs, path.join(targetIdentity.realGitDir, "MERGE_HEAD")),
+                readLiveMergeHeadFingerprint(fs, path, targetIdentity.realGitDir),
+                readRawMergeMsg(fs, path, targetIdentity.realGitDir),
+                readCheckedOutLocalBranch(git, targetIdentity.realTopLevel),
+                resolveLocalCommitOid(git, targetIdentity.realTopLevel, "HEAD"),
+              ],
+              { concurrency: 5 },
+            );
+          if (mode._tag === "operation") {
+            if (mergeHeadPresence === "unreadable") {
+              return {
+                _tag: "abort_failed" as const,
+                detail:
+                  "Could not inspect MERGE_HEAD to verify merge ownership. Retry once the file is readable.",
+              };
+            }
+            if (liveFingerprint === null) {
+              // Only clear persisted ownership when MERGE_HEAD is confirmed absent; preserve it
+              // across transient read/stat errors so a subsequent retry can still abort safely.
+              if (mergeHeadPresence === "absent") {
+                yield* clearMergeOperationOwnership(fs, path, targetIdentity.realGitDir);
+                return { _tag: "not_in_progress" as const };
+              }
+              return {
+                _tag: "abort_failed" as const,
+                detail:
+                  "Could not read MERGE_HEAD to verify merge ownership. Retry once the file is readable.",
+              };
+            }
+            const ownership = yield* readMergeOperationOwnership(
+              fs,
+              path,
+              targetIdentity.realGitDir,
+            );
+            if (
+              ownership === null ||
+              ownership.operationId !== mode.operationId ||
+              !matchesLiveMergeOperation(ownership, {
+                targetTopLevel: targetIdentity.topLevel,
+                currentTargetBranch: liveBranch,
+                currentHeadOid: liveHeadOid,
+                fingerprint: liveFingerprint,
+              })
+            ) {
+              return { _tag: "mismatch" as const };
+            }
+          } else if (!liveMergeMsgHasExactLine(liveRawMergeMsg, mode.mergeOpToken)) {
+            return { _tag: "mismatch" as const };
+          }
+
+          const abortResult = yield* Effect.result(
+            git.execute({
+              operation:
+                mode._tag === "operation"
+                  ? "GitVcsDriver.abortLocalMerge.abort"
+                  : "GitVcsDriver.mergeLocalBranch.abortUnexpected",
+              cwd: targetIdentity.realTopLevel,
+              args: ["merge", "--abort"],
+              env: { ...NO_PROMPT_GIT_ENV, GIT_INDEX_FILE: tempIndexPath },
+              allowNonZeroExit: true,
+              timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+            }),
+          );
+          if (Result.isFailure(abortResult) || abortResult.success.exitCode !== 0) {
+            return {
+              _tag: "abort_failed" as const,
+              detail: "Git failed to abort the in-progress merge.",
+            };
+          }
+          const committed = yield* commitTempIndex();
+          if (!committed) {
+            return {
+              _tag: "abort_failed" as const,
+              detail: "Git aborted the merge, but updating the repository index failed.",
+            };
+          }
+          if (mode._tag === "operation") {
+            yield* clearMergeOperationOwnershipIfAbsent(fs, path, targetIdentity.realGitDir);
+          }
+          yield* git.invalidateRefs(targetIdentity.realTopLevel);
+          return { _tag: "aborted" as const };
+        }),
+    );
+    if (locked._tag === "already_locked") {
+      return { _tag: "already_locked" };
+    }
+    return locked.value;
+  },
+);
+
+type HeadLockOutcome<A> =
+  | { readonly _tag: "ran"; readonly value: A }
+  | { readonly _tag: "already_locked" };
+
+const withOptionalHeadLock = Effect.fn("GitVcsDriver.withOptionalHeadLock")(function* <A, E, R>(
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  identity: Pick<CanonicalCheckoutIdentity, "realGitDir" | "realCommonGitDir">,
+  body: Effect.Effect<A, E, R>,
+): Effect.fn.Return<HeadLockOutcome<A>, E, R> {
+  const [headPresence, localReftable, commonReftable] = yield* Effect.all(
+    [
+      probePathPresence(fs, path.join(identity.realGitDir, "HEAD")),
+      probePathPresence(fs, path.join(identity.realGitDir, "reftable")),
+      probePathPresence(fs, path.join(identity.realCommonGitDir, "reftable")),
+    ],
+    { concurrency: 3 },
+  );
+  const supportsHeadLock =
+    headPresence === "present" && localReftable === "absent" && commonReftable === "absent";
+  if (!supportsHeadLock) {
+    const value = yield* body;
+    return { _tag: "ran", value };
+  }
+  const headLockPath = path.join(identity.realGitDir, "HEAD.lock");
+  return yield* Effect.acquireUseRelease(
+    Effect.tryPromise({
+      try: async () => {
+        const handle = await NodeFSP.open(headLockPath, "wx");
+        try {
+          return true;
+        } finally {
+          await handle.close();
+        }
+      },
+      catch: () => false,
+    }).pipe(Effect.orElseSucceed(() => false)),
+    (acquired): Effect.Effect<HeadLockOutcome<A>, E, R> =>
+      acquired
+        ? Effect.map(body, (value): HeadLockOutcome<A> => ({ _tag: "ran", value }))
+        : Effect.succeed<HeadLockOutcome<A>>({ _tag: "already_locked" }),
+    (acquired) =>
+      acquired
+        ? Effect.tryPromise({
+            try: () => NodeFSP.unlink(headLockPath),
+            catch: () => undefined,
+          }).pipe(Effect.ignore)
+        : Effect.void,
+  );
+});
+
+type PathPresence = "present" | "absent" | "unreadable";
+
+const probePathPresence = Effect.fn("GitVcsDriver.probePathPresence")(function* (
+  fs: FileSystem.FileSystem,
+  targetPath: string,
+): Effect.fn.Return<PathPresence> {
+  return yield* fs.lstat(targetPath).pipe(
+    Effect.as("present" as const),
+    Effect.catchTags({
+      PlatformError: (error) =>
+        Effect.succeed(
+          error.reason._tag === "NotFound" ? ("absent" as const) : ("unreadable" as const),
+        ),
+    }),
+  );
+});
+
+const isSequencerActive = Effect.fn("GitVcsDriver.isSequencerActive")(function* (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  realGitDir: string,
+): Effect.fn.Return<boolean> {
+  const sequencerPath = path.join(realGitDir, "sequencer");
+  const presence = yield* probePathPresence(fs, sequencerPath);
+  if (presence === "absent") return false;
+  if (presence === "unreadable") return true;
+  const entries = yield* fs.readDirectory(sequencerPath).pipe(Effect.orElseSucceed(() => null));
+  // Fail closed when sequencer exists and is unreadable or non-empty (e.g. todo/head).
+  return entries === null || entries.length > 0;
+});
+
+const detectInProgressGitOperation = Effect.fn("GitVcsDriver.detectInProgressGitOperation")(
+  function* (
+    fs: FileSystem.FileSystem,
+    path: Path.Path,
+    realGitDir: string,
+  ): Effect.fn.Return<string | null> {
+    const checks: ReadonlyArray<readonly [string, string]> = [
+      ["MERGE_HEAD", "merge"],
+      ["REBASE_HEAD", "rebase"],
+      ["rebase-merge", "rebase"],
+      ["rebase-apply", "rebase"],
+      ["CHERRY_PICK_HEAD", "cherry-pick"],
+      ["REVERT_HEAD", "revert"],
+      ["BISECT_LOG", "bisect"],
+      ["BISECT_START", "bisect"],
+    ];
+    for (const [marker, label] of checks) {
+      const presence = yield* probePathPresence(fs, path.join(realGitDir, marker));
+      if (presence === "present") return label;
+      if (presence === "unreadable") return "unknown";
+    }
+    if (yield* isSequencerActive(fs, path, realGitDir)) {
+      return "cherry-pick or revert";
+    }
+    return null;
+  },
+);
+
+const isCommitContainedInAnyLocalBranch = Effect.fn(
+  "GitVcsDriver.isCommitContainedInAnyLocalBranch",
+)(function* (
+  git: GitVcsDriver["Service"],
+  cwd: string,
+  commitOid: string,
+): Effect.fn.Return<boolean | null> {
+  if (!COMMIT_OID_PATTERN.test(commitOid)) return null;
+  const result = yield* git
+    .execute({
+      operation: "GitVcsDriver.isCommitContainedInAnyLocalBranch",
+      cwd,
+      args: [
+        "for-each-ref",
+        "--count=1",
+        "--contains",
+        commitOid,
+        "--format=%(refname)",
+        "refs/heads",
+      ],
+      env: NO_PROMPT_GIT_ENV,
+      allowNonZeroExit: true,
+      timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+    })
+    .pipe(Effect.orElseSucceed(() => null));
+  if (result === null || result.exitCode !== 0) return null;
+  return result.stdout.trim().length > 0;
+});
+
+const readMergeOperationOwnership = Effect.fn("GitVcsDriver.readMergeOperationOwnership")(
+  function* (
+    fs: FileSystem.FileSystem,
+    path: Path.Path,
+    realGitDir: string,
+  ): Effect.fn.Return<MergeOperationOwnership | null> {
+    const raw = yield* fs
+      .readFileString(path.join(realGitDir, MERGE_OPERATION_METADATA_FILE))
+      .pipe(Effect.orElseSucceed(() => null));
+    if (raw === null) return null;
+    return Option.getOrNull(decodeMergeOperationOwnership(raw));
+  },
+);
+
+const writeMergeOperationOwnership = Effect.fn("GitVcsDriver.writeMergeOperationOwnership")(
+  function* (
+    fs: FileSystem.FileSystem,
+    path: Path.Path,
+    realGitDir: string,
+    record: MergeOperationOwnership,
+  ) {
+    const targetPath = path.join(realGitDir, MERGE_OPERATION_METADATA_FILE);
+    const serialized = yield* encodeMergeOperationOwnershipJson(record);
+    yield* fs.writeFileString(targetPath, serialized);
+  },
+);
+
+const clearMergeOperationOwnership = Effect.fn("GitVcsDriver.clearMergeOperationOwnership")(
+  function* (fs: FileSystem.FileSystem, path: Path.Path, realGitDir: string) {
+    const targetPath = path.join(realGitDir, MERGE_OPERATION_METADATA_FILE);
+    yield* fs.remove(targetPath, { force: true }).pipe(Effect.ignore);
+  },
+);
+
+const clearMergeOperationOwnershipIfAbsent = Effect.fn(
+  "GitVcsDriver.clearMergeOperationOwnershipIfAbsent",
+)(function* (fs: FileSystem.FileSystem, path: Path.Path, realGitDir: string) {
+  const mergeHeadPresence = yield* probePathPresence(fs, path.join(realGitDir, "MERGE_HEAD"));
+  if (mergeHeadPresence === "absent") {
+    yield* clearMergeOperationOwnership(fs, path, realGitDir);
+  }
+});
+
+export function matchesLiveMergeOperation(
+  ownership: MergeOperationOwnership,
+  live: {
+    readonly targetTopLevel: string;
+    readonly currentTargetBranch: string | null;
+    readonly currentHeadOid: string | null;
+    readonly fingerprint: LiveMergeHeadFingerprint;
+  },
+): boolean {
+  // Require at least one concrete MERGE_HEAD file-identity field; never rely on MERGE_MSG hash alone.
+  const hasFileIdentity =
+    ownership.mergeHeadIno !== null ||
+    ownership.mergeHeadBirthtimeNs !== null ||
+    ownership.mergeHeadMtimeNs !== null;
+  if (!hasFileIdentity) return false;
+  if (
+    ownership.version === 3 &&
+    !liveMergeMsgHasExactLine(live.fingerprint.mergeMsgRaw, ownership.mergeOpToken)
+  ) {
+    return false;
+  }
+  return (
+    ownership.targetTopLevel === live.targetTopLevel &&
+    live.currentTargetBranch !== null &&
+    ownership.targetRef === live.currentTargetBranch &&
+    live.currentHeadOid !== null &&
+    ownership.targetHeadOid.toLowerCase() === live.currentHeadOid.toLowerCase() &&
+    ownership.mergeHead.toLowerCase() === live.fingerprint.mergeHead.toLowerCase() &&
+    ownership.mergeHeadIno === live.fingerprint.ino &&
+    ownership.mergeHeadBirthtimeNs === live.fingerprint.birthtimeNs &&
+    ownership.mergeHeadMtimeNs === live.fingerprint.mtimeNs &&
+    ownership.mergeMsgSha256 === live.fingerprint.mergeMsgSha256
+  );
+}
+
+const readConflictedPaths = Effect.fn("GitVcsDriver.readConflictedPaths")(function* (
+  git: GitVcsDriver["Service"],
+  cwd: string,
+): Effect.fn.Return<{
+  readonly conflictedPaths: ReadonlyArray<string>;
+  readonly totalConflictedCount: number | null;
+  readonly conflictedPathsTruncated: boolean;
+  readonly conflictedPathsError?: string;
+}> {
+  const result = yield* git
+    .execute({
+      operation: "GitVcsDriver.readConflictedPaths",
+      cwd,
+      args: ["diff", "--name-only", "--diff-filter=U", "-z"],
+      env: NO_PROMPT_GIT_ENV,
+      allowNonZeroExit: true,
+      timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+    })
+    .pipe(Effect.orElseSucceed(() => null));
+  if (result === null || result.exitCode !== 0) {
+    return {
+      conflictedPaths: [],
+      totalConflictedCount: null,
+      conflictedPathsTruncated: true,
+      conflictedPathsError: "Could not list conflicted paths from Git.",
+    };
+  }
+  const unique = [...new Set(splitNullSeparatedGitStdoutPaths(result))].sort();
+  if (result.stdoutTruncated) {
+    return {
+      conflictedPaths: unique.slice(0, VCS_MERGE_CONFLICT_MAX_PATHS),
+      totalConflictedCount: null,
+      conflictedPathsTruncated: true,
+      conflictedPathsError: "Conflicted path list exceeded Git output buffer limit.",
+    };
+  }
+  return {
+    conflictedPaths: unique.slice(0, VCS_MERGE_CONFLICT_MAX_PATHS),
+    totalConflictedCount: unique.length,
+    conflictedPathsTruncated: unique.length > VCS_MERGE_CONFLICT_MAX_PATHS,
+  };
+});
+
+// Inspects a detached worktree's gitdir and fails closed when an active operation's branch cannot be read.
+const readDetachedWorktreeOperationState = Effect.fn(
+  "GitVcsDriver.readDetachedWorktreeOperationState",
+)(function* (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  worktreePath: string,
+): Effect.fn.Return<DetachedWorktreeOperationState> {
+  const dotGit = path.join(worktreePath, ".git");
+  const dotGitStat = yield* fs.stat(dotGit).pipe(Effect.orElseSucceed(() => null));
+  if (dotGitStat === null) {
+    return {
+      kind: "unknown_in_progress",
+      detail: "Could not inspect detached worktree Git metadata.",
+    };
+  }
+  let gitDir = dotGit;
+  if (dotGitStat.type !== "Directory") {
+    const gitFile = yield* fs.readFileString(dotGit).pipe(
+      Effect.map((content) => content.trim()),
+      Effect.orElseSucceed(() => null),
+    );
+    if (gitFile === null || !gitFile.startsWith("gitdir: ")) {
+      return {
+        kind: "unknown_in_progress",
+        detail: "Could not read detached worktree gitdir reference.",
+      };
+    }
+    gitDir = path.resolve(worktreePath, gitFile.slice("gitdir: ".length));
+  }
+  const names = yield* fs.readDirectory(gitDir).pipe(Effect.orElseSucceed(() => null));
+  if (names === null) {
+    return {
+      kind: "unknown_in_progress",
+      detail: "Could not read detached worktree Git state directory.",
+    };
+  }
+  for (const state of ["rebase-merge", "rebase-apply"]) {
+    if (!names.includes(state)) continue;
+    const ref = yield* fs.readFileString(path.join(gitDir, state, "head-name")).pipe(
+      Effect.map((content) => content.trim()),
+      Effect.orElseSucceed(() => null),
+    );
+    if (ref !== null && ref.startsWith("refs/heads/")) {
+      const branch = ref.slice("refs/heads/".length);
+      if (branch.length > 0) return { kind: "known_branch", branch };
+    }
+    return {
+      kind: "unknown_in_progress",
+      detail: "Another worktree has an in-progress rebase whose branch could not be verified.",
+    };
+  }
+  if (names.includes("BISECT_START")) {
+    const bisectStart = yield* fs.readFileString(path.join(gitDir, "BISECT_START")).pipe(
+      Effect.map((content) => content.trim()),
+      Effect.orElseSucceed(() => null),
+    );
+    if (bisectStart !== null && bisectStart.length > 0 && !COMMIT_OID_PATTERN.test(bisectStart)) {
+      return { kind: "known_branch", branch: bisectStart };
+    }
+    return {
+      kind: "unknown_in_progress",
+      detail: "Another worktree has an in-progress bisect operation.",
+    };
+  }
+  if (names.includes("sequencer") && (yield* isSequencerActive(fs, path, gitDir))) {
+    return {
+      kind: "unknown_in_progress",
+      detail: "Another worktree has an in-progress cherry-pick or revert operation.",
+    };
+  }
+  for (const marker of [
+    "MERGE_HEAD",
+    "REBASE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+  ]) {
+    if (names.includes(marker)) {
+      return {
+        kind: "unknown_in_progress",
+        detail: "Another worktree has an in-progress Git operation.",
+      };
+    }
+  }
+  return { kind: "idle" };
+});
+
+const listWorktreeEntries = Effect.fn("GitVcsDriver.listWorktreeEntries")(function* (
+  git: GitVcsDriver["Service"],
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  cwd: string,
+): Effect.fn.Return<ReadonlyArray<ParsedWorktreeEntry> | null> {
+  const result = yield* git
+    .execute({
+      operation: "GitVcsDriver.listWorktreeEntries",
+      cwd,
+      args: ["worktree", "list", "--porcelain"],
+      env: NO_PROMPT_GIT_ENV,
+      allowNonZeroExit: true,
+      timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+    })
+    .pipe(Effect.orElseSucceed(() => null));
+  if (result === null || result.exitCode !== 0) return null;
+  const rawEntries: Array<{ rawPath: string; headOid: string | null; branch: string | null }> = [];
+  let current: { rawPath: string; headOid: string | null; branch: string | null } | null = null;
+  for (const line of result.stdout.split(/\r?\n/)) {
+    if (line.startsWith("worktree ")) {
+      if (current !== null) rawEntries.push(current);
+      current = { rawPath: line.slice("worktree ".length).trim(), headOid: null, branch: null };
+      continue;
+    }
+    if (current === null) continue;
+    if (line.startsWith("HEAD ")) {
+      const oid = line.slice("HEAD ".length).trim();
+      current.headOid = COMMIT_OID_PATTERN.test(oid) ? oid : null;
+    } else if (line.startsWith("branch ")) {
+      current.branch = branchNameFromHeadRef(line.slice("branch ".length).trim());
+    }
+  }
+  if (current !== null) rawEntries.push(current);
+  return yield* Effect.forEach(
+    rawEntries,
+    Effect.fnUntraced(function* (entry) {
+      const realPath = yield* fs
+        .realPath(entry.rawPath)
+        .pipe(Effect.orElseSucceed(() => entry.rawPath));
+      const detachedOperation: DetachedWorktreeOperationState =
+        entry.branch !== null
+          ? { kind: "idle" }
+          : yield* readDetachedWorktreeOperationState(fs, path, realPath);
+      return {
+        ...entry,
+        realPath,
+        normalizedPath: normalizeProjectPathForComparison(realPath),
+        detachedOperation,
+      };
+    }),
+    { concurrency: 8 },
+  );
+});
+
+const readLocalBranchOidMap = Effect.fn("GitVcsDriver.readLocalBranchOidMap")(function* (
+  git: GitVcsDriver["Service"],
+  cwd: string,
+): Effect.fn.Return<ReadonlyMap<string, string>> {
+  const result = yield* git
+    .execute({
+      operation: "GitVcsDriver.readLocalBranchOidMap",
+      cwd,
+      args: ["for-each-ref", "--format=%(refname)%00%(objectname)", "refs/heads"],
+      env: NO_PROMPT_GIT_ENV,
+      allowNonZeroExit: true,
+      timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+    })
+    .pipe(Effect.orElseSucceed(() => null));
+  const map = new Map<string, string>();
+  if (result === null || result.exitCode !== 0) return map;
+  for (const line of result.stdout.split(/\r?\n/)) {
+    if (!line) continue;
+    const sep = line.indexOf("\0");
+    if (sep <= 0) continue;
+    const fullName = line.slice(0, sep);
+    const name = fullName.startsWith("refs/heads/") ? fullName.slice("refs/heads/".length) : "";
+    const oid = line.slice(sep + 1).trim();
+    if (name && COMMIT_OID_PATTERN.test(oid)) {
+      map.set(name, oid);
+    }
+  }
+  return map;
+});
+
+const resolveLocalDefaultBranch = Effect.fn("GitVcsDriver.resolveLocalDefaultBranch")(function* (
+  git: GitVcsDriver["Service"],
+  cwd: string,
+  localBranches: ReadonlyMap<string, string>,
+): Effect.fn.Return<string | null> {
+  const primaryRemote = yield* git
+    .resolvePrimaryRemoteName(cwd)
+    .pipe(Effect.orElseSucceed(() => null));
+  if (primaryRemote !== null) {
+    const remoteDefault = yield* git
+      .resolveDefaultBranchName(cwd, primaryRemote)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (remoteDefault !== null && localBranches.has(remoteDefault)) {
+      return remoteDefault;
+    }
+  }
+  if (localBranches.has("main")) return "main";
+  if (localBranches.has("master")) return "master";
+  return null;
+});
+
+export const mergeLocalBranch = Effect.fn("GitVcsDriver.mergeLocalBranch")(function* (
+  git: GitVcsDriver["Service"],
+  input: VcsMergeBranchInput,
+  options?: LocalMergeGuardOptions,
+): Effect.fn.Return<VcsMergeBranchResult, GitCommandError, FileSystem.FileSystem | Path.Path> {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const isKnownWorkspace = options?.isKnownWorkspace;
+  const blocked = (
+    reason: Extract<VcsMergeBranchResult, { readonly _tag: "blocked" }>["reason"],
+    detail: string,
+    oids?: {
+      readonly currentSourceOid?: string | null;
+      readonly currentTargetOid?: string | null;
+    },
+  ): VcsMergeBranchResult => ({
+    _tag: "blocked",
+    operationId: input.operationId,
+    reason,
+    detail,
+    ...(oids?.currentSourceOid !== undefined ? { currentSourceOid: oids.currentSourceOid } : {}),
+    ...(oids?.currentTargetOid !== undefined ? { currentTargetOid: oids.currentTargetOid } : {}),
+  });
+
+  const targetIdentity = yield* resolveCanonicalCheckoutIdentity(git, fs, path, input.cwd);
+  if (targetIdentity === null) {
+    return blocked("not_a_repository", "Target workspace is not a Git repository.");
+  }
+  if (isKnownWorkspace !== undefined && !(yield* isKnownWorkspace(targetIdentity.realTopLevel))) {
+    return blocked(
+      "untrusted_workspace",
+      "The resolved target Git repository root is not a registered workspace.",
+    );
+  }
+
+  const [sourceBranch, targetBranch] = yield* Effect.all(
+    [
+      resolveRequestedLocalBranchName(git, targetIdentity.realTopLevel, input.sourceRef),
+      resolveRequestedLocalBranchName(git, targetIdentity.realTopLevel, input.targetRef),
+    ],
+    { concurrency: 2 },
+  );
+  if (sourceBranch === null) {
+    return blocked("source_ref_not_found", "Source branch must be a valid local branch name.");
+  }
+  if (targetBranch === null) {
+    return blocked("target_ref_not_found", "Target branch must be a valid local branch name.");
+  }
+  if (sourceBranch === targetBranch) {
+    return blocked("same_branch", "Source and target branches must be different.");
+  }
+
+  const [sourceFormatCheck, targetFormatCheck] = yield* Effect.all(
+    [
+      git
+        .execute({
+          operation: "GitVcsDriver.mergeLocalBranch.checkSourceRef",
+          cwd: targetIdentity.realTopLevel,
+          args: ["check-ref-format", `refs/heads/${sourceBranch}`],
+          env: NO_PROMPT_GIT_ENV,
+          allowNonZeroExit: true,
+          timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+        })
+        .pipe(Effect.orElseSucceed(() => null)),
+      git
+        .execute({
+          operation: "GitVcsDriver.mergeLocalBranch.checkTargetRef",
+          cwd: targetIdentity.realTopLevel,
+          args: ["check-ref-format", `refs/heads/${targetBranch}`],
+          env: NO_PROMPT_GIT_ENV,
+          allowNonZeroExit: true,
+          timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+        })
+        .pipe(Effect.orElseSucceed(() => null)),
+    ],
+    { concurrency: 2 },
+  );
+  if (sourceFormatCheck === null || sourceFormatCheck.exitCode !== 0) {
+    return blocked("source_ref_not_found", "Source branch name is not a valid local Git branch.");
+  }
+  if (targetFormatCheck === null || targetFormatCheck.exitCode !== 0) {
+    return blocked("target_ref_not_found", "Target branch name is not a valid local Git branch.");
+  }
+
+  // Idempotent retry when this operationId already owns the active conflict in target checkout.
+  const [activeMergeHeadPresence, activeMergeFingerprint] = yield* Effect.all(
+    [
+      probePathPresence(fs, path.join(targetIdentity.realGitDir, "MERGE_HEAD")),
+      readLiveMergeHeadFingerprint(fs, path, targetIdentity.realGitDir),
+    ],
+    { concurrency: 2 },
+  );
+  // Never clear ownership or proceed while MERGE_HEAD is transiently unreadable.
+  if (activeMergeHeadPresence === "unreadable") {
+    return blocked(
+      "operation_in_progress",
+      "Target checkout has an unreadable merge state. Retry once MERGE_HEAD is readable or resolve/abort it first.",
+    );
+  }
+  if (activeMergeFingerprint !== null) {
+    const [ownership, liveBranch, liveHeadOid] = yield* Effect.all(
+      [
+        readMergeOperationOwnership(fs, path, targetIdentity.realGitDir),
+        readCheckedOutLocalBranch(git, targetIdentity.realTopLevel),
+        resolveLocalCommitOid(git, targetIdentity.realTopLevel, "HEAD"),
+      ],
+      { concurrency: 3 },
+    );
+    if (
+      ownership !== null &&
+      ownership.operationId === input.operationId &&
+      ownership.sourceRef === sourceBranch &&
+      ownership.targetRef === targetBranch &&
+      ownership.sourceOid.toLowerCase() === input.expectedSourceOid.trim().toLowerCase() &&
+      ownership.targetOid.toLowerCase() === input.expectedTargetOid.trim().toLowerCase() &&
+      matchesLiveMergeOperation(ownership, {
+        targetTopLevel: targetIdentity.topLevel,
+        currentTargetBranch: liveBranch,
+        currentHeadOid: liveHeadOid,
+        fingerprint: activeMergeFingerprint,
+      })
+    ) {
+      const conflicts = yield* readConflictedPaths(git, targetIdentity.realTopLevel);
+      return {
+        _tag: "conflict",
+        operationId: input.operationId,
+        sourceRef: sourceBranch,
+        targetRef: targetBranch,
+        sourceOid: ownership.sourceOid,
+        targetOid: ownership.targetOid,
+        targetCheckoutPath: targetIdentity.realTopLevel,
+        conflictedPaths: conflicts.conflictedPaths,
+        totalConflictedCount: conflicts.totalConflictedCount,
+        ...(conflicts.conflictedPathsTruncated ? { conflictedPathsTruncated: true } : {}),
+        ...(conflicts.conflictedPathsError === undefined
+          ? {}
+          : { conflictedPathsError: conflicts.conflictedPathsError }),
+      };
+    }
+    return blocked(
+      "operation_in_progress",
+      "Target checkout already has a merge in progress. Resolve or abort it first.",
+    );
+  }
+  // Never clear ownership while MERGE_HEAD is present or transiently unreadable.
+  if (activeMergeHeadPresence !== "absent") {
+    return blocked(
+      "operation_in_progress",
+      "Target checkout has an in-progress or unreadable merge state. Retry once MERGE_HEAD is readable or resolve/abort it first.",
+    );
+  }
+  // Remove any stale ownership metadata left behind after a CLI merge abort/resolution.
+  yield* clearMergeOperationOwnership(fs, path, targetIdentity.realGitDir);
+
+  const targetInProgress = yield* detectInProgressGitOperation(fs, path, targetIdentity.realGitDir);
+  if (targetInProgress !== null) {
+    return blocked(
+      "operation_in_progress",
+      `Target checkout has an in-progress ${targetInProgress} operation.`,
+    );
+  }
+
+  const worktrees = yield* listWorktreeEntries(git, fs, path, targetIdentity.realTopLevel);
+  if (worktrees === null) {
+    return blocked(
+      "merge_failed",
+      "Could not inspect repository worktrees before merging. Retry when Git is available.",
+    );
+  }
+
+  if (input.sourceWorktreePath !== undefined) {
+    const sourceIdentity = yield* resolveCanonicalCheckoutIdentity(
+      git,
+      fs,
+      path,
+      input.sourceWorktreePath,
+    );
+    if (sourceIdentity === null || sourceIdentity.commonGitDir !== targetIdentity.commonGitDir) {
+      return blocked(
+        "repo_mismatch",
+        "Source worktree does not belong to the same Git repository as the target checkout.",
+      );
+    }
+    if (isKnownWorkspace !== undefined && !(yield* isKnownWorkspace(sourceIdentity.realTopLevel))) {
+      return blocked(
+        "untrusted_workspace",
+        "The resolved source worktree root is not a registered workspace.",
+      );
+    }
+    const sourceInProgress = yield* detectInProgressGitOperation(
+      fs,
+      path,
+      sourceIdentity.realGitDir,
+    );
+    if (sourceInProgress !== null) {
+      return blocked(
+        "operation_in_progress",
+        `Source worktree has an in-progress ${sourceInProgress} operation.`,
+      );
+    }
+    const sourceDirty = yield* readCheckoutDirtyState(git, sourceIdentity.realTopLevel);
+    if (sourceDirty !== false) {
+      return blocked(
+        "source_dirty",
+        "Source worktree has uncommitted changes. Commit or discard them before merging.",
+      );
+    }
+  }
+
+  // Even when sourceWorktreePath is omitted, verify any worktree holding or rebasing/bisecting
+  // sourceBranch is clean and fail closed on unreadable detached in-progress worktree state.
+  for (const wt of worktrees) {
+    if (wt.normalizedPath === targetIdentity.topLevel) continue;
+    if (wt.detachedOperation.kind === "unknown_in_progress") {
+      return blocked("operation_in_progress", wt.detachedOperation.detail);
+    }
+    const holdsSource =
+      wt.branch === sourceBranch ||
+      (wt.detachedOperation.kind === "known_branch" &&
+        wt.detachedOperation.branch === sourceBranch);
+    if (!holdsSource) continue;
+    const wtIdentity = yield* resolveCanonicalCheckoutIdentity(git, fs, path, wt.realPath);
+    if (wtIdentity === null || wtIdentity.commonGitDir !== targetIdentity.commonGitDir) {
+      return blocked("repo_mismatch", "Source worktree repository could not be verified.");
+    }
+    const wtInProgress = yield* detectInProgressGitOperation(fs, path, wtIdentity.realGitDir);
+    if (wtInProgress !== null) {
+      return blocked(
+        "operation_in_progress",
+        `Source worktree has an in-progress ${wtInProgress} operation.`,
+      );
+    }
+    const wtDirty = yield* readCheckoutDirtyState(git, wtIdentity.realTopLevel);
+    if (wtDirty !== false) {
+      return blocked(
+        "source_dirty",
+        "Source branch worktree has uncommitted changes. Commit or discard them before merging.",
+      );
+    }
+  }
+
+  const checkedOutTargetBranch = yield* readCheckedOutLocalBranch(git, targetIdentity.realTopLevel);
+  if (checkedOutTargetBranch !== targetBranch) {
+    const elsewhere = worktrees.some(
+      (wt) =>
+        (wt.branch === targetBranch ||
+          (wt.detachedOperation.kind === "known_branch" &&
+            wt.detachedOperation.branch === targetBranch)) &&
+        wt.normalizedPath !== targetIdentity.topLevel,
+    );
+    if (elsewhere) {
+      return blocked(
+        "target_checked_out_elsewhere",
+        `Target branch '${targetBranch}' is checked out in another worktree. Merge from that checkout instead.`,
+      );
+    }
+    return blocked(
+      "target_not_checked_out",
+      `Target branch '${targetBranch}' is not checked out in the target workspace.`,
+    );
+  }
+
+  const targetDirty = yield* readCheckoutDirtyState(git, targetIdentity.realTopLevel);
+  if (targetDirty !== false) {
+    return blocked(
+      "target_dirty",
+      "Target checkout has uncommitted changes. Commit or stash them before merging.",
+    );
+  }
+
+  const [sourceOid, targetOid, headOid] = yield* Effect.all(
+    [
+      resolveLocalCommitOid(git, targetIdentity.realTopLevel, `refs/heads/${sourceBranch}`),
+      resolveLocalCommitOid(git, targetIdentity.realTopLevel, `refs/heads/${targetBranch}`),
+      resolveLocalCommitOid(git, targetIdentity.realTopLevel, "HEAD"),
+    ],
+    { concurrency: 3 },
+  );
+  if (sourceOid === null) {
+    return blocked("source_ref_not_found", `Local source branch '${sourceBranch}' was not found.`, {
+      currentSourceOid: null,
+      currentTargetOid: targetOid,
+    });
+  }
+  if (targetOid === null || headOid === null || headOid.toLowerCase() !== targetOid.toLowerCase()) {
+    return blocked(
+      "target_ref_not_found",
+      `Local target branch '${targetBranch}' could not be verified.`,
+      {
+        currentSourceOid: sourceOid,
+        currentTargetOid: targetOid,
+      },
+    );
+  }
+  if (sourceOid.toLowerCase() !== input.expectedSourceOid.trim().toLowerCase()) {
+    return blocked(
+      "source_oid_drift",
+      "Source branch moved since confirmation. Refresh status and confirm again.",
+      { currentSourceOid: sourceOid, currentTargetOid: targetOid },
+    );
+  }
+  if (targetOid.toLowerCase() !== input.expectedTargetOid.trim().toLowerCase()) {
+    return blocked(
+      "target_oid_drift",
+      "Target branch moved since confirmation. Refresh status and confirm again.",
+      { currentSourceOid: sourceOid, currentTargetOid: targetOid },
+    );
+  }
+
+  const alreadyIncluded = yield* git
+    .execute({
+      operation: "GitVcsDriver.mergeLocalBranch.isAlreadyIncluded",
+      cwd: targetIdentity.realTopLevel,
+      args: ["merge-base", "--is-ancestor", sourceOid, targetOid],
+      env: NO_PROMPT_GIT_ENV,
+      allowNonZeroExit: true,
+      timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+    })
+    .pipe(Effect.map((res) => res.exitCode === 0));
+  if (alreadyIncluded) {
+    yield* clearMergeOperationOwnershipIfAbsent(fs, path, targetIdentity.realGitDir);
+    return {
+      _tag: "merged",
+      operationId: input.operationId,
+      sourceRef: sourceBranch,
+      targetRef: targetBranch,
+      sourceOid,
+      previousTargetOid: targetOid,
+      newTargetOid: targetOid,
+      strategy: "already_up_to_date",
+    };
+  }
+
+  const mergeMessage = `Merge branch '${sourceBranch}' into ${targetBranch}`;
+  const canFastForward = yield* git
+    .execute({
+      operation: "GitVcsDriver.mergeLocalBranch.canFastForward",
+      cwd: targetIdentity.realTopLevel,
+      args: ["merge-base", "--is-ancestor", targetOid, sourceOid],
+      env: NO_PROMPT_GIT_ENV,
+      allowNonZeroExit: true,
+      timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+    })
+    .pipe(Effect.map((res) => res.exitCode === 0));
+
+  // Compute clean merges purely in Git's object DB first so a concurrently switched branch
+  // (e.g. `release@B`) can NEVER be advanced by `git merge`.
+  let cleanCandidateOid: string | null = null;
+  let hasGenuineConflict = false;
+  if (canFastForward) {
+    cleanCandidateOid = sourceOid;
+  } else {
+    const mergeTreeRes = yield* git.execute({
+      operation: "GitVcsDriver.mergeLocalBranch.mergeTree",
+      cwd: targetIdentity.realTopLevel,
+      args: ["merge-tree", "--write-tree", targetOid, sourceOid],
+      env: NO_PROMPT_GIT_ENV,
+      allowNonZeroExit: true,
+      timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+    });
+    if (mergeTreeRes.exitCode === 0) {
+      const treeOid = mergeTreeRes.stdout.split(/\r?\n/, 1)[0]?.trim() ?? "";
+      if (!COMMIT_OID_PATTERN.test(treeOid)) {
+        return blocked(
+          "merge_failed",
+          "Git merge-tree did not return a valid tree object for the merge commit.",
+        );
+      }
+      const commitTreeRes = yield* git.execute({
+        operation: "GitVcsDriver.mergeLocalBranch.commitTree",
+        cwd: targetIdentity.realTopLevel,
+        args: ["commit-tree", treeOid, "-p", targetOid, "-p", sourceOid, "-m", mergeMessage],
+        env: NO_PROMPT_GIT_ENV,
+        allowNonZeroExit: true,
+        timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+      });
+      const createdOid = commitTreeRes.exitCode === 0 ? commitTreeRes.stdout.trim() : "";
+      if (!COMMIT_OID_PATTERN.test(createdOid)) {
+        return blocked(
+          "merge_failed",
+          "Git could not create the merge commit object. Check Git user identity configuration.",
+        );
+      }
+      cleanCandidateOid = createdOid;
+    } else if (mergeTreeRes.exitCode === 1) {
+      hasGenuineConflict = true;
+    } else {
+      return blocked(
+        "merge_failed",
+        "Local merge failed before completing. Check Git configuration and checkout state.",
+      );
+    }
+  }
+
+  // Re-verify target checkout state & pinned OIDs immediately before mutating refs or worktree.
+  const [preMergeBranch, preMergeHeadOid, preMergeSourceOid, preMergeDirty, preMergeOp] =
+    yield* Effect.all(
+      [
+        readCheckedOutLocalBranch(git, targetIdentity.realTopLevel),
+        resolveLocalCommitOid(git, targetIdentity.realTopLevel, "HEAD"),
+        resolveLocalCommitOid(git, targetIdentity.realTopLevel, `refs/heads/${sourceBranch}`),
+        readCheckoutDirtyState(git, targetIdentity.realTopLevel),
+        detectInProgressGitOperation(fs, path, targetIdentity.realGitDir),
+      ],
+      { concurrency: 5 },
+    );
+  if (preMergeOp !== null) {
+    return blocked(
+      "operation_in_progress",
+      `Target checkout has an in-progress ${preMergeOp} operation.`,
+    );
+  }
+  if (preMergeBranch !== targetBranch) {
+    return blocked(
+      "target_not_checked_out",
+      `Target branch '${targetBranch}' is no longer checked out in the target workspace.`,
+    );
+  }
+  if (preMergeDirty !== false) {
+    return blocked(
+      "target_dirty",
+      "Target checkout became dirty before merge started. Commit or stash changes first.",
+    );
+  }
+  if (preMergeHeadOid === null || preMergeHeadOid.toLowerCase() !== targetOid.toLowerCase()) {
+    return blocked(
+      "target_oid_drift",
+      "Target branch moved before merge started. Refresh status and confirm again.",
+      { currentSourceOid: preMergeSourceOid, currentTargetOid: preMergeHeadOid },
+    );
+  }
+  if (preMergeSourceOid === null || preMergeSourceOid.toLowerCase() !== sourceOid.toLowerCase()) {
+    return blocked(
+      "source_oid_drift",
+      "Source branch moved before merge started. Refresh status and confirm again.",
+      { currentSourceOid: preMergeSourceOid, currentTargetOid: preMergeHeadOid },
+    );
+  }
+
+  if (cleanCandidateOid !== null && !hasGenuineConflict) {
+    const targetFullRef = `refs/heads/${targetBranch}`;
+    // Verify candidate ancestry BEFORE mutating working tree or refs so verifyMerged failures can
+    // never leave a mutated checkout or ref behind.
+    const candidateIncludesSource =
+      cleanCandidateOid.toLowerCase() === sourceOid.toLowerCase()
+        ? true
+        : yield* Effect.result(
+            git.execute({
+              operation: "GitVcsDriver.mergeLocalBranch.verifyMerged",
+              cwd: targetIdentity.realTopLevel,
+              args: ["merge-base", "--is-ancestor", sourceOid, cleanCandidateOid],
+              env: NO_PROMPT_GIT_ENV,
+              allowNonZeroExit: true,
+              timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+            }),
+          ).pipe(Effect.map((res) => Result.isSuccess(res) && res.success.exitCode === 0));
+    if (!candidateIncludesSource || cleanCandidateOid.toLowerCase() === targetOid.toLowerCase()) {
+      return blocked(
+        "merge_failed",
+        `Prepared merge object did not include source branch '${sourceBranch}' as expected.`,
+      );
+    }
+
+    // Hold `<realGitDir>/index.lock` with an isolated temp `GIT_INDEX_FILE`:
+    // 1. Blocks concurrent CLI checkout/switch/merge/reset/commit while allowing `update-ref`.
+    // 2. Updates working tree via `read-tree -u -m` BEFORE atomic CAS `update-ref`.
+    // 3. Makes CAS `update-ref` the FINAL linearization point, then atomically swaps `index`.
+    const cleanExec = yield* withExclusiveIndexLock(
+      fs,
+      path,
+      targetIdentity.realGitDir,
+      "t3-merge-index",
+      ({ realIndexPath, tempIndexPath, commitTempIndex }) =>
+        Effect.gen(function* () {
+          const [
+            lockedBranch,
+            lockedHeadOid,
+            lockedTargetRefOid,
+            lockedDirty,
+            lockedOp,
+            targetTreeRes,
+          ] = yield* Effect.all(
+            [
+              readCheckedOutLocalBranch(git, targetIdentity.realTopLevel),
+              resolveLocalCommitOid(git, targetIdentity.realTopLevel, "HEAD"),
+              resolveLocalCommitOid(git, targetIdentity.realTopLevel, targetFullRef),
+              readCheckoutDirtyState(git, targetIdentity.realTopLevel),
+              detectInProgressGitOperation(fs, path, targetIdentity.realGitDir),
+              Effect.result(
+                git.execute({
+                  operation: "GitVcsDriver.mergeLocalBranch.resolveTargetTree",
+                  cwd: targetIdentity.realTopLevel,
+                  args: ["rev-parse", "--verify", "--quiet", `${targetOid}^{tree}`],
+                  env: NO_PROMPT_GIT_ENV,
+                  allowNonZeroExit: true,
+                  timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+                }),
+              ),
+            ],
+            { concurrency: 6 },
+          );
+          if (lockedOp !== null) {
+            return blocked(
+              "operation_in_progress",
+              `Target checkout has an in-progress ${lockedOp} operation.`,
+            );
+          }
+          if (lockedBranch !== targetBranch) {
+            return blocked(
+              "target_not_checked_out",
+              `Target branch '${targetBranch}' is no longer checked out in the target workspace.`,
+            );
+          }
+          if (lockedDirty !== false) {
+            return blocked(
+              "target_dirty",
+              "Target checkout became dirty before merge started. Commit or stash changes first.",
+            );
+          }
+          if (
+            lockedHeadOid === null ||
+            lockedTargetRefOid === null ||
+            lockedHeadOid.toLowerCase() !== targetOid.toLowerCase() ||
+            lockedTargetRefOid.toLowerCase() !== targetOid.toLowerCase()
+          ) {
+            return blocked(
+              "target_oid_drift",
+              "Target branch moved before merge started. Refresh status and confirm again.",
+              {
+                currentSourceOid: sourceOid,
+                currentTargetOid: lockedTargetRefOid ?? lockedHeadOid,
+              },
+            );
+          }
+          const targetTreeOid =
+            Result.isSuccess(targetTreeRes) && targetTreeRes.success.exitCode === 0
+              ? targetTreeRes.success.stdout.trim()
+              : "";
+          if (!COMMIT_OID_PATTERN.test(targetTreeOid)) {
+            return blocked(
+              "merge_failed",
+              "Could not verify target commit tree before updating checkout.",
+            );
+          }
+
+          let mergeCommitted = false;
+          let readTreeAttempted = false;
+          let readTreeSucceeded = false;
+          let updateRefAttempted = false;
+          let casWonByUs = false;
+
+          const readRealIndexTreeOid = Effect.fnUntraced(function* () {
+            // `git write-tree` always locks `${GIT_INDEX_FILE}.lock` (even with GIT_OPTIONAL_LOCKS=0),
+            // so copy `realIndexPath` to a disposable probe index while we hold `index.lock`.
+            const probeIndexPath = `${tempIndexPath}.probe`;
+            const copied = yield* fs.copyFile(realIndexPath, probeIndexPath).pipe(
+              Effect.as(true),
+              Effect.orElseSucceed(() => false),
+            );
+            if (!copied) return null;
+            return yield* Effect.result(
+              git.execute({
+                operation: "GitVcsDriver.mergeLocalBranch.readRealIndexTree",
+                cwd: targetIdentity.realTopLevel,
+                args: ["write-tree"],
+                env: { ...NO_PROMPT_GIT_ENV, GIT_INDEX_FILE: probeIndexPath },
+                allowNonZeroExit: true,
+                timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+              }),
+            ).pipe(
+              Effect.map((res) => {
+                if (Result.isFailure(res) || res.success.exitCode !== 0) return null;
+                const oid = res.success.stdout.trim();
+                return COMMIT_OID_PATTERN.test(oid) ? oid : null;
+              }),
+              Effect.ensuring(fs.remove(probeIndexPath, { force: true }).pipe(Effect.ignore)),
+            );
+          });
+
+          const verifyWorktreeMatchesRealIndex = Effect.fnUntraced(function* () {
+            const env = {
+              ...NO_PROMPT_GIT_ENV,
+              GIT_INDEX_FILE: realIndexPath,
+              GIT_OPTIONAL_LOCKS: "0",
+            };
+            const [diffRes, othersRes] = yield* Effect.all(
+              [
+                Effect.result(
+                  git.execute({
+                    operation: "GitVcsDriver.mergeLocalBranch.verifyRollbackTree",
+                    cwd: targetIdentity.realTopLevel,
+                    args: ["diff-files", "--quiet"],
+                    env,
+                    allowNonZeroExit: true,
+                    timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+                  }),
+                ),
+                Effect.result(
+                  git.execute({
+                    operation: "GitVcsDriver.mergeLocalBranch.verifyRollbackUntracked",
+                    cwd: targetIdentity.realTopLevel,
+                    args: ["ls-files", "--others", "--exclude-standard", "-z"],
+                    env,
+                    allowNonZeroExit: true,
+                    maxOutputBytes: 4_096,
+                    timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+                  }),
+                ),
+              ],
+              { concurrency: 2 },
+            );
+            return (
+              Result.isSuccess(diffRes) &&
+              diffRes.success.exitCode === 0 &&
+              Result.isSuccess(othersRes) &&
+              othersRes.success.exitCode === 0 &&
+              othersRes.success.stdout.length === 0 &&
+              !othersRes.success.stdoutTruncated
+            );
+          });
+
+          const restoreWorktreeMatchingRealIndex = Effect.fnUntraced(function* () {
+            if (mergeCommitted || !readTreeAttempted) return true;
+            const realIndexTreeOid = yield* readRealIndexTreeOid();
+            if (realIndexTreeOid === null) {
+              yield* Effect.logWarning("Could not read real index tree during merge rollback", {
+                cwd: targetIdentity.realTopLevel,
+                targetBranch,
+                targetOid,
+              });
+              return false;
+            }
+            // Only skip reversing when an external checkout actually updated `realIndex` away from
+            // targetTreeOid — and still verify whether working tree matches that external index.
+            if (realIndexTreeOid.toLowerCase() !== targetTreeOid.toLowerCase()) {
+              return yield* verifyWorktreeMatchesRealIndex();
+            }
+            const reverseRes = yield* Effect.result(
+              git.execute({
+                operation: "GitVcsDriver.mergeLocalBranch.reverseReadTree",
+                cwd: targetIdentity.realTopLevel,
+                args: ["read-tree", "-u", "-m", cleanCandidateOid, targetOid],
+                env: { ...NO_PROMPT_GIT_ENV, GIT_INDEX_FILE: tempIndexPath },
+                allowNonZeroExit: true,
+                timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+              }),
+            );
+            if (
+              Result.isSuccess(reverseRes) &&
+              reverseRes.success.exitCode === 0 &&
+              (yield* verifyWorktreeMatchesRealIndex())
+            ) {
+              return true;
+            }
+            if (!readTreeSucceeded && (yield* verifyWorktreeMatchesRealIndex())) {
+              return true;
+            }
+            yield* Effect.logWarning("Failed to reverse-sync working tree after aborted merge", {
+              cwd: targetIdentity.realTopLevel,
+              targetBranch,
+              targetOid,
+            });
+            return false;
+          });
+
+          const attemptCheckedRefRollback = Effect.fnUntraced(function* () {
+            yield* Effect.result(
+              git.execute({
+                operation: "GitVcsDriver.mergeLocalBranch.rollbackRef",
+                cwd: targetIdentity.realTopLevel,
+                args: ["update-ref", targetFullRef, targetOid, cleanCandidateOid],
+                env: NO_PROMPT_GIT_ENV,
+                allowNonZeroExit: true,
+                timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+              }),
+            );
+            const afterRollbackRef = yield* resolveLocalCommitOid(
+              git,
+              targetIdentity.realTopLevel,
+              targetFullRef,
+            );
+            return (
+              afterRollbackRef !== null &&
+              afterRollbackRef.toLowerCase() === targetOid.toLowerCase()
+            );
+          });
+
+          return yield* Effect.gen(function* () {
+            readTreeAttempted = true;
+            const readTreeRes = yield* git.execute({
+              operation: "GitVcsDriver.mergeLocalBranch.readTree",
+              cwd: targetIdentity.realTopLevel,
+              args: ["read-tree", "-u", "-m", targetOid, cleanCandidateOid],
+              env: { ...NO_PROMPT_GIT_ENV, GIT_INDEX_FILE: tempIndexPath },
+              allowNonZeroExit: true,
+              timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+            });
+            if (readTreeRes.exitCode !== 0) {
+              const restored = yield* restoreWorktreeMatchingRealIndex();
+              return blocked(
+                "merge_failed",
+                restored
+                  ? "Target checkout could not be updated cleanly before advancing the branch. Refresh and retry."
+                  : "Merge ref update or rollback could not be verified cleanly; inspect checkout state.",
+              );
+            }
+            readTreeSucceeded = true;
+
+            const [branchBeforeRef, headBeforeRef] = yield* Effect.all(
+              [
+                readCheckedOutLocalBranch(git, targetIdentity.realTopLevel),
+                resolveLocalCommitOid(git, targetIdentity.realTopLevel, "HEAD"),
+              ],
+              { concurrency: 2 },
+            );
+            if (
+              branchBeforeRef !== targetBranch ||
+              headBeforeRef === null ||
+              headBeforeRef.toLowerCase() !== targetOid.toLowerCase()
+            ) {
+              const restored = yield* restoreWorktreeMatchingRealIndex();
+              return blocked(
+                "merge_failed",
+                restored
+                  ? `Target checkout switched off '${targetBranch}' before the branch could be updated.`
+                  : "Merge ref update or rollback could not be verified cleanly; inspect checkout state.",
+              );
+            }
+
+            // FINAL LINEARIZATION POINT: atomically CAS `refs/heads/<targetBranch>` targetOid -> cleanCandidateOid.
+            updateRefAttempted = true;
+            const updateRefResult = yield* Effect.result(
+              git.execute({
+                operation: "GitVcsDriver.mergeLocalBranch.updateRef",
+                cwd: targetIdentity.realTopLevel,
+                args: [
+                  "update-ref",
+                  "-m",
+                  mergeMessage,
+                  targetFullRef,
+                  cleanCandidateOid,
+                  targetOid,
+                ],
+                env: NO_PROMPT_GIT_ENV,
+                allowNonZeroExit: true,
+                timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+              }),
+            );
+            const casExplicitlySucceeded =
+              Result.isSuccess(updateRefResult) && updateRefResult.success.exitCode === 0;
+            const casExplicitlyFailed =
+              Result.isSuccess(updateRefResult) && updateRefResult.success.exitCode !== 0;
+            casWonByUs = casExplicitlySucceeded;
+
+            const [liveTargetOid, postRefBranch] = yield* Effect.all(
+              [
+                resolveLocalCommitOid(git, targetIdentity.realTopLevel, targetFullRef),
+                readCheckedOutLocalBranch(git, targetIdentity.realTopLevel),
+              ],
+              { concurrency: 2 },
+            );
+
+            // Our CAS explicitly failed: NEVER treat `liveTargetOid === cleanCandidateOid` as our
+            // merge and NEVER roll back unowned refs. Distinguish real drift from ref-lock failure.
+            if (casExplicitlyFailed) {
+              const treeRestored = yield* restoreWorktreeMatchingRealIndex();
+              yield* git.invalidateRefs(targetIdentity.realTopLevel);
+              if (!treeRestored) {
+                return blocked(
+                  "merge_failed",
+                  "Merge ref update failed and working tree rollback could not be verified cleanly; inspect checkout state.",
+                );
+              }
+              if (
+                liveTargetOid !== null &&
+                liveTargetOid.toLowerCase() !== targetOid.toLowerCase()
+              ) {
+                return blocked(
+                  "target_oid_drift",
+                  "Target branch moved concurrently before the merge ref update could complete.",
+                  { currentSourceOid: sourceOid, currentTargetOid: liveTargetOid },
+                );
+              }
+              return blocked(
+                "merge_failed",
+                "Git could not lock or update the target branch ref; working tree was restored. Retry once other Git operations finish.",
+              );
+            }
+
+            // `update-ref` timed out or errored (CAS outcome unknown): never claim merged and
+            // never roll back an unowned ref transition; restore tree only if ref is still targetOid.
+            if (!casExplicitlySucceeded) {
+              if (
+                liveTargetOid !== null &&
+                liveTargetOid.toLowerCase() === targetOid.toLowerCase()
+              ) {
+                const treeRestored = yield* restoreWorktreeMatchingRealIndex();
+                yield* git.invalidateRefs(targetIdentity.realTopLevel);
+                return blocked(
+                  "merge_failed",
+                  treeRestored
+                    ? "Merge ref update timed out before advancing the target branch; working tree was restored."
+                    : "Merge ref update timed out with uncertain branch state; inspect checkout state.",
+                );
+              }
+              yield* git.invalidateRefs(targetIdentity.realTopLevel);
+              return blocked(
+                "merge_failed",
+                "Merge ref update timed out with uncertain branch state; inspect checkout state.",
+              );
+            }
+
+            // From here on, `casExplicitlySucceeded === true` (we own the B -> cleanCandidateOid
+            // CAS). If post-update verification fails, checked CAS rollback is safe and required.
+            if (liveTargetOid === null) {
+              const refRolledBack = yield* attemptCheckedRefRollback();
+              const treeRestored = refRolledBack
+                ? yield* restoreWorktreeMatchingRealIndex()
+                : false;
+              yield* git.invalidateRefs(targetIdentity.realTopLevel);
+              return blocked(
+                "merge_failed",
+                refRolledBack && treeRestored
+                  ? "Merge ref update could not be verified; branch ref and working tree were restored."
+                  : "Merge ref update or rollback could not be verified cleanly; inspect checkout state.",
+              );
+            }
+
+            const refActuallyAdvanced =
+              liveTargetOid.toLowerCase() === cleanCandidateOid.toLowerCase();
+            if (!refActuallyAdvanced) {
+              const treeRestored = yield* restoreWorktreeMatchingRealIndex();
+              yield* git.invalidateRefs(targetIdentity.realTopLevel);
+              return blocked(
+                "merge_failed",
+                treeRestored && liveTargetOid.toLowerCase() === targetOid.toLowerCase()
+                  ? "Git ref update did not advance the target branch; working tree was restored."
+                  : "Merge ref update or rollback could not be verified cleanly; inspect checkout state.",
+              );
+            }
+
+            if (postRefBranch !== targetBranch) {
+              const refRolledBack = yield* attemptCheckedRefRollback();
+              const treeRestored = refRolledBack
+                ? yield* restoreWorktreeMatchingRealIndex()
+                : false;
+              yield* git.invalidateRefs(targetIdentity.realTopLevel);
+              return blocked(
+                "merge_failed",
+                refRolledBack && treeRestored
+                  ? `Target checkout switched off '${targetBranch}' during ref update; reverted cleanly.`
+                  : "Merge ref update or rollback could not be verified cleanly; inspect checkout state.",
+              );
+            }
+
+            const indexCommitted = yield* commitTempIndex(true);
+            if (!indexCommitted) {
+              yield* Effect.logWarning(
+                "Merge temp index commit failed; rolling back branch ref and working tree",
+                {
+                  cwd: targetIdentity.realTopLevel,
+                  targetBranch,
+                },
+              );
+              const refRolledBack = yield* attemptCheckedRefRollback();
+              const treeRestored = refRolledBack
+                ? yield* restoreWorktreeMatchingRealIndex()
+                : false;
+              yield* git.invalidateRefs(targetIdentity.realTopLevel);
+              return blocked(
+                "merge_failed",
+                refRolledBack && treeRestored
+                  ? "Merge index update failed; branch ref and working tree were restored. Refresh and retry."
+                  : "Merge ref update or rollback could not be verified cleanly; inspect checkout state.",
+              );
+            }
+
+            mergeCommitted = true;
+            yield* clearMergeOperationOwnershipIfAbsent(fs, path, targetIdentity.realGitDir);
+            yield* git.invalidateRefs(targetIdentity.realTopLevel);
+            return {
+              _tag: "merged" as const,
+              operationId: input.operationId,
+              sourceRef: sourceBranch,
+              targetRef: targetBranch,
+              sourceOid,
+              previousTargetOid: targetOid,
+              newTargetOid: liveTargetOid,
+              strategy:
+                liveTargetOid.toLowerCase() === sourceOid.toLowerCase()
+                  ? ("fast_forward" as const)
+                  : ("merge_commit" as const),
+            };
+          }).pipe(
+            Effect.onError(() =>
+              Effect.gen(function* () {
+                if (mergeCommitted) return;
+                if (casWonByUs) {
+                  const refRolledBack = yield* attemptCheckedRefRollback();
+                  if (refRolledBack) {
+                    yield* restoreWorktreeMatchingRealIndex();
+                  }
+                  return;
+                }
+                if (!updateRefAttempted) {
+                  yield* restoreWorktreeMatchingRealIndex();
+                }
+              }),
+            ),
+          );
+        }),
+    );
+
+    if (cleanExec._tag === "already_locked") {
+      return blocked(
+        "operation_in_progress",
+        "Another Git operation currently holds the repository index lock. Retry once it finishes.",
+      );
+    }
+    return cleanExec.value;
+  }
+
+  // Genuine conflict path: always pass `--no-commit --no-ff` + unique per-invocation `# t3-merge-op:`
+  // nonce so Git never fast-forwards or commits onto a concurrently switched branch and only our
+  // exact invocation can claim or clean up the resulting merge state.
+  const mergeOpToken = `# t3-merge-op:${NodeCrypto.randomUUID()}`;
+  const conflictExec = yield* withOptionalHeadLock(
+    fs,
+    path,
+    targetIdentity,
+    Effect.gen(function* () {
+      const [lockedBranch, lockedHeadOid, lockedDirty, lockedOp] = yield* Effect.all(
+        [
+          readCheckedOutLocalBranch(git, targetIdentity.realTopLevel),
+          resolveLocalCommitOid(git, targetIdentity.realTopLevel, "HEAD"),
+          readCheckoutDirtyState(git, targetIdentity.realTopLevel),
+          detectInProgressGitOperation(fs, path, targetIdentity.realGitDir),
+        ],
+        { concurrency: 4 },
+      );
+      if (lockedOp !== null) {
+        return {
+          _tag: "precheck_blocked" as const,
+          result: blocked(
+            "operation_in_progress",
+            `Target checkout has an in-progress ${lockedOp} operation.`,
+          ),
+        };
+      }
+      if (lockedBranch !== targetBranch) {
+        return {
+          _tag: "precheck_blocked" as const,
+          result: blocked(
+            "target_not_checked_out",
+            `Target branch '${targetBranch}' is no longer checked out in the target workspace.`,
+          ),
+        };
+      }
+      if (lockedDirty !== false) {
+        return {
+          _tag: "precheck_blocked" as const,
+          result: blocked(
+            "target_dirty",
+            "Target checkout became dirty before merge started. Commit or stash changes first.",
+          ),
+        };
+      }
+      if (lockedHeadOid === null || lockedHeadOid.toLowerCase() !== targetOid.toLowerCase()) {
+        return {
+          _tag: "precheck_blocked" as const,
+          result: blocked(
+            "target_oid_drift",
+            "Target branch moved before merge started. Refresh status and confirm again.",
+            { currentSourceOid: sourceOid, currentTargetOid: lockedHeadOid },
+          ),
+        };
+      }
+      const mergeResult = yield* git.execute({
+        operation: "GitVcsDriver.mergeLocalBranch.merge",
+        cwd: targetIdentity.realTopLevel,
+        args: [
+          "-c",
+          "merge.squash=false",
+          "merge",
+          "--no-edit",
+          "--no-squash",
+          "--no-commit",
+          "--no-ff",
+          "-m",
+          `${mergeMessage}\n\n${mergeOpToken}`,
+          sourceOid,
+        ],
+        env: NO_PROMPT_GIT_ENV,
+        allowNonZeroExit: true,
+        timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+      });
+      return { _tag: "executed" as const, mergeResult };
+    }),
+  );
+
+  if (conflictExec._tag === "already_locked") {
+    return blocked(
+      "operation_in_progress",
+      "Another Git operation is currently updating HEAD in the target checkout.",
+    );
+  }
+  if (conflictExec.value._tag === "precheck_blocked") {
+    return conflictExec.value.result;
+  }
+
+  const mergeResult = conflictExec.value.mergeResult;
+  const abortUnexpectedOwnedMerge = Effect.fn("GitVcsDriver.mergeLocalBranch.abortUnexpectedOwned")(
+    function* (safeAbortMessage: string) {
+      const outcome = yield* abortOwnedMergeUnderIndexLock(git, fs, path, targetIdentity, {
+        _tag: "token",
+        mergeOpToken,
+      });
+      if (outcome._tag === "aborted") {
+        return blocked("merge_failed", safeAbortMessage);
+      }
+      if (outcome._tag === "mismatch") {
+        return blocked(
+          "operation_in_progress",
+          "Another Git merge operation is in progress in the target checkout. Resolve or abort it first.",
+        );
+      }
+      return blocked(
+        "merge_failed",
+        "Target checkout changed and automatic abort could not complete; inspect checkout state.",
+      );
+    },
+  );
+
+  if (mergeResult.exitCode === 0) {
+    // On the conflict path, exitCode 0 means checkout drifted (e.g. switched to an ancestor branch)
+    // and `--no-commit --no-ff` staged a clean merge without committing. Abort atomically under
+    // index.lock ONLY if MERGE_MSG carries our exact per-invocation nonce.
+    return yield* abortUnexpectedOwnedMerge(
+      `Target checkout changed before conflicts could be materialized on '${targetBranch}'; aborted merge safely.`,
+    );
+  }
+
+  // Only exitCode === 1 with our exact MERGE_MSG nonce, concrete MERGE_HEAD file identity, and
+  // matching `(sourceOid, targetBranch, targetOid)` may claim ownership.
+  const [conflictFingerprint, liveConflictBranch, liveConflictHead] = yield* Effect.all(
+    [
+      readLiveMergeHeadFingerprint(fs, path, targetIdentity.realGitDir),
+      readCheckedOutLocalBranch(git, targetIdentity.realTopLevel),
+      resolveLocalCommitOid(git, targetIdentity.realTopLevel, "HEAD"),
+    ],
+    { concurrency: 3 },
+  );
+  if (conflictFingerprint !== null) {
+    const hasFileIdentity =
+      conflictFingerprint.ino !== null ||
+      conflictFingerprint.birthtimeNs !== null ||
+      conflictFingerprint.mtimeNs !== null;
+    const hasOurToken = liveMergeMsgHasExactLine(conflictFingerprint.mergeMsgRaw, mergeOpToken);
+    const matchesExpectedTarget =
+      conflictFingerprint.mergeHead.toLowerCase() === sourceOid.toLowerCase() &&
+      liveConflictBranch === targetBranch &&
+      liveConflictHead !== null &&
+      liveConflictHead.toLowerCase() === targetOid.toLowerCase();
+    if (hasOurToken && !matchesExpectedTarget) {
+      return yield* abortUnexpectedOwnedMerge(
+        `Target checkout changed while materializing conflicts on '${targetBranch}'; aborted our merge safely.`,
+      );
+    }
+    if (!(mergeResult.exitCode === 1 && hasFileIdentity && hasOurToken && matchesExpectedTarget)) {
+      return blocked(
+        "operation_in_progress",
+        "Another Git merge conflict is in progress in the target checkout. Resolve or abort it first.",
+      );
+    }
+    yield* writeMergeOperationOwnership(fs, path, targetIdentity.realGitDir, {
+      version: 3,
+      operationId: input.operationId,
+      targetTopLevel: targetIdentity.topLevel,
+      sourceRef: sourceBranch,
+      targetRef: targetBranch,
+      targetHeadOid: targetOid,
+      sourceOid,
+      targetOid,
+      mergeHead: conflictFingerprint.mergeHead,
+      mergeHeadIno: conflictFingerprint.ino,
+      mergeHeadBirthtimeNs: conflictFingerprint.birthtimeNs,
+      mergeHeadMtimeNs: conflictFingerprint.mtimeNs,
+      mergeMsgSha256: conflictFingerprint.mergeMsgSha256,
+      mergeOpToken,
+    }).pipe(
+      Effect.catch((cause) =>
+        Effect.logWarning("Failed to persist merge operation ownership metadata", {
+          operationId: input.operationId,
+          cause,
+        }),
+      ),
+    );
+    const conflicts = yield* readConflictedPaths(git, targetIdentity.realTopLevel);
+    return {
+      _tag: "conflict",
+      operationId: input.operationId,
+      sourceRef: sourceBranch,
+      targetRef: targetBranch,
+      sourceOid,
+      targetOid,
+      targetCheckoutPath: targetIdentity.realTopLevel,
+      conflictedPaths: conflicts.conflictedPaths,
+      totalConflictedCount: conflicts.totalConflictedCount,
+      ...(conflicts.conflictedPathsTruncated ? { conflictedPathsTruncated: true } : {}),
+      ...(conflicts.conflictedPathsError === undefined
+        ? {}
+        : { conflictedPathsError: conflicts.conflictedPathsError }),
+    };
+  }
+
+  return blocked(
+    "merge_failed",
+    "Local merge failed before completing. Check Git configuration and checkout state.",
+  );
+});
+
+export const abortLocalMerge = Effect.fn("GitVcsDriver.abortLocalMerge")(function* (
+  git: GitVcsDriver["Service"],
+  input: VcsAbortMergeInput,
+  options?: LocalMergeGuardOptions,
+): Effect.fn.Return<VcsAbortMergeResult, GitCommandError, FileSystem.FileSystem | Path.Path> {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const isKnownWorkspace = options?.isKnownWorkspace;
+  const blocked = (
+    reason: Extract<VcsAbortMergeResult, { readonly _tag: "blocked" }>["reason"],
+    detail: string,
+  ): VcsAbortMergeResult => ({
+    _tag: "blocked",
+    operationId: input.operationId,
+    reason,
+    detail,
+  });
+
+  const targetIdentity = yield* resolveCanonicalCheckoutIdentity(git, fs, path, input.cwd);
+  if (targetIdentity === null) {
+    return blocked("not_a_repository", "Target workspace is not a Git repository.");
+  }
+  if (isKnownWorkspace !== undefined && !(yield* isKnownWorkspace(targetIdentity.realTopLevel))) {
+    return blocked(
+      "untrusted_workspace",
+      "The resolved target Git repository root is not a registered workspace.",
+    );
+  }
+
+  const abortOutcome = yield* abortOwnedMergeUnderIndexLock(git, fs, path, targetIdentity, {
+    _tag: "operation",
+    operationId: input.operationId,
+  });
+  if (abortOutcome._tag === "not_in_progress") {
+    return blocked("merge_not_in_progress", "No merge is currently in progress in this checkout.");
+  }
+  if (abortOutcome._tag === "mismatch") {
+    return blocked(
+      "operation_mismatch",
+      "The in-progress merge does not belong to this operation and was not aborted.",
+    );
+  }
+  if (abortOutcome._tag === "already_locked") {
+    return blocked(
+      "abort_failed",
+      "Another Git operation currently holds the repository index lock. Retry once it finishes.",
+    );
+  }
+  if (abortOutcome._tag === "abort_failed") {
+    return blocked("abort_failed", abortOutcome.detail);
+  }
+
+  const headOid = yield* resolveLocalCommitOid(git, targetIdentity.realTopLevel, "HEAD");
+  return {
+    _tag: "aborted",
+    operationId: input.operationId,
+    targetCheckoutPath: targetIdentity.realTopLevel,
+    headOid,
+  };
+});
+
+export const verifyCleanLinkedWorktreeForRemoval = Effect.fn(
+  "GitVcsDriver.verifyCleanLinkedWorktreeForRemoval",
+)(function* (
+  git: GitVcsDriver["Service"],
+  input: {
+    readonly cwd: string;
+    readonly path: string;
+    readonly isKnownWorkspace?: (cwd: string) => Effect.Effect<boolean>;
+  },
+): Effect.fn.Return<VerifyCleanLinkedWorktreeResult, never, FileSystem.FileSystem | Path.Path> {
+  const fs = yield* FileSystem.FileSystem;
+  const pathService = yield* Path.Path;
+  const repoIdentity = yield* resolveCanonicalCheckoutIdentity(git, fs, pathService, input.cwd);
+  if (repoIdentity === null) {
+    return { ok: false, detail: "Target repository is not a Git repository." };
+  }
+  const wtIdentity = yield* resolveCanonicalCheckoutIdentity(git, fs, pathService, input.path);
+  if (wtIdentity === null) {
+    return { ok: false, detail: "Worktree path is not a valid Git checkout." };
+  }
+  const realRequestedPath = yield* fs
+    .realPath(pathService.resolve(input.cwd, input.path))
+    .pipe(Effect.orElseSucceed(() => pathService.resolve(input.cwd, input.path)));
+  const normalizedRequested = normalizeProjectPathForComparison(realRequestedPath);
+  if (wtIdentity.topLevel !== normalizedRequested) {
+    return { ok: false, detail: "Worktree path must resolve to its own Git worktree root." };
+  }
+  if (
+    wtIdentity.gitDir === wtIdentity.commonGitDir ||
+    wtIdentity.commonGitDir !== repoIdentity.commonGitDir ||
+    wtIdentity.topLevel === repoIdentity.topLevel
+  ) {
+    return {
+      ok: false,
+      detail: "Only a linked worktree belonging to the same Git repository can be cleaned up.",
+    };
+  }
+  if (input.isKnownWorkspace !== undefined) {
+    const [repoAllowed, wtAllowed] = yield* Effect.all(
+      [
+        input.isKnownWorkspace(repoIdentity.realTopLevel),
+        input.isKnownWorkspace(wtIdentity.realTopLevel),
+      ],
+      { concurrency: 2 },
+    );
+    if (!repoAllowed || !wtAllowed) {
+      return {
+        ok: false,
+        detail: "The resolved repository or worktree root is not a registered workspace.",
+      };
+    }
+  }
+  const lockPresence = yield* probePathPresence(
+    fs,
+    pathService.join(wtIdentity.realGitDir, "locked"),
+  );
+  if (lockPresence !== "absent") {
+    return {
+      ok: false,
+      detail:
+        lockPresence === "present"
+          ? "Worktree is locked. Unlock it before removing the worktree."
+          : "Could not inspect the worktree lock state.",
+    };
+  }
+  const modulesPresence = yield* probePathPresence(
+    fs,
+    pathService.join(wtIdentity.realGitDir, "modules"),
+  );
+  if (modulesPresence !== "absent") {
+    return {
+      ok: false,
+      detail: "Worktrees containing submodules cannot be removed.",
+    };
+  }
+  const indexRes = yield* git
+    .execute({
+      operation: "GitVcsDriver.verifyCleanLinkedWorktreeForRemoval.lsFiles",
+      cwd: wtIdentity.realTopLevel,
+      args: ["ls-files", "--stage", "-z"],
+      env: NO_PROMPT_GIT_ENV,
+      allowNonZeroExit: true,
+      maxOutputBytes: WORKTREE_INDEX_LIST_MAX_BYTES,
+      timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+    })
+    .pipe(Effect.orElseSucceed(() => null));
+  if (indexRes === null || indexRes.exitCode !== 0 || indexRes.stdoutTruncated) {
+    return {
+      ok: false,
+      detail: "Could not inspect worktree index for submodules.",
+    };
+  }
+  for (const entry of indexRes.stdout.split("\0")) {
+    if (!entry.startsWith("160000 ")) continue;
+    const submodule = entry.slice(entry.indexOf("\t") + 1);
+    if (!submodule) continue;
+    const subPresence = yield* probePathPresence(
+      fs,
+      pathService.join(wtIdentity.realTopLevel, submodule, ".git"),
+    );
+    if (subPresence !== "absent") {
+      return {
+        ok: false,
+        detail: "Worktrees containing submodules cannot be removed.",
+      };
+    }
+  }
+  const inProgress = yield* detectInProgressGitOperation(fs, pathService, wtIdentity.realGitDir);
+  if (inProgress !== null) {
+    return {
+      ok: false,
+      detail: `Worktree has an in-progress ${inProgress} operation. Finish or abort it before removing the worktree.`,
+    };
+  }
+  const dirty = yield* readCheckoutDirtyState(git, wtIdentity.realTopLevel);
+  if (dirty !== false) {
+    return {
+      ok: false,
+      detail:
+        "Worktree has uncommitted or unreadable changes. Commit or discard them before removing the worktree.",
+    };
+  }
+  const wtBranch = yield* readCheckedOutLocalBranch(git, wtIdentity.realTopLevel);
+  if (wtBranch === null) {
+    const wtHeadOid = yield* resolveLocalCommitOid(git, wtIdentity.realTopLevel, "HEAD");
+    const contained =
+      wtHeadOid === null
+        ? null
+        : yield* isCommitContainedInAnyLocalBranch(git, wtIdentity.realTopLevel, wtHeadOid);
+    if (contained !== true) {
+      return {
+        ok: false,
+        detail:
+          "Worktree is on a detached HEAD commit not contained in any local branch. Create a branch before removing the worktree so commits are not orphaned.",
+      };
+    }
+  }
+  return {
+    ok: true,
+    repoTopLevel: repoIdentity.realTopLevel,
+    worktreeTopLevel: wtIdentity.realTopLevel,
+    normalizedWorktreeTopLevel: wtIdentity.topLevel,
+  };
+});
+
+export const inspectImplementationRepoSnapshot = Effect.fn(
+  "GitVcsDriver.inspectImplementationRepoSnapshot",
+)(function* (
+  git: GitVcsDriver["Service"],
+  projectCwd: string,
+  options?: LocalMergeGuardOptions,
+): Effect.fn.Return<ImplementationRepoSnapshot, never, FileSystem.FileSystem | Path.Path> {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const emptySnapshot: ImplementationRepoSnapshot = {
+    isRepo: false,
+    commonGitDir: null,
+    realTopLevel: null,
+    targetBranch: null,
+    targetBranchOid: null,
+    targetDirty: null,
+    targetMergeInProgress: false,
+    activeMergeOperation: null,
+    defaultBranch: null,
+    localBranches: new Map(),
+    worktrees: new Map(),
+  };
+  const identity = yield* resolveCanonicalCheckoutIdentity(git, fs, path, projectCwd);
+  if (identity === null) {
+    return emptySnapshot;
+  }
+  if (
+    options?.isKnownWorkspace !== undefined &&
+    !(yield* options.isKnownWorkspace(identity.realTopLevel))
+  ) {
+    return emptySnapshot;
+  }
+  const [
+    targetBranch,
+    targetBranchOid,
+    targetDirty,
+    mergeFingerprint,
+    mergeHeadPresence,
+    targetInProgress,
+    localBranches,
+    worktreeList,
+  ] = yield* Effect.all(
+    [
+      readCheckedOutLocalBranch(git, identity.realTopLevel),
+      resolveLocalCommitOid(git, identity.realTopLevel, "HEAD"),
+      readCheckoutDirtyState(git, identity.realTopLevel),
+      readLiveMergeHeadFingerprint(fs, path, identity.realGitDir),
+      probePathPresence(fs, path.join(identity.realGitDir, "MERGE_HEAD")),
+      detectInProgressGitOperation(fs, path, identity.realGitDir),
+      readLocalBranchOidMap(git, identity.realTopLevel),
+      listWorktreeEntries(git, fs, path, identity.realTopLevel),
+    ],
+    { concurrency: 8 },
+  );
+  const mergeHeadPresentOrUnreadable = mergeHeadPresence !== "absent";
+  const targetOpUnreadable = targetInProgress === "unknown";
+  const defaultBranch = yield* resolveLocalDefaultBranch(git, identity.realTopLevel, localBranches);
+  // Read-only status query: NEVER delete or mutate ownership metadata here.
+  let activeMergeOperation: ImplementationRepoSnapshot["activeMergeOperation"] = null;
+  if (mergeFingerprint !== null && mergeHeadPresence === "present" && !targetOpUnreadable) {
+    const ownership = yield* readMergeOperationOwnership(fs, path, identity.realGitDir);
+    if (
+      ownership !== null &&
+      matchesLiveMergeOperation(ownership, {
+        targetTopLevel: identity.topLevel,
+        currentTargetBranch: targetBranch,
+        currentHeadOid: targetBranchOid,
+        fingerprint: mergeFingerprint,
+      })
+    ) {
+      activeMergeOperation = {
+        operationId: ownership.operationId,
+        sourceRef: ownership.sourceRef,
+        targetRef: ownership.targetRef,
+        sourceOid: ownership.sourceOid,
+        targetOid: ownership.targetOid,
+      };
+    }
+  }
+  const worktrees = new Map<
+    string,
+    { readonly realPath: string; readonly headOid: string | null; readonly branch: string | null }
+  >();
+  for (const wt of worktreeList ?? []) {
+    worktrees.set(wt.normalizedPath, {
+      realPath: wt.realPath,
+      headOid: wt.headOid,
+      branch: wt.branch,
+    });
+  }
+  return {
+    isRepo: true,
+    commonGitDir: identity.commonGitDir,
+    realTopLevel: identity.realTopLevel,
+    targetBranch,
+    targetBranchOid,
+    targetDirty,
+    targetMergeInProgress:
+      mergeFingerprint !== null || mergeHeadPresentOrUnreadable || targetOpUnreadable,
+    activeMergeOperation,
+    defaultBranch,
+    localBranches,
+    worktrees,
+  };
+});
+
+export const inspectImplementationWorktree = Effect.fn(
+  "GitVcsDriver.inspectImplementationWorktree",
+)(function* (
+  git: GitVcsDriver["Service"],
+  input: {
+    readonly worktreePath: string;
+    readonly expectedCommonGitDir: string;
+  },
+): Effect.fn.Return<ImplementationWorktreeInspection, never, FileSystem.FileSystem | Path.Path> {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const exists = yield* fs.exists(input.worktreePath).pipe(Effect.orElseSucceed(() => false));
+  if (!exists) {
+    return {
+      present: false,
+      sameRepo: false,
+      branch: null,
+      headOid: null,
+      dirty: null,
+      mergeInProgress: false,
+    };
+  }
+  const realRequestedPath = yield* fs
+    .realPath(input.worktreePath)
+    .pipe(Effect.orElseSucceed(() => input.worktreePath));
+  const normalizedRequested = normalizeProjectPathForComparison(realRequestedPath);
+  const identity = yield* resolveCanonicalCheckoutIdentity(git, fs, path, input.worktreePath);
+  // Must be its own linked worktree root (never a plain subdir walking up to parent repo or primary checkout).
+  if (
+    identity === null ||
+    identity.commonGitDir !== input.expectedCommonGitDir ||
+    identity.topLevel !== normalizedRequested ||
+    identity.gitDir === identity.commonGitDir
+  ) {
+    return {
+      present: true,
+      sameRepo: false,
+      branch: null,
+      headOid: null,
+      dirty: null,
+      mergeInProgress: false,
+    };
+  }
+  const [branch, headOid, dirty, mergeHead, mergeHeadPresence] = yield* Effect.all(
+    [
+      readCheckedOutLocalBranch(git, identity.realTopLevel),
+      resolveLocalCommitOid(git, identity.realTopLevel, "HEAD"),
+      readCheckoutDirtyState(git, identity.realTopLevel),
+      readMergeHeadOid(fs, path, identity.realGitDir),
+      probePathPresence(fs, path.join(identity.realGitDir, "MERGE_HEAD")),
+    ],
+    { concurrency: 5 },
+  );
+  let headDetachedUnreferenced = false;
+  if (branch === null && headOid !== null) {
+    const contained = yield* isCommitContainedInAnyLocalBranch(git, identity.realTopLevel, headOid);
+    headDetachedUnreferenced = contained !== true;
+  }
+  return {
+    present: true,
+    sameRepo: true,
+    branch,
+    headOid,
+    dirty,
+    mergeInProgress: mergeHead !== null || mergeHeadPresence !== "absent",
+    ...(headDetachedUnreferenced ? { headDetachedUnreferenced: true } : {}),
+  };
+});
+
+export const checkImplementationAncestry = Effect.fn("GitVcsDriver.checkImplementationAncestry")(
+  function* (
+    git: GitVcsDriver["Service"],
+    input: {
+      readonly cwd: string;
+      readonly sourceOid: string;
+      readonly targetOid: string;
+    },
+  ): Effect.fn.Return<ImplementationAncestryCheckResult> {
+    if (!COMMIT_OID_PATTERN.test(input.sourceOid) || !COMMIT_OID_PATTERN.test(input.targetOid)) {
+      return {
+        mergeState: "unknown",
+        confidence: "unknown",
+        aheadCount: null,
+        behindCount: null,
+      };
+    }
+    const [ancestorRes, countsRes] = yield* Effect.all(
+      [
+        git
+          .execute({
+            operation: "GitVcsDriver.checkImplementationAncestry.isAncestor",
+            cwd: input.cwd,
+            args: ["merge-base", "--is-ancestor", input.sourceOid, input.targetOid],
+            env: NO_PROMPT_GIT_ENV,
+            allowNonZeroExit: true,
+            timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+          })
+          .pipe(Effect.orElseSucceed(() => null)),
+        git
+          .execute({
+            operation: "GitVcsDriver.checkImplementationAncestry.revListCounts",
+            cwd: input.cwd,
+            args: [
+              "rev-list",
+              "--left-right",
+              "--count",
+              `${input.targetOid}...${input.sourceOid}`,
+            ],
+            env: NO_PROMPT_GIT_ENV,
+            allowNonZeroExit: true,
+            timeoutMs: LOCAL_GIT_OPERATION_TIMEOUT_MS,
+          })
+          .pipe(Effect.orElseSucceed(() => null)),
+      ],
+      { concurrency: 2 },
+    );
+    if (
+      ancestorRes === null ||
+      (ancestorRes.exitCode !== 0 && ancestorRes.exitCode !== 1) ||
+      countsRes === null ||
+      countsRes.exitCode !== 0
+    ) {
+      return {
+        mergeState: "unknown",
+        confidence: "unknown",
+        aheadCount: null,
+        behindCount: null,
+      };
+    }
+    const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(countsRes.stdout);
+    if (match === null) {
+      return {
+        mergeState: "unknown",
+        confidence: "unknown",
+        aheadCount: null,
+        behindCount: null,
+      };
+    }
+    const behindCount = Number.parseInt(match[1]!, 10);
+    const aheadCount = Number.parseInt(match[2]!, 10);
+    if (!Number.isSafeInteger(behindCount) || !Number.isSafeInteger(aheadCount)) {
+      return {
+        mergeState: "unknown",
+        confidence: "unknown",
+        aheadCount: null,
+        behindCount: null,
+      };
+    }
+    if (ancestorRes.exitCode === 0) {
+      return {
+        mergeState: "included_in_target",
+        confidence: "verified_ancestry",
+        aheadCount: 0,
+        behindCount,
+      };
+    }
+    return {
+      mergeState: "not_in_target_history",
+      confidence: "ancestry_only",
+      aheadCount,
+      behindCount,
+    };
+  },
+);
+
+export const resolveImplementationCommitOid = Effect.fn(
+  "GitVcsDriver.resolveImplementationCommitOid",
+)(function* (git: GitVcsDriver["Service"], cwd: string, revision: string) {
+  return yield* resolveLocalCommitOid(git, cwd, revision);
+});

@@ -11,6 +11,7 @@ import {
   DiscussionMessage,
   DiscussionReviewSnapshot,
   DiscussionRoundSummary,
+  GitCommandError,
   MessageId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ProjectId,
@@ -26,6 +27,7 @@ import {
   resolveDiscussionRoster,
   type DiscussionImplementationInheritanceMode,
   type DiscussionImplementationLink,
+  type DiscussionImplementationStartPointResult,
   type DiscussionInput,
   type DiscussionMemberSyncStatus,
   type DiscussionParticipant,
@@ -78,18 +80,25 @@ import {
   isProjectionThreadNotFoundCause,
   REQUIRE_IDLE_AFTER_RUN_AUTH_MISMATCH_MARKER,
   REQUIRE_IDLE_AFTER_RUN_MISMATCH_MARKER,
+  threadHasUnfinishedWork,
 } from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { branchNameFromHeadRef } from "../vcs/gitRefs.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import { withGitCheckoutLease } from "../workspace/workspaceLease.ts";
-import { discussionTitle } from "./discussionMessage.ts";
+import * as Workflows from "./Workflows.ts";
+import {
+  collectSafeReferenceLabelsByTurn,
+  discussionTitle,
+  sanitizeConversationReferenceText,
+} from "./discussionMessage.ts";
 import { isProjectPath } from "./WorkflowAgents.ts";
-import { jsonValue, type StepRow } from "./WorkflowStore.ts";
+import { jsonValue, WorkflowStore, type StepRow } from "./WorkflowStore.ts";
 
 const DISCUSSION_REVIEW_REF_NAMESPACE = "refs/t3/discussion-review";
 const COMMIT_OID_PATTERN = /^[0-9a-f]{40,64}$/i;
@@ -166,6 +175,12 @@ export interface PrepareDiscussionReviewInput {
   readonly previousReviewOid: string | null;
   readonly reviewTarget: DiscussionReviewTarget;
   readonly recipients: ReadonlyArray<DiscussionReviewRecipient>;
+  readonly linkedWorkspace?: "worktree" | "root" | undefined;
+  readonly wasLinked?: boolean | undefined;
+  readonly readFreshImplSteps?: () => Effect.Effect<
+    ReadonlyArray<{ readonly name: string; readonly status: string; readonly result: unknown }>,
+    DiscussionImplementationError
+  >;
 }
 
 export interface RebuildDiscussionReviewInput {
@@ -299,11 +314,122 @@ export function buildDiscussionReviewMemberPrefix(
   return `${truncateUtf8Bytes(header, DISCUSSION_REVIEW_MAX_PROMPT_BYTES - footerBytes)}${footer}`;
 }
 
+type FreshLinkedWorkspaceResult =
+  | { readonly _tag: "linked"; readonly workspace: "worktree" | "root" | undefined }
+  | {
+      readonly _tag: "unlinked";
+      readonly hadHistoricalWorktree: boolean;
+      readonly hadHistoricalLinkOrUnlink: boolean;
+    }
+  | { readonly _tag: "unverified" };
+
+function inspectRawImplStepsForThread(
+  steps: ReadonlyArray<{
+    readonly name: string;
+    readonly status: string;
+    readonly result: unknown;
+  }>,
+  threadId: ThreadId,
+): {
+  readonly hadHistoricalWorktree: boolean;
+  readonly hadHistoricalLinkOrUnlink: boolean;
+} {
+  let hadHistoricalWorktree = false;
+  let hadHistoricalLinkOrUnlink = false;
+  for (const step of steps) {
+    if (!/^impl-\d+$/.test(step.name) || step.status !== "completed") continue;
+    const result = step.result;
+    if (typeof result !== "object" || result === null || !("threadId" in result)) continue;
+    if (result.threadId !== threadId) continue;
+    hadHistoricalLinkOrUnlink = true;
+    if ("workspace" in result && result.workspace === "worktree") {
+      hadHistoricalWorktree = true;
+    }
+  }
+  return { hadHistoricalWorktree, hadHistoricalLinkOrUnlink };
+}
+
+const resolveFreshLinkedWorkspace = Effect.fn(
+  "DiscussionImplementation.resolveFreshLinkedWorkspace",
+)(function* (input: {
+  readonly threadId: ThreadId;
+  readonly currentWorkspace?: "worktree" | "root" | undefined;
+  readonly runId?: string | undefined;
+  readonly readFreshImplSteps?:
+    | (() => Effect.Effect<
+        ReadonlyArray<{ readonly name: string; readonly status: string; readonly result: unknown }>,
+        DiscussionImplementationError
+      >)
+    | undefined;
+}): Effect.fn.Return<FreshLinkedWorkspaceResult> {
+  let freshSteps: ReadonlyArray<{
+    readonly name: string;
+    readonly status: string;
+    readonly result: unknown;
+  }> | null = null;
+  if (input.readFreshImplSteps !== undefined) {
+    const exit = yield* Effect.exit(input.readFreshImplSteps());
+    if (Exit.isFailure(exit)) {
+      if (Cause.hasInterruptsOnly(exit.cause)) return yield* Effect.interrupt;
+      return { _tag: "unverified" };
+    }
+    freshSteps = exit.value;
+  } else if (input.runId !== undefined) {
+    const wfStoreOption = yield* Effect.serviceOption(WorkflowStore);
+    if (Option.isSome(wfStoreOption)) {
+      const exit = yield* Effect.exit(
+        wfStoreOption.value
+          .steps(input.runId)
+          .pipe(Effect.provideService(SqlClient.SafeIntegers, false)),
+      );
+      if (Exit.isFailure(exit)) {
+        if (Cause.hasInterruptsOnly(exit.cause)) return yield* Effect.interrupt;
+        return { _tag: "unverified" };
+      }
+      freshSteps = exit.value
+        .filter((step) => step.name.startsWith("impl-"))
+        .map(({ name, status, result_json }) => ({
+          name,
+          status,
+          result: result_json === null ? null : jsonValue(result_json),
+        }));
+    }
+  }
+  if (freshSteps === null) {
+    return { _tag: "linked", workspace: input.currentWorkspace };
+  }
+  const { hadHistoricalWorktree, hadHistoricalLinkOrUnlink } = inspectRawImplStepsForThread(
+    freshSteps,
+    input.threadId,
+  );
+  const freshLink = resolveDiscussionImplementations(freshSteps).findLast(
+    (item) => item.threadId === input.threadId,
+  );
+  if (freshLink === undefined) {
+    return { _tag: "unlinked", hadHistoricalWorktree, hadHistoricalLinkOrUnlink };
+  }
+  const workspace =
+    hadHistoricalWorktree ||
+    freshLink.workspace === "worktree" ||
+    input.currentWorkspace === "worktree"
+      ? ("worktree" as const)
+      : (freshLink.workspace ?? input.currentWorkspace);
+  return { _tag: "linked", workspace };
+});
+
 export const validateDiscussionImplementationThread = Effect.fn(
   "DiscussionImplementation.validateThread",
 )(function* (input: {
   readonly discussionProject: string;
   readonly threadId: ThreadId;
+  readonly forReview?: boolean | undefined;
+  readonly linkedWorkspace?: "worktree" | "root" | undefined;
+  readonly wasLinked?: boolean | undefined;
+  readonly runId?: string | undefined;
+  readonly readFreshImplSteps?: () => Effect.Effect<
+    ReadonlyArray<{ readonly name: string; readonly status: string; readonly result: unknown }>,
+    DiscussionImplementationError
+  >;
 }): Effect.fn.Return<ValidatedDiscussionImplementation, DiscussionImplementationError> {
   const threadsOption = yield* Effect.serviceOption(ThreadManagement.ThreadManagementService);
   if (Option.isNone(threadsOption)) {
@@ -383,6 +509,112 @@ export const validateDiscussionImplementationThread = Effect.fn(
       return yield* new DiscussionImplementationError({
         reason: "Implementation thread must belong to the same project as the discussion.",
       });
+    }
+
+    if (
+      input.forReview === true &&
+      (input.wasLinked === true ||
+        shell.worktreePath === null ||
+        input.readFreshImplSteps !== undefined ||
+        input.runId !== undefined)
+    ) {
+      // Re-read fresh impl steps AFTER observing shell state so concurrent cleanup/unlink races
+      // fail closed instead of falling back to the project root.
+      const freshLinked = yield* resolveFreshLinkedWorkspace({
+        threadId: input.threadId,
+        currentWorkspace: input.linkedWorkspace,
+        runId: input.runId,
+        readFreshImplSteps: input.readFreshImplSteps,
+      });
+      if (freshLinked._tag === "unverified") {
+        return yield* new DiscussionImplementationError({
+          reason:
+            "Could not verify whether this implementation thread is still linked to the discussion.",
+          retryable: true,
+        });
+      }
+      if (freshLinked._tag === "unlinked") {
+        if (
+          input.wasLinked === true ||
+          freshLinked.hadHistoricalLinkOrUnlink ||
+          freshLinked.hadHistoricalWorktree
+        ) {
+          return yield* new DiscussionImplementationError({
+            reason: "This implementation thread is no longer linked to the discussion.",
+          });
+        }
+      }
+      if (shell.worktreePath === null) {
+        if (freshLinked._tag === "linked" && freshLinked.workspace === "worktree") {
+          return yield* new DiscussionImplementationError({
+            reason:
+              "This implementation thread's worktree was removed. Recreate or check out the branch before running a review.",
+          });
+        }
+        const threadBranch = shell.branch?.trim() || null;
+        if (threadBranch !== null && project?.workspaceRoot) {
+          const gitOption = yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver);
+          if (Option.isSome(gitOption)) {
+            const rootBranch = yield* readCheckedOutBranch(gitOption.value, project.workspaceRoot);
+            if (rootBranch !== threadBranch) {
+              return yield* new DiscussionImplementationError({
+                reason:
+                  "This implementation thread's worktree was removed and its branch is not checked out in the project workspace. Recreate or check out the branch before running a review.",
+              });
+            }
+          }
+        }
+      }
+    }
+
+    if (input.forReview === true && shell.worktreePath !== null) {
+      const recordedBranch = shell.branch?.trim() || null;
+      if (recordedBranch !== null) {
+        const gitOption = yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver);
+        if (Option.isSome(gitOption)) {
+          const isGitRes = yield* Effect.result(
+            gitOption.value.execute({
+              operation: "DiscussionImplementation.checkWorktreeIsGitForReview",
+              cwd: shell.worktreePath,
+              args: ["rev-parse", "--is-inside-work-tree"],
+              allowNonZeroExit: true,
+              timeoutMs: GIT_REVIEW_TIMEOUT_MS,
+            }),
+          );
+          const confirmedNonGit =
+            Result.isSuccess(isGitRes) &&
+            ((isGitRes.success.exitCode === 0 && isGitRes.success.stdout.trim() === "false") ||
+              (isGitRes.success.exitCode === 128 &&
+                /not a git repository/i.test(isGitRes.success.stderr)));
+          if (!confirmedNonGit) {
+            if (
+              Result.isFailure(isGitRes) ||
+              isGitRes.success.exitCode !== 0 ||
+              isGitRes.success.stdout.trim() !== "true"
+            ) {
+              return yield* new DiscussionImplementationError({
+                reason: `Could not verify that implementation worktree is still on branch '${recordedBranch}'. Retry when Git is available.`,
+                retryable: true,
+              });
+            }
+            const liveBranch = yield* readCheckedOutBranchStrict(
+              gitOption.value,
+              shell.worktreePath,
+            );
+            if (liveBranch.kind === "error") {
+              return yield* new DiscussionImplementationError({
+                reason: `Could not verify that implementation worktree is still on branch '${recordedBranch}'. Retry when Git is available.`,
+                retryable: true,
+              });
+            }
+            if (liveBranch.kind !== "branch" || liveBranch.branch !== recordedBranch) {
+              return yield* new DiscussionImplementationError({
+                reason: `This implementation worktree is no longer on branch '${recordedBranch}'. Switch back to it before running a review.`,
+              });
+            }
+          }
+        }
+      }
     }
 
     const cwd = shell.worktreePath ?? project?.workspaceRoot ?? null;
@@ -550,6 +782,296 @@ const resolveCanonicalGitCheckoutIdentity = Effect.fn(
   };
 });
 
+export const verifyDiscussionAutopilotWorktreeCheckout = Effect.fn(
+  "DiscussionImplementation.verifyDiscussionAutopilotWorktreeCheckout",
+)(function* (params: {
+  readonly worktreePath: string;
+  readonly workspaceRoot: string;
+}): Effect.fn.Return<boolean> {
+  const gitOption = yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver);
+  if (Option.isNone(gitOption)) return true;
+  const git = gitOption.value;
+  const fs = Option.getOrUndefined(yield* Effect.serviceOption(FileSystem.FileSystem)) ?? null;
+  const pathService = Option.getOrUndefined(yield* Effect.serviceOption(Path.Path)) ?? null;
+  const [worktreeIdentity, projectIdentity, realWorktreePath, headOid] = yield* Effect.all(
+    [
+      resolveCanonicalGitCheckoutIdentity(git, fs, pathService, params.worktreePath),
+      resolveCanonicalGitCheckoutIdentity(git, fs, pathService, params.workspaceRoot),
+      canonicalizeCheckoutPath(fs, params.worktreePath),
+      resolveCommitOid(git, params.worktreePath, "HEAD"),
+    ],
+    { concurrency: 4 },
+  );
+  if (worktreeIdentity === null || projectIdentity === null || headOid === null) return false;
+  const canonicalWorktree = normalizeProjectPathForComparison(realWorktreePath);
+  return (
+    !worktreeIdentity.isPrimaryCheckout &&
+    worktreeIdentity.topLevel === canonicalWorktree &&
+    worktreeIdentity.commonGitDir === projectIdentity.commonGitDir &&
+    worktreeIdentity.topLevel !== projectIdentity.topLevel
+  );
+});
+
+const readWorkspaceDirtyState = Effect.fn("DiscussionImplementation.readWorkspaceDirtyState")(
+  function* (git: GitVcsDriver.GitVcsDriver["Service"], cwd: string) {
+    const statusRes = yield* git
+      .execute({
+        operation: "DiscussionImplementation.readStartPointDirtyStatus",
+        cwd,
+        args: ["status", "--porcelain", "--untracked-files=normal"],
+        allowNonZeroExit: true,
+        timeoutMs: GIT_REVIEW_TIMEOUT_MS,
+      })
+      .pipe(Effect.orElseSucceed(() => null));
+    if (statusRes === null || statusRes.exitCode !== 0) return null;
+    return statusRes.stdout.trim().length > 0;
+  },
+);
+
+const resolveLocalDefaultBranchForStartPoint = Effect.fn(
+  "DiscussionImplementation.resolveLocalDefaultBranch",
+)(function* (git: GitVcsDriver.GitVcsDriver["Service"], cwd: string) {
+  const localBranchesRes = yield* git
+    .execute({
+      operation: "DiscussionImplementation.listLocalBranchesForStartPoint",
+      cwd,
+      args: ["for-each-ref", "--format=%(refname)", "refs/heads"],
+      allowNonZeroExit: true,
+      timeoutMs: GIT_REVIEW_TIMEOUT_MS,
+    })
+    .pipe(Effect.orElseSucceed(() => null));
+  const localBranches = new Set(
+    localBranchesRes !== null && localBranchesRes.exitCode === 0
+      ? localBranchesRes.stdout
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter((line) => line.startsWith("refs/heads/"))
+          .map((line) => line.slice("refs/heads/".length))
+          .filter((line) => line.length > 0)
+      : [],
+  );
+  const originHeadRes = yield* git
+    .execute({
+      operation: "DiscussionImplementation.readOriginHeadForStartPoint",
+      cwd,
+      args: ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+      allowNonZeroExit: true,
+      timeoutMs: GIT_REVIEW_TIMEOUT_MS,
+    })
+    .pipe(Effect.orElseSucceed(() => null));
+  if (originHeadRes !== null && originHeadRes.exitCode === 0) {
+    const trimmed = originHeadRes.stdout.trim();
+    const prefix = "refs/remotes/origin/";
+    if (trimmed.startsWith(prefix)) {
+      const remoteDefault = trimmed.slice(prefix.length);
+      if (localBranches.has(remoteDefault)) {
+        return remoteDefault;
+      }
+    }
+  }
+  if (localBranches.has("main")) return "main";
+  if (localBranches.has("master")) return "master";
+  return null;
+});
+
+const resolveMergeBaseOid = Effect.fn("DiscussionImplementation.resolveMergeBaseOid")(function* (
+  git: GitVcsDriver.GitVcsDriver["Service"],
+  cwd: string,
+  left: string,
+  right: string,
+) {
+  const result = yield* git
+    .execute({
+      operation: "DiscussionImplementation.resolveMergeBaseOid",
+      cwd,
+      args: ["merge-base", left, right],
+      allowNonZeroExit: true,
+      timeoutMs: GIT_REVIEW_TIMEOUT_MS,
+    })
+    .pipe(Effect.orElseSucceed(() => null));
+  if (result === null || result.exitCode !== 0) return null;
+  const oid = result.stdout.trim();
+  return COMMIT_OID_PATTERN.test(oid) ? oid : null;
+});
+
+function sanitizeSelectedStartBranchInput(rawRef: string): string | null {
+  const trimmed = rawRef.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.startsWith("-") ||
+    trimmed.includes("..") ||
+    trimmed.includes("@{") ||
+    /[~^:\\\x00-\x1f\x7f\s]/.test(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+export const resolveDiscussionImplementationStartPoint = Effect.fn(
+  "DiscussionImplementation.resolveDiscussionImplementationStartPoint",
+)(function* (params: {
+  readonly workspaceRoot: string | undefined;
+  readonly discussionBaseRef?: string | undefined;
+  readonly baseRef?: string | undefined;
+}): Effect.fn.Return<DiscussionImplementationStartPointResult> {
+  const gitOption = yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver);
+  if (Option.isNone(gitOption) || !params.workspaceRoot) {
+    return {
+      source: "unavailable",
+      branch: null,
+      commitOid: null,
+      dirty: null,
+      isDetached: false,
+      defaultBranch: null,
+      deliveryCompareRef: null,
+      deliveryCompareOid: null,
+    };
+  }
+  const git = gitOption.value;
+  const workspaceRoot = params.workspaceRoot;
+  const [dirty, headBranch, defaultBranch] = yield* Effect.all(
+    [
+      readWorkspaceDirtyState(git, workspaceRoot),
+      readCheckedOutBranch(git, workspaceRoot),
+      resolveLocalDefaultBranchForStartPoint(git, workspaceRoot),
+    ],
+    { concurrency: 3 },
+  );
+  const deliveryCompareRef = defaultBranch ?? headBranch ?? null;
+  const deliveryTargetHeadOid =
+    deliveryCompareRef !== null
+      ? yield* resolveCommitOid(git, workspaceRoot, `refs/heads/${deliveryCompareRef}`)
+      : null;
+
+  const computeDeliveryCompareOid = Effect.fnUntraced(function* (startOid: string | null) {
+    if (deliveryTargetHeadOid === null) return startOid;
+    if (startOid === null) return deliveryTargetHeadOid;
+    if (deliveryTargetHeadOid.toLowerCase() === startOid.toLowerCase()) return startOid;
+    return (
+      (yield* resolveMergeBaseOid(git, workspaceRoot, deliveryTargetHeadOid, startOid)) ??
+      deliveryTargetHeadOid
+    );
+  });
+
+  const requestedBaseRef = params.baseRef?.trim();
+  if (requestedBaseRef) {
+    const rawCandidate = sanitizeSelectedStartBranchInput(requestedBaseRef);
+    if (rawCandidate !== null) {
+      // Check refs/heads/<raw> first so a literal branch named `refs/heads/main` is not mangled.
+      const directBranchOid = yield* resolveCommitOid(
+        git,
+        workspaceRoot,
+        `refs/heads/${rawCandidate}`,
+      );
+      if (directBranchOid !== null) {
+        const deliveryCompareOid = yield* computeDeliveryCompareOid(directBranchOid);
+        return {
+          source: "selected_ref",
+          branch: rawCandidate,
+          commitOid: directBranchOid,
+          dirty,
+          isDetached: false,
+          defaultBranch,
+          deliveryCompareRef,
+          deliveryCompareOid,
+        };
+      }
+      if (rawCandidate.startsWith("refs/heads/")) {
+        const strippedCandidate = rawCandidate.slice("refs/heads/".length);
+        if (strippedCandidate.length > 0 && !strippedCandidate.startsWith("-")) {
+          const strippedBranchOid = yield* resolveCommitOid(
+            git,
+            workspaceRoot,
+            `refs/heads/${strippedCandidate}`,
+          );
+          if (strippedBranchOid !== null) {
+            const deliveryCompareOid = yield* computeDeliveryCompareOid(strippedBranchOid);
+            return {
+              source: "selected_ref",
+              branch: strippedCandidate,
+              commitOid: strippedBranchOid,
+              dirty,
+              isDetached: false,
+              defaultBranch,
+              deliveryCompareRef,
+              deliveryCompareOid,
+            };
+          }
+        }
+      }
+    }
+    if (COMMIT_OID_PATTERN.test(requestedBaseRef)) {
+      const resolvedOid = yield* resolveCommitOid(git, workspaceRoot, requestedBaseRef);
+      if (resolvedOid !== null) {
+        const deliveryCompareOid = yield* computeDeliveryCompareOid(resolvedOid);
+        return {
+          source: "selected_ref",
+          branch: null,
+          commitOid: resolvedOid,
+          dirty,
+          isDetached: true,
+          defaultBranch,
+          deliveryCompareRef,
+          deliveryCompareOid,
+        };
+      }
+    }
+    return {
+      source: "unavailable",
+      branch: null,
+      commitOid: null,
+      dirty,
+      isDetached: false,
+      defaultBranch,
+      deliveryCompareRef,
+      deliveryCompareOid: deliveryTargetHeadOid,
+    };
+  }
+
+  const headOid = yield* resolveCommitOid(git, workspaceRoot, "HEAD");
+  if (headOid !== null) {
+    const deliveryCompareOid = yield* computeDeliveryCompareOid(headOid);
+    return {
+      source: "workspace_head",
+      branch: headBranch,
+      commitOid: headOid,
+      dirty,
+      isDetached: headBranch === null,
+      defaultBranch,
+      deliveryCompareRef,
+      deliveryCompareOid,
+    };
+  }
+  const fallbackRef = params.discussionBaseRef?.trim();
+  if (fallbackRef) {
+    const fallbackOid = yield* resolveCommitOid(git, workspaceRoot, fallbackRef);
+    if (fallbackOid !== null) {
+      const deliveryCompareOid = yield* computeDeliveryCompareOid(fallbackOid);
+      return {
+        source: "discussion_base",
+        branch: null,
+        commitOid: fallbackOid,
+        dirty,
+        isDetached: true,
+        defaultBranch,
+        deliveryCompareRef,
+        deliveryCompareOid,
+      };
+    }
+  }
+  return {
+    source: "unavailable",
+    branch: null,
+    commitOid: null,
+    dirty,
+    isDetached: false,
+    defaultBranch,
+    deliveryCompareRef,
+    deliveryCompareOid: deliveryTargetHeadOid,
+  };
+});
+
 function isSafeLinkedMemberIdentity(
   memberIdentity: CanonicalGitCheckoutIdentity | null,
   projectIdentity: CanonicalGitCheckoutIdentity | null,
@@ -563,6 +1085,37 @@ function isSafeLinkedMemberIdentity(
     memberIdentity.commonGitDir === implIdentity.commonGitDir
   );
 }
+
+type StrictCheckedOutBranch =
+  | { readonly kind: "branch"; readonly branch: string }
+  | { readonly kind: "detached" }
+  | { readonly kind: "error" };
+
+const readCheckedOutBranchStrict = Effect.fn("DiscussionImplementation.readCheckedOutBranchStrict")(
+  function* (
+    git: GitVcsDriver.GitVcsDriver["Service"],
+    cwd: string,
+  ): Effect.fn.Return<StrictCheckedOutBranch> {
+    const res = yield* Effect.result(
+      git.execute({
+        operation: "DiscussionImplementation.readCheckedOutBranch",
+        cwd,
+        args: ["symbolic-ref", "--quiet", "HEAD"],
+        allowNonZeroExit: true,
+        timeoutMs: GIT_REVIEW_TIMEOUT_MS,
+      }),
+    );
+    if (Result.isFailure(res)) return { kind: "error" };
+    if (res.success.exitCode === 0) {
+      const parsed = branchNameFromHeadRef(res.success.stdout);
+      return parsed !== null ? { kind: "branch", branch: parsed } : { kind: "error" };
+    }
+    if (res.success.exitCode === 1) {
+      return { kind: "detached" };
+    }
+    return { kind: "error" };
+  },
+);
 
 const readCheckedOutBranch = Effect.fn("DiscussionImplementation.readCheckedOutBranch")(function* (
   git: GitVcsDriver.GitVcsDriver["Service"],
@@ -1187,9 +1740,19 @@ export const prepareDiscussionReview = Effect.fn("DiscussionImplementation.prepa
   function* (
     input: PrepareDiscussionReviewInput,
   ): Effect.fn.Return<PreparedDiscussionReview, DiscussionImplementationError> {
+    const hasFrozenSnapshot =
+      input.reviewTarget.stageReviewId !== undefined &&
+      input.reviewTarget.frozenTargetOid !== undefined;
     const validated = yield* validateDiscussionImplementationThread({
       discussionProject: input.discussionProject,
       threadId: input.reviewTarget.threadId,
+      forReview: !hasFrozenSnapshot,
+      runId: input.runId,
+      ...(input.linkedWorkspace === undefined ? {} : { linkedWorkspace: input.linkedWorkspace }),
+      ...(input.wasLinked === undefined ? {} : { wasLinked: input.wasLinked }),
+      ...(input.readFreshImplSteps === undefined
+        ? {}
+        : { readFreshImplSteps: input.readFreshImplSteps }),
     });
     const threads = Option.getOrThrow(
       yield* Effect.serviceOption(ThreadManagement.ThreadManagementService),
@@ -1233,64 +1796,276 @@ export const prepareDiscussionReview = Effect.fn("DiscussionImplementation.prepa
     let snapshotRef: string | null = null;
     let dirty = false;
 
-    const hasFrozenSnapshot =
-      input.reviewTarget.stageReviewId !== undefined &&
-      input.reviewTarget.frozenTargetOid !== undefined;
-
     if (hasFrozenSnapshot) {
       targetOid = input.reviewTarget.frozenTargetOid ?? null;
       snapshotRef = input.reviewTarget.frozenSnapshotRef ?? null;
       dirty = input.reviewTarget.frozenDirty === true;
     } else {
-      const canInspectGit =
-        implCwd !== null &&
-        !multiRepo &&
-        checkpoints !== null &&
-        git !== null &&
-        (yield* checkpoints.isGitRepository(implCwd).pipe(Effect.orElseSucceed(() => false)));
+      const recordedWorktreeBranch =
+        implThread.worktreePath !== null ? implThread.branch?.trim() || null : null;
+      let canInspectGit = false;
+      if (implCwd !== null && !multiRepo && checkpoints !== null && git !== null) {
+        const isGitResult = yield* Effect.result(checkpoints.isGitRepository(implCwd));
+        if (Result.isFailure(isGitResult)) {
+          if (recordedWorktreeBranch !== null) {
+            return yield* new DiscussionImplementationError({
+              reason: `Could not verify Git repository state for implementation worktree on branch '${recordedWorktreeBranch}'. Retry when Git is available.`,
+              retryable: true,
+              cause: isGitResult.failure,
+            });
+          }
+          canInspectGit = false;
+        } else {
+          canInspectGit = isGitResult.success;
+        }
+      }
 
-      if (canInspectGit) {
-        if (branch === null) {
-          const headRef = yield* git
-            .execute({
-              operation: "DiscussionImplementation.readBranch",
-              cwd: implCwd,
-              args: ["symbolic-ref", "--quiet", "HEAD"],
-              allowNonZeroExit: true,
-              timeoutMs: GIT_REVIEW_TIMEOUT_MS,
-            })
-            .pipe(Effect.orElseSucceed(() => null));
-          if (headRef !== null && headRef.exitCode === 0) {
-            branch = branchNameFromHeadRef(headRef.stdout);
+      if (canInspectGit && implCwd !== null && checkpoints !== null && git !== null) {
+        const [liveBranchBefore, headBeforeOid] = yield* Effect.all(
+          [readCheckedOutBranchStrict(git, implCwd), resolveCommitOid(git, implCwd, "HEAD")],
+          { concurrency: 2 },
+        );
+        if (liveBranchBefore.kind === "error") {
+          return yield* new DiscussionImplementationError({
+            reason:
+              "Could not verify the checked-out branch of the implementation workspace before preparing the review snapshot.",
+            retryable: true,
+          });
+        }
+        if (
+          recordedWorktreeBranch !== null &&
+          (liveBranchBefore.kind !== "branch" || liveBranchBefore.branch !== recordedWorktreeBranch)
+        ) {
+          return yield* new DiscussionImplementationError({
+            reason: `This implementation worktree is no longer on branch '${recordedWorktreeBranch}'. Switch back to it before running a review.`,
+          });
+        }
+
+        let capturedOnCleanPath = false;
+        if (checkpoints.resolveCleanHeadWithBranch !== undefined) {
+          const cleanWithBranchResult = yield* Effect.result(
+            checkpoints.resolveCleanHeadWithBranch(implCwd),
+          );
+          if (Result.isSuccess(cleanWithBranchResult) && cleanWithBranchResult.success !== null) {
+            const clean = cleanWithBranchResult.success;
+            if (recordedWorktreeBranch !== null && clean.branch !== recordedWorktreeBranch) {
+              return yield* new DiscussionImplementationError({
+                reason: `This implementation worktree changed branches while preparing the review snapshot (expected '${recordedWorktreeBranch}'). Retry once the checkout is stable.`,
+              });
+            }
+            if (recordedWorktreeBranch === null) {
+              const beforeName =
+                liveBranchBefore.kind === "branch" ? liveBranchBefore.branch : null;
+              if (clean.branch !== beforeName) {
+                return yield* new DiscussionImplementationError({
+                  reason:
+                    "The implementation workspace changed branches while preparing the review snapshot. Retry once the checkout is stable.",
+                });
+              }
+            }
+            targetOid = clean.oid;
+            dirty = false;
+            snapshotRef = null;
+            capturedOnCleanPath = true;
+          }
+        } else {
+          const cleanHeadResult = yield* Effect.result(checkpoints.resolveCleanHead(implCwd));
+          if (Result.isSuccess(cleanHeadResult) && cleanHeadResult.success !== null) {
+            if (recordedWorktreeBranch !== null) {
+              const recordedRefOid = yield* resolveCommitOid(
+                git,
+                implCwd,
+                `refs/heads/${recordedWorktreeBranch}`,
+              );
+              if (
+                recordedRefOid === null ||
+                cleanHeadResult.success.toLowerCase() !== recordedRefOid.toLowerCase()
+              ) {
+                return yield* new DiscussionImplementationError({
+                  reason: `This implementation worktree changed branches while preparing the review snapshot (expected '${recordedWorktreeBranch}'). Retry once the checkout is stable.`,
+                });
+              }
+            }
+            targetOid = cleanHeadResult.success;
+            dirty = false;
+            snapshotRef = null;
+            capturedOnCleanPath = true;
           }
         }
 
-        const cleanHeadResult = yield* Effect.result(checkpoints.resolveCleanHead(implCwd));
-        if (Result.isSuccess(cleanHeadResult) && cleanHeadResult.success !== null) {
-          targetOid = cleanHeadResult.success;
-          dirty = false;
-          snapshotRef = null;
-        } else {
+        if (!capturedOnCleanPath) {
           dirty = true;
           const ref = discussionReviewRef(input.runId, input.turn);
-          const captured = yield* checkpoints
-            .captureCheckpoint({ cwd: implCwd, checkpointRef: ref })
-            .pipe(
-              Effect.timeout("30 seconds"),
-              Effect.andThen(resolveCommitOid(git, implCwd, ref)),
-              Effect.catch((cause) =>
-                Effect.logWarning("Discussion review checkpoint capture degraded to non-git", {
-                  runId: input.runId,
-                  turn: input.turn,
-                  cwd: implCwd,
-                  cause,
-                }).pipe(Effect.as(null)),
+          const captureResult = yield* Effect.result(
+            checkpoints
+              .captureCheckpoint({
+                cwd: implCwd,
+                checkpointRef: ref,
+                ...(recordedWorktreeBranch === null
+                  ? {}
+                  : { expectedBranch: recordedWorktreeBranch }),
+              })
+              .pipe(
+                Effect.timeout("30 seconds"),
+                Effect.andThen(resolveCommitOid(git, implCwd, ref)),
               ),
-            );
+          );
+          if (Result.isFailure(captureResult)) {
+            if (recordedWorktreeBranch !== null) {
+              yield* checkpoints
+                .deleteCheckpointRefs({ cwd: implCwd, checkpointRefs: [ref] })
+                .pipe(Effect.ignore);
+              return yield* new DiscussionImplementationError({
+                reason: `Could not verify and capture the review snapshot for implementation worktree on branch '${recordedWorktreeBranch}'. Retry once the checkout is stable.`,
+                retryable: true,
+                cause: captureResult.failure,
+              });
+            }
+            yield* Effect.logWarning("Discussion review checkpoint capture degraded to non-git", {
+              runId: input.runId,
+              turn: input.turn,
+              cwd: implCwd,
+              cause: captureResult.failure,
+            });
+          }
+          const captured = Result.isSuccess(captureResult) ? captureResult.success : null;
+          if (captured === null && recordedWorktreeBranch !== null) {
+            yield* checkpoints
+              .deleteCheckpointRefs({ cwd: implCwd, checkpointRefs: [ref] })
+              .pipe(Effect.ignore);
+            return yield* new DiscussionImplementationError({
+              reason: `Could not resolve the captured review snapshot commit for implementation worktree on branch '${recordedWorktreeBranch}'. Retry once the checkout is stable.`,
+              retryable: true,
+            });
+          }
           if (captured !== null) {
+            // Verify captured checkpoint parent commit against live branch ref and before/after
+            // HEAD so ABA switches (`feature@A -> release@B -> feature@A`) cannot sneak in.
+            const [capturedParentOid, liveBranchAfterDirty, headAfterDirty] = yield* Effect.all(
+              [
+                resolveCommitOid(git, implCwd, `${ref}^1`),
+                readCheckedOutBranchStrict(git, implCwd),
+                resolveCommitOid(git, implCwd, "HEAD"),
+              ],
+              { concurrency: 3 },
+            );
+            if (liveBranchAfterDirty.kind === "error") {
+              yield* checkpoints
+                .deleteCheckpointRefs({ cwd: implCwd, checkpointRefs: [ref] })
+                .pipe(Effect.ignore);
+              return yield* new DiscussionImplementationError({
+                reason:
+                  "Could not verify the checked-out branch of the implementation workspace after capturing the review snapshot.",
+                retryable: true,
+              });
+            }
+            if (recordedWorktreeBranch !== null) {
+              const recordedRefOid = yield* resolveCommitOid(
+                git,
+                implCwd,
+                `refs/heads/${recordedWorktreeBranch}`,
+              );
+              const parentMatches =
+                recordedRefOid === null
+                  ? capturedParentOid === null && headBeforeOid === null && headAfterDirty === null
+                  : capturedParentOid !== null &&
+                    headBeforeOid !== null &&
+                    headAfterDirty !== null &&
+                    capturedParentOid.toLowerCase() === recordedRefOid.toLowerCase() &&
+                    capturedParentOid.toLowerCase() === headBeforeOid.toLowerCase() &&
+                    capturedParentOid.toLowerCase() === headAfterDirty.toLowerCase();
+              if (
+                liveBranchAfterDirty.kind !== "branch" ||
+                liveBranchAfterDirty.branch !== recordedWorktreeBranch ||
+                !parentMatches
+              ) {
+                yield* checkpoints
+                  .deleteCheckpointRefs({ cwd: implCwd, checkpointRefs: [ref] })
+                  .pipe(Effect.ignore);
+                return yield* new DiscussionImplementationError({
+                  reason: `This implementation worktree changed branches while capturing the review snapshot (expected '${recordedWorktreeBranch}'). Retry once the checkout is stable.`,
+                });
+              }
+            } else {
+              const beforeName =
+                liveBranchBefore.kind === "branch" ? liveBranchBefore.branch : null;
+              const afterName =
+                liveBranchAfterDirty.kind === "branch" ? liveBranchAfterDirty.branch : null;
+              const headMatches =
+                headBeforeOid === null ||
+                headAfterDirty === null ||
+                capturedParentOid === null ||
+                (capturedParentOid.toLowerCase() === headBeforeOid.toLowerCase() &&
+                  capturedParentOid.toLowerCase() === headAfterDirty.toLowerCase());
+              if (beforeName !== afterName || !headMatches) {
+                yield* checkpoints
+                  .deleteCheckpointRefs({ cwd: implCwd, checkpointRefs: [ref] })
+                  .pipe(Effect.ignore);
+                return yield* new DiscussionImplementationError({
+                  reason:
+                    "The implementation workspace changed branches while capturing the review snapshot. Retry once the checkout is stable.",
+                });
+              }
+            }
             targetOid = captured;
             snapshotRef = ref;
           }
+        }
+
+        const liveBranchAfter = yield* readCheckedOutBranchStrict(git, implCwd);
+        if (liveBranchAfter.kind === "error") {
+          return yield* new DiscussionImplementationError({
+            reason:
+              "Could not verify the checked-out branch of the implementation workspace after preparing the review snapshot.",
+            retryable: true,
+          });
+        }
+        if (recordedWorktreeBranch !== null) {
+          if (
+            liveBranchAfter.kind !== "branch" ||
+            liveBranchAfter.branch !== recordedWorktreeBranch
+          ) {
+            return yield* new DiscussionImplementationError({
+              reason: `This implementation worktree changed branches while preparing the review snapshot (expected '${recordedWorktreeBranch}'). Retry once the checkout is stable.`,
+            });
+          }
+          branch = recordedWorktreeBranch;
+        } else {
+          const beforeName = liveBranchBefore.kind === "branch" ? liveBranchBefore.branch : null;
+          const afterName = liveBranchAfter.kind === "branch" ? liveBranchAfter.branch : null;
+          if (beforeName !== afterName) {
+            return yield* new DiscussionImplementationError({
+              reason:
+                "The implementation workspace changed branches while preparing the review snapshot. Retry once the checkout is stable.",
+            });
+          }
+          branch = afterName;
+        }
+      }
+
+      // Live review post-capture guard: if a bound worktree was detached concurrently during
+      // snapshot preparation, refuse instead of emitting a stale worktree review.
+      if (implThread.worktreePath !== null) {
+        const postCaptureShell = yield* threads.getThreadShell(implThread.id).pipe(
+          Effect.provideService(SqlClient.SafeIntegers, false),
+          Effect.mapError(
+            (cause) =>
+              new DiscussionImplementationError({
+                reason: `Could not re-verify implementation thread ${implThread.id} after review capture.`,
+                retryable: true,
+                cause,
+              }),
+          ),
+        );
+        if (
+          postCaptureShell === null ||
+          postCaptureShell.deletedAt !== null ||
+          postCaptureShell.worktreePath !== implThread.worktreePath
+        ) {
+          return yield* new DiscussionImplementationError({
+            reason:
+              "This implementation thread's worktree was detached while preparing the review snapshot.",
+          });
         }
       }
     }
@@ -1627,6 +2402,7 @@ function resolveDiscussionPublicTrunk(input: {
 
   const sources = new Map<string, PublicDiscussionQuote>();
   const publicTurns: Array<PublicDiscussionTurn> = [];
+  const safeLabelsByTurn = collectSafeReferenceLabelsByTurn(decodedSteps);
 
   const sortedTurns = [...messagesByTurn.entries()].toSorted(([a], [b]) => a - b);
   for (const [turn, message] of sortedTurns) {
@@ -1634,6 +2410,10 @@ function resolveDiscussionPublicTrunk(input: {
       message.members ?? input.discussion.participants;
     const isPublic =
       message.visibility === "public" && discussionScope(message, turnMembers.length) === "public";
+    const safeQuestion = sanitizeConversationReferenceText(message.question, {
+      materials: message.materials,
+      safeLabels: safeLabelsByTurn.get(turn),
+    });
     const selections = [...new Set([...message.quotes, ...(message.shares ?? [])])].filter((id) =>
       sources.has(id),
     );
@@ -1643,7 +2423,7 @@ function resolveDiscussionPublicTrunk(input: {
     sources.set(discussionMessageStep(turn), {
       step: discussionMessageStep(turn),
       author: turnAuthor,
-      text: message.question,
+      text: safeQuestion,
     });
 
     const turnStepReplies = (repliesByTurn.get(turn) ?? []).toSorted(
@@ -1739,7 +2519,7 @@ function resolveDiscussionPublicTrunk(input: {
     publicTurns.push({
       turn,
       author: turnAuthor,
-      question: message.question,
+      question: safeQuestion,
       quotes,
       replies: publicReplies,
       ...(summary === undefined ? {} : { summary }),
@@ -2029,8 +2809,13 @@ export function resolveDiscussionPublicTitle(input: {
       earliestPublicTurn = { turn, question: message.question };
     }
   }
+  const safeLabelsByTurn = collectSafeReferenceLabelsByTurn(input.steps);
   return earliestPublicTurn !== null
-    ? discussionTitle(earliestPublicTurn.question) || fallback
+    ? discussionTitle(
+        earliestPublicTurn.question,
+        48,
+        safeLabelsByTurn.get(earliestPublicTurn.turn),
+      ) || fallback
     : fallback;
 }
 
@@ -2073,6 +2858,7 @@ function discussionImplementationLegacyFingerprint(
     member: input.member ?? null,
     workspace: input.workspace,
     baseRef: input.baseRef ?? null,
+    ...(input.expectedStartOid === undefined ? {} : { expectedStartOid: input.expectedStartOid }),
     modelSelection: {
       instanceId: input.modelSelection.instanceId,
       model: input.modelSelection.model,
@@ -2096,6 +2882,7 @@ export function discussionImplementationRequestFingerprint(
     label: input.label ?? null,
     workspace: input.workspace,
     baseRef: input.baseRef ?? null,
+    ...(input.expectedStartOid === undefined ? {} : { expectedStartOid: input.expectedStartOid }),
     modelSelection: {
       instanceId: input.modelSelection.instanceId,
       model: input.modelSelection.model,
@@ -2765,6 +3552,11 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
     readonly autopilot?: StageReviewPromptAutopilotOptions | undefined;
     readonly trailingReference?: string | undefined;
     readonly autoContinueGuard?: LaunchDiscussionImplementationAutoContinueGuard | undefined;
+    readonly continueWasLinked?: boolean | undefined;
+    readonly readFreshImplSteps?: () => Effect.Effect<
+      ReadonlyArray<{ readonly name: string; readonly status: string; readonly result: unknown }>,
+      DiscussionImplementationError
+    >;
     readonly idempotencyStore?: DiscussionImplementationIdempotencyStore;
     readonly linkImplementation: (
       link: DiscussionImplementationLink,
@@ -2790,7 +3582,8 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
     const digest = yield* Digest.Digest;
 
     const { input, discussion, steps } = params;
-    const projectId = yield* resolveDiscussionProjectId(discussion.project);
+    const resolvedProject = yield* resolveDiscussionProjectWorkspace(discussion.project);
+    const projectId = resolvedProject.projectId;
 
     const decodedSteps = steps.map((step) => ({
       name: step.name,
@@ -2839,9 +3632,64 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
       }
     }
 
+    // Check for an existing derived thread before live start-branch OID drift validation so
+    // idempotent retries succeed even after the start branch advances.
+    const existingShell =
+      input.continueThreadId !== undefined
+        ? null
+        : yield* threads.getThreadShell(implThreadId).pipe(
+            Effect.provideService(SqlClient.SafeIntegers, false),
+            Effect.mapError(
+              (cause) =>
+                new DiscussionImplementationError({
+                  reason: `Could not inspect existing implementation thread ${implThreadId}.`,
+                  cause,
+                }),
+            ),
+          );
+
+    let resolvedWorktreeBaseRef: string;
+    if (
+      input.workspace === "worktree" &&
+      input.continueThreadId === undefined &&
+      existingShell === null
+    ) {
+      const startPoint = yield* resolveDiscussionImplementationStartPoint({
+        workspaceRoot: resolvedProject.workspaceRoot,
+        discussionBaseRef: discussion.baseRef,
+        ...(input.baseRef === undefined ? {} : { baseRef: input.baseRef }),
+      });
+      if (
+        input.baseRef !== undefined &&
+        (startPoint.source === "unavailable" || startPoint.commitOid === null)
+      ) {
+        // Allow non-git test environments without GitVcsDriver to keep explicit baseRef passthrough.
+        const hasGit = Option.isSome(yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver));
+        if (hasGit) {
+          return yield* new DiscussionImplementationError({
+            reason: "Selected start branch or commit could not be resolved in Git.",
+          });
+        }
+        resolvedWorktreeBaseRef = input.baseRef;
+      } else {
+        if (input.expectedStartOid !== undefined) {
+          if (
+            startPoint.commitOid === null ||
+            startPoint.commitOid.toLowerCase() !== input.expectedStartOid.trim().toLowerCase()
+          ) {
+            return yield* new DiscussionImplementationError({
+              reason: "Selected start branch moved since preview. Refresh and confirm again.",
+            });
+          }
+        }
+        resolvedWorktreeBaseRef = startPoint.commitOid ?? input.baseRef ?? discussion.baseRef;
+      }
+    } else {
+      resolvedWorktreeBaseRef = input.expectedStartOid ?? input.baseRef ?? discussion.baseRef;
+    }
     const workspaceStrategy: ThreadLaunch.ThreadLaunchWorkspaceStrategy =
       input.workspace === "worktree"
-        ? { type: "worktree", baseRef: input.baseRef ?? discussion.baseRef }
+        ? { type: "worktree", baseRef: resolvedWorktreeBaseRef }
         : { type: "root" };
     const strictWorktree = workspaceStrategy.type === "worktree";
     const basePromptText = normalizeImplementationPromptText(input.text, input.useSwarm);
@@ -2907,11 +3755,13 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
         readonly inheritedFrom?: DiscussionImplementationLink["inheritedFrom"];
         readonly member?: number | undefined;
         readonly label?: string | undefined;
+        readonly workspace?: "worktree" | "root" | undefined;
       },
     ) {
       const linkedAt = DateTime.formatIso(yield* DateTime.now);
       const effectiveMember = input.member ?? preserved?.member;
       const effectiveLabel = input.label ?? preserved?.label;
+      const effectiveWorkspace = preserved?.workspace ?? input.workspace;
       const inheritedFrom =
         preserved?.inheritedFrom ??
         (effectiveMember !== undefined && inheritanceMode !== "fresh"
@@ -2922,6 +3772,7 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
         turn: input.turn,
         ...(effectiveLabel === undefined ? {} : { label: effectiveLabel }),
         ...(effectiveMember === undefined ? {} : { member: effectiveMember }),
+        workspace: effectiveWorkspace,
         ...(inheritedFrom === undefined ? {} : { inheritedFrom }),
         linkedAt,
       };
@@ -2954,6 +3805,65 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
         return yield* new DiscussionImplementationError({
           reason: "Archived implementation thread cannot be continued.",
         });
+      }
+      const wasLinkedBeforeContinue =
+        existingLink !== undefined || params.continueWasLinked === true;
+      const staleHadWorktree = inspectRawImplStepsForThread(
+        decodedSteps,
+        continueThreadId,
+      ).hadHistoricalWorktree;
+      if (wasLinkedBeforeContinue || validatedTarget.thread.worktreePath === null) {
+        const freshContinue = yield* resolveFreshLinkedWorkspace({
+          threadId: continueThreadId,
+          currentWorkspace: staleHadWorktree ? "worktree" : existingLink?.workspace,
+          runId: input.runId,
+          readFreshImplSteps: params.readFreshImplSteps,
+        });
+        if (freshContinue._tag === "unverified") {
+          return yield* new DiscussionImplementationError({
+            reason:
+              "Could not verify whether this implementation thread is still linked to the discussion.",
+            retryable: true,
+          });
+        }
+        if (freshContinue._tag === "unlinked") {
+          if (
+            wasLinkedBeforeContinue ||
+            freshContinue.hadHistoricalLinkOrUnlink ||
+            freshContinue.hadHistoricalWorktree
+          ) {
+            return yield* new DiscussionImplementationError({
+              reason: "This implementation thread is no longer linked to the discussion.",
+            });
+          }
+        }
+        if (validatedTarget.thread.worktreePath === null) {
+          if (
+            staleHadWorktree ||
+            (freshContinue._tag === "linked" && freshContinue.workspace === "worktree")
+          ) {
+            return yield* new DiscussionImplementationError({
+              reason:
+                "This implementation thread's worktree was removed. Start a new implementation thread instead of continuing in the project root.",
+            });
+          }
+          const targetBranch = validatedTarget.thread.branch?.trim() || null;
+          if (targetBranch !== null && validatedTarget.project?.workspaceRoot) {
+            const gitOption = yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver);
+            if (Option.isSome(gitOption)) {
+              const rootBranch = yield* readCheckedOutBranch(
+                gitOption.value,
+                validatedTarget.project.workspaceRoot,
+              );
+              if (rootBranch !== targetBranch) {
+                return yield* new DiscussionImplementationError({
+                  reason:
+                    "This implementation thread's worktree was removed and its branch is not checked out in the project workspace. Start a new implementation thread instead.",
+                });
+              }
+            }
+          }
+        }
       }
       const autoContinueGuard = params.autoContinueGuard;
       if (autoContinueGuard !== undefined || params.automatedOrigin === true) {
@@ -3069,6 +3979,7 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
           ...(autoContinueGuard === undefined ? { runtimeMode: input.runtimeMode } : {}),
           mode: autoContinueGuard === undefined ? "queue" : "auto",
           ...(stageOutputSchema === undefined ? {} : { outputSchema: stageOutputSchema }),
+          expectedWorktreePath: validatedTarget.thread.worktreePath,
           ...(autoContinueGuard === undefined
             ? {}
             : {
@@ -3143,6 +4054,9 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
         inheritedFrom: preservedInheritedFrom,
         member: preservedMember,
         label: existingLink?.label,
+        workspace:
+          existingLink?.workspace ??
+          (validatedTarget.thread.worktreePath !== null ? "worktree" : "root"),
       });
       return {
         threadId: continueThreadId,
@@ -3151,17 +4065,6 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
         ...(linkError === undefined ? {} : { linkError }),
       };
     }
-
-    const existingShell = yield* threads.getThreadShell(implThreadId).pipe(
-      Effect.provideService(SqlClient.SafeIntegers, false),
-      Effect.mapError(
-        (cause) =>
-          new DiscussionImplementationError({
-            reason: `Could not inspect existing implementation thread ${implThreadId}.`,
-            cause,
-          }),
-      ),
-    );
 
     if (existingShell !== null) {
       if (existingShell.projectId !== projectId) {
@@ -3565,5 +4468,289 @@ export const launchDiscussionImplementation = Effect.fn("DiscussionImplementatio
       ...(fallbackReason === undefined ? {} : { fallbackReason }),
       ...(linkError === undefined ? {} : { linkError }),
     };
+  },
+);
+
+export interface CleanupImplementationWorktreeInput {
+  readonly cwd: string;
+  readonly path: string;
+  readonly force?: boolean | undefined;
+  readonly detachIdleThreadId: ThreadId;
+  readonly projectCommands: TaskFolders.ProjectCommands;
+  readonly isKnownWorkspace: (cwd: string) => Effect.Effect<boolean>;
+}
+
+/**
+ * Atomically verifies and removes a clean linked implementation worktree owned by a single idle
+ * thread, detaching `worktreePath: null` while preserving the thread's branch and full history.
+ */
+export const cleanupImplementationWorktree = Effect.fn("DiscussionImplementation.cleanupWorktree")(
+  function* (input: CleanupImplementationWorktreeInput) {
+    const gitWorkflow = yield* GitWorkflowService.GitWorkflowService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const workflows = yield* Workflows.Workflows;
+    const taskFolders = yield* TaskFolders.TaskFolders;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+
+    const failCleanup = (detail: string, cause?: unknown) =>
+      new GitCommandError({
+        operation: "DiscussionImplementation.cleanupWorktree",
+        command: "git worktree remove",
+        cwd: input.cwd,
+        detail,
+        ...(cause === undefined ? {} : { cause }),
+      });
+
+    if (input.force === true) {
+      return yield* failCleanup(
+        "Force removal is not allowed when detaching an implementation thread worktree.",
+      );
+    }
+
+    const verified = yield* gitWorkflow.verifyCleanLinkedWorktreeForRemoval({
+      cwd: input.cwd,
+      path: input.path,
+      isKnownWorkspace: input.isKnownWorkspace,
+    });
+    if (!verified.ok) {
+      return yield* failCleanup(verified.detail);
+    }
+
+    const canonicalizePath = (targetPath: string) =>
+      fs.realPath(targetPath).pipe(
+        Effect.orElseSucceed(() => path.resolve(targetPath)),
+        Effect.map(normalizeProjectPathForComparison),
+      );
+
+    const thread = yield* threads.getThreadShell(input.detachIdleThreadId).pipe(
+      Effect.provideService(SqlClient.SafeIntegers, false),
+      Effect.mapError((cause) =>
+        failCleanup("Could not inspect the implementation thread.", cause),
+      ),
+    );
+    if (thread === null || thread.deletedAt !== null) {
+      return yield* failCleanup("The selected implementation thread no longer exists.");
+    }
+    if (thread.lineage.relationshipToParent === "subagent") {
+      return yield* failCleanup("Subagent threads cannot detach a worktree.");
+    }
+    if (thread.handoff?.state === "pending") {
+      return yield* failCleanup(
+        "Cancel the pending machine move before removing this implementation worktree.",
+      );
+    }
+    if (thread.worktreePath === null) {
+      return yield* failCleanup(
+        "The selected implementation thread is no longer attached to this worktree.",
+      );
+    }
+
+    const threadCanonical = yield* canonicalizePath(thread.worktreePath);
+    const worktreeCanonical = normalizeProjectPathForComparison(
+      verified.normalizedWorktreeTopLevel,
+    );
+    const worktreeLogicalCanonical = normalizeProjectPathForComparison(verified.worktreeTopLevel);
+    if (threadCanonical !== worktreeCanonical && threadCanonical !== worktreeLogicalCanonical) {
+      return yield* failCleanup(
+        "The selected implementation thread is attached to a different worktree.",
+      );
+    }
+
+    const boundThreadIds = yield* taskFolders.worktreeThreadIds(verified.worktreeTopLevel).pipe(
+      Effect.provideService(SqlClient.SafeIntegers, false),
+      Effect.mapError((cause) =>
+        failCleanup("Could not verify whether other threads use this worktree.", cause),
+      ),
+    );
+    const otherBound = boundThreadIds.filter((threadId) => threadId !== input.detachIdleThreadId);
+    if (otherBound.length > 0) {
+      return yield* failCleanup("The worktree is still used by another thread.");
+    }
+
+    const assertThreadIdleForCleanup = Effect.gen(function* () {
+      const records = yield* threads
+        .getThreadRecords(input.detachIdleThreadId, ["runs", "runtimeRequests"], {
+          turnItemTypes: [],
+        })
+        .pipe(
+          Effect.provideService(SqlClient.SafeIntegers, false),
+          Effect.mapError((cause) =>
+            failCleanup("Could not verify whether the implementation thread is idle.", cause),
+          ),
+        );
+      if (threadHasUnfinishedWork(records)) {
+        return yield* failCleanup(
+          "Cannot remove worktree while the thread is still working. Finish or stop it first.",
+        );
+      }
+      const moveBlocker = yield* threads.getWorkspaceMoveBlocker(records).pipe(
+        Effect.provideService(SqlClient.SafeIntegers, false),
+        Effect.mapError((cause) =>
+          failCleanup("Could not verify whether the implementation thread is idle.", cause),
+        ),
+      );
+      if (moveBlocker !== null) {
+        return yield* failCleanup(
+          moveBlocker === "unfinished-work"
+            ? "Cannot remove worktree while the thread is still working. Finish or stop it first."
+            : "Cannot remove worktree while the thread is finishing background or checkpoint work.",
+        );
+      }
+      const workflowBlocker = yield* workflows.getThreadWorktreeCleanupBlocker(
+        input.detachIdleThreadId,
+      );
+      if (workflowBlocker !== null) {
+        return yield* failCleanup(workflowBlocker);
+      }
+    });
+
+    yield* assertThreadIdleForCleanup;
+
+    // Capture paths already verified against KnownWorkspaces BEFORE detaching the thread so an
+    // external linked worktree (only registered via this thread) still passes post-detach inspect.
+    const preVerifiedWorkspaceRoots = new Set<string>([
+      yield* canonicalizePath(verified.repoTopLevel),
+      yield* canonicalizePath(verified.worktreeTopLevel),
+    ]);
+    if (input.isKnownWorkspace !== undefined) {
+      const taskFolder = yield* taskFolders
+        .find(verified.worktreeTopLevel)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (taskFolder !== null) {
+        const companionCandidates = [
+          taskFolder.projectRoot,
+          taskFolder.projectPath,
+          ...taskFolder.repositories.flatMap((repo) => [repo.repositoryPath, repo.worktreePath]),
+        ];
+        for (const candidate of companionCandidates) {
+          const allowed = yield* input
+            .isKnownWorkspace(candidate)
+            .pipe(Effect.orElseSucceed(() => false));
+          if (allowed) {
+            preVerifiedWorkspaceRoots.add(yield* canonicalizePath(candidate));
+          }
+        }
+      }
+    }
+
+    const isKnownWorkspaceForRemoval =
+      input.isKnownWorkspace === undefined
+        ? undefined
+        : (candidateCwd: string) =>
+            Effect.gen(function* () {
+              const normalized = yield* canonicalizePath(candidateCwd);
+              if (preVerifiedWorkspaceRoots.has(normalized)) return true;
+              return yield* input.isKnownWorkspace!(candidateCwd);
+            });
+
+    // Stamp legacy links (including detached-HEAD branch:null links) with workspace:"worktree"
+    // BEFORE detaching worktreePath:null so neither in-flight deletion nor rejected rollback can
+    // ever fall back to project root for Review or Continue.
+    yield* workflows.markImplementationWorktreeCleanedUp(input.detachIdleThreadId);
+
+    const originalWorktreePath = thread.worktreePath;
+    const detachCommandId = CommandId.make(`worktree-cleanup:detach:${yield* randomUuidV4}`);
+    yield* threads
+      .dispatch({
+        type: "thread.metadata.update",
+        commandId: detachCommandId,
+        threadId: input.detachIdleThreadId,
+        worktreePath: null,
+        expectedWorktreePath: originalWorktreePath,
+        requireIdle: true,
+      })
+      .pipe(
+        Effect.provideService(SqlClient.SafeIntegers, false),
+        Effect.mapError((cause) =>
+          failCleanup(
+            "Could not detach worktree from the implementation thread. Try refreshing and retrying.",
+            cause,
+          ),
+        ),
+      );
+
+    const rollbackWorktreePath = Effect.gen(function* () {
+      const gitDriverOption = yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver);
+      if (Option.isNone(gitDriverOption)) return;
+      const gitFileStat = yield* Effect.result(fs.lstat(path.join(originalWorktreePath, ".git")));
+      if (Result.isFailure(gitFileStat) || gitFileStat.success.type !== "File") return;
+      const [liveOriginalIdentity, liveRepoIdentity] = yield* Effect.all(
+        [
+          resolveCanonicalGitCheckoutIdentity(
+            gitDriverOption.value,
+            fs,
+            path,
+            originalWorktreePath,
+          ),
+          resolveCanonicalGitCheckoutIdentity(
+            gitDriverOption.value,
+            fs,
+            path,
+            verified.repoTopLevel,
+          ),
+        ],
+        { concurrency: 2 },
+      );
+      if (
+        liveOriginalIdentity === null ||
+        liveOriginalIdentity.isPrimaryCheckout ||
+        liveRepoIdentity === null ||
+        normalizeProjectPathForComparison(liveOriginalIdentity.realTopLevel) !==
+          normalizeProjectPathForComparison(verified.worktreeTopLevel) ||
+        liveOriginalIdentity.commonGitDir !== liveRepoIdentity.commonGitDir
+      ) {
+        return;
+      }
+      const rollbackCommandId = CommandId.make(`worktree-cleanup:rollback:${yield* randomUuidV4}`);
+      yield* threads
+        .dispatch({
+          type: "thread.metadata.update",
+          commandId: rollbackCommandId,
+          threadId: input.detachIdleThreadId,
+          worktreePath: originalWorktreePath,
+          expectedWorktreePath: null,
+          requireIdle: true,
+        })
+        .pipe(
+          Effect.provideService(SqlClient.SafeIntegers, false),
+          Effect.ignoreCause({ log: true }),
+        );
+    });
+
+    // Re-check idle, workflow ownership, and every checkout (including multi-repo companions) right
+    // before removal; roll back worktreePath atomically (requireIdle) if removal fails.
+    yield* Effect.gen(function* () {
+      yield* assertThreadIdleForCleanup;
+      yield* taskFolders
+        .removeWorktree({
+          cwd: verified.repoTopLevel,
+          path: verified.worktreeTopLevel,
+          force: false,
+          requireHeadReachableFromBranch: true,
+          projectCommands: input.projectCommands,
+          inspect: (checkout) =>
+            gitWorkflow
+              .verifyCleanLinkedWorktreeForRemoval({
+                cwd: checkout.repositoryPath,
+                path: checkout.worktreePath,
+                ...(isKnownWorkspaceForRemoval === undefined
+                  ? {}
+                  : { isKnownWorkspace: isKnownWorkspaceForRemoval }),
+              })
+              .pipe(
+                Effect.map((verdict) => ({
+                  keep: verdict.ok ? null : verdict.detail,
+                  force: false,
+                  allowUntracked: false,
+                })),
+              ),
+        })
+        .pipe(
+          Effect.mapError((cause) =>
+            cause._tag === "TaskFolderError" ? failCleanup(cause.detail, cause) : cause,
+          ),
+        );
+    }).pipe(Effect.onError(() => rollbackWorktreePath));
   },
 );

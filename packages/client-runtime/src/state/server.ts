@@ -8,6 +8,7 @@ import {
 } from "../errors/translatable.ts";
 import {
   type DesktopUpdateChannel,
+  DISCUSSION_WORKFLOW,
   type EnvironmentId,
   type ProjectId,
   SERVER_SETTINGS_DEFAULTS_DIGEST,
@@ -1390,20 +1391,37 @@ export function createServerEnvironmentAtoms<R, E>(
       ),
     );
   });
+  const cachedWorkflowSnapshots = new Map<EnvironmentId, WorkflowRunsSnapshot>();
   const workflowsLive = createEnvironmentSubscriptionAtomFamily(runtime, {
     label: "environment-data:server:workflows:live",
     // Asks for what changed after the first list; a server older than that sends whole lists.
     subscribe: (input: EnvironmentRpcInput<typeof WS_METHODS.workflowsSubscribe>) =>
-      subscribe(WS_METHODS.workflowsSubscribe, { ...input, changes: true }).pipe(
-        Stream.mapAccum(
-          (): WorkflowRunsSnapshot | undefined => undefined,
-          (snapshot, update) => {
-            const next = applyWorkflowRunsUpdate(snapshot, update);
-            return [next, [next]] as const;
-          },
+      Stream.unwrap(
+        Effect.map(EnvironmentSupervisor.EnvironmentSupervisor, ({ target }) =>
+          subscribe(WS_METHODS.workflowsSubscribe, { ...input, changes: true }).pipe(
+            Stream.mapAccum(
+              (): WorkflowRunsSnapshot | undefined => undefined,
+              (snapshot, update) => {
+                const next = applyWorkflowRunsUpdate(snapshot, update);
+                cachedWorkflowSnapshots.set(target.environmentId, next);
+                return [next, [next]] as const;
+              },
+            ),
+          ),
         ),
       ),
   });
+  const readCachedDiscussionTitle = (ref: {
+    readonly environmentId: EnvironmentId;
+    readonly runId: string;
+  }): string | undefined => {
+    const run = cachedWorkflowSnapshots
+      .get(ref.environmentId)
+      ?.runs.find(
+        (candidate) => candidate.runId === ref.runId && candidate.workflow === DISCUSSION_WORKFLOW,
+      );
+    return run?.title?.trim() || undefined;
+  };
   const liveWorkflowSnapshot = (environmentId: EnvironmentId) => {
     const live = workflowsLive({ environmentId, input: {} });
     return (get: Atom.AtomContext) => Option.getOrUndefined(AsyncResult.value(get(live)));
@@ -1706,6 +1724,7 @@ export function createServerEnvironmentAtoms<R, E>(
     }),
     workflowsLive,
     workflowsLiveAcross,
+    readCachedDiscussionTitle,
     workflowRun: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:server:workflows:run",
       tag: WS_METHODS.workflowsGet,
@@ -1713,6 +1732,20 @@ export function createServerEnvironmentAtoms<R, E>(
         const snapshot = liveWorkflowSnapshot(environmentId);
         return Atom.make((get) => workflowRunRefreshKey(snapshot(get), input.runId));
       },
+    }),
+    discussionAutopilotResumePreflight: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:workflows:autopilot-resume-preflight",
+      tag: WS_METHODS.workflowsPreflightDiscussionAutopilotResume,
+      refreshTrigger: ({ environmentId, input }) => {
+        const snapshot = liveWorkflowSnapshot(environmentId);
+        return Atom.make((get) => workflowRunRefreshKey(snapshot(get), input.runId));
+      },
+    }),
+    discussionImplementationStartPoint: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:workflows:implementation-start-point",
+      tag: WS_METHODS.workflowsPreviewDiscussionImplementationStart,
+      staleTimeMs: 5_000,
+      idleTtlMs: 30_000,
     }),
     workflowRunsAbout,
     workflowRunsAboutEverywhere,
@@ -2134,6 +2167,14 @@ export function createServerEnvironmentAtoms<R, E>(
       concurrency: {
         mode: "singleFlight",
         key: ({ environmentId, input }) => JSON.stringify([environmentId, input.idempotencyKey]),
+      },
+    }),
+    preflightDiscussionAutopilotResume: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:workflows:preflight-discussion-autopilot-resume",
+      tag: WS_METHODS.workflowsPreflightDiscussionAutopilotResume,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input.runId]),
       },
     }),
     updateDiscussion: createEnvironmentRpcCommand(runtime, {
