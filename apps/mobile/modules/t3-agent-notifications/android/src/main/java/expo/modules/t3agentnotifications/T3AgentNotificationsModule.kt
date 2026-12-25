@@ -26,6 +26,29 @@ class T3AgentNotificationsModule : Module() {
       appContext.reactContext?.let { AgentNotifications.clear(it) }
     }
 
+    Function("deliverLocalActivity") {
+        scheme: String,
+        alertsEnabled: Boolean,
+        ongoingEnabled: Boolean,
+        updateActivity: Boolean,
+        data: Map<String, String>
+      ->
+      appContext.reactContext?.let {
+        AgentNotifications.deliverLocal(
+          it,
+          scheme,
+          alertsEnabled,
+          ongoingEnabled,
+          updateActivity,
+          data
+        )
+      }
+    }
+
+    Function("clearLocal") {
+      appContext.reactContext?.let { AgentNotifications.clearLocal(it) }
+    }
+
     Function("showShowcaseActivity") { scheme: String, data: Map<String, String> ->
       appContext.reactContext?.let { AgentNotifications.showcase(it, scheme, data) }
     }
@@ -47,7 +70,16 @@ class T3AgentNotificationsModule : Module() {
           )
           true
         } catch (_: ActivityNotFoundException) {
-          false
+          try {
+            context.startActivity(
+              Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            true
+          } catch (_: ActivityNotFoundException) {
+            false
+          }
         }
       }
     }

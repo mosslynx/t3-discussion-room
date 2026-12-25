@@ -41,6 +41,7 @@ import {
   installAgentNotificationNavigation,
   setAgentNotificationPathname,
 } from "./features/agent-awareness/notificationNavigation";
+import { LocalAgentNotificationsCoordinator } from "./features/agent-awareness/LocalAgentNotificationsCoordinator";
 import {
   installAppShortcuts,
   republishAppShortcuts,
@@ -161,6 +162,7 @@ const appLinking = {
     "t3code://",
     "t3code-dev://",
     "t3code-preview://",
+    "t3code-discussion://",
     DEFAULT_HOSTED_APP_URL,
   ],
   config: { initialRouteName: "Home" },
@@ -392,6 +394,7 @@ function AppContent() {
       {hasCloudPublicConfig() ? <ConnectLaunch /> : <SplashScreenCoordinator />}
       <QuickActionsLanguage />
       <SubscriptionUsageCoordinator />
+      <LocalAgentNotificationsCoordinator />
       <ConnectDeviceApprovalCoordinator />
       <GestureHandlerRootView
         className="flex-1"

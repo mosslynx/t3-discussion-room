@@ -34,18 +34,26 @@ function identifierFromNotificationResponse(response: unknown): string | null {
   return typeof identifier === "string" ? identifier : null;
 }
 
+function encodeScopedDeepLink(
+  kind: "threads" | "discussions",
+  environmentId: string,
+  targetId: string,
+): string | null {
+  if (environmentId.length === 0 || targetId.length === 0) {
+    return null;
+  }
+  try {
+    return `/${kind}/${encodeURIComponent(environmentId)}/${encodeURIComponent(targetId)}`;
+  } catch {
+    return null;
+  }
+}
+
 function encodeThreadDeepLink(input: {
   readonly environmentId: string;
   readonly threadId: string;
 }): string | null {
-  if (input.environmentId.length === 0 || input.threadId.length === 0) {
-    return null;
-  }
-  try {
-    return `/threads/${encodeURIComponent(input.environmentId)}/${encodeURIComponent(input.threadId)}`;
-  } catch {
-    return null;
-  }
+  return encodeScopedDeepLink("threads", input.environmentId, input.threadId);
 }
 
 function normalizeThreadDeepLink(value: string): string | null {
@@ -59,26 +67,31 @@ function normalizeThreadDeepLink(value: string): string | null {
   }
 
   const parts = value.split("/");
-  if (parts.length !== 4 || parts[0] !== "" || parts[1] !== "threads") {
+  if (
+    parts.length !== 4 ||
+    parts[0] !== "" ||
+    (parts[1] !== "threads" && parts[1] !== "discussions")
+  ) {
     return null;
   }
 
   try {
-    return encodeThreadDeepLink({
-      environmentId: decodeURIComponent(parts[2] ?? ""),
-      threadId: decodeURIComponent(parts[3] ?? ""),
-    });
+    return encodeScopedDeepLink(
+      parts[1],
+      decodeURIComponent(parts[2] ?? ""),
+      decodeURIComponent(parts[3] ?? ""),
+    );
   } catch {
     return null;
   }
 }
 
 export function threadDeepLinkOnScreen(pathname: string): string | null {
-  const match = /^\/threads\/([^/]+)\/([^/]+)(?:\/|$)/.exec(pathname);
-  if (!match?.[1] || !match[2]) {
+  const match = /^\/(threads|discussions)\/([^/]+)\/([^/]+)(?:\/|$)/.exec(pathname);
+  if (!match?.[1] || !match[2] || !match[3]) {
     return null;
   }
-  return `/threads/${match[1]}/${match[2]}`;
+  return `/${match[1]}/${match[2]}/${match[3]}`;
 }
 
 export function extractAgentNotificationDeepLink(response: unknown): string | null {

@@ -20,6 +20,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
@@ -47,6 +48,8 @@ abstract class AgentNotificationsFixture {
       }
     )
     AgentNotifications.clear(context)
+    AgentNotifications.clearLocal(context)
+    AgentActivityKeepAliveService.resetForTest()
     AgentNotifications.configure(context, "device", "user", "t3code-dev", true)
     AgentNotifications.setThreadOnScreen("/threads/environment/thread")
   }
@@ -671,6 +674,8 @@ class AgentNotificationChannelsTest {
     val manager = context.getSystemService(NotificationManager::class.java)
     shadowOf(manager).setNotificationsEnabled(true)
     AgentNotifications.clear(context)
+    AgentNotifications.clearLocal(context)
+    AgentActivityKeepAliveService.resetForTest()
     AgentNotifications.configure(context, "device", "user", "t3code-dev", true)
     val running = mapOf(
       "device_id" to "device",
@@ -837,5 +842,242 @@ class AgentNotificationsCompletionTest : AgentNotificationsFixture() {
     shadowOf(manager).setNotificationsEnabled(false)
     AgentNotifications.receive(context, update("revoked-permission", true))
     assertEquals(1, manager.activeNotifications.size)
+  }
+
+  @Test
+  fun localDeliveryPostsPromotedCardDeepLinksDiscussionsAndIsolatesFromCloud() {
+    AgentNotifications.clearLocal(context)
+    val now = System.currentTimeMillis()
+    // Seed a cloud alert and cloud activity card first to prove full namespace isolation.
+    AgentNotifications.receive(context, update("cloud-1", true))
+    assertEquals(1, manager.activeNotifications.count { it.tag == "t3-agent-activity" })
+    assertEquals(1, manager.activeNotifications.count { it.tag?.startsWith("t3-agent-alert") == true })
+
+    val payload = mapOf(
+      "t3_kind" to "agent_activity",
+      "updated_at" to now.toString(),
+      "active" to "true",
+      "activity_phase" to "running",
+      "activity_path" to "/discussions/env-1/disc-99",
+      "activity_active_count" to "1",
+      "activity_attention_count" to "0",
+      "activity_line_0" to "Working\tWave 3B 验收讨论\tDiscussion",
+      "activity_expires_at" to (now + 600000).toString(),
+      "alert_id" to "local-1",
+      "alert_group" to "discussion:env-1/disc-99",
+      "alert_path" to "/discussions/env-1/disc-99",
+      "alert_title" to "Wave 3B 验收讨论",
+      "alert_body" to "Approval needed · Discussion",
+    )
+
+    AgentNotifications.deliverLocal(
+      context,
+      "t3code-discussion",
+      alertsEnabled = true,
+      ongoingEnabled = true,
+      updateActivity = true,
+      data = payload
+    )
+
+    val card = manager.activeNotifications.firstOrNull {
+      it.tag == null && it.id == AgentNotifications.LOCAL_ACTIVITY_ID
+    }
+    assertTrue(card != null)
+    assertTrue(card!!.notification.flags and Notification.FLAG_ONGOING_EVENT != 0)
+    assertTrue(NotificationCompat.isRequestPromotedOngoing(card.notification))
+    val intent = shadowOf(card.notification.contentIntent).savedIntent
+    assertEquals("t3code-discussion://discussions/env-1/disc-99", intent.dataString)
+    assertEquals(
+      1,
+      manager.activeNotifications.count { it.tag?.startsWith("t3-local-agent-alert") == true }
+    )
+
+    // Extra same-tick alert with updateActivity = false posts alert without touching the card.
+    AgentNotifications.deliverLocal(
+      context,
+      "t3code-discussion",
+      alertsEnabled = true,
+      ongoingEnabled = true,
+      updateActivity = false,
+      data = mapOf(
+        "t3_kind" to "agent_activity",
+        "updated_at" to now.toString(),
+        "alert_id" to "local-2",
+        "alert_group" to "thread:env-1/t2",
+        "alert_path" to "/threads/env-1/t2",
+        "alert_title" to "Second thread",
+        "alert_body" to "Failed · game",
+      )
+    )
+    assertEquals(
+      2,
+      manager.activeNotifications.count { it.tag?.startsWith("t3-local-agent-alert") == true }
+    )
+    assertEquals(
+      1,
+      manager.activeNotifications.count {
+        it.tag == null && it.id == AgentNotifications.LOCAL_ACTIVITY_ID
+      }
+    )
+
+    // Expiry alarm is scheduled on every Android version (including API 26–36), isolated from
+    // the legacy API 24–25 cloud expiry alarm, and cleared on expiry.
+    val alarms = shadowOf(context.getSystemService(AlarmManager::class.java))
+    val localAlarms = {
+      alarms.scheduledAlarms.filter { alarm ->
+        val pending = shadowOf(alarm.operation)
+        pending.requestCode == AgentNotifications.LOCAL_ACTIVITY_ID &&
+          pending.savedIntent.getBooleanExtra(AgentNotifications.EXTRA_LOCAL, false)
+      }
+    }
+    val cloudAlarms = {
+      alarms.scheduledAlarms.filter { alarm ->
+        val pending = shadowOf(alarm.operation)
+        pending.requestCode != AgentNotifications.LOCAL_ACTIVITY_ID &&
+          !pending.savedIntent.getBooleanExtra(AgentNotifications.EXTRA_LOCAL, false)
+      }
+    }
+    val expectedCloudAlarmCount = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) 1 else 0
+    assertEquals(1, localAlarms().size)
+    assertEquals(expectedCloudAlarmCount, cloudAlarms().size)
+    AgentNotifications.expireLocal(context, now + 600001)
+    assertTrue(
+      manager.activeNotifications.none {
+        it.tag == null && it.id == AgentNotifications.LOCAL_ACTIVITY_ID
+      }
+    )
+    assertTrue(localAlarms().isEmpty())
+    assertEquals(expectedCloudAlarmCount, cloudAlarms().size)
+
+    // Clearing local notifications must leave cloud cards and cloud alerts untouched.
+    AgentNotifications.clearLocal(context)
+    assertTrue(
+      manager.activeNotifications.none { it.tag?.startsWith("t3-local-agent-alert") == true }
+    )
+    assertEquals(1, manager.activeNotifications.count { it.tag == "t3-agent-activity" })
+    assertEquals(1, manager.activeNotifications.count { it.tag?.startsWith("t3-agent-alert") == true })
+    assertEquals(expectedCloudAlarmCount, cloudAlarms().size)
+
+    // Re-post local card and verify clearing cloud notifications leaves local notifications intact.
+    AgentNotifications.deliverLocal(
+      context,
+      "t3code-discussion",
+      alertsEnabled = true,
+      ongoingEnabled = true,
+      updateActivity = true,
+      data = payload + ("alert_id" to "local-3")
+    )
+    assertEquals(1, localAlarms().size)
+    AgentNotifications.clear(context)
+    assertTrue(manager.activeNotifications.none { it.tag == "t3-agent-activity" })
+    assertTrue(manager.activeNotifications.none { it.tag?.startsWith("t3-agent-alert") == true })
+    assertTrue(cloudAlarms().isEmpty())
+    assertEquals(1, localAlarms().size)
+    assertEquals(
+      1,
+      manager.activeNotifications.count {
+        it.tag == null && it.id == AgentNotifications.LOCAL_ACTIVITY_ID
+      }
+    )
+    assertEquals(
+      1,
+      manager.activeNotifications.count { it.tag?.startsWith("t3-local-agent-alert") == true }
+    )
+    AgentNotifications.clearLocal(context)
+    assertTrue(alarms.scheduledAlarms.isEmpty())
+  }
+
+  @Test
+  fun localTerminalCardStaysNonPromotedAndNonOngoingOnEverySdk() {
+    AgentNotifications.clearLocal(context)
+    lifecycle.currentState = Lifecycle.State.RESUMED
+    val now = System.currentTimeMillis()
+    val finished = mapOf(
+      "t3_kind" to "agent_activity",
+      "updated_at" to now.toString(),
+      "active" to "false",
+      "activity_phase" to "completed",
+      "activity_path" to "/threads/env-1/t1",
+      "activity_active_count" to "0",
+      "activity_attention_count" to "0",
+      "activity_line_0" to "Done\tBuild APK\tgame",
+      "activity_expires_at" to (now + 180000).toString(),
+    )
+    AgentNotifications.deliverLocal(
+      context,
+      "t3code-discussion",
+      alertsEnabled = false,
+      ongoingEnabled = true,
+      updateActivity = true,
+      data = finished
+    )
+    val card = manager.activeNotifications.single {
+      it.tag == null && it.id == AgentNotifications.LOCAL_ACTIVITY_ID
+    }.notification
+    assertFalse(card.flags and Notification.FLAG_ONGOING_EVENT != 0)
+    assertFalse(NotificationCompat.isRequestPromotedOngoing(card))
+    assertEquals(null, card.extras.getString(NotificationCompat.EXTRA_SHORT_CRITICAL_TEXT))
+    AgentNotifications.clearLocal(context)
+  }
+
+  @Test
+  fun keepAliveServiceHandlesStopRacingStartupAndSubsequentRestart() {
+    AgentNotifications.clearLocal(context)
+    AgentActivityKeepAliveService.resetForTest()
+    lifecycle.currentState = Lifecycle.State.RESUMED
+    val now = System.currentTimeMillis()
+    val activePayload = mapOf(
+      "t3_kind" to "agent_activity",
+      "updated_at" to now.toString(),
+      "active" to "true",
+      "activity_phase" to "running",
+      "activity_path" to "/threads/env-1/t1",
+      "activity_active_count" to "1",
+      "activity_attention_count" to "0",
+      "activity_line_0" to "Working\tFirst run\tgame",
+      "activity_expires_at" to (now + 600000).toString(),
+    )
+    AgentNotifications.deliverLocal(
+      context,
+      "t3code-discussion",
+      alertsEnabled = false,
+      ongoingEnabled = true,
+      updateActivity = true,
+      data = activePayload
+    )
+    val startedIntent = shadowOf(context).nextStartedService
+    assertTrue(startedIntent != null)
+
+    // Stop races before onStartCommand runs.
+    AgentNotifications.clearLocal(context)
+    val controller = Robolectric.buildService(AgentActivityKeepAliveService::class.java, startedIntent)
+      .create()
+      .startCommand(0, 1)
+    assertTrue(shadowOf(controller.get()).isStoppedBySelf)
+    assertTrue(
+      manager.activeNotifications.none {
+        it.tag == null && it.id == AgentNotifications.LOCAL_ACTIVITY_ID
+      }
+    )
+
+    // Immediately starting a new active run must launch a fresh service and show the new card.
+    AgentNotifications.deliverLocal(
+      context,
+      "t3code-discussion",
+      alertsEnabled = false,
+      ongoingEnabled = true,
+      updateActivity = true,
+      data = activePayload + mapOf(
+        "updated_at" to (now + 1000).toString(),
+        "activity_line_0" to "Working\tSecond run\tgame"
+      )
+    )
+    val restartIntent = shadowOf(context).nextStartedService
+    assertTrue(restartIntent != null)
+    val card = manager.activeNotifications.single {
+      it.tag == null && it.id == AgentNotifications.LOCAL_ACTIVITY_ID
+    }.notification
+    assertEquals("Second run", card.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+    AgentNotifications.clearLocal(context)
   }
 }

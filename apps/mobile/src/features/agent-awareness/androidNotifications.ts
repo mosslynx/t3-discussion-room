@@ -5,6 +5,14 @@ import { Linking, Platform } from "react-native";
 interface AndroidAgentNotifications {
   configure(deviceId: string, userId: string, scheme: string, ongoingEnabled: boolean): void;
   clear(): void;
+  deliverLocalActivity?(
+    scheme: string,
+    alertsEnabled: boolean,
+    ongoingEnabled: boolean,
+    updateActivity: boolean,
+    data: Record<string, string>,
+  ): void;
+  clearLocal?(): void;
   setThreadOnScreen?(path: string | null): void;
   openLiveUpdateSettings?(): boolean;
   showShowcaseActivity?(scheme: string, data: Record<string, string>): void;
@@ -36,6 +44,33 @@ export function showAndroidShowcaseAgentActivity(data: Record<string, string>): 
   if (!native?.showShowcaseActivity) return false;
   native.showShowcaseActivity(appScheme(), data);
   return true;
+}
+
+export function supportsLocalAndroidAgentNotifications(): boolean {
+  return (
+    typeof native?.deliverLocalActivity === "function" && typeof native?.clearLocal === "function"
+  );
+}
+
+export function deliverLocalAndroidAgentActivity(input: {
+  readonly alertsEnabled: boolean;
+  readonly ongoingEnabled: boolean;
+  readonly updateActivity?: boolean;
+  readonly data: Readonly<Record<string, string>>;
+}): boolean {
+  if (!native?.deliverLocalActivity) return false;
+  native.deliverLocalActivity(
+    appScheme(),
+    input.alertsEnabled,
+    input.ongoingEnabled,
+    input.updateActivity !== false,
+    { ...input.data },
+  );
+  return true;
+}
+
+export function clearLocalAndroidAgentNotifications(): void {
+  native?.clearLocal?.();
 }
 
 export function clearAndroidAgentNotifications(): void {

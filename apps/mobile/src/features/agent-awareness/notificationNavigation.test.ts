@@ -9,6 +9,7 @@ import { consumeLastAgentNotificationResponse } from "./notificationResponseCons
 import {
   extractAgentNotificationDeepLink,
   routeAgentNotificationResponseOnce,
+  threadDeepLinkOnScreen,
 } from "./notificationPayload";
 
 const readyQueue = vi.hoisted(() => [] as Array<() => void>);
@@ -58,6 +59,13 @@ describe("extractAgentNotificationDeepLink", () => {
         }),
       ),
     ).toBe("/threads/env/thread");
+    expect(
+      extractAgentNotificationDeepLink(
+        responseWithData({
+          deepLink: "/discussions/env/disc-1",
+        }),
+      ),
+    ).toBe("/discussions/env/disc-1");
   });
 
   it("falls back to the thread route from environment and thread ids", () => {
@@ -85,6 +93,12 @@ describe("extractAgentNotificationDeepLink", () => {
       extractAgentNotificationDeepLink(responseWithData({ deepLink: "/threads/env/thread?x=1" })),
     ).toBeNull();
     expect(extractAgentNotificationDeepLink({})).toBeNull();
+  });
+
+  it("matches both thread and discussion routes for on-screen alert suppression", () => {
+    expect(threadDeepLinkOnScreen("/threads/env-1/thread-1")).toBe("/threads/env-1/thread-1");
+    expect(threadDeepLinkOnScreen("/discussions/env-1/disc-99")).toBe("/discussions/env-1/disc-99");
+    expect(threadDeepLinkOnScreen("/settings")).toBeNull();
   });
 });
 
