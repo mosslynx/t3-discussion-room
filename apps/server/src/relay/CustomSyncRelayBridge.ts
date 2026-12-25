@@ -8,6 +8,12 @@ import WebSocket, { type RawData } from "ws";
 
 const MAX_CLIENT_WS_PAYLOAD = 64 * 1024 * 1024;
 const MAX_BRIDGE_PAYLOAD = MAX_CLIENT_WS_PAYLOAD + 4096;
+const BRIDGE_COMPRESS_THRESHOLD_BYTES = 1024;
+const BRIDGE_PER_MESSAGE_DEFLATE = {
+  zlibDeflateOptions: { level: 3 },
+  threshold: BRIDGE_COMPRESS_THRESHOLD_BYTES,
+  concurrencyLimit: 10,
+} as const;
 
 const BRIDGE_HIGH_WATER = 2 * 1024 * 1024;
 const BRIDGE_HARD_LIMIT = 16 * 1024 * 1024;
@@ -83,6 +89,7 @@ interface ActiveHttpEntry extends BridgeInFlightOwner {
   resPausedByBridge: boolean;
   resPausedByRelay: boolean;
   resPaused: boolean;
+  resCompress: boolean;
   pendingChunks: Array<Buffer | undefined>;
   pendingHead: number;
   pendingBytes: number;
@@ -228,6 +235,36 @@ function pickSafeUpgradeErrorHeaders(
 function sanitizeLocalPath(rawUrl: unknown): string {
   if (typeof rawUrl !== "string" || !rawUrl.startsWith("/")) return "/";
   return rawUrl;
+}
+
+function shouldCompressHttpPayload(headers: NodeHttp.IncomingHttpHeaders): boolean {
+  const encodingRaw = headers["content-encoding"];
+  const encoding = (Array.isArray(encodingRaw) ? encodingRaw.join(",") : (encodingRaw ?? ""))
+    .trim()
+    .toLowerCase();
+  if (encoding.length > 0 && encoding !== "identity") {
+    return false;
+  }
+  const typeRaw = headers["content-type"];
+  const contentType = (Array.isArray(typeRaw) ? typeRaw[0] : (typeRaw ?? ""))
+    .split(";")[0]!
+    .trim()
+    .toLowerCase();
+  if (
+    (contentType.startsWith("image/") && contentType !== "image/svg+xml") ||
+    contentType.startsWith("video/") ||
+    contentType.startsWith("audio/") ||
+    contentType === "font/woff" ||
+    contentType === "font/woff2" ||
+    contentType === "application/gzip" ||
+    contentType === "application/x-gzip" ||
+    contentType === "application/zip" ||
+    contentType === "application/pdf" ||
+    contentType === "application/octet-stream"
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function isStreamCongestedOnBridge(
@@ -453,7 +490,10 @@ export class CustomSyncRelayBridge {
       return false;
     }
     try {
-      ws.send(JSON.stringify(msg));
+      const payload = JSON.stringify(msg);
+      ws.send(payload, {
+        compress: Buffer.byteLength(payload, "utf8") >= BRIDGE_COMPRESS_THRESHOLD_BYTES,
+      });
       return true;
     } catch {
       return false;
@@ -468,15 +508,17 @@ export class CustomSyncRelayBridge {
     flags: number,
     payload: Buffer,
     ownerEntry: BridgeInFlightOwner | null = null,
+    compress = true,
   ): boolean {
     if (ws !== this.bridgeWs || gen !== this.bridgeGen || ws.readyState !== WebSocket.OPEN) {
       return false;
     }
     const frame = encodeBinaryFrame(type, id, flags, payload);
     const frameBytes = frame.length;
+    const shouldCompress = compress && frameBytes >= BRIDGE_COMPRESS_THRESHOLD_BYTES;
     if (ownerEntry) ownerEntry.inFlightBridgeBytes += frameBytes;
     try {
-      ws.send(frame, () => {
+      ws.send(frame, { binary: true, compress: shouldCompress }, () => {
         if (ownerEntry) {
           ownerEntry.inFlightBridgeBytes = Math.max(0, ownerEntry.inFlightBridgeBytes - frameBytes);
         }
@@ -713,6 +755,7 @@ export class CustomSyncRelayBridge {
             return;
           }
           entry.localRes = localRes;
+          entry.resCompress = shouldCompressHttpPayload(localRes.headers);
           this.sendControlFor(currentWs, currentGen, {
             t: "http-res-start",
             id: entry.id,
@@ -750,6 +793,7 @@ export class CustomSyncRelayBridge {
               0,
               chunk,
               entry,
+              entry.resCompress,
             );
             if (
               this.bridgeWs === currentWs &&
@@ -843,6 +887,7 @@ export class CustomSyncRelayBridge {
         headers: sanitizeIncomingHeaders(msg.headers),
         maxPayload: MAX_CLIENT_WS_PAYLOAD,
         handshakeTimeout: LOCAL_WS_HANDSHAKE_TIMEOUT_MS,
+        perMessageDeflate: false,
       });
     } catch {
       wsEntry.closed = true;
@@ -969,6 +1014,7 @@ export class CustomSyncRelayBridge {
         isBinary ? 1 : 0,
         buf,
         wsEntry,
+        !isBinary,
       );
       if (
         this.bridgeWs === currentWs &&
@@ -1119,6 +1165,7 @@ export class CustomSyncRelayBridge {
         resPausedByBridge: false,
         resPausedByRelay: false,
         resPaused: false,
+        resCompress: true,
         inFlightBridgeBytes: 0,
         pendingChunks: [],
         pendingHead: 0,
@@ -1302,6 +1349,7 @@ export class CustomSyncRelayBridge {
         },
         maxPayload: MAX_BRIDGE_PAYLOAD,
         handshakeTimeout: BRIDGE_HANDSHAKE_TIMEOUT_MS,
+        perMessageDeflate: BRIDGE_PER_MESSAGE_DEFLATE,
       });
     } catch {
       this.stopped = true;

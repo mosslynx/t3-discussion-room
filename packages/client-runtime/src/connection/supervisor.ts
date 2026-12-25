@@ -88,11 +88,18 @@ const FRAME_CHECK_EVERY = "100 millis";
 // A request no frame has followed for this long checks the socket, which the
 // ping timeout would otherwise leave stalled for 15 seconds or more.
 const UNANSWERED_REQUEST_CHECK_NANOS = Duration.toNanosUnsafe("1 second");
+// Off the LAN a healthy relay/mobile RPC round-trip can exceed 1s normally.
+const REMOTE_UNANSWERED_REQUEST_CHECK_NANOS = Duration.toNanosUnsafe("2 seconds");
 // Off the LAN one lost packet can stall a live socket for a second, so a remote
 // socket must stay silent this long, except after a long resume. It must end
 // before QUICK_CONNECTION_PROBE_TIMEOUT so a resume replaces a silent socket
 // instead of timing out.
 const REMOTE_SILENT_SOCKET_AFTER = "2500 millis";
+// Active foreground RPCs over a high-latency relay or mobile link can stall past
+// 2.5s on a single TCP retransmit while a fresh HTTP check answers. Give them
+// more slack before killing the live socket, still well under the 15s probe timeout.
+const REMOTE_UNANSWERED_SILENT_CHECK_AFTER = "2 seconds";
+const REMOTE_UNANSWERED_SILENT_SOCKET_AFTER = "8 seconds";
 const BACKOFF_RESET_AFTER_MS = 30_000;
 const BETTER_ROUTE_CHECK_INTERVAL_MS = 60_000;
 // Each check of a dead route can wait out the full probe timeout, so a route
@@ -1231,6 +1238,30 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   const isForegroundProbe = (next: ConnectedLeaseSignal) =>
     next._tag === "Wakeup" && next.reason === "application-active";
 
+  type SilentSocketCheckMode = "remote-unanswered" | "strict" | "long-resume";
+
+  const silentSocketModeRank = (mode: SilentSocketCheckMode): number => {
+    switch (mode) {
+      case "remote-unanswered":
+        return 0;
+      case "strict":
+        return 1;
+      case "long-resume":
+        return 2;
+    }
+  };
+
+  const silentSocketModeFor = (
+    signal: ConnectedLeaseSignal,
+    routeKind: ConnectionRouteKind | undefined,
+  ): SilentSocketCheckMode => {
+    if (isLongResume(signal)) return "long-resume";
+    if (!answersQuickly(routeKind) && signal._tag === "RequestUnanswered") {
+      return "remote-unanswered";
+    }
+    return "strict";
+  };
+
   // Ends "silent" when the host answers a fresh request while the socket
   // delivers nothing, as when iOS kills a suspended socket without a close
   // event, and "alive" once the socket delivers a frame. A slow or
@@ -1238,10 +1269,14 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   const awaitSilentSocket = Effect.fn("EnvironmentSupervisor.awaitSilentSocket")(function* (
     lease: ConnectedLease,
     routeKind: ConnectionRouteKind | undefined,
-    longResume: boolean,
+    mode: SilentSocketCheckMode,
   ) {
     const startedAt = yield* Clock.monotonicTimeNanos;
-    yield* Effect.sleep(SILENT_SOCKET_CHECK_AFTER);
+    yield* Effect.sleep(
+      mode === "remote-unanswered"
+        ? REMOTE_UNANSWERED_SILENT_CHECK_AFTER
+        : SILENT_SOCKET_CHECK_AFTER,
+    );
     const configLoaded = yield* lease.session.initialConfig.pipe(
       Effect.as(true),
       Effect.catchCause(() => Effect.succeed(false)),
@@ -1260,14 +1295,18 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       Effect.repeat({ while: (silent) => silent }),
       Effect.as("alive" as const),
     );
+    const remoteSilentAfter =
+      mode === "remote-unanswered"
+        ? REMOTE_UNANSWERED_SILENT_SOCKET_AFTER
+        : REMOTE_SILENT_SOCKET_AFTER;
     const hostAnswersWhileSilent = Effect.gen(function* () {
       // A radio still waking up or a stale pooled connection can fail one check.
       while ((yield* driver.checkHost(lease.prepared)) !== "answered") {
         yield* Effect.sleep(SILENT_SOCKET_RECHECK_EVERY);
       }
-      if (!answersQuickly(routeKind) && !longResume) {
+      if (!answersQuickly(routeKind) && mode !== "long-resume") {
         const silentFor = (yield* Clock.monotonicTimeNanos) - startedAt;
-        const remaining = Duration.toNanosUnsafe(REMOTE_SILENT_SOCKET_AFTER) - silentFor;
+        const remaining = Duration.toNanosUnsafe(remoteSilentAfter) - silentFor;
         if (remaining > 0n) yield* Effect.sleep(Duration.nanos(remaining));
       }
       return (yield* socketSilent) ? ("silent" as const) : ("alive" as const);
@@ -1295,16 +1334,19 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       Effect.forkScoped,
     );
     const routeKind = yield* leaseRouteKind(lease);
+    const unansweredCheckNanos = answersQuickly(routeKind)
+      ? UNANSWERED_REQUEST_CHECK_NANOS
+      : REMOTE_UNANSWERED_REQUEST_CHECK_NANOS;
     // Skip idle ticks. Keep the same sampling times so a request must still
     // span two checks without an inbound frame before we probe.
     const requestUnanswered = Effect.gen(function* () {
       let awaitingAtFrames: number | undefined;
       for (;;) {
-        let delay = UNANSWERED_REQUEST_CHECK_NANOS;
+        let delay = unansweredCheckNanos;
         if (awaitingAtFrames === undefined && lease.session.awaitRequest !== undefined) {
           const parkedAt = yield* Clock.monotonicTimeNanos;
           yield* lease.session.awaitRequest;
-          delay -= ((yield* Clock.monotonicTimeNanos) - parkedAt) % UNANSWERED_REQUEST_CHECK_NANOS;
+          delay -= ((yield* Clock.monotonicTimeNanos) - parkedAt) % unansweredCheckNanos;
         }
         yield* Effect.sleep(Duration.nanos(delay));
         const frames = yield* lease.session.inboundFrames;
@@ -1339,24 +1381,36 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       // replaces the session.
       let toleratesMiss = isForegroundProbe(next);
       let silentSocket: Fiber.Fiber<"silent" | "alive"> | undefined;
+      let silentSocketMode: SilentSocketCheckMode | undefined;
       // A signal during a running check, such as a network change that kills
       // the socket, needs a fresh check only if the running one sees a frame.
-      let recheck = false;
+      let recheckMode: SilentSocketCheckMode | undefined;
       let longResume = isLongResume(next);
       let resuming = isResume(next);
-      const startSilentSocketCheck = Effect.gen(function* () {
-        silentSocket = yield* Effect.forkChild(awaitSilentSocket(lease, routeKind, longResume));
-        recheck = false;
+      const startSilentSocketCheck = Effect.fnUntraced(function* (mode: SilentSocketCheckMode) {
+        silentSocketMode = mode;
+        recheckMode = undefined;
+        silentSocket = yield* Effect.forkChild(awaitSilentSocket(lease, routeKind, mode));
       });
       // The web and desktop foreground probe allows a busy host 15 seconds,
       // and a busy host can answer a fresh request before a queued probe.
       const armSilentSocketCheck = Effect.fnUntraced(function* (signal: ConnectedLeaseSignal) {
         if (isForegroundProbe(signal)) return;
-        if (silentSocket !== undefined) {
-          recheck = true;
+        const requestedMode = silentSocketModeFor(signal, routeKind);
+        if (silentSocket !== undefined && silentSocketMode !== undefined) {
+          if (silentSocketModeRank(requestedMode) > silentSocketModeRank(silentSocketMode)) {
+            yield* Fiber.interrupt(silentSocket);
+            yield* startSilentSocketCheck(requestedMode);
+            return;
+          }
+          recheckMode =
+            recheckMode === undefined ||
+            silentSocketModeRank(requestedMode) > silentSocketModeRank(recheckMode)
+              ? requestedMode
+              : recheckMode;
           return;
         }
-        yield* startSilentSocketCheck;
+        yield* startSilentSocketCheck(requestedMode);
       });
       yield* armSilentSocketCheck(next);
       let replacementDue: Fiber.Fiber<void> | undefined;
@@ -1366,9 +1420,13 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         replacementDue = yield* Effect.forkChild(Effect.sleep(RESUME_REPLACEMENT_AFTER));
       });
       yield* armReplacement(next);
-      const stopSilentSocketCheck = Effect.suspend(() =>
-        silentSocket ? Fiber.interrupt(silentSocket) : Effect.void,
-      );
+      const stopSilentSocketCheck = Effect.suspend(() => {
+        const running = silentSocket;
+        silentSocket = undefined;
+        silentSocketMode = undefined;
+        recheckMode = undefined;
+        return running ? Fiber.interrupt(running) : Effect.void;
+      });
       let longResumeStartedAt = yield* Clock.monotonicTimeNanos;
       let deadline = longResumeStartedAt + Duration.toNanosUnsafe(probeTimeout);
       for (;;) {
@@ -1413,6 +1471,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         }
         if (probeEvent._tag === "SocketAlive") {
           silentSocket = undefined;
+          silentSocketMode = undefined;
           if (replacementDue !== undefined) {
             yield* Fiber.interrupt(replacementDue);
             replacementDue = undefined;
@@ -1424,7 +1483,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
               longResumeStartedAt + Duration.toNanosUnsafe(QUICK_CONNECTION_PROBE_TIMEOUT);
             if (aliveDeadline > deadline) deadline = aliveDeadline;
           }
-          if (recheck) yield* startSilentSocketCheck;
+          if (recheckMode !== undefined) yield* startSilentSocketCheck(recheckMode);
           continue;
         }
         if (probeEvent._tag === "SocketSilent") {
@@ -1453,7 +1512,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           });
         }
         if (probeEvent._tag === "ProbeCompleted") {
-          if (silentSocket) yield* Fiber.interrupt(silentSocket);
+          yield* stopSilentSocketCheck;
           if (Exit.isSuccess(probeEvent.exit)) {
             yield* Ref.set(probeUnanswered, false);
             yield* cancelLosingReplacement;

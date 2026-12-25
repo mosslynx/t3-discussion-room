@@ -778,6 +778,54 @@ describe("Spec: Connection Lifecycle, Routing, Wakeups, and Registry", () => {
   );
 
   it.effect(
+    "tolerates multi-second remote jitter during an active RPC while still replacing dead remote sockets and tightening on resume",
+    () => {
+      const remoteBox = Story.Host.define("env-remote-jitter", {
+        label: "Remote Relay Box",
+        httpBaseUrl: "https://remote-jitter.example.test",
+      });
+
+      return Story.make({ name: "remote-unanswered-jitter-and-stall", hosts: [remoteBox] })(
+        Story.Client.registerBearer(remoteBox, { bearerToken: "rem-tok" }),
+        Story.Client.awaitConnected(remoteBox, { minGeneration: 1 }),
+
+        // A 5s remote probe/RPC stall while HTTP checks answer quickly keeps gen 1 alive instead of aborting the in-flight RPC at 2.5s.
+        Connection.remember(remoteBox),
+        Connection.setEndpoint(remoteBox, { suppressPong: true, httpDelay: "200 millis" }),
+        Story.Host.setProbeBehavior(remoteBox, { mode: "ok", delay: "5 seconds" }),
+        Connection.sendPendingRpc(remoteBox),
+        Story.advance("5 seconds"),
+        Story.Client.expectConnected(remoteBox, { generation: 1 }),
+        Connection.expectTransport(remoteBox, { socketCountUnchanged: true }),
+        Story.advance("5 seconds"),
+        Story.Client.expectConnected(remoteBox, { generation: 1 }),
+        Connection.expectTransport(remoteBox, { socketCountUnchanged: true }),
+
+        // A genuinely dead remote socket during an active RPC is still replaced before the 15s probe timeout.
+        Story.Host.setProbeBehavior(remoteBox, { mode: "silent" }),
+        Connection.sendPendingRpc(remoteBox),
+        Story.advance("5 seconds"),
+        Story.Client.expectConnected(remoteBox, { generation: 1 }),
+        Story.advance("8 seconds"),
+        Story.advance("1 second"),
+        Story.Client.awaitConnected(remoteBox, { minGeneration: 2 }),
+        Story.Client.expectConnected(remoteBox, { generation: 2 }),
+
+        // A long mobile resume arriving mid-unanswered check tightens immediately instead of waiting out the 8s remote grace window.
+        Connection.setEndpoint(remoteBox, { suppressPong: true, httpDelay: "100 millis" }),
+        Story.Host.setProbeBehavior(remoteBox, { mode: "silent" }),
+        Connection.sendPendingRpc(remoteBox),
+        Story.advance("4 seconds"),
+        Story.Client.expectConnected(remoteBox, { generation: 2 }),
+        Story.Network.wakeup("application-active-long"),
+        Story.advance("600 millis"),
+        Story.advance("600 millis"),
+        Story.Client.awaitConnected(remoteBox, { minGeneration: 3 }),
+      );
+    },
+  );
+
+  it.effect(
     "reconnects relay on credentials-changed, upgrades to learned LAN, switches back on dead LAN, and manages learned routes from discovery",
     () => {
       const relayLanBox = Story.Host.define("env-relay-lan-deep", {

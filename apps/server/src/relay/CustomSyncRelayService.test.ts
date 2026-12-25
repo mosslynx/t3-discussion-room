@@ -722,4 +722,275 @@ describe("CustomSyncRelayService", () => {
       assert.notInclude(handshakeErrorStatus.lastError ?? "", handshakeToken);
     }).pipe(Effect.scoped, Effect.provide(makeServiceLayer())),
   );
+
+  it.live(
+    "negotiates permessage-deflate over the relay bridge, skips loopback WS deflate, and falls back cleanly on uncompressed relays",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* CustomSyncRelayService.CustomSyncRelayService;
+        const cert = generateLoopbackSelfSignedCert();
+        const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-relay-deflate-"));
+        const caCertPath = NodePath.join(tempDir, "ca.pem");
+        NodeFS.writeFileSync(caCertPath, cert.certPem, "utf8");
+
+        const largeJsonText = JSON.stringify({
+          type: "discussion-snapshot",
+          turns: Array.from({ length: 120 }, (_, index) => ({
+            turn: index,
+            summary: `第 ${index} 轮讨论结论：保持渲染帧率稳定并减少重复同步负载。`,
+          })),
+        });
+        const pngBytes = Buffer.alloc(16 * 1024, 0x89);
+        const localServer = NodeHttp.createServer((req, res) => {
+          if (req.url === "/img.png") {
+            res.writeHead(200, { "content-type": "image/png" });
+            res.end(pngBytes);
+            return;
+          }
+          if (req.url === "/large-headers") {
+            res.writeHead(200, {
+              "content-type": "application/json",
+              "x-large-meta": "h".repeat(1200),
+            });
+            res.end("{}");
+            return;
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(largeJsonText);
+        });
+        const localWss = new WebSocketServer({ noServer: true, perMessageDeflate: true });
+        const localWsExtensions = yield* Queue.unbounded<string>();
+        localServer.on("upgrade", (req, socket, head) => {
+          localWss.handleUpgrade(req, socket, head, (ws) => {
+            Queue.offerUnsafe(localWsExtensions, ws.extensions);
+            ws.on("message", (data, isBinary) => {
+              ws.send(data, { binary: isBinary });
+            });
+          });
+        });
+
+        const compressedRelayServer = NodeHttps.createServer({
+          cert: cert.certPem,
+          key: cert.keyPem,
+        });
+        const compressedRelayWss = new WebSocketServer({
+          server: compressedRelayServer,
+          path: "/_t3_bridge",
+          perMessageDeflate: {
+            zlibDeflateOptions: { level: 3 },
+            threshold: 1024,
+            concurrencyLimit: 10,
+          },
+        });
+        const compressedBridgeQueue = yield* Queue.unbounded<{
+          readonly ws: WebSocket;
+          readonly socketBytesRead: () => number;
+        }>();
+        const compressedControl = yield* Queue.unbounded<{
+          readonly msg: Record<string, unknown>;
+          readonly compressed: boolean;
+        }>();
+        const compressedBinary = yield* Queue.unbounded<{
+          readonly frame: ReturnType<typeof decodeBinaryFrame>;
+          readonly compressed: boolean;
+        }>();
+        compressedRelayWss.on("connection", (ws) => {
+          const receiver = (ws as unknown as { _receiver?: { _compressed?: boolean } })._receiver;
+          ws.on("message", (data, isBinary) => {
+            const compressed = receiver?._compressed === true;
+            const buf = rawDataToBuffer(data);
+            if (isBinary) {
+              Queue.offerUnsafe(compressedBinary, {
+                frame: decodeBinaryFrame(buf),
+                compressed,
+              });
+              return;
+            }
+            Queue.offerUnsafe(compressedControl, {
+              msg: JSON.parse(buf.toString("utf8")) as Record<string, unknown>,
+              compressed,
+            });
+          });
+          ws.send(JSON.stringify({ t: "hello-ack" }));
+          const rawSocket = (ws as unknown as { _socket?: { bytesRead: number } })._socket;
+          Queue.offerUnsafe(compressedBridgeQueue, {
+            ws,
+            socketBytesRead: () => rawSocket?.bytesRead ?? 0,
+          });
+        });
+
+        const legacyRelayServer = NodeHttps.createServer({
+          cert: cert.certPem,
+          key: cert.keyPem,
+        });
+        const legacyRelayWss = new WebSocketServer({
+          server: legacyRelayServer,
+          path: "/_t3_bridge",
+          perMessageDeflate: false,
+        });
+        const legacyBridgeQueue = yield* Queue.unbounded<WebSocket>();
+        const legacyControl = yield* Queue.unbounded<Record<string, unknown>>();
+        const legacyBinary = yield* Queue.unbounded<ReturnType<typeof decodeBinaryFrame>>();
+        legacyRelayWss.on("connection", (ws) => {
+          ws.on("message", (data, isBinary) => {
+            const buf = rawDataToBuffer(data);
+            if (isBinary) {
+              Queue.offerUnsafe(legacyBinary, decodeBinaryFrame(buf));
+              return;
+            }
+            Queue.offerUnsafe(
+              legacyControl,
+              JSON.parse(buf.toString("utf8")) as Record<string, unknown>,
+            );
+          });
+          ws.send(JSON.stringify({ t: "hello-ack" }));
+          Queue.offerUnsafe(legacyBridgeQueue, ws);
+        });
+
+        yield* Effect.addFinalizer(() =>
+          Effect.gen(function* () {
+            yield* service.stop;
+            compressedRelayWss.close();
+            legacyRelayWss.close();
+            localWss.close();
+            yield* closeServer(compressedRelayServer);
+            yield* closeServer(legacyRelayServer);
+            yield* closeServer(localServer);
+            NodeFS.rmSync(tempDir, { recursive: true, force: true });
+          }),
+        );
+
+        const localPort = yield* listenServer(localServer);
+        const compressedPort = yield* listenServer(compressedRelayServer);
+        const legacyPort = yield* listenServer(legacyRelayServer);
+
+        const awaitState = (target: CustomSyncRelayStatus["state"]) =>
+          service.subscribeStatus.pipe(
+            Stream.filter((status) => status.state === target),
+            Stream.runHead,
+            Effect.map(Option.getOrThrow),
+          );
+
+        yield* service.start(`http://127.0.0.1:${localPort}`);
+        yield* service.configure({
+          enabled: true,
+          relayUrl: `https://127.0.0.1:${compressedPort}`,
+          bridgeToken: "deflate-bridge-secret-token",
+          caCertPath,
+        });
+        yield* awaitState("connected");
+
+        const compressedConn = yield* Queue.take(compressedBridgeQueue);
+        assert.include(compressedConn.ws.extensions, "permessage-deflate");
+
+        // Open a tunneled WS: small control message stays uncompressed and loopback stays uncompressed.
+        compressedConn.ws.send(
+          JSON.stringify({ t: "ws-open", id: 10, url: "/ws-echo", headers: {}, protocols: [] }),
+        );
+        const opened = yield* Queue.take(compressedControl);
+        assert.equal(opened.msg.t, "ws-opened");
+        assert.equal(opened.compressed, false);
+        const loopbackExt = yield* Queue.take(localWsExtensions);
+        assert.notInclude(loopbackExt, "permessage-deflate");
+
+        // Exact 1023 vs 1024 byte bridge frame boundary (9-byte header + payload).
+        const payload1023 = Buffer.from("a".repeat(1023 - 9), "utf8");
+        compressedConn.ws.send(encodeBinaryFrame(FRAME_WS_CLIENT_TO_LOCAL, 10, 0, payload1023));
+        const echoed1023 = yield* Queue.take(compressedBinary);
+        assert.equal(echoed1023.frame.payload.length, 1014);
+        assert.equal(echoed1023.compressed, false);
+
+        const payload1024 = Buffer.from("b".repeat(1024 - 9), "utf8");
+        compressedConn.ws.send(encodeBinaryFrame(FRAME_WS_CLIENT_TO_LOCAL, 10, 0, payload1024));
+        const echoed1024 = yield* Queue.take(compressedBinary);
+        assert.equal(echoed1024.frame.payload.length, 1015);
+        assert.equal(echoed1024.compressed, true);
+
+        // Large binary WS payload (flags=1) must skip compression even above 1024 B.
+        const binaryWsPayload = Buffer.alloc(16 * 1024, 0x42);
+        compressedConn.ws.send(encodeBinaryFrame(FRAME_WS_CLIENT_TO_LOCAL, 10, 1, binaryWsPayload));
+        const echoedBinary = yield* Queue.take(compressedBinary);
+        assert.equal(echoedBinary.frame.flags, 1);
+        assert.isTrue(echoedBinary.frame.payload.equals(binaryWsPayload));
+        assert.equal(echoedBinary.compressed, false);
+
+        // Large JSON text WS frame compresses dramatically on the wire.
+        const rawPayload = Buffer.from(largeJsonText, "utf8");
+        assert.isAbove(rawPayload.length, 10_000);
+        const bytesBefore = compressedConn.socketBytesRead();
+        compressedConn.ws.send(encodeBinaryFrame(FRAME_WS_CLIENT_TO_LOCAL, 10, 0, rawPayload));
+        const echoed = yield* Queue.take(compressedBinary);
+        const wireBytesDelta = compressedConn.socketBytesRead() - bytesBefore;
+        assert.equal(echoed.frame.type, FRAME_WS_LOCAL_TO_CLIENT);
+        assert.equal(echoed.frame.id, 10);
+        assert.equal(echoed.frame.flags, 0);
+        assert.equal(echoed.compressed, true);
+        assert.equal(echoed.frame.payload.toString("utf8"), largeJsonText);
+        assert.isBelow(wireBytesDelta, Math.floor(rawPayload.length / 2));
+
+        // Already-compressed HTTP media (image/png) skips bridge compression (RSV1=0).
+        compressedConn.ws.send(
+          JSON.stringify({
+            t: "http-req-start",
+            id: 11,
+            method: "GET",
+            url: "/img.png",
+            headers: {},
+          }),
+        );
+        compressedConn.ws.send(JSON.stringify({ t: "http-req-end", id: 11 }));
+        const imgStart = yield* Queue.take(compressedControl);
+        assert.equal(imgStart.msg.t, "http-res-start");
+        assert.equal(imgStart.compressed, false);
+        const imgChunk = yield* Queue.take(compressedBinary);
+        assert.equal(imgChunk.frame.type, FRAME_HTTP_RES_CHUNK);
+        assert.equal(imgChunk.compressed, false);
+        assert.isTrue(imgChunk.frame.payload.equals(pngBytes));
+        const imgEnd = yield* Queue.take(compressedControl);
+        assert.equal(imgEnd.msg.t, "http-res-end");
+        assert.equal(imgEnd.compressed, false);
+
+        // Control frame >= 1024 B compresses, while tiny HTTP body stays uncompressed.
+        compressedConn.ws.send(
+          JSON.stringify({
+            t: "http-req-start",
+            id: 12,
+            method: "GET",
+            url: "/large-headers",
+            headers: {},
+          }),
+        );
+        compressedConn.ws.send(JSON.stringify({ t: "http-req-end", id: 12 }));
+        const largeCtrlStart = yield* Queue.take(compressedControl);
+        assert.equal(largeCtrlStart.msg.t, "http-res-start");
+        assert.equal(largeCtrlStart.compressed, true);
+        const tinyChunk = yield* Queue.take(compressedBinary);
+        assert.equal(tinyChunk.compressed, false);
+        const largeCtrlEnd = yield* Queue.take(compressedControl);
+        assert.equal(largeCtrlEnd.msg.t, "http-res-end");
+        assert.equal(largeCtrlEnd.compressed, false);
+
+        // Backward compatibility: legacy relay with perMessageDeflate disabled still connects and forwards cleanly.
+        yield* service.configure({
+          enabled: true,
+          relayUrl: `https://127.0.0.1:${legacyPort}`,
+          bridgeToken: "legacy-bridge-secret-token",
+          caCertPath,
+        });
+        yield* awaitState("connected");
+        const legacyWs = yield* Queue.take(legacyBridgeQueue);
+        assert.notInclude(legacyWs.extensions, "permessage-deflate");
+
+        legacyWs.send(
+          JSON.stringify({ t: "http-req-start", id: 20, method: "GET", url: "/json", headers: {} }),
+        );
+        legacyWs.send(JSON.stringify({ t: "http-req-end", id: 20 }));
+        const legacyStart = yield* Queue.take(legacyControl);
+        assert.equal(legacyStart.t, "http-res-start");
+        const legacyChunk = yield* Queue.take(legacyBinary);
+        assert.equal(legacyChunk.payload.toString("utf8"), largeJsonText);
+        const legacyEnd = yield* Queue.take(legacyControl);
+        assert.equal(legacyEnd.t, "http-res-end");
+      }).pipe(Effect.scoped, Effect.provide(makeServiceLayer())),
+  );
 });
