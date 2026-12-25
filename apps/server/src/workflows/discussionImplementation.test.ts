@@ -31,9 +31,11 @@ import {
   ProviderThreadId,
   RunId,
   ThreadId,
+  discussionAutopilotStep,
   discussionDeliveryStep,
   discussionImplStep,
   discussionMessageStep,
+  discussionReplyStep,
   discussionReviewStep,
   discussionStageReviewStep,
   discussionSummaryStep,
@@ -61,6 +63,7 @@ import {
 } from "@t3tools/contracts";
 import {
   collectAssistantCitations,
+  createAssistantTextSelector,
   expandAssistantCitationsForProvider,
   serializeAssistantCitation,
 } from "@t3tools/shared/assistantCitations";
@@ -148,6 +151,14 @@ import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { readPublicDiscussion } from "../mcp/toolkits/workflow/discussionRead.ts";
 import { discussion } from "./discussion.ts";
 import { discussionTitle } from "./discussionMessage.ts";
+import {
+  decodeFrozenDiscussionReferencesResult,
+  discussionReferencesStep,
+  freezeDiscussionConversationReferences,
+  resolveSafeDiscussionReferenceLabels,
+  rewriteConversationReferencesForMemberPrompt,
+  type DiscussionReferenceStore,
+} from "./discussionReferences.ts";
 import {
   buildBudgetedDiscussionCatchUpPrompt,
   estimateFinalProviderInputChars,
@@ -22761,6 +22772,83 @@ it.live(
     ).pipe(Effect.provide(layerGitEnv)),
 );
 
+interface MockTimelineEntry {
+  readonly type: "user_message" | "assistant_message" | "proposed_plan" | "activity";
+  readonly text: string;
+  readonly position?: number;
+}
+
+function paginateMockTimelineEntries(
+  id: ThreadId,
+  entries: ReadonlyArray<MockTimelineEntry>,
+  options?: ProjectionStore.ProjectionTimelinePageOptions,
+) {
+  const indexed = entries
+    .map((entry, idx) => ({
+      entry,
+      idx,
+      position: entry.position ?? idx,
+    }))
+    .toSorted((left, right) => left.position - right.position || left.idx - right.idx);
+  const view = options?.view ?? "activity";
+  const inView = indexed.filter(({ entry, idx }) =>
+    options?.itemId !== undefined
+      ? `item-${idx}` === options.itemId
+      : view === "activity" ||
+        entry.type === "user_message" ||
+        entry.type === "assistant_message" ||
+        entry.type === "proposed_plan",
+  );
+  const after = options?.afterPosition ?? -1;
+  const before = options?.beforePosition ?? Number.POSITIVE_INFINITY;
+  const limit = options?.limit ?? inView.length;
+  const matching =
+    options?.itemId === undefined
+      ? inView.filter((row) => row.position > after && row.position < before)
+      : inView;
+  const page =
+    options?.beforePosition === undefined
+      ? matching.slice(0, Math.max(0, limit))
+      : limit <= 0
+        ? []
+        : matching.slice(Math.max(0, matching.length - limit));
+  const pageStart = page[0]?.position ?? after + 1;
+  const totalItems =
+    indexed.length === 0 ? 0 : Math.max(indexed.length, (indexed.at(-1)?.position ?? -1) + 1);
+  return {
+    items: page.map(({ entry, idx, position }) => ({
+      position,
+      visibility: "local" as const,
+      sourceThreadId: id,
+      sourceItemId: `item-${idx}`,
+      item:
+        entry.type === "proposed_plan"
+          ? {
+              type: "proposed_plan" as const,
+              planId: `plan-${idx}`,
+              runId: RunId.make(`run-${idx}`),
+              status: "completed",
+              title: entry.type,
+              markdown: entry.text,
+            }
+          : {
+              type: entry.type,
+              messageId: MessageId.make(`msg-${idx}`),
+              runId: RunId.make(`run-${idx}`),
+              status: "completed",
+              title: entry.type,
+              text: entry.text,
+            },
+    })),
+    totalItems,
+    hasMore:
+      options?.beforePosition === undefined
+        ? matching.length > page.length
+        : (inView.at(-1)?.position ?? -1) >= before,
+    hasEarlier: (inView[0]?.position ?? Number.POSITIVE_INFINITY) < pageStart,
+  };
+}
+
 it.effect(
   "P0-2 + P1-2: start-point preview, selectable start branch, Autopilot delivery compare base, and Route B conversation reference validation",
   () =>
@@ -22842,13 +22930,7 @@ it.effect(
           ],
         ]);
 
-        const timelines = new Map<
-          ThreadId,
-          ReadonlyArray<{
-            readonly type: "user_message" | "assistant_message";
-            readonly text: string;
-          }>
-        >([
+        const timelines = new Map<ThreadId, ReadonlyArray<MockTimelineEntry>>([
           [
             regularThreadId,
             [
@@ -22919,27 +23001,10 @@ it.effect(
 
         const mockThreads = Layer.succeed(ThreadManagement.ThreadManagementService, {
           getThreadShell: (id: ThreadId) => Effect.succeed(shells.get(id) ?? null),
-          getTimelinePage: (id: ThreadId) => {
-            const entries = timelines.get(id) ?? [];
-            return Effect.succeed({
-              items: entries.map((entry, idx) => ({
-                position: idx,
-                visibility: "visible",
-                sourceThreadId: id,
-                sourceItemId: `item-${idx}`,
-                item: {
-                  type: entry.type,
-                  messageId: MessageId.make(`msg-${idx}`),
-                  runId: RunId.make(`run-${idx}`),
-                  status: "completed",
-                  title: entry.type,
-                  text: entry.text,
-                },
-              })),
-              totalItems: entries.length,
-              hasEarlier: false,
-            });
-          },
+          getTimelinePage: (
+            id: ThreadId,
+            options?: ProjectionStore.ProjectionTimelinePageOptions,
+          ) => Effect.succeed(paginateMockTimelineEntries(id, timelines.get(id) ?? [], options)),
           getThreadRecords: (id: ThreadId) =>
             Effect.sync(() => {
               const shell = shells.get(id)!;
@@ -23958,6 +24023,3950 @@ it.effect(
         );
       }),
     ).pipe(Effect.provide(layerGitEnv)),
+);
+
+function makeOptionAStepRow(
+  name: string,
+  result: unknown,
+  kind: WorkflowStore.StepRow["kind"] = "wait",
+): WorkflowStore.StepRow {
+  return {
+    name,
+    kind,
+    status: "completed",
+    attempts: 1,
+    detail: null,
+    thread_id: null,
+    turn_id: null,
+    environment_id: ENV_ID,
+    result_json: JSON.stringify(result),
+    said: null,
+    started_at: NOW_ISO,
+    ended_at: NOW_ISO,
+    ahead: null,
+  };
+}
+
+function makeOptionADiscussionRunRow(params: {
+  readonly runId: string;
+  readonly title: string;
+  readonly question: string;
+  readonly participants: ReadonlyArray<{
+    readonly name: string;
+    readonly instanceId: ProviderInstanceId;
+    readonly model: string;
+  }>;
+  readonly turn0Chat: {
+    readonly visibility: "public" | "single" | "group" | "independent";
+    readonly audience?: ReadonlyArray<number>;
+    readonly recipients: ReadonlyArray<number>;
+    readonly automatic: boolean;
+    readonly quotes: ReadonlyArray<string>;
+  };
+}): WorkflowStore.RunRow {
+  return {
+    run_id: params.runId,
+    workflow: DISCUSSION_WORKFLOW,
+    idempotency_key: `key:${params.runId}`,
+    version: 1,
+    engine_tag: "test",
+    title: params.title,
+    tags_json: JSON.stringify([`project:${PROJ_A}`]),
+    subject_json: null,
+    status: "waiting",
+    detail: "message-1",
+    result_json: null,
+    parent_run_id: null,
+    parent_wait: null,
+    pauses: 0,
+    held: 0,
+    started_at: NOW_ISO,
+    updated_at: NOW_ISO,
+    ended_at: null,
+    input_json: JSON.stringify({
+      project: PROJ_A,
+      baseRef: "HEAD",
+      question: params.question,
+      mode: "chat",
+      participants: params.participants,
+      chat: params.turn0Chat,
+    }),
+  };
+}
+
+function makeOptionAThreadShell(
+  id: ThreadId,
+  title: string,
+  extra?: Partial<OrchestrationV2ThreadShell>,
+): OrchestrationV2ThreadShell {
+  return {
+    id,
+    projectId: PROJ_A,
+    title,
+    providerInstanceId: PROVIDER_A,
+    modelSelection: { instanceId: PROVIDER_A, model: "gpt-6.3-astra" },
+    runtimeMode: "auto-accept-edits",
+    interactionMode: "default",
+    branch: "feat/option-a",
+    worktreePath: null,
+    activeProviderThreadId: ProviderThreadId.make(`pt:${id}`),
+    activeRunId: null,
+    latestRunId: null,
+    status: "idle",
+    pendingRuntimeRequest: null,
+    createdAt: NOW,
+    updatedAt: NOW,
+    archivedAt: null,
+    deletedAt: null,
+    settledOverride: null,
+    settledAt: null,
+    itemCount: 0,
+    ...extra,
+  } as unknown as OrchestrationV2ThreadShell;
+}
+
+function verifyFrozenReferencesLineIndexes(content: string, expectedSections: number) {
+  expect(content).not.toContain("L8388608-L8388608");
+  const lines = content.endsWith("\n") ? content.slice(0, -1).split("\n") : content.split("\n");
+  const contentsIdx = lines.indexOf("## Contents");
+
+  const sectionRanges: Array<{
+    readonly kind: "Discussion" | "Thread";
+    readonly start: number;
+    readonly end: number;
+  }> = [];
+
+  if (expectedSections > 1) {
+    expect(contentsIdx).toBeGreaterThan(0);
+    let cursor = contentsIdx + 2;
+    while (cursor < lines.length && lines[cursor]!.startsWith("- ")) {
+      const match = /^- (Discussion|Thread): (.+) · L(\d+)-L(\d+)$/.exec(lines[cursor]!);
+      expect(match, `Invalid TOC line: ${lines[cursor]}`).not.toBeNull();
+      const kind = match![1] as "Discussion" | "Thread";
+      const start = Number(match![3]);
+      const end = Number(match![4]);
+      expect(start).toBeGreaterThanOrEqual(1);
+      expect(end).toBeGreaterThanOrEqual(start);
+      expect(end).toBeLessThanOrEqual(lines.length);
+      expect(lines[start - 1]).toMatch(new RegExp(`^## ${kind}(?:: |$)`));
+      expect(lines[end - 1]!.trim().length).toBeGreaterThan(0);
+      sectionRanges.push({ kind, start, end });
+      cursor += 1;
+    }
+    expect(sectionRanges).toHaveLength(expectedSections);
+    for (let i = 0; i < sectionRanges.length; i += 1) {
+      const current = sectionRanges[i]!;
+      const next = sectionRanges[i + 1];
+      if (next) {
+        expect(lines[current.end]).toBe("");
+        expect(lines[current.end + 1]).toBe("---");
+        expect(lines[current.end + 2]).toBe("");
+        expect(next.start).toBe(current.end + 4);
+      } else {
+        expect(current.end).toBe(lines.length);
+      }
+    }
+  } else {
+    expect(contentsIdx).toBe(-1);
+    const startIdx = lines.findIndex((line) => /^## (Discussion|Thread)(?:: |$)/.test(line));
+    expect(startIdx).toBeGreaterThan(0);
+    const kind = lines[startIdx]!.startsWith("## Discussion") ? "Discussion" : "Thread";
+    sectionRanges.push({ kind, start: startIdx + 1, end: lines.length });
+  }
+
+  for (const section of sectionRanges) {
+    const sectionSlice = lines.slice(section.start - 1, section.end);
+    const indexOffset = sectionSlice.indexOf("### Index (newest first)");
+    if (indexOffset === -1) continue;
+
+    let cursor = section.start - 1 + indexOffset + 2;
+    let prevStart = Number.POSITIVE_INFINITY;
+    let indexedEntries = 0;
+
+    while (cursor < section.end && lines[cursor]!.startsWith("- ")) {
+      const bullet = lines[cursor]!;
+      const discSingle = /^- R(\d+) · L(\d+)-L(\d+) · (.+)$/.exec(bullet);
+      const discGroup = /^- R(\d+)–R(\d+) · L(\d+)-L(\d+) · (\d+) rounds$/.exec(bullet);
+      const thrGroup = /^- Messages (\d+)–(\d+) · L(\d+)-L(\d+)$/.exec(bullet);
+      const thrSingle = /^- Message (\d+) · L(\d+)-L(\d+)$/.exec(bullet);
+
+      if (discSingle) {
+        const round = Number(discSingle[1]);
+        const start = Number(discSingle[2]);
+        const end = Number(discSingle[3]);
+        expect(start).toBeGreaterThanOrEqual(section.start);
+        expect(end).toBeLessThanOrEqual(section.end);
+        expect(end).toBeGreaterThanOrEqual(start);
+        expect(end).toBeLessThan(prevStart);
+        expect(lines[start - 1]).toBe(`### Public Round ${round}`);
+        expect(lines[end - 1]!.trim().length).toBeGreaterThan(0);
+        const nestedRounds = lines
+          .slice(start, end)
+          .filter((line) => /^### Public Round \d+$/.test(line));
+        expect(nestedRounds).toHaveLength(0);
+        expect(end === section.end || lines[end] === "").toBe(true);
+        prevStart = start;
+        indexedEntries += 1;
+      } else if (discGroup) {
+        const firstRound = Number(discGroup[1]);
+        const lastRound = Number(discGroup[2]);
+        const start = Number(discGroup[3]);
+        const end = Number(discGroup[4]);
+        const count = Number(discGroup[5]);
+        expect(start).toBeGreaterThanOrEqual(section.start);
+        expect(end).toBeLessThanOrEqual(section.end);
+        expect(end).toBeGreaterThanOrEqual(start);
+        expect(end).toBeLessThan(prevStart);
+        expect(lines[start - 1]).toBe(`### Public Round ${firstRound}`);
+        expect(lines[end - 1]!.trim().length).toBeGreaterThan(0);
+        const headings = lines
+          .slice(start - 1, end)
+          .map((line) => /^### Public Round (\d+)$/.exec(line))
+          .filter((m): m is RegExpExecArray => m !== null)
+          .map((m) => Number(m[1]));
+        expect(headings).toHaveLength(count);
+        expect(headings[0]).toBe(firstRound);
+        expect(headings.at(-1)).toBe(lastRound);
+        expect(end === section.end || lines[end] === "").toBe(true);
+        prevStart = start;
+        indexedEntries += count;
+      } else if (thrGroup) {
+        const firstMsg = Number(thrGroup[1]);
+        const lastMsg = Number(thrGroup[2]);
+        const start = Number(thrGroup[3]);
+        const end = Number(thrGroup[4]);
+        expect(start).toBeGreaterThanOrEqual(section.start);
+        expect(end).toBeLessThanOrEqual(section.end);
+        expect(end).toBeGreaterThanOrEqual(start);
+        expect(end).toBeLessThan(prevStart);
+        expect(lines[start - 1]).toMatch(new RegExp(`^### Message ${firstMsg}: `));
+        expect(lines[end - 1]!.trim().length).toBeGreaterThan(0);
+        const headings = lines
+          .slice(start - 1, end)
+          .map((line) => /^### Message (\d+): /.exec(line))
+          .filter((m): m is RegExpExecArray => m !== null)
+          .map((m) => Number(m[1]));
+        expect(headings).toHaveLength(lastMsg - firstMsg + 1);
+        expect(headings[0]).toBe(firstMsg);
+        expect(headings.at(-1)).toBe(lastMsg);
+        expect(end === section.end || lines[end] === "").toBe(true);
+        prevStart = start;
+        indexedEntries += lastMsg - firstMsg + 1;
+      } else if (thrSingle) {
+        const msgNum = Number(thrSingle[1]);
+        const start = Number(thrSingle[2]);
+        const end = Number(thrSingle[3]);
+        expect(start).toBeGreaterThanOrEqual(section.start);
+        expect(end).toBeLessThanOrEqual(section.end);
+        expect(end).toBeGreaterThanOrEqual(start);
+        expect(end).toBeLessThan(prevStart);
+        expect(lines[start - 1]).toMatch(new RegExp(`^### Message ${msgNum}: `));
+        expect(lines[end - 1]!.trim().length).toBeGreaterThan(0);
+        const headings = lines
+          .slice(start - 1, end)
+          .map((line) => /^### Message (\d+): /.exec(line))
+          .filter((m): m is RegExpExecArray => m !== null)
+          .map((m) => Number(m[1]));
+        expect(headings).toEqual([msgNum]);
+        expect(end === section.end || lines[end] === "").toBe(true);
+        prevStart = start;
+        indexedEntries += 1;
+      } else {
+        expect.unreachable(`Unexpected index bullet: ${bullet}`);
+      }
+      cursor += 1;
+    }
+
+    expect(indexedEntries).toBeGreaterThan(0);
+    const actualHeadingCount =
+      section.kind === "Discussion"
+        ? sectionSlice.filter((line) => /^### Public Round \d+$/.test(line)).length
+        : sectionSlice.filter((line) => /^### Message \d+: /.test(line)).length;
+    expect(indexedEntries).toBe(actualHeadingCount);
+  }
+}
+
+it.effect(
+  "Option A references: full public history, granularity, exact 1-indexed line index, and security redaction boundary",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-option-a-full-" });
+        const attachmentsDir = NodePath.join(root, "attachments");
+        yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+
+        const participants = [
+          { name: "Codex", instanceId: PROVIDER_A, model: "gpt-6.3-astra" },
+          { name: "Antigravity", instanceId: PROVIDER_B, model: "gemini-4-neon" },
+          { name: "Claude", instanceId: PROVIDER_A, model: "claude-sonnet-4" },
+        ] as const;
+        const models = participants.map(({ model }) => ({ model }));
+
+        const linkedImplThreadId = ThreadId.make("thread:option-a-linked-impl");
+        const privateOnlyImplThreadId = ThreadId.make("thread:option-a-private-impl");
+        const normalThreadId = ThreadId.make("thread:option-a-normal-505");
+
+        const bigDiscRunId = "disc-option-a-big";
+        const privateOnlyDiscRunId = "disc-option-a-private-only";
+
+        const bigDiscSteps: Array<WorkflowStore.StepRow> = [
+          makeOptionAStepRow(discussionReplyStep(0, 0, 0), "SECRET_TURN0_PRIVATE_REPLY", "agent"),
+        ];
+
+        const longReplyText = [
+          "LONG_DISC_REPLY_START",
+          "https://hooks.test/api/hooks/reply-hook/SECRET_REPLY_HOOK",
+          "/api/workflows/hooks/reply-wf/SECRET_REPLY_WF",
+          "architecture-detail ".repeat(140),
+          "LONG_DISC_REPLY_END",
+        ].join(" ");
+        expect(longReplyText.length).toBeGreaterThan(2_000);
+
+        const publicTurnsCreated: Array<number> = [];
+        for (let turn = 1; turn <= 131; turn += 1) {
+          if (turn === 2) {
+            bigDiscSteps.push(
+              makeOptionAStepRow(discussionMessageStep(turn), {
+                visibility: "single",
+                audience: [0],
+                recipients: [0],
+                automatic: false,
+                quotes: [],
+                question: "SECRET_PRIVATE_SINGLE_QUESTION",
+                models,
+              }),
+              makeOptionAStepRow(
+                discussionReplyStep(turn, 0, 0),
+                "SECRET_PRIVATE_SINGLE_REPLY",
+                "agent",
+              ),
+            );
+            continue;
+          }
+          if (turn === 5) {
+            bigDiscSteps.push(
+              makeOptionAStepRow(discussionMessageStep(turn), {
+                visibility: "independent",
+                recipients: [0, 1],
+                automatic: false,
+                quotes: [],
+                question: "SECRET_UNSHARED_INDEP_QUESTION",
+                models,
+              }),
+              makeOptionAStepRow(
+                discussionReplyStep(turn, 0, 0),
+                "SECRET_UNSHARED_INDEP_REPLY_0",
+                "agent",
+              ),
+              makeOptionAStepRow(
+                discussionReplyStep(turn, 0, 1),
+                "PUBLISHED_QUOTE_FROM_INDEP_1 https://hooks.test/api/hooks/qhook/SECRET_QUOTE_HOOK",
+                "agent",
+              ),
+            );
+            continue;
+          }
+          if (turn === 10) {
+            bigDiscSteps.push(
+              makeOptionAStepRow(discussionMessageStep(turn), {
+                visibility: "group",
+                audience: [0, 1],
+                recipients: [0, 1],
+                automatic: false,
+                quotes: [],
+                question: "SECRET_PRIVATE_GROUP_QUESTION",
+                models,
+              }),
+              makeOptionAStepRow(
+                discussionReplyStep(turn, 0, 0),
+                "SECRET_PRIVATE_GROUP_REPLY",
+                "agent",
+              ),
+            );
+            continue;
+          }
+
+          publicTurnsCreated.push(turn);
+          const question =
+            turn === 1
+              ? "/api/hooks/h/SECH1 /api/workflows/hooks/w/SECW1"
+              : turn === 6
+                ? "Public round quoting independent reply https://hooks.test/api/hooks/q6/SECRET_Q6_HOOK and /api/workflows/hooks/q6w/SECRET_Q6_WF"
+                : turn === 20
+                  ? "Stage review checkpoint for export pipeline"
+                  : `Public question for turn ${turn}`;
+
+          const messagePayload: Record<string, unknown> = {
+            visibility: "public",
+            recipients: [0, 1, 2],
+            automatic: false,
+            quotes: turn === 6 ? [discussionReplyStep(5, 0, 1)] : [],
+            question,
+            models,
+          };
+
+          if (turn === 20) {
+            messagePayload.reviewTarget = {
+              threadId: linkedImplThreadId,
+              stageReviewId: "sr-option-a-1",
+              stage: "Stage 2: Export Pipeline",
+              focus: "Verify redaction and exact line indexing",
+              isFinalAudit: false,
+              frozenBranch: "feat/option-a-export",
+              frozenTargetOid: "abcdef1234567890abcdef1234567890abcdef12",
+              frozenCompareBase: "1111222233334444555566667777888899990000",
+              frozenDirty: true,
+              report: {
+                stage: "Stage 2: Export Pipeline",
+                status: "ready_for_review",
+                completed: [
+                  "Built full-history exporter https://hooks.test/api/hooks/rep1/SECRET_REPORT_HOOK",
+                ],
+                verification: [
+                  "Ran pagination checks via /api/workflows/hooks/repwf/SECRET_REPORT_WF",
+                ],
+                deviations: ["Kept colon message headings for lint rules"],
+                openQuestions: ["Should group block size stay at 20?"],
+                screenshots: [
+                  "C:\\Users\\secret-dev\\worktrees\\impl-wt\\.t3\\shots\\SECRET_SCREENSHOT_PATH.png",
+                ],
+                goalCompleted: false,
+                remainingStages: ["Final QA"],
+              },
+              screenshotImport: { submitted: 2, imported: 1 },
+            };
+          }
+
+          bigDiscSteps.push(makeOptionAStepRow(discussionMessageStep(turn), messagePayload));
+          bigDiscSteps.push(
+            makeOptionAStepRow(
+              discussionReplyStep(turn, 0, 0),
+              turn === 3 ? longReplyText : `Public reply body for turn ${turn}`,
+              "agent",
+            ),
+          );
+          if (turn === 20) {
+            bigDiscSteps.push(
+              makeOptionAStepRow(discussionSummaryStep(turn), {
+                member: 1,
+                author: "Antigravity",
+                model: "gemini-4-neon",
+                headline: "Stage 2 ready with redaction verified",
+                conclusions: [],
+                disagreements: [],
+                decisions: [],
+                markdown: "Deliverables and verification look solid.",
+                stageVerdict: {
+                  decision: "pass",
+                  reason: "All checks green",
+                  blockers: [],
+                  goalCompleted: false,
+                },
+              }),
+            );
+          }
+        }
+        expect(publicTurnsCreated.length).toBeGreaterThanOrEqual(126);
+
+        bigDiscSteps.push(
+          makeOptionAStepRow(discussionImplStep(1), {
+            threadId: linkedImplThreadId,
+            turn: 3,
+            label: "Core Exporter",
+            member: 0,
+            workspace: "worktree",
+            linkedAt: NOW_ISO,
+          }),
+          makeOptionAStepRow(discussionImplStep(2), {
+            threadId: privateOnlyImplThreadId,
+            turn: 2,
+            label: "Private Sidechat Impl",
+            member: 0,
+            workspace: "worktree",
+            linkedAt: NOW_ISO,
+          }),
+        );
+
+        const runs = new Map<string, WorkflowStore.RunRow>([
+          [
+            bigDiscRunId,
+            makeOptionADiscussionRunRow({
+              runId: bigDiscRunId,
+              title:
+                "SECRET_TURN0_PRIVATE_TITLE_OPTA https://hooks.test/api/hooks/t0/SECRET_T0_HOOK",
+              question:
+                "SECRET_TURN0_PRIVATE_TITLE_OPTA https://hooks.test/api/hooks/t0/SECRET_T0_HOOK",
+              participants,
+              turn0Chat: {
+                visibility: "single",
+                audience: [0],
+                recipients: [0],
+                automatic: false,
+                quotes: [],
+              },
+            }),
+          ],
+          [
+            privateOnlyDiscRunId,
+            makeOptionADiscussionRunRow({
+              runId: privateOnlyDiscRunId,
+              title: "SECRET_PRIVATE_ONLY_TITLE_OPTA",
+              question: "SECRET_PRIVATE_ONLY_TITLE_OPTA",
+              participants,
+              turn0Chat: {
+                visibility: "single",
+                audience: [0],
+                recipients: [0],
+                automatic: false,
+                quotes: [],
+              },
+            }),
+          ],
+        ]);
+        const stepsByRun = new Map<string, ReadonlyArray<WorkflowStore.StepRow>>([
+          [bigDiscRunId, bigDiscSteps],
+          [
+            privateOnlyDiscRunId,
+            [
+              makeOptionAStepRow(
+                discussionReplyStep(0, 0, 0),
+                "SECRET_PRIVATE_ONLY_REPLY",
+                "agent",
+              ),
+            ],
+          ],
+        ]);
+        const store: DiscussionReferenceStore = {
+          run: (id) => Effect.succeed(runs.get(id)),
+          steps: (id) => Effect.succeed(stepsByRun.get(id) ?? []),
+        };
+
+        const longThreadMsgText = [
+          "LONG_THR_MSG_START",
+          "detailed-log-entry ".repeat(240),
+          "LONG_THR_MSG_END",
+        ].join(" ");
+        expect(longThreadMsgText.length).toBeGreaterThan(4_000);
+
+        const normalThreadEntries: Array<MockTimelineEntry> = [];
+        for (let i = 1; i <= 505; i += 1) {
+          normalThreadEntries.push({
+            type: "activity",
+            text: `activity-noise-${i}`,
+            position: i * 4 + 1,
+          });
+          const marker = `THR_MSG_${String(i).padStart(4, "0")}`;
+          const text =
+            i === 12
+              ? `${marker} ${longThreadMsgText}`
+              : i === 250
+                ? `${marker} 中文架构评审记录：完整导出\nMulti-line second row\nThird row`
+                : i === 400
+                  ? `${marker} CRLF_FIRST\r\nCRLF_SECOND\r\nNUL_BEFORE\0NUL_AFTER`
+                  : i === 504
+                    ? `${marker} Plan: call https://hooks.test/api/hooks/tm/SECRET_THR_MSG_HOOK and /api/workflows/hooks/tmw/SECRET_THR_MSG_WF`
+                    : `${marker} message body ${i}`;
+          normalThreadEntries.push({
+            type: i === 504 ? "proposed_plan" : i % 2 === 1 ? "user_message" : "assistant_message",
+            text,
+            position: i * 4 + 3,
+          });
+        }
+
+        const shells = new Map<ThreadId, OrchestrationV2ThreadShell>([
+          [
+            linkedImplThreadId,
+            makeOptionAThreadShell(
+              linkedImplThreadId,
+              "Impl export pipeline https://hooks.test/api/hooks/imp1/SECRET_IMPL_HOOK",
+              {
+                branch: "feat/option-a-export",
+                worktreePath: "E:\\secret-host-worktrees\\private-wt-path",
+              },
+            ),
+          ],
+          [
+            privateOnlyImplThreadId,
+            makeOptionAThreadShell(privateOnlyImplThreadId, "SECRET_PRIVATE_IMPL_TITLE", {
+              branch: "feat/private-impl",
+              worktreePath: "E:\\secret-host-worktrees\\private-only-wt",
+            }),
+          ],
+          [
+            normalThreadId,
+            makeOptionAThreadShell(
+              normalThreadId,
+              "Normal thread https://hooks.test/api/hooks/th/SECRET_TH_HOOK /api/workflows/hooks/tw/SECRET_TH_WF",
+              {
+                branch: "feat/normal-505",
+                worktreePath: "E:\\secret-normal-wt\\never-leak",
+              },
+            ),
+          ],
+        ]);
+
+        const timelines = new Map<ThreadId, ReadonlyArray<MockTimelineEntry>>([
+          [
+            linkedImplThreadId,
+            [
+              {
+                type: "assistant_message",
+                text: "SECRET_IMPL_TRANSCRIPT_MUST_NOT_AUTO_EXPORT",
+              },
+            ],
+          ],
+          [normalThreadId, normalThreadEntries],
+        ]);
+
+        const timelineCalls: Array<{
+          readonly threadId: ThreadId;
+          readonly beforePosition: number | undefined;
+        }> = [];
+        const mockThreads = Layer.succeed(ThreadManagement.ThreadManagementService, {
+          getThreadShell: (id: ThreadId) => Effect.succeed(shells.get(id) ?? null),
+          getTimelinePage: (
+            id: ThreadId,
+            options?: ProjectionStore.ProjectionTimelinePageOptions,
+          ) => {
+            timelineCalls.push({ threadId: id, beforePosition: options?.beforePosition });
+            return Effect.succeed(
+              paginateMockTimelineEntries(id, timelines.get(id) ?? [], options),
+            );
+          },
+        } as unknown as ThreadManagement.ThreadManagementService["Service"]);
+
+        const envLayer = Layer.mergeAll(
+          mockThreads,
+          Layer.succeed(ServerConfig.ServerConfig, {
+            attachmentsDir,
+          } as unknown as ServerConfig.ServerConfig["Service"]),
+          Layer.succeed(ServerEnvironment.ServerEnvironment, {
+            getEnvironmentId: Effect.succeed(ENV_ID),
+          } as unknown as ServerEnvironment.ServerEnvironment["Service"]),
+        );
+
+        const discRecord = discussionContextRecord(
+          { environmentId: ENV_ID, runId: bigDiscRunId },
+          "SPOOFED_CLIENT_DISC_LABEL",
+        );
+        const privateOnlyRecord = discussionContextRecord(
+          { environmentId: ENV_ID, runId: privateOnlyDiscRunId },
+          "SECRET_PRIVATE_ONLY_TITLE_OPTA",
+        );
+        const threadRecord = threadContextRecord(
+          { environmentId: ENV_ID, threadId: normalThreadId },
+          "SPOOFED_CLIENT_THREAD_LABEL",
+        );
+
+        const materials = {
+          attachments: [],
+          context: { version: 1 as const, records: [discRecord, threadRecord] },
+        };
+        const frozen = yield* freezeDiscussionConversationReferences({
+          runId: "disc-option-a-caller",
+          turn: 0,
+          materials,
+          store,
+        }).pipe(Effect.provide(envLayer));
+
+        expect(frozen.kind).toBe("written");
+        if (frozen.kind !== "written") return;
+        expect(frozen.attachment.type).toBe("file");
+        expect(frozen.attachment.mimeType).toBe("text/markdown");
+        expect(frozen.attachment.name).toBe("referenced-conversations.md");
+        expect(frozen.attachment.source).toEqual({ _tag: "pasted-text" });
+
+        const savedPath = resolveAttachmentPath({ attachmentsDir, attachment: frozen.attachment });
+        expect(savedPath).not.toBeNull();
+        const content = NodeFS.readFileSync(savedPath!, "utf8");
+        expect(frozen.attachment.sizeBytes).toBe(Buffer.byteLength(content, "utf8"));
+
+        const memberPrompt = rewriteConversationReferencesForMemberPrompt(
+          `Review ${formatComposerContextReference(discRecord)} and ${formatComposerContextReference(threadRecord)}`,
+          materials,
+          frozen,
+        );
+        expect(memberPrompt).toContain("referenced-conversations.md");
+        expect(memberPrompt).not.toContain("t3_thread_read");
+        expect(memberPrompt).not.toContain("t3_discussion_read");
+        expect(memberPrompt).not.toContain("LONG_DISC_REPLY_START");
+        expect(memberPrompt).not.toContain("THR_MSG_0001");
+        expect(memberPrompt).not.toContain("SECRET_TURN0_PRIVATE_TITLE_OPTA");
+        expect(memberPrompt).not.toContain("SECH1");
+        expect(memberPrompt).not.toContain("SECW1");
+        expect(memberPrompt).not.toContain("SECRET_TH_HOOK");
+        expect(memberPrompt).not.toContain("SECRET_TH_WF");
+
+        // Full 128 public rounds exported with actual turn + 1 gaps preserved.
+        expect(content).toContain("### Public Round 2\n");
+        expect(content).toContain("### Public Round 4\n");
+        expect(content).toContain("### Public Round 7\n");
+        expect(content).toContain("### Public Round 12\n");
+        expect(content).toContain("### Public Round 132\n");
+        expect(content).not.toContain("### Public Round 1\n");
+        expect(content).not.toContain("### Public Round 3\n");
+        expect(content).not.toContain("### Public Round 6\n");
+        expect(content).not.toContain("### Public Round 11\n");
+
+        // >2,000-char reply, published quote, stage review report, and linked impl metadata.
+        expect(content).toContain("LONG_DISC_REPLY_START");
+        expect(content).toContain("LONG_DISC_REPLY_END");
+        expect(content).toContain("**Quoted / Shared Context:**");
+        expect(content).toContain("PUBLISHED_QUOTE_FROM_INDEP_1");
+        expect(content).toContain("**Implementation Stage Report:**");
+        expect(content).toContain("Built full-history exporter");
+        expect(content).toContain("Ran pagination checks via");
+        expect(content).toContain("Kept colon message headings for lint rules");
+        expect(content).toContain("Should group block size stay at 20?");
+        expect(content).toContain("- Branch: `feat/option-a-export`");
+        expect(content).toContain("Screenshots attached in original review: 1/2");
+        expect(content).toContain("Stage verdict: **pass**: All checks green");
+        expect(content).toContain(
+          "- Linked implementation threads (metadata only; transcripts not auto-exported):",
+        );
+        expect(content).toContain("Impl export pipeline");
+        expect(content).toContain("workspace: worktree");
+        expect(content).toContain("implementer: Codex (Core Exporter)");
+        expect(content).toContain(`thread \`${linkedImplThreadId}\``);
+        expect(content).toContain("from round 4");
+
+        // All 505 thread messages across 6 reverse-pagination pages with no duplicates or gaps.
+        const normalCalls = timelineCalls.filter((call) => call.threadId === normalThreadId);
+        expect(normalCalls).toHaveLength(6);
+        for (let i = 1; i < normalCalls.length; i += 1) {
+          expect(normalCalls[i]!.beforePosition!).toBeLessThan(normalCalls[i - 1]!.beforePosition!);
+        }
+        expect(timelineCalls.some((call) => call.threadId === linkedImplThreadId)).toBe(false);
+
+        const messageHeadings = [...content.matchAll(/^### Message (\d+): /gm)].map((m) =>
+          Number(m[1]),
+        );
+        expect(messageHeadings).toHaveLength(505);
+        expect(messageHeadings[0]).toBe(1);
+        expect(messageHeadings.at(-1)).toBe(505);
+        for (let i = 1; i <= 505; i += 1) {
+          expect(messageHeadings[i - 1]).toBe(i);
+          expect(content).toContain(`THR_MSG_${String(i).padStart(4, "0")}`);
+        }
+        expect(content).toContain("LONG_THR_MSG_START");
+        expect(content).toContain("LONG_THR_MSG_END");
+        expect(content).toContain("中文架构评审记录：完整导出\nMulti-line second row\nThird row");
+        expect(content).toContain("CRLF_FIRST\nCRLF_SECOND\nNUL_BEFORE\\0NUL_AFTER");
+        expect(content).toContain("### Message 504: Proposed Plan");
+        expect(content).not.toContain("\r");
+        expect(content).not.toContain("\0");
+
+        // Security boundary: private turns, screenshot paths, worktree paths, impl transcripts, and ALL webhook secrets must be absent.
+        for (const forbidden of [
+          "SECRET_TURN0_PRIVATE_TITLE_OPTA",
+          "SECRET_TURN0_PRIVATE_REPLY",
+          "SECRET_PRIVATE_SINGLE_QUESTION",
+          "SECRET_PRIVATE_SINGLE_REPLY",
+          "SECRET_UNSHARED_INDEP_QUESTION",
+          "SECRET_UNSHARED_INDEP_REPLY_0",
+          "SECRET_PRIVATE_GROUP_QUESTION",
+          "SECRET_PRIVATE_GROUP_REPLY",
+          "SECRET_SCREENSHOT_PATH.png",
+          "secret-dev",
+          "secret-host-worktrees",
+          "private-wt-path",
+          "secret-normal-wt",
+          "SECRET_IMPL_TRANSCRIPT_MUST_NOT_AUTO_EXPORT",
+          "SECRET_PRIVATE_IMPL_TITLE",
+          privateOnlyImplThreadId,
+          "SECRET_T0_HOOK",
+          "SECH1",
+          "SECW1",
+          "SECRET_Q6_HOOK",
+          "SECRET_Q6_WF",
+          "SECRET_REPLY_HOOK",
+          "SECRET_REPLY_WF",
+          "SECRET_QUOTE_HOOK",
+          "SECRET_REPORT_HOOK",
+          "SECRET_REPORT_WF",
+          "SECRET_IMPL_HOOK",
+          "SECRET_TH_HOOK",
+          "SECRET_TH_WF",
+          "SECRET_THR_MSG_HOOK",
+          "SECRET_THR_MSG_WF",
+        ]) {
+          expect(content).not.toContain(forbidden);
+        }
+        expect(content).toContain("/api/hooks/h/[withheld]");
+        expect(content).toContain("/api/workflows/hooks/w/[redacted]");
+        expect(content).toContain("/api/hooks/rep1/[withheld]");
+        expect(content).toContain("/api/workflows/hooks/repwf/[redacted]");
+        expect(content).toContain("/api/hooks/th/[withheld]");
+        expect(content).toContain("/api/workflows/hooks/tw/[redacted]");
+
+        // Every L<start>-L<end> range in TOC and both section indexes matches exact 1-indexed lines.
+        verifyFrozenReferencesLineIndexes(content, 2);
+
+        // resolveSafeDiscussionReferenceLabels also redacts webhook tokens and hides private Turn 0 titles.
+        const safeLabels = yield* resolveSafeDiscussionReferenceLabels({
+          materials: {
+            attachments: [],
+            context: { version: 1, records: [discRecord, privateOnlyRecord, threadRecord] },
+          },
+          currentRunId: "disc-option-a-caller",
+          store,
+        }).pipe(Effect.provide(envLayer));
+        expect(safeLabels[discRecord.contextId]).toBe("/api/hooks/h/[withheld]…");
+        expect(safeLabels[discRecord.contextId]).not.toContain("SECH1");
+        expect(safeLabels[discRecord.contextId]).not.toContain("SECW1");
+        expect(safeLabels[privateOnlyRecord.contextId]).toBe("Multi-agent discussion");
+        expect(safeLabels[threadRecord.contextId]).toContain("/api/hooks/th/[withheld]");
+        expect(safeLabels[threadRecord.contextId]).toContain("/api/workflows/hooks/tw/[redacted]");
+        expect(safeLabels[threadRecord.contextId]).not.toContain("SECRET_TH_HOOK");
+        expect(safeLabels[threadRecord.contextId]).not.toContain("SECRET_TH_WF");
+      }),
+    ).pipe(Effect.provide(layerNode)),
+);
+
+it.effect(
+  "Option A references: 8 MiB water-filling budget, inline fallback, pagination errors, and replay determinism",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-option-a-budget-" });
+        const attachmentsDir = NodePath.join(root, "attachments");
+        yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+
+        const participants = [
+          { name: "Codex", instanceId: PROVIDER_A, model: "gpt-6.3-astra" },
+          { name: "Antigravity", instanceId: PROVIDER_B, model: "gemini-4-neon" },
+        ] as const;
+        const models = participants.map(({ model }) => ({ model }));
+
+        const buildPublicDiscussionFixture = (
+          runId: string,
+          title: string,
+          roundCount: number,
+          replyFactory: (roundNum: number) => string,
+        ) => {
+          const runRow = makeOptionADiscussionRunRow({
+            runId,
+            title,
+            question: `${title} round 1 question`,
+            participants,
+            turn0Chat: {
+              visibility: "public",
+              recipients: [0, 1],
+              automatic: false,
+              quotes: [],
+            },
+          });
+          const steps: Array<WorkflowStore.StepRow> = [
+            makeOptionAStepRow(discussionReplyStep(0, 0, 0), replyFactory(1), "agent"),
+          ];
+          for (let turn = 1; turn < roundCount; turn += 1) {
+            const roundNum = turn + 1;
+            steps.push(
+              makeOptionAStepRow(discussionMessageStep(turn), {
+                visibility: "public",
+                recipients: [0, 1],
+                automatic: false,
+                quotes: [],
+                question: `${title} round ${roundNum} question`,
+                models,
+              }),
+              makeOptionAStepRow(discussionReplyStep(turn, 0, 0), replyFactory(roundNum), "agent"),
+            );
+          }
+          return { runRow, steps };
+        };
+
+        // 1. Multi-ref >8 MiB cap: 1 huge multi-MiB CJK+ASCII discussion + 4 smaller refs.
+        const hugeChunk = "架构设计payload ".repeat(5_500);
+        const hugeFixture = buildPublicDiscussionFixture(
+          "disc-huge-budget",
+          "Huge Discussion",
+          100,
+          (roundNum) => `HUGE_R${roundNum}_START ${hugeChunk} HUGE_R${roundNum}_END`,
+        );
+        const smallDisc1 = buildPublicDiscussionFixture(
+          "disc-small-1",
+          "Small Discussion 1",
+          3,
+          (roundNum) => `SMALL_DISC_1_R${roundNum}_INTACT`,
+        );
+        const smallDisc2 = buildPublicDiscussionFixture(
+          "disc-small-2",
+          "Small Discussion 2",
+          3,
+          (roundNum) => `SMALL_DISC_2_R${roundNum}_INTACT`,
+        );
+        const inlineDisc = buildPublicDiscussionFixture(
+          "disc-inline-30",
+          "Inline Discussion",
+          30,
+          (roundNum) => `INLINE_DISC_R${roundNum} ${"inline-disc-body ".repeat(85)}`,
+        );
+
+        const runs = new Map<string, WorkflowStore.RunRow>([
+          [hugeFixture.runRow.run_id, hugeFixture.runRow],
+          [smallDisc1.runRow.run_id, smallDisc1.runRow],
+          [smallDisc2.runRow.run_id, smallDisc2.runRow],
+          [inlineDisc.runRow.run_id, inlineDisc.runRow],
+        ]);
+        const stepsByRun = new Map<string, ReadonlyArray<WorkflowStore.StepRow>>([
+          [hugeFixture.runRow.run_id, hugeFixture.steps],
+          [smallDisc1.runRow.run_id, smallDisc1.steps],
+          [smallDisc2.runRow.run_id, smallDisc2.steps],
+          [inlineDisc.runRow.run_id, inlineDisc.steps],
+        ]);
+        const store: DiscussionReferenceStore = {
+          run: (id) => Effect.succeed(runs.get(id)),
+          steps: (id) => Effect.succeed(stepsByRun.get(id) ?? []),
+        };
+
+        const smallThr1Id = ThreadId.make("thread:small-1");
+        const smallThr2Id = ThreadId.make("thread:small-2");
+        const inlineThrId = ThreadId.make("thread:inline-30");
+        const page1FailThrId = ThreadId.make("thread:page1-fail");
+        const midFailThrId = ThreadId.make("thread:mid-fail");
+        const emptyThrId = ThreadId.make("thread:empty");
+
+        const shells = new Map<ThreadId, OrchestrationV2ThreadShell>([
+          [smallThr1Id, makeOptionAThreadShell(smallThr1Id, "Small Thread 1")],
+          [smallThr2Id, makeOptionAThreadShell(smallThr2Id, "Small Thread 2")],
+          [inlineThrId, makeOptionAThreadShell(inlineThrId, "Inline Thread")],
+          [page1FailThrId, makeOptionAThreadShell(page1FailThrId, "Page 1 Fail Thread")],
+          [midFailThrId, makeOptionAThreadShell(midFailThrId, "Mid Fail Thread")],
+          [emptyThrId, makeOptionAThreadShell(emptyThrId, "Empty Thread")],
+        ]);
+        const timelines = new Map<ThreadId, ReadonlyArray<MockTimelineEntry>>([
+          [
+            smallThr1Id,
+            [
+              { type: "user_message", text: "SMALL_THR_1_M1_INTACT" },
+              { type: "assistant_message", text: "SMALL_THR_1_M2_INTACT" },
+            ],
+          ],
+          [
+            smallThr2Id,
+            [
+              { type: "user_message", text: "SMALL_THR_2_M1_INTACT" },
+              { type: "assistant_message", text: "SMALL_THR_2_M2_INTACT" },
+            ],
+          ],
+          [
+            inlineThrId,
+            Array.from({ length: 30 }, (_, idx) => ({
+              type: idx % 2 === 0 ? ("user_message" as const) : ("assistant_message" as const),
+              text: `INLINE_THR_M${idx + 1} ${"inline-thread-body ".repeat(85)}`,
+              position: idx * 3 + 2,
+            })),
+          ],
+          [
+            midFailThrId,
+            Array.from({ length: 150 }, (_, idx) => ({
+              type: idx % 2 === 0 ? ("user_message" as const) : ("assistant_message" as const),
+              text: `MID_FAIL_MSG_${idx + 1}`,
+              position: idx * 2 + 1,
+            })),
+          ],
+          [emptyThrId, []],
+        ]);
+
+        const mockThreads = Layer.succeed(ThreadManagement.ThreadManagementService, {
+          getThreadShell: (id: ThreadId) => Effect.succeed(shells.get(id) ?? null),
+          getTimelinePage: (
+            id: ThreadId,
+            options?: ProjectionStore.ProjectionTimelinePageOptions,
+          ) => {
+            if (id === page1FailThrId) {
+              return Effect.fail(new Error("simulated page 1 timeline failure") as never);
+            }
+            if (
+              id === midFailThrId &&
+              options?.beforePosition !== undefined &&
+              options.beforePosition < Number.POSITIVE_INFINITY
+            ) {
+              return Effect.fail(new Error("simulated page 2 timeline failure") as never);
+            }
+            return Effect.succeed(
+              paginateMockTimelineEntries(id, timelines.get(id) ?? [], options),
+            );
+          },
+        } as unknown as ThreadManagement.ThreadManagementService["Service"]);
+
+        const baseEnvLayer = Layer.mergeAll(
+          mockThreads,
+          Layer.succeed(ServerEnvironment.ServerEnvironment, {
+            getEnvironmentId: Effect.succeed(ENV_ID),
+          } as unknown as ServerEnvironment.ServerEnvironment["Service"]),
+        );
+        const fileEnvLayer = Layer.mergeAll(
+          baseEnvLayer,
+          Layer.succeed(ServerConfig.ServerConfig, {
+            attachmentsDir,
+          } as unknown as ServerConfig.ServerConfig["Service"]),
+        );
+
+        const fiveRefMaterials = {
+          attachments: [],
+          context: {
+            version: 1 as const,
+            records: [
+              discussionContextRecord({ environmentId: ENV_ID, runId: "disc-huge-budget" }, "Huge"),
+              discussionContextRecord({ environmentId: ENV_ID, runId: "disc-small-1" }, "Small 1"),
+              discussionContextRecord({ environmentId: ENV_ID, runId: "disc-small-2" }, "Small 2"),
+              threadContextRecord({ environmentId: ENV_ID, threadId: smallThr1Id }, "Small T1"),
+              threadContextRecord({ environmentId: ENV_ID, threadId: smallThr2Id }, "Small T2"),
+            ],
+          },
+        };
+        const frozenCap = yield* freezeDiscussionConversationReferences({
+          runId: "disc-budget-caller",
+          turn: 0,
+          materials: fiveRefMaterials,
+          store,
+        }).pipe(Effect.provide(fileEnvLayer));
+
+        expect(frozenCap.kind).toBe("written");
+        if (frozenCap.kind !== "written") return;
+        const capBytesLimit = 8 * 1024 * 1024;
+        expect(frozenCap.attachment.sizeBytes).toBeLessThanOrEqual(capBytesLimit);
+        expect(frozenCap.attachment.sizeBytes).toBeGreaterThan(6 * 1024 * 1024);
+
+        const capPath = resolveAttachmentPath({ attachmentsDir, attachment: frozenCap.attachment });
+        const capContent = NodeFS.readFileSync(capPath!, "utf8");
+        expect(Buffer.byteLength(capContent, "utf8")).toBe(frozenCap.attachment.sizeBytes);
+        expect(capContent).toContain("_Earlier rounds omitted (");
+        expect(capContent).not.toContain("HUGE_R1_START");
+        expect(capContent).toContain("### Public Round 100\n");
+        expect(capContent).toContain("HUGE_R100_START");
+        expect(capContent).toContain("HUGE_R100_END");
+        for (const smallMarker of [
+          "SMALL_DISC_1_R1_INTACT",
+          "SMALL_DISC_1_R3_INTACT",
+          "SMALL_DISC_2_R1_INTACT",
+          "SMALL_DISC_2_R3_INTACT",
+          "SMALL_THR_1_M1_INTACT",
+          "SMALL_THR_1_M2_INTACT",
+          "SMALL_THR_2_M1_INTACT",
+          "SMALL_THR_2_M2_INTACT",
+        ]) {
+          expect(capContent).toContain(smallMarker);
+        }
+        expect(capContent).not.toContain("_Earlier messages omitted");
+        verifyFrozenReferencesLineIndexes(capContent, 5);
+
+        // Deterministic attachment ID when freezing the same turn again.
+        const frozenCapAgain = yield* freezeDiscussionConversationReferences({
+          runId: "disc-budget-caller",
+          turn: 0,
+          materials: fiveRefMaterials,
+          store,
+        }).pipe(Effect.provide(fileEnvLayer));
+        expect(frozenCapAgain.kind).toBe("written");
+        if (frozenCapAgain.kind === "written") {
+          expect(frozenCapAgain.attachment.id).toBe(frozenCap.attachment.id);
+          expect(frozenCapAgain.attachment.sizeBytes).toBe(frozenCap.attachment.sizeBytes);
+        }
+
+        // 2. Inline fallback (ServerConfig omitted): newest-first within 12_000 chars.
+        const inlineResult = yield* freezeDiscussionConversationReferences({
+          runId: "disc-inline-caller",
+          turn: 0,
+          materials: {
+            attachments: [],
+            context: {
+              version: 1,
+              records: [
+                discussionContextRecord(
+                  { environmentId: ENV_ID, runId: "disc-inline-30" },
+                  "Inline Disc",
+                ),
+                threadContextRecord({ environmentId: ENV_ID, threadId: inlineThrId }, "Inline Thr"),
+              ],
+            },
+          },
+          store,
+        }).pipe(Effect.provide(baseEnvLayer));
+        expect(inlineResult.kind).toBe("inline_fallback");
+        if (inlineResult.kind !== "inline_fallback") return;
+        expect(inlineResult.inlineMarkdown.length).toBeLessThanOrEqual(12_000);
+        expect(inlineResult.inlineMarkdown).toContain("### Public Round 30\n");
+        expect(inlineResult.inlineMarkdown).toContain("INLINE_DISC_R30");
+        expect(inlineResult.inlineMarkdown).toContain("INLINE_THR_M30");
+        expect(inlineResult.inlineMarkdown).not.toContain("INLINE_DISC_R1 ");
+        expect(inlineResult.inlineMarkdown).not.toContain("INLINE_THR_M1 ");
+        expect(inlineResult.inlineMarkdown).toContain("_Earlier rounds omitted (");
+        expect(inlineResult.inlineMarkdown).toContain("_Earlier messages omitted (");
+        verifyFrozenReferencesLineIndexes(inlineResult.inlineMarkdown, 2);
+
+        // 3. Pagination error on page 1 and mid-load vs genuine empty thread.
+        const errResult = yield* freezeDiscussionConversationReferences({
+          runId: "disc-err-caller",
+          turn: 0,
+          materials: {
+            attachments: [],
+            context: {
+              version: 1,
+              records: [
+                threadContextRecord({ environmentId: ENV_ID, threadId: page1FailThrId }, "P1 Fail"),
+                threadContextRecord({ environmentId: ENV_ID, threadId: midFailThrId }, "Mid Fail"),
+                threadContextRecord({ environmentId: ENV_ID, threadId: emptyThrId }, "Empty"),
+              ],
+            },
+          },
+          store,
+        }).pipe(Effect.provide(fileEnvLayer));
+        expect(errResult.kind).toBe("written");
+        if (errResult.kind !== "written") return;
+        const errPath = resolveAttachmentPath({ attachmentsDir, attachment: errResult.attachment });
+        const errContent = NodeFS.readFileSync(errPath!, "utf8");
+        const errSections = errContent.split("\n\n---\n\n");
+        const page1Section = errSections.find((s) => s.includes("## Thread: Page 1 Fail Thread"));
+        const midFailSection = errSections.find((s) => s.includes("## Thread: Mid Fail Thread"));
+        const emptySection = errSections.find((s) => s.includes("## Thread: Empty Thread"));
+        expect(page1Section).toContain("- Status: Unavailable (failed to load thread history).");
+        expect(page1Section).not.toContain("(no messages recorded yet)");
+        expect(midFailSection).toContain(
+          "_Earlier messages omitted (failed to load earlier thread history;",
+        );
+        expect(midFailSection).toContain("MID_FAIL_MSG_150");
+        expect(midFailSection).toContain("MID_FAIL_MSG_51");
+        expect(midFailSection).not.toContain("MID_FAIL_MSG_1\n");
+        expect(midFailSection).not.toContain("(no messages recorded yet)");
+        expect(emptySection).toContain("- Messages: (no messages recorded yet)");
+        verifyFrozenReferencesLineIndexes(errContent, 3);
+
+        // 4. WorkflowEngine replay determinism: mutating source discussion/thread after freeze
+        // must still replay from the frozen refs-<turn> step without re-reading sources.
+        const replayThreadId = ThreadId.make("thread:replay-source");
+        let replayThreadTitle = "Original Replay Thread";
+        let replayThreadEntries: ReadonlyArray<MockTimelineEntry> = [
+          { type: "user_message", text: "ORIGINAL_REPLAY_THREAD_MSG" },
+        ];
+        let replayThreadPageCalls = 0;
+
+        const replayThreads = Layer.succeed(ThreadManagement.ThreadManagementService, {
+          getThreadShell: (id: ThreadId) =>
+            Effect.succeed(
+              id === replayThreadId
+                ? makeOptionAThreadShell(replayThreadId, replayThreadTitle)
+                : null,
+            ),
+          getTimelinePage: (
+            id: ThreadId,
+            options?: ProjectionStore.ProjectionTimelinePageOptions,
+          ) => {
+            if (id === replayThreadId) replayThreadPageCalls += 1;
+            return Effect.succeed(
+              paginateMockTimelineEntries(
+                id,
+                id === replayThreadId ? replayThreadEntries : [],
+                options,
+              ),
+            );
+          },
+        } as unknown as ThreadManagement.ThreadManagementService["Service"]);
+
+        const replayDb = NodeSqliteClient.layer({
+          filename: NodePath.join(root, "replay.sqlite"),
+        });
+        yield* Effect.provide(
+          WorkflowsMigration.pipe(
+            Effect.andThen(WorkflowSkippedRunsMigration),
+            Effect.andThen(WorkflowRunTagsMigration),
+            Effect.andThen(WorkflowMailSenderMigration),
+            Effect.andThen(WorkflowPoolsMigration),
+            Effect.andThen(WorkflowRunSubjectMigration),
+            Effect.andThen(WorkflowOpenedRunReceiptsMigration),
+            Effect.andThen(WorkflowRunTagIndexMigration),
+            Effect.andThen(WorkflowRunResultPreviewsMigration),
+          ),
+          replayDb,
+        );
+
+        type Started = Parameters<WorkflowAgents["Service"]["start"]>[0];
+        const replayStarts = yield* Queue.unbounded<Started>();
+        const replayTurns = new Map<string, Deferred.Deferred<AgentResult>>();
+        const replayAgents = Layer.succeed(
+          WorkflowAgents,
+          WorkflowAgents.of({
+            start: (input) =>
+              Effect.gen(function* () {
+                const deferred = yield* Deferred.make<AgentResult>();
+                replayTurns.set(input.key, deferred);
+                yield* Queue.offer(replayStarts, input);
+                return { threadId: input.thread ?? input.origin.step, turnId: input.key };
+              }),
+            result: ({ turnId }) => Deferred.await(replayTurns.get(turnId)!),
+            interrupt: () => Effect.succeed("stopped" as const),
+            retainMaterials: (_key, mats) =>
+              Effect.succeed({ materials: mats, release: Effect.void }),
+          }),
+        );
+        const replayConfig = Layer.succeed(ServerConfig.ServerConfig, {
+          attachmentsDir,
+        } as unknown as ServerConfig.ServerConfig["Service"]);
+        const replayEnv = Layer.succeed(ServerEnvironment.ServerEnvironment, {
+          getEnvironmentId: Effect.succeed(ENV_ID),
+        } as unknown as ServerEnvironment.ServerEnvironment["Service"]);
+
+        const replayEngine = WorkflowEngine.layer([discussion]).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              replayAgents,
+              replayDb,
+              layerGitEnv,
+              replayThreads,
+              replayConfig,
+              replayEnv,
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const workflows = yield* Workflows.Workflows;
+          const finish = (item: Started, reply: string) =>
+            Deferred.succeed(replayTurns.get(item.key)!, {
+              ending: "completed",
+              detail: "completed",
+              reply,
+            });
+
+          const { runId: srcDiscId } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: "HEAD",
+              question: "ORIGINAL_SOURCE_DISC_QUESTION",
+              mode: "chat",
+              participants: [...participants],
+              chat: { visibility: "public", recipients: [0], automatic: false, quotes: [] },
+            },
+            { idempotencyKey: "option-a-replay-src" },
+          );
+          yield* finish(yield* Queue.take(replayStarts), "Original source reply.");
+          yield* workflows.waitFor(srcDiscId, (row) => row.detail === "message-1");
+
+          const srcDiscRef = discussionContextRecord(
+            { environmentId: ENV_ID, runId: srcDiscId },
+            "Source Disc",
+          );
+          const replayThrRef = threadContextRecord(
+            { environmentId: ENV_ID, threadId: replayThreadId },
+            "Original Replay Thread",
+          );
+
+          const { runId: mainReplayId } = yield* workflows.start(
+            DISCUSSION_WORKFLOW,
+            {
+              project: PROJ_A,
+              baseRef: "HEAD",
+              question: `Check ${formatComposerContextReference(srcDiscRef)} and ${formatComposerContextReference(replayThrRef)}`,
+              mode: "chat",
+              participants: [...participants],
+              chat: {
+                visibility: "public",
+                recipients: [0],
+                automatic: false,
+                quotes: [],
+                materials: {
+                  attachments: [],
+                  context: { version: 1, records: [srcDiscRef, replayThrRef] },
+                },
+              },
+            },
+            { idempotencyKey: "option-a-replay-main" },
+          );
+          const turn0Start = yield* Queue.take(replayStarts);
+          const turn0File = turn0Start.materials?.attachments[0];
+          expect(turn0File?.name).toBe("referenced-conversations.md");
+          yield* finish(turn0Start, "Initial review complete.");
+          yield* workflows.waitFor(mainReplayId, (row) => row.detail === "message-1");
+
+          const beforeDetail = yield* workflows.get(mainReplayId);
+          const beforeRefStep = beforeDetail.steps.find(
+            (step) => step.name === discussionReferencesStep(0),
+          );
+          const beforeFrozen = decodeFrozenDiscussionReferencesResult(beforeRefStep?.result);
+          expect(beforeFrozen?.kind).toBe("written");
+          if (beforeFrozen?.kind !== "written") return;
+          const frozenFilePath = resolveAttachmentPath({
+            attachmentsDir,
+            attachment: beforeFrozen.attachment,
+          });
+          const beforeDiskContent = NodeFS.readFileSync(frozenFilePath!, "utf8");
+          expect(beforeDiskContent).toContain("ORIGINAL_REPLAY_THREAD_MSG");
+          expect(beforeDiskContent).toContain("ORIGINAL_SOURCE_DISC_QUESTION");
+
+          // Mutate both the source thread and source discussion, then close and reopen to force replay.
+          replayThreadTitle = "MUTATED_THREAD_TITLE_AFTER_FREEZE";
+          replayThreadEntries = [{ type: "user_message", text: "MUTATED_THREAD_MSG_AFTER_FREEZE" }];
+          yield* workflows.updateDiscussion({
+            runId: srcDiscId,
+            turn: 1,
+            action: {
+              _tag: "send",
+              id: "option-a-mutate-src",
+              message: {
+                visibility: "public",
+                recipients: [0],
+                automatic: false,
+                quotes: [],
+                question: "MUTATED_SOURCE_DISC_TURN",
+                models: [...models],
+              },
+            },
+          });
+          yield* finish(yield* Queue.take(replayStarts), "Mutated source reply.");
+          yield* workflows.waitFor(srcDiscId, (row) => row.detail === "message-2");
+
+          replayThreadPageCalls = 0;
+          yield* workflows.cancel(mainReplayId, "close before replay");
+          yield* workflows.waitFor(mainReplayId, (row) => row.status === "cancelled");
+          yield* workflows.updateDiscussion({
+            runId: mainReplayId,
+            turn: 1,
+            action: { _tag: "reopen" },
+          });
+          yield* workflows.waitFor(
+            mainReplayId,
+            (row) => row.status === "waiting" && row.detail === "message-1",
+          );
+
+          expect(replayThreadPageCalls).toBe(0);
+          const afterDetail = yield* workflows.get(mainReplayId);
+          const afterRefStep = afterDetail.steps.find(
+            (step) => step.name === discussionReferencesStep(0),
+          );
+          const afterFrozen = decodeFrozenDiscussionReferencesResult(afterRefStep?.result);
+          expect(afterFrozen).toEqual(beforeFrozen);
+
+          yield* workflows.updateDiscussion({
+            runId: mainReplayId,
+            turn: 0,
+            action: { _tag: "summarize", member: 0 },
+          });
+          const summaryAfterReplay = yield* Queue.take(replayStarts);
+          expect(summaryAfterReplay.prompt).toContain(
+            "[Referenced thread: Original Replay Thread]",
+          );
+          expect(summaryAfterReplay.prompt).not.toContain("MUTATED_THREAD_TITLE_AFTER_FREEZE");
+          yield* finish(
+            summaryAfterReplay,
+            JSON.stringify({
+              headline: "Replayed summary",
+              markdown: "Used frozen Turn 0 references cleanly.",
+              conclusions: [],
+              disagreements: [],
+              decisions: [],
+            }),
+          );
+
+          const afterDiskContent = NodeFS.readFileSync(frozenFilePath!, "utf8");
+          expect(afterDiskContent).toBe(beforeDiskContent);
+          expect(afterDiskContent).not.toContain("MUTATED_THREAD_MSG_AFTER_FREEZE");
+          expect(afterDiskContent).not.toContain("MUTATED_SOURCE_DISC_TURN");
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              replayEngine,
+              replayDb,
+              replayThreads,
+              replayConfig,
+              replayEnv,
+              WorkflowStore.layer.pipe(Layer.provide(replayDb)),
+            ),
+          ),
+        );
+      }),
+    ).pipe(Effect.provide(layerNode)),
+);
+
+it.effect(
+  "Option A references: hardening for impl privacy, stack-safe lines, surplus reclaim, metadata compression, exact-fit, pagination bounds, pre-clip sanitization, and stage labels",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-option-a-harden-" });
+        const attachmentsDir = NodePath.join(root, "attachments");
+        yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+
+        const participants = [
+          { name: "Codex", instanceId: PROVIDER_A, model: "gpt-6.3-astra" },
+          { name: "Antigravity", instanceId: PROVIDER_B, model: "gemini-4-neon" },
+          { name: "Claude", instanceId: PROVIDER_A, model: "claude-sonnet-4" },
+        ] as const;
+        const models = participants.map(({ model }) => ({ model }));
+
+        const runs = new Map<string, WorkflowStore.RunRow>();
+        const stepsByRun = new Map<string, ReadonlyArray<WorkflowStore.StepRow>>();
+        const shells = new Map<ThreadId, OrchestrationV2ThreadShell>();
+        const timelines = new Map<ThreadId, ReadonlyArray<MockTimelineEntry>>();
+        const customTimelineHandlers = new Map<
+          ThreadId,
+          (
+            options?: ProjectionStore.ProjectionTimelinePageOptions,
+          ) => ReturnType<typeof paginateMockTimelineEntries>
+        >();
+
+        const store: DiscussionReferenceStore = {
+          run: (id) => Effect.succeed(runs.get(id)),
+          steps: (id) => Effect.succeed(stepsByRun.get(id) ?? []),
+        };
+
+        const mockThreads = Layer.succeed(ThreadManagement.ThreadManagementService, {
+          getThreadShell: (id: ThreadId) => Effect.succeed(shells.get(id) ?? null),
+          getTimelinePage: (
+            id: ThreadId,
+            options?: ProjectionStore.ProjectionTimelinePageOptions,
+          ) => {
+            const custom = customTimelineHandlers.get(id);
+            if (custom) return Effect.succeed(custom(options));
+            return Effect.succeed(
+              paginateMockTimelineEntries(id, timelines.get(id) ?? [], options),
+            );
+          },
+        } as unknown as ThreadManagement.ThreadManagementService["Service"]);
+
+        const baseEnvLayer = Layer.mergeAll(
+          mockThreads,
+          Layer.succeed(ServerEnvironment.ServerEnvironment, {
+            getEnvironmentId: Effect.succeed(ENV_ID),
+          } as unknown as ServerEnvironment.ServerEnvironment["Service"]),
+        );
+        const fileEnvLayer = Layer.mergeAll(
+          baseEnvLayer,
+          Layer.succeed(ServerConfig.ServerConfig, {
+            attachmentsDir,
+          } as unknown as ServerConfig.ServerConfig["Service"]),
+        );
+
+        const freezeToFile = (
+          runId: string,
+          records: ReadonlyArray<
+            ReturnType<typeof discussionContextRecord> | ReturnType<typeof threadContextRecord>
+          >,
+        ) =>
+          Effect.gen(function* () {
+            const res = yield* freezeDiscussionConversationReferences({
+              runId,
+              turn: 0,
+              materials: { attachments: [], context: { version: 1, records: [...records] } },
+              store,
+            }).pipe(Effect.provide(fileEnvLayer));
+            expect(res.kind).toBe("written");
+            if (res.kind !== "written") return { res, content: "" };
+            const path = resolveAttachmentPath({ attachmentsDir, attachment: res.attachment });
+            expect(path).not.toBeNull();
+            const content = NodeFS.readFileSync(path!, "utf8");
+            expect(Buffer.byteLength(content, "utf8")).toBe(res.attachment.sizeBytes);
+            expect(res.attachment.sizeBytes).toBeLessThanOrEqual(8 * 1024 * 1024);
+            return { res, content };
+          });
+
+        // 1. P1 #1 (private-turn impl link privacy) + P2 #9 (distinct review.stage vs review.report.stage).
+        const implAThread = ThreadId.make("thread:p1-impl-a");
+        const implBThread = ThreadId.make("thread:p1-impl-b");
+        shells.set(
+          implAThread,
+          makeOptionAThreadShell(implAThread, "Impl A Task", { branch: "feat/impl-a" }),
+        );
+        shells.set(
+          implBThread,
+          makeOptionAThreadShell(implBThread, "PRIVATE_SHELL", { branch: "PRIVATE_BRANCH" }),
+        );
+
+        const makeImplPrivacyDisc = (runId: string, includeReviewTurn: boolean) => {
+          runs.set(
+            runId,
+            makeOptionADiscussionRunRow({
+              runId,
+              title: `Impl privacy ${runId}`,
+              question: "Public Turn 1 starts impl A",
+              participants,
+              turn0Chat: {
+                visibility: "public",
+                recipients: [0, 1, 2],
+                automatic: false,
+                quotes: [],
+              },
+            }),
+          );
+          const steps: Array<WorkflowStore.StepRow> = [
+            makeOptionAStepRow(discussionReplyStep(0, 0, 0), "Public Turn 1 reply.", "agent"),
+            makeOptionAStepRow(discussionImplStep(1), {
+              threadId: implAThread,
+              turn: 0,
+              label: "public-mark",
+              member: 0,
+              workspace: "worktree",
+              linkedAt: NOW_ISO,
+            }),
+          ];
+          const privateTurn = includeReviewTurn ? 2 : 1;
+          if (includeReviewTurn) {
+            steps.push(
+              makeOptionAStepRow(discussionMessageStep(1), {
+                visibility: "public",
+                recipients: [0, 1, 2],
+                automatic: false,
+                quotes: [],
+                question: "Public Turn 2 reviews impl A",
+                models,
+                reviewTarget: {
+                  threadId: implAThread,
+                  stageReviewId: "sr-p1-1",
+                  stage: "API",
+                  report: {
+                    stage: "Migration verified",
+                    status: "ready_for_review",
+                    completed: ["Schema migrated"],
+                    verification: ["Tests green"],
+                  },
+                },
+              }),
+              makeOptionAStepRow(discussionReplyStep(1, 0, 0), "Review passed.", "agent"),
+            );
+          }
+          steps.push(
+            makeOptionAStepRow(discussionMessageStep(privateTurn), {
+              visibility: "single",
+              audience: [0],
+              recipients: [0],
+              automatic: false,
+              quotes: [],
+              question: "Private sidechat relinks impl A",
+              models,
+            }),
+            makeOptionAStepRow(
+              discussionReplyStep(privateTurn, 0, 0),
+              "Private relink reply.",
+              "agent",
+            ),
+            makeOptionAStepRow(discussionImplStep(2), {
+              threadId: implAThread,
+              turn: privateTurn,
+              label: "private-mark",
+              member: 1,
+              workspace: "root",
+              linkedAt: NOW_ISO,
+            }),
+          );
+          stepsByRun.set(runId, steps);
+        };
+
+        makeImplPrivacyDisc("disc-p1-with-review", true);
+        makeImplPrivacyDisc("disc-p1-no-review", false);
+
+        runs.set(
+          "disc-p1-private-only-reviewed",
+          makeOptionADiscussionRunRow({
+            runId: "disc-p1-private-only-reviewed",
+            title: "SECRET_PRIVATE_TURN0_IMPL_B",
+            question: "SECRET_PRIVATE_TURN0_IMPL_B",
+            participants,
+            turn0Chat: {
+              visibility: "single",
+              audience: [0],
+              recipients: [0],
+              automatic: false,
+              quotes: [],
+            },
+          }),
+        );
+        stepsByRun.set("disc-p1-private-only-reviewed", [
+          makeOptionAStepRow(discussionReplyStep(0, 0, 0), "Private turn 0 reply.", "agent"),
+          makeOptionAStepRow(discussionImplStep(1), {
+            threadId: implBThread,
+            turn: 0,
+            label: "secret-private-impl-label",
+            member: 1,
+            workspace: "worktree",
+            linkedAt: NOW_ISO,
+          }),
+          makeOptionAStepRow(discussionMessageStep(1), {
+            visibility: "public",
+            recipients: [0, 1, 2],
+            automatic: false,
+            quotes: [],
+            question: "Public review of privately linked impl B",
+            models,
+            reviewTarget: {
+              threadId: implBThread,
+              stageReviewId: "sr-p1-b",
+              stage: "Audit",
+            },
+          }),
+          makeOptionAStepRow(discussionReplyStep(1, 0, 0), "Audited impl B.", "agent"),
+        ]);
+
+        const { content: implContent } = yield* freezeToFile("caller-p1-1", [
+          discussionContextRecord({ environmentId: ENV_ID, runId: "disc-p1-with-review" }, "R1"),
+          discussionContextRecord({ environmentId: ENV_ID, runId: "disc-p1-no-review" }, "R2"),
+          discussionContextRecord(
+            { environmentId: ENV_ID, runId: "disc-p1-private-only-reviewed" },
+            "R3",
+          ),
+        ]);
+        const implSections = implContent.split("\n\n---\n\n");
+        const withReviewSec = implSections.find((s) =>
+          s.includes("## Discussion: Impl privacy disc-p1-with-review"),
+        )!;
+        const noReviewSec = implSections.find((s) =>
+          s.includes("## Discussion: Impl privacy disc-p1-no-review"),
+        )!;
+        const privReviewedSec = implSections.find((s) =>
+          s.includes("## Discussion: Public review of privately linked impl B"),
+        )!;
+        for (const sec of [withReviewSec, noReviewSec]) {
+          expect(sec).toContain("public-mark");
+          expect(sec).toContain("from round 1");
+          expect(sec).toContain("workspace: worktree");
+          expect(sec).not.toContain("private-mark");
+          expect(sec).not.toContain("from round 2");
+          expect(sec).not.toContain("from round 3");
+          expect(sec).not.toContain("workspace: root");
+        }
+        // P2 #9: distinct review.stage and review.report.stage are both emitted.
+        expect(withReviewSec).toContain("- Stage: API");
+        expect(withReviewSec).toContain("- Report stage: Migration verified");
+        // Private-only link reviewed publicly exports Thread ID only without private metadata or live shell enrichment.
+        expect(privReviewedSec).toContain(`  - Thread ID: \`${implBThread}\``);
+        expect(privReviewedSec).not.toContain("PRIVATE_SHELL");
+        expect(privReviewedSec).not.toContain("PRIVATE_BRANCH");
+        expect(privReviewedSec).not.toContain("secret-private-impl-label");
+        expect(privReviewedSec).not.toContain("implementer:");
+        expect(privReviewedSec).not.toContain("workspace: worktree");
+        expect(privReviewedSec).not.toContain("from round 1");
+        verifyFrozenReferencesLineIndexes(implContent, 3);
+
+        // R2 P1 #1: public `root` link + private `worktree` link on same thread preserves `workspace: root`,
+        // and unlinking removes the thread completely.
+        const rootImplThread = ThreadId.make("thread:r2-p1-1-root");
+        shells.set(
+          rootImplThread,
+          makeOptionAThreadShell(rootImplThread, "Root Impl", { branch: "feat/root-impl" }),
+        );
+        runs.set(
+          "disc-r2-p1-1-root",
+          makeOptionADiscussionRunRow({
+            runId: "disc-r2-p1-1-root",
+            title: "Root vs Private Worktree",
+            question: "Public Turn 1 links root impl",
+            participants,
+            turn0Chat: {
+              visibility: "public",
+              recipients: [0, 1, 2],
+              automatic: false,
+              quotes: [],
+            },
+          }),
+        );
+        const rootVsPrivSteps: Array<WorkflowStore.StepRow> = [
+          makeOptionAStepRow(discussionReplyStep(0, 0, 0), "Linked root.", "agent"),
+          makeOptionAStepRow(discussionImplStep(1), {
+            threadId: rootImplThread,
+            turn: 0,
+            label: "public-root",
+            member: 0,
+            workspace: "root",
+            linkedAt: NOW_ISO,
+          }),
+          makeOptionAStepRow(discussionMessageStep(1), {
+            visibility: "single",
+            audience: [0],
+            recipients: [0],
+            automatic: false,
+            quotes: [],
+            question: "Private sidechat relinks as worktree",
+            models,
+          }),
+          makeOptionAStepRow(discussionReplyStep(1, 0, 0), "Private worktree reply.", "agent"),
+          makeOptionAStepRow(discussionImplStep(2), {
+            threadId: rootImplThread,
+            turn: 1,
+            label: "private-wt",
+            member: 1,
+            workspace: "worktree",
+            linkedAt: NOW_ISO,
+          }),
+        ];
+        stepsByRun.set("disc-r2-p1-1-root", rootVsPrivSteps);
+        const { content: rootVsPrivContent } = yield* freezeToFile("caller-r2-p1-1-root", [
+          discussionContextRecord({ environmentId: ENV_ID, runId: "disc-r2-p1-1-root" }, "Root"),
+        ]);
+        expect(rootVsPrivContent).toContain("workspace: root");
+        expect(rootVsPrivContent).toContain("public-root");
+        expect(rootVsPrivContent).not.toContain("workspace: worktree");
+        expect(rootVsPrivContent).not.toContain("private-wt");
+
+        stepsByRun.set("disc-r2-p1-1-root", [
+          ...rootVsPrivSteps,
+          makeOptionAStepRow(discussionImplStep(3), {
+            _tag: "unlink",
+            threadId: rootImplThread,
+            unlinkedAt: NOW_ISO,
+          }),
+        ]);
+        const { content: unlinkedContent } = yield* freezeToFile("caller-r2-p1-1-unlink", [
+          discussionContextRecord({ environmentId: ENV_ID, runId: "disc-r2-p1-1-root" }, "Unlink"),
+        ]);
+        expect(unlinkedContent).not.toContain(rootImplThread);
+        expect(unlinkedContent).not.toContain("public-root");
+
+        // R2 P1 #2: assistant citations export plain selected text + optional comment only (never prefix/suffix/locators).
+        const citationSourceText =
+          "PRIVATE_CONTEXT before. Deadline Friday. /api/hooks/t/SECRET_TRAIL_HOOK";
+        const selStart = citationSourceText.indexOf("Deadline Friday.");
+        const selEnd = selStart + "Deadline Friday.".length;
+        const selector = createAssistantTextSelector(citationSourceText, selStart, selEnd)!;
+        expect(selector.prefix).toContain("PRIVATE_CONTEXT");
+        expect(selector.suffix).toContain("SECRET_TRAIL_HOOK");
+        const plainCitation = serializeAssistantCitation({
+          version: 1,
+          environmentId: ENV_ID,
+          threadId: ThreadId.make("thread:r2-cite-origin"),
+          messageId: MessageId.make("msg-r2-cite-origin"),
+          ...selector,
+        });
+        const commentedCitation = serializeAssistantCitation({
+          version: 1,
+          environmentId: ENV_ID,
+          threadId: ThreadId.make("thread:r2-cite-origin"),
+          messageId: MessageId.make("msg-r2-cite-origin"),
+          ...selector,
+          comment: "Confirm via /api/workflows/hooks/cmt/SECRET_CMT_WF",
+        });
+
+        const citeThr = ThreadId.make("thread:r2-p1-2-cite");
+        shells.set(citeThr, makeOptionAThreadShell(citeThr, "Citation Thread"));
+        timelines.set(citeThr, [
+          { type: "user_message", text: `Thread note: ${plainCitation} and ${commentedCitation}` },
+        ]);
+        runs.set(
+          "disc-r2-p1-2-cite",
+          makeOptionADiscussionRunRow({
+            runId: "disc-r2-p1-2-cite",
+            title: "Citation Disc",
+            question: `Private turn quote: ${commentedCitation}`,
+            participants,
+            turn0Chat: {
+              visibility: "single",
+              audience: [0],
+              recipients: [0],
+              automatic: false,
+              quotes: [],
+            },
+          }),
+        );
+        stepsByRun.set("disc-r2-p1-2-cite", [
+          makeOptionAStepRow(discussionReplyStep(0, 0, 0), "Private cite reply.", "agent"),
+          makeOptionAStepRow(discussionMessageStep(1), {
+            visibility: "public",
+            recipients: [0, 1, 2],
+            automatic: false,
+            quotes: [],
+            shares: [discussionMessageStep(0)],
+            question: `Public turn quote: ${plainCitation}`,
+            models,
+          }),
+          makeOptionAStepRow(
+            discussionReplyStep(1, 0, 0),
+            `Public reply quote: ${plainCitation}`,
+            "agent",
+          ),
+        ]);
+        const { content: citeContent } = yield* freezeToFile("caller-r2-p1-2", [
+          threadContextRecord({ environmentId: ENV_ID, threadId: citeThr }, "CiteThr"),
+          discussionContextRecord(
+            { environmentId: ENV_ID, runId: "disc-r2-p1-2-cite" },
+            "CiteDisc",
+          ),
+        ]);
+        expect(citeContent).toContain("Deadline Friday.");
+        expect(citeContent).toContain("Comment: Confirm via /api/workflows/hooks/cmt/[redacted]");
+        expect(citeContent).toContain("**Quoted / Shared Context:**");
+        for (const forbidden of [
+          "PRIVATE_CONTEXT",
+          "SECRET_TRAIL_HOOK",
+          "SECRET_CMT_WF",
+          "t3-citation://",
+          "<assistant_citations>",
+          "thread:r2-cite-origin",
+          "msg-r2-cite-origin",
+          "before.",
+          "/api/hooks/t/",
+        ]) {
+          expect(citeContent).not.toContain(forbidden);
+        }
+        verifyFrozenReferencesLineIndexes(citeContent, 2);
+
+        // 2. P1 #2: stack-safe multi-line assembly (160k-line thread msg + 3 x 60k-line discussion replies).
+        const manyLinesThread = ThreadId.make("thread:p1-2-160k-lines");
+        shells.set(manyLinesThread, makeOptionAThreadShell(manyLinesThread, "160k Lines Thread"));
+        timelines.set(manyLinesThread, [
+          { type: "user_message", text: `${"x\n".repeat(160_000)}last` },
+        ]);
+        runs.set(
+          "disc-p1-2-180k-lines",
+          makeOptionADiscussionRunRow({
+            runId: "disc-p1-2-180k-lines",
+            title: "180k Lines Discussion",
+            question: "Emit huge multi-line replies",
+            participants,
+            turn0Chat: {
+              visibility: "public",
+              recipients: [0, 1, 2],
+              automatic: false,
+              quotes: [],
+            },
+          }),
+        );
+        const sixtyKReply = `${"r\n".repeat(60_000)}end`;
+        stepsByRun.set("disc-p1-2-180k-lines", [
+          makeOptionAStepRow(discussionReplyStep(0, 0, 0), sixtyKReply, "agent"),
+          makeOptionAStepRow(discussionReplyStep(0, 0, 1), sixtyKReply, "agent"),
+          makeOptionAStepRow(discussionReplyStep(0, 0, 2), sixtyKReply, "agent"),
+        ]);
+        const { content: manyLinesContent } = yield* freezeToFile("caller-p1-2", [
+          threadContextRecord({ environmentId: ENV_ID, threadId: manyLinesThread }, "160k"),
+          discussionContextRecord({ environmentId: ENV_ID, runId: "disc-p1-2-180k-lines" }, "180k"),
+        ]);
+        expect(manyLinesContent).toContain("x\nlast");
+        expect(manyLinesContent).toContain("r\nend");
+        verifyFrozenReferencesLineIndexes(manyLinesContent, 2);
+
+        // 3. P1 #3: unused post-trim surplus reclamation (8 MiB file mode AND 12k inline mode).
+        const reclaimThrA = ThreadId.make("thread:p1-3-a");
+        const reclaimThrB = ThreadId.make("thread:p1-3-b");
+        shells.set(reclaimThrA, makeOptionAThreadShell(reclaimThrA, "Reclaim A"));
+        shells.set(reclaimThrB, makeOptionAThreadShell(reclaimThrB, "Reclaim B"));
+        timelines.set(reclaimThrA, [
+          { type: "user_message", text: `OLD_A_4_8MIB ${"a".repeat(4_800_000)}` },
+          { type: "assistant_message", text: `LATEST_A_12KB ${"b".repeat(12_000)}` },
+        ]);
+        const b80kChunk = "c".repeat(80_000);
+        timelines.set(
+          reclaimThrB,
+          Array.from({ length: 100 }, (_, idx) => ({
+            type: idx % 2 === 0 ? ("user_message" as const) : ("assistant_message" as const),
+            text: `RECLAIM_B_M${idx + 1}_START ${b80kChunk} RECLAIM_B_M${idx + 1}_END`,
+          })),
+        );
+        const { content: reclaimFileContent } = yield* freezeToFile("caller-p1-3-file", [
+          threadContextRecord({ environmentId: ENV_ID, threadId: reclaimThrA }, "A"),
+          threadContextRecord({ environmentId: ENV_ID, threadId: reclaimThrB }, "B"),
+        ]);
+        const reclaimSections = reclaimFileContent.split("\n\n---\n\n");
+        const reclaimSecA = reclaimSections.find((s) => s.includes("## Thread: Reclaim A"))!;
+        const reclaimSecB = reclaimSections.find((s) => s.includes("## Thread: Reclaim B"))!;
+        expect(reclaimSecA).toContain("LATEST_A_12KB");
+        expect(reclaimSecA).not.toContain("OLD_A_4_8MIB");
+        expect(reclaimSecB).toContain("RECLAIM_B_M1_START");
+        expect(reclaimSecB).toContain("RECLAIM_B_M100_END");
+        expect(reclaimSecB).not.toContain("_Earlier messages omitted");
+        verifyFrozenReferencesLineIndexes(reclaimFileContent, 2);
+
+        const reclaimInlineA = ThreadId.make("thread:p1-3-inline-a");
+        const reclaimInlineB = ThreadId.make("thread:p1-3-inline-b");
+        shells.set(reclaimInlineA, makeOptionAThreadShell(reclaimInlineA, "Inline Reclaim A"));
+        shells.set(reclaimInlineB, makeOptionAThreadShell(reclaimInlineB, "Inline Reclaim B"));
+        timelines.set(reclaimInlineA, [
+          { type: "user_message", text: `OLD_INLINE_A ${"d".repeat(9_000)}` },
+          { type: "assistant_message", text: `LATEST_INLINE_A ${"e".repeat(400)}` },
+        ]);
+        timelines.set(
+          reclaimInlineB,
+          Array.from({ length: 8 }, (_, idx) => ({
+            type: idx % 2 === 0 ? ("user_message" as const) : ("assistant_message" as const),
+            text: `RECLAIM_INLINE_B_${idx + 1} ${"f".repeat(950)}`,
+          })),
+        );
+        const reclaimInlineRes = yield* freezeDiscussionConversationReferences({
+          runId: "caller-p1-3-inline",
+          turn: 0,
+          materials: {
+            attachments: [],
+            context: {
+              version: 1,
+              records: [
+                threadContextRecord({ environmentId: ENV_ID, threadId: reclaimInlineA }, "IA"),
+                threadContextRecord({ environmentId: ENV_ID, threadId: reclaimInlineB }, "IB"),
+              ],
+            },
+          },
+          store,
+        }).pipe(Effect.provide(baseEnvLayer));
+        expect(reclaimInlineRes.kind).toBe("inline_fallback");
+        if (reclaimInlineRes.kind === "inline_fallback") {
+          expect(reclaimInlineRes.inlineMarkdown.length).toBeLessThanOrEqual(12_000);
+          expect(reclaimInlineRes.inlineMarkdown).toContain("LATEST_INLINE_A");
+          expect(reclaimInlineRes.inlineMarkdown).not.toContain("OLD_INLINE_A");
+          for (let i = 1; i <= 8; i += 1) {
+            expect(reclaimInlineRes.inlineMarkdown).toContain(`RECLAIM_INLINE_B_${i}`);
+          }
+          verifyFrozenReferencesLineIndexes(reclaimInlineRes.inlineMarkdown, 2);
+        }
+
+        // 3b. R4 P1-2: Three-ref surplus reclaim never double-allocates slack or truncates already-proven newest bodies
+        // in either 12k inline mode or 8 MiB file mode across swapped reference orderings.
+        const r4P12InlineA = ThreadId.make("thread:r4-p1-2-in-a");
+        const r4P12InlineB = ThreadId.make("thread:r4-p1-2-in-b");
+        const r4P12InlineC = ThreadId.make("thread:r4-p1-2-in-c");
+        shells.set(r4P12InlineA, makeOptionAThreadShell(r4P12InlineA, "A"));
+        shells.set(r4P12InlineB, makeOptionAThreadShell(r4P12InlineB, "B"));
+        shells.set(r4P12InlineC, makeOptionAThreadShell(r4P12InlineC, "C"));
+        const r4P12OldA = `OLD_A_MARK_${"a".repeat(2_389)}`;
+        const r4P12OldB = `OLD_B_MARK_${"b".repeat(2_389)}`;
+        const r4P12OldC = `OLD_C_MARK_${"c".repeat(2_389)}`;
+        const r4P12LatestA = `${"x".repeat(8_000)}END_A`;
+        timelines.set(r4P12InlineA, [
+          { position: 1, type: "user_message", text: r4P12OldA },
+          { position: 2, type: "assistant_message", text: r4P12LatestA },
+        ]);
+        timelines.set(r4P12InlineB, [
+          { position: 1, type: "user_message", text: r4P12OldB },
+          { position: 2, type: "assistant_message", text: "latest-B" },
+        ]);
+        timelines.set(r4P12InlineC, [
+          { position: 1, type: "user_message", text: r4P12OldC },
+          { position: 2, type: "assistant_message", text: "latest-C" },
+        ]);
+        const r4P12InlineRecs = [
+          threadContextRecord({ environmentId: ENV_ID, threadId: r4P12InlineA }, "A"),
+          threadContextRecord({ environmentId: ENV_ID, threadId: r4P12InlineB }, "B"),
+          threadContextRecord({ environmentId: ENV_ID, threadId: r4P12InlineC }, "C"),
+        ] as const;
+        for (const [orderIdx, ordered] of [
+          [r4P12InlineRecs[0], r4P12InlineRecs[1], r4P12InlineRecs[2]],
+          [r4P12InlineRecs[1], r4P12InlineRecs[2], r4P12InlineRecs[0]],
+          [r4P12InlineRecs[2], r4P12InlineRecs[0], r4P12InlineRecs[1]],
+        ].entries()) {
+          const res = yield* freezeDiscussionConversationReferences({
+            runId: `caller-r4-p1-2-inline-${orderIdx}`,
+            turn: 0,
+            materials: { attachments: [], context: { version: 1, records: [...ordered] } },
+            store,
+          }).pipe(Effect.provide(baseEnvLayer));
+          expect(res.kind).toBe("inline_fallback");
+          if (res.kind === "inline_fallback") {
+            expect(res.inlineMarkdown.length).toBeLessThanOrEqual(12_000);
+            expect(res.inlineMarkdown).toContain(r4P12LatestA);
+            expect(res.inlineMarkdown).toContain("latest-B");
+            expect(res.inlineMarkdown).toContain("latest-C");
+            expect(res.inlineMarkdown).not.toContain("_[Truncated to fit size budget]_");
+            const restoredOldCount = [r4P12OldA, r4P12OldB, r4P12OldC].filter((oldText) =>
+              res.inlineMarkdown.includes(oldText),
+            ).length;
+            expect(restoredOldCount).toBe(1);
+            verifyFrozenReferencesLineIndexes(res.inlineMarkdown, 3);
+          }
+        }
+
+        const r4P12FileA = ThreadId.make("thread:r4-p1-2-file-a");
+        const r4P12FileB = ThreadId.make("thread:r4-p1-2-file-b");
+        const r4P12FileC = ThreadId.make("thread:r4-p1-2-file-c");
+        shells.set(r4P12FileA, makeOptionAThreadShell(r4P12FileA, "A"));
+        shells.set(r4P12FileB, makeOptionAThreadShell(r4P12FileB, "B"));
+        shells.set(r4P12FileC, makeOptionAThreadShell(r4P12FileC, "C"));
+        const r4P12FileOldA = `FILE_OLD_A_${"a".repeat(1_499_989)}`;
+        const r4P12FileOldB = `FILE_OLD_B_${"b".repeat(1_499_989)}`;
+        const r4P12FileOldC = `FILE_OLD_C_${"c".repeat(1_499_989)}`;
+        const r4P12FileLatestA = `${"x".repeat(6_400_000)}END_A`;
+        timelines.set(r4P12FileA, [
+          { position: 1, type: "user_message", text: r4P12FileOldA },
+          { position: 2, type: "assistant_message", text: r4P12FileLatestA },
+        ]);
+        timelines.set(r4P12FileB, [
+          { position: 1, type: "user_message", text: r4P12FileOldB },
+          { position: 2, type: "assistant_message", text: "latest-B" },
+        ]);
+        timelines.set(r4P12FileC, [
+          { position: 1, type: "user_message", text: r4P12FileOldC },
+          { position: 2, type: "assistant_message", text: "latest-C" },
+        ]);
+        const r4P12FileRecs = [
+          threadContextRecord({ environmentId: ENV_ID, threadId: r4P12FileA }, "FA"),
+          threadContextRecord({ environmentId: ENV_ID, threadId: r4P12FileB }, "FB"),
+          threadContextRecord({ environmentId: ENV_ID, threadId: r4P12FileC }, "FC"),
+        ] as const;
+        for (const [orderIdx, ordered] of [
+          [r4P12FileRecs[0], r4P12FileRecs[1], r4P12FileRecs[2]],
+          [r4P12FileRecs[1], r4P12FileRecs[2], r4P12FileRecs[0]],
+        ].entries()) {
+          const { content } = yield* freezeToFile(`caller-r4-p1-2-file-${orderIdx}`, ordered);
+          expect(Buffer.byteLength(content, "utf8")).toBeLessThanOrEqual(8 * 1024 * 1024);
+          expect(content).toContain("END_A");
+          expect(content).toContain("latest-B");
+          expect(content).toContain("latest-C");
+          expect(content).not.toContain("_[Truncated to fit size budget]_");
+          const restoredOldCount = ["FILE_OLD_A_", "FILE_OLD_B_", "FILE_OLD_C_"].filter((marker) =>
+            content.includes(marker),
+          ).length;
+          expect(restoredOldCount).toBe(1);
+          verifyFrozenReferencesLineIndexes(content, 3);
+        }
+
+        // 3c. R5 P1-1: Omission-notice elimination (`allEntries` cheaper than `latestOnly`) keeps EVERY newest body
+        // intact in both inline (12,000 chars) and file (8,388,608 bytes) modes across `[A, C]` and `[C, A]` orderings,
+        // restores zero-delta TOC titles (`A`, `C`), and transitions cleanly at `N - 1` and `N + 1`.
+        const r5P11A = ThreadId.make("thread:a");
+        const r5P11C = ThreadId.make("thread:c");
+        shells.set(r5P11A, makeOptionAThreadShell(r5P11A, "A"));
+        shells.set(r5P11C, makeOptionAThreadShell(r5P11C, "C"));
+        timelines.set(r5P11A, [
+          { position: 1, type: "user_message", text: `OLD_A${"a".repeat(70)}` },
+          { position: 2, type: "user_message", text: "A" },
+        ]);
+        const r5P11RecA = threadContextRecord({ environmentId: ENV_ID, threadId: r5P11A }, "A");
+        const r5P11RecC = threadContextRecord({ environmentId: ENV_ID, threadId: r5P11C }, "C");
+
+        for (const n of [11_037, 11_038, 11_039]) {
+          const newestC = `${"c".repeat(n)}END_C`;
+          timelines.set(r5P11C, [
+            { position: 1, type: "user_message", text: "b" },
+            { position: 2, type: "user_message", text: newestC },
+          ]);
+          for (const [orderIdx, ordered] of [
+            [r5P11RecA, r5P11RecC],
+            [r5P11RecC, r5P11RecA],
+          ].entries()) {
+            const res = yield* freezeDiscussionConversationReferences({
+              runId: `caller-r5-p1-1-in-${n}-${orderIdx}`,
+              turn: 0,
+              materials: { attachments: [], context: { version: 1, records: [...ordered] } },
+              store,
+            }).pipe(Effect.provide(baseEnvLayer));
+            expect(res.kind).toBe("inline_fallback");
+            if (res.kind === "inline_fallback") {
+              const md = res.inlineMarkdown;
+              expect(md.length).toBeLessThanOrEqual(12_000);
+              expect(md).toContain("\nA\n");
+              expect(md).not.toContain("OLD_A");
+              if (n <= 11_038) {
+                if (n === 11_038) {
+                  expect(md.length).toBe(12_000);
+                }
+                expect(md).toContain("\nb\n");
+                expect(md).toContain(newestC);
+                expect(md).not.toContain("_[Truncated to fit size budget]_");
+                expect(md).toContain("- Thread: A · ");
+                expect(md).toContain("- Thread: C · ");
+              } else {
+                expect(md).toContain("_[Truncated to fit size budget]_");
+              }
+              verifyFrozenReferencesLineIndexes(md, 2);
+            }
+          }
+        }
+
+        for (const n of [8_387_639, 8_387_640, 8_387_641]) {
+          const newestC = `${"c".repeat(n)}END_C`;
+          timelines.set(r5P11C, [
+            { position: 1, type: "user_message", text: "b" },
+            { position: 2, type: "user_message", text: newestC },
+          ]);
+          for (const [orderIdx, ordered] of [
+            [r5P11RecA, r5P11RecC],
+            [r5P11RecC, r5P11RecA],
+          ].entries()) {
+            const { content } = yield* freezeToFile(
+              `caller-r5-p1-1-file-${n}-${orderIdx}`,
+              ordered,
+            );
+            const bytes = Buffer.byteLength(content, "utf8");
+            expect(bytes).toBeLessThanOrEqual(8 * 1024 * 1024);
+            expect(content).toContain("\nA\n");
+            expect(content).not.toContain("OLD_A");
+            if (n <= 8_387_640) {
+              if (n === 8_387_640) {
+                expect(bytes).toBe(8_388_608);
+              }
+              expect(content).toContain("\nb\n");
+              expect(content).toContain(newestC);
+              expect(content).not.toContain("_[Truncated to fit size budget]_");
+              expect(content).toContain("- Thread: A · ");
+              expect(content).toContain("- Thread: C · ");
+            } else {
+              expect(content).toContain("_[Truncated to fit size budget]_");
+            }
+            verifyFrozenReferencesLineIndexes(content, 2);
+          }
+        }
+
+        // Zero-delta TOC label restoration at exact 12,000-char boundary for single-message threads `A` and `C`.
+        timelines.set(r5P11A, [{ position: 1, type: "user_message", text: "A" }]);
+        timelines.set(r5P11C, [
+          { position: 1, type: "user_message", text: `${"c".repeat(11_152)}END_C` },
+        ]);
+        const r5ZeroDeltaToc = yield* freezeDiscussionConversationReferences({
+          runId: "caller-r5-zero-delta-toc",
+          turn: 0,
+          materials: { attachments: [], context: { version: 1, records: [r5P11RecA, r5P11RecC] } },
+          store,
+        }).pipe(Effect.provide(baseEnvLayer));
+        expect(r5ZeroDeltaToc.kind).toBe("inline_fallback");
+        if (r5ZeroDeltaToc.kind === "inline_fallback") {
+          expect(r5ZeroDeltaToc.inlineMarkdown.length).toBe(12_000);
+          expect(r5ZeroDeltaToc.inlineMarkdown).toContain("- Thread: A · ");
+          expect(r5ZeroDeltaToc.inlineMarkdown).toContain("- Thread: C · ");
+          expect(r5ZeroDeltaToc.inlineMarkdown).toContain("END_C");
+          expect(r5ZeroDeltaToc.inlineMarkdown).not.toContain("_[Truncated to fit size budget]_");
+          verifyFrozenReferencesLineIndexes(r5ZeroDeltaToc.inlineMarkdown, 2);
+        }
+
+        // 3d. R6 P1-1: When both newest bodies are initially truncated, a truncated ref with a tiny older
+        // entry (`"b"`) eliminates its omission notice at `startIndex: 0` while keeping its newest body
+        // truncated, freeing space to keep sibling A 100% intact and maximize C's newest body.
+        const r6InBodyA = `${"a".repeat(5_605)}END_A`;
+        const r6InBodyC = `${"c".repeat(6_000)}END_C`;
+        timelines.set(r5P11A, [{ position: 1, type: "user_message", text: r6InBodyA }]);
+        timelines.set(r5P11C, [
+          { position: 1, type: "user_message", text: "b" },
+          { position: 2, type: "user_message", text: r6InBodyC },
+        ]);
+        for (const [orderIdx, ordered] of [
+          [r5P11RecA, r5P11RecC],
+          [r5P11RecC, r5P11RecA],
+        ].entries()) {
+          const res = yield* freezeDiscussionConversationReferences({
+            runId: `caller-r6-p1-1-in-${orderIdx}`,
+            turn: 0,
+            materials: { attachments: [], context: { version: 1, records: [...ordered] } },
+            store,
+          }).pipe(Effect.provide(baseEnvLayer));
+          expect(res.kind).toBe("inline_fallback");
+          if (res.kind === "inline_fallback") {
+            const md = res.inlineMarkdown;
+            expect(md.length).toBe(12_000);
+            expect(md).toContain(r6InBodyA);
+            expect(md).toContain("\nb\n");
+            expect(md).toContain("c".repeat(5_487));
+            expect(md.split("_[Truncated to fit size budget]_").length - 1).toBe(1);
+            const secC = md.split("\n\n---\n\n").find((s) => s.includes("`thread:c`")) ?? "";
+            expect(secC).toContain("_[Truncated to fit size budget]_");
+            verifyFrozenReferencesLineIndexes(md, 2);
+          }
+        }
+
+        const r6FileBodyA = `${"a".repeat(4_193_900)}END_A`;
+        const r6FileBodyC = `${"c".repeat(4_194_400)}END_C`;
+        timelines.set(r5P11A, [{ position: 1, type: "user_message", text: r6FileBodyA }]);
+        timelines.set(r5P11C, [
+          { position: 1, type: "user_message", text: "b" },
+          { position: 2, type: "user_message", text: r6FileBodyC },
+        ]);
+        for (const [orderIdx, ordered] of [
+          [r5P11RecA, r5P11RecC],
+          [r5P11RecC, r5P11RecA],
+        ].entries()) {
+          const { content } = yield* freezeToFile(`caller-r6-p1-1-file-${orderIdx}`, ordered);
+          expect(Buffer.byteLength(content, "utf8")).toBe(8_388_608);
+          expect(content).toContain(r6FileBodyA);
+          expect(content).toContain("\nb\n");
+          expect(content).toContain("c".repeat(4_193_794));
+          expect(content.split("_[Truncated to fit size budget]_").length - 1).toBe(1);
+          const secC = content.split("\n\n---\n\n").find((s) => s.includes("`thread:c`")) ?? "";
+          expect(secC).toContain("_[Truncated to fit size budget]_");
+          verifyFrozenReferencesLineIndexes(content, 2);
+        }
+
+        // 4. P1 #4: 12k inline mode with 118-linked-impl discussion + small sibling thread.
+        runs.set(
+          "disc-p1-4-heavy-meta",
+          makeOptionADiscussionRunRow({
+            runId: "disc-p1-4-heavy-meta",
+            title: "Heavy Metadata Discussion",
+            question: "Preserve latest body under heavy metadata",
+            participants,
+            turn0Chat: {
+              visibility: "public",
+              recipients: [0, 1, 2],
+              automatic: false,
+              quotes: [],
+            },
+          }),
+        );
+        const heavyMetaSteps: Array<WorkflowStore.StepRow> = [
+          makeOptionAStepRow(
+            discussionReplyStep(0, 0, 0),
+            "HEAVY_META_LATEST_REPLY_OK final decision body",
+            "agent",
+          ),
+        ];
+        for (let i = 1; i <= 118; i += 1) {
+          const implId = ThreadId.make(`thread:heavy-impl-${i}`);
+          shells.set(
+            implId,
+            makeOptionAThreadShell(implId, `Heavy implementation task #${i}`, {
+              branch: `feat/heavy-impl-${i}`,
+            }),
+          );
+          heavyMetaSteps.push(
+            makeOptionAStepRow(discussionImplStep(i), {
+              threadId: implId,
+              turn: 0,
+              label: `Stage ${i}`,
+              member: 0,
+              workspace: "worktree",
+              linkedAt: NOW_ISO,
+            }),
+          );
+        }
+        stepsByRun.set("disc-p1-4-heavy-meta", heavyMetaSteps);
+
+        const smallSiblingThr = ThreadId.make("thread:p1-4-small-sibling");
+        shells.set(smallSiblingThr, makeOptionAThreadShell(smallSiblingThr, "Small Sibling"));
+        timelines.set(smallSiblingThr, [{ type: "user_message", text: "SMALL_LATEST" }]);
+
+        const heavyMetaInline = yield* freezeDiscussionConversationReferences({
+          runId: "caller-p1-4",
+          turn: 0,
+          materials: {
+            attachments: [],
+            context: {
+              version: 1,
+              records: [
+                discussionContextRecord(
+                  { environmentId: ENV_ID, runId: "disc-p1-4-heavy-meta" },
+                  "Heavy",
+                ),
+                threadContextRecord({ environmentId: ENV_ID, threadId: smallSiblingThr }, "Small"),
+              ],
+            },
+          },
+          store,
+        }).pipe(Effect.provide(baseEnvLayer));
+        expect(heavyMetaInline.kind).toBe("inline_fallback");
+        if (heavyMetaInline.kind === "inline_fallback") {
+          expect(heavyMetaInline.inlineMarkdown.length).toBeLessThanOrEqual(12_000);
+          expect(heavyMetaInline.inlineMarkdown).toContain("HEAVY_META_LATEST_REPLY_OK");
+          expect(heavyMetaInline.inlineMarkdown).toContain("SMALL_LATEST");
+          expect(heavyMetaInline.inlineMarkdown).toContain("omitted to fit budget");
+          verifyFrozenReferencesLineIndexes(heavyMetaInline.inlineMarkdown, 2);
+        }
+
+        // 5. P2 #5: exact-fit 12,000-char inline thread keeps BOTH messages (not dropped by placeholder overestimate).
+        const exactFitThr = ThreadId.make("thread:p2-5-exact-fit");
+        shells.set(exactFitThr, makeOptionAThreadShell(exactFitThr, "Exact Fit Thread"));
+        const exactFitRec = threadContextRecord(
+          { environmentId: ENV_ID, threadId: exactFitThr },
+          "Exact",
+        );
+        timelines.set(exactFitThr, [
+          { type: "user_message", text: `EXACT_FIT_MSG_1 ${"m".repeat(500)}` },
+          { type: "assistant_message", text: `EXACT_FIT_MSG_2 ${"n".repeat(500)}` },
+        ]);
+        const baselineExact = yield* freezeDiscussionConversationReferences({
+          runId: "caller-p2-5-base",
+          turn: 0,
+          materials: { attachments: [], context: { version: 1, records: [exactFitRec] } },
+          store,
+        }).pipe(Effect.provide(baseEnvLayer));
+        expect(baselineExact.kind).toBe("inline_fallback");
+        if (baselineExact.kind === "inline_fallback") {
+          const extraChars = 12_000 - baselineExact.inlineMarkdown.length;
+          expect(extraChars).toBeGreaterThan(0);
+          timelines.set(exactFitThr, [
+            { type: "user_message", text: `EXACT_FIT_MSG_1 ${"m".repeat(500)}` },
+            { type: "assistant_message", text: `EXACT_FIT_MSG_2 ${"n".repeat(500 + extraChars)}` },
+          ]);
+          const exactFitRes = yield* freezeDiscussionConversationReferences({
+            runId: "caller-p2-5-exact",
+            turn: 0,
+            materials: { attachments: [], context: { version: 1, records: [exactFitRec] } },
+            store,
+          }).pipe(Effect.provide(baseEnvLayer));
+          expect(exactFitRes.kind).toBe("inline_fallback");
+          if (exactFitRes.kind === "inline_fallback") {
+            expect(exactFitRes.inlineMarkdown.length).toBe(12_000);
+            expect(exactFitRes.inlineMarkdown).toContain("EXACT_FIT_MSG_1");
+            expect(exactFitRes.inlineMarkdown).toContain("EXACT_FIT_MSG_2");
+            expect(exactFitRes.inlineMarkdown).not.toContain("_Earlier messages omitted");
+            verifyFrozenReferencesLineIndexes(exactFitRes.inlineMarkdown, 1);
+          }
+        }
+
+        // 6. P2 #6: 25,401 x 301-byte thread is NOT stopped early by speculative per-message overhead.
+        const totalP26 = 25_401;
+        const p26Thr = ThreadId.make("thread:p2-6-25401");
+        shells.set(p26Thr, makeOptionAThreadShell(p26Thr, "Lower Bound Thread"));
+        const p26Pad = "z".repeat(288);
+        let p26PagesLoaded = 0;
+        customTimelineHandlers.set(p26Thr, (options) => {
+          p26PagesLoaded += 1;
+          const before = options?.beforePosition ?? Number.POSITIVE_INFINITY;
+          const limit = options?.limit ?? 100;
+          const endIdx =
+            before === Number.POSITIVE_INFINITY ? totalP26 : Math.min(totalP26, before);
+          const startIdx = Math.max(0, endIdx - limit);
+          const items = Array.from({ length: endIdx - startIdx }, (_, offset) => {
+            const idx = startIdx + offset;
+            const text =
+              idx === 0
+                ? `P26_FIRST_M ${p26Pad}`
+                : idx === totalP26 - 1
+                  ? `P26_LAST_MG ${p26Pad}`
+                  : `P26_M${String(idx).padStart(6, "0")} ${p26Pad}`;
+            return {
+              position: idx,
+              visibility: "local" as const,
+              sourceThreadId: p26Thr,
+              sourceItemId: `item-${idx}`,
+              item: {
+                type: "user_message" as const,
+                messageId: MessageId.make(`msg-p26-${idx}`),
+                runId: RunId.make(`run-p26-${idx}`),
+                status: "completed",
+                title: "user_message" as const,
+                text,
+              },
+            };
+          });
+          return {
+            items,
+            totalItems: totalP26,
+            hasMore: endIdx < totalP26,
+            hasEarlier: startIdx > 0,
+          };
+        });
+        const { content: p26Content } = yield* freezeToFile("caller-p2-6", [
+          threadContextRecord({ environmentId: ENV_ID, threadId: p26Thr }, "25401"),
+        ]);
+        expect(p26PagesLoaded).toBe(Math.ceil(totalP26 / 100));
+        expect(p26Content).toContain("P26_FIRST_M ");
+        expect(p26Content).toContain("P26_LAST_MG ");
+        expect(p26Content).not.toContain("_Earlier messages omitted");
+        verifyFrozenReferencesLineIndexes(p26Content, 1);
+
+        // 7. P2 #7: duplicate position: 101 ("ONCE") with hasEarlier: true emits "ONCE" once + omission notice.
+        const dupCursorThr = ThreadId.make("thread:p2-7-dup-cursor");
+        shells.set(dupCursorThr, makeOptionAThreadShell(dupCursorThr, "Dup Cursor Thread"));
+        customTimelineHandlers.set(dupCursorThr, () => ({
+          items: [
+            {
+              position: 101,
+              visibility: "local" as const,
+              sourceThreadId: dupCursorThr,
+              sourceItemId: "item-101",
+              item: {
+                type: "user_message" as const,
+                messageId: MessageId.make("msg-dup-101"),
+                runId: RunId.make("run-dup-101"),
+                status: "completed",
+                title: "user_message" as const,
+                text: "ONCE",
+              },
+            },
+          ],
+          totalItems: 200,
+          hasMore: false,
+          hasEarlier: true,
+        }));
+        const { content: dupContent } = yield* freezeToFile("caller-p2-7", [
+          threadContextRecord({ environmentId: ENV_ID, threadId: dupCursorThr }, "Dup"),
+        ]);
+        expect(dupContent.split("ONCE").length - 1).toBe(1);
+        expect(dupContent).toContain(
+          "_Earlier messages omitted (earlier pagination stopped by cursor guard;",
+        );
+        verifyFrozenReferencesLineIndexes(dupContent, 1);
+
+        // 8. P2 #8: pre-clip sanitization on private-Turn-0 fallback title (crossing char 48)
+        // AND Autopilot deliverySummary (crossing char 1,000).
+        const citeForTitle = serializeAssistantCitation({
+          version: 1,
+          environmentId: ENV_ID,
+          threadId: ThreadId.make("thread:p2-8-cite-src"),
+          messageId: MessageId.make("msg-p2-8-title"),
+          text: "Rule via https://hooks.test/api/hooks/c1/SECRET_P28_TITLE_HOOK done",
+          start: 0,
+          end: 68,
+          prefix: "",
+          suffix: "",
+        });
+        const citeForAutopilot = serializeAssistantCitation({
+          version: 1,
+          environmentId: ENV_ID,
+          threadId: ThreadId.make("thread:p2-8-cite-src"),
+          messageId: MessageId.make("msg-p2-8-ap"),
+          text: "Shipped via /api/workflows/hooks/apw/SECRET_P28_AP_WF_CITE",
+          start: 0,
+          end: 58,
+          prefix: "",
+          suffix: "",
+        });
+        const apPrefix = `Delivered summary: ${"ok ".repeat(326)}`;
+        expect(apPrefix.length).toBeGreaterThan(985);
+        expect(apPrefix.length).toBeLessThan(1_000);
+
+        runs.set(
+          "disc-p2-8-preclip",
+          makeOptionADiscussionRunRow({
+            runId: "disc-p2-8-preclip",
+            title: "SECRET_P28_PRIVATE_TURN0_TITLE",
+            question: "SECRET_P28_PRIVATE_TURN0_TITLE",
+            participants,
+            turn0Chat: {
+              visibility: "single",
+              audience: [0],
+              recipients: [0],
+              automatic: false,
+              quotes: [],
+            },
+          }),
+        );
+        stepsByRun.set("disc-p2-8-preclip", [
+          makeOptionAStepRow(discussionReplyStep(0, 0, 0), "Private turn 0 reply.", "agent"),
+          makeOptionAStepRow(discussionMessageStep(1), {
+            visibility: "public",
+            recipients: [0, 1, 2],
+            automatic: false,
+            quotes: [],
+            question: `Audit ${citeForTitle} follow-up`,
+            models,
+          }),
+          makeOptionAStepRow(discussionReplyStep(1, 0, 0), "Reviewed citation.", "agent"),
+          makeOptionAStepRow(discussionAutopilotStep(1), {
+            autopilotId: "ap-p2-8",
+            status: "delivered",
+            phase: "implementing",
+            implementer: {
+              member: 0,
+              workspace: "worktree",
+              runtimeMode: "auto-accept-edits",
+              inheritMemberMemory: false,
+              followUps: 0,
+            },
+            stageCount: 2,
+            revisionCount: 0,
+            discussionRoundCount: 1,
+            deliverySummary: `${apPrefix} ${citeForAutopilot} https://hooks.test/api/hooks/ap1/SECRET_P28_AP_HOOK`,
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+          }),
+        ]);
+        const preClipRec = discussionContextRecord(
+          { environmentId: ENV_ID, runId: "disc-p2-8-preclip" },
+          "SPOOFED_P28",
+        );
+        const { res: preClipRes, content: preClipContent } = yield* freezeToFile("caller-p2-8", [
+          preClipRec,
+        ]);
+        const preClipLabels = yield* resolveSafeDiscussionReferenceLabels({
+          materials: { attachments: [], context: { version: 1, records: [preClipRec] } },
+          currentRunId: "caller-p2-8",
+          store,
+        }).pipe(Effect.provide(fileEnvLayer));
+
+        const resolvedLabel = preClipLabels[preClipRec.contextId] ?? "";
+        expect(resolvedLabel.length).toBeGreaterThan(0);
+        expect(resolvedLabel).toBe(preClipRes.safeLabels?.[preClipRec.contextId]);
+        for (const forbidden of [
+          "t3-citation://",
+          "SECRET_P28_PRIVATE_TURN0_TITLE",
+          "SECRET_P28_TITLE_HOOK",
+          "SECRET_P28_AP_HOOK",
+          "SECRET_P28_AP_WF_CITE",
+        ]) {
+          expect(resolvedLabel).not.toContain(forbidden);
+          expect(preClipContent).not.toContain(forbidden);
+        }
+        expect(preClipContent).toContain("/api/hooks/c1/[withheld]");
+        expect(preClipContent).toContain("- Autopilot: delivered (implementing, 2 stages");
+        verifyFrozenReferencesLineIndexes(preClipContent, 1);
+
+        // 9. R2 P1 #3: uniform newest-body reservation for long-title threads AND single-impl discussions in 12k inline mode.
+        const longTitleThreadRecs = Array.from({ length: 5 }, (_, idx) => {
+          const tid = ThreadId.make(`thread:r2-p1-3-long-${idx + 1}`);
+          shells.set(tid, makeOptionAThreadShell(tid, `LongTitle${idx + 1} ${"T".repeat(2_040)}`));
+          timelines.set(tid, [
+            {
+              type: "user_message",
+              text: `R2P13_THR_${idx + 1}_START ${"m".repeat(70)} R2P13_THR_${idx + 1}_END`,
+            },
+          ]);
+          return threadContextRecord({ environmentId: ENV_ID, threadId: tid }, `LT${idx + 1}`);
+        });
+        const longTitlesInline = yield* freezeDiscussionConversationReferences({
+          runId: "caller-r2-p1-3-threads",
+          turn: 0,
+          materials: { attachments: [], context: { version: 1, records: longTitleThreadRecs } },
+          store,
+        }).pipe(Effect.provide(baseEnvLayer));
+        expect(longTitlesInline.kind).toBe("inline_fallback");
+        if (longTitlesInline.kind === "inline_fallback") {
+          expect(longTitlesInline.inlineMarkdown.length).toBeLessThanOrEqual(12_000);
+          expect(longTitlesInline.inlineMarkdown).not.toContain("_[Truncated to fit size budget]_");
+          for (let i = 1; i <= 5; i += 1) {
+            expect(longTitlesInline.inlineMarkdown).toContain(`R2P13_THR_${i}_START`);
+            expect(longTitlesInline.inlineMarkdown).toContain(`R2P13_THR_${i}_END`);
+          }
+          verifyFrozenReferencesLineIndexes(longTitlesInline.inlineMarkdown, 5);
+        }
+
+        const oneImplId = ThreadId.make("thread:r2-p1-3-one-impl");
+        shells.set(oneImplId, makeOptionAThreadShell(oneImplId, "Single Linked Impl"));
+        runs.set(
+          "disc-r2-p1-3-one-impl",
+          makeOptionADiscussionRunRow({
+            runId: "disc-r2-p1-3-one-impl",
+            title: "Single Impl Big Reply",
+            question: "Short Q",
+            participants,
+            turn0Chat: {
+              visibility: "public",
+              recipients: [0, 1, 2],
+              automatic: false,
+              quotes: [],
+            },
+          }),
+        );
+        stepsByRun.set("disc-r2-p1-3-one-impl", [
+          makeOptionAStepRow(
+            discussionReplyStep(0, 0, 0),
+            `R2P13_BIG_START ${"q".repeat(11_080)} R2P13_BIG_END`,
+            "agent",
+          ),
+          makeOptionAStepRow(discussionImplStep(1), {
+            threadId: oneImplId,
+            turn: 0,
+            label: "Impl",
+            member: 0,
+            workspace: "worktree",
+            linkedAt: NOW_ISO,
+          }),
+        ]);
+        const oneImplInline = yield* freezeDiscussionConversationReferences({
+          runId: "caller-r2-p1-3-disc",
+          turn: 0,
+          materials: {
+            attachments: [],
+            context: {
+              version: 1,
+              records: [
+                discussionContextRecord(
+                  { environmentId: ENV_ID, runId: "disc-r2-p1-3-one-impl" },
+                  "OneImpl",
+                ),
+              ],
+            },
+          },
+          store,
+        }).pipe(Effect.provide(baseEnvLayer));
+        expect(oneImplInline.kind).toBe("inline_fallback");
+        if (oneImplInline.kind === "inline_fallback") {
+          expect(oneImplInline.inlineMarkdown.length).toBeLessThanOrEqual(12_000);
+          expect(oneImplInline.inlineMarkdown).toContain("R2P13_BIG_START");
+          expect(oneImplInline.inlineMarkdown).toContain("R2P13_BIG_END");
+          expect(oneImplInline.inlineMarkdown).not.toContain("_[Truncated to fit size budget]_");
+          verifyFrozenReferencesLineIndexes(oneImplInline.inlineMarkdown, 1);
+        }
+
+        // 10. R2 P2 #4: exact-fit 12,000-char (`OK` + N), exact-fit 8,388,608-byte (`OK` + N), and exact-fit 100-msg 8 MiB.
+        const exactOkThr = ThreadId.make("thread:r2-p2-4-ok");
+        shells.set(exactOkThr, makeOptionAThreadShell(exactOkThr, "Exact OK Thread"));
+        const exactOkRec = threadContextRecord(
+          { environmentId: ENV_ID, threadId: exactOkThr },
+          "OK",
+        );
+        timelines.set(exactOkThr, [
+          { type: "user_message", text: "OK" },
+          { type: "assistant_message", text: `EXACT_BODY ${"n".repeat(100)}` },
+        ]);
+        const okInlineBase = yield* freezeDiscussionConversationReferences({
+          runId: "caller-r2-p2-4-inline-base",
+          turn: 0,
+          materials: { attachments: [], context: { version: 1, records: [exactOkRec] } },
+          store,
+        }).pipe(Effect.provide(baseEnvLayer));
+        expect(okInlineBase.kind).toBe("inline_fallback");
+        if (okInlineBase.kind === "inline_fallback") {
+          const pad12k = 12_000 - okInlineBase.inlineMarkdown.length;
+          timelines.set(exactOkThr, [
+            { type: "user_message", text: "OK" },
+            { type: "assistant_message", text: `EXACT_BODY ${"n".repeat(100 + pad12k)}` },
+          ]);
+          const okInlineExact = yield* freezeDiscussionConversationReferences({
+            runId: "caller-r2-p2-4-inline-exact",
+            turn: 0,
+            materials: { attachments: [], context: { version: 1, records: [exactOkRec] } },
+            store,
+          }).pipe(Effect.provide(baseEnvLayer));
+          expect(okInlineExact.kind).toBe("inline_fallback");
+          if (okInlineExact.kind === "inline_fallback") {
+            expect(okInlineExact.inlineMarkdown.length).toBe(12_000);
+            expect(okInlineExact.inlineMarkdown).toContain("### Message 1: User\n\nOK\n");
+            expect(okInlineExact.inlineMarkdown).toContain("EXACT_BODY ");
+            expect(okInlineExact.inlineMarkdown).not.toContain("_Earlier messages omitted");
+            expect(okInlineExact.inlineMarkdown).not.toContain("_[Truncated to fit size budget]_");
+            verifyFrozenReferencesLineIndexes(okInlineExact.inlineMarkdown, 1);
+          }
+
+          const pad8MiB = 8 * 1024 * 1024 - Buffer.byteLength(okInlineBase.inlineMarkdown, "utf8");
+          timelines.set(exactOkThr, [
+            { type: "user_message", text: "OK" },
+            { type: "assistant_message", text: `EXACT_BODY ${"n".repeat(100 + pad8MiB)}` },
+          ]);
+          const { res: okFileExact, content: okFileContent } = yield* freezeToFile(
+            "caller-r2-p2-4-file-exact",
+            [exactOkRec],
+          );
+          if (okFileExact.kind === "written") {
+            expect(okFileExact.attachment.sizeBytes).toBe(8 * 1024 * 1024);
+          }
+          expect(okFileContent).toContain("### Message 1: User\n\nOK\n");
+          expect(okFileContent).toContain("EXACT_BODY ");
+          expect(okFileContent).not.toContain("_Earlier messages omitted");
+          expect(okFileContent).not.toContain("_[Truncated to fit size budget]_");
+          verifyFrozenReferencesLineIndexes(okFileContent, 1);
+        }
+
+        const exact100Thr = ThreadId.make("thread:r2-p2-4-100");
+        shells.set(exact100Thr, makeOptionAThreadShell(exact100Thr, "Exact 100 Thread"));
+        const exact100Rec = threadContextRecord(
+          { environmentId: ENV_ID, threadId: exact100Thr },
+          "E100",
+        );
+        const chunk83k = "x".repeat(83_000);
+        const make100Entries = (lastPad: number): ReadonlyArray<MockTimelineEntry> =>
+          Array.from({ length: 100 }, (_, idx) => ({
+            type: idx % 2 === 0 ? ("user_message" as const) : ("assistant_message" as const),
+            text: idx === 99 ? `M100_100 ${"y".repeat(lastPad)}` : `M100_${idx + 1} ${chunk83k}`,
+          }));
+        timelines.set(exact100Thr, make100Entries(100));
+        const { res: exact100Base } = yield* freezeToFile("caller-r2-p2-4-100-base", [exact100Rec]);
+        if (exact100Base.kind === "written") {
+          const pad100 = 8 * 1024 * 1024 - exact100Base.attachment.sizeBytes;
+          expect(pad100).toBeGreaterThan(0);
+          timelines.set(exact100Thr, make100Entries(100 + pad100));
+          const { res: exact100Res, content: exact100Content } = yield* freezeToFile(
+            "caller-r2-p2-4-100-exact",
+            [exact100Rec],
+          );
+          if (exact100Res.kind === "written") {
+            expect(exact100Res.attachment.sizeBytes).toBe(8 * 1024 * 1024);
+          }
+          expect(exact100Content).toContain("M100_1 ");
+          expect(exact100Content).toContain("M100_100 ");
+          expect(exact100Content).not.toContain("_Earlier messages omitted");
+          expect(exact100Content).not.toContain("_[Truncated to fit size budget]_");
+          verifyFrozenReferencesLineIndexes(exact100Content, 1);
+        }
+
+        // 11. R2 P2 #5: 2 refs with unfittable old entries + 80 public linked impls recovers ALL 80 impls (no 25% cap).
+        runs.set(
+          "disc-r2-p2-5-80-impls",
+          makeOptionADiscussionRunRow({
+            runId: "disc-r2-p2-5-80-impls",
+            title: "80 Impls Slack Recovery",
+            question: "Old unfittable round",
+            participants,
+            turn0Chat: {
+              visibility: "public",
+              recipients: [0, 1, 2],
+              automatic: false,
+              quotes: [],
+            },
+          }),
+        );
+        const eightyImplSteps: Array<WorkflowStore.StepRow> = [
+          makeOptionAStepRow(
+            discussionReplyStep(0, 0, 0),
+            `R2P25_UNFITTABLE_OLD ${"u".repeat(15_000)}`,
+            "agent",
+          ),
+          makeOptionAStepRow(discussionMessageStep(1), {
+            visibility: "public",
+            recipients: [0, 1, 2],
+            automatic: false,
+            quotes: [],
+            question: "Latest compact round",
+            models,
+          }),
+          makeOptionAStepRow(discussionReplyStep(1, 0, 0), "R2P25_DISC_LATEST", "agent"),
+        ];
+        for (let i = 1; i <= 80; i += 1) {
+          eightyImplSteps.push(
+            makeOptionAStepRow(discussionImplStep(i), {
+              threadId: ThreadId.make(`t:i${i}`),
+              turn: 1,
+              linkedAt: NOW_ISO,
+            }),
+          );
+        }
+        stepsByRun.set("disc-r2-p2-5-80-impls", eightyImplSteps);
+
+        const unfittableOldThr = ThreadId.make("thread:r2-p2-5-thr");
+        shells.set(
+          unfittableOldThr,
+          makeOptionAThreadShell(unfittableOldThr, "Unfittable Old Thr"),
+        );
+        timelines.set(unfittableOldThr, [
+          { type: "user_message", text: `R2P25_THR_OLD ${"v".repeat(15_000)}` },
+          { type: "assistant_message", text: "R2P25_THR_LATEST" },
+        ]);
+        const slackMetaRes = yield* freezeDiscussionConversationReferences({
+          runId: "caller-r2-p2-5",
+          turn: 0,
+          materials: {
+            attachments: [],
+            context: {
+              version: 1,
+              records: [
+                discussionContextRecord(
+                  { environmentId: ENV_ID, runId: "disc-r2-p2-5-80-impls" },
+                  "80Impls",
+                ),
+                threadContextRecord(
+                  { environmentId: ENV_ID, threadId: unfittableOldThr },
+                  "OldThr",
+                ),
+              ],
+            },
+          },
+          store,
+        }).pipe(Effect.provide(baseEnvLayer));
+        expect(slackMetaRes.kind).toBe("inline_fallback");
+        if (slackMetaRes.kind === "inline_fallback") {
+          expect(slackMetaRes.inlineMarkdown.length).toBeLessThanOrEqual(12_000);
+          expect(slackMetaRes.inlineMarkdown).toContain("R2P25_DISC_LATEST");
+          expect(slackMetaRes.inlineMarkdown).toContain("R2P25_THR_LATEST");
+          expect(slackMetaRes.inlineMarkdown).not.toContain("omitted to fit budget");
+          for (let i = 1; i <= 80; i += 1) {
+            expect(slackMetaRes.inlineMarkdown).toContain(`thread \`t:i${i}\``);
+          }
+          verifyFrozenReferencesLineIndexes(slackMetaRes.inlineMarkdown, 2);
+        }
+
+        // 12. R2 P2 #6: 25,601 x 9-char thread messages (257 pages, no fixed 256-page cap).
+        const total25601 = 25_601;
+        const p26SmallThr = ThreadId.make("thread:r2-p2-6-25601");
+        shells.set(p26SmallThr, makeOptionAThreadShell(p26SmallThr, "257 Pages Thread"));
+        let p26SmallPages = 0;
+        customTimelineHandlers.set(p26SmallThr, (options) => {
+          p26SmallPages += 1;
+          const before = options?.beforePosition ?? Number.POSITIVE_INFINITY;
+          const limit = options?.limit ?? 100;
+          const endIdx =
+            before === Number.POSITIVE_INFINITY ? total25601 : Math.min(total25601, before);
+          const startIdx = Math.max(0, endIdx - limit);
+          const items = Array.from({ length: endIdx - startIdx }, (_, offset) => {
+            const idx = startIdx + offset;
+            return {
+              position: idx,
+              visibility: "local" as const,
+              sourceThreadId: p26SmallThr,
+              sourceItemId: `item-${idx}`,
+              item: {
+                type: "user_message" as const,
+                messageId: MessageId.make(`msg-25601-${idx}`),
+                runId: RunId.make(`run-25601-${idx}`),
+                status: "completed",
+                title: "user_message" as const,
+                text: `M${String(idx + 1).padStart(5, "0")}_OK`,
+              },
+            };
+          });
+          return {
+            items,
+            totalItems: total25601,
+            hasMore: endIdx < total25601,
+            hasEarlier: startIdx > 0,
+          };
+        });
+        const { content: content25601 } = yield* freezeToFile("caller-r2-p2-6", [
+          threadContextRecord({ environmentId: ENV_ID, threadId: p26SmallThr }, "25601"),
+        ]);
+        expect(p26SmallPages).toBe(257);
+        expect(content25601).toContain("M00001_OK");
+        expect(content25601).toContain("M25601_OK");
+        expect(content25601).not.toContain("_Earlier messages omitted");
+        verifyFrozenReferencesLineIndexes(content25601, 1);
+
+        // 13. R2 P2 #7: public Turn 0 auto-generated title starting with valid t3-citation:// is cleanly re-derived,
+        // while a user-renamed public Turn 0 title is preserved.
+        const autoTitleCite = serializeAssistantCitation({
+          version: 1,
+          environmentId: ENV_ID,
+          threadId: ThreadId.make("thread:r2-p2-7-cite"),
+          messageId: MessageId.make("msg-r2-p2-7"),
+          text: "Clean architecture note via https://hooks.test/api/hooks/at1/SECRET_AT_HOOK",
+          start: 0,
+          end: 75,
+          prefix: "",
+          suffix: "",
+        });
+        const turn0CiteQuestion = `${autoTitleCite} check architecture`;
+        const autoGeneratedRawTitle = discussionTitle(turn0CiteQuestion, 48);
+        expect(autoGeneratedRawTitle).toContain("t3-citation://");
+
+        runs.set(
+          "disc-r2-p2-7-auto",
+          makeOptionADiscussionRunRow({
+            runId: "disc-r2-p2-7-auto",
+            title: autoGeneratedRawTitle,
+            question: turn0CiteQuestion,
+            participants,
+            turn0Chat: {
+              visibility: "public",
+              recipients: [0, 1, 2],
+              automatic: false,
+              quotes: [],
+            },
+          }),
+        );
+        stepsByRun.set("disc-r2-p2-7-auto", [
+          makeOptionAStepRow(discussionReplyStep(0, 0, 0), "Auto title reply.", "agent"),
+        ]);
+        runs.set(
+          "disc-r2-p2-7-renamed",
+          makeOptionADiscussionRunRow({
+            runId: "disc-r2-p2-7-renamed",
+            title: "My Custom Renamed Title",
+            question: turn0CiteQuestion,
+            participants,
+            turn0Chat: {
+              visibility: "public",
+              recipients: [0, 1, 2],
+              automatic: false,
+              quotes: [],
+            },
+          }),
+        );
+        stepsByRun.set("disc-r2-p2-7-renamed", [
+          makeOptionAStepRow(discussionReplyStep(0, 0, 0), "Renamed title reply.", "agent"),
+        ]);
+
+        const autoTitleRec = discussionContextRecord(
+          { environmentId: ENV_ID, runId: "disc-r2-p2-7-auto" },
+          "SPOOFED_AUTO",
+        );
+        const renamedTitleRec = discussionContextRecord(
+          { environmentId: ENV_ID, runId: "disc-r2-p2-7-renamed" },
+          "SPOOFED_RENAMED",
+        );
+        const p27Materials = {
+          attachments: [],
+          context: { version: 1 as const, records: [autoTitleRec, renamedTitleRec] },
+        };
+        const { res: p27Res, content: p27Content } = yield* freezeToFile("caller-r2-p2-7", [
+          autoTitleRec,
+          renamedTitleRec,
+        ]);
+        const p27SafeLabels = yield* resolveSafeDiscussionReferenceLabels({
+          materials: p27Materials,
+          currentRunId: "caller-r2-p2-7",
+          store,
+        }).pipe(Effect.provide(fileEnvLayer));
+        const p27Prompt = rewriteConversationReferencesForMemberPrompt(
+          `Compare ${formatComposerContextReference(autoTitleRec)} and ${formatComposerContextReference(renamedTitleRec)}`,
+          p27Materials,
+          p27Res,
+        );
+        for (const surface of [
+          p27Content,
+          p27SafeLabels[autoTitleRec.contextId] ?? "",
+          p27Prompt,
+        ]) {
+          expect(surface).toContain("Clean architecture note");
+          expect(surface).not.toContain("t3-citation://");
+          expect(surface).not.toContain("SECRET_AT_HOOK");
+        }
+        expect(p27SafeLabels[renamedTitleRec.contextId]).toBe("My Custom Renamed Title");
+        expect(p27Content).toContain("## Discussion: My Custom Renamed Title");
+        expect(p27Prompt).toContain("[Referenced discussion: My Custom Renamed Title]");
+        verifyFrozenReferencesLineIndexes(p27Content, 2);
+
+        // 14. R2 P2 #8: first page with duplicate [11, 11], descending [19, 12], or empty+hasEarlier reports cursor guard status.
+        const badDupThr = ThreadId.make("thread:r2-p2-8-dup11");
+        const badDescThr = ThreadId.make("thread:r2-p2-8-desc");
+        const badEmptyThr = ThreadId.make("thread:r2-p2-8-empty-earlier");
+        shells.set(badDupThr, makeOptionAThreadShell(badDupThr, "Bad Dup 11"));
+        shells.set(badDescThr, makeOptionAThreadShell(badDescThr, "Bad Desc 19-12"));
+        shells.set(badEmptyThr, makeOptionAThreadShell(badEmptyThr, "Bad Empty HasEarlier"));
+
+        const makeBadRow = (tid: ThreadId, position: number, tag: string) => ({
+          position,
+          visibility: "local" as const,
+          sourceThreadId: tid,
+          sourceItemId: `item-${tag}`,
+          item: {
+            type: "user_message" as const,
+            messageId: MessageId.make(`msg-${tag}`),
+            runId: RunId.make(`run-${tag}`),
+            status: "completed",
+            title: "user_message" as const,
+            text: `BAD_${tag}`,
+          },
+        });
+        customTimelineHandlers.set(badDupThr, () => ({
+          items: [makeBadRow(badDupThr, 11, "a"), makeBadRow(badDupThr, 11, "b")],
+          totalItems: 20,
+          hasMore: false,
+          hasEarlier: false,
+        }));
+        customTimelineHandlers.set(badDescThr, () => ({
+          items: [makeBadRow(badDescThr, 19, "a"), makeBadRow(badDescThr, 12, "b")],
+          totalItems: 20,
+          hasMore: false,
+          hasEarlier: false,
+        }));
+        customTimelineHandlers.set(badEmptyThr, () => ({
+          items: [],
+          totalItems: 20,
+          hasMore: false,
+          hasEarlier: true,
+        }));
+        const { content: p28GuardContent } = yield* freezeToFile("caller-r2-p2-8", [
+          threadContextRecord({ environmentId: ENV_ID, threadId: badDupThr }, "Dup11"),
+          threadContextRecord({ environmentId: ENV_ID, threadId: badDescThr }, "Desc"),
+          threadContextRecord({ environmentId: ENV_ID, threadId: badEmptyThr }, "EmptyEarlier"),
+        ]);
+        const guardSections = p28GuardContent.split("\n\n---\n\n");
+        for (const heading of [
+          "## Thread: Bad Dup 11",
+          "## Thread: Bad Desc 19-12",
+          "## Thread: Bad Empty HasEarlier",
+        ]) {
+          const sec = guardSections.find((s) => s.includes(heading));
+          expect(sec).toContain(
+            "- Status: Unavailable (earlier pagination stopped by cursor guard).",
+          );
+          expect(sec).not.toContain("(no messages recorded yet)");
+        }
+        verifyFrozenReferencesLineIndexes(p28GuardContent, 3);
+
+        // 15. R3-1 (P1): nested assistant citations (comment containing another valid citation, plus >8-level nesting)
+        // never leak unselected prefix/suffix/locators across file, inline, title, safeLabels, or member prompt.
+        const innerCitation = serializeAssistantCitation({
+          version: 1,
+          environmentId: ENV_ID,
+          threadId: ThreadId.make("thread:r3-1-inner"),
+          messageId: MessageId.make("msg-r3-1-inner"),
+          text: "selected",
+          start: 0,
+          end: 8,
+          prefix: "PRIVATE_A",
+          suffix: "PRIVATE_B",
+        });
+        const nestedCitation = serializeAssistantCitation({
+          version: 1,
+          environmentId: ENV_ID,
+          threadId: ThreadId.make("thread:r3-1-outer"),
+          messageId: MessageId.make("msg-r3-1-outer"),
+          text: "User pick",
+          start: 0,
+          end: 9,
+          prefix: "OUTER_PREFIX_LEAK",
+          suffix: "OUTER_SUFFIX_LEAK",
+          comment: innerCitation,
+        });
+        // Deep >8-level chain to verify residual URI scrubbing after the bounded loop.
+        let deepNested = innerCitation;
+        for (let depth = 0; depth < 10; depth += 1) {
+          deepNested = serializeAssistantCitation({
+            version: 1,
+            environmentId: ENV_ID,
+            threadId: ThreadId.make(`thread:r3-1-d${depth}`),
+            messageId: MessageId.make(`msg-r3-1-d${depth}`),
+            text: `level-${depth}`,
+            start: 0,
+            end: 7,
+            prefix: `DEEP_PREFIX_${depth}`,
+            suffix: `DEEP_SUFFIX_${depth}`,
+            comment: deepNested,
+          });
+        }
+        const nestedCiteThr = ThreadId.make("thread:r3-1-nested-cite");
+        shells.set(nestedCiteThr, makeOptionAThreadShell(nestedCiteThr, `Title ${nestedCitation}`));
+        timelines.set(nestedCiteThr, [
+          {
+            position: 1,
+            type: "user_message",
+            text: `Body ${nestedCitation} and ${deepNested}`,
+          },
+        ]);
+        const nestedCiteRec = threadContextRecord(
+          { environmentId: ENV_ID, threadId: nestedCiteThr },
+          "SPOOFED_NESTED",
+        );
+        const r31Materials = {
+          attachments: [],
+          context: { version: 1 as const, records: [nestedCiteRec] },
+        };
+        const { res: r31FileRes, content: r31FileContent } = yield* freezeToFile("caller-r3-1", [
+          nestedCiteRec,
+        ]);
+        const r31InlineRes = yield* freezeDiscussionConversationReferences({
+          runId: "caller-r3-1-inline",
+          turn: 0,
+          materials: r31Materials,
+          store,
+        }).pipe(Effect.provide(baseEnvLayer));
+        expect(r31InlineRes.kind).toBe("inline_fallback");
+        const r31SafeLabels = yield* resolveSafeDiscussionReferenceLabels({
+          materials: r31Materials,
+          currentRunId: "caller-r3-1",
+          store,
+        }).pipe(Effect.provide(fileEnvLayer));
+        const r31Prompt = rewriteConversationReferencesForMemberPrompt(
+          `Check ${formatComposerContextReference(nestedCiteRec)}`,
+          r31Materials,
+          r31FileRes,
+        );
+        const r31Surfaces = [
+          r31FileContent,
+          r31InlineRes.kind === "inline_fallback" ? r31InlineRes.inlineMarkdown : "",
+          r31SafeLabels[nestedCiteRec.contextId] ?? "",
+          r31Prompt,
+        ];
+        for (const surface of r31Surfaces) {
+          expect(surface).not.toContain("PRIVATE_A");
+          expect(surface).not.toContain("PRIVATE_B");
+          expect(surface).not.toContain("OUTER_PREFIX_LEAK");
+          expect(surface).not.toContain("OUTER_SUFFIX_LEAK");
+          expect(surface).not.toContain("DEEP_PREFIX_");
+          expect(surface).not.toContain("DEEP_SUFFIX_");
+          expect(surface).not.toContain("t3-citation://");
+        }
+        expect(r31FileContent).toContain("User pick");
+        expect(r31FileContent).toContain("selected");
+        verifyFrozenReferencesLineIndexes(r31FileContent, 1);
+
+        // 16. R3-2 (P1): Three-tier global budget prevents optional metadata on ref A from truncating newest body on ref B
+        // across all three counterexamples (inline long title, inline 80 linked impls, and 8 MiB file mode).
+        const r32TitleA = ThreadId.make("thread:r3-2-title-a");
+        const r32BodyB = ThreadId.make("thread:r3-2-body-b");
+        const r32BodyBText = `START_B_${"b".repeat(10_886)}_END_B_OK`;
+        expect(r32BodyBText.length).toBe(10_903);
+        shells.set(r32TitleA, makeOptionAThreadShell(r32TitleA, "A".repeat(200)));
+        shells.set(r32BodyB, makeOptionAThreadShell(r32BodyB, "B"));
+        timelines.set(r32TitleA, [{ position: 1, type: "user_message", text: "small" }]);
+        timelines.set(r32BodyB, [{ position: 1, type: "user_message", text: r32BodyBText }]);
+        const r32Case1 = yield* freezeDiscussionConversationReferences({
+          runId: "caller-r3-2-inline-title",
+          turn: 0,
+          materials: {
+            attachments: [],
+            context: {
+              version: 1,
+              records: [
+                threadContextRecord({ environmentId: ENV_ID, threadId: r32TitleA }, "A"),
+                threadContextRecord({ environmentId: ENV_ID, threadId: r32BodyB }, "B"),
+              ],
+            },
+          },
+          store,
+        }).pipe(Effect.provide(baseEnvLayer));
+        expect(r32Case1.kind).toBe("inline_fallback");
+        if (r32Case1.kind === "inline_fallback") {
+          expect(r32Case1.inlineMarkdown.length).toBeLessThanOrEqual(12_000);
+          expect(r32Case1.inlineMarkdown).toContain(r32BodyBText);
+          expect(r32Case1.inlineMarkdown).toContain("small");
+          expect(r32Case1.inlineMarkdown).not.toContain("_[Truncated to fit size budget]_");
+        }
+
+        const r32Disc80 = "disc-r3-2-linked80";
+        runs.set(
+          r32Disc80,
+          makeOptionADiscussionRunRow({
+            runId: r32Disc80,
+            title: "Disc With 80 Impls",
+            question: "Q0",
+            participants,
+            turn0Chat: {
+              visibility: "public",
+              recipients: [0, 1, 2],
+              automatic: false,
+              quotes: [],
+            },
+          }),
+        );
+        const r32Disc80Steps: Array<WorkflowStore.StepRow> = [
+          makeOptionAStepRow(discussionReplyStep(0, 0, 0), "R0", "agent"),
+        ];
+        for (let k = 1; k <= 80; k += 1) {
+          const tid = ThreadId.make(`thread:r3-2-impl-${k}`);
+          shells.set(
+            tid,
+            makeOptionAThreadShell(tid, `Impl Task Number ${k}`, {
+              branch: `feat/r3-2-impl-${k}`,
+            }),
+          );
+          r32Disc80Steps.push(
+            makeOptionAStepRow(discussionImplStep(k), {
+              threadId: tid,
+              turn: 0,
+              label: `worker-${k}`,
+              member: 0,
+              workspace: "worktree",
+              linkedAt: NOW_ISO,
+            }),
+          );
+        }
+        stepsByRun.set(r32Disc80, r32Disc80Steps);
+        const r32BodyB2 = ThreadId.make("thread:r3-2-body-b2");
+        const r32BodyB2Text = `START_B2_${"c".repeat(8_984)}_END_B2_OK`;
+        expect(r32BodyB2Text.length).toBe(9_003);
+        shells.set(r32BodyB2, makeOptionAThreadShell(r32BodyB2, "B2"));
+        timelines.set(r32BodyB2, [{ position: 1, type: "user_message", text: r32BodyB2Text }]);
+        const r32Case2 = yield* freezeDiscussionConversationReferences({
+          runId: "caller-r3-2-inline-80impls",
+          turn: 0,
+          materials: {
+            attachments: [],
+            context: {
+              version: 1,
+              records: [
+                discussionContextRecord({ environmentId: ENV_ID, runId: r32Disc80 }, "D80"),
+                threadContextRecord({ environmentId: ENV_ID, threadId: r32BodyB2 }, "B2"),
+              ],
+            },
+          },
+          store,
+        }).pipe(Effect.provide(baseEnvLayer));
+        expect(r32Case2.kind).toBe("inline_fallback");
+        if (r32Case2.kind === "inline_fallback") {
+          expect(r32Case2.inlineMarkdown.length).toBeLessThanOrEqual(12_000);
+          expect(r32Case2.inlineMarkdown).toContain(r32BodyB2Text);
+          expect(r32Case2.inlineMarkdown).not.toContain("_[Truncated to fit size budget]_");
+        }
+
+        const r32FileTitleA = ThreadId.make("thread:r3-2-file-title-a");
+        shells.set(r32FileTitleA, makeOptionAThreadShell(r32FileTitleA, "T".repeat(2_048)));
+        timelines.set(r32FileTitleA, [{ position: 1, type: "user_message", text: "short" }]);
+        const r32HugeDisc = "disc-r3-2-file-huge";
+        const r32HugeBody = `HUGE_START_${"h".repeat(8 * 1024 * 1024 - 1_500)}_HUGE_END`;
+        runs.set(
+          r32HugeDisc,
+          makeOptionADiscussionRunRow({
+            runId: r32HugeDisc,
+            title: "Huge Round",
+            question: "Q huge",
+            participants,
+            turn0Chat: {
+              visibility: "public",
+              recipients: [0, 1, 2],
+              automatic: false,
+              quotes: [],
+            },
+          }),
+        );
+        stepsByRun.set(r32HugeDisc, [
+          makeOptionAStepRow(discussionReplyStep(0, 0, 0), r32HugeBody, "agent"),
+        ]);
+        const { content: r32Case3Content } = yield* freezeToFile("caller-r3-2-file", [
+          threadContextRecord({ environmentId: ENV_ID, threadId: r32FileTitleA }, "TitleA"),
+          discussionContextRecord({ environmentId: ENV_ID, runId: r32HugeDisc }, "HugeDisc"),
+        ]);
+        expect(Buffer.byteLength(r32Case3Content, "utf8")).toBeLessThanOrEqual(8 * 1024 * 1024);
+        expect(r32Case3Content).toContain("HUGE_START_");
+        expect(r32Case3Content).toContain("_HUGE_END");
+        expect(r32Case3Content).not.toContain("_[Truncated to fit size budget]_");
+
+        // 16b. R4 P1-1: Optional TOC titles shrink to stable ordinals during Tier 1/2 so they never truncate
+        // another reference's newest body (inline 11,050-char B and file 8,387,678-byte B, both orderings),
+        // while keeping original safeLabels intact.
+        const r4P11InA = ThreadId.make("thread:r4-p1-1-in-a");
+        const r4P11InB = ThreadId.make("thread:r4-p1-1-in-b");
+        const r4P11InTitleA = "A".repeat(200);
+        const r4P11InBodyB = `START_B_${"b".repeat(11_033)}_END_B_OK`;
+        expect(r4P11InBodyB.length).toBe(11_050);
+        shells.set(r4P11InA, makeOptionAThreadShell(r4P11InA, r4P11InTitleA));
+        shells.set(r4P11InB, makeOptionAThreadShell(r4P11InB, "B"));
+        timelines.set(r4P11InA, [{ position: 1, type: "user_message", text: "small" }]);
+        timelines.set(r4P11InB, [{ position: 1, type: "user_message", text: r4P11InBodyB }]);
+        const r4P11InRecA = threadContextRecord({ environmentId: ENV_ID, threadId: r4P11InA }, "A");
+        const r4P11InRecB = threadContextRecord({ environmentId: ENV_ID, threadId: r4P11InB }, "B");
+        for (const [orderIdx, ordered] of [
+          [r4P11InRecA, r4P11InRecB],
+          [r4P11InRecB, r4P11InRecA],
+        ].entries()) {
+          const res = yield* freezeDiscussionConversationReferences({
+            runId: `caller-r4-p1-1-in-${orderIdx}`,
+            turn: 0,
+            materials: { attachments: [], context: { version: 1, records: [...ordered] } },
+            store,
+          }).pipe(Effect.provide(baseEnvLayer));
+          expect(res.kind).toBe("inline_fallback");
+          if (res.kind === "inline_fallback") {
+            expect(res.inlineMarkdown.length).toBeLessThanOrEqual(12_000);
+            expect(res.inlineMarkdown).toContain(r4P11InBodyB);
+            expect(res.inlineMarkdown).toContain("small");
+            expect(res.inlineMarkdown).not.toContain("_[Truncated to fit size budget]_");
+            expect(res.safeLabels?.[r4P11InRecA.contextId]).toBe(r4P11InTitleA);
+            verifyFrozenReferencesLineIndexes(res.inlineMarkdown, 2);
+          }
+        }
+
+        const r4P11FileA = ThreadId.make("thread:r4-p1-1-file-a");
+        const r4P11FileB = ThreadId.make("thread:r4-p1-1-file-b");
+        const r4P11FileTitleA = "A".repeat(2_048);
+        const r4P11FileBodyB = `START_B_${"b".repeat(8_387_661)}_END_B_OK`;
+        expect(r4P11FileBodyB.length).toBe(8_387_678);
+        shells.set(r4P11FileA, makeOptionAThreadShell(r4P11FileA, r4P11FileTitleA));
+        shells.set(r4P11FileB, makeOptionAThreadShell(r4P11FileB, "B"));
+        timelines.set(r4P11FileA, [{ position: 1, type: "user_message", text: "small" }]);
+        timelines.set(r4P11FileB, [{ position: 1, type: "user_message", text: r4P11FileBodyB }]);
+        const r4P11FileRecA = threadContextRecord(
+          { environmentId: ENV_ID, threadId: r4P11FileA },
+          "FA",
+        );
+        const r4P11FileRecB = threadContextRecord(
+          { environmentId: ENV_ID, threadId: r4P11FileB },
+          "FB",
+        );
+        for (const [orderIdx, ordered] of [
+          [r4P11FileRecA, r4P11FileRecB],
+          [r4P11FileRecB, r4P11FileRecA],
+        ].entries()) {
+          const { res, content } = yield* freezeToFile(`caller-r4-p1-1-file-${orderIdx}`, ordered);
+          expect(Buffer.byteLength(content, "utf8")).toBeLessThanOrEqual(8 * 1024 * 1024);
+          expect(content).toContain("START_B_");
+          expect(content).toContain("_END_B_OK");
+          expect(content).toContain("small");
+          expect(content).not.toContain("_[Truncated to fit size budget]_");
+          expect(res.safeLabels?.[r4P11FileRecA.contextId]).toBe(r4P11FileTitleA);
+          verifyFrozenReferencesLineIndexes(content, 2);
+        }
+
+        // 17. R3-3 (P2): Deleted ID-only impl thread where getThreadShell returns null is omitted from export,
+        // while a live non-discussion ID-only thread still emits Thread ID only (no title/branch).
+        const r33NullThr = ThreadId.make("thread:r3-3-deleted-null");
+        const r33LiveIdOnlyThr = ThreadId.make("thread:r3-3-live-idonly");
+        // Intentionally do NOT put r33NullThr in `shells` so getThreadShell returns null (ProjectionStore deleted behavior).
+        shells.set(
+          r33LiveIdOnlyThr,
+          makeOptionAThreadShell(r33LiveIdOnlyThr, "SECRET_LIVE_TITLE", {
+            branch: "SECRET_LIVE_BRANCH",
+          }),
+        );
+        const r33Disc = "disc-r3-3-idonly-null";
+        runs.set(
+          r33Disc,
+          makeOptionADiscussionRunRow({
+            runId: r33Disc,
+            title: "ID-only null shell privacy",
+            question: "Public Turn 0",
+            participants,
+            turn0Chat: {
+              visibility: "public",
+              recipients: [0, 1, 2],
+              automatic: false,
+              quotes: [],
+            },
+          }),
+        );
+        stepsByRun.set(r33Disc, [
+          makeOptionAStepRow(discussionReplyStep(0, 0, 0), "Public Turn 0 reply.", "agent"),
+          makeOptionAStepRow(discussionMessageStep(1), {
+            visibility: "single",
+            recipients: [0],
+            automatic: false,
+            quotes: [],
+            question: "Private turn linking two impls",
+            models,
+          }),
+          makeOptionAStepRow(discussionImplStep(1), {
+            threadId: r33NullThr,
+            turn: 1,
+            label: "private-deleted",
+            member: 0,
+            workspace: "worktree",
+            linkedAt: NOW_ISO,
+          }),
+          makeOptionAStepRow(discussionImplStep(2), {
+            threadId: r33LiveIdOnlyThr,
+            turn: 1,
+            label: "private-live",
+            member: 0,
+            workspace: "worktree",
+            linkedAt: NOW_ISO,
+          }),
+          makeOptionAStepRow(discussionMessageStep(2), {
+            visibility: "public",
+            recipients: [0, 1, 2],
+            automatic: false,
+            quotes: [],
+            question: "Public review of deleted impl",
+            models,
+            reviewTarget: { threadId: r33NullThr, stageReviewId: "sr-r3-3-null" },
+          }),
+          makeOptionAStepRow(discussionReplyStep(2, 0, 0), "Reviewed null impl.", "agent"),
+          makeOptionAStepRow(discussionMessageStep(3), {
+            visibility: "public",
+            recipients: [0, 1, 2],
+            automatic: false,
+            quotes: [],
+            question: "Public review of live impl",
+            models,
+            reviewTarget: { threadId: r33LiveIdOnlyThr, stageReviewId: "sr-r3-3-live" },
+          }),
+          makeOptionAStepRow(discussionReplyStep(3, 0, 0), "Reviewed live impl.", "agent"),
+        ]);
+        const { content: r33Content } = yield* freezeToFile("caller-r3-3", [
+          discussionContextRecord({ environmentId: ENV_ID, runId: r33Disc }, "R33"),
+        ]);
+        expect(r33Content).not.toContain(r33NullThr);
+        expect(r33Content).toContain(`  - Thread ID: \`${r33LiveIdOnlyThr}\``);
+        expect(r33Content).not.toContain("SECRET_LIVE_TITLE");
+        expect(r33Content).not.toContain("SECRET_LIVE_BRANCH");
+
+        // 18. R3-4 (P2): Multi-reference batch binary search recovers full fitting history for 2 x 35,000-msg threads
+        // without hitting a 64-step cap, leaving minimal unused slack (< 512 B) and balanced kept counts.
+        const r34ThrA = ThreadId.make("thread:r3-4-big-a");
+        const r34ThrB = ThreadId.make("thread:r3-4-big-b");
+        shells.set(r34ThrA, makeOptionAThreadShell(r34ThrA, "Big A"));
+        shells.set(r34ThrB, makeOptionAThreadShell(r34ThrB, "Big B"));
+        const r34MsgText = "m".repeat(115);
+        const makeVirtual35kHandler =
+          (tid: ThreadId) => (options?: ProjectionStore.ProjectionTimelinePageOptions) => {
+            const total = 35_000;
+            const limit = options?.limit ?? 100;
+            const before = options?.beforePosition ?? Number.POSITIVE_INFINITY;
+            const endPos = Math.min(
+              total,
+              Number.isFinite(before) ? Math.floor(before) - 1 : total,
+            );
+            const startPos = Math.max(1, endPos - limit + 1);
+            const items = [];
+            for (let pos = startPos; pos <= endPos; pos += 1) {
+              items.push({
+                position: pos,
+                visibility: "local" as const,
+                sourceThreadId: tid,
+                sourceItemId: `v-${pos}`,
+                item: {
+                  type: "user_message" as const,
+                  messageId: MessageId.make(`vmsg-${pos}`),
+                  runId: RunId.make(`vrun-${pos}`),
+                  status: "completed",
+                  title: "user_message" as const,
+                  text: r34MsgText,
+                },
+              });
+            }
+            return {
+              items,
+              totalItems: total,
+              hasMore: false,
+              hasEarlier: startPos > 1,
+            };
+          };
+        customTimelineHandlers.set(r34ThrA, makeVirtual35kHandler(r34ThrA));
+        customTimelineHandlers.set(r34ThrB, makeVirtual35kHandler(r34ThrB));
+        const { content: r34Content } = yield* freezeToFile("caller-r3-4", [
+          threadContextRecord({ environmentId: ENV_ID, threadId: r34ThrA }, "BigA"),
+          threadContextRecord({ environmentId: ENV_ID, threadId: r34ThrB }, "BigB"),
+        ]);
+        const r34Bytes = Buffer.byteLength(r34Content, "utf8");
+        expect(r34Bytes).toBeLessThanOrEqual(8 * 1024 * 1024);
+        // Each message is ~142 B; batch binary search should fill well within 1024 B of 8 MiB (unlike the old 6,094 B gap).
+        expect(8 * 1024 * 1024 - r34Bytes).toBeLessThan(1_024);
+        const r34Sections = r34Content.split("\n\n---\n\n");
+        const r34SecA = r34Sections.find((s) => s.includes("## Thread: Big A")) ?? "";
+        const r34SecB = r34Sections.find((s) => s.includes("## Thread: Big B")) ?? "";
+        const r34CountA = (r34SecA.match(/^### Message \d+: User$/gm) ?? []).length;
+        const r34CountB = (r34SecB.match(/^### Message \d+: User$/gm) ?? []).length;
+        expect(r34CountA).toBeGreaterThan(29_000);
+        expect(Math.abs(r34CountA - r34CountB)).toBeLessThanOrEqual(2);
+        verifyFrozenReferencesLineIndexes(r34Content, 2);
+
+        // 18b. R4 P2-1: Monotonic grouped discussion index (1-round older groups use `1 round` without 80-char CJK snippet)
+        // recovers all fitting rounds across both 41->42 (43-round) and 61->62 (63-round) grouping boundaries.
+        const r4Frontier43 = "disc-r4-frontier-43";
+        runs.set(
+          r4Frontier43,
+          makeOptionADiscussionRunRow({
+            runId: r4Frontier43,
+            title: "Test",
+            question: "first",
+            participants,
+            turn0Chat: {
+              visibility: "public",
+              recipients: [0, 1, 2],
+              automatic: false,
+              quotes: [],
+            },
+          }),
+        );
+        const r4Frontier43Steps: Array<WorkflowStore.StepRow> = [
+          makeOptionAStepRow(discussionReplyStep(0, 0, 0), "q".repeat(12_000), "agent"),
+        ];
+        const r4U205k = "u".repeat(205_000);
+        for (let turn = 1; turn <= 42; turn += 1) {
+          const question = turn === 1 ? "b" : turn === 2 ? "界".repeat(80) : `new${turn}`;
+          const reply = turn === 1 ? "ok" : turn === 42 ? "v".repeat(183_261) : r4U205k;
+          r4Frontier43Steps.push(
+            makeOptionAStepRow(discussionMessageStep(turn), {
+              visibility: "public",
+              recipients: [0, 1, 2],
+              automatic: false,
+              quotes: [],
+              question,
+              models,
+            }),
+            makeOptionAStepRow(discussionReplyStep(turn, 0, 0), reply, "agent"),
+          );
+        }
+        stepsByRun.set(r4Frontier43, r4Frontier43Steps);
+        const { content: r4Frontier43Content } = yield* freezeToFile("caller-r4-p2-1-43", [
+          discussionContextRecord({ environmentId: ENV_ID, runId: r4Frontier43 }, "F43"),
+        ]);
+        expect(Buffer.byteLength(r4Frontier43Content, "utf8")).toBeLessThanOrEqual(8 * 1024 * 1024);
+        expect(r4Frontier43Content).toContain("## Discussion: Test");
+        expect(r4Frontier43Content).toContain(
+          "- Participants: Codex (gpt-6.3-astra), Antigravity (gemini-4-neon), Claude (claude-sonnet-4)",
+        );
+        expect(Buffer.byteLength(r4Frontier43Content, "utf8")).toBe(8_388_608);
+        expect(r4Frontier43Content).toContain("### Public Round 2");
+        expect(r4Frontier43Content).toContain("### Public Round 3");
+        expect(r4Frontier43Content).toContain("### Public Round 43");
+        expect(r4Frontier43Content).not.toContain("### Public Round 1\n");
+        expect(r4Frontier43Content).toContain("_Earlier rounds omitted (1 older public round ");
+        verifyFrozenReferencesLineIndexes(r4Frontier43Content, 1);
+
+        // Same grouping boundary at 61->62 kept rounds (63-round discussion, 1-round older group lands on R23 / turn 22).
+        const r4Frontier63 = "disc-r4-frontier-63";
+        runs.set(
+          r4Frontier63,
+          makeOptionADiscussionRunRow({
+            runId: r4Frontier63,
+            title: "Test63",
+            question: "first63",
+            participants,
+            turn0Chat: {
+              visibility: "public",
+              recipients: [0, 1, 2],
+              automatic: false,
+              quotes: [],
+            },
+          }),
+        );
+        const r4Frontier63Steps: Array<WorkflowStore.StepRow> = [
+          makeOptionAStepRow(discussionReplyStep(0, 0, 0), "q".repeat(20_000), "agent"),
+        ];
+        const r4U137k = "u".repeat(137_000);
+        for (let turn = 1; turn <= 62; turn += 1) {
+          const question = turn === 1 ? "b" : turn === 22 ? "界".repeat(80) : `new${turn}`;
+          const reply = turn === 1 ? "ok" : turn === 62 ? "v".repeat(161_750) : r4U137k;
+          r4Frontier63Steps.push(
+            makeOptionAStepRow(discussionMessageStep(turn), {
+              visibility: "public",
+              recipients: [0, 1, 2],
+              automatic: false,
+              quotes: [],
+              question,
+              models,
+            }),
+            makeOptionAStepRow(discussionReplyStep(turn, 0, 0), reply, "agent"),
+          );
+        }
+        stepsByRun.set(r4Frontier63, r4Frontier63Steps);
+        const { content: r4Frontier63Content } = yield* freezeToFile("caller-r4-p2-1-63", [
+          discussionContextRecord({ environmentId: ENV_ID, runId: r4Frontier63 }, "F63"),
+        ]);
+        expect(Buffer.byteLength(r4Frontier63Content, "utf8")).toBeLessThanOrEqual(8 * 1024 * 1024);
+        expect(r4Frontier63Content).toContain("## Discussion: Test63");
+        expect(r4Frontier63Content).toContain("### Public Round 2");
+        expect(r4Frontier63Content).toContain("### Public Round 3");
+        expect(r4Frontier63Content).toContain("### Public Round 63");
+        expect(r4Frontier63Content).not.toContain("### Public Round 1\n");
+        expect(r4Frontier63Content).toContain("_Earlier rounds omitted (1 older public round ");
+        verifyFrozenReferencesLineIndexes(r4Frontier63Content, 1);
+
+        // 19. R3-5 (P2): Turn 0 title with changed ref label (X -> Y) or missing refs-0 still detects truncated citation
+        // and regenerates safe title from full Turn 0 question, while keeping unrelated user renames intact.
+        const r35InnerRef = threadContextRecord(
+          { environmentId: ENV_ID, threadId: ThreadId.make("thread:r3-5-ref") },
+          "X",
+        );
+        const r35Cite = serializeAssistantCitation({
+          version: 1,
+          environmentId: ENV_ID,
+          threadId: ThreadId.make("thread:r3-5-cite"),
+          messageId: MessageId.make("msg-r3-5-cite"),
+          text: "safe summary text",
+          start: 0,
+          end: 17,
+          prefix: "R35_PREFIX_LEAK",
+          suffix: "R35_SUFFIX_LEAK",
+        });
+        const r35Question = `${formatComposerContextReference(r35InnerRef)}${r35Cite}`;
+        const r35TruncatedWithScheme = discussionTitle(r35Question, 48, {
+          [r35InnerRef.contextId]: "X",
+        });
+        expect(r35TruncatedWithScheme).toContain("t3-citation://");
+        // Also test truncation inside `[Assistant quote]` (`[Assistant…` before `t3-citation://` appears).
+        const r35TruncatedBeforeScheme = discussionTitle(r35Question, 48, {
+          [r35InnerRef.contextId]: "X".repeat(26),
+        });
+        expect(r35TruncatedBeforeScheme).toContain("[Assistant…");
+        expect(r35TruncatedBeforeScheme).not.toContain("t3-citation://");
+
+        runs.set(
+          "disc-r3-5-drift",
+          makeOptionADiscussionRunRow({
+            runId: "disc-r3-5-drift",
+            title: r35TruncatedWithScheme,
+            question: r35Question,
+            participants,
+            turn0Chat: {
+              visibility: "public",
+              recipients: [0, 1, 2],
+              automatic: false,
+              quotes: [],
+            },
+          }),
+        );
+        stepsByRun.set("disc-r3-5-drift", [
+          makeOptionAStepRow(discussionReferencesStep(0), {
+            kind: "inline_fallback",
+            inlineMarkdown: "ok",
+            safeLabels: { [r35InnerRef.contextId]: "Y" },
+          }),
+          makeOptionAStepRow(discussionReplyStep(0, 0, 0), "Drift reply.", "agent"),
+        ]);
+        runs.set(
+          "disc-r3-5-prefix-cut",
+          makeOptionADiscussionRunRow({
+            runId: "disc-r3-5-prefix-cut",
+            title: r35TruncatedBeforeScheme,
+            question: r35Question,
+            participants,
+            turn0Chat: {
+              visibility: "public",
+              recipients: [0, 1, 2],
+              automatic: false,
+              quotes: [],
+            },
+          }),
+        );
+        stepsByRun.set("disc-r3-5-prefix-cut", [
+          makeOptionAStepRow(discussionReplyStep(0, 0, 0), "Prefix cut reply.", "agent"),
+        ]);
+        runs.set(
+          "disc-r3-5-manual",
+          makeOptionADiscussionRunRow({
+            runId: "disc-r3-5-manual",
+            title: "User Manual Rename",
+            question: r35Question,
+            participants,
+            turn0Chat: {
+              visibility: "public",
+              recipients: [0, 1, 2],
+              automatic: false,
+              quotes: [],
+            },
+          }),
+        );
+        stepsByRun.set("disc-r3-5-manual", [
+          makeOptionAStepRow(discussionReplyStep(0, 0, 0), "Manual rename reply.", "agent"),
+        ]);
+        const r35DriftRec = discussionContextRecord(
+          { environmentId: ENV_ID, runId: "disc-r3-5-drift" },
+          "SPOOFED_DRIFT",
+        );
+        const r35CutRec = discussionContextRecord(
+          { environmentId: ENV_ID, runId: "disc-r3-5-prefix-cut" },
+          "SPOOFED_CUT",
+        );
+        const r35ManualRec = discussionContextRecord(
+          { environmentId: ENV_ID, runId: "disc-r3-5-manual" },
+          "SPOOFED_MANUAL",
+        );
+        const r35Materials = {
+          attachments: [],
+          context: { version: 1 as const, records: [r35DriftRec, r35CutRec, r35ManualRec] },
+        };
+        const { res: r35Res, content: r35Content } = yield* freezeToFile("caller-r3-5", [
+          r35DriftRec,
+          r35CutRec,
+          r35ManualRec,
+        ]);
+        const r35SafeLabels = yield* resolveSafeDiscussionReferenceLabels({
+          materials: r35Materials,
+          currentRunId: "caller-r3-5",
+          store,
+        }).pipe(Effect.provide(fileEnvLayer));
+        const r35Prompt = rewriteConversationReferencesForMemberPrompt(
+          `${formatComposerContextReference(r35DriftRec)} ${formatComposerContextReference(r35CutRec)} ${formatComposerContextReference(r35ManualRec)}`,
+          r35Materials,
+          r35Res,
+        );
+        for (const surface of [
+          r35Content,
+          r35SafeLabels[r35DriftRec.contextId] ?? "",
+          r35SafeLabels[r35CutRec.contextId] ?? "",
+          r35Prompt,
+        ]) {
+          expect(surface).not.toContain("t3-citation://");
+          expect(surface).not.toContain("[Assistant…");
+          expect(surface).not.toContain("[Assistant quote](t3-c");
+          expect(surface).not.toContain("R35_PREFIX_LEAK");
+          expect(surface).not.toContain("R35_SUFFIX_LEAK");
+        }
+        expect(r35SafeLabels[r35DriftRec.contextId]).toContain("safe summary text");
+        expect(r35SafeLabels[r35CutRec.contextId]).toContain("safe summary text");
+        expect(r35SafeLabels[r35ManualRec.contextId]).toBe("User Manual Rename");
+        expect(r35Prompt).toContain("[Referenced discussion: User Manual Rename]");
+
+        // 19b. R4 P2-2: Parameterized auto-truncated citation prefixes across label lengths 38..46 (drift + missing refs-0),
+        // plus `?`-delimited auto-cut title, while preserving manual title `Review [Assistant quote](t3-cases)` verbatim.
+        for (let labelLen = 38; labelLen <= 46; labelLen += 1) {
+          const truncatedTitle = discussionTitle(r35Question, 48, {
+            [r35InnerRef.contextId]: "X".repeat(labelLen),
+          });
+          expect(truncatedTitle.endsWith("…")).toBe(true);
+          expect(truncatedTitle).toContain("[");
+
+          for (const variant of ["drift", "missing"] as const) {
+            const rid = `disc-r4-p2-2-len-${labelLen}-${variant}`;
+            runs.set(
+              rid,
+              makeOptionADiscussionRunRow({
+                runId: rid,
+                title: truncatedTitle,
+                question: r35Question,
+                participants,
+                turn0Chat: {
+                  visibility: "public",
+                  recipients: [0, 1, 2],
+                  automatic: false,
+                  quotes: [],
+                },
+              }),
+            );
+            stepsByRun.set(rid, [
+              ...(variant === "drift"
+                ? [
+                    makeOptionAStepRow(discussionReferencesStep(0), {
+                      kind: "inline_fallback",
+                      inlineMarkdown: "ok",
+                      safeLabels: { [r35InnerRef.contextId]: "Y" },
+                    }),
+                  ]
+                : []),
+              makeOptionAStepRow(discussionReplyStep(0, 0, 0), `Reply ${rid}`, "agent"),
+            ]);
+            const rec = discussionContextRecord({ environmentId: ENV_ID, runId: rid }, "SPOOFED");
+            const mats = { attachments: [], context: { version: 1 as const, records: [rec] } };
+            const { res: fRes, content: fContent } = yield* freezeToFile(`caller-${rid}`, [rec]);
+            const iRes = yield* freezeDiscussionConversationReferences({
+              runId: `caller-${rid}-inline`,
+              turn: 0,
+              materials: mats,
+              store,
+            }).pipe(Effect.provide(baseEnvLayer));
+            const sLabels = yield* resolveSafeDiscussionReferenceLabels({
+              materials: mats,
+              currentRunId: `caller-${rid}`,
+              store,
+            }).pipe(Effect.provide(fileEnvLayer));
+            const promptText = rewriteConversationReferencesForMemberPrompt(
+              `See ${formatComposerContextReference(rec)}`,
+              mats,
+              fRes,
+            );
+            const expectedSurfaces = [
+              fContent,
+              iRes.kind === "inline_fallback" ? iRes.inlineMarkdown : "",
+              fRes.safeLabels?.[rec.contextId] ?? "",
+              sLabels[rec.contextId] ?? "",
+              promptText,
+            ];
+            for (const surface of expectedSurfaces) {
+              expect(surface).toContain("safe summary text");
+              expect(surface).not.toContain("t3-citation://");
+              expect(surface).not.toContain("R35_PREFIX_LEAK");
+              expect(surface).not.toContain("R35_SUFFIX_LEAK");
+              expect(surface).not.toContain(truncatedTitle);
+            }
+          }
+        }
+
+        // Also cover `?`-terminated auto-title from short citation IDs (`X[Assistant quote](t3-citation://v1/e/t/m?`)
+        // and verify manual rename `Review [Assistant quote](t3-cases)` is NOT overwritten.
+        const r4ShortCite = serializeAssistantCitation({
+          version: 1,
+          environmentId: EnvironmentId.make("e"),
+          threadId: ThreadId.make("t"),
+          messageId: MessageId.make("m"),
+          text: "safe summary text",
+          start: 0,
+          end: 17,
+          prefix: "R35_PREFIX_LEAK",
+          suffix: "R35_SUFFIX_LEAK",
+        });
+        const r4ShortQuestion = `${formatComposerContextReference(r35InnerRef)}${r4ShortCite}`;
+        const r4QueryCutTitle = discussionTitle(r4ShortQuestion, 48, {
+          [r35InnerRef.contextId]: "X",
+        });
+        expect(r4QueryCutTitle.endsWith("?")).toBe(true);
+        expect(r4QueryCutTitle).toContain("t3-citation://");
+        runs.set(
+          "disc-r4-p2-2-qcut",
+          makeOptionADiscussionRunRow({
+            runId: "disc-r4-p2-2-qcut",
+            title: r4QueryCutTitle,
+            question: r4ShortQuestion,
+            participants,
+            turn0Chat: {
+              visibility: "public",
+              recipients: [0, 1, 2],
+              automatic: false,
+              quotes: [],
+            },
+          }),
+        );
+        stepsByRun.set("disc-r4-p2-2-qcut", [
+          makeOptionAStepRow(discussionReplyStep(0, 0, 0), "Query cut reply.", "agent"),
+        ]);
+        runs.set(
+          "disc-r4-p2-2-manual-t3c",
+          makeOptionADiscussionRunRow({
+            runId: "disc-r4-p2-2-manual-t3c",
+            title: "Review [Assistant quote](t3-cases)",
+            question: r35Question,
+            participants,
+            turn0Chat: {
+              visibility: "public",
+              recipients: [0, 1, 2],
+              automatic: false,
+              quotes: [],
+            },
+          }),
+        );
+        stepsByRun.set("disc-r4-p2-2-manual-t3c", [
+          makeOptionAStepRow(discussionReplyStep(0, 0, 0), "Manual t3c reply.", "agent"),
+        ]);
+        runs.set(
+          "disc-r4-p2-2-manual-short",
+          makeOptionADiscussionRunRow({
+            runId: "disc-r4-p2-2-manual-short",
+            title: "Notes [a…",
+            question: r35Question,
+            participants,
+            turn0Chat: {
+              visibility: "public",
+              recipients: [0, 1, 2],
+              automatic: false,
+              quotes: [],
+            },
+          }),
+        );
+        stepsByRun.set("disc-r4-p2-2-manual-short", [
+          makeOptionAStepRow(discussionReplyStep(0, 0, 0), "Manual short reply.", "agent"),
+        ]);
+        const r4QCutRec = discussionContextRecord(
+          { environmentId: ENV_ID, runId: "disc-r4-p2-2-qcut" },
+          "SPOOFED_QCUT",
+        );
+        const r4ManualT3cRec = discussionContextRecord(
+          { environmentId: ENV_ID, runId: "disc-r4-p2-2-manual-t3c" },
+          "SPOOFED_T3C",
+        );
+        const r4ManualShortRec = discussionContextRecord(
+          { environmentId: ENV_ID, runId: "disc-r4-p2-2-manual-short" },
+          "SPOOFED_SHORT",
+        );
+        const r4ManualMats = {
+          attachments: [],
+          context: { version: 1 as const, records: [r4QCutRec, r4ManualT3cRec, r4ManualShortRec] },
+        };
+        const { res: r4ManualRes, content: r4ManualContent } = yield* freezeToFile(
+          "caller-r4-p2-2-manual",
+          [r4QCutRec, r4ManualT3cRec, r4ManualShortRec],
+        );
+        const r4ManualSafeLabels = yield* resolveSafeDiscussionReferenceLabels({
+          materials: r4ManualMats,
+          currentRunId: "caller-r4-p2-2-manual",
+          store,
+        }).pipe(Effect.provide(fileEnvLayer));
+        const r4ManualPrompt = rewriteConversationReferencesForMemberPrompt(
+          `${formatComposerContextReference(r4QCutRec)} ${formatComposerContextReference(r4ManualT3cRec)} ${formatComposerContextReference(r4ManualShortRec)}`,
+          r4ManualMats,
+          r4ManualRes,
+        );
+        expect(r4ManualSafeLabels[r4QCutRec.contextId]).toContain("safe summary text");
+        expect(r4ManualSafeLabels[r4QCutRec.contextId]).not.toContain("t3-citation://");
+        expect(r4ManualSafeLabels[r4ManualT3cRec.contextId]).toBe(
+          "Review [Assistant quote](t3-cases)",
+        );
+        expect(r4ManualContent).toContain("## Discussion: Review [Assistant quote](t3-cases)");
+        expect(r4ManualPrompt).toContain(
+          "[Referenced discussion: Review [Assistant quote](t3-cases)]",
+        );
+        expect(r4ManualSafeLabels[r4ManualShortRec.contextId]).toBe("Notes [a…");
+        expect(r4ManualContent).toContain("## Discussion: Notes [a…");
+        expect(r4ManualPrompt).toContain("[Referenced discussion: Notes [a…]");
+
+        // 19c. R5 P2-1: Unrelated manual titles that share citation-like suffixes are never overwritten
+        // when the citation is on line 2, has no drifting ref slot before it, or has a mismatched fixed prefix.
+        const r5ManualCases = [
+          { id: "line2-assistant", question: `Scope\n${r35Cite}`, title: "Notes [Assistant…" },
+          { id: "line2-bracket48", question: `Scope\n${r35Cite}`, title: `${"A".repeat(46)}[…` },
+          {
+            id: "no-slot-prefix",
+            question: `Discuss these ideas ${r35Cite}`,
+            title: "Notes [Assistant…",
+          },
+          {
+            id: "mismatch-fixed-prefix",
+            question: `Agenda ${r35Question}`,
+            title: "Notes [Assistant…",
+          },
+        ] as const;
+        for (const tc of r5ManualCases) {
+          const rid = `disc-r5-p2-1-${tc.id}`;
+          expect(discussionTitle(tc.question, 48)).not.toBe(tc.title);
+          runs.set(
+            rid,
+            makeOptionADiscussionRunRow({
+              runId: rid,
+              title: tc.title,
+              question: tc.question,
+              participants,
+              turn0Chat: {
+                visibility: "public",
+                recipients: [0, 1, 2],
+                automatic: false,
+                quotes: [],
+              },
+            }),
+          );
+          stepsByRun.set(rid, [
+            makeOptionAStepRow(discussionReplyStep(0, 0, 0), `Reply ${tc.id}`, "agent"),
+          ]);
+          const rec = discussionContextRecord({ environmentId: ENV_ID, runId: rid }, "SPOOFED");
+          const mats = { attachments: [], context: { version: 1 as const, records: [rec] } };
+          const { res: fRes, content: fContent } = yield* freezeToFile(`caller-${rid}`, [rec]);
+          const iRes = yield* freezeDiscussionConversationReferences({
+            runId: `caller-${rid}-inline`,
+            turn: 0,
+            materials: mats,
+            store,
+          }).pipe(Effect.provide(baseEnvLayer));
+          const sLabels = yield* resolveSafeDiscussionReferenceLabels({
+            materials: mats,
+            currentRunId: `caller-${rid}`,
+            store,
+          }).pipe(Effect.provide(fileEnvLayer));
+          const promptText = rewriteConversationReferencesForMemberPrompt(
+            `Check ${formatComposerContextReference(rec)}`,
+            mats,
+            fRes,
+          );
+          expect(fRes.safeLabels?.[rec.contextId]).toBe(tc.title);
+          expect(iRes.kind).toBe("inline_fallback");
+          if (iRes.kind === "inline_fallback") {
+            expect(iRes.safeLabels?.[rec.contextId]).toBe(tc.title);
+            expect(iRes.inlineMarkdown).toContain(`## Discussion: ${tc.title}`);
+            expect(iRes.inlineMarkdown).not.toContain("t3-citation://");
+            expect(iRes.inlineMarkdown).not.toContain("R35_PREFIX_LEAK");
+            expect(iRes.inlineMarkdown).not.toContain("R35_SUFFIX_LEAK");
+          }
+          expect(sLabels[rec.contextId]).toBe(tc.title);
+          expect(fContent).toContain(`## Discussion: ${tc.title}`);
+          expect(fContent).not.toContain("t3-citation://");
+          expect(fContent).not.toContain("R35_PREFIX_LEAK");
+          expect(fContent).not.toContain("R35_SUFFIX_LEAK");
+          expect(promptText).toContain(`[Referenced discussion: ${tc.title}]`);
+        }
+
+        // 20. R3-6 (P2): Static error section prioritizes Thread ID + cursor-guard diagnostic over 2,048-char title/branch
+        // in both mixed (1 error + 4 ok) and all-5-error inline-mode cases.
+        const r36ErrIds: Array<ThreadId> = [];
+        const r36OkIds: Array<ThreadId> = [];
+        for (let k = 0; k < 5; k += 1) {
+          const errId = ThreadId.make(`thread:r3-6-err-${k}`);
+          shells.set(
+            errId,
+            makeOptionAThreadShell(errId, `Err${k}_${"E".repeat(2_043)}`, {
+              branch: "feature/check-cursor-error-in-inline-mode",
+            }),
+          );
+          customTimelineHandlers.set(errId, () => ({
+            items: [],
+            totalItems: 20,
+            hasMore: false,
+            hasEarlier: true,
+          }));
+          r36ErrIds.push(errId);
+
+          if (k > 0) {
+            const okId = ThreadId.make(`thread:r3-6-ok-${k}`);
+            shells.set(
+              okId,
+              makeOptionAThreadShell(okId, `Ok${k}_${"O".repeat(2_044)}`, {
+                branch: "feature/check-cursor-error-in-inline-mode",
+              }),
+            );
+            timelines.set(okId, [{ position: 1, type: "user_message", text: "ok" }]);
+            r36OkIds.push(okId);
+          }
+        }
+        const r36MixedRes = yield* freezeDiscussionConversationReferences({
+          runId: "caller-r3-6-mixed",
+          turn: 0,
+          materials: {
+            attachments: [],
+            context: {
+              version: 1,
+              records: [
+                threadContextRecord({ environmentId: ENV_ID, threadId: r36ErrIds[0]! }, "Err0"),
+                ...r36OkIds.map((tid, idx) =>
+                  threadContextRecord({ environmentId: ENV_ID, threadId: tid }, `Ok${idx + 1}`),
+                ),
+              ],
+            },
+          },
+          store,
+        }).pipe(Effect.provide(baseEnvLayer));
+        expect(r36MixedRes.kind).toBe("inline_fallback");
+        if (r36MixedRes.kind === "inline_fallback") {
+          expect(r36MixedRes.inlineMarkdown.length).toBeLessThanOrEqual(12_000);
+          expect(r36MixedRes.inlineMarkdown).toContain(`- Thread ID: \`${r36ErrIds[0]!}\``);
+          expect(r36MixedRes.inlineMarkdown).toContain(
+            "- Status: Unavailable (earlier pagination stopped by cursor guard).",
+          );
+          expect(
+            (r36MixedRes.inlineMarkdown.match(/^### Message 1: User\n\nok$/gm) ?? []).length,
+          ).toBe(4);
+        }
+
+        const r36AllErrRes = yield* freezeDiscussionConversationReferences({
+          runId: "caller-r3-6-all-err",
+          turn: 0,
+          materials: {
+            attachments: [],
+            context: {
+              version: 1,
+              records: r36ErrIds.map((tid, idx) =>
+                threadContextRecord({ environmentId: ENV_ID, threadId: tid }, `Err${idx}`),
+              ),
+            },
+          },
+          store,
+        }).pipe(Effect.provide(baseEnvLayer));
+        expect(r36AllErrRes.kind).toBe("inline_fallback");
+        if (r36AllErrRes.kind === "inline_fallback") {
+          expect(r36AllErrRes.inlineMarkdown.length).toBeLessThanOrEqual(12_000);
+          for (const errId of r36ErrIds) {
+            expect(r36AllErrRes.inlineMarkdown).toContain(`- Thread ID: \`${errId}\``);
+          }
+          expect(
+            (
+              r36AllErrRes.inlineMarkdown.match(
+                /- Status: Unavailable \(earlier pagination stopped by cursor guard\)\./g,
+              ) ?? []
+            ).length,
+          ).toBe(5);
+        }
+      }),
+    ).pipe(Effect.provide(layerNode)),
 );
 
 it.live(

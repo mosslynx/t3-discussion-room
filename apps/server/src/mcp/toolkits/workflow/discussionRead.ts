@@ -3,6 +3,8 @@ import {
   DISCUSSION_WORKFLOW,
   DiscussionAutopilotPhase,
   DiscussionAutopilotStatus,
+  DiscussionImplementationLink,
+  DiscussionImplementationUnlink,
   DiscussionMessage,
   DiscussionRoundSummary,
   NonNegativeInt,
@@ -13,6 +15,11 @@ import {
   resolveDiscussionAutopilot,
   resolveDiscussionRoster,
   type DiscussionParticipant,
+  type DiscussionPlanVerdict,
+  type DiscussionReviewTarget,
+  type DiscussionStageReport,
+  type DiscussionStageVerdict,
+  type ThreadId,
   type WorkflowRunDetail,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -22,8 +29,10 @@ import * as Schema from "effect/Schema";
 import {
   collectSafeReferenceLabelsByTurn,
   discussionTitle,
+  matchesDriftedAutoCitationTitle,
   sanitizeConversationReferenceText,
 } from "../../../workflows/discussionMessage.ts";
+import { sanitizeStageReportForPublicDisplay } from "../../../workflows/discussionStageReview.ts";
 
 export const DISCUSSION_READ_DEFAULT_LIMIT = 10;
 export const DISCUSSION_READ_MAX_LIMIT = 50;
@@ -138,12 +147,11 @@ export type DiscussionReadResult = typeof DiscussionReadResult.Type;
 
 const AUTOPILOT_READ_FIELD_MAX_CHARS = 1_000;
 
-export function summarizePublicAutopilot(
-  detail: WorkflowRunDetail,
-): DiscussionReadAutopilot | undefined {
-  const autopilot = resolveDiscussionAutopilot(detail.steps);
-  if (autopilot === null) return undefined;
-  const clip = (text: string) => sliceText(text, 0, AUTOPILOT_READ_FIELD_MAX_CHARS).text;
+function formatPublicAutopilot(
+  autopilot: NonNullable<ReturnType<typeof resolveDiscussionAutopilot>>,
+  clipText?: (text: string) => string,
+): DiscussionReadAutopilot {
+  const format = clipText ?? ((text: string) => text);
   return {
     autopilotId: autopilot.autopilotId,
     status: autopilot.status,
@@ -153,16 +161,27 @@ export function summarizePublicAutopilot(
     discussionRoundCount: autopilot.discussionRoundCount,
     ...(autopilot.activeThreadId === undefined ? {} : { activeThreadId: autopilot.activeThreadId }),
     ...(autopilot.activeReviewId === undefined ? {} : { activeReviewId: autopilot.activeReviewId }),
-    ...(autopilot.pauseRule === undefined ? {} : { pauseRule: clip(autopilot.pauseRule) }),
-    ...(autopilot.pauseReason === undefined ? {} : { pauseReason: clip(autopilot.pauseReason) }),
+    ...(autopilot.pauseRule === undefined ? {} : { pauseRule: format(autopilot.pauseRule) }),
+    ...(autopilot.pauseReason === undefined ? {} : { pauseReason: format(autopilot.pauseReason) }),
     ...(autopilot.pauseEvidence === undefined
       ? {}
-      : { pauseEvidence: clip(autopilot.pauseEvidence) }),
+      : { pauseEvidence: format(autopilot.pauseEvidence) }),
     ...(autopilot.pauseTriggered === undefined ? {} : { pauseTriggered: autopilot.pauseTriggered }),
     ...(autopilot.deliverySummary === undefined
       ? {}
-      : { deliverySummary: clip(autopilot.deliverySummary) }),
+      : { deliverySummary: format(autopilot.deliverySummary) }),
   };
+}
+
+export function summarizePublicAutopilot(
+  detail: WorkflowRunDetail,
+): DiscussionReadAutopilot | undefined {
+  const autopilot = resolveDiscussionAutopilot(detail.steps);
+  if (autopilot === null) return undefined;
+  return formatPublicAutopilot(
+    autopilot,
+    (text) => sliceText(text, 0, AUTOPILOT_READ_FIELD_MAX_CHARS).text,
+  );
 }
 
 export interface DiscussionReadParams {
@@ -176,14 +195,20 @@ export interface DiscussionReadParams {
   readonly textOffset?: number | undefined;
 }
 
-interface RawQuote {
+export interface PublicDiscussionParticipant {
+  readonly name: string;
+  readonly model: string;
+  readonly removed?: true | undefined;
+}
+
+export interface PublicDiscussionQuote {
   readonly step: string;
   readonly author: string;
   readonly model?: string | undefined;
   readonly text: string;
 }
 
-interface RawReply {
+export interface PublicDiscussionReply {
   readonly step: string;
   readonly pass: number;
   readonly author: string;
@@ -191,23 +216,46 @@ interface RawReply {
   readonly text: string;
 }
 
-interface RawSummary {
+export interface PublicDiscussionSummary {
   readonly step: string;
   readonly author: string;
   readonly model: string;
   readonly headline: string;
   readonly text: string;
+  readonly stageVerdict?: DiscussionStageVerdict | undefined;
+  readonly planVerdict?: DiscussionPlanVerdict | undefined;
 }
 
-interface RawPublicTurn {
+export interface PublicDiscussionStageReview {
+  readonly stage?: string | undefined;
+  readonly focus?: string | undefined;
+  readonly isFinalAudit?: boolean | undefined;
+  readonly branch?: string | null | undefined;
+  readonly targetOid?: string | null | undefined;
+  readonly compareBase?: string | null | undefined;
+  readonly dirty?: boolean | undefined;
+  readonly report?: DiscussionStageReport | undefined;
+  readonly screenshotImport?: { readonly submitted: number; readonly imported: number } | undefined;
+}
+
+export interface PublicDiscussionTurn {
   readonly turn: number;
   readonly question: string;
-  readonly quotes: ReadonlyArray<RawQuote>;
-  readonly replies: ReadonlyArray<RawReply>;
-  readonly summary?: RawSummary | undefined;
+  readonly quotes: ReadonlyArray<PublicDiscussionQuote>;
+  readonly replies: ReadonlyArray<PublicDiscussionReply>;
+  readonly summary?: PublicDiscussionSummary | undefined;
+  readonly review?: PublicDiscussionStageReview | undefined;
 }
 
-interface RawPublicStep {
+export interface PublicDiscussionImplementationMeta {
+  readonly threadId: ThreadId;
+  readonly turn?: number | undefined;
+  readonly label?: string | undefined;
+  readonly memberName?: string | undefined;
+  readonly workspace?: "worktree" | "root" | undefined;
+}
+
+export interface RawPublicStep {
   readonly step: string;
   readonly turn: number;
   readonly kind: "reply" | "summary" | "quote";
@@ -218,8 +266,26 @@ interface RawPublicStep {
   readonly text: string;
 }
 
+export interface PublicDiscussionData {
+  readonly runId: string;
+  readonly title: string;
+  readonly isTurn0Public: boolean;
+  readonly isAutoGeneratedTurn0Title: boolean;
+  readonly firstPublicTurnQuestion?: string | undefined;
+  readonly status: WorkflowRunStatus;
+  readonly project: string;
+  readonly participants: ReadonlyArray<PublicDiscussionParticipant>;
+  readonly autopilot?: DiscussionReadAutopilot | undefined;
+  readonly exportAutopilot?: DiscussionReadAutopilot | undefined;
+  readonly publicTurns: ReadonlyArray<PublicDiscussionTurn>;
+  readonly publicSteps: ReadonlyMap<string, RawPublicStep>;
+  readonly implementations: ReadonlyArray<PublicDiscussionImplementationMeta>;
+}
+
 const decodeMessage = Schema.decodeUnknownOption(DiscussionMessage);
 const decodeSummary = Schema.decodeUnknownOption(DiscussionRoundSummary);
+const decodeImplementationLink = Schema.decodeUnknownOption(DiscussionImplementationLink);
+const decodeImplementationUnlink = Schema.decodeUnknownOption(DiscussionImplementationUnlink);
 const legacyRoundEntry = Schema.Struct({ author: Schema.String });
 const decodeLegacyResult = Schema.decodeUnknownOption(
   Schema.Struct({
@@ -315,7 +381,7 @@ function buildRawSummary(
   summary: DiscussionRoundSummary,
   members: ReadonlyArray<DiscussionParticipant>,
   rosterParticipants: ReadonlyArray<DiscussionParticipant>,
-): RawSummary {
+): PublicDiscussionSummary {
   const participant =
     summary.member === undefined
       ? undefined
@@ -326,6 +392,35 @@ function buildRawSummary(
     model: summary.model,
     headline: summary.headline,
     text: formatSummaryMarkdown(summary),
+    ...(summary.stageVerdict === undefined ? {} : { stageVerdict: summary.stageVerdict }),
+    ...(summary.planVerdict === undefined ? {} : { planVerdict: summary.planVerdict }),
+  };
+}
+
+function buildPublicStageReview(reviewTarget: DiscussionReviewTarget): PublicDiscussionStageReview {
+  return {
+    ...(reviewTarget.stage === undefined ? {} : { stage: reviewTarget.stage }),
+    ...(reviewTarget.focus === undefined ? {} : { focus: reviewTarget.focus }),
+    ...(reviewTarget.isFinalAudit === undefined ? {} : { isFinalAudit: reviewTarget.isFinalAudit }),
+    ...(reviewTarget.frozenBranch === undefined ? {} : { branch: reviewTarget.frozenBranch }),
+    ...(reviewTarget.frozenTargetOid === undefined
+      ? {}
+      : { targetOid: reviewTarget.frozenTargetOid }),
+    ...(reviewTarget.frozenCompareBase === undefined
+      ? {}
+      : { compareBase: reviewTarget.frozenCompareBase }),
+    ...(reviewTarget.frozenDirty === undefined ? {} : { dirty: reviewTarget.frozenDirty }),
+    ...(reviewTarget.report === undefined
+      ? {}
+      : { report: sanitizeStageReportForPublicDisplay(reviewTarget.report) }),
+    ...(reviewTarget.screenshotImport === undefined
+      ? {}
+      : {
+          screenshotImport: {
+            submitted: reviewTarget.screenshotImport.submitted,
+            imported: reviewTarget.screenshotImport.imported,
+          },
+        }),
   };
 }
 
@@ -404,9 +499,10 @@ function extractChatTurns(
 
   // Track every earlier turn's speakable entries internally only so a later `visibility: "public"`
   // turn can resolve its explicitly shared/quoted items without exposing unshared private turns.
-  const sources = new Map<string, RawQuote>();
-  const publicTurns: Array<RawPublicTurn> = [];
+  const sources = new Map<string, PublicDiscussionQuote>();
+  const publicTurns: Array<PublicDiscussionTurn> = [];
   const publicSteps = new Map<string, RawPublicStep>();
+  const publicReviewThreadIds = new Set<ThreadId>();
   const safeLabelsByTurn = collectSafeReferenceLabelsByTurn(detail.steps);
   let fallbackPublicTitle: string | undefined;
 
@@ -438,7 +534,7 @@ function extractChatTurns(
 
     const turnReplies = (repliesByTurn.get(turn) ?? [])
       .toSorted((left, right) => left.pass - right.pass || left.order - right.order)
-      .map((entry): RawReply => {
+      .map((entry): PublicDiscussionReply => {
         const participant = turnMembers[entry.member] ?? rosterParticipants[entry.member];
         const author = participant?.name ?? `Member ${entry.member}`;
         const model = message.models[entry.member]?.model ?? participant?.model ?? "unknown";
@@ -498,6 +594,12 @@ function extractChatTurns(
       });
     }
 
+    const review =
+      message.reviewTarget === undefined ? undefined : buildPublicStageReview(message.reviewTarget);
+    if (message.reviewTarget !== undefined) {
+      publicReviewThreadIds.add(message.reviewTarget.threadId);
+    }
+
     if (fallbackPublicTitle === undefined) {
       fallbackPublicTitle = discussionTitle(message.question, 48, safeLabels) || undefined;
     }
@@ -508,10 +610,17 @@ function extractChatTurns(
       quotes,
       replies: turnReplies,
       ...(summary === undefined ? {} : { summary }),
+      ...(review === undefined ? {} : { review }),
     });
   }
 
-  return { publicTurns, publicSteps, fallbackPublicTitle };
+  return {
+    publicTurns,
+    publicSteps,
+    fallbackPublicTitle,
+    publicReviewThreadIds,
+    turn0SafeLabels: safeLabelsByTurn.get(0),
+  };
 }
 
 function extractLegacyTurns(
@@ -524,8 +633,8 @@ function extractLegacyTurns(
   const legacyResult = decodeLegacyResult(detail.run.result);
   const secondAuthors = Option.isSome(legacyResult) ? legacyResult.value.second : undefined;
 
-  const replies: Array<RawReply> = [];
-  let summary: RawSummary | undefined;
+  const replies: Array<PublicDiscussionReply> = [];
+  let summary: PublicDiscussionSummary | undefined;
 
   for (const step of detail.steps) {
     if (step.status !== "completed") continue;
@@ -591,7 +700,7 @@ function extractLegacyTurns(
     });
   }
 
-  const publicTurns: Array<RawPublicTurn> = [
+  const publicTurns: Array<PublicDiscussionTurn> = [
     {
       turn: 0,
       question: sanitizeConversationReferenceText(discussion.question),
@@ -600,11 +709,17 @@ function extractLegacyTurns(
       ...(summary === undefined ? {} : { summary }),
     },
   ];
-  return { publicTurns, publicSteps, fallbackPublicTitle: undefined };
+  return {
+    publicTurns,
+    publicSteps,
+    fallbackPublicTitle: undefined,
+    publicReviewThreadIds: new Set<ThreadId>(),
+    turn0SafeLabels: undefined,
+  };
 }
 
 function renderTurn(
-  raw: RawPublicTurn,
+  raw: PublicDiscussionTurn,
   view: DiscussionReadView,
   maxChars: number,
   options?: {
@@ -765,7 +880,7 @@ function fitStepWithinBudget(
 }
 
 function fitSingleTurnWithinBudget(
-  raw: RawPublicTurn,
+  raw: PublicDiscussionTurn,
   view: DiscussionReadView,
   maxChars: number,
   buildResponse: (turns: ReadonlyArray<DiscussionReadTurn>) => DiscussionReadResult,
@@ -799,23 +914,118 @@ function fitSingleTurnWithinBudget(
   return renderTurn(raw, "summary", 1, { questionMaxChars: 1 });
 }
 
-export const readPublicDiscussion = Effect.fn("WorkflowToolkit.readPublicDiscussion")(function* (
+function resolvePublicDiscussionImplementations(
+  steps: WorkflowRunDetail["steps"],
+  publicTurnSet: ReadonlySet<number>,
+  publicReviewThreadIds: ReadonlySet<ThreadId>,
+  activeAutopilotThreadId: string | undefined,
+  rosterParticipants: ReadonlyArray<DiscussionParticipant>,
+): Array<PublicDiscussionImplementationMeta> {
+  const entries: Array<
+    | { readonly seq: number; readonly kind: "link"; readonly link: DiscussionImplementationLink }
+    | { readonly seq: number; readonly kind: "unlink"; readonly threadId: ThreadId }
+  > = [];
+  for (const step of steps) {
+    const match = /^impl-(\d+)$/.exec(step.name);
+    if (!match || step.status !== "completed") continue;
+    const seq = Number(match[1]);
+    if (!Number.isSafeInteger(seq)) continue;
+    const decodedUnlink = decodeImplementationUnlink(step.result);
+    if (Option.isSome(decodedUnlink)) {
+      entries.push({ seq, kind: "unlink", threadId: decodedUnlink.value.threadId });
+      continue;
+    }
+    const decodedLink = decodeImplementationLink(step.result);
+    if (Option.isSome(decodedLink)) {
+      entries.push({ seq, kind: "link", link: decodedLink.value });
+    }
+  }
+  entries.sort((left, right) => left.seq - right.seq);
+
+  const activeThreadIds = new Map<string, ThreadId>();
+  const publicByThreadTurn = new Map<string, DiscussionImplementationLink>();
+  for (const entry of entries) {
+    if (entry.kind === "unlink") {
+      activeThreadIds.delete(entry.threadId);
+      for (const [key, value] of publicByThreadTurn) {
+        if (value.threadId === entry.threadId) publicByThreadTurn.delete(key);
+      }
+      continue;
+    }
+    activeThreadIds.set(entry.link.threadId, entry.link.threadId);
+    if (!publicTurnSet.has(entry.link.turn)) continue;
+    const key = `${entry.link.threadId}\0${entry.link.turn}`;
+    publicByThreadTurn.set(key, entry.link);
+  }
+
+  const publicLinks = [...publicByThreadTurn.values()];
+  const publicWorktreeThreadIds = new Set<ThreadId>();
+  for (const link of publicLinks) {
+    if (link.workspace === "worktree") {
+      publicWorktreeThreadIds.add(link.threadId);
+    }
+  }
+
+  const latestPublicByThread = new Map<ThreadId, DiscussionImplementationLink>();
+  for (const rawLink of publicLinks) {
+    const link =
+      rawLink.workspace !== "worktree" && publicWorktreeThreadIds.has(rawLink.threadId)
+        ? { ...rawLink, workspace: "worktree" as const }
+        : rawLink;
+    latestPublicByThread.delete(link.threadId);
+    latestPublicByThread.set(link.threadId, link);
+  }
+
+  const implementations: Array<PublicDiscussionImplementationMeta> = [];
+  const emittedThreadIds = new Set<ThreadId>();
+  for (const link of latestPublicByThread.values()) {
+    const memberName =
+      link.member === undefined ? undefined : rosterParticipants[link.member]?.name;
+    implementations.push({
+      threadId: link.threadId,
+      turn: link.turn,
+      ...(link.label === undefined ? {} : { label: link.label }),
+      ...(memberName === undefined ? {} : { memberName }),
+      ...(link.workspace === undefined ? {} : { workspace: link.workspace }),
+    });
+    emittedThreadIds.add(link.threadId);
+  }
+
+  for (const threadId of publicReviewThreadIds) {
+    if (!activeThreadIds.has(threadId) || emittedThreadIds.has(threadId)) continue;
+    implementations.push({ threadId });
+    emittedThreadIds.add(threadId);
+  }
+
+  if (activeAutopilotThreadId !== undefined) {
+    const activeThreadId = activeThreadIds.get(activeAutopilotThreadId);
+    if (activeThreadId !== undefined && !emittedThreadIds.has(activeThreadId)) {
+      implementations.push({ threadId: activeThreadId });
+      emittedThreadIds.add(activeThreadId);
+    }
+  }
+
+  return implementations;
+}
+
+export function extractPublicDiscussionData(
   detail: WorkflowRunDetail,
-  input: DiscussionReadParams,
-) {
+): PublicDiscussionData | null {
   if (detail.run.workflow !== DISCUSSION_WORKFLOW || detail.discussion === undefined) {
-    return yield* invalid(`Workflow run "${input.runId}" is not a multi-agent discussion.`);
+    return null;
   }
 
   const roster = resolveDiscussionRoster(detail.discussion.participants, detail.steps);
   const removedSet = new Set(roster.removedMembers);
-  const participants = roster.participants.map((participant, index) => ({
-    name: participant.name,
-    model: participant.model,
-    ...(removedSet.has(index) ? { removed: true as const } : {}),
-  }));
+  const participants: Array<PublicDiscussionParticipant> = roster.participants.map(
+    (participant, index) => ({
+      name: participant.name,
+      model: participant.model,
+      ...(removedSet.has(index) ? { removed: true as const } : {}),
+    }),
+  );
 
-  const { publicTurns, publicSteps, fallbackPublicTitle } =
+  const { publicTurns, publicSteps, fallbackPublicTitle, publicReviewThreadIds, turn0SafeLabels } =
     detail.discussion.mode === "chat"
       ? extractChatTurns(detail, roster.participants)
       : extractLegacyTurns(detail, roster.participants);
@@ -825,22 +1035,76 @@ export const readPublicDiscussion = Effect.fn("WorkflowToolkit.readPublicDiscuss
   const title = isTurn0Public
     ? detail.run.title
     : (fallbackPublicTitle ?? "Multi-agent discussion");
+  const autoTurn0Title =
+    detail.discussion.mode === "chat"
+      ? discussionTitle(detail.discussion.question, 48, turn0SafeLabels)
+      : discussionTitle(detail.discussion.question, 48);
+  const isAutoGeneratedTurn0Title =
+    isTurn0Public &&
+    (detail.run.title === autoTurn0Title ||
+      (detail.discussion.mode === "chat" &&
+        matchesDriftedAutoCitationTitle(detail.run.title, detail.discussion.question, 48)));
+  const firstPublicTurnQuestion = publicTurns[0]?.question;
 
-  const view: DiscussionReadView = input.view ?? "public";
-  const autopilot = summarizePublicAutopilot(detail);
-  const base = fitEnvelopeTitle({
+  const rawAutopilot = resolveDiscussionAutopilot(detail.steps);
+  const autopilot =
+    rawAutopilot === null
+      ? undefined
+      : formatPublicAutopilot(
+          rawAutopilot,
+          (text) => sliceText(text, 0, AUTOPILOT_READ_FIELD_MAX_CHARS).text,
+        );
+  const exportAutopilot = rawAutopilot === null ? undefined : formatPublicAutopilot(rawAutopilot);
+
+  const publicTurnSet = new Set(publicTurns.map((turn) => turn.turn));
+  const implementations = resolvePublicDiscussionImplementations(
+    detail.steps,
+    publicTurnSet,
+    publicReviewThreadIds,
+    autopilot?.activeThreadId,
+    roster.participants,
+  );
+
+  return {
     runId: detail.run.runId,
     title,
+    isTurn0Public,
+    isAutoGeneratedTurn0Title,
+    ...(firstPublicTurnQuestion === undefined ? {} : { firstPublicTurnQuestion }),
     status: detail.run.status,
     project: detail.discussion.project,
     participants,
     ...(autopilot === undefined ? {} : { autopilot }),
+    ...(exportAutopilot === undefined ? {} : { exportAutopilot }),
+    publicTurns,
+    publicSteps,
+    implementations,
+  };
+}
+
+export const readPublicDiscussion = Effect.fn("WorkflowToolkit.readPublicDiscussion")(function* (
+  detail: WorkflowRunDetail,
+  input: DiscussionReadParams,
+) {
+  const data = extractPublicDiscussionData(detail);
+  if (data === null) {
+    return yield* invalid(`Workflow run "${input.runId}" is not a multi-agent discussion.`);
+  }
+
+  const view: DiscussionReadView = input.view ?? "public";
+  const base = fitEnvelopeTitle({
+    runId: data.runId,
+    title: data.title,
+    status: data.status,
+    project: data.project,
+    participants: data.participants,
+    ...(data.autopilot === undefined ? {} : { autopilot: data.autopilot }),
     view,
-    totalPublicTurns: publicTurns.length,
+    totalPublicTurns: data.publicTurns.length,
   });
 
   if (input.step !== undefined) {
-    const entry = publicSteps.get(input.step);
+    const entry = data.publicSteps.get(input.step);
     if (entry === undefined || (input.turn !== undefined && entry.turn !== input.turn)) {
       return yield* invalid(`Step "${input.step}" was not found in the public discussion.`);
     }
@@ -861,7 +1125,7 @@ export const readPublicDiscussion = Effect.fn("WorkflowToolkit.readPublicDiscuss
   });
 
   if (input.turn !== undefined) {
-    const target = publicTurns.find((candidate) => candidate.turn === input.turn);
+    const target = data.publicTurns.find((candidate) => candidate.turn === input.turn);
     if (target === undefined) {
       return yield* invalid(`Turn ${input.turn} was not found in the public discussion.`);
     }
@@ -875,7 +1139,7 @@ export const readPublicDiscussion = Effect.fn("WorkflowToolkit.readPublicDiscuss
   const afterTurn = input.afterTurn ?? -1;
   const limit = input.limit ?? DISCUSSION_READ_DEFAULT_LIMIT;
   const maxChars = input.maxCharsPerReply ?? DISCUSSION_READ_DEFAULT_MAX_CHARS;
-  const matching = publicTurns.filter((candidate) => candidate.turn > afterTurn);
+  const matching = data.publicTurns.filter((candidate) => candidate.turn > afterTurn);
   const pageCandidates = matching.slice(0, limit);
 
   const kept: Array<DiscussionReadTurn> = [];
