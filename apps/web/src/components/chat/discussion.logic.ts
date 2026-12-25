@@ -153,8 +153,12 @@ export function describeDiscussionReviewSnapshot(
   };
 }
 
+export const DISCUSSION_THREAD_SOURCE_PARAM = "thread" as const;
+export type DiscussionSourceParam = typeof DISCUSSION_THREAD_SOURCE_PARAM;
+
 export interface ChatThreadDiscussionSearch {
   readonly discussion?: string | undefined;
+  readonly discussionSource?: DiscussionSourceParam | undefined;
   readonly discussionRoom?: string | undefined;
 }
 
@@ -163,13 +167,28 @@ export function validateChatThreadDiscussionSearch(
 ): ChatThreadDiscussionSearch {
   const discussion = typeof raw.discussion === "string" ? raw.discussion.trim() : "";
   if (discussion.length > 0) {
-    return { discussion };
+    const discussionSource =
+      discussion === DISCUSSION_NEW_PARAM &&
+      typeof raw.discussionSource === "string" &&
+      raw.discussionSource.trim() === DISCUSSION_THREAD_SOURCE_PARAM
+        ? DISCUSSION_THREAD_SOURCE_PARAM
+        : undefined;
+    return discussionSource !== undefined ? { discussion, discussionSource } : { discussion };
   }
   const discussionRoom = typeof raw.discussionRoom === "string" ? raw.discussionRoom.trim() : "";
   if (discussionRoom.length > 0 && discussionRoom !== DISCUSSION_NEW_PARAM) {
     return { discussionRoom };
   }
   return {};
+}
+
+export function selectDiscussionSourceSearchParam(location: {
+  readonly search: Record<string, unknown>;
+}): DiscussionSourceParam | null {
+  if (selectDiscussionSearchParam(location) !== DISCUSSION_NEW_PARAM) return null;
+  const raw = location.search.discussionSource;
+  if (typeof raw !== "string") return null;
+  return raw.trim() === DISCUSSION_THREAD_SOURCE_PARAM ? DISCUSSION_THREAD_SOURCE_PARAM : null;
 }
 
 export function selectDiscussionRoomSearchParam(location: {
@@ -180,6 +199,23 @@ export function selectDiscussionRoomSearchParam(location: {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   return trimmed.length > 0 && trimmed !== DISCUSSION_NEW_PARAM ? trimmed : null;
+}
+
+export function resolveDiscussionBaseRefCwd(input: {
+  readonly projectWorkspaceRoot: string | null;
+  readonly projectId: ProjectId | null;
+  readonly inheritThreadWorktree: boolean;
+  readonly threadProjectId: ProjectId | null;
+  readonly threadWorktreePath: string | null | undefined;
+}): string | null {
+  if (input.projectWorkspaceRoot === null) return null;
+  if (input.inheritThreadWorktree) {
+    const trimmedWorktree = input.threadWorktreePath?.trim();
+    if (trimmedWorktree && input.projectId !== null && input.threadProjectId === input.projectId) {
+      return trimmedWorktree;
+    }
+  }
+  return input.projectWorkspaceRoot;
 }
 
 export interface ResolvedPendingDiscussionShare {

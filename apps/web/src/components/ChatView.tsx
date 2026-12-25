@@ -395,8 +395,12 @@ import { ChatHeader } from "./chat/ChatHeader";
 import { DiscussionTitle } from "./chat/DiscussionChat";
 import { DiscussionRoomSidebarHost } from "./chat/DiscussionRoomSidebarHost";
 import {
+  DISCUSSION_NEW_PARAM,
+  DISCUSSION_THREAD_SOURCE_PARAM,
+  type DiscussionSourceParam,
   discussionSearchParamValue,
   parseDiscussionSearchParam,
+  resolveDiscussionBaseRefCwd,
   resolveNextDiscussionButtonRunId,
 } from "./chat/discussion.logic";
 import {
@@ -409,6 +413,7 @@ import {
   usePendingDiscussionParam,
   useRouteDiscussionParam,
   useRouteDiscussionRoomParam,
+  useRouteDiscussionSourceParam,
 } from "./sidebar/discussionNavigation";
 import { useDiscussionSidebarSlot } from "./sidebar/discussionSidebarSlot";
 import { useSideChat } from "./chat/useSideChat";
@@ -679,6 +684,7 @@ export default function ChatView(props: ChatViewProps) {
     readonly runId: string | null;
     readonly draft: DiscussionState["draft"];
     readonly backgroundOpen: boolean;
+    readonly inheritThreadBaseRef: boolean;
   } | null>(null);
   const [discussionRoomMemory, setDiscussionRoomMemory] = useState<{
     readonly threadKey: string;
@@ -689,6 +695,11 @@ export default function ChatView(props: ChatViewProps) {
   );
   const discussionControls = useRef<DiscussionHandle>(null);
   const routeDiscussionParam = useRouteDiscussionParam(routeKind, environmentId, threadId, draftId);
+  const routeDiscussionSourceParam = useRouteDiscussionSourceParam(
+    routeKind,
+    environmentId,
+    threadId,
+  );
   const routeDiscussionRoomParam = useRouteDiscussionRoomParam(routeKind, environmentId, threadId);
   const currentRouteThreadKeyRef = useRef<string | null>(routeThreadKey);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes the committed route thread key to a ref that async handlers check before applying results
@@ -1451,11 +1462,16 @@ export default function ChatView(props: ChatViewProps) {
     openDiscussion = null;
   } else if (parsedRouteDiscussion !== null) {
     const urlRunId = parsedRouteDiscussion.kind === "run" ? parsedRouteDiscussion.runId : null;
+    const urlInheritThreadBaseRef =
+      urlRunId === null &&
+      routeKind === "server" &&
+      routeDiscussionSourceParam === DISCUSSION_THREAD_SOURCE_PARAM;
     const retainedDraft =
       currentDiscussion && currentDiscussion.runId === urlRunId ? currentDiscussion.draft : null;
     if (
       currentDiscussion === null ||
       currentDiscussion.runId !== urlRunId ||
+      currentDiscussion.inheritThreadBaseRef !== urlInheritThreadBaseRef ||
       !currentDiscussion.backgroundOpen
     ) {
       setDiscussionMemory({
@@ -1463,6 +1479,7 @@ export default function ChatView(props: ChatViewProps) {
         runId: urlRunId,
         draft: retainedDraft,
         backgroundOpen: true,
+        inheritThreadBaseRef: urlInheritThreadBaseRef,
       });
     }
     openDiscussion = {
@@ -1470,10 +1487,15 @@ export default function ChatView(props: ChatViewProps) {
       open: true,
       runId: urlRunId,
       draft: retainedDraft,
+      inheritThreadBaseRef: urlInheritThreadBaseRef,
     };
   } else if (effectiveDiscussionParam === null) {
-    if (currentDiscussion?.backgroundOpen) {
-      setDiscussionMemory({ ...currentDiscussion, backgroundOpen: false });
+    if (currentDiscussion?.backgroundOpen || currentDiscussion?.inheritThreadBaseRef) {
+      setDiscussionMemory({
+        ...currentDiscussion,
+        backgroundOpen: false,
+        inheritThreadBaseRef: false,
+      });
     }
     openDiscussion = null;
   } else {
@@ -1483,6 +1505,7 @@ export default function ChatView(props: ChatViewProps) {
           open: true,
           runId: currentDiscussion.runId,
           draft: currentDiscussion.draft,
+          inheritThreadBaseRef: currentDiscussion.inheritThreadBaseRef,
         }
       : null;
   }
@@ -1600,9 +1623,13 @@ export default function ChatView(props: ChatViewProps) {
   const inlineRightPanelOwnsTitleBar = rightPanelOpen && !shouldUsePlanSidebarSheet;
   const [threadPanelPopoverHandle] = useState(PopoverCreateHandle);
   const [chatCanvasStore] = useState(createChatCanvasStore);
-  const navigateDiscussionSearch = (nextDiscussion: string | null, replace = false) => {
-    const search = nextDiscussion === null ? {} : { discussion: nextDiscussion };
+  const navigateDiscussionSearch = (
+    nextDiscussion: string | null,
+    replace = false,
+    discussionSource?: DiscussionSourceParam,
+  ) => {
     if (routeKind === "draft" && draftId !== null) {
+      const search = nextDiscussion === null ? {} : { discussion: nextDiscussion };
       return navigate({
         to: "/draft/$draftId",
         params: { draftId },
@@ -1610,6 +1637,13 @@ export default function ChatView(props: ChatViewProps) {
         replace,
       });
     }
+    const search =
+      nextDiscussion === null
+        ? {}
+        : nextDiscussion === DISCUSSION_NEW_PARAM &&
+            discussionSource === DISCUSSION_THREAD_SOURCE_PARAM
+          ? { discussion: nextDiscussion, discussionSource }
+          : { discussion: nextDiscussion };
     return navigate({
       to: "/$environmentId/$threadId",
       params: buildThreadRouteParams(routeThreadRef),
@@ -2346,11 +2380,25 @@ export default function ChatView(props: ChatViewProps) {
     ),
     refresh: useEnvironmentQueryRefresh(gitStatusAtom).refresh,
   };
+  const inheritActiveThreadDiscussionBaseRef =
+    openDiscussion !== null &&
+    openDiscussion.runId === null &&
+    openDiscussion.inheritThreadBaseRef === true &&
+    routeKind === "server";
+  const discussionBaseRefCwd = resolveDiscussionBaseRefCwd({
+    projectWorkspaceRoot: discussionGitCwd,
+    projectId: activeProject?.id ?? null,
+    inheritThreadWorktree: inheritActiveThreadDiscussionBaseRef,
+    threadProjectId: activeThread?.projectId ?? null,
+    threadWorktreePath: activeThread?.worktreePath ?? null,
+  });
   const discussionProjectGitStatusAtom =
-    openDiscussion !== null && discussionGitCwd !== null && discussionGitCwd !== gitStatusCwd
+    openDiscussion !== null &&
+    discussionBaseRefCwd !== null &&
+    discussionBaseRefCwd !== gitStatusCwd
       ? vcsEnvironment.status({
           environmentId,
-          input: { cwd: discussionGitCwd },
+          input: { cwd: discussionBaseRefCwd },
         })
       : null;
   const discussionProjectGitStatus = useAtomValue(
@@ -2359,9 +2407,11 @@ export default function ChatView(props: ChatViewProps) {
       : NO_CHAT_GIT_STATUS_ATOM,
   );
   const discussionBaseRef =
-    (discussionProjectGitStatusAtom
-      ? discussionProjectGitStatus?.headSha
-      : gitStatusQuery.data?.headSha) ?? null;
+    discussionBaseRefCwd === null
+      ? null
+      : ((discussionProjectGitStatusAtom
+          ? discussionProjectGitStatus?.headSha
+          : gitStatusQuery.data?.headSha) ?? null);
   // A checkout, reset or pull changes files without a workspace mutation, so Files also keys on
   // Git's HEAD commit, or on its branch from a server that does not send the commit.
   const filesHead = gitStatusQuery.data?.headSha ?? gitStatusQuery.data?.refName ?? null;
@@ -4560,6 +4610,7 @@ export default function ChatView(props: ChatViewProps) {
       runId,
       draft: null,
       backgroundOpen: true,
+      inheritThreadBaseRef: false,
     });
     void navigateDiscussionSearch(discussionSearchParamValue(runId), replace);
   };
@@ -4825,6 +4876,7 @@ export default function ChatView(props: ChatViewProps) {
                             runId: openDiscussion.runId,
                             draft: null,
                             backgroundOpen: false,
+                            inheritThreadBaseRef: false,
                           });
                           void navigateDiscussionSearch(null);
                           return;
@@ -4842,6 +4894,10 @@ export default function ChatView(props: ChatViewProps) {
                           threadWorkflowDiscussionRunId,
                           liveRunIds: discussionLiveRunIds,
                         });
+                        const inheritThreadBaseRef =
+                          nextRunId === null &&
+                          routeKind === "server" &&
+                          Boolean(activeThread.worktreePath?.trim());
                         if (
                           nextRunId === null &&
                           draft?.prompt &&
@@ -4860,8 +4916,13 @@ export default function ChatView(props: ChatViewProps) {
                           runId: nextRunId,
                           draft,
                           backgroundOpen: false,
+                          inheritThreadBaseRef,
                         });
-                        void navigateDiscussionSearch(discussionSearchParamValue(nextRunId));
+                        void navigateDiscussionSearch(
+                          discussionSearchParamValue(nextRunId),
+                          false,
+                          inheritThreadBaseRef ? DISCUSSION_THREAD_SOURCE_PARAM : undefined,
+                        );
                       }}
                     />
                   </div>

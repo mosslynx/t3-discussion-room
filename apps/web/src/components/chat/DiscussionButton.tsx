@@ -15,6 +15,7 @@ export interface DiscussionState {
   readonly open: boolean;
   readonly runId: string | null;
   readonly draft: ReturnType<ChatComposerHandle["getSendContext"]> | null;
+  readonly inheritThreadBaseRef?: boolean | undefined;
 }
 
 export interface DiscussionHandle {

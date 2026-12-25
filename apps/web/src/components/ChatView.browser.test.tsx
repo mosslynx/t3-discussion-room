@@ -1276,3 +1276,115 @@ it("F2 right after clicking the open thread's sidebar row still starts its renam
   // The focused surface (a terminal, when one has focus) must not also receive the F2.
   expect(focusedKeys).toEqual([]);
 });
+
+it("new discussion from a worktree thread Discuss button uses its worktree headSha while sidebar New discussion stays on workspaceRoot", async () => {
+  await page.viewport(1400, 900);
+  const worktreePath = "/workspace/render-worktree";
+  const workspaceSha = "140523ee11111111111111111111111111111111";
+  const worktreeSha = "43c2006022222222222222222222222222222222";
+  const worktreeThread = {
+    ...threadWithHistory("wt-discuss", 1),
+    branch: "t3/game-lighting-style-comparison",
+    worktreePath,
+  };
+  using _environment = installFakeEnvironment([worktreeThread], {
+    settings: { workflowsEnabled: true },
+  });
+  using _vcsStatus = answerRpc(WS_METHODS.subscribeVcsStatus, (input: { readonly cwd: string }) => {
+    const isWorktree = input.cwd === worktreePath;
+    return Stream.make({
+      _tag: "snapshot" as const,
+      local: {
+        isRepo: true,
+        hasPrimaryRemote: false,
+        isDefaultRef: !isWorktree,
+        refName: isWorktree ? "t3/game-lighting-style-comparison" : "main",
+        headSha: isWorktree ? worktreeSha : workspaceSha,
+        hasWorkingTreeChanges: false,
+        workingTree: {
+          files: [],
+          insertions: 0,
+          deletions: 0,
+        },
+      },
+      remote: null,
+    });
+  });
+  using _workflows = answerRpc(WS_METHODS.workflowsSubscribe, () =>
+    Stream.make({
+      _tag: "snapshot" as const,
+      workflows: [{ name: "discussion", version: 1, label: "Discussion" }],
+      runs: [],
+    }),
+  );
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${worktreeThread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+
+  const discussButton = page.getByRole("button", { name: "Multi-agent discussion" });
+  await expect.element(discussButton).toBeVisible();
+
+  // 1. Clicking top-right Discuss button on a worktree thread inherits the worktree HEAD SHA.
+  await userEvent.click(discussButton);
+  await vi.waitFor(() => {
+    expect(router.state.location.search).toEqual({
+      discussion: "new",
+      discussionSource: "thread",
+    });
+  });
+  await expect.element(page.getByText(worktreeSha.slice(0, 8)).first()).toBeVisible();
+  await expect.element(page.getByText(workspaceSha.slice(0, 8))).not.toBeInTheDocument();
+
+  // 2. Clicking project-level Sidebar "New discussion" strips discussionSource and switches to workspaceRoot HEAD SHA.
+  const backToThreadsButton = page.getByRole("button", { name: "All threads" });
+  await expect.element(backToThreadsButton).toBeVisible();
+  await userEvent.click(backToThreadsButton);
+  const discussionsTab = page.getByTestId("sidebar-tab-discussions");
+  await expect.element(discussionsTab).toBeVisible();
+  await userEvent.click(discussionsTab);
+  const sidebarNewDiscussion = page.getByRole("button", { name: "New discussion" }).first();
+  await expect.element(sidebarNewDiscussion).toBeVisible();
+  await userEvent.click(sidebarNewDiscussion);
+  await vi.waitFor(() => {
+    expect(router.state.location.search).toEqual({
+      discussion: "new",
+    });
+  });
+  await expect.element(page.getByText(workspaceSha.slice(0, 8)).first()).toBeVisible();
+  await expect.element(page.getByText(worktreeSha.slice(0, 8))).not.toBeInTheDocument();
+
+  // 3. Closing and reopening via top-right Discuss button restores worktree HEAD SHA.
+  await userEvent.click(discussButton);
+  await vi.waitFor(() => {
+    expect(router.state.location.search).toEqual({});
+  });
+  await userEvent.click(discussButton);
+  await vi.waitFor(() => {
+    expect(router.state.location.search).toEqual({
+      discussion: "new",
+      discussionSource: "thread",
+    });
+  });
+  await expect.element(page.getByText(worktreeSha.slice(0, 8)).first()).toBeVisible();
+
+  // 4. Switching to New discussion from the DiscussionTitle dropdown resets to project workspaceRoot HEAD SHA.
+  const titleMenuTrigger = page.getByRole("button", { name: "Recent discussions" });
+  await userEvent.click(titleMenuTrigger);
+  await userEvent.click(page.getByRole("menuitem", { name: "New discussion" }));
+  await vi.waitFor(() => {
+    expect(router.state.location.search).toEqual({
+      discussion: "new",
+    });
+  });
+  await expect.element(page.getByText(workspaceSha.slice(0, 8)).first()).toBeVisible();
+  await expect.element(page.getByText(worktreeSha.slice(0, 8))).not.toBeInTheDocument();
+});

@@ -30,6 +30,7 @@ import { appendMissingStageVerdictBlockers } from "@t3tools/client-runtime/discu
 import { deriveProviderInstanceEntries } from "../../providerInstances";
 import {
   DISCUSSION_NEW_PARAM,
+  DISCUSSION_THREAD_SOURCE_PARAM,
   MAX_DISCUSSION_IMPLEMENTATION_SUMMARY_CHARS,
   appendDiscussionDraftQuotes,
   clampDiscussionFollowUps,
@@ -85,6 +86,7 @@ import {
   nextDiscussionMemberName,
   parseDiscussionSearchParam,
   removeDiscussionDraftQuote,
+  resolveDiscussionBaseRefCwd,
   resolveDiscussionCompareLayout,
   resolveDiscussionImplementationInheritanceMode,
   resolveDiscussionImplementationInheritedFrom,
@@ -96,6 +98,7 @@ import {
   selectDiscussionImplementationTargetTurn,
   selectDiscussionRoomSearchParam,
   selectDiscussionSearchParam,
+  selectDiscussionSourceSearchParam,
   setDiscussionProcessOverrides,
   shareSelection,
   shouldShowDiscussionScrollToBottom,
@@ -4439,5 +4442,104 @@ describe("discussion queue, scroll, compaction, and slash command logic", () => 
       ],
     });
     expect(target?.turn).toBe(12);
+  });
+
+  it("validates thread-sourced new discussion search params and resolves baseRef cwd without leaking host worktrees", () => {
+    expect(
+      validateChatThreadDiscussionSearch({
+        discussion: "new",
+        discussionSource: "thread",
+      }),
+    ).toEqual({
+      discussion: DISCUSSION_NEW_PARAM,
+      discussionSource: DISCUSSION_THREAD_SOURCE_PARAM,
+    });
+    expect(
+      validateChatThreadDiscussionSearch({
+        discussion: " new ",
+        discussionSource: " thread ",
+      }),
+    ).toEqual({
+      discussion: DISCUSSION_NEW_PARAM,
+      discussionSource: DISCUSSION_THREAD_SOURCE_PARAM,
+    });
+    // Existing runs and invalid source values drop discussionSource.
+    expect(
+      validateChatThreadDiscussionSearch({
+        discussion: "run-42",
+        discussionSource: "thread",
+      }),
+    ).toEqual({ discussion: "run-42" });
+    expect(
+      validateChatThreadDiscussionSearch({
+        discussion: "new",
+        discussionSource: "sidebar",
+      }),
+    ).toEqual({ discussion: DISCUSSION_NEW_PARAM });
+    expect(validateChatThreadDiscussionSearch({ discussionSource: "thread" })).toEqual({});
+
+    expect(
+      selectDiscussionSourceSearchParam({
+        search: { discussion: "new", discussionSource: "thread" },
+      }),
+    ).toBe(DISCUSSION_THREAD_SOURCE_PARAM);
+    expect(
+      selectDiscussionSourceSearchParam({
+        search: { discussion: "run-42", discussionSource: "thread" },
+      }),
+    ).toBeNull();
+    expect(
+      selectDiscussionSourceSearchParam({
+        search: { discussion: "new" },
+      }),
+    ).toBeNull();
+
+    const projectA = ProjectId.make("proj-a");
+    const projectB = ProjectId.make("proj-b");
+    expect(
+      resolveDiscussionBaseRefCwd({
+        projectWorkspaceRoot: "/repo",
+        projectId: projectA,
+        inheritThreadWorktree: true,
+        threadProjectId: projectA,
+        threadWorktreePath: " /repo-wt ",
+      }),
+    ).toBe("/repo-wt");
+    expect(
+      resolveDiscussionBaseRefCwd({
+        projectWorkspaceRoot: "/repo",
+        projectId: projectA,
+        inheritThreadWorktree: false,
+        threadProjectId: projectA,
+        threadWorktreePath: "/repo-wt",
+      }),
+    ).toBe("/repo");
+    expect(
+      resolveDiscussionBaseRefCwd({
+        projectWorkspaceRoot: "/repo",
+        projectId: projectA,
+        inheritThreadWorktree: true,
+        threadProjectId: projectB,
+        threadWorktreePath: "/repo-wt",
+      }),
+    ).toBe("/repo");
+    expect(
+      resolveDiscussionBaseRefCwd({
+        projectWorkspaceRoot: "/repo",
+        projectId: projectA,
+        inheritThreadWorktree: true,
+        threadProjectId: projectA,
+        threadWorktreePath: "   ",
+      }),
+    ).toBe("/repo");
+    expect(
+      resolveDiscussionBaseRefCwd({
+        projectWorkspaceRoot: null,
+        projectId: projectA,
+        inheritThreadWorktree: true,
+        threadProjectId: projectA,
+        threadWorktreePath: "/repo-wt",
+      }),
+    ).toBeNull();
   });
 });

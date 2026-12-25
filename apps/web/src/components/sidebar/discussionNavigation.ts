@@ -13,9 +13,11 @@ import {
   resolveThreadRouteTarget,
 } from "../../threadRoutes";
 import {
+  type DiscussionSourceParam,
   discussionSearchParamValue,
   selectDiscussionRoomSearchParam,
   selectDiscussionSearchParam,
+  selectDiscussionSourceSearchParam,
 } from "../chat/discussion.logic";
 import {
   getAppModalReturnDiscussionParam,
@@ -105,6 +107,27 @@ export function useRouteDiscussionParam(
 }
 
 /**
+ * Reads `?discussionSource=` only when the router location belongs to this server thread route.
+ * Returns `undefined` while another route (such as Settings over this thread) is active.
+ */
+export function useRouteDiscussionSourceParam(
+  routeKind: "server" | "draft",
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+): DiscussionSourceParam | null | undefined {
+  return useLocation({
+    select: (location) => {
+      if (routeKind !== "server") return null;
+      const matches = isThreadRoutePathname(
+        location.pathname,
+        scopeThreadRef(environmentId, threadId),
+      );
+      return matches ? selectDiscussionSourceSearchParam(location) : undefined;
+    },
+  });
+}
+
+/**
  * Reads `?discussionRoom=` only when the router location belongs to this server thread route.
  * Returns `undefined` while another route (such as Settings over this thread) is active.
  */
@@ -168,7 +191,8 @@ export async function openProjectDiscussion(input: {
       shell.environmentId === projectRef.environmentId &&
       shell.projectId === projectRef.projectId
     ) {
-      if (currentParam === nextParam) return;
+      const currentSource = selectDiscussionSourceSearchParam(router.state.location);
+      if (currentParam === nextParam && currentSource === null) return;
       await router.navigate({
         to: "/$environmentId/$threadId",
         params: buildThreadRouteParams(currentTarget.threadRef),
