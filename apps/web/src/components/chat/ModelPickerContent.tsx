@@ -356,6 +356,8 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   model: string;
   selectedModels?: ReadonlyArray<{ instanceId: ProviderInstanceId; model: string }>;
   onToggleModel?: (instanceId: ProviderInstanceId, model: string) => void;
+  /** In multi-select pickers (such as a new discussion), plain clicks toggle instead of replacing. */
+  toggleOnSelect?: boolean;
   lockedProvider: ProviderDriverKind | null;
   lockedContinuationGroupKey?: string | null;
   instanceEntries: ReadonlyArray<ProviderInstanceEntry>;
@@ -540,6 +542,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     modelSlug: string,
     instanceId: ProviderInstanceId,
     additive = false,
+    allowToggleOnSelect = true,
   ): string | null => {
     if (getModelDisabledReason?.(instanceId, modelSlug)) {
       return null;
@@ -554,7 +557,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     }
     const resolvedModel = resolveSelectableModel(entry.driverKind, modelSlug, options);
     if (!resolvedModel) return null;
-    if (additive && onToggleModel) {
+    if ((additive || (allowToggleOnSelect && props.toggleOnSelect === true)) && onToggleModel) {
       onToggleModel(instanceId, resolvedModel);
     } else {
       onInstanceModelChange(instanceId, resolvedModel);
@@ -1135,7 +1138,8 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                   const pickedNew =
                     highlighted !== null &&
                     highlightedModelKeyRef.current !== activeModelKey &&
-                    handleModelSelect(highlighted.slug, highlighted.instanceId) !== null;
+                    handleModelSelect(highlighted.slug, highlighted.instanceId, false, false) !==
+                      null;
                   if (!pickedNew) props.onFocusEffort();
                   return;
                 }

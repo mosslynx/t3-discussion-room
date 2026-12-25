@@ -1387,4 +1387,21 @@ it("new discussion from a worktree thread Discuss button uses its worktree headS
   });
   await expect.element(page.getByText(workspaceSha.slice(0, 8)).first()).toBeVisible();
   await expect.element(page.getByText(worktreeSha.slice(0, 8))).not.toBeInTheDocument();
+
+  // 5. Clicking the sole selected model in a new discussion model picker unselects it and keeps the popup open.
+  const modelPickerTrigger = page.elementLocator(
+    await vi.waitFor(() => {
+      const btn = document.querySelector<HTMLButtonElement>("[data-chat-provider-model-picker]");
+      expect(btn).not.toBeNull();
+      return btn!;
+    }),
+  );
+  await userEvent.click(modelPickerTrigger);
+  const preselectedOption = page.getByRole("option", { selected: true }).first();
+  await expect.element(preselectedOption).toBeVisible();
+  await userEvent.click(preselectedOption);
+  await expect.element(page.getByText("Choose models").first()).toBeVisible();
+  // Popup stays open so the user can immediately select models again.
+  await expect.element(page.getByPlaceholder("Search models...")).toBeVisible();
+  await expect.element(page.getByRole("option", { selected: true })).not.toBeInTheDocument();
 });

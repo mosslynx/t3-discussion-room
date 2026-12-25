@@ -3140,7 +3140,7 @@ export function DiscussionComposer({
                 selectedModels: selections.filter((_, index) => activeEligible.includes(index)),
               }
             : {})}
-          {...(!editingMember ? { onToggleModel: toggle } : {})}
+          {...(!editingMember ? { onToggleModel: toggle, toggleOnSelect: true } : {})}
           {...(input && mode !== "single"
             ? {
                 triggerLabel: gt`${plural(
